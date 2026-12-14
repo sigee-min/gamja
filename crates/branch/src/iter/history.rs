@@ -1,6 +1,6 @@
 use super::range::{
     RangeStep, ScanRange, clamp_forward_cursor, clamp_reverse_cursor, classify_range_step,
-    prefixed_key, update_cursor,
+    update_cursor,
 };
 use crate::keys::{
     self, HIST, OverlayEntry, OverlayHistoryEntry, decode_hist_suffix,
@@ -48,7 +48,7 @@ impl OwnedHistoryValue {
     }
 }
 
-/// Streaming `\x82branch_hist/` or `\x82branch_ohist/<id>\0` scanner resolving pre-image values
+/// Streaming `\x82branch_hi2/` or `\x82branch_oh2/<id>\0` scanner resolving pre-image values
 /// for historical `as_of` and nested branch cutoff reads.
 pub struct HistoryIter<'a> {
     snap: &'a Snapshot,
@@ -69,12 +69,12 @@ pub struct HistoryIter<'a> {
 }
 
 impl<'a> HistoryIter<'a> {
-    /// Open a streaming COW pre-image history scanner over `\x82branch_hist/` pinned to `as_of_gen`.
+    /// Open a streaming COW pre-image history scanner over `\x82branch_hi2/` pinned to `as_of_gen`.
     pub fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
         Self::with_prefix(snap, HIST.to_vec(), as_of_gen, range, false)
     }
 
-    /// Open a streaming parent-overlay history scanner over `\x82branch_ohist/<branch_id>\0`
+    /// Open a streaming parent-overlay history scanner over `\x82branch_oh2/<branch_id>\0`
     /// pinned to `cutoff_gen`.
     pub(crate) fn new_overlay_history(
         snap: &'a Snapshot,
@@ -98,8 +98,9 @@ impl<'a> HistoryIter<'a> {
         range: ScanRange<'a>,
         allow_absent: bool,
     ) -> Result<Self> {
-        let hist_start = prefixed_key(&prefix, range.start_inclusive);
-        let hist_end = range.end_exclusive.map(|e| prefixed_key(&prefix, e));
+        crate::require_ordered_history(snap)?;
+        let hist_start = keys::history_bound(&prefix, range.start_inclusive);
+        let hist_end = range.end_exclusive.map(|e| keys::history_bound(&prefix, e));
 
         let mut exhausted = range.is_empty() || !snap.may_contain_prefix(&prefix);
         let mut cursor = None;
@@ -107,7 +108,8 @@ impl<'a> HistoryIter<'a> {
             if range.forward {
                 let seek = match range.after_exclusive {
                     Some(a) if a >= range.start_inclusive => {
-                        let v = prefixed_key(&prefix, a);
+                        let mut v = keys::history_bound(&prefix, a);
+                        v.extend_from_slice(&u64::MAX.to_be_bytes());
                         clamp_forward_cursor(&v)
                     }
                     _ => clamp_forward_cursor(&hist_start),
@@ -120,7 +122,7 @@ impl<'a> HistoryIter<'a> {
                 } else {
                     cursor = match eff_end {
                         Some(e) => {
-                            let v = prefixed_key(&prefix, e);
+                            let v = keys::history_bound(&prefix, e);
                             clamp_reverse_cursor(&v).or_else(|| keys::prefix_end(&prefix))
                         }
                         None => keys::prefix_end(&prefix),
@@ -244,7 +246,8 @@ impl<'a> HistoryIter<'a> {
                         break;
                     }
                     let rest = &hk[self.prefix.len()..];
-                    let (uk, wgen) = decode_hist_suffix(rest)?;
+                    let (decoded, wgen) = decode_hist_suffix(rest)?;
+                    let uk = decoded.as_slice();
                     if classify_range_step(&self.range, uk) != RangeStep::Accept {
                         continue;
                     }
@@ -263,7 +266,8 @@ impl<'a> HistoryIter<'a> {
                         break;
                     }
                     let rest = &hk[self.prefix.len()..];
-                    let (uk, wgen) = decode_hist_suffix(rest)?;
+                    let (decoded, wgen) = decode_hist_suffix(rest)?;
+                    let uk = decoded.as_slice();
                     if classify_range_step(&self.range, uk) != RangeStep::Accept {
                         continue;
                     }

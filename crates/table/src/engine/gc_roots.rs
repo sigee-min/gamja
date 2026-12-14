@@ -59,6 +59,7 @@ pub fn visit_table_snapshot_extents(
     slab: &dyn SlabPort,
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
+    branch::require_ordered_history(snap)?;
     // 1. Live `\x82tbl/` entries (spilled rows, vector/sparse blobs, and cold manifests).
     scan_snapshot_prefix(snap, TABLE_KEY_PREFIX, None, true, |key, val| {
         emit_table_value_extents(key, val, slab, sink)?;
@@ -73,7 +74,7 @@ pub fn visit_table_snapshot_extents(
         })?;
     }
 
-    // 3. Branch overlays (`\x82br/`), base history (`\x82branch_hist/`), and overlay history (`\x82branch_ohist/`).
+    // 3. Branch overlays (`\x82br/`), base history (`\x82branch_hi2/`), and overlay history (`\x82branch_oh2/`).
     scan_snapshot_prefix(snap, bkeys::OVERLAY, None, true, |key, val| {
         if let Ok((_, uk)) = bkeys::decode_branch_overlay_key(key)
             && is_table_or_rag_key(uk)
@@ -85,14 +86,12 @@ pub fn visit_table_snapshot_extents(
     })?;
 
     for sub in [TABLE_KEY_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_DLQ_PREFIX] {
-        let mut pfx = Vec::with_capacity(bkeys::HIST.len() + sub.len());
-        pfx.extend_from_slice(bkeys::HIST);
-        pfx.extend_from_slice(sub);
+        let pfx = bkeys::history_namespace(sub);
         scan_snapshot_prefix(snap, &pfx, None, true, |key, val| {
             if let Ok((uk, _)) = bkeys::decode_branch_hist_key(key)
                 && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
             {
-                emit_table_value_extents(uk, raw, slab, sink)?;
+                emit_table_value_extents(&uk, raw, slab, sink)?;
             }
             Ok(true)
         })?;
@@ -100,10 +99,10 @@ pub fn visit_table_snapshot_extents(
 
     scan_snapshot_prefix(snap, bkeys::OHIST, None, true, |key, val| {
         if let Ok((_, uk, _)) = bkeys::decode_branch_ohist_key(key)
-            && is_table_or_rag_key(uk)
+            && is_table_or_rag_key(&uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
-            emit_table_value_extents(uk, raw, slab, sink)?;
+            emit_table_value_extents(&uk, raw, slab, sink)?;
         }
         Ok(true)
     })?;

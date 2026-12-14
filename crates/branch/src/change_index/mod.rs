@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Generation-ordered branch history change index (`\x82branch_hgen/`):
 //! - Single canonical drift enumeration API ([`changed_since`] / [`changed_since_counted`])
-//! - Resumable one-way backfill from pre-existing `\x82branch_hist/` with durable cursor & marker
+//! - Resumable one-way backfill from pre-existing `\x82branch_hi2/` with durable cursor & marker
 //! - Atomic `_hist` + `hist_gen/` GC pruning in lockstep
 
 mod backfill;
@@ -17,7 +17,7 @@ pub use backfill::{
     BackfillOp, BackfillPlan, BackfillReport, BackfillStepReport, DEFAULT_BACKFILL_BATCH,
     backfill_history_index, backfill_history_index_step, backfill_history_index_step_with,
     backfill_history_index_with, commit_backfill_ops_with, needs_history_index_backfill,
-    plan_backfill_step,
+    plan_backfill_step, require_ordered_history,
 };
 pub use maintenance::{
     HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
@@ -89,6 +89,10 @@ pub struct ChangeScanStats {
 /// Returns `true` when the durable [`keys::HIST_GEN_MARKER`] is present and matches
 /// [`keys::HIST_GEN_FORMAT_VERSION`]. Fails closed with `Error::Corruption` on corrupt markers.
 pub fn is_history_index_ready(snap: &Snapshot) -> Result<bool> {
+    Ok(backfill::pending_prefix(snap)?.is_none() && marker_ready(snap)?)
+}
+
+fn marker_ready(snap: &Snapshot) -> Result<bool> {
     match snap.get_with(keys::HIST_GEN_MARKER, |raw| {
         if raw.len() != 2 {
             return Err(Error::Corruption(
@@ -115,6 +119,7 @@ pub fn is_history_index_ready(snap: &Snapshot) -> Result<bool> {
 /// Never returns `true` when `_hist` already contains unbackfilled entries, preventing premature
 /// marker stamping before backfill finishes.
 pub fn should_stamp_ready_marker(snap: &Snapshot) -> Result<bool> {
+    require_ordered_history(snap)?;
     if snap.get_with(keys::HIST_GEN_MARKER, |_| Ok(()))?.is_some() {
         return Ok(false);
     }

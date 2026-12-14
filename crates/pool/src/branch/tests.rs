@@ -312,6 +312,238 @@ fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
 }
 
 #[test]
+fn ordered_history_migrates_both_spaces_and_pages_binary_neighbors() -> model::Result<()> {
+    use branch::keys as k;
+    use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("ordered.img");
+    let main = BranchId::main();
+    let id = BranchId::parse("parent")?;
+    let users = [b"k".as_slice(), b"k\0", b"k\0\0", b"k\0\xff", b"k\xff"];
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let child = BranchId::parse("child")?;
+    let cut;
+    {
+        let store = open_test_store(&path, 64 << 20);
+        let branches = BranchStore::new(store.clone(), format.clone());
+        branches.put_main(users[0], b"short")?;
+        branches.put_main(users[1], b"nul")?;
+        cut = branches.put_main(users[3], b"deleted")?;
+        for user in users {
+            branches.put_main(user, b"new")?;
+        }
+        branches.delete_main(users[3])?;
+        let scope = BranchScope::Namespace("ns".into());
+        create_branch(&branches, &id, None, scope.clone())?;
+        let parent = branches.open_view(&id, None)?;
+        for user in users {
+            parent.put(user, b"pinned")?;
+        }
+        parent.delete(users[2])?;
+        parent.delete(users[4])?;
+        create_branch(&branches, &child, Some(&id), scope)?;
+        for user in users {
+            parent.put(user, b"replacement")?;
+        }
+        let snap = store.snapshot()?;
+        // Recreate a pre-upgrade image, including the already-ready generation index.
+        for (hk, hv) in &snap.scan_prefix(k::HIST, None, 32)?.entries {
+            let (user, g) = k::decode_branch_hist_key(hk)?;
+            let old = [k::LEGACY_HIST, &user, &[0], &g.to_be_bytes()].concat();
+            store.commit_kv_ops(
+                &[KvOp::Put(&old, hv), KvOp::Delete(hk)],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )?;
+        }
+        for (hk, hv) in &snap.scan_prefix(k::OHIST, None, 32)?.entries {
+            let (owner, user, g) = k::decode_branch_ohist_key(hk)?;
+            assert_eq!(owner, id);
+            let old = [k::LEGACY_OHIST, b"parent\0", &user, &[0], &g.to_be_bytes()].concat();
+            store.commit_kv_ops(
+                &[KvOp::Put(&old, hv), KvOp::Delete(hk)],
+                DEFAULT_KV_COMMIT_TIMEOUT,
+            )?;
+        }
+        assert!(!branch::backfill_history_index_step(&store, 1)?.finished);
+        assert!(
+            matches!(branches.open_view(&main,Some(AsOfPoint::Generation(cut))),Err(e) if branch::is_branch_history_index_pending(&e))
+        );
+    }
+    for _ in 0..2 {
+        let store = Arc::new(Store::open(std::slice::from_ref(&path), Limits::default())?);
+        let branches = BranchStore::new(store.clone(), format.clone());
+        let snap = store.snapshot()?;
+        for prefix in [k::LEGACY_HIST, k::LEGACY_OHIST] {
+            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
+        }
+        assert!(!snap.scan_prefix(k::OHIST, None, 1)?.entries.is_empty());
+        for (target, at) in [(&main, Some(AsOfPoint::Generation(cut))), (&child, None)] {
+            let view = branch::View::open_branch(&snap, target, at)?;
+            let points = branches.open_view(target, at)?;
+            if target == &child {
+                assert_eq!(points.get(users[0])?.as_deref(), Some(b"pinned".as_slice()));
+                assert!(points.get(users[2])?.is_none());
+            }
+            for end in [b"k\0".as_slice(), b"l"] {
+                for forward in [true, false] {
+                    let mut expected = Vec::new();
+                    for user in users {
+                        if user < end
+                            && let Some(v) = points.get(user)?
+                        {
+                            expected.push((user.to_vec(), v));
+                        }
+                    }
+                    assert_eq!(expected.len(), if end == b"l" { 3 } else { 1 });
+                    if !forward {
+                        expected.reverse();
+                    }
+                    let mut cursor = None;
+                    for want in expected.into_iter().map(Some).chain([None]) {
+                        let mut row = None;
+                        view.scan_merged_range(
+                            &snap,
+                            b"k",
+                            Some(end),
+                            cursor.as_deref(),
+                            forward,
+                            |key, value| {
+                                row = Some((key.to_vec(), value.to_vec()));
+                                Ok(false)
+                            },
+                        )?;
+                        assert_eq!(row, want);
+                        cursor = row.map(|r| r.0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exact_history_miss_visits_no_binary_neighbors() -> model::Result<()> {
+    use branch::keys as k;
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("neighbors.img"), 128 << 20);
+    for batch in 0..100 {
+        let keys = (0..100u32)
+            .map(|i| {
+                let user = [
+                    b"missing\0\xff".as_slice(),
+                    &(batch * 100 + i).to_be_bytes(),
+                ]
+                .concat();
+                k::branch_hist_key(&user, 5)
+            })
+            .collect::<model::Result<Vec<_>>>()?;
+        let ops = keys
+            .iter()
+            .map(|key| volume::KvOp::Put(key, &[k::OVERLAY_TOMBSTONE]))
+            .collect::<Vec<_>>();
+        store.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
+    }
+    let snap = store.snapshot()?;
+    let prefix = k::branch_hist_prefix(b"missing")?;
+    let after = k::branch_hist_key(b"missing", 1)?;
+    let page = snap.scan_prefix(&prefix, Some(&after), 1)?;
+    assert_eq!(page.entries.len(), 0);
+    assert!(page.next_cursor.is_none());
+    assert!(branch::read_base_at(&snap, None, 1, b"missing")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn serialized_catalog_time_survives_reversed_arrival_and_reopen() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("serialized.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    {
+        let store = open_test_store(&path, 64 << 20);
+        let early = BranchStore::with_clock(store.clone(), Arc::new(|| 1000), format.clone());
+        let late = BranchStore::with_clock(store, Arc::new(|| 2000), format.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| -> model::Result<()> {
+            let paused = scope.spawn(move || {
+                tx.send(()).unwrap();
+                wait.recv().unwrap();
+                early.put_main(b"k", b"last")
+            });
+            rx.recv().unwrap();
+            late.put_main(b"k", b"first")?;
+            late.put_main(b"k", b"tie")?;
+            release.send(()).unwrap();
+            let last = paused.join().unwrap()?;
+            assert_eq!(late.resolve_as_of(AsOfPoint::TimestampMs(2000))?, last);
+            Ok(())
+        })?;
+    }
+    let branches = BranchStore::new(Arc::new(Store::open(&[path], Limits::default())?), format);
+    let cut = AsOfPoint::TimestampMs(2000);
+    let id = BranchId::parse("clock")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns".into()),
+        as_of: Some(cut),
+        owner: None,
+    })?;
+    for view in [
+        branches.open_view(&BranchId::main(), Some(cut))?,
+        branches.open_view(&id, None)?,
+    ] {
+        assert_eq!(view.get(b"k")?.as_deref(), Some(b"last".as_slice()));
+    }
+    Ok(())
+}
+
+#[test]
+fn open_historical_handle_survives_delete_recreate_and_prune() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clock = Arc::new(AtomicU64::new(1000));
+    let branches = BranchStore::with_clock(
+        open_test_store(&dir.path().join("handle.img"), 64 << 20),
+        Arc::new({
+            let clock = clock.clone();
+            move || clock.load(Ordering::Relaxed)
+        }),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    branches.put_main(b"k", b"original")?;
+    clock.store(2000, Ordering::Relaxed);
+    branches.delete_main(b"k")?;
+    clock.store(3000, Ordering::Relaxed);
+    branches.put_main(b"k", b"new")?;
+    let main = BranchId::main();
+    let old = branches.open_view(&main, Some(AsOfPoint::TimestampMs(1000)))?;
+    let deleted = branches.open_view(&main, Some(AsOfPoint::TimestampMs(2000)))?;
+    let control = old.snapshot()?;
+    for prune in [false, true] {
+        if prune {
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| branches.prune_history_through(None))
+                    .join()
+                    .unwrap()
+            })?;
+        }
+        assert_eq!(old.get(b"k")?, control.get(b"k")?);
+        assert_eq!(
+            old.scan_merged(b"k", None, 1)?,
+            vec![(b"k".to_vec(), b"original".to_vec())]
+        );
+        assert_eq!(deleted.get(b"k")?, None);
+        assert_eq!(
+            branches.open_view(&main, None)?.get(b"k")?.as_deref(),
+            Some(b"new".as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<()> {
     use contracts::branch_cow::pins::{self, HistoryPinKind};
     let kinds = [
@@ -347,6 +579,24 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
             branches.unpin_history(dataset, base, kind, &id)?;
         }
         assert_eq!(branches.prune_history_through(None)?, 1);
+        let expired = AsOfPoint::Generation(base);
+        assert!(matches!(
+            branches.open_view(&BranchId::main(), Some(expired)),
+            Err(model::Error::NotFound)
+        ));
+        assert!(matches!(
+            branches.create_branch(&CreateBranchReq {
+                branch_id: BranchId::parse("too-late")?,
+                parent_branch: None,
+                scope: BranchScope::Namespace("ns".into()),
+                as_of: Some(expired),
+                owner: None,
+            }),
+            Err(model::Error::NotFound)
+        ));
+        let boundary =
+            branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(latest)))?;
+        assert_eq!(boundary.get(b"k")?.as_deref(), Some(b"after".as_slice()));
         let snap = store.snapshot()?;
         for prefix in [
             pins::PREFIX,
@@ -357,6 +607,39 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
             assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn interrupted_prune_persists_the_exact_committed_floor() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = dir.path().join("partial.img");
+    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+    let store = open_test_store(&image, 64 << 20);
+    let branches = BranchStore::new(store.clone(), format.clone());
+    let first = branches.put_main(b"k", b"first")?;
+    let boundary = branches.put_main(b"k", b"boundary")?;
+    branches.put_main(b"k", b"last")?;
+    let interrupted =
+        branch::prune_history_through_with(&store, branch::PruneOwner::Pool, None, 2, |ops| {
+            branch::commit_backfill_ops_with(&store, ops, |guards, batch| {
+                store.commit_kv_ops_checked(guards, batch, volume::DEFAULT_KV_COMMIT_TIMEOUT)
+            })?;
+            Err(model::Error::OutcomeUnknown(
+                "lost batch acknowledgement".into(),
+            ))
+        });
+    assert!(matches!(interrupted, Err(model::Error::OutcomeUnknown(_))));
+    drop(branches);
+    drop(store);
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?), format);
+    let at = |g| branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(g)));
+    assert!(matches!(at(first), Err(model::Error::NotFound)));
+    assert_eq!(
+        at(boundary)?.get(b"k")?.as_deref(),
+        Some(b"boundary".as_slice())
+    );
+    assert_eq!(branches.prune_history_through(None)?, 1);
     Ok(())
 }
 

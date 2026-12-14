@@ -1088,9 +1088,9 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
                 branch_meta += 1;
             } else if k.starts_with(&p_stacks) {
                 stack_rows += 1;
-            } else if let Some(history_key) = k.strip_prefix(BRANCH_HIST_PREFIX) {
+            } else if k.starts_with(BRANCH_HIST_PREFIX) {
                 assert!(
-                    history_key.starts_with(&p_stacks),
+                    k.starts_with(&contracts::branch_cow::history_namespace(&p_stacks)),
                     "stack creation wrote history outside the registry: {k:?}"
                 );
                 branch_hist += 1;

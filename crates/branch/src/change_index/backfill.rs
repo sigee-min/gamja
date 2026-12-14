@@ -1,4 +1,4 @@
-use super::{is_history_index_ready, maintenance::history_maintenance_lock};
+use super::maintenance::history_maintenance_lock;
 use crate::keys::{self, HistoryChangeKind, OverlayEntry};
 use contracts::branch_cow::BRANCH_OBJ_PREFIX;
 use model::{Error, Result};
@@ -39,13 +39,68 @@ pub struct BackfillReport {
     pub already_ready: bool,
 }
 
+// Old prefixes are migration inputs only. Their first remaining row is
+// the durable cursor, including when a v1 generation index is already ready.
+pub(super) fn pending_prefix(snap: &Snapshot) -> Result<Option<&'static [u8]>> {
+    for prefix in [keys::LEGACY_HIST, keys::LEGACY_OHIST] {
+        if snap.may_contain_prefix(prefix) && !snap.scan_prefix(prefix, None, 1)?.entries.is_empty()
+        {
+            return Ok(Some(prefix));
+        }
+    }
+    Ok(None)
+}
+
+pub fn require_ordered_history(snap: &Snapshot) -> Result<()> {
+    if pending_prefix(snap)?.is_some() {
+        return Err(super::branch_history_index_pending());
+    }
+    Ok(())
+}
+
+fn migrate(snap: &Snapshot, prefix: &[u8]) -> Result<BackfillPlan> {
+    // Values can approach the write budget individually. Move one
+    // preimage and invalidate any old index cursor in a single commit.
+    let (old, value) = snap
+        .scan_prefix(prefix, None, 1)?
+        .entries
+        .first()
+        .cloned()
+        .ok_or_else(|| Error::corruption("missing migration row"))?;
+    let bad = || Error::corruption("invalid old history key");
+    let rest = &old[prefix.len()..];
+    let (raw, version) = rest.split_at(rest.len().checked_sub(9).ok_or_else(bad)?);
+    let generation = model::binary::read_u64_be(version.strip_prefix(&[0]).ok_or_else(bad)?)?;
+    let key = if prefix == keys::LEGACY_HIST {
+        keys::branch_hist_key(raw, generation)?
+    } else {
+        let (id, key) = keys::split_overlay_owner(raw)?;
+        keys::branch_ohist_key(&id, key, generation)?
+    };
+    if snap.get_with(&key, |_| Ok(()))?.is_some() {
+        return Err(Error::corruption("duplicate history migration destination"));
+    }
+    let mut ops = vec![BackfillOp::Put(key, value), BackfillOp::Delete(old)];
+    if snap.get_with(keys::HIST_GEN_CURSOR, |_| Ok(()))?.is_some() {
+        ops.push(BackfillOp::Delete(keys::HIST_GEN_CURSOR.to_vec()))
+    }
+    Ok(BackfillPlan {
+        ops,
+        indexed_entries: 0,
+        finished: false,
+    })
+}
+
 /// Returns `true` when a store has retained history or active branch/timestamp metadata without
 /// [`keys::HIST_GEN_MARKER`] and therefore requires resumable backfill on open.
 ///
 /// Unbranched stores with no `_hist`, no `PIN`, and no `TS` return `false` so opening them
 /// performs zero extra writes.
 pub fn needs_history_index_backfill(snap: &Snapshot) -> Result<bool> {
-    if is_history_index_ready(snap)? {
+    if pending_prefix(snap)?.is_some() {
+        return Ok(true);
+    }
+    if super::marker_ready(snap)? {
         return Ok(false);
     }
     Ok(snap.may_contain_prefix(keys::HIST)
@@ -61,58 +116,6 @@ fn decode_change_from_next_preimage(raw: &[u8]) -> Result<HistoryChangeKind> {
     }
 }
 
-/// Computes the smallest generation `g` whose exact history key `hist_pfx || g.to_be_bytes()`
-/// sorts strictly after `hist_pfx || rem`, or `None` when no such `u64` generation exists.
-fn next_exact_version_gen_after_suffix(rem: &[u8]) -> Option<u64> {
-    if rem.len() < 8 {
-        // Shorter decoded user key: `rem` has `0..8` bytes, so right-padding with zeros gives the
-        // smallest 8-byte big-endian generation strictly greater than `rem` (same prefix, longer).
-        let mut padded = [0u8; 8];
-        padded[..rem.len()].copy_from_slice(rem);
-        Some(u64::from_be_bytes(padded))
-    } else {
-        // Longer decoded user key (`rem.len() >= 9`; `rem.len() == 8` cannot occur because
-        // `decoded_uk != user_key`): any 8-byte generation with `g <= rem[..8]` sorts at or before
-        // `rem`, so the first candidate strictly after `rem` is `rem[..8] + 1` (or `None` when
-        // `rem[..8] == [0xFF; 8]`).
-        let mut prefix = [0u8; 8];
-        prefix.copy_from_slice(&rem[..8]);
-        u64::from_be_bytes(prefix).checked_add(1)
-    }
-}
-
-fn find_next_version_change_kind(
-    snap: &Snapshot,
-    user_key: &[u8],
-    hist_pfx: &[u8],
-    first_interleaved_hk: &[u8],
-) -> Result<Option<HistoryChangeKind>> {
-    let mut current_hk = first_interleaved_hk.to_vec();
-    loop {
-        // `current_hk` starts with `hist_pfx = \x82branch_hist/<user_key>\0` and decodes to a
-        // different user key (`decoded_uk != user_key`). Depending on whether `decoded_uk` is
-        // shorter or longer than `user_key`, `rem = &current_hk[hist_pfx.len()..]` has either
-        // fewer than 8 bytes or more than 8 bytes.
-        let rem = &current_hk[hist_pfx.len()..];
-        let Some(min_next_gen) = next_exact_version_gen_after_suffix(rem) else {
-            return Ok(None);
-        };
-        let candidate = keys::branch_hist_key(user_key, min_next_gen)?;
-        if let Some(kind) = snap.get_with(&candidate, decode_change_from_next_preimage)? {
-            return Ok(Some(kind));
-        }
-        let page = snap.scan_prefix(hist_pfx, Some(&candidate), 1)?;
-        let Some((next_hk, next_hv)) = page.entries.first() else {
-            return Ok(None);
-        };
-        let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
-        if next_uk == user_key {
-            return decode_change_from_next_preimage(next_hv).map(Some);
-        }
-        current_hk = next_hk.clone();
-    }
-}
-
 fn infer_change_kind(
     snap: &Snapshot,
     user_key: &[u8],
@@ -122,16 +125,6 @@ fn infer_change_kind(
         let (next_uk, _) = keys::decode_branch_hist_key(next_hk)?;
         if next_uk == user_key {
             return decode_change_from_next_preimage(next_hv);
-        }
-        // Under the legacy `\x82branch_hist/<user_key>\0<gen>` encoding, both longer user keys
-        // starting with `<user_key>\0` and shorter user keys whose `\0<gen>` tail matches the
-        // trailing bytes of `<user_key>\0` can sort inside `branch_hist_prefix(user_key)` before
-        // a later version of `user_key`.
-        let hist_pfx = keys::branch_hist_prefix(user_key)?;
-        if next_hk.starts_with(&hist_pfx)
-            && let Some(kind) = find_next_version_change_kind(snap, user_key, &hist_pfx, next_hk)?
-        {
-            return Ok(kind);
         }
     }
     if snap.get_with(user_key, |_| Ok(()))?.is_some() {
@@ -157,7 +150,7 @@ fn finish_empty_backfill(cursor: Option<Vec<u8>>) -> BackfillPlan {
     }
 }
 
-/// Plan one bounded, crash-resumable backfill batch from `\x82branch_hist/` to `\x82branch_hgen/`.
+/// Plan one bounded, crash-resumable backfill batch from `\x82branch_hi2/` to `\x82branch_hgen/`.
 ///
 /// - Returns `Ok(None)` when [`keys::HIST_GEN_MARKER`] is already set.
 /// - Reconstructs missing legacy entries from the next pre-image or live snapshot state.
@@ -165,7 +158,11 @@ fn finish_empty_backfill(cursor: Option<Vec<u8>>) -> BackfillPlan {
 /// - Persists [`keys::HIST_GEN_CURSOR`] atomically with intermediate batches, and deletes the
 ///   cursor while setting [`keys::HIST_GEN_MARKER`] atomically in the final batch.
 pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<BackfillPlan>> {
-    if is_history_index_ready(snap)? {
+    let ready = super::marker_ready(snap)?;
+    if let Some(prefix) = pending_prefix(snap)? {
+        return migrate(snap, prefix).map(Some);
+    }
+    if ready {
         return Ok(None);
     }
     let cursor = snap.get_with(keys::HIST_GEN_CURSOR, |raw| Ok(raw.to_vec()))?;
@@ -204,7 +201,7 @@ pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<
     for i in 0..process_count {
         let (hk, _) = &page.entries[i];
         let (user_key, write_gen) = keys::decode_branch_hist_key(hk)?;
-        let hgk = keys::branch_hist_gen_key(write_gen, user_key)?;
+        let hgk = keys::branch_hist_gen_key(write_gen, &user_key)?;
         if snap.get_with(&hgk, |_| Ok(()))?.is_some() {
             continue;
         }
@@ -218,7 +215,7 @@ pub fn plan_backfill_step(snap: &Snapshot, batch_limit: usize) -> Result<Option<
         } else {
             peek_entry
         };
-        let change = infer_change_kind(snap, user_key, next_entry)?;
+        let change = infer_change_kind(snap, &user_key, next_entry)?;
         ops.push(BackfillOp::Put(hgk, change.encode().to_vec()));
     }
 
@@ -321,7 +318,13 @@ pub fn commit_backfill_ops_with(
         let guards: Vec<_> = kv_ops
             .iter()
             .filter_map(|op| match *op {
-                KvOp::Put(key, _) if key.starts_with(keys::HIST_GEN) => Some(KvGuard::Absent(key)),
+                KvOp::Put(key, _)
+                    if [keys::HIST_GEN, keys::HIST, keys::OHIST]
+                        .iter()
+                        .any(|p| key.starts_with(p)) =>
+                {
+                    Some(KvGuard::Absent(key))
+                }
                 _ => None,
             })
             .collect();
@@ -350,7 +353,7 @@ pub fn commit_backfill_ops_with(
     }
 }
 
-fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
+pub(crate) fn commit_backfill_ops_local(store: &Store, ops: &[BackfillOp]) -> Result<()> {
     commit_backfill_ops_with(store, ops, |guards, kv_ops| {
         store.commit_kv_ops_checked(guards, kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
     })

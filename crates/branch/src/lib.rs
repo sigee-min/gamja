@@ -26,7 +26,8 @@ pub use change_index::{
     min_active_pin_generation, needs_history_index_backfill, plan_backfill_step,
     plan_prune_history_batch, plan_prune_history_batch_from, prune_history_through,
     prune_history_through_with, prune_unpinned_history, prune_unpinned_history_with,
-    prune_unretained_history, prune_unretained_history_with, should_stamp_ready_marker,
+    prune_unretained_history, prune_unretained_history_with, require_ordered_history,
+    should_stamp_ready_marker,
 };
 pub use codec::{
     REF_MAGIC, REF_MAGIC_V2, REF_VERSION, REF_VERSION_V2, State, decode_ref, decode_ref_v1,

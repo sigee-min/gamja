@@ -15,7 +15,7 @@ use branch::{
     MAX_BRANCH_DEPTH,
     codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys::{self, HistoryChangeKind},
-    view::{get_branch_from_snapshot, resolve_as_of_snapshot},
+    view::{catalog_timestamp, get_branch_from_snapshot, resolve_as_of_snapshot},
 };
 use contracts::{
     branch::{
@@ -50,13 +50,13 @@ impl BranchStore {
         Ok(gen_num)
     }
 
-    /// Write a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
+    /// Write a key on `main`, saving a COW pre-image in `\x82branch_hi2/` and a generation-ordered
     /// change entry in `\x82branch_hgen/` in the exact same atomic batch.
     pub fn put_main(&self, key: &[u8], value: &[u8]) -> Result<u64> {
         self.mutate_main(key, Some(value))
     }
 
-    /// Delete a key on `main`, saving a COW pre-image in `\x82branch_hist/` and a generation-ordered
+    /// Delete a key on `main`, saving a COW pre-image in `\x82branch_hi2/` and a generation-ordered
     /// change entry in `\x82branch_hgen/` in the exact same atomic batch.
     pub fn delete_main(&self, key: &[u8]) -> Result<u64> {
         self.mutate_main(key, None)
@@ -73,10 +73,10 @@ impl BranchStore {
                 .into(),
             ));
         }
-        let now_ms = self.now_ms();
         let _catalog_guard = lock_catalog();
         let _frontier = self.pin_cache.history_writer();
         let snap = self.store.snapshot()?;
+        let now_ms = catalog_timestamp(&snap, self.now_ms())?;
         let write_gen = contracts::branch_cow::next_history_generation(
             snap.generation(),
             read_main_last_write_gen_snap(&snap)?,
@@ -191,7 +191,6 @@ impl BranchStore {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
-        let now_ms = timestamp();
         let _catalog_guard = lock_catalog();
         let _parent_guard = req
             .parent_branch
@@ -205,6 +204,7 @@ impl BranchStore {
                 return Err(err);
             }
         };
+        let now_ms = timestamp();
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
                 match resolve_as_of_snapshot(&snap, AsOfPoint::Generation(g)) {
@@ -249,7 +249,7 @@ impl BranchStore {
         };
         let base_timestamp_ms = match req.as_of {
             Some(AsOfPoint::TimestampMs(ts)) => ts,
-            _ => now_ms,
+            _ => catalog_timestamp(&snap, now_ms)?,
         };
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
@@ -330,7 +330,7 @@ impl BranchStore {
     /// 1. Commit `BranchStatus::Deleted` into `\x82branch_meta/<id>` with `sync = true` BEFORE
     ///    removing any overlay keys so readers immediately stop resolving the branch (never
     ///    exposing underlying base values on partial cleanup).
-    /// 2. Drain `\x82br/<id>\0*` and `\x82branch_ohist/<id>\0*` in bounded batches (idempotent and
+    /// 2. Drain `\x82br/<id>\0*` and `\x82branch_oh2/<id>\0*` in bounded batches (idempotent and
     ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {

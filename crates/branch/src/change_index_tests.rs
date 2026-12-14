@@ -181,8 +181,8 @@ fn hist_gen_key_codec_and_validation_contracts() {
     let (hk, hgk) = keys::branch_hist_pair_keys(raw_key, 0x0102_0304_0506_0708).unwrap();
     assert_eq!(
         hk.len(),
-        hgk.len(),
-        "HIST and HIST_GEN must have exact length parity"
+        hgk.len() + raw_key.iter().filter(|&&byte| byte == 0).count(),
+        "only embedded NULs expand the key"
     );
     assert_eq!(
         keys::decode_branch_hist_gen_key(&hgk).unwrap(),
@@ -534,11 +534,9 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
         if batch_no == 2 {
             return Err(Error::OutcomeUnknown("injected GC crash".into()));
         }
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     });
     assert!(matches!(partial_err, Err(Error::OutcomeUnknown(_))));
     assert_hist_and_hist_gen_exact_bijection(&store);
@@ -715,19 +713,17 @@ fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() 
     let (_dir_legacy_2, legacy_store_2) = temp_store("nul-legacy-b2.img", 16 << 20);
 
     let short_k = b"k".as_slice();
-    // Longer keys containing `\0` that sort strictly between `hist(b"k", 1)` and `hist(b"k", 5)`:
-    // `hist(b"k", 1)` = `...k\0 00..01`, `hist(b"k", 5)` = `...k\0 00..05`.
     let nul_same_gen = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x01".as_slice();
     let nul_mid_a = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x02".as_slice();
     let nul_mid_b = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x02extra".as_slice();
     let nul_high = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x04".as_slice();
     let nul_max_prefix = b"k\x00\xff\xff\xff\xff\xff\xff\xff\xff".as_slice();
 
-    // Confirm physical B-tree ordering interleaves these raw keys between two versions of `short_k`.
+    // Versions remain adjacent even with binary prefix neighbors.
     let hk_short_1 = keys::branch_hist_key(short_k, 1).unwrap();
     let hk_short_5 = keys::branch_hist_key(short_k, 5).unwrap();
     let hk_interleaved = keys::branch_hist_key(nul_mid_a, 3).unwrap();
-    assert!(hk_short_1 < hk_interleaved && hk_interleaved < hk_short_5);
+    assert!(hk_short_1 < hk_short_5 && hk_short_5 < hk_interleaved);
 
     let short_m = b"m".as_slice();
     let m_interleaved = b"m\x00\x00\x00\x00\x00\x00\x00\x00\x0b".as_slice();
@@ -782,8 +778,6 @@ fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() 
 #[test]
 fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
     // Part 1: Minimal adjacency regression — ONLY `b"k\0"` at gen 1 and `b"k"` at gen 256.
-    // `hist(b"k\0", 1)` sorts immediately before `hist(b"k", 256)`, and `hist(b"k", 256)` starts
-    // with `branch_hist_prefix(b"k\0")` leaving only 7 suffix bytes (`[0, 0, 0, 0, 0, 1, 0]`).
     {
         let (_dir_fresh, fresh) = temp_store("adj-fresh.img", 16 << 20);
         let (_dir_leg1, legacy_b1) = temp_store("adj-leg1.img", 16 << 20);
@@ -794,9 +788,8 @@ fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
         let hk_k_nul_1 = keys::branch_hist_key(k_nul, 1).unwrap();
         let hk_k_256 = keys::branch_hist_key(k_short, 256).unwrap();
         let pfx_k_nul = keys::branch_hist_prefix(k_nul).unwrap();
-        assert!(hk_k_nul_1 < hk_k_256);
-        assert!(hk_k_256.starts_with(&pfx_k_nul));
-        assert_eq!(hk_k_256.len() - pfx_k_nul.len(), 7);
+        assert!(hk_k_256 < hk_k_nul_1);
+        assert!(!hk_k_256.starts_with(&pfx_k_nul));
 
         for (store, write_gen_idx) in [(&fresh, true), (&legacy_b1, false), (&legacy_b8, false)] {
             apply_main_mutation(store, k_nul, Some(b"k-nul-v1"), 1, write_gen_idx);
@@ -835,78 +828,39 @@ fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
     let k_short = b"k".as_slice();
     let k_nul = b"k\x00".as_slice();
     let k_longer = b"k\x00\x00\x00\x00\x00\x00\x00\x01\x01".as_slice();
-    assert!(
-        keys::branch_hist_key(k_nul, 1).unwrap() < keys::branch_hist_key(k_short, 256).unwrap()
-            && keys::branch_hist_key(k_short, 256).unwrap()
-                < keys::branch_hist_key(k_nul, 65_536).unwrap()
-    );
-    assert!(
-        keys::branch_hist_key(k_short, 256).unwrap()
-            < keys::branch_hist_key(k_longer, 500).unwrap()
-            && keys::branch_hist_key(k_longer, 500).unwrap()
-                < keys::branch_hist_key(k_short, 700).unwrap()
-    );
-
-    // Shorter key interleaving where the next exact version is strictly after the zero-padded bound.
     let p_short = b"p".as_slice();
     let p_nul = b"p\x00".as_slice();
-    assert!(
-        keys::branch_hist_key(p_nul, 1).unwrap() < keys::branch_hist_key(p_short, 256).unwrap()
-            && keys::branch_hist_key(p_short, 256).unwrap()
-                < keys::branch_hist_key(p_nul, 65_537).unwrap()
-    );
-
-    // 6-byte shorter suffix with non-NUL trailing byte in longer key (`q\0\x01` vs `q`).
     let q_short = b"q".as_slice();
     let q_nul_one = b"q\x00\x01".as_slice();
     let q_interleaved_gen = (1u64 << 56) + 2;
     let q_next_exact_gen = 0x0000_0000_0002_0000u64;
-    let hk_q_interleaved = keys::branch_hist_key(q_short, q_interleaved_gen).unwrap();
-    let pfx_q_nul_one = keys::branch_hist_prefix(q_nul_one).unwrap();
-    assert!(hk_q_interleaved.starts_with(&pfx_q_nul_one));
-    assert_eq!(hk_q_interleaved.len() - pfx_q_nul_one.len(), 6);
-    assert!(
-        keys::branch_hist_key(q_nul_one, 1).unwrap() < hk_q_interleaved
-            && hk_q_interleaved < keys::branch_hist_key(q_nul_one, q_next_exact_gen).unwrap()
-    );
-
-    // Chained interleaving: shorter key (`s` at 256 -> bound 0x1_0000) followed by longer key
-    // (`s\0\0...01_00_05` -> bound 0x1_0006) before `s\0`'s next version at 0x1_0006.
     let s_short = b"s".as_slice();
     let s_nul = b"s\x00".as_slice();
     let s_longer = b"s\x00\x00\x00\x00\x00\x00\x00\x01\x00\x05".as_slice();
-    assert!(
-        keys::branch_hist_key(s_nul, 1).unwrap() < keys::branch_hist_key(s_short, 256).unwrap()
-            && keys::branch_hist_key(s_short, 256).unwrap()
-                < keys::branch_hist_key(s_longer, 300).unwrap()
-            && keys::branch_hist_key(s_longer, 300).unwrap()
-                < keys::branch_hist_key(s_nul, 0x1_0006).unwrap()
-    );
-
-    // Shorter key with 7x 0xFF suffix (`r` at 0x00ff_ffff_ffff_ffff -> bound 0xffff_ffff_ffff_ff00)
-    // followed by exact version of `r\0` at 0xffff_ffff_ffff_ff00.
     let r_short = b"r".as_slice();
     let r_nul = b"r\x00".as_slice();
     let r_max_short_gen = 0x00ff_ffff_ffff_ffffu64;
     let r_next_exact_gen = 0xffff_ffff_ffff_ff00u64;
-    assert!(
-        keys::branch_hist_key(r_nul, 1).unwrap()
-            < keys::branch_hist_key(r_short, r_max_short_gen).unwrap()
-            && keys::branch_hist_key(r_short, r_max_short_gen).unwrap()
-                < keys::branch_hist_key(r_nul, r_next_exact_gen).unwrap()
-    );
-
-    // Overflow end case: shorter key (`w` at 0x00ff_ffff_ffff_ffff) followed by longer key whose
-    // 8-byte suffix prefix is `[0xFF; 8]`, with no subsequent version of `w\0` (falls back to live).
     let w_short = b"w".as_slice();
     let w_nul = b"w\x00".as_slice();
     let w_overflow_longer = b"w\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff".as_slice();
-    assert!(
-        keys::branch_hist_key(w_nul, 1).unwrap()
-            < keys::branch_hist_key(w_short, r_max_short_gen).unwrap()
-            && keys::branch_hist_key(w_short, r_max_short_gen).unwrap()
-                < keys::branch_hist_key(w_overflow_longer, 2).unwrap()
-    );
+    for (a, b) in [
+        (k_short, k_nul),
+        (k_nul, k_longer),
+        (p_short, p_nul),
+        (q_short, q_nul_one),
+        (s_short, s_nul),
+        (s_nul, s_longer),
+        (r_short, r_nul),
+        (w_short, w_nul),
+        (w_nul, w_overflow_longer),
+    ] {
+        let last = keys::branch_hist_key(a, u64::MAX).unwrap();
+        let first = keys::branch_hist_key(b, 0).unwrap();
+        assert!(last < first);
+        assert!(!first.starts_with(&keys::branch_hist_prefix(a).unwrap()));
+        assert!(!last.starts_with(&keys::branch_hist_prefix(b).unwrap()));
+    }
 
     type ScriptOp<'a> = (u64, &'a [u8], Option<&'a [u8]>);
     let script: &[ScriptOp<'_>] = &[
@@ -979,11 +933,9 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Pool GC with small batch size must prune ONLY the 10 Pool entries.
     let pruned_pool = prune_unpinned_history_with(&store, PruneOwner::Pool, 3, |del_keys| {
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     })
     .unwrap();
     assert_eq!(pruned_pool, 10);
@@ -992,11 +944,9 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Table GC must prune ONLY the 10 Table entries, leaving all 75 RDB entries intact.
     let pruned_tbl = prune_unpinned_history_with(&store, PruneOwner::Table, 4, |del_keys| {
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        store.commit_kv_ops(&ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
+            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
+        })
     })
     .unwrap();
     assert_eq!(pruned_tbl, 10);
@@ -1005,7 +955,7 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
     assert_eq!(remaining_hist.len(), 75);
     for hk in remaining_hist.keys() {
         let (uk, _) = keys::decode_branch_hist_key(hk).unwrap();
-        assert!(is_rdb_owned_history_key(uk));
+        assert!(is_rdb_owned_history_key(&uk));
     }
 }
 

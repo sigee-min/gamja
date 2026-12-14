@@ -122,7 +122,7 @@ impl TableEngine {
         self.history_backfill_error.lock().clone()
     }
 
-    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
+    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hi2/` to
     /// `\x82branch_hgen/` through this engine's [`contracts::storage::KvDurabilityPort`].
     pub fn backfill_branch_history_index_step(
         &self,
@@ -138,7 +138,7 @@ impl TableEngine {
         })
     }
 
-    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
+    /// Run resumable `\x82branch_hi2/` -> `\x82branch_hgen/` backfill to completion.
     pub fn backfill_branch_history_index(&self) -> Result<BackfillReport> {
         branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
             self.commit_branch_backfill_ops(ops)
@@ -160,7 +160,7 @@ impl TableEngine {
         Ok(())
     }
 
-    /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hist/` and `\x82branch_hgen/` entries
+    /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hi2/` and `\x82branch_hgen/` entries
     /// with `write_gen <= max_gen_inclusive` (or all retained Table history when `None`).
     pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
         branch::prune_history_through_with(
@@ -168,11 +168,11 @@ impl TableEngine {
             PruneOwner::Table,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_delete_keys(keys),
+            |keys| self.commit_branch_backfill_ops(keys),
         )
     }
 
-    /// Atomically prune unretained Table-owned (`\x82tbl/*`) `\x82branch_hist/` and
+    /// Atomically prune unretained Table-owned (`\x82tbl/*`) `\x82branch_hi2/` and
     /// `\x82branch_hgen/` entries, preserving history required by both active branch pins
     /// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`).
     pub fn prune_unpinned_branch_history(&self) -> Result<usize> {
@@ -180,7 +180,7 @@ impl TableEngine {
             &self.store,
             PruneOwner::Table,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_delete_keys(keys),
+            |keys| self.commit_branch_backfill_ops(keys),
         )
     }
 
@@ -199,24 +199,6 @@ impl TableEngine {
                     BackfillOp::Put(k, v) => tx.put_branch_kv(k, v)?,
                     BackfillOp::Delete(k) => tx.delete_branch_kv(k)?,
                 }
-            }
-            Ok(())
-        })?;
-        self.bridge.after_commit(&ctx, self.store.generation()?)
-    }
-
-    fn commit_branch_delete_keys(&self, keys_to_delete: &[Vec<u8>]) -> Result<()> {
-        if keys_to_delete.is_empty() {
-            return Ok(());
-        }
-        let ctx = WriteContext {
-            table_id: TableId(0),
-            kind: WriteOpKind::BranchHistoryIndex,
-        };
-        self.bridge.before_write(&ctx)?;
-        self.execute_write_tx(TableId(0), &ctx, |tx| {
-            for key in keys_to_delete {
-                tx.delete_branch_kv(key)?;
             }
             Ok(())
         })?;

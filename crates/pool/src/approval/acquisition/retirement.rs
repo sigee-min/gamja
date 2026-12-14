@@ -50,7 +50,7 @@ pub(super) fn row_intents<'a>(
             continue;
         }
         let nested = branch::keys::versioned_user_key(k)?;
-        if !contracts::table::is_stored_row(nested.unwrap_or(k)) {
+        if !contracts::table::is_stored_row(nested.as_deref().unwrap_or(k)) {
             continue;
         }
         if matches!(op, Op::Put(..) | Op::Delete(_)) && !edited.insert(k) {

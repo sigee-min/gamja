@@ -33,12 +33,14 @@ pub fn fork_write_timestamp_key(timestamp_ms: u64, generation: u64) -> Vec<u8> {
 
 /// Per-branch overlay key prefix: `\x82br/<branch_id>\0<user_key>`.
 pub const BRANCH_OVERLAY_PREFIX: &[u8] = b"\x82br/";
-/// Historical COW pre-image prefix for time-travel reads: `\x82branch_hist/<user_key>\0<gen_u64_be>`.
-pub const BRANCH_HIST_PREFIX: &[u8] = b"\x82branch_hist/";
+/// Historical COW pre-image prefix for time-travel reads: `\x82branch_hi2/<escaped_key>\0\0<gen_u64_be>`.
+pub const BRANCH_HIST_PREFIX: &[u8] = b"\x82branch_hi2/";
+pub const LEGACY_HIST: &[u8] = b"\x82branch_hist/";
 /// Generation-ordered branch history change index prefix: `\x82branch_hgen/<gen_u64_be>/<user_key>`.
 pub const HIST_GEN: &[u8] = b"\x82branch_hgen/";
-/// Historical COW pre-image prefix for parent branch overlays: `\x82branch_ohist/<branch_id>\0<user_key>\0<gen_u64_be>`.
-pub const BRANCH_OHIST_PREFIX: &[u8] = b"\x82branch_ohist/";
+/// Historical COW pre-image prefix for parent branch overlays: `\x82branch_oh2/<branch_id>\0<escaped_key>\0\0<gen_u64_be>`.
+pub const BRANCH_OHIST_PREFIX: &[u8] = b"\x82branch_oh2/";
+pub const LEGACY_OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const BRANCH_STATE_PREFIX: &[u8] = b"\x82branch_state/";
 /// Published only after all existing branch state has been indexed.
@@ -60,7 +62,7 @@ pub fn next_history_generation(local: u64, frontier: u64) -> Result<u64> {
 pub const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 /// Magic header for encoded object branch tombstone/non-receipt entries (`GJBO0001`).
 pub const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
-/// Tag byte for an encoded object deletion/absence marker inside `\x82branch_hist/` or `\x82br/`.
+/// Tag byte for an encoded object deletion/absence marker inside `\x82branch_hi2/` or `\x82br/`.
 pub const BRANCH_OBJ_TAG_DELETED: u8 = 0;
 
 /// Overlay tombstone marker byte (`0x00`).
@@ -104,24 +106,37 @@ pub fn branch_ts_key(timestamp_ms: u64, generation: u64) -> [u8; 27] {
     key
 }
 
-/// Prefix for historical COW pre-images of `user_key`: `\x82branch_hist/<user_key>\0`.
-pub fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
-    let total = BRANCH_HIST_PREFIX
-        .len()
-        .checked_add(user_key.len())
-        .and_then(|n| n.checked_add(9))
-        .filter(|&len| len <= model::MAX_TREE_KEY_BYTES)
-        .ok_or(Error::InvalidArgument(
+/// The terminated escaped key sorts before all its extensions. The generation
+/// suffix participates in ordering only for identical user keys.
+pub fn history_bound(prefix: &[u8], user_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(prefix.len() + user_key.len() + 10);
+    out.extend_from_slice(prefix);
+    crate::table::encode_escaped_bytes(user_key, &mut out);
+    out
+}
+
+/// Escaped prefix covering all user keys below this namespace.
+pub fn history_namespace(user_prefix: &[u8]) -> Vec<u8> {
+    let mut key = history_bound(BRANCH_HIST_PREFIX, user_prefix);
+    key.truncate(key.len() - 2);
+    key
+}
+
+pub fn history_prefix(prefix: &[u8], user_key: &[u8]) -> Result<Vec<u8>> {
+    let key = history_bound(prefix, user_key);
+    if key.len() + 8 > model::MAX_TREE_KEY_BYTES {
+        return Err(Error::InvalidArgument(
             "branch history key exceeds tree key limit".into(),
-        ))?;
-    let mut key = Vec::with_capacity(total);
-    key.extend_from_slice(BRANCH_HIST_PREFIX);
-    key.extend_from_slice(user_key);
-    key.push(0);
+        ));
+    }
     Ok(key)
 }
 
-/// Full historical pre-image key: `\x82branch_hist/<user_key>\0<write_gen_u64_be>`.
+pub fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
+    history_prefix(BRANCH_HIST_PREFIX, user_key)
+}
+
+/// Full historical pre-image key: `\x82branch_hi2/<escaped_key>\0\0<write_gen_u64_be>`.
 pub fn branch_hist_key(user_key: &[u8], write_gen: u64) -> Result<Vec<u8>> {
     let mut key = branch_hist_prefix(user_key)?;
     key.extend_from_slice(&write_gen.to_be_bytes());
@@ -130,8 +145,6 @@ pub fn branch_hist_key(user_key: &[u8], write_gen: u64) -> Result<Vec<u8>> {
 
 /// Generation-ordered change-index key: `\x82branch_hgen/<write_gen_u64_be>/<user_key>`.
 ///
-/// Exact byte-length parity with [`branch_hist_key`] (`22 + user_key.len()`), so any `user_key`
-/// valid for `_hist` is guaranteed valid for `hist_gen/`.
 pub fn branch_hist_gen_key(write_gen: u64, user_key: &[u8]) -> Result<Vec<u8>> {
     let total = HIST_GEN
         .len()
@@ -149,7 +162,7 @@ pub fn branch_hist_gen_key(write_gen: u64, user_key: &[u8]) -> Result<Vec<u8>> {
     Ok(key)
 }
 
-/// Encode both the key-ordered COW pre-image key (`\x82branch_hist/`) and its matching
+/// Encode both the key-ordered COW pre-image key (`\x82branch_hi2/`) and its matching
 /// generation-ordered change-index key (`\x82branch_hgen/`) for `(user_key, write_gen)`.
 pub fn branch_hist_pair_keys(user_key: &[u8], write_gen: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     Ok((

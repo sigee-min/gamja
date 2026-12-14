@@ -41,7 +41,7 @@ impl BranchStore {
         branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
     }
 
-    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
+    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hi2/` to
     /// `\x82branch_hgen/` through this store's [`contracts::storage::KvDurabilityPort`].
     pub fn backfill_history_index_step(&self, batch_limit: usize) -> Result<BackfillStepReport> {
         let _catalog_guard = lock_catalog();
@@ -52,7 +52,7 @@ impl BranchStore {
         )
     }
 
-    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
+    /// Run resumable `\x82branch_hi2/` -> `\x82branch_hgen/` backfill to completion.
     pub fn backfill_history_index(&self) -> Result<BackfillReport> {
         let _catalog_guard = lock_catalog();
         branch::backfill_history_index_with(
@@ -112,7 +112,7 @@ impl BranchStore {
         Ok(())
     }
 
-    fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+    pub(super) fn commit_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
         branch::commit_backfill_ops_with(&self.store, ops, |guards, kv_ops| {
             commit_conditional_branch_ops(&self.store, self.bridge(), guards, kv_ops)
         })

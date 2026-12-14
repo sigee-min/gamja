@@ -27,11 +27,7 @@ fn seed_branch_pin(store: &MetadataStore, generation: u64, branch_id: &str) {
 
 fn hist_entries_for_object(store: &MetadataStore, ds: DatasetId, key: &str) -> Vec<(u64, Vec<u8>)> {
     let obj_key = branch_obj_key(ds, key).unwrap();
-    let mut prefix = Vec::with_capacity(BRANCH_HIST_PREFIX.len() + obj_key.len() + 1);
-    prefix.extend_from_slice(BRANCH_HIST_PREFIX);
-    prefix.extend_from_slice(&obj_key);
-    prefix.push(0);
-
+    let prefix = contracts::branch_cow::branch_hist_prefix(&obj_key).unwrap();
     let snap = store.database.raw_store().snapshot().unwrap();
     let mut out = Vec::new();
     let mut cursor: Option<Vec<u8>> = None;

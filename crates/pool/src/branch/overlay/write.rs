@@ -325,11 +325,6 @@ impl BatchBudget<'_> {
         };
         let mut overlay_key = keys::branch_overlay_prefix(self.branch_id);
         let overlay_prefix_len = overlay_key.len();
-        let history_key_overhead = if self.has_children {
-            keys::branch_ohist_key(self.branch_id, &[], 0)?.len()
-        } else {
-            0
-        };
         let mut key_cost = |user_key: &[u8], value: Option<&[u8]>| -> Result<WriteCost> {
             validate_user_key(user_key)?;
             let mut bytes = overlay_prefix_len
@@ -346,8 +341,9 @@ impl BatchBudget<'_> {
                         Ok(raw.len())
                     })?
                     .unwrap_or(keys::encode_absent().len());
-                bytes =
-                    bytes.saturating_add(history_key_overhead + user_key.len() + previous_bytes);
+                bytes = bytes.saturating_add(
+                    keys::branch_ohist_key(self.branch_id, user_key, 0)?.len() + previous_bytes,
+                );
             }
             Ok(WriteCost {
                 operations: 1 + usize::from(self.has_children),
