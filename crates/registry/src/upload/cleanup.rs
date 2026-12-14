@@ -27,41 +27,32 @@ pub(crate) fn cleanup_intent(
 
 /// A repository retirement worker can replay this operation for one
 /// immutable binding without traversing or reopening the repository.
-pub(crate) enum TerminalStatus {
-    Canceled(Upload),
-    Complete(Upload),
-    Retired,
-}
-
-pub(crate) fn cancel_bound(state: &State, binding: &Binding) -> Result<TerminalStatus> {
+fn cancel_bound(state: &State, binding: &Binding) -> Result<Option<Upload>> {
     binding.verify(state)?;
     let k = key(&binding.id);
     let Some((mut value, rev)) = storage::load_upload_kv::<Upload>(state, &k)? else {
-        return Ok(TerminalStatus::Retired);
+        return Ok(None);
     };
     if value.binding != *binding {
         return Err(Error::unknown());
     }
-    if matches!(value.phase.as_str(), "active" | "finalizing") {
-        value.phase = "canceled".into();
+    let next = value.phase.cancel();
+    if next != value.phase {
+        value.phase = next;
         if let Err(error) = storage::terminal_upload_tx(state, &k, rev, &value) {
             let Some((stored, _)) = storage::load_upload_kv::<Upload>(state, &k)? else {
-                return Ok(TerminalStatus::Retired);
+                return Ok(None);
             };
             if stored.binding != *binding
                 || stored.owner != value.owner
-                || !matches!(stored.phase.as_str(), "canceled" | "complete")
+                || stored.phase.terminal().is_none()
             {
                 return Err(error);
             }
             value = stored;
         }
     }
-    match value.phase.as_str() {
-        "canceled" => Ok(TerminalStatus::Canceled(value)),
-        "complete" => Ok(TerminalStatus::Complete(value)),
-        _ => Err(Error::unknown()),
-    }
+    Ok(Some(value))
 }
 
 /// Called with the repository fenced. Foreground requests can hold the
@@ -91,9 +82,8 @@ pub(crate) fn retire_page(
 /// Terminal decisions fence new reservations. Drain the existing ones
 /// before dropping the upload and its slot receipt, even before expiry.
 fn retire(state: &State, binding: &Binding) -> Result<bool> {
-    let mut value = match cancel_bound(state, binding)? {
-        TerminalStatus::Complete(value) | TerminalStatus::Canceled(value) => value,
-        TerminalStatus::Retired => return Ok(true),
+    let Some(mut value) = cancel_bound(state, binding)? else {
+        return Ok(true);
     };
     let entries = storage::pending_intents(state, &value)?;
     for (entry, intent, rev) in &entries {
@@ -113,18 +103,18 @@ fn retire(state: &State, binding: &Binding) -> Result<bool> {
 
 pub(crate) fn cancel(state: &Arc<State>, repo: &str, id: &str, owner: &str) -> Result<()> {
     let (value, _) = get(state, repo, id, owner)?;
-    match cancel_bound(state, &value.binding)? {
-        TerminalStatus::Complete(_) => Err(Error::unknown()),
-        TerminalStatus::Retired => Ok(()),
-        TerminalStatus::Canceled(mut end) => {
-            let _ = cleanup_parts(state, &mut end, 32);
-            Ok(())
-        }
+    let Some(mut end) = cancel_bound(state, &value.binding)? else {
+        return Ok(());
+    };
+    if end.phase.terminal() != Some(Terminal::Private) {
+        return Err(Error::unknown());
     }
+    let _ = cleanup_parts(state, &mut end, 32);
+    Ok(())
 }
 
 pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Result<()> {
-    if !matches!(value.phase.as_str(), "complete" | "canceled") {
+    if value.phase.terminal().is_none() {
         return Err(Error::new(
             500,
             "UNKNOWN",
@@ -286,33 +276,37 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
     }
 
     for entry in storage::cleanup_page(state, storage::CleanupQueue::Expiry, limit)? {
-        let Some((_, tail)) = entry.split_once('/') else {
-            continue;
-        };
-        let Some((expiry, id)) = tail.split_once('/') else {
-            continue;
-        };
-        let expiry = expiry
-            .parse::<u64>()
-            .map_err(|_| Error::new(500, "UNKNOWN", "invalid upload expiry index"))?;
-        if expiry > storage::now() {
-            continue;
-        }
-        let Some(_guard) = state.try_lock_upload(id) else {
-            continue;
-        };
-        let Some((value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
-            storage::clear_gc_marker(state, &entry)?;
-            continue;
-        };
-        if value.expires != expiry || value.binding.id != id || value.binding.verify(state).is_err()
-        {
-            continue;
-        }
-        retire(state, &value.binding)?;
+        expire_at(state, &entry, storage::now())?;
     }
     storage::quota_stripes::recover(state, limit)?;
     let _ = sweep_late_parts(state, limit);
+    Ok(())
+}
+
+pub(crate) fn expire_at(state: &State, entry: &str, now: u64) -> Result<()> {
+    let Some((_, tail)) = entry.split_once('/') else {
+        return Ok(());
+    };
+    let Some((expiry, id)) = tail.split_once('/') else {
+        return Ok(());
+    };
+    let expiry = expiry
+        .parse::<u64>()
+        .map_err(|_| Error::new(500, "UNKNOWN", "invalid upload expiry index"))?;
+    if expiry > now {
+        return Ok(());
+    }
+    let Some(_guard) = state.try_lock_upload(id) else {
+        return Ok(());
+    };
+    let Some((value, _)) = storage::load_upload_kv::<Upload>(state, &key(id))? else {
+        storage::clear_gc_marker(state, entry)?;
+        return Ok(());
+    };
+    if value.expires != expiry || value.binding.id != id || value.binding.verify(state).is_err() {
+        return Ok(());
+    }
+    retire(state, &value.binding)?;
     Ok(())
 }
 
@@ -346,7 +340,7 @@ mod tests {
             owner: "writer".into(),
             bytes: 0,
             parts: 0,
-            phase: "active".into(),
+            phase: UploadPhase::Active,
             expires: 0,
             digest: None,
             generation: None,
@@ -359,7 +353,7 @@ mod tests {
             .unwrap();
         storage::put_intent(&state, &intent_key, &intent, 0).unwrap();
         let mut completed = upload.clone();
-        completed.phase = "complete".into();
+        completed.phase = UploadPhase::Complete;
         completed.parts = 1;
         storage::terminal_upload_tx(&state, &key(id), rev, &completed).unwrap();
         // Reset parts to 0 so post-unlock cleanup can finish without external object rows.
@@ -511,7 +505,7 @@ mod tests {
             owner: "writer".into(),
             bytes: 0,
             parts: 0,
-            phase: "active".into(),
+            phase: UploadPhase::Active,
             expires: 0,
             digest: None,
             generation: None,
@@ -548,7 +542,7 @@ mod tests {
                 let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(&id))
                     .unwrap()
                     .unwrap();
-                value.phase = "complete".into();
+                value.phase = UploadPhase::Complete;
                 value.parts = 1;
                 storage::terminal_upload_tx(&state, &key(&id), rev, &value).unwrap();
                 guards.push(state.lock_upload(&id));
@@ -561,7 +555,7 @@ mod tests {
         let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key(orphan_id))
             .unwrap()
             .unwrap();
-        orphan.phase = "complete".into();
+        orphan.phase = UploadPhase::Complete;
         orphan.parts = 1;
         storage::terminal_upload_tx(&state, &key(orphan_id), rev, &orphan).unwrap();
         // An incomplete decision cannot be dropped by the expiry path.

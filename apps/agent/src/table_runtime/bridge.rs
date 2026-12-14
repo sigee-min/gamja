@@ -57,6 +57,16 @@ impl KvDurabilityPort for PoolDurabilityBridge {
         Arc::clone(&self.runtime).table_acquisitions()
     }
 
+    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
+        self.runtime.acquisition_epoch()
+    }
+    fn approve_acquisition(
+        &self,
+        decision: &contracts::slab::publication::Decision<'_>,
+    ) -> Result<u64> {
+        self.runtime.approve_acquisition(decision)
+    }
+
     fn read_fence(&self, _scope_id: u64, _key_hint: Option<&[u8]>) -> Result<()> {
         if self.runtime.is_follower() {
             return Err(TableConflict::ReplicaIsFollower.into());

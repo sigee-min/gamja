@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod lifecycle_tests;
 mod pages;
 pub(crate) use pages::{CleanupQueue, cleanup_page, pending_intents, repo_uploads};
 
@@ -107,6 +109,22 @@ pub(super) fn load_row<T: DeserializeOwned>(
     tables: &super::RegistryTables,
     key: &str,
 ) -> Result<Option<(T, ChunkId)>> {
+    read_item(tables, key)?
+        .as_ref()
+        .map(extract_val::<T>)
+        .transpose()
+}
+
+impl super::RegistryTables {
+    /// A client cannot use an undecodable session (including an unknown phase).
+    /// Keep table failures visible and leave recovery reads strict.
+    pub(crate) fn lookup_upload(&self, id: &str) -> Result<(Upload, ChunkId)> {
+        let item = read_item(self, &upload::key(id))?.ok_or_else(Error::unknown)?;
+        extract_val(&item).map_err(|_| Error::unknown())
+    }
+}
+
+fn read_item(tables: &super::RegistryTables, key: &str) -> Result<Option<Item>> {
     let tid = tables.uploads().map_err(map_table_err)?;
     let req = GetItemReq {
         table_id: tid,
@@ -117,7 +135,7 @@ pub(super) fn load_row<T: DeserializeOwned>(
     };
     let resp = super::retry_table_contention(|| tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
-    resp.item.as_ref().map(extract_val::<T>).transpose()
+    Ok(resp.item)
 }
 
 fn upload_guard(state: &State, key: &str, upload: &Upload) -> Result<TransactWriteAction> {
@@ -173,7 +191,7 @@ fn save_intent(
     let (upload, upload_rev) =
         load_upload_kv::<Upload>(state, &upload_k)?.ok_or_else(Error::unknown)?;
     upload.binding.owns(&intent.binding, &intent.key)?;
-    if intent.claimed || upload.phase != "active" || upload.expires != expires {
+    if intent.claimed || upload.phase.append(false).is_err() || upload.expires != expires {
         return Err(Error::unknown());
     }
     quota_stripes::charge(
@@ -374,9 +392,9 @@ pub(super) fn decide_upload(
     if upload_k != upload::key(&value.binding.id) {
         return Err(Error::unknown());
     }
-    match value.phase.as_str() {
-        "complete" => actions.push(upload_guard(state, upload_k, value)?),
-        "canceled" if extra.is_empty() => {}
+    match value.phase.terminal() {
+        Some(upload::Terminal::Published) => actions.push(upload_guard(state, upload_k, value)?),
+        Some(upload::Terminal::Private) if extra.is_empty() => {}
         _ => return Err(Error::unknown()),
     }
     let gc_key = format!("gc/{}", value.binding.id);
@@ -465,7 +483,7 @@ pub(crate) fn remove_settled_upload(state: &State, expected: &Upload) -> Result<
         return Ok(());
     };
     if value.binding != expected.binding
-        || !matches!(value.phase.as_str(), "complete" | "canceled")
+        || value.phase.terminal().is_none()
         || value.expires != expected.expires
         || value.cleanup != value.parts
     {

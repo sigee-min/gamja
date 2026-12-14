@@ -202,11 +202,6 @@ fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> R
     let primary = MultiDiskFixture::open(4)?;
     let follower = MultiDiskFixture::open(4)?;
     let dir = TempDir::new()?;
-    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
-        dir.path().join("cold-slabs.img"),
-        volume::block_container::MIN_CONTAINER_CAPACITY,
-        None,
-    )?);
     let group = ReplicaGroupId([42; 16]);
     let primary_id = ReplicaId([1; 16]);
     let follower_id = ReplicaId([2; 16]);
@@ -244,7 +239,7 @@ fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> R
         MicroStoreTableRouter::new(
             Arc::clone(&fixture.router),
             TableRuntimeConfig::default(),
-            fabric.clone(),
+            Arc::clone(&fixture.slab),
             None,
         )
     };
@@ -334,8 +329,10 @@ fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> R
                 .entries
                 .is_empty()
         );
+        let blob = shard.owner.pool().blob();
+        let fabric = blob.fabric().expect("shard acquisition fabric");
+        assert_eq!(fabric.cas_index().live_bytes(), 0);
     }
-    assert_eq!(fabric.cas_index().live_bytes(), 0);
     assert_eq!(gauge(), 0, "the already-open follower must forget A");
 
     let (_, final_order) = coordinator.planned_step_down(term, Duration::from_secs(5))?;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::upload::{Admission, Terminal};
 mod preflight;
 pub(super) struct Input {
     pub method: http::Method,
@@ -108,7 +109,7 @@ pub(super) async fn handle(
         let value = gateway
             .work(move |state| {
                 let (value, _) = crate::upload::get(&state, &repo, &id, &principal)?;
-                if !matches!(value.phase.as_str(), "active" | "finalizing") {
+                if value.phase.terminal().is_some() {
                     return Err(Error::unknown());
                 }
                 Ok(value)
@@ -153,20 +154,21 @@ async fn append_or_finish(
         .work(move |state| {
             let _guard = state.lock_upload(&id);
             let result = (|| {
-                let (current, _) = crate::upload::get(&state, &repo, &id, &owner)?;
-                plan.check_value(&state, &current, Some(staged.bytes))?;
-                let current = if current.phase == "active" {
-                    crate::upload::append(
+                let (current, rev) = crate::upload::get(&state, &repo, &id, &owner)?;
+                if current.binding != upload.binding {
+                    return Err(Error::unknown());
+                }
+                let current = match plan.check_value(&state, &current, Some(staged.bytes))? {
+                    Admission::Append(_) => crate::upload::append(
                         &state,
-                        &repo,
                         &id,
-                        &owner,
+                        current,
+                        rev,
                         &mut staged,
                         plan.range.as_deref(),
                         plan.digest.is_some(),
-                    )?
-                } else {
-                    current
+                    )?,
+                    Admission::FinishOnly => current,
                 };
                 if let Some(digest) = plan.digest {
                     crate::upload::finish(&state, &repo, &id, &owner, &digest)
@@ -180,7 +182,7 @@ async fn append_or_finish(
             result
         })
         .await?;
-    if value.phase == "complete" {
+    if value.phase.terminal() == Some(Terminal::Published) {
         let digest = value
             .digest
             .as_deref()

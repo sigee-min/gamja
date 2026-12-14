@@ -11,12 +11,12 @@ use branch::keys as bkeys;
 use contracts::slab::{
     ExtentPtr, ExtentRootDomain, ExtentRootSink, ExtentRootVisitor, TracedExtentRoot,
 };
-use model::{Error, Result};
+use model::Result;
 use std::sync::Arc;
 use volume::{Snapshot, tree::MAX_SCAN};
 
 const RDB_ROW_PREFIX: &[u8] = b"\x83rdb/r";
-const RDB_VEC_PREFIX: &[u8] = b"\x83rdb/v";
+use contracts::slab::release_intent::RDB_VECTOR_PREFIX as RDB_VEC_PREFIX;
 
 /// Traces all live `SlabFabric` `ExtentPtr` roots owned by `crates/rdb` across its shard router.
 pub struct RdbExtentRootVisitor {
@@ -64,7 +64,7 @@ pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink
     scan_prefix(snap, RDB_VEC_PREFIX, |key, val| {
         if key.len() == RDB_VEC_PREFIX.len() + 9
             && key.last() == Some(&b'm')
-            && let Some(ptr) = decode_vector_manifest_dir_ptr(val)?
+            && let Some(ptr) = crate::vector_idx::directory_pointer(val)?
         {
             emit_rdb_ptr(sink, ptr)?;
         }
@@ -143,35 +143,4 @@ fn scan_prefix(
         }
     }
     Ok(())
-}
-
-fn decode_vector_manifest_dir_ptr(bytes: &[u8]) -> Result<Option<ExtentPtr>> {
-    // Manifest layout (see `vector_idx/persist.rs`):
-    // version(1) + method(1) + metric(1) + dim(4) + next_id(8) + gen(8) = 23 bytes,
-    // followed by has_ptr(1) [+ len(4) + ExtentPtr(len)].
-    const HEADER_LEN: usize = 23;
-    if bytes.len() < HEADER_LEN + 1 {
-        return Err(Error::corruption("truncated rdb vector manifest"));
-    }
-    match bytes[HEADER_LEN] {
-        0 => Ok(None),
-        1 => {
-            if bytes.len() < HEADER_LEN + 5 {
-                return Err(Error::corruption("truncated rdb vector manifest ptr len"));
-            }
-            let len = u32::from_be_bytes([
-                bytes[HEADER_LEN + 1],
-                bytes[HEADER_LEN + 2],
-                bytes[HEADER_LEN + 3],
-                bytes[HEADER_LEN + 4],
-            ]) as usize;
-            let start = HEADER_LEN + 5;
-            let end = start
-                .checked_add(len)
-                .filter(|&e| e <= bytes.len())
-                .ok_or_else(|| Error::corruption("rdb vector manifest ptr exceeds frame"))?;
-            Ok(Some(ExtentPtr::decode(&bytes[start..end])?))
-        }
-        _ => Err(Error::corruption("invalid rdb vector manifest ptr flag")),
-    }
 }

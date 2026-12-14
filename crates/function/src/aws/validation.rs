@@ -383,8 +383,9 @@ pub enum CodeSource {
 }
 
 /// Validate mutual exclusivity and constraints for `ZipFile` vs. `S3Bucket` + `S3Key`.
-pub fn validate_code_source(
-    zip_file: Option<String>,
+pub(super) fn validate_code_source(
+    body: Bytes,
+    zip_file: Option<super::wire::ZipSpan>,
     s3_bucket: Option<String>,
     s3_key: Option<String>,
     s3_object_version: Option<String>,
@@ -398,7 +399,7 @@ pub fn validate_code_source(
     }
     let has_s3_field = s3_bucket.is_some() || s3_key.is_some() || s3_object_version.is_some();
     match (zip_file, s3_bucket, s3_key) {
-        (Some(zip), None, None) if !has_s3_field => Ok(CodeSource::ZipFile(zip)),
+        (Some(zip), None, None) if !has_s3_field => Ok(CodeSource::ZipFile(zip.extract(body)?)),
         (Some(_), _, _) => Err(FunctionError::invalid(
             "Provide either 'ZipFile' or both 'S3Bucket' and 'S3Key', not both",
         )),

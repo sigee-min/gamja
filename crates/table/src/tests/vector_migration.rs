@@ -97,6 +97,18 @@ impl RecordingMigration {
 }
 
 impl KvDurabilityPort for RecordingMigration {
+    fn acquisition_epoch(&self) -> Result<contracts::slab::publication::Epoch> {
+        self.inner.acquisition_epoch()
+    }
+    fn approve_acquisition(&self, d: &contracts::slab::publication::Decision<'_>) -> Result<u64> {
+        if d.publishing() {
+            self.commit_kv_ops_with_generation(d.scope(), &d.encoded()?)?
+                .ok_or(Error::FeatureNotActive)
+        } else {
+            self.inner.approve_acquisition(d)
+        }
+    }
+
     fn after_commit(&self, scope: u64, generation: u64) -> Result<()> {
         self.record_unlocked(scope, Event::Notify(generation));
         Ok(())
@@ -184,12 +196,7 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
     let mut expected = Vec::new();
     let faults = [
         Fault::AppliedUnknown,
-        // Keep the hidden case free of the unrelated staged reference in #1612.
-        if hidden {
-            Fault::Rejected
-        } else {
-            Fault::UnappliedUnknown
-        },
+        Fault::UnappliedUnknown,
         Fault::Rejected,
         Fault::BeforeIntentDelete,
     ];
@@ -321,9 +328,8 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
     }
 
     cluster.restart();
-    let mut unapplied_content = None;
     for (shard, (encoded, key, distance, legacy_ptr, fault)) in expected.into_iter().enumerate() {
-        let (owner, replica): (&Arc<Store>, &Arc<Store>) = if shard % 2 == 1 {
+        let (owner, replica): (&Arc<Store>, &Arc<Store>) = if shard % 2 == 0 {
             (
                 &cluster.primary_stores[shard],
                 &cluster.follower_stores[shard],
@@ -342,19 +348,36 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
             None,
             cluster.primary_engines[shard].branch_frame_format.clone(),
         );
+        // Both unknown outcomes already acquired the replacement. An unapplied
+        // publication must reuse that exact extent on takeover.
+        let staged = matches!(fault, Fault::UnappliedUnknown).then(|| {
+            cluster
+                .slab
+                .cas_index()
+                .lookup_live_ptr(ContentId::from_bytes(&encoded))
+                .expect("unapplied publication must retain its acquisition")
+        });
         let refs_before = slab_live_extent_count(&cluster.slab);
         engine.activate_vector_directory_format()?;
         engine.activate_vector_directory_format()?;
         // The second activation must not even gate an already stamped directory.
         let rewrite = matches!(fault, Fault::UnappliedUnknown | Fault::Rejected);
         bridge.assert_events(if rewrite { 3 } else { 2 });
-        let expected_release = u64::from(matches!(fault, Fault::AppliedUnknown));
+        // Rejection acquires a fresh pin to offset retirement. BeforeIntentDelete
+        // already released the legacy pin before the interruption.
+        let expected_release = u64::from(matches!(
+            fault,
+            Fault::AppliedUnknown | Fault::UnappliedUnknown
+        ));
         assert_eq!(
             slab_live_extent_count(&cluster.slab),
             refs_before - expected_release
         );
         for store in [owner, replica] {
             let snap = store.snapshot()?;
+            if let Some(ptr) = staged {
+                assert_eq!(decode_slab_row_ptrs(&snap.get(&dir_key)?.unwrap())?, [ptr]);
+            }
             let dir =
                 load_centroid_directory(&snap, cluster.slab.as_ref(), tid, index_id)?.unwrap();
             assert_eq!(
@@ -393,16 +416,6 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
         engine.delete_table(tid)?;
         assert_eq!(cas.lookup_live_ptr(legacy_ptr.content_id), Some(legacy_ptr));
         cluster.slab.release(&legacy_ptr)?;
-        if matches!(fault, Fault::UnappliedUnknown) {
-            unapplied_content = Some(ContentId::from_bytes(&encoded));
-        }
-    }
-    // Drop all directories and test pins before inspecting the known residual, since
-    // delta-compressed extents can pin other extents as bases.
-    if let Some(content) = unapplied_content {
-        // Remove the single test-observed staged reference tracked by #1612.
-        let staged = cluster.slab.cas_index().lookup_live_ptr(content).unwrap();
-        cluster.slab.release(&staged)?;
     }
     assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
     assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;

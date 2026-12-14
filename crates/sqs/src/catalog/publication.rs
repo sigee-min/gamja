@@ -27,6 +27,18 @@ pub enum QueueChange {
     },
 }
 
+impl QueueChange {
+    /// Reject oversized creates before hashing the request or copying either map.
+    pub fn validate_shape(&self) -> SqsResult<()> {
+        if let Self::Create { tags, .. } = self
+            && tags.len() > contracts::sqs::validation::MAX_TAGS_PER_QUEUE
+        {
+            return Err(SqsError::invalid_param("Exceeded max tags per queue"));
+        }
+        Ok(())
+    }
+}
+
 impl SqsEngine {
     pub fn publication_arn(&self, region: &str, namespace: &str, name: &str) -> SqsResult<String> {
         if self.config.region != region
@@ -57,6 +69,7 @@ impl SqsEngine {
         name: &str,
         change: &QueueChange,
     ) -> SqsResult<(QueueRecord, TransactWriteAction)> {
+        change.validate_shape()?;
         let arn = self.publication_arn(&self.config.region, namespace, name)?;
         let pk = SqsCatalog::queue_pk(namespace, name);
         let authorize =
@@ -71,9 +84,6 @@ impl SqsEngine {
                 };
                 authorize(SqsRpcRequest::CreateQueue(req.clone()))?;
                 self.validate_redrive_target(attributes)?;
-                if tags.len() > contracts::sqs::validation::MAX_TAGS_PER_QUEUE {
-                    return Err(SqsError::invalid_param("Exceeded max tags per queue"));
-                }
                 // Only an absent row can earn a creation receipt. Ordinary
                 // CreateQueue retains its matching-attributes success path.
                 let (ns, fifo) = SqsCatalog::queue_identity(&req)?;

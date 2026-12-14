@@ -422,7 +422,10 @@ pub fn write_centroid_directory_tx(
         .map(stored_raw_or_slab_bytes)
         .transpose()?
         .unwrap_or(0) as u64;
-    let stored = encode_raw_or_slab_owned_tx(tx, encoded, old_raw.as_deref())?;
+    if let Some(raw) = old_raw {
+        tx.retire_blob(table_id, &key, &raw)?;
+    }
+    let stored = encode_raw_or_slab_owned_tx(tx, encoded, None)?;
     tx.put_owned(key, stored)?;
     tx.put(&stamp_key, &DIRECTORY_FORMAT_STAMP)?;
     Ok((old_bytes, new_bytes))

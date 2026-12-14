@@ -7,7 +7,6 @@ pub(super) struct Plan {
     pub digest: Option<String>,
     length: Option<u64>,
     limit: u64,
-    closing: bool,
 }
 impl Plan {
     pub fn new(
@@ -67,7 +66,6 @@ impl Plan {
             digest,
             length,
             limit,
-            closing,
         })
     }
     pub fn check_start(&self, config: &Config) -> Result<()> {
@@ -81,7 +79,10 @@ impl Plan {
         owner: &str,
     ) -> Result<(u64, u64, crate::upload::Upload)> {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
-        let limit = self.check_value(state, &value, self.length)?;
+        let limit = match self.check_value(state, &value, self.length)? {
+            Admission::Append(limit) => limit,
+            Admission::FinishOnly => 0,
+        };
         let durable_bytes =
             storage::quota_stripes::preflight_bytes(state, self.length.unwrap_or(limit))?;
         let occupied = durable_bytes.saturating_add(state.inflight_bytes());
@@ -100,37 +101,14 @@ impl Plan {
         state: &State,
         value: &crate::upload::Upload,
         length: Option<u64>,
-    ) -> Result<u64> {
-        let limit = match value.phase.as_str() {
-            "active" => {
-                crate::upload::validate_append(
-                    value,
-                    self.range.as_deref(),
-                    length,
-                    state.config.max_blob_bytes,
-                )?;
-                if value.parts >= 4096 {
-                    0
-                } else {
-                    self.limit.min(state.config.max_blob_bytes - value.bytes)
-                }
-            }
-            "finalizing" if self.closing && self.digest.is_some() => 0,
-            "complete" if self.closing && self.digest.is_some() && self.digest == value.digest => 0,
-            _ => return Err(Error::unknown()),
-        };
-        if length.is_some_and(|length| length > limit) {
-            return Err(if value.phase == "active" {
-                Error::new(
-                    413,
-                    "SIZE_INVALID",
-                    "upload exceeds configured blob/part limit",
-                )
-            } else {
-                Error::unknown()
-            });
-        }
-        Ok(limit)
+    ) -> Result<Admission> {
+        value.admit(
+            self.digest.as_deref(),
+            self.range.as_deref(),
+            length,
+            self.limit,
+            state.config.max_blob_bytes,
+        )
     }
 }
 
@@ -154,7 +132,6 @@ mod tests {
             digest: None,
             length: Some(64),
             limit: 64,
-            closing: false,
         };
         plan.check(&state, repo, &id, owner).unwrap();
         // A second snapshot could already see another stream's new revision.

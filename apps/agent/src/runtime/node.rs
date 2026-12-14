@@ -600,3 +600,10 @@ impl Drop for AgentNode {
         }
     }
 }
+
+#[cfg(test)]
+impl AgentNode {
+    pub(crate) fn test_catalog(&self) -> Arc<Catalog> {
+        self.data.catalog.clone().expect("catalog enabled")
+    }
+}

@@ -11,6 +11,11 @@ use model::Result;
 use std::sync::Arc;
 use volume::{Scan, Snapshot, tree::MAX_SCAN};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static VERSION_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug)]
 enum OwnedHistoryValue {
     // Keep the scan lease with the validated payload. Only the last pending
@@ -55,6 +60,7 @@ pub struct HistoryIter<'a> {
     hist_end: Option<Vec<u8>>,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
+    refill_limit: usize,
     current_uk: Option<Vec<u8>>,
     current_emitted: bool,
     pending_val: Option<OwnedHistoryValue>,
@@ -133,6 +139,7 @@ impl<'a> HistoryIter<'a> {
             hist_end,
             cursor,
             exhausted,
+            refill_limit: 1,
             current_uk: None,
             current_emitted: false,
             pending_val: None,
@@ -179,14 +186,44 @@ impl<'a> HistoryIter<'a> {
     }
 
     pub(crate) fn ensure_buffered_with_limit(&mut self, limit: usize) -> Result<()> {
+        self.fill(None, limit)
+    }
+
+    /// A short scan should pay only for a small lookahead. Grow refills for
+    /// sustained scans so a full traversal still batches history reads.
+    pub(super) fn ensure_through(&mut self, key: Option<&[u8]>) -> Result<()> {
+        self.fill(key, MAX_SCAN)
+    }
+
+    fn fill(&mut self, through: Option<&[u8]>, limit: usize) -> Result<()> {
         while self.pos >= self.buf.len() && !self.exhausted {
+            // Equal keys may span pages. In reverse the pending pre-image is
+            // final only once we cross into the next key or exhaust the range.
+            if let (Some(bound), Some(current)) = (through, self.current_uk.as_deref())
+                && (if self.range.forward {
+                    current > bound
+                } else {
+                    current < bound
+                })
+            {
+                break;
+            }
             let page = self.snap.scan_prefix_bounded(
                 &self.prefix,
                 self.cursor.as_deref(),
                 std::ops::Bound::Unbounded,
                 !self.range.forward,
-                limit,
+                if through.is_some() {
+                    self.refill_limit
+                } else {
+                    limit
+                },
             )?;
+            #[cfg(test)]
+            VERSION_VISITS.update(|visits| visits + page.entries.len());
+            if through.is_some() {
+                self.refill_limit = (self.refill_limit * 2).min(MAX_SCAN);
+            }
             if page.entries.is_empty() {
                 self.exhausted = true;
                 if !self.range.forward {

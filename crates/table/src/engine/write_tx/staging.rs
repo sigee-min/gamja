@@ -41,13 +41,6 @@ impl Staging {
         }
         Ok(())
     }
-    pub(in crate::engine) fn put(&mut self, raw: &[u8]) -> Result<ExtentPtr> {
-        self.open()?;
-        match self.groups.first_mut() {
-            Some(group) => group.put(raw),
-            None => self.local.put(raw),
-        }
-    }
     pub(in crate::engine) fn put_batch(
         &mut self,
         batch: &[(&[u8], Sketch)],

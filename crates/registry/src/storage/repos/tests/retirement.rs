@@ -750,7 +750,7 @@ fn interrupt_final(state: &State, i: usize) -> String {
     let (_, rev) = storage::load_upload_kv::<Upload>(state, &k)
         .unwrap()
         .unwrap();
-    value.phase = "finalizing".into();
+    value.phase = crate::upload::UploadPhase::Finalizing;
     value.bytes = if i == 2 {
         contracts::MAX_BUFFERED_PUT_BYTES as u64 + 1
     } else {
@@ -872,7 +872,10 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
             assert!(state.tables.before_blob_commit.lock().is_none());
             let stored = storage::load_upload_kv::<Upload>(&state, &upload::key(&id)).unwrap();
             if cancel {
-                assert_eq!(stored.unwrap().0.phase, "canceled");
+                assert_eq!(
+                    stored.unwrap().0.phase,
+                    crate::upload::UploadPhase::Canceled
+                );
             } else {
                 assert!(stored.is_none());
             }
@@ -1069,7 +1072,7 @@ fn delayed_producer_cannot_revive_an_expired_reservation() {
     let (_, rev) = storage::load_upload_kv::<Upload>(&state, &key)
         .unwrap()
         .unwrap();
-    upload.phase = "finalizing".into();
+    upload.phase = crate::upload::UploadPhase::Finalizing;
     let rev = storage::put_upload_kv_rev(&state, &key, rev, &upload).unwrap();
     let digest = wire::sha(b"");
     let stage = blobs::begin(&state, &upload, rev, &digest).unwrap();

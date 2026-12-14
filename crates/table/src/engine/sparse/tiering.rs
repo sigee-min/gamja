@@ -196,14 +196,15 @@ impl TableEngine {
             .as_ref()
             .map_or(1, |c| c.manifest_epoch.saturating_add(1));
         let mut buckets = existing_cold.map_or_else(BTreeMap::new, |c| c.buckets);
-        let mut slab_guard = self.slab_staging();
+        let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
+        let mut write = self.manifest_write(table_id, &cold_key)?;
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
         for &bucket_id in &to_seal {
             let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
             let raw = snap.get(&key)?.ok_or(Error::NotFound)?;
-            let (chunks, len) = stage_bucket(slab, &raw, |chunk| slab_guard.put(chunk))?;
+            let (chunks, len) = stage_bucket(slab, &raw, |chunk| write.put(chunk))?;
             sealed_bytes += len;
             if let Some(old) = buckets.insert(bucket_id, chunks) {
                 replaced_ptrs.extend(old);
@@ -212,7 +213,6 @@ impl TableEngine {
         #[cfg(test)]
         after_stage()?;
 
-        let cold_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
         let manifest = ColdSparseManifest {
             manifest_epoch: next_epoch,
             buckets,
@@ -220,7 +220,8 @@ impl TableEngine {
         let sealed_lists = to_seal.len();
         let mut deleted_hot_bytes = 0u64;
 
-        self.execute_write_tx(table_id, &ctx, |tx| {
+        let mut staged = Some(write);
+        let result = self.execute_write_tx(table_id, &ctx, |tx| {
             let smeta_key = keys::sparse_meta_key(table_id, sidx_id)?;
             seal_input(tx, &snap, &cold_key)?;
             let mut smeta = match seal_input(tx, &snap, &smeta_key)? {
@@ -237,16 +238,23 @@ impl TableEngine {
                 tx.delete_owned(key)?;
             }
             drop(snap);
-            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
-            for ptr in replaced_ptrs {
-                tx.schedule_slab_release(ptr);
-            }
+            tx.manifest = staged.take();
+            tx.retire_manifest(table_id, &cold_key, replaced_ptrs)?;
+            tx.put_cold_manifest(
+                table_id,
+                cold_key,
+                manifest.encode()?,
+                manifest.total_logical_bytes(),
+            )?;
+
             smeta.version = smeta.version.saturating_add(1);
             tx.put(&smeta_key, &smeta.encode())?;
-            // Transfer ownership to the same commit guard as a spilled manifest.
-            tx.adopt(slab_guard)?;
             Ok(())
-        })?;
+        });
+        if let Some(write) = staged {
+            write.abandon()?;
+        }
+        result?;
 
         let post_gen = self.store.generation()?;
         self.invalidate_sparse_index(table_id, sidx_id);
@@ -317,14 +325,17 @@ pub(crate) fn remove_cold_bucket_tx(
     let Some(removed) = manifest.buckets.remove(&bucket_id) else {
         return Ok(());
     };
-    for ptr in removed {
-        tx.schedule_slab_release(ptr);
-    }
+    tx.retire_manifest(table_id, &cold_key, removed)?;
     if manifest.buckets.is_empty() {
-        release_slab_blob_tx(tx, Some(&old_raw))?;
+        tx.retire_blob(table_id, &cold_key, &old_raw)?;
         tx.delete_owned(cold_key)?;
     } else {
-        tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
+        tx.put_cold_manifest(
+            table_id,
+            cold_key,
+            manifest.encode()?,
+            manifest.total_logical_bytes(),
+        )?;
     }
     Ok(())
 }

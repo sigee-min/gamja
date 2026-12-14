@@ -6748,6 +6748,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
+ "contracts",
  "getrandom 0.4.3",
  "io-uring",
  "libc",

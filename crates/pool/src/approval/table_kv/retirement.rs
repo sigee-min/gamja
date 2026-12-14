@@ -10,18 +10,23 @@ pub(super) fn release_replayed_intents(
     ops: &[KvOp<'_>],
     guards: &[KvGuard<'_>],
 ) -> Result<()> {
+    use contracts::slab::release_intent::{directory_release_items, directory_release_suffix};
     use contracts::table::kv_retirement::{local_release_items, release_suffix};
     let mut items = Vec::new();
     for op in ops {
         if let KvOp::Delete(key) = op
-            && let Some(intent) = release_suffix(key)
+            && let Some(intent) = release_suffix(key).or_else(|| directory_release_suffix(key))
         {
             if !guards.is_empty() {
                 return Err(Error::corruption("conditional retirement acknowledgement"));
             }
-            if let Some(batch) =
-                store.read_projection_value(key, |raw| local_release_items(slab, intent, raw))?
-            {
+            if let Some(batch) = store.read_projection_value(key, |raw| {
+                if release_suffix(key).is_none() {
+                    directory_release_items(slab, intent, raw)
+                } else {
+                    local_release_items(slab, intent, raw)
+                }
+            })? {
                 items.extend(batch);
             }
         }

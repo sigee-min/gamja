@@ -76,6 +76,7 @@ impl PlatformTableEnsurePort for LocalEnsure {
 
 #[derive(Default)]
 struct CountingSlab {
+    pins: contracts::test_support::TestPins,
     chunks: Mutex<BTreeMap<u32, (Bytes, usize)>>,
     next_off: Mutex<u32>,
 }
@@ -87,6 +88,7 @@ impl CountingSlab {
 }
 
 impl SlabPort for CountingSlab {
+    contracts::test_slab_acquisitions!(release);
     fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
         let mut off_guard = self.next_off.lock();
         let off = *off_guard;

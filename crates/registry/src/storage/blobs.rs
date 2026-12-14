@@ -120,7 +120,7 @@ impl Stage {
 pub(crate) fn begin(state: &State, upload: &Upload, rev: ChunkId, digest: &str) -> Result<Stage> {
     let owner = &upload.binding;
     let (repo, marker) = load_repo(state, &owner.repo)?.ok_or_else(Error::unknown)?;
-    if repo.incarnation != owner.incarnation || upload.phase != "finalizing" {
+    if repo.incarnation != owner.incarnation || upload.phase.publish().is_err() {
         return Err(Error::unknown());
     }
     let mut stage = Stage::new(&repo, digest, upload.bytes, upload.expires)?;
@@ -244,9 +244,7 @@ fn publication(
 }
 
 pub(crate) fn decision(state: &State, value: Upload, digest: &str) -> Result<Upload> {
-    if value.phase != "complete" || value.digest.as_deref() != Some(digest) {
-        return Err(Error::unknown());
-    }
+    value.replay(digest)?;
     let live = resolve(state, &value.binding.repo, digest)?;
     if live.binding.stage.incarnation != value.binding.incarnation
         || value
@@ -272,12 +270,11 @@ pub(crate) fn publish(
     if value.binding.repo != s.repo
         || value.binding.incarnation != s.incarnation
         || value.bytes != s.size
-        || value.phase != "finalizing"
         || ChunkId::from_bytes(&encoded(&value)?) != rev
     {
         return Err(Error::unknown());
     }
-    value.phase = "complete".into();
+    value.phase = value.phase.publish()?;
     value.digest = Some(s.digest.clone());
     for _ in 0..8 {
         let (repo, _) = load_repo(state, &s.repo)?.ok_or_else(Error::unknown)?;
@@ -307,7 +304,7 @@ pub(crate) fn publish(
         if stored.binding != value.binding || stored.owner != value.owner {
             return Err(error);
         }
-        if stored.phase == "complete" {
+        if stored.phase.terminal() == Some(upload::Terminal::Published) {
             return decision(state, stored, &s.digest);
         }
         if current != rev || error.status != 409 {

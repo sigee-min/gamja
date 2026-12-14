@@ -15,11 +15,7 @@ use crate::{
     keys,
 };
 use contracts::{slab::SlabPort, table::TableId};
-use model::{
-    Error, Result, ShardedCounter,
-    cdc::{GearTable, Sketch},
-    io,
-};
+use model::{Error, Result, ShardedCounter, io};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
@@ -304,65 +300,44 @@ impl TableEngine {
         let mut lists = existing_cold
             .as_ref()
             .map_or_else(BTreeMap::new, |c| c.lists.clone());
-        let mut slab_guard = self.slab_staging();
+        let cold_key = ColdVectorManifest::meta_key(table_id, vidx_id)?;
+        let mut write = self.manifest_write(table_id, &cold_key)?;
         let mut sealed_bytes = 0u64;
         let mut replaced_ptrs = Vec::new();
 
         const TARGET_COLD_RAW_CHUNK_BYTES: usize = 16 * 1024;
-        struct PendingSealList {
-            lid: PostingListId,
-            raw_chunk_vecs: u32,
-            raw_count: usize,
-        }
-        let mut pending_payloads: Vec<Vec<u8>> =
-            Vec::with_capacity(to_seal.len().saturating_mul(2));
-        let mut pending_lists: Vec<PendingSealList> = Vec::with_capacity(to_seal.len());
-
+        let mut payloads = Vec::with_capacity(to_seal.len());
         for &lid in &to_seal {
             let list = store_io::load_posting_list(&snap, slab, table_id, vidx_id, lid)?;
-            let mut raw_count = 0usize;
-            let mut raw_chunk_vecs = 1u32;
-            if !list.raw_vecs.is_empty() && !list.record_ids.is_empty() {
-                let raw_stride = list.raw_vecs.len() / list.record_ids.len();
-                raw_chunk_vecs = (TARGET_COLD_RAW_CHUNK_BYTES / raw_stride.max(1)).max(1) as u32;
-                let chunk_bytes = (raw_chunk_vecs as usize) * raw_stride;
-                for slice in list.raw_vecs.chunks(chunk_bytes) {
-                    sealed_bytes = sealed_bytes.saturating_add(slice.len() as u64);
-                    pending_payloads.push(slice.to_vec());
-                    raw_count += 1;
-                }
-            }
-            let encoded_codes = list.encode_chunked(raw_chunk_vecs)?;
-            sealed_bytes = sealed_bytes.saturating_add(encoded_codes.len() as u64);
-            pending_payloads.push(encoded_codes);
-            pending_lists.push(PendingSealList {
+            let stride = list.raw_vecs.len() / list.record_ids.len().max(1);
+            let raw_chunk_vecs = (TARGET_COLD_RAW_CHUNK_BYTES / stride.max(1)).max(1) as u32;
+            let codes = list.encode_chunked(raw_chunk_vecs)?;
+            sealed_bytes = sealed_bytes.saturating_add((list.raw_vecs.len() + codes.len()) as u64);
+            payloads.push((
                 lid,
                 raw_chunk_vecs,
-                raw_count,
-            });
+                stride.max(1) * raw_chunk_vecs as usize,
+                list.raw_vecs,
+                codes,
+            ));
         }
-
-        let batch: Vec<(&[u8], Sketch)> = pending_payloads
+        let chunks = payloads
             .iter()
-            .map(|buf| (buf.as_slice(), GearTable::DEFAULT.sketch(buf)))
-            .collect();
-        let all_ptrs = slab_guard.put_batch(&batch)?;
-        let mut ptr_iter = all_ptrs.into_iter();
-        for pending in pending_lists {
-            let mut raw_ptrs = Vec::with_capacity(pending.raw_count);
-            for _ in 0..pending.raw_count {
-                raw_ptrs.push(ptr_iter.next().ok_or_else(|| {
-                    Error::backend_message("put_batch returned fewer pointers than requested")
-                })?);
-            }
-            let posting_ptr = ptr_iter
+            .flat_map(|(_, _, width, raw, codes)| {
+                raw.chunks(*width).chain(std::iter::once(codes.as_slice()))
+            })
+            .collect::<Vec<_>>();
+        let mut ptrs = write.put_batch(&chunks)?.into_iter();
+        for (lid, raw_chunk_vecs, width, raw, _) in payloads {
+            let raw_ptrs = ptrs.by_ref().take(raw.len().div_ceil(width)).collect();
+            let posting_ptr = ptrs
                 .next()
-                .ok_or_else(|| Error::backend_message("put_batch missing posting list pointer"))?;
+                .ok_or_else(|| Error::corruption("missing cold posting"))?;
             if let Some(prev) = lists.insert(
-                pending.lid,
+                lid,
                 ColdListExtent {
                     posting_ptr,
-                    raw_chunk_vecs: pending.raw_chunk_vecs,
+                    raw_chunk_vecs,
                     raw_ptrs,
                 },
             ) {
@@ -373,7 +348,6 @@ impl TableEngine {
         drop(snap);
 
         let next_epoch = existing_cold.map_or(1, |c| c.manifest_epoch.saturating_add(1));
-        let cold_key = ColdVectorManifest::meta_key(table_id, vidx_id)?;
         let manifest = ColdVectorManifest {
             manifest_epoch: next_epoch,
             lists,
@@ -383,10 +357,18 @@ impl TableEngine {
 
         let generation = parking_lot::RwLockUpgradableReadGuard::upgrade(generation);
         self.execute_write_tx(table_id, &ctx, |tx| {
-            // Transfer rollback responsibility to the transaction, including
-            // its OutcomeUnknown protection for a possibly published manifest.
-            tx.adopt(slab_guard)?;
-            tx.put_cold_manifest(cold_key, manifest.encode()?, manifest.total_logical_bytes())?;
+            tx.manifest = Some(write);
+            let replaced_bytes = replaced_ptrs
+                .iter()
+                .map(|ptr| u64::from(ptr.raw_len))
+                .sum::<u64>();
+            tx.retire_manifest(table_id, &cold_key, replaced_ptrs)?;
+            tx.put_cold_manifest(
+                table_id,
+                cold_key,
+                manifest.encode()?,
+                manifest.total_logical_bytes(),
+            )?;
             for &lid in &to_seal {
                 deleted_hot_bytes = deleted_hot_bytes
                     .saturating_add(store_io::delete_posting_list(tx, table_id, vidx_id, lid)?);
@@ -399,10 +381,6 @@ impl TableEngine {
                     .ok_or_else(|| Error::corruption("SPFresh hot inventory underflow"))?;
                 tx.put(&hot_key, &remaining.to_be_bytes())?;
             }
-            let replaced_bytes = replaced_ptrs
-                .iter()
-                .map(|ptr| u64::from(ptr.raw_len))
-                .sum::<u64>();
             store_io::update_vector_total(
                 tx,
                 table_id,
@@ -410,9 +388,6 @@ impl TableEngine {
                 deleted_hot_bytes.saturating_add(replaced_bytes),
                 sealed_bytes,
             )?;
-            for ptr in replaced_ptrs {
-                tx.schedule_slab_release(ptr);
-            }
             Ok(())
         })?;
 
