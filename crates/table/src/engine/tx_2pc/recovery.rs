@@ -170,35 +170,6 @@ impl TableEngine {
         }
     }
 
-    fn apply_outcome(
-        &self,
-        decision_id: DecisionId,
-        p: Participant,
-        outcome: Outcome,
-        witness: Option<LockWitness<'_>>,
-    ) -> Result<()> {
-        match outcome {
-            Outcome::Commit => self.apply_commit(
-                &CommitTransactReq {
-                    decision_id,
-                    table_id: p.table,
-                    tx_id: p.action,
-                    partition_id: p.partition,
-                },
-                witness,
-            ),
-            Outcome::Abort => self.apply_abort(
-                &AbortTransactReq {
-                    decision_id,
-                    table_id: p.table,
-                    tx_id: p.action,
-                    partition_id: p.partition,
-                },
-                witness,
-            ),
-        }
-    }
-
     fn settle(&self, holder: RowLock, lock_key: Option<&[u8]>) -> Result<Outcome> {
         let p = holder.participant;
         let port = self.decisions.get().ok_or_else(unavailable)?;

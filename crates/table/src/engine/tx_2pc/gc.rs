@@ -1,12 +1,10 @@
-//! Time-ordered `2pc_gc/` secondary index, `2pc_done/` (`[status, decided_at_ms]`) codec,
+//! Time-ordered `2pc_gc/` secondary index, `2pc_done/` (status, timestamp and owner) codec,
 //! 10-minute `tx_token/` TTL encoding, and `O(expired)` unified 2PC state reaper.
 
 use crate::{
     engine::{
-        TableEngine, WriteContext, WriteOpKind,
-        codec::{PreparedTxRecord, encode_lock_holder},
-        store_io::scan_snapshot_range,
-        write_tx::TableWriteTx,
+        TableEngine, WriteContext, WriteOpKind, codec::encode_lock_holder,
+        store_io::scan_snapshot_range, write_tx::TableWriteTx,
     },
     keys,
 };
@@ -33,7 +31,9 @@ pub(super) fn encode_done_marker(committed: bool, decided_at_ms: u64) -> [u8; DO
 }
 
 pub(super) fn decode_done_marker(done: &[u8]) -> Result<(bool, u64)> {
-    if done.len() != DONE_MARKER_BYTES {
+    if done.len() != DONE_MARKER_BYTES
+        && done.len() != DONE_MARKER_BYTES + 16 + DecisionId::ENCODED_LEN
+    {
         return Err(Error::corruption("invalid 2pc_done marker length"));
     }
     let committed = match done[0] {
@@ -123,49 +123,81 @@ pub(super) fn gc_token_key(expires_at_ms: u64, token: &str) -> Result<Vec<u8>> {
     build_gc_key(expires_at_ms, GC_KIND_TOKEN, token.as_bytes())
 }
 
+// A delivery may have lost its ACK before the table was retired. Replay its
+// immutable outcome without consulting or mutating the replacement. Admission
+// additionally requires the caller's current incarnation.
+pub(super) fn replay(
+    raw: &[u8],
+    table: TableId,
+    id: DecisionId,
+    incarnation: Option<u64>,
+) -> Result<(bool, u64)> {
+    let result = decode_done_marker(raw)?;
+    let mut owner = model::binary::ByteCursor::new(&raw[DONE_MARKER_BYTES..]);
+    if owner.is_empty() {
+        // Legacy markers have no binding and cannot admit a new prepare.
+        if incarnation.is_some() {
+            return Err(contracts::table::TableConflict::PreparedItemChanged.into());
+        }
+        return Ok(result);
+    }
+    if owner.read_u64_be()? != table.get()
+        || DecisionId::decode_from(&mut owner)? != id
+        || incarnation.is_some_and(|i| owner.remaining() != i.to_be_bytes())
+    {
+        return Err(contracts::table::TableConflict::PreparedItemChanged.into());
+    }
+    Ok(result)
+}
+
+// The original owner survives retirement in the time index. Check both
+// copies from one snapshot, including for a delivery after a lost reply.
+pub(super) fn terminal_result(
+    snap: &volume::Snapshot,
+    id: DecisionId,
+    p: Participant,
+) -> Result<Option<bool>> {
+    let Some(raw) = snap.get(&tx_done_key(p.action, p.partition)?)? else {
+        return Ok(None);
+    };
+    let (committed, at) = decode_done_marker(&raw)?;
+    let key = gc_done_key(at.saturating_add(TX_DONE_TTL_MS), p.action, p.partition)?;
+    let owner = snap
+        .get(&key)?
+        .ok_or_else(|| Error::corruption("missing decision owner"))?;
+    let mut evidence = model::binary::ByteCursor::new(&owner);
+    if evidence.read_u64_be()? != p.table.get()
+        || DecisionId::decode_from(&mut evidence)? != id
+        || !(evidence.is_empty() && raw.len() == DONE_MARKER_BYTES
+            || !evidence.is_empty() && &raw[DONE_MARKER_BYTES..] == owner.as_ref())
+    {
+        return Err(contracts::table::TableConflict::PreparedItemChanged.into());
+    }
+    Ok(Some(committed))
+}
+
 pub(super) fn write_done_marker_tx(
     tx: &mut TableWriteTx,
     decision_id: DecisionId,
-    tx_id: TransactId,
-    partition_id: PartitionId,
-    table_id: TableId,
+    participant: Participant,
+    incarnation: u64,
     committed: bool,
     decided_at_ms: u64,
 ) -> Result<()> {
-    let done_key = tx_done_key(tx_id, partition_id)?;
+    let Participant {
+        table,
+        action,
+        partition,
+    } = participant;
+    let done_key = tx_done_key(action, partition)?;
     let expires_at_ms = decided_at_ms.saturating_add(TX_DONE_TTL_MS);
-    let gc_key = gc_done_key(expires_at_ms, tx_id, partition_id)?;
-    tx.put(&done_key, &encode_done_marker(committed, decided_at_ms))?;
-    let mut evidence = table_id.get().to_be_bytes().to_vec();
-    decision_id.encode_into(&mut evidence);
-    tx.put(&gc_key, &evidence)
-}
-
-pub(super) fn abort_prepared_record_tx(
-    tx: &mut TableWriteTx,
-    rec: &PreparedTxRecord,
-    rec_key: &[u8],
-    now_ms: u64,
-) -> Result<()> {
-    if !tx.value_equals(&rec.lock_key, &rec.row_lock().encode()?)? {
-        return Err(Error::corruption("abort lock mismatch"));
-    }
-    tx.delete(&rec.lock_key)?;
-    PreparedTxRecord::delete_tx(tx, rec_key)?;
-    tx.delete(&gc_prepare_key(
-        rec.expires_at_ms,
-        rec.tx_id,
-        rec.partition_id,
-    )?)?;
-    write_done_marker_tx(
-        tx,
-        rec.decision_id,
-        rec.tx_id,
-        rec.partition_id,
-        rec.table_id,
-        false,
-        now_ms,
-    )
+    let gc_key = gc_done_key(expires_at_ms, action, partition)?;
+    let mut marker = encode_done_marker(committed, decided_at_ms).to_vec();
+    marker.extend_from_slice(&table.get().to_be_bytes());
+    decision_id.encode_into(&mut marker);
+    marker.extend_from_slice(&incarnation.to_be_bytes());
+    tx.put(&done_key, &marker)?;
+    tx.put(&gc_key, &marker[DONE_MARKER_BYTES..])
 }
 
 enum GcEntry {
@@ -176,6 +208,7 @@ enum GcEntry {
         table_id: TableId,
     },
     Done {
+        incarnation: Option<u64>,
         decision_id: DecisionId,
         expires_at_ms: u64,
         tx_id: TransactId,
@@ -220,8 +253,14 @@ fn decode_gc_entry(prefix: &[u8], gc_key: &[u8], val: &[u8]) -> Result<GcEntry> 
                 })
             } else {
                 let decision_id = DecisionId::decode_from(&mut value)?;
+                let incarnation = if value.is_empty() {
+                    None
+                } else {
+                    Some(value.read_u64_be()?)
+                };
                 value.finish()?;
                 Ok(GcEntry::Done {
+                    incarnation,
                     decision_id,
                     expires_at_ms,
                     tx_id,
@@ -311,6 +350,7 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
             expires_at_ms,
         } => return engine.recover_expired(*table_id, *tx_id, *partition_id, *expires_at_ms),
         GcEntry::Done {
+            incarnation,
             decision_id,
             table_id,
             partition_id,
@@ -342,10 +382,9 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
             {
                 if r.acknowledged.binary_search(&participant).is_err() {
                     let key = tx_done_key(*tx_id, *partition_id)?;
-                    let Some((committed, _)) = engine
-                        .store
-                        .snapshot()?
-                        .get_with(&key, decode_done_marker)?
+                    let Some((committed, _)) = engine.store.snapshot()?.get_with(&key, |raw| {
+                        replay(raw, *table_id, *decision_id, *incarnation)
+                    })?
                     else {
                         return Ok(false);
                     };
@@ -378,6 +417,8 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                 Err(Error::corruption("prepare requires decision resolution"))
             }
             GcEntry::Done {
+                decision_id,
+                incarnation,
                 expires_at_ms,
                 tx_id,
                 partition_id,
@@ -389,8 +430,9 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                 }
                 let done_key = tx_done_key(*tx_id, *partition_id)?;
                 tx.delete(gc_key)?;
-                if let Some((_, decided_at_ms)) = tx.with_value(&done_key, decode_done_marker)?
-                    && now_ms >= decided_at_ms.saturating_add(TX_DONE_TTL_MS)
+                if let Some((_, decided_at_ms)) = tx.with_value(&done_key, |raw| {
+                    replay(raw, table_id, *decision_id, *incarnation)
+                })? && *expires_at_ms == decided_at_ms.saturating_add(TX_DONE_TTL_MS)
                 {
                     tx.delete(&done_key)?;
                 }

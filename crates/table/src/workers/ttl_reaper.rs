@@ -247,7 +247,7 @@ fn load_expired_row_tx(
         return Ok(None);
     }
     let row_key = keys::row_key(schema.id, key)?;
-    match enforce_no_active_2pc_lock(tx, &row_key, None) {
+    match enforce_no_active_2pc_lock(tx, &row_key) {
         Ok(()) => {}
         Err(err) if TableConflict::of(&err) == Some(TableConflict::ItemLocked) => return Ok(None),
         Err(err) => return Err(err),
