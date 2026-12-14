@@ -155,7 +155,9 @@ impl SqsEngine {
             .transpose()?;
         let (source_queue, source_rt) = self.resolve_queue_by_arn(&source_arn)?;
         if let Some(dest_arn) = destination_arn.as_deref() {
-            self.resolve_queue_by_arn(dest_arn)?;
+            // Admission only needs an active catalog entry. Resolve the runtime
+            // in resolve_destination once we actually own a source claim.
+            self.catalog.get_queue_by_arn(dest_arn)?;
         }
 
         if let Some(rate) = req.max_number_of_messages_per_second

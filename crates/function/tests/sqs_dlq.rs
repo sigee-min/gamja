@@ -1030,6 +1030,45 @@ mod real_storage {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn held_destination_activation_allows_concurrent_open_and_drains_on_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, router) = open(dir.path(), Arc::new(ManualClock(AtomicU64::new(3_000_000))));
+        let queue = SqsAsyncInvocationQueue::ensure(engine.clone(), REGION)
+            .await
+            .unwrap();
+        let url = queue.queue_url().to_owned();
+        let (entered, release) = router.destination_gate.hold_next();
+        let held =
+            tokio::spawn(async move { queue.enqueue(sample_env("acct", "target", "held")).await });
+        entered.await.unwrap();
+
+        // The competing opener must install a runtime before we release the first
+        // activation. Both the local lifecycle lock and shared route must be free.
+        let attrs = engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(attrs.attributes["ApproximateNumberOfMessages"], "0");
+        router
+            .destination_gate
+            .reject_once
+            .store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        assert!(held.await.unwrap().is_err());
+        assert_empty(&engine, &router, FUNCTION_ASYNC_QUEUE_NAME);
+
+        // Retirement drains all admitted activations, including the rejected one.
+        engine
+            .delete_queue(&contracts::sqs::DeleteQueueReq { queue_url: url })
+            .await
+            .unwrap();
+        engine.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn overlapping_filtered_and_unfiltered_redrives_have_one_durable_move() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock(AtomicU64::new(3_000_000)));
@@ -1238,6 +1277,14 @@ mod real_storage {
             .await
             .unwrap();
         let (url, _) = sender.ensure_account_dlq(ns).await.unwrap();
+        // Complete cold generation activation before gating the message commit.
+        engine
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: url.clone(),
+                attribute_names: vec!["ApproximateNumberOfMessages".into()],
+            })
+            .await
+            .unwrap();
         let (committed, publish) = router.source_gate.hold_next_after_commit();
         let sending = tokio::spawn(async move {
             sender

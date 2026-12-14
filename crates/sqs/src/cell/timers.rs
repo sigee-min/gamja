@@ -30,14 +30,13 @@ impl QueueRuntime {
         self.fenced.store(true, Ordering::Release);
     }
 
-    /// Exclusively fence the runtime against all further durable writes, wait for every
-    /// in-flight writer to finish, and purge all in-memory + durable records.
-    pub(crate) fn fence_and_purge(&self) -> SqsResult<()> {
+    /// Drain this resident only. Durable retirement also covers peer engines.
+    pub(crate) fn drain_writers(&self) {
         self.mark_fenced();
         let mut fenced = self.write_fence.write();
         *fenced = true;
         self.waiters.notify_waiters();
-        self.purge_inner()
+        self.clear_resident();
     }
 
     pub fn handle_timer_event(

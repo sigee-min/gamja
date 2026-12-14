@@ -375,7 +375,7 @@ async fn verify_replacement(h: &Harness, url: &str) {
     // A fresh reader cannot satisfy this check from either runtime's memory.
     let reader = h.open_engine(false);
     assert_eq!(h.router.active_pin_count(), 1);
-    assert_eq!(h.kv_keys(), 1);
+    assert_eq!(h.kv_keys(), 2); // live generation and replacement message
     assert_eq!(h.slab.live_blobs(), 1);
     let result = reader
         .receive_message(&contracts::sqs::ReceiveMessageReq {
@@ -541,4 +541,149 @@ async fn cold_open_after_unpin_cannot_restore_a_deleting_route() {
     assert_eq!(h.slab.live_blobs(), 0);
     local.shutdown().await;
     peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
+    for (name, size) in [("inline", 8), ("spilled", 8192), ("ordered.fifo", 8192)] {
+        let mut h = Harness::new();
+        h.mirror_cells();
+        let sender = h.open_engine(false);
+        let peer = h.open_engine(false);
+        let fifo = name.ends_with(".fifo");
+        let create = CreateQueueReq {
+            queue_name: name.into(),
+            attributes: if fifo {
+                BTreeMap::from([("FifoQueue".into(), "true".into())])
+            } else {
+                BTreeMap::new()
+            },
+            ..Default::default()
+        };
+        let url = peer.create_queue(&create).await.unwrap().queue_url;
+        let request = |id: &str, body: String| SendMessageReq {
+            queue_url: url.clone(),
+            message_group_id: fifo.then(|| "group".into()),
+            message_deduplication_id: fifo.then(|| id.to_owned()),
+            message_body: body,
+            ..Default::default()
+        };
+        sender
+            .send_message(&request("warm", "warm".into()))
+            .await
+            .unwrap();
+        let pk = sqs::catalog::SqsCatalog::queue_pk("root", name);
+        let key = sender.queue_storage_key(&pk).unwrap();
+        // Hold A after staging the payload, before the writer evaluates any
+        // guards. B has no resident and must revoke A through the shared store.
+        let (entered, release) = h.router.pause_commit(&key);
+        let pending = request("pending", "p".repeat(size));
+        let writer = sender.clone();
+        let late = spawn_rt(move || async move { writer.send_message(&pending).await });
+        entered.wait();
+        let old = catalog(&h)
+            .mark_queue_deleting_by_url(&url, "root")
+            .unwrap();
+        let replay = |engine: &sqs::SqsEngine| {
+            engine
+                .finish_queue_delete(&old.pk, old.generation, old.revision)
+                .unwrap()
+        };
+        replay(&peer);
+        assert_eq!(h.kv_keys(), 0);
+        assert_eq!(h.slab.live_blobs(), usize::from(size == 8192));
+        assert_eq!(peer.create_queue(&create).await.unwrap().queue_url, url);
+        release.wait();
+        assert_eq!(
+            late.join().unwrap().unwrap_err().code,
+            SqsErrorCode::NonExistentQueue
+        );
+        assert_eq!(h.kv_keys(), 0);
+        assert_eq!(h.slab.live_blobs(), 0);
+        assert!(!h.router.pinned(&key));
+        sender.shutdown().await;
+        peer.shutdown().await;
+        h.promote_cells();
+        assert_eq!(h.kv_keys(), 0);
+        let promoted = h.open_engine(false);
+        promoted
+            .send_message(&request("replacement", "replacement".repeat(512)))
+            .await
+            .unwrap();
+        replay(&promoted);
+        let result = promoted
+            .receive_message(&contracts::sqs::ReceiveMessageReq {
+                queue_url: url.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.messages[0].body, "replacement".repeat(512));
+        promoted
+            .delete_queue(&DeleteQueueReq { queue_url: url })
+            .await
+            .unwrap();
+        assert_eq!(h.kv_keys(), 0);
+        assert_eq!(h.slab.live_blobs(), 0);
+        assert_eq!(h.router.active_pin_count(), 0);
+        promoted.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn peer_retirement_invalidates_first_activation_before_commit() {
+    let mut h = Harness::new();
+    h.mirror_cells();
+    // Independent lifecycle registries share the catalog and durable cell writer.
+    // No runtime or live key exists when the sender starts its first activation.
+    let sender = h.open_engine(false);
+    let peer = h.open_engine(false);
+    let name = "cold-activation";
+    let url = create_q(&peer, name, None).await;
+    let pk = sqs::catalog::SqsCatalog::queue_pk("root", name);
+    let old_key = sender.queue_storage_key(&pk).unwrap();
+    let (entered, release) = h.router.pause_commit(&old_key);
+    let opener = sender.clone();
+    let old_url = url.clone();
+    let late = spawn_rt(move || async move {
+        opener
+            .send_message(&SendMessageReq {
+                queue_url: old_url,
+                message_body: "obsolete".into(),
+                ..Default::default()
+            })
+            .await
+    });
+    entered.wait();
+    assert_eq!(h.kv_keys(), 0);
+    peer.delete_queue(&DeleteQueueReq {
+        queue_url: url.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(create_q(&peer, name, None).await, url);
+    assert_ne!(peer.queue_storage_key(&pk).unwrap(), old_key);
+    send(&peer, &url).await;
+    release.wait();
+    assert_eq!(
+        late.join().unwrap().unwrap_err().code,
+        SqsErrorCode::NonExistentQueue
+    );
+    assert!(!h.router.pinned(&old_key));
+    assert_eq!(h.kv_keys(), 2); // Only the replacement live token and message.
+    sender.shutdown().await;
+    peer.shutdown().await;
+
+    h.promote_cells();
+    assert_eq!(h.kv_keys(), 2);
+    let promoted = h.open_engine(false);
+    promoted
+        .get_queue_attributes(&GetQueueAttributesReq {
+            queue_url: url.clone(),
+            attribute_names: vec!["ApproximateNumberOfMessages".into()],
+        })
+        .await
+        .unwrap();
+    verify_replacement(&h, &url).await;
+    promoted.shutdown().await;
 }

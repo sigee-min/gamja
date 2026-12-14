@@ -13,7 +13,7 @@
 //!   never acquire `fifo_publish`.
 //! - At most one `msg_ops` stripe is held by a thread at a time, and never across cross-queue
 //!   calls (such as DLQ `send_message`).
-//! - `purge` / `fence_and_purge` acquire `write_fence.write` -> `cells[0..NUM_CELLS]` -> `wheel`.
+//! - `purge` / `drain_writers` acquire `write_fence.write` -> `cells[0..NUM_CELLS]` -> `wheel`.
 
 use parking_lot::{Mutex, MutexGuard};
 
