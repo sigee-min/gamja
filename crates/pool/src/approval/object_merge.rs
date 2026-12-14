@@ -233,6 +233,31 @@ impl Change {
     }
 }
 
+// A raw chunk can retain the entire journal allocation, including the
+// cursor and receipt. Charge it once until the last Bytes slice drops.
+struct ReplayFrame {
+    bytes: Vec<u8>,
+    _memory: MemoryLease,
+}
+
+impl AsRef<[u8]> for ReplayFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl ReplayFrame {
+    fn encode_body(
+        self,
+        blob: &NativeBlob,
+        dataset: model::DatasetId,
+        offset: usize,
+    ) -> Result<EncodedBlob> {
+        let body = Bytes::from_owner(self).slice(offset..);
+        blob.encode_frozen_small(dataset, &body)
+    }
+}
+
 struct Installed {
     incarnation: [u8; 16],
     sequence: u64,
@@ -332,12 +357,14 @@ impl View {
         let cursor_len = binary::read_u32_be(&header[..4])? as usize;
         let entry_len = binary::read_u32_be(&header[4..8])? as usize;
         let generation = binary::read_u64_be(&header[8..])?;
+        memory.resize(size)?;
         let (cursor, rest) = bytes
             .split_at_checked(cursor_len)
             .ok_or_else(|| Error::corruption("short merge cursor"))?;
         let (entry, body) = rest
             .split_at_checked(entry_len)
             .ok_or_else(|| Error::corruption("short merge entry"))?;
+        let installed = store.reserve_memory(cursor_len * 2 + entry_len + 1024)?;
         let progress = decode_merge_progress(cursor)?;
         let (dataset, key) = target(&progress)?;
         let put = if store
@@ -353,7 +380,15 @@ impl View {
                     application_metadata,
                     ..
                 } => {
-                    let encoded = self.blob.encode_small(dataset, body)?;
+                    let encoded = ReplayFrame {
+                        bytes,
+                        _memory: memory,
+                    }
+                    .encode_body(
+                        &self.blob,
+                        dataset,
+                        cursor_len + entry_len,
+                    )?;
                     if receipt.dataset_id != dataset
                         || encoded.logical_bytes() != receipt.logical_bytes
                         || encoded.content_hash() != receipt.content_hash
@@ -376,8 +411,6 @@ impl View {
                 _ => return Err(Error::corruption("merge delete carried data")),
             }
         };
-        drop(bytes);
-        memory.resize(cursor_len * 2 + entry_len + 1024)?;
         self.slots.insert(
             &payload,
             record,
@@ -386,7 +419,7 @@ impl View {
                 sequence: record.sequence(),
                 change: Change::Merge(progress),
                 put,
-                _memory: memory,
+                _memory: installed,
             }),
         )
     }
@@ -458,4 +491,78 @@ impl View {
         }
         Ok((tx, true))
     }
+}
+
+#[test]
+fn journal_body_shares_raw_chunks_and_releases_the_whole_frame() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(volume::Store::new(
+        volume::device::Group::create_image(dir.path().join("replay.img"), 64 << 20)?,
+        volume::Limits {
+            cache_bytes: 0,
+            ..Default::default()
+        },
+    )?);
+    let blob = NativeBlob::initialize(store.clone())?;
+    let dataset = model::DatasetId(77);
+    let prefix = 273;
+    let size = prefix + MAX_SMALL_BYTES;
+    for seed in [1, 2] {
+        let baseline = store.budget_stats().used_bytes;
+        let memory = store.reserve_memory(size)?;
+        let mut bytes = vec![0; size];
+        blake3::Hasher::new()
+            .update(&[seed])
+            .finalize_xof()
+            .fill(&mut bytes[prefix..]);
+        let ptr = bytes.as_ptr();
+        let expected = model::ChunkId::from_bytes(&bytes[prefix..]);
+        let encoded = ReplayFrame {
+            bytes,
+            _memory: memory,
+        }
+        .encode_body(&blob, dataset, prefix)?;
+        assert_eq!(encoded.content_hash(), expected);
+        let mut offset = prefix;
+        for chunk in &encoded.chunks {
+            let raw = chunk.payload.as_ref().expect("distinct chunk").as_slice();
+            assert_eq!(raw.as_ptr(), ptr.wrapping_add(offset));
+            assert_eq!(model::ChunkId::from_bytes(raw), chunk.hash);
+            offset += raw.len();
+        }
+        assert_eq!(offset, size);
+        assert!(store.budget_stats().used_bytes >= baseline + size);
+        drop(encoded);
+        assert_eq!(store.budget_stats().used_bytes, baseline);
+    }
+
+    // A compressible body must still round-trip. Replaying it again should
+    // take the verified dedup path and release the frame immediately.
+    let repeat = || -> Result<EncodedBlob> {
+        ReplayFrame {
+            _memory: store.reserve_memory(size)?,
+            bytes: vec![7; size],
+        }
+        .encode_body(&blob, dataset, prefix)
+    };
+    let first = repeat()?;
+    let mut tx = store.begin_write()?;
+    let receipt = blob.prepare_encoded_in(&mut tx, &first)?;
+    drop(first);
+    tx.commit()?;
+    let mut actual = Vec::new();
+    blob.read_range(&receipt, 0, receipt.logical_bytes, &mut actual)?;
+    assert_eq!(actual, vec![7; MAX_SMALL_BYTES]);
+    let baseline = store.budget_stats().used_bytes;
+    let reused = repeat()?;
+    assert!(
+        reused
+            .chunks
+            .iter()
+            .all(|chunk| chunk.verified.is_some() && chunk.payload.is_none())
+    );
+    assert!(store.budget_stats().used_bytes < baseline + size);
+    drop(reused);
+    assert_eq!(store.budget_stats().used_bytes, baseline);
+    Ok(())
 }
