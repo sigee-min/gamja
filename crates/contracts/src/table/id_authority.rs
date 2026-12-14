@@ -6,8 +6,7 @@
 //! - direct (controller-less) mode: [`EmbeddedTableIdCatalog`], the same allocation rule over the
 //!   local table catalog, whose durable watermark is advanced atomically with every table create.
 //!
-//! No other component mints a [`TableId`]; the architecture guard `table_id_guards.rs` fails on
-//! any new allocation path.
+//! No other component mints a [`TableId`].
 
 use super::{
     EnsurePlatformTableSpec, PlatformTableIdRecord, TableId, TableIdCatalog, TableName,

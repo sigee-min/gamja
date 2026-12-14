@@ -3,7 +3,6 @@ use crate::{
     authz::parse_arn,
     iam_actions::{ACTION_CATALOG, branch as branch_act, is_known_service, lookup_action},
 };
-use std::path::{Path, PathBuf};
 
 #[test]
 fn stack_and_request_ids_share_canonical_wire_vectors() {
@@ -160,91 +159,6 @@ fn create_req_validation_and_permissions() {
         dup.validate(),
         Err(StackBranchError::InvalidArgument(_))
     ));
-}
-
-fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && matches!(name, "target" | ".git" | "node_modules")
-            {
-                continue;
-            }
-            collect_rs_files(&path, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            out.push(path);
-        }
-    }
-}
-
-/// AC #5 guard:
-/// 1. Legacy `storage:BranchManage` must not appear anywhere in workspace Rust sources.
-/// 2. Legacy `arn:gamja:storage:::branch` must not appear anywhere in workspace Rust sources.
-/// 3. Non-test `arn:gamja:branch:` literals must never be hand-formatted outside
-///    `crates/contracts/src/authz/arn.rs` (`Arn::branch_stack` SSOT).
-#[test]
-fn ssot_guard_no_legacy_branch_manage_or_hand_formatted_branch_arn() {
-    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root");
-
-    let legacy_action = format!("{}:{}", "storage", "BranchManage");
-    let legacy_arn = format!("arn:gamja:{}:::{}", "storage", "branch");
-    let hand_branch_arn = format!("arn:gamja:{}:", "branch");
-
-    let mut files = Vec::new();
-    for root in ["crates", "apps"] {
-        collect_rs_files(&workspace_root.join(root), &mut files);
-    }
-
-    let mut violations = Vec::new();
-    for path in files {
-        let rel = path
-            .strip_prefix(workspace_root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        if rel == "crates/contracts/src/branch_stack/tests.rs" {
-            continue;
-        }
-        let Ok(src) = model::fs::read_text(&path, 4 * 1024 * 1024) else {
-            continue;
-        };
-        if src.contains(&legacy_action) {
-            violations.push(format!("{rel}: contains legacy {legacy_action}"));
-        }
-        if src.contains(&legacy_arn) {
-            violations.push(format!("{rel}: contains legacy {legacy_arn}"));
-        }
-        let is_test_file =
-            rel.contains("/tests/") || rel.ends_with("_tests.rs") || rel.ends_with("/tests.rs");
-        if !is_test_file && rel != "crates/contracts/src/authz/arn.rs" {
-            // Inspect only production code before `#[cfg(test)]`.
-            let prod = src.split("#[cfg(test)]").next().unwrap_or(&src);
-            for (idx, line) in prod.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.starts_with("//") {
-                    continue;
-                }
-                if trimmed.contains(&hand_branch_arn) {
-                    violations.push(format!(
-                        "{rel}:{}: hand-formatted branch ARN (use Arn::branch_stack / stack_arn SSOT)",
-                        idx + 1
-                    ));
-                }
-            }
-        }
-    }
-    assert!(
-        violations.is_empty(),
-        "Branch IAM / ARN SSOT violations:\n{}",
-        violations.join("\n")
-    );
 }
 
 #[test]

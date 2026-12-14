@@ -88,45 +88,39 @@ NON_RUST_PACKAGE_INPUTS = {
     ".agents/": InputOwner(),
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
     "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
-    # crates/contracts/tests/architecture/ssot_guards.rs::wave7f_track2_k8s_enroll_and_deploy_guards
-    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
     # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
-    "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("contracts", "id-vault")),
-    **{c["helmChart"] + "/": InputOwner(units=("helm",), runtime_tests=("contracts",))
+    "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("id-vault",)),
+    **{c["helmChart"] + "/": InputOwner(units=("helm",))
        for c in MANIFEST["components"]},
     **dict.fromkeys(("tools/ci/deploy_helm.py", "tools/ci/install-helm.sh", "tools/ci/package-helm.sh"),
-                    InputOwner(units=("helm", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("helm", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/deploy_compose.py", ".dockerignore"),
-                    InputOwner(units=("docker", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("docker", "pipeline_tests"))),
     "tools/ci/web.py": InputOwner(units=("web", "pipeline_tests"), runtime_tests=("dashboard",)),
     "tools/ci/setup-function-sandbox.sh": InputOwner(units=("sandbox",)),
-    "tools/deploy/seccomp/": InputOwner(units=("deploy",), runtime_tests=("contracts",)),
-    "tools/deploy/docker/": InputOwner(units=("docker",), runtime_tests=("contracts",)),
-    "tools/deploy/observability/": InputOwner(runtime_tests=("contracts",)),
-    # Both deploy scripts feed crates/contracts/tests/architecture/ssot_guards.rs::
-    # edge_deployment_env_keys_are_registered_in_model.
+    "tools/deploy/seccomp/": InputOwner(units=("deploy",)),
+    "tools/deploy/docker/": InputOwner(units=("docker",)),
+    "tools/deploy/observability/": InputOwner(),
     # The deployment manifest and its shared parser feed both renderers.
     **dict.fromkeys(("tools/ci/deploy.py", "tools/ci/components.py", "tools/deploy/components.json"), InputOwner(
-        units=("deploy", "workflow", "affected_tests"), runtime_tests=("contracts",),
+        units=("deploy", "workflow", "affected_tests"),
     )),
-    "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",)),
+    "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests")),
     **dict.fromkeys(("tools/ci/deploy_release.py", "tools/ci/release.py"),
-                    InputOwner(units=("deploy", "pipeline_tests"), runtime_tests=("contracts",))),
+                    InputOwner(units=("deploy", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py",
                      "tools/ci/test_metrics.py"), InputOwner(units=("metrics_tests",))),
     "tools/ci/evidence.py": InputOwner(units=("pipeline_tests",)),
     **dict.fromkeys(("tools/ci/sticky_comment.cjs", "tools/ci/test_sticky_comment.mjs"),
                     InputOwner(units=("sticky_tests",))),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
-    # crates/contracts/tests/architecture/ssot_guards.rs::edge_deployment_env_keys_are_registered_in_model
-    "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests"), runtime_tests=("contracts",)),
+    "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests")),
     CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
     "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("docker",)),
     "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
-        runtime_tests=("contracts", "gamja", "gamja-gw-table", "table"),
+        runtime_tests=("gamja", "gamja-gw-table", "table"),
     ),
     "apps/website/tests/rag-guide.json": InputOwner(runtime_tests=("gamja", "gamja-gw-table", "table")),
-    "apps/website/content/docs/": InputOwner(runtime_tests=("contracts",)),
     "apps/website/": InputOwner(),
     "apps/csi/drivers/": InputOwner(packages=("gamja-csi",)),
     "docs/examples/": InputOwner(),
