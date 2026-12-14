@@ -54,8 +54,55 @@ pub(crate) fn throttle(retry: u64) -> auth::webdav::Reply {
 // request's permit where it calls its authenticated DAV service port.
 pub(crate) struct CredentialDav(pub Arc<webdav::Gateway>);
 pub(crate) struct CredentialAdmission {
-    pub pre: gateway_kit::PreAuthPermit,
-    pub authority: Arc<auth::Authority>,
+    pre: gateway_kit::PreAuthPermit,
+    plane: PlaneClass,
+    live: Option<(Arc<auth::Authority>, u64)>,
+}
+
+impl CredentialAdmission {
+    pub(crate) async fn begin(
+        method: &str,
+        pre: gateway_kit::PreAuthPermit,
+        authority: &Arc<auth::Authority>,
+    ) -> model::Result<Self> {
+        let plane = class(method);
+        let live = if plane == PlaneClass::Control && !matches!(method, "OPTIONS" | "PROPFIND") {
+            // Apply changes that predate credential verification. The cluster
+            // epoch also advances for unrelated principals and static keys.
+            let auth = authority.clone();
+            let epoch = authority
+                .run_authz_blocking(move || {
+                    auth.sync_revocation_epoch()?;
+                    Ok(auth.local_revocation_epoch())
+                })
+                .await?;
+            Some((authority.clone(), epoch))
+        } else {
+            None
+        };
+        Ok(Self { pre, plane, live })
+    }
+
+    pub(crate) async fn verify(&self, owner: &str) -> model::Result<()> {
+        let Some((authority, epoch)) = &self.live else {
+            return Ok(());
+        };
+        let epoch = *epoch;
+        let auth = authority.clone();
+        let owner = owner.to_owned();
+        authority
+            .run_authz_blocking(move || {
+                // A background sync may already have applied an intervening change.
+                if auth.sync_revocation_epoch()? || auth.local_revocation_epoch() != epoch {
+                    return Err(model::Error::Unauthorized);
+                }
+                if auth.check_quarantine_live(&[&owner], model::time::now_secs())? {
+                    return Err(contracts::QuarantineSet::denied_error());
+                }
+                Ok(())
+            })
+            .await
+    }
 }
 
 use auth::webdav::{Context, Service, Work};
@@ -70,26 +117,8 @@ impl Service for CredentialDav {
                 .remove::<Arc<CredentialAdmission>>()
                 .ok_or(model::Error::Unauthorized)?;
             let admission = Arc::try_unwrap(admission).map_err(|_| model::Error::Unauthorized)?;
-            let pre = admission.pre;
-            let method = request.method().as_str();
-            let plane = class(method);
-            if plane == PlaneClass::Control && !matches!(method, "OPTIONS" | "PROPFIND") {
-                let authority = admission.authority.clone();
-                let owner = context.owner.clone();
-                admission
-                    .authority
-                    .run_authz_blocking(move || {
-                        if authority.sync_revocation_epoch()?
-                            || authority
-                                .check_quarantine_live(&[&owner], model::time::now_secs())?
-                        {
-                            return Err(contracts::QuarantineSet::denied_error());
-                        }
-                        Ok(())
-                    })
-                    .await?;
-            }
-            let permit = match pre.handoff(plane) {
+            admission.verify(&context.owner).await?;
+            let permit = match admission.pre.handoff(admission.plane) {
                 Ok(permit) => permit,
                 Err(err) => return Ok(throttle(err.retry_after_secs)),
             };
