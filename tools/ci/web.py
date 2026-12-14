@@ -1,12 +1,22 @@
 """Bound dashboard build and web verification by the shared plan."""
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from ci_policy import UI_DIST_DIRS
 from planning import validate
 from runner import JobRunner, run_parallel
+
+
+STAMP_DIST = """
+    cd crates/dashboard
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    rustc --edition=2024 build.rs -o "$tmp/console-assets"
+    "$tmp/console-assets" "$0" >/dev/null
+"""
 
 
 def check_dist(*, probe=False):
@@ -17,6 +27,9 @@ def check_dist(*, probe=False):
     ]
     if probe:
         ready = os.environ.get("CACHE_HIT") == "true" and not missing
+        # The immutable UI cache key hashes the entire frontend tree.
+        if ready and any(not (Path(d) / ".gamja-inputs").exists() for d in UI_DIST_DIRS):
+            subprocess.run(["bash", "-ec", STAMP_DIST, "--stamp-restored"], check=True)
         print(f"ready={str(ready).lower()}")
     elif missing:
         print("Missing or empty dashboard assets:", *missing, file=sys.stderr)
@@ -38,7 +51,10 @@ def execute(plan, mode):
         return 1
 
     def build():
-        return runner.phase("web-build", [*npm, "run", "build:verify"])
+        # Keep verification and stamp publication in the same phase budget.
+        return runner.phase("web-build", [
+            "bash", "-ec", '"$@"\n' + STAMP_DIST, "--stamp-dist", *npm, "run", "build:verify",
+        ])
 
     if mode == "build":
         return build() or check_dist()

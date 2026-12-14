@@ -54,30 +54,44 @@ fn stamp(path: &str, key: &str) {
         .unwrap_or_else(|err| panic!("cannot write {path}: {err}"));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Cargo,
+    Ensure,
+    Verified,
+    Restored,
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_USER_UI");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ADMIN_UI");
 
-    let standalone = env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--ensure-dist");
-    let user = standalone || env::var_os("CARGO_FEATURE_USER_UI").is_some();
-    let admin = standalone || env::var_os("CARGO_FEATURE_ADMIN_UI").is_some();
+    let mode = match env::args().nth(1).as_deref() {
+        Some("--ensure-dist") => Mode::Ensure,
+        Some("--stamp-dist") => Mode::Verified,
+        Some("--stamp-restored") => Mode::Restored,
+        _ => Mode::Cargo,
+    };
+    let user = mode != Mode::Cargo || env::var_os("CARGO_FEATURE_USER_UI").is_some();
+    let admin = mode != Mode::Cargo || env::var_os("CARGO_FEATURE_ADMIN_UI").is_some();
     if !user && !admin {
         return;
     }
     let mut shared = DefaultHasher::new();
     let dependencies = inputs(&mut shared, &["package.json", "package-lock.json"]);
+    if mode == Mode::Verified {
+        stamp("web/node_modules/.gamja-inputs", &dependencies);
+    }
     inputs(&mut shared, &["src", "tsconfig.json", "vite.config.ts"]);
     for (target, enabled) in [("user", user), ("admin", admin)] {
         if enabled {
             let key = inputs(&mut shared.clone(), &[&format!("{target}.html")]);
-            ensure_bundle(target, standalone, &dependencies, &key);
+            ensure_bundle(target, mode, &dependencies, &key);
         }
     }
 }
 
-fn ensure_bundle(target: &str, standalone: bool, dependencies: &str, key: &str) {
+fn ensure_bundle(target: &str, mode: Mode, dependencies: &str, key: &str) {
     let dist_dir = &format!("ui/dist-{target}");
     let npm_script = &format!("build:{target}");
     let assets_dir_rel = format!("{dist_dir}/assets");
@@ -87,8 +101,15 @@ fn ensure_bundle(target: &str, standalone: bool, dependencies: &str, key: &str) 
         format!("{dist_dir}/assets/console.css"),
     ];
 
-    // Watching Vite outputs here dirties the next Cargo invocation because
-    // they are created after the build script starts. include_bytes! tracks them.
+    // Include split chunks in the fingerprint so deleting a lazy-loaded
+    // asset invalidates an otherwise complete bundle.
+    let bundle_key = || {
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        fingerprint(Path::new(&assets_dir_rel), &mut hash)
+            .unwrap_or_else(|err| panic!("cannot inspect {assets_dir_rel}: {err}"));
+        format!("{:016x}", hash.finish())
+    };
     let bundle = format!("{dist_dir}/.gamja-inputs");
     let complete = || {
         required_files
@@ -97,14 +118,19 @@ fn ensure_bundle(target: &str, standalone: bool, dependencies: &str, key: &str) 
     };
     // The Console Dockerfiles copy only Cargo files, apps and crates into
     // the Rust stage. Its Vite stage is already keyed by COPY of the web tree.
-    let prebuilt = !standalone
+    let prebuilt = mode == Mode::Cargo
         && !Path::new(&bundle).exists()
         && Path::new("../../Cargo.toml").is_file()
         && !Path::new("../../tools").exists();
+    // Only an exact CI cache hit may initialize a legacy unstamped dist.
+    // Never bless a mismatched stamp or claim node_modules was restored.
+    if mode == Mode::Restored && Path::new(&bundle).exists() {
+        return;
+    }
     let ready = complete();
-    if ready && prebuilt {
-        stamp(&bundle, key);
-    } else if !ready || !matches_stamp(&bundle, key) {
+    let verified = matches!(mode, Mode::Verified | Mode::Restored) || (ready && prebuilt);
+    let rebuild = !verified && (!ready || !matches_stamp(&bundle, &bundle_key()));
+    if rebuild {
         let install = "web/node_modules/.gamja-inputs";
         if !matches_stamp(install, dependencies) {
             run_npm(
@@ -121,21 +147,49 @@ fn ensure_bundle(target: &str, standalone: bool, dependencies: &str, key: &str) 
             stamp(install, dependencies);
         }
         run_npm(dist_dir, &["--prefix", "web", "run", npm_script]);
+    }
+    if verified || rebuild {
         assert!(complete(), "missing Console assets after {npm_script}");
-        stamp(&bundle, key);
+        stamp(&bundle, &bundle_key());
     }
 
-    if !standalone {
+    if mode == Mode::Cargo {
+        watch_output(&bundle, verified || rebuild);
+        watch_output(&required_files[0], rebuild);
         generate_dist_assets(
             dist_dir,
             &assets_dir_rel,
             &format!("get_{target}_dist_asset"),
             &format!("{target}_dist_assets.rs"),
+            rebuild,
         );
     }
 }
 
-fn generate_dist_assets(dist_dir: &str, assets_dir_rel: &str, fn_name: &str, out_file: &str) {
+// Cargo compares watched paths with the start of this invocation. Give
+// files created by this run a known pre-invocation timestamp so the next
+// check is fresh. Never touch restored assets or frontend inputs.
+fn watch_output(path: &str, generated: bool) {
+    if generated {
+        let baseline = fs::metadata("build.rs")
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|err| panic!("cannot read build script timestamp: {err}"));
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(baseline))
+            .unwrap_or_else(|err| panic!("cannot normalize {path}: {err}"));
+    }
+    println!("cargo:rerun-if-changed={path}");
+}
+
+fn generate_dist_assets(
+    dist_dir: &str,
+    assets_dir_rel: &str,
+    fn_name: &str,
+    out_file: &str,
+    rebuild: bool,
+) {
     let assets_dir = Path::new(assets_dir_rel);
     let mut files = Vec::new();
     let entries = fs::read_dir(assets_dir)
@@ -162,6 +216,7 @@ fn generate_dist_assets(dist_dir: &str, assets_dir_rel: &str, fn_name: &str, out
     );
     let manifest_prefix = format!("/{dist_dir}/assets/");
     for name in &files {
+        watch_output(&format!("{assets_dir_rel}/{name}"), rebuild);
         let content_type = if name.ends_with(".js") {
             "text/javascript; charset=utf-8"
         } else {
