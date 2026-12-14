@@ -27,24 +27,17 @@ mod import;
 pub(super) use import::{Phase, Transition};
 use std::num::NonZeroU64;
 
-pub(super) struct SplitKeepRange<'a> {
-    pub start: &'a [u8],
-    pub end: Option<&'a [u8]>,
-}
-
-/// Authorize both the snapshot scan and the transaction against the same request.
-/// Only an exact retry of a retired operation may skip the purge.
-pub(super) fn check_split_purge_fence<'a>(
-    fence: &'a SplitFenceState,
-    req: &'a SplitPurgeReq,
-) -> Result<Option<SplitKeepRange<'a>>> {
-    validate_split_range(&req.keep_start_pk, req.keep_end_pk.as_deref())?;
+/// True for an active owner, false only for an exact retired retry.
+pub(super) fn check_split_purge_fence(
+    fence: &SplitFenceState,
+    req: &SplitPurgeReq,
+) -> Result<bool> {
     if req.op_id == 0 {
-        return Ok(Some(SplitKeepRange {
-            start: &req.keep_start_pk,
-            end: req.keep_end_pk.as_deref(),
-        }));
+        return Err(Error::InvalidArgument(
+            "split purge requires a nonzero op_id".into(),
+        ));
     }
+    validate_split_range(&req.keep_start_pk, req.keep_end_pk.as_deref())?;
     let active = fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark;
     let retired = fence.owner_token == 0 && fence.retired_op_watermark == req.op_id;
     if active || retired {
@@ -53,10 +46,7 @@ pub(super) fn check_split_purge_fence<'a>(
                 "split purge keep range differs from fence".into(),
             ));
         }
-        return Ok(active.then_some(SplitKeepRange {
-            start: &fence.start_pk,
-            end: fence.end_pk.as_deref(),
-        }));
+        return Ok(active);
     }
     let actual = if fence.owner_token != 0 {
         fence.owner_token
@@ -211,7 +201,7 @@ pub(super) fn apply_split_seal_transition(
 /// Only a fully checked page can supply the sorted keys and bounds for reconciliation.
 pub(super) struct SplitReconcileWindow<'a> {
     pub(super) page: &'a DecodedSplitSnapshot,
-    op: Option<NonZeroU64>,
+    op: NonZeroU64,
     range_start: Vec<u8>,
     range_end: Option<Vec<u8>>,
     live_row_keys: Vec<Vec<u8>>,
@@ -220,7 +210,7 @@ pub(super) struct SplitReconcileWindow<'a> {
 impl<'a> SplitReconcileWindow<'a> {
     pub(super) fn validate(
         page: &'a mut DecodedSplitSnapshot,
-        op: Option<NonZeroU64>,
+        op: NonZeroU64,
     ) -> Result<(Self, Vec<SplitSnapshotRow>)> {
         let table_id = page.schema.id;
         let schema = &page.schema.key_schema;

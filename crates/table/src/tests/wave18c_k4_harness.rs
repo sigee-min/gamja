@@ -2,7 +2,7 @@
 //! - Reusable `K4TableCluster` (`DEFAULT_TEST_SHARD_COUNT = 4`)
 //! - Primary -> Follower replication, Follower write-fencing, and restart/failover parity
 //! - Delete, TTL expiry (`TtlReaper`), 2PC (`Prepare`/`Abort`/`Commit`), partition split
-//!   (`export_range_snapshot_page` / `import_range_snapshot` / `seal_split_range` / `purge_fenced_out_split_range`),
+//!   (`export_range_snapshot_page` / `import_range_snapshot_for_op` / `seal_split_range` / `purge_fenced_out_split_range`),
 //!   and `delete_table` with `assert_zero_residual_storage` (`0` KV keys + `0` `CasIndex` live bytes/extents).
 
 use crate::{
@@ -187,19 +187,63 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
         4 * 1024 * 1024,
     )?;
     assert!(next.is_none());
-    let imported = cluster.primary_engines[1].import_range_snapshot(&page)?;
-    assert!(imported > 0);
-    cluster.primary_engines[0].seal_split_range(&contracts::table::SplitSealReq::unconditional(
-        split_tid,
-        vec![],
-        Some(split_med.clone()),
-    ))?;
-    let purged = cluster.primary_engines[0].purge_fenced_out_split_range_all(
-        split_tid,
-        &[],
-        Some(&split_med),
+    let target = &cluster.primary_engines[1];
+    assert_eq!(target.import_range_snapshot_for_op(&page, 41)?, 2);
+    // Lose the warm-copy reply, restart and promote the replicated images.
+    cluster.restart();
+    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+    cluster.restart();
+    let target = &cluster.primary_engines[1];
+    let generations = || -> Result<_> {
+        Ok((
+            cluster.primary_stores[1].generation()?,
+            cluster.follower_stores[1].generation()?,
+        ))
+    };
+    let before = generations()?;
+    assert_eq!(target.import_range_snapshot_for_op(&page, 41)?, 2);
+    assert_eq!(generations()?, before);
+    let src = &cluster.primary_engines[0];
+    let deleted = tkey("sp-03", Some(4));
+    let keep = tkey("sp-02", Some(3));
+    assert!(get(target, split_tid, deleted.clone(), true)?.is_some());
+    del(src, split_tid, deleted.clone())?;
+    src.seal_split_range(
+        &SplitSealReq::conditional(split_tid, vec![], Some(split_med.clone()), 0, 41)
+            .with_op_id(41),
     )?;
-    assert_eq!(purged, imported as u64);
+    let (catch_up, next) =
+        src.export_range_snapshot_page(split_tid, &split_med, None, None, 4 * 1024 * 1024)?;
+    assert!(next.is_none());
+    assert_eq!(target.import_range_snapshot_for_op(&catch_up, 41)?, 1);
+    let after = generations()?;
+    assert!(matches!(
+        target.import_range_snapshot_for_op(&page, 41),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(generations()?, after);
+    for engine in [target, &cluster.follower_engines[1]] {
+        assert_eq!(engine.table_metrics(split_tid)?.item_count, 1);
+        assert!(get(engine, split_tid, deleted.clone(), true)?.is_none());
+        assert!(get(engine, split_tid, keep.clone(), true)?.is_some());
+    }
+    target.seal_split_range(&SplitSealReq::target_seal(
+        split_tid,
+        split_med.clone(),
+        None,
+        41,
+    ))?;
+    let cleanup = src.purge_fenced_out_split_range(&SplitPurgeReq {
+        table_id: split_tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(split_med),
+        after_row_key: None,
+        op_id: 41,
+    })?;
+    assert_eq!(
+        (cleanup.purged, cleanup.complete, cleanup.next_cursor),
+        (1, true, None)
+    );
 
     // 4. Drop both tables across all 4 shards, seal & compact SlabFabric, and prove EXACT ZERO RESIDUAL.
     for s in 0..DEFAULT_TEST_SHARD_COUNT {
@@ -227,7 +271,7 @@ fn assert_rejected_purges(cluster: &K4TableCluster, req: &SplitPurgeReq) -> Resu
         for (start, stop, op_id) in [
             (vec![], Some(vec![]), req.op_id),
             (end.clone(), Some(mid.clone()), req.op_id),
-            (vec![], Some(vec![]), 0),
+            (vec![], Some(end.clone()), 0),
         ] {
             assert!(matches!(
                 engine.purge_fenced_out_split_range(&SplitPurgeReq {
@@ -267,6 +311,10 @@ fn assert_rejected_purges(cluster: &K4TableCluster, req: &SplitPurgeReq) -> Resu
 #[test]
 fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
     let mut cluster = K4TableCluster::new("guarded-purge")?;
+    assert!(cluster.shard_count() >= 4);
+    let page_rows =
+        crate::engine::split_reconcile::purge_page_rows(cluster.primary_stores[0].limits());
+    let mut cursors = Vec::new();
     let tid = TableId(18_903);
     let schema = full_schema(tid, "guarded-purge", QuantizationKind::Float32, 4, 4);
     let req = SplitPurgeReq {
@@ -286,6 +334,31 @@ fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
             );
             put(engine, tid, item)?;
         }
+        for sk in 2..=page_rows as i64 + 1 {
+            put(
+                engine,
+                tid,
+                make_item("c", sk, sk, "split", "payload", None, None),
+            )?;
+        }
+        let before = (
+            cluster.primary_stores[s].generation()?,
+            cluster.follower_stores[s].generation()?,
+        );
+        assert!(matches!(
+            engine.purge_fenced_out_split_range(&SplitPurgeReq {
+                op_id: 0,
+                ..req.clone()
+            }),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert_eq!(
+            before,
+            (
+                cluster.primary_stores[s].generation()?,
+                cluster.follower_stores[s].generation()?
+            )
+        );
         engine.seal_split_range(
             &SplitSealReq::conditional(tid, vec![], req.keep_end_pk.clone(), 0, req.op_id)
                 .with_op_id(req.op_id),
@@ -302,15 +375,47 @@ fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
     assert!(slab_live_extent_count(&cluster.slab) > 0);
     assert_rejected_purges(&cluster, &req)?;
 
+    for engine in &cluster.primary_engines {
+        let first = engine.purge_fenced_out_split_range(&req)?;
+        assert!(!first.complete && first.purged > 0);
+        cursors.push((first.next_cursor.expect("incomplete purge"), first.purged));
+    }
+    cluster.restart();
+    assert_rejected_purges(&cluster, &req)?;
     // Promote the persisted follower images and replicate back to the former primaries.
     std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
     cluster.restart();
     assert_rejected_purges(&cluster, &req)?;
     for (s, engine) in cluster.primary_engines.iter().enumerate() {
-        assert_eq!(engine.table_metrics(tid)?.item_count, 3);
-        let page = engine.purge_fenced_out_split_range(&req)?;
-        assert_eq!(page.purged, 1);
-        assert!(page.complete);
+        let (cursor, mut purged) = cursors[s].clone();
+        assert_eq!(
+            engine.table_metrics(tid)?.item_count,
+            page_rows as u64 + 3 - purged
+        );
+        let mut resume = SplitPurgeReq {
+            after_row_key: Some(cursor),
+            ..req.clone()
+        };
+        loop {
+            let page = engine.purge_fenced_out_split_range(&resume)?;
+            purged += page.purged;
+            if page.complete {
+                assert!(page.next_cursor.is_none());
+                break;
+            }
+            assert!(page.next_cursor > resume.after_row_key);
+            resume.after_row_key = page.next_cursor;
+        }
+        assert_eq!(purged, page_rows as u64 + 1);
+        for store in [&cluster.primary_stores[s], &cluster.follower_stores[s]] {
+            let snap = store.snapshot()?;
+            for sk in 1..=page_rows as i64 + 1 {
+                assert!(
+                    snap.get(&crate::keys::row_key(tid, &tkey("c", Some(sk)))?)?
+                        .is_none()
+                );
+            }
+        }
         assert_eq!(
             cluster.follower_engines[s].table_metrics(tid)?.item_count,
             2

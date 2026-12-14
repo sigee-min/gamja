@@ -223,11 +223,11 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
         if s < 3 {
             let mut committed = None;
             let outcome = primary.import_routed_snapshot(header()?, 1, || {
-                match s {
-                    0 => primary.import_range_snapshot(&seed)?,
-                    1 => primary.import_range_snapshot_for_op(&seed, 1)?,
-                    _ => primary.import_range_snapshot_for_op(&seed, 2)?,
-                };
+                if s == 0 {
+                    primary.create_table(&base)?;
+                } else {
+                    assert_eq!(primary.import_range_snapshot_for_op(&seed, s as u64)?, 1);
+                }
                 committed = Some(generations()?);
                 Ok(())
             });

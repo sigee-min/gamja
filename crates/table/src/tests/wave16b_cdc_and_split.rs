@@ -713,7 +713,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     assert!(next.is_none());
 
     let dst_puts_before = dst_spy.put_calls();
-    let imported = dst.import_range_snapshot(&page)?;
+    let imported = dst.import_range_snapshot_for_op(&page, 23)?;
     assert_eq!(imported, 3);
 
     // Primary rows must be pinned zero-copy (exact refcount == 1 per imported row, ZERO re-upload!).
@@ -757,7 +757,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     assert_eq!(vres.hits.len(), 3);
 
     // Idempotent re-import of the exact same snapshot page must keep exact refcount == 1 (NOT 2)!
-    assert_eq!(dst.import_range_snapshot(&page)?, 3);
+    assert_eq!(dst.import_range_snapshot_for_op(&page, 23)?, 3);
     for ptr in &upper_ptrs {
         assert_eq!(
             dst_spy.refcount(ptr),
@@ -799,7 +799,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     let table_prefix = keys::table_prefix(tid)?;
     let keys_before = count_prefix(&dst2.store().snapshot()?, &table_prefix)?;
     fail_bridge.fail_commits.store(true, Ordering::SeqCst);
-    let err = dst2.import_range_snapshot(&page).unwrap_err();
+    let err = dst2.import_range_snapshot_for_op(&page, 23).unwrap_err();
     assert!(
         matches!(&err, Error::Io(e) if e.to_string() == "injected split import KV commit failure"),
         "unexpected import error: {err:?}"
@@ -821,14 +821,20 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     );
 
     // Seal + purge on `src`: source releases all 3 upper-half row pins immediately!
-    src.seal_split_range(&contracts::table::SplitSealReq::unconditional(
-        tid,
-        vec![],
-        Some(split_med.clone()),
-    ))?;
+    src.seal_split_range(
+        &contracts::table::SplitSealReq::conditional(tid, vec![], Some(split_med.clone()), 0, 23)
+            .with_op_id(23),
+    )?;
+    let page = src.purge_fenced_out_split_range(&contracts::table::SplitPurgeReq {
+        table_id: tid,
+        keep_start_pk: vec![],
+        keep_end_pk: Some(split_med),
+        after_row_key: None,
+        op_id: 23,
+    })?;
     assert_eq!(
-        src.purge_fenced_out_split_range_all(tid, &[], Some(&split_med))?,
-        3
+        (page.purged, page.complete, page.next_cursor),
+        (3, true, None)
     );
     for ptr in &upper_ptrs {
         assert_eq!(src_spy.refcount(ptr), 0);
@@ -1168,7 +1174,7 @@ fn wave16b_split_import_advances_older_target_schema_and_rejects_stale_snapshot(
     // Importing the v1 snapshot onto v0 target must advance target to v1 (enabled).
     assert_eq!(dst.get_table_schema(tid)?.schema_version, 0);
     assert!(!dst.get_table_schema(tid)?.stream_enabled());
-    assert_eq!(dst.import_range_snapshot(&enabled_page)?, 1);
+    assert_eq!(dst.import_range_snapshot_for_op(&enabled_page, 24)?, 1);
     let dst_schema = dst.get_table_schema(tid)?;
     assert_eq!(dst_schema.schema_version, 1);
     assert!(dst_schema.stream_enabled());
@@ -1188,7 +1194,9 @@ fn wave16b_split_import_advances_older_target_schema_and_rejects_stale_snapshot(
     );
 
     // Importing a stale v0 snapshot onto v1 target must fail closed with ImportSchemaMismatch.
-    let err = dst.import_range_snapshot(&stale_page).unwrap_err();
+    let err = dst
+        .import_range_snapshot_for_op(&stale_page, 25)
+        .unwrap_err();
     assert!(
         matches!(err, Error::Conflict(_)),
         "expected ImportSchemaMismatch conflict, got {err:?}"

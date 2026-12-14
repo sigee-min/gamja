@@ -948,16 +948,36 @@ mod distributed_branch {
             // shard zero is completely outside the split source.
             let old = &routes.engines[count - 2];
             let new = &routes.engines[count - 1];
-            new.import_range_snapshot(&old.export_range_snapshot(TID, boundary, None)?)?;
-            old.seal_split_range(&contracts::table::SplitSealReq::unconditional(
-                TID,
-                routes.dir.partitions[count - 2].start_key.clone(),
-                Some(boundary.clone()),
-            ))?;
-            new.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+            let start = routes.dir.partitions[count - 2].start_key.clone();
+            old.seal_split_range(
+                &contracts::table::SplitSealReq::conditional(
+                    TID,
+                    start.clone(),
+                    Some(boundary.clone()),
+                    0,
+                    op,
+                )
+                .with_op_id(op),
+            )?;
+            assert_eq!(
+                new.import_range_snapshot_for_op(
+                    &old.export_range_snapshot(TID, boundary, None)?,
+                    op
+                )?,
+                0
+            );
+            new.seal_split_range(&contracts::table::SplitSealReq::target_seal(
                 TID,
                 boundary.clone(),
                 None,
+                op,
+            ))?;
+            old.seal_split_range(&contracts::table::SplitSealReq::source_release(
+                TID,
+                start,
+                Some(boundary.clone()),
+                op,
+                op,
             ))?;
             routes
                 .dir

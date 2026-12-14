@@ -114,7 +114,13 @@ fn projections(store: &volume::Store, id: TableId) -> Result<Vec<(Vec<u8>, Vec<u
 
 const INLINE_SHARD: usize = 2;
 
-fn import_pages(cluster: &K4TableCluster, inline: &[u8], pinned: &[u8]) -> Result<()> {
+fn import_pages(
+    cluster: &K4TableCluster,
+    inline: &[u8],
+    pinned: &[u8],
+    op: u64,
+    replay: bool,
+) -> Result<()> {
     for shard in 1..cluster.shard_count() {
         let page = if shard == INLINE_SHARD {
             inline
@@ -122,7 +128,7 @@ fn import_pages(cluster: &K4TableCluster, inline: &[u8], pinned: &[u8]) -> Resul
             pinned
         };
         assert!(matches!(
-            cluster.follower_engines[shard].import_range_snapshot(page),
+            cluster.follower_engines[shard].import_range_snapshot_for_op(page, op),
             Err(Error::Conflict(_))
         ));
         let approval = Arc::new(Approval {
@@ -140,8 +146,8 @@ fn import_pages(cluster: &K4TableCluster, inline: &[u8], pinned: &[u8]) -> Resul
             cluster.slab.clone(),
             cluster.primary_engines[shard].branch_frame_format.clone(),
         );
-        assert_eq!(engine.import_range_snapshot(page)?, 1);
-        assert!(approval.acknowledged.load(Ordering::SeqCst));
+        assert_eq!(engine.import_range_snapshot_for_op(page, op)?, 1);
+        assert_eq!(approval.acknowledged.load(Ordering::SeqCst), !replay);
     }
     Ok(())
 }
@@ -174,7 +180,7 @@ fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<(
         for target in cluster.primary_engines.iter().skip(1) {
             target.create_table(&parsed.schema)?;
         }
-        import_pages(&cluster, &inline, &pinned)?;
+        import_pages(&cluster, &inline, &pinned, 71, false)?;
         let expected = projections(&cluster.primary_stores[INLINE_SHARD], id)?;
         assert_eq!(expected.is_empty(), case == 0, "case {case}");
         for pass in 0..3 {
@@ -182,8 +188,8 @@ fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<(
                 let keys = vec![vec![key.clone()]; cluster.shard_count()];
                 assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
             } else if pass == 2 {
-                // Replaying the page after recovery must replace the old pins and projections.
-                import_pages(&cluster, &inline, &pinned)?;
+                // Exact replay after recovery must preserve pins and projections without a commit.
+                import_pages(&cluster, &inline, &pinned, 71, true)?;
             }
             for stores in [&cluster.primary_stores, &cluster.follower_stores] {
                 // The ordinary put on shard 0 may emit CDC. Both import modes suppress it.
@@ -320,7 +326,11 @@ fn large_platform_split_replaces_reconciles_and_purges_after_promotion() -> Resu
             put(target, id, large_item("row", 99))?;
             put(target, id, large_item("stale", 98))?;
         }
-        import_pages(&cluster, &page, &page)?;
+        let op = u64::from(round) * 2;
+        import_pages(&cluster, &page, &page, op, false)?;
+        for target in cluster.primary_engines.iter().skip(1) {
+            target.seal_split_range(&SplitSealReq::target_seal(id, vec![], None, op))?;
+        }
         let keys = vec![vec![key.clone()]; cluster.shard_count()];
         assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
         std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
@@ -329,10 +339,29 @@ fn large_platform_split_replaces_reconciles_and_purges_after_promotion() -> Resu
             assert_eq!(get(engine, id, key.clone(), true)?.as_ref(), Some(&item));
             assert!(get(engine, id, tkey("stale", Some(1)), true)?.is_none());
             assert_eq!(engine.table_metrics(id)?.item_count, 1);
+            let end = Some(vec![0]);
+            let cleanup = op + 1;
+            engine.seal_split_range(
+                &SplitSealReq::conditional(id, vec![], end.clone(), 0, cleanup).with_op_id(cleanup),
+            )?;
+            let page = engine.purge_fenced_out_split_range(&SplitPurgeReq {
+                table_id: id,
+                keep_start_pk: vec![],
+                keep_end_pk: end,
+                after_row_key: None,
+                op_id: cleanup,
+            })?;
             assert_eq!(
-                engine.purge_fenced_out_split_range_all(id, &[0xff], None)?,
-                1
+                (page.purged, page.complete, page.next_cursor),
+                (1, true, None)
             );
+            engine.seal_split_range(&SplitSealReq::source_abort(
+                id,
+                vec![],
+                None,
+                cleanup,
+                cleanup,
+            ))?;
         }
         cluster.restart();
         for engine in cluster
@@ -448,7 +477,7 @@ fn invalid_pinned_pages_unwind_before_publication_across_promotion() -> Result<(
                 assert_eq!(engine.table_metrics(id)?.item_count, round);
                 assert!(get(engine, id, other.clone(), true)?.is_none());
             }
-            import_pages(&cluster, &valid, &valid)?;
+            import_pages(&cluster, &valid, &valid, 72, round != 0)?;
             let keys = vec![vec![key.clone()]; cluster.shard_count()];
             assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
             std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
