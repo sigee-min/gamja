@@ -38,6 +38,17 @@ const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
 /// Default page ceiling (`4 MiB`) for cursor-paginated partition split export (`SF-76`).
 pub const DEFAULT_SPLIT_PAGE_BYTES: usize = 4 * 1024 * 1024;
 
+/// The row owns the acquisition until the importing transaction adopts it.
+struct ScopedSlabPin(Box<Staging>);
+
+impl ScopedSlabPin {
+    fn pin_batch(engine: &TableEngine, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Self> {
+        let mut staged = Box::new(engine.slab_staging());
+        staged.pin_batch(ptrs)?;
+        Ok(Self(staged))
+    }
+}
+
 impl TableEngine {
     /// Samples distinct encoded partition keys across the entire `[start_pk, end_pk)` range via
     /// stride-doubling streaming quantile sampling (`<= 1,024` retained keys) and returns the
@@ -347,7 +358,7 @@ impl TableEngine {
         &self,
         schema: &TableSchema,
         row: SplitSnapshotRow,
-    ) -> Result<SplitSnapshotRow<Box<Staging>>> {
+    ) -> Result<SplitSnapshotRow<ScopedSlabPin>> {
         use SplitSnapshotRow::*;
         Ok(match row {
             InlineItem { key, item } => InlineItem { key, item },
@@ -356,8 +367,7 @@ impl TableEngine {
                 raw,
                 pin: ptrs,
             } => {
-                let mut pin = Box::new(self.slab_staging());
-                pin.pin_batch(&ptrs)?;
+                let pin = ScopedSlabPin::pin_batch(self, &ptrs)?;
                 let item = super::codec::decode_slab_item(
                     self.slab_port().as_ref(),
                     raw[0],
@@ -366,7 +376,7 @@ impl TableEngine {
                 )?;
                 PinnedSlabRaw {
                     key: verified_split_key(schema, &key, &item)?,
-                    raw: pin.rebind_import(raw, &ptrs)?,
+                    raw: pin.0.rebind_import(raw, &ptrs)?,
                     pin,
                 }
             }
@@ -377,7 +387,7 @@ impl TableEngine {
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,
-        row: SplitSnapshotRow<Box<Staging>>,
+        row: SplitSnapshotRow<ScopedSlabPin>,
         now_ms: u64,
     ) -> Result<()> {
         use SplitSnapshotRow::*;
@@ -434,7 +444,7 @@ impl TableEngine {
                         .saturating_add(new_bytes);
                     crate::engine::projection::save_counters_tx(tx, schema.id, &counters)?;
                 }
-                tx.adopt(*pin)
+                tx.adopt(*pin.0)
             }
         }
     }
