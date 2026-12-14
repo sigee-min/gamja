@@ -1179,3 +1179,74 @@ fn committed_hook_admission_survives_restart_without_local_development_settings(
     ));
     assert_eq!(leader.hook_registrations(), follower.hook_registrations());
 }
+
+#[test]
+fn rejected_progress_preserves_the_exact_admitted_prefix_across_restart() {
+    use ControllerCommand::{PinHookBatch as Pin, SetOutboxDispatchCursor as Advance};
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    register(&store, "orchard", "https://example.org/test");
+    let rec = record(&store);
+    record(&store);
+    commit_store_cmd(&store, &Pin { first: 1 });
+    let target = HookTarget {
+        seq: 1,
+        source: rec.event.source.clone(),
+        hook_id: "orchard".into(),
+        incarnation: store.hook_registrations().1[0].incarnation,
+    };
+    commit_store_cmd(
+        &store,
+        &ControllerCommand::CompleteHookTarget {
+            target: Box::new(target.clone()),
+            entry: None,
+        },
+    );
+    let pins = store.hook_dispatch_batch(0, 10).unwrap();
+    assert_eq!(pins.len(), 2);
+    let check = |store: &ControllerStore| {
+        assert_eq!(store.hook_dispatch_batch(0, 10).unwrap(), pins);
+        assert_eq!(store.outbox_dispatch_cursor(), 0);
+        assert!(store.hook_target_complete(&target));
+    };
+    for command in [
+        Pin { first: 2 },
+        Advance { seq: 3 },
+        Advance { seq: u64::MAX },
+    ] {
+        let b = store
+            .stage_leader_batch(AuthorityTerm(1), &command)
+            .unwrap();
+        assert!(matches!(
+            store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+            crate::store::ApplyOutcome::Rejected { .. }
+        ));
+        check(&store);
+    }
+    record(&store);
+    let b = store
+        .stage_leader_batch(AuthorityTerm(1), &Advance { seq: 3 })
+        .unwrap();
+    assert!(matches!(
+        store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+        crate::store::ApplyOutcome::Rejected { .. }
+    ));
+    drop(store);
+    let store = open(&dir);
+    check(&store);
+    for command in [
+        Pin { first: 1 },
+        Advance { seq: 1 },
+        Pin { first: 1 },
+        Advance { seq: 1 },
+    ] {
+        commit_store_cmd(&store, &command);
+    }
+    assert_eq!(store.hook_dispatch_batch(1, 10).unwrap(), pins[1..]);
+    commit_store_cmd(&store, &Advance { seq: 2 });
+    drop(store);
+    let store = open(&dir);
+    assert_eq!(store.outbox_dispatch_cursor(), 2);
+    assert!(!store.hook_record_pinned(2));
+    assert_eq!(store.hook_dispatch_batch(2, 10).unwrap()[0].seq, 3);
+}

@@ -25,21 +25,25 @@ pub(super) fn pin(
     first: u64,
     ctx: ApplyContext<'_>,
 ) -> ApplyResult {
-    let mut batch = tx.open_table(HOOK_BATCH.def())?;
-    if batch.get(first.to_be_bytes().as_slice())?.is_some() {
+    if first != 0 && first <= meta.outbox_dispatch_cursor {
         return unchanged(meta);
+    }
+    if let Some((start, _)) = ctx.hook_batch.borrow().first_key_value() {
+        return if *start == first {
+            unchanged(meta)
+        } else {
+            Err(ApplyRejection::conflict("outbox batch changed").into())
+        };
     }
     let oldest = meta
         .outbox_head_seq
         .saturating_sub(crate::store::MAX_OUTBOX_EVENTS as u64)
         .max(meta.outbox_dispatch_cursor)
         .saturating_add(1);
-    if first != oldest
-        || first > meta.outbox_head_seq
-        || batch.iter()?.next().transpose()?.is_some()
-    {
+    if first != oldest || first > meta.outbox_head_seq {
         return Err(ApplyRejection::conflict("outbox batch changed").into());
     }
+    let mut batch = tx.open_table(HOOK_BATCH.def())?;
     let outbox = tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
     let (result, mut delta) = unchanged(meta)?;
     for seq in (first..=meta.outbox_head_seq).take(OUTBOX_DISPATCH_BATCH_LIMIT) {
@@ -117,12 +121,38 @@ pub(super) fn complete(
     Ok((result, delta))
 }
 
-pub(super) fn advance(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, seq: u64) -> ApplyResult {
+pub(super) fn advance(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    seq: u64,
+    ctx: ApplyContext<'_>,
+) -> ApplyResult {
     if seq <= meta.outbox_dispatch_cursor {
         return unchanged(meta);
     }
-    for definition in [HOOK_BATCH.def(), HOOK_OUTCOMES.def()] {
-        let mut table = tx.open_table(definition)?;
+    // The first admitted sequence can follow a retention gap. Once pinned,
+    // every sequence up to the requested cursor must be present, even if
+    // newer outbox writes have since evicted the original payloads.
+    let mut pins = ctx.hook_batch.borrow_mut();
+    let Some((&start, _)) = pins.first_key_value() else {
+        return Err(ApplyRejection::conflict("no admitted hook batch").into());
+    };
+    if seq > meta.outbox_head_seq
+        || seq < start
+        || seq - start >= pins.len() as u64
+        || !(start..=seq).all(|key| pins.get(&key).is_some())
+    {
+        return Err(ApplyRejection::conflict("cursor outside admitted hook prefix").into());
+    }
+    {
+        let mut batch = tx.open_table(HOOK_BATCH.def())?;
+        for key in start..=seq {
+            batch.remove(key.to_be_bytes().as_slice())?;
+            pins.pop_first();
+        }
+    }
+    {
+        let mut table = tx.open_table(HOOK_OUTCOMES.def())?;
         // Remove only the ordered prefix that the new cursor makes unreachable.
         loop {
             let mut keys = Vec::new();

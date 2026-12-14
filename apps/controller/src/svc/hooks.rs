@@ -648,7 +648,7 @@ mod tests {
         }
 
         fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
-            self.store.list_outbox_events(cursor, limit)
+            self.store.hook_dispatch_batch(cursor, limit)
         }
 
         async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
@@ -656,6 +656,12 @@ mod tests {
                 return Err(Error::OutcomeUnknown(
                     "injected persist_dlq_entry failure".into(),
                 ));
+            }
+            if !self.store.hook_record_pinned(record.seq) {
+                commit_store_cmd(
+                    &self.store,
+                    &ControllerCommand::PinHookBatch { first: record.seq },
+                );
             }
             self.dispatched.lock().push(record.seq);
             Ok(())
