@@ -1,6 +1,6 @@
 //! Background workers: `TtlReaper`, `SpfreshMaintainer`, and `GsiApplier`.
 
-mod gsi_applier;
+pub(crate) mod gsi_applier;
 mod kv_retirement;
 mod spfresh_maintainer;
 mod ttl_reaper;

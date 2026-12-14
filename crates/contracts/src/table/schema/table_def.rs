@@ -239,6 +239,11 @@ impl TableSchema {
         matches!(self.ownership, TableOwnership::PlatformManaged { .. })
     }
 
+    /// User indexes consume ordered CDC. Platform indexes share the base transaction.
+    pub const fn has_async_gsi(&self) -> bool {
+        !self.is_platform_managed() && !self.gsis.is_empty()
+    }
+
     /// Returns the owning [`PlatformService`] when `PlatformManaged`, or `None` for user tables.
     #[inline]
     pub const fn platform_service(&self) -> Option<PlatformService> {

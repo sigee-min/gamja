@@ -90,7 +90,10 @@ pub use dto::{
     TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
     VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
-pub use dto_gsi::{ApplyGsiBatchReq, GsiMutation, MAX_GSI_MUTATIONS_PER_BATCH};
+pub use dto_gsi::{
+    ApplyGsiBatchReq, GsiMutation, MAX_GSI_MUTATIONS_PER_BATCH, SPLIT_GSI_PAGE, SplitGsiAction,
+    SplitGsiReply, SplitGsiRequest, SplitPosting,
+};
 pub use dto_hybrid::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
     MAX_HYBRID_EF_SEARCH, MAX_PAYLOAD_LIST_LEN, MAX_PAYLOAD_PREDICATE_DEPTH, MAX_PAYLOAD_STR_BYTES,

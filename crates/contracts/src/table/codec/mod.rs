@@ -128,6 +128,8 @@ pub enum TableRpcRequest {
 }
 
 const TRANSACT_BEFORE_TAG: u8 = 34;
+// Reject pre-epoch projection batches at the wire boundary.
+const EPOCH_GSI_TAG: u8 = 35;
 
 /// Maximum number of `(TableId, incarnation_fingerprint)` entries in a single fenced table RPC.
 pub const MAX_SCHEMA_FENCES: usize = 128;

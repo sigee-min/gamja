@@ -7,7 +7,7 @@ use crate::{
         TableEngine,
         pipeline::decode_and_project_row,
         projection::{
-            GsiCandidate, GsiOwner, check_split_range, current_gsi_projection,
+            GsiCandidate, GsiPage, check_split_range, current_gsi_projection,
             load_split_state_snapshot, resolve_lsi_item_from_snap, validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
@@ -115,6 +115,7 @@ pub(super) fn execute_gsi_query(
     req: &QueryReq,
     prepared: &PreparedQuery<'_>,
     gsi: &GlobalSecondaryIndex,
+    route: &dyn GsiPage,
 ) -> Result<QueryResp> {
     let gsi_id = keys::deterministic_index_id(&gsi.name);
     let prefix = keys::gsi_pk_prefix(req.table_id, gsi_id, &prepared.parsed.pk)?;
@@ -124,7 +125,9 @@ pub(super) fn execute_gsi_query(
 
     let schema = &prepared.schema;
     let now_secs = (engine.now_ms)() / 1000;
-    let route = engine.gsi_route(schema, GsiOwner::Index(&gsi.name, &prepared.parsed.pk))?;
+    if schema.has_async_gsi() {
+        crate::engine::split::gsi::check_epoch(snap, schema.id, route.epoch())?;
+    }
     let split = load_split_state_snapshot(snap, schema.id)?;
     let local = |key: &TableKey| {
         check_split_range(&split, schema.id, &key.pk)?;

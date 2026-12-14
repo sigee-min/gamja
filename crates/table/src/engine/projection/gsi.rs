@@ -42,6 +42,7 @@ pub struct GsiCandidate {
 }
 
 pub trait GsiPage {
+    fn epoch(&self) -> u64;
     fn branch_directory(
         &self,
         engine: &crate::engine::TableEngine,
@@ -71,6 +72,9 @@ impl GsiResolver for LocalGsiResolver {
 }
 
 impl GsiPage for LocalGsiResolver {
+    fn epoch(&self) -> u64 {
+        1
+    }
     fn branch_directory(
         &self,
         engine: &crate::engine::TableEngine,

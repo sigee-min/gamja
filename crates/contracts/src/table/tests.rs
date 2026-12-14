@@ -416,6 +416,7 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
         TableRpcRequest::ListTables,
         TableRpcRequest::DeleteTable(tid),
         TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
+            directory_epoch: 1,
             table_id: tid,
             partition_id: pid,
             mutations: vec![
@@ -1399,6 +1400,7 @@ fn wave15b_transact_decision_and_gsi_batch_codec_contracts() {
     assert!(encode_rpc_request(&bad_commit).is_err());
 
     let gsi_batch = TableRpcRequest::ApplyGsiBatch(ApplyGsiBatchReq {
+        directory_epoch: 1,
         table_id: tid,
         partition_id: pid,
         mutations: vec![

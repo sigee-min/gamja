@@ -247,7 +247,7 @@ impl GsiApplier<'_> {
     }
 }
 
-pub(super) fn scan_cdc_after_snap(
+pub(crate) fn scan_cdc_after_snap(
     snap: &Snapshot,
     slab: &dyn contracts::slab::SlabPort,
     schema: &TableSchema,

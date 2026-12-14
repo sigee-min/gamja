@@ -1,12 +1,12 @@
 mod reclaim;
 
 pub use self::reclaim::CdcReclaimStep;
-use self::reclaim::scan_cdc_after_snap;
+pub(crate) use self::reclaim::scan_cdc_after_snap;
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::{GSI_CURSOR_META, has_async_gsi, read_u64_meta_snap, read_u64_meta_tx},
-        codec::{encode_lsi_value, encode_lsi_value_with_limit},
+        codec::encode_lsi_value_with_limit,
         projection::{extract_gsi_keys, project_gsi_item},
         stream_gen::load_stream_gens_for_poll,
         write_tx::TableWriteTx,
@@ -59,6 +59,17 @@ impl<'a> GsiApplier<'a> {
             high_watermark,
             stream_generations,
         })
+    }
+
+    /// A batch polled before publication must never be retagged with a new directory.
+    pub fn admit_routed_batch(&self, id: TableId, epoch: u64, first: u64) -> Result<()> {
+        let snap = self.engine.store.snapshot()?;
+        crate::engine::split::gsi::check_epoch(&snap, id, epoch)?;
+        crate::engine::split::gsi::check_write(&snap, id)?;
+        if read_u64_meta_snap(&snap, id, GSI_CURSOR_META, INVALID_GSI_ACK)? >= first {
+            return Err(Error::conflict("GSI batch already covered by cursor"));
+        }
+        Ok(())
     }
 
     /// Advances the mandatory GSI cursor after a routed GSI batch succeeds.
@@ -163,6 +174,15 @@ impl<'a> GsiApplier<'a> {
     /// Atomically materializes a prefix of local GSI updates and advances the durable cursor.
     /// CDC records are retained independently until the time-based reaper removes them.
     pub fn apply_local_gsi_batch(&self, table_id: TableId, limit: usize) -> Result<GsiApplyStep> {
+        self.apply_local_at_epoch(table_id, limit, 1)
+    }
+
+    pub fn apply_local_at_epoch(
+        &self,
+        table_id: TableId,
+        limit: usize,
+        epoch: u64,
+    ) -> Result<GsiApplyStep> {
         if limit == 0 {
             return Ok(GsiApplyStep::default());
         }
@@ -194,6 +214,12 @@ impl<'a> GsiApplier<'a> {
         let step = loop {
             let attempt = self.engine.execute_write_tx(table_id, &ctx, |tx| {
                 let schema = self.engine.get_table_schema_for_write(tx, table_id)?;
+                crate::engine::split::gsi::check_epoch(
+                    tx.snapshot_ref()
+                        .ok_or(contracts::table::TableConflict::SnapshotReleased)?,
+                    table_id,
+                    epoch,
+                )?;
                 let latest_ack = read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?;
                 let first_unacked = records.partition_point(|r| r.sequence <= latest_ack);
                 let pending = &records[first_unacked..];
@@ -298,6 +324,12 @@ impl<'a> GsiApplier<'a> {
         };
         self.engine.bridge.before_write(&ctx)?;
         self.engine.execute_write_tx(schema.id, &ctx, |tx| {
+            crate::engine::split::gsi::check_epoch(
+                tx.snapshot_ref()
+                    .ok_or(contracts::table::TableConflict::SnapshotReleased)?,
+                schema.id,
+                req.directory_epoch,
+            )?;
             let _ = self.engine.get_table_schema_for_write(tx, schema.id)?;
             apply_collapsed_gsi_ops_tx(tx, ops)
         })?;
@@ -308,7 +340,7 @@ impl<'a> GsiApplier<'a> {
     }
 }
 
-fn collapse_gsi_ops(
+pub(crate) fn collapse_gsi_ops(
     schema: &TableSchema,
     records: &[TableStreamRecord],
 ) -> Result<BTreeMap<Vec<u8>, Option<Vec<u8>>>> {
@@ -358,7 +390,13 @@ fn collapse_gsi_ops(
             }
             if let (Some(nk), Some(item)) = (new_k, record.new_image.as_ref()) {
                 let projected = project_gsi_item(item, schema, gsi);
-                ops.insert(nk, Some(encode_lsi_value(&projected)?));
+                ops.insert(
+                    nk,
+                    Some(encode_lsi_value_with_limit(
+                        &projected,
+                        schema.max_item_bytes(),
+                    )?),
+                );
             }
         }
     }

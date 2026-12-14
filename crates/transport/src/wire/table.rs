@@ -37,11 +37,13 @@ const CMD_DROP_SCHEMA: u8 = 6;
 const CMD_EXPORT_SNAPSHOT_PAGE: u8 = 7;
 const CMD_PURGE_SPLIT_RANGE: u8 = 8;
 const CMD_PUBLICATION: u8 = 9;
+const CMD_GSI: u8 = 10;
 const CMD_ACK: u8 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TableSplitRequest {
     Publication(Vec<u8>),
+    Gsi(contracts::table::SplitGsiRequest),
     FindMedianSplitKey {
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -76,6 +78,7 @@ pub(crate) enum TableSplitRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TableSplitResponse {
     Publication(Vec<u8>),
+    Gsi(contracts::table::SplitGsiReply),
     MedianSplitKey(Option<Vec<u8>>),
     RangeSnapshot(Vec<u8>),
     RangeSnapshotPage {
@@ -149,6 +152,11 @@ pub(crate) fn encode_split_request(
             out.push(CMD_IMPORT_SNAPSHOT);
             out.extend_from_slice(&op_id.to_be_bytes());
             write_bytes_u32(&mut out, bytes)?;
+        }
+        TableSplitRequest::Gsi(msg) => {
+            out.push(CMD_GSI);
+            serde_json::to_writer(&mut out, msg)
+                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
         }
         TableSplitRequest::SealSplitRange(req) => {
             out.push(CMD_SEAL_RANGE);
@@ -260,6 +268,12 @@ pub(crate) fn decode_split_request(
                 ));
             }
             TableSplitRequest::ImportRangeSnapshot { bytes: snap, op_id }
+        }
+        CMD_GSI => {
+            let msg = serde_json::from_slice(cur)
+                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
+            cur = &[];
+            TableSplitRequest::Gsi(msg)
         }
         CMD_SEAL_RANGE => {
             let (table_id, start_pk, end_pk) = read_range(&mut cur)?;
@@ -378,6 +392,11 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
             out.push(CMD_IMPORT_SNAPSHOT);
             out.extend_from_slice(&rows.to_be_bytes());
         }
+        TableSplitResponse::Gsi(msg) => {
+            out.push(CMD_GSI);
+            serde_json::to_writer(&mut out, msg)
+                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
+        }
         TableSplitResponse::SealedEpoch(epoch) => {
             out.push(CMD_SEAL_RANGE);
             out.extend_from_slice(&epoch.to_be_bytes());
@@ -437,6 +456,12 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
             }
         }
         CMD_IMPORT_SNAPSHOT => TableSplitResponse::ImportedRows(take_u64(&mut cur)?),
+        CMD_GSI => {
+            let msg = serde_json::from_slice(cur)
+                .map_err(|_| Error::corruption("invalid split GSI frame"))?;
+            cur = &[];
+            TableSplitResponse::Gsi(msg)
+        }
         CMD_SEAL_RANGE => TableSplitResponse::SealedEpoch(take_u64(&mut cur)?),
         CMD_PURGE_SPLIT_RANGE => {
             let purged = take_u64(&mut cur)?;

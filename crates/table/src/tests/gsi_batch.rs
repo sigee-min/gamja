@@ -827,6 +827,9 @@ mod distributed_branch {
         }
     }
     impl GsiPage for Routes {
+        fn epoch(&self) -> u64 {
+            self.dir.epoch
+        }
         fn branch_directory(
             &self,
             _: &TableEngine,
@@ -872,15 +875,407 @@ mod distributed_branch {
         }
         fn resolve(
             &self,
-            _: &TableSchema,
-            _: &[GsiCandidate],
-            _: &dyn Fn(&TableKey) -> Result<Option<Item>>,
+            schema: &TableSchema,
+            candidates: &[GsiCandidate],
+            local: &dyn Fn(&TableKey) -> Result<Option<Item>>,
         ) -> Result<Vec<Option<Item>>> {
-            panic!("unexpected main read")
+            assert!(self.dir.epoch > 1, "unexpected main read");
+            candidates
+                .iter()
+                .map(|c| {
+                    let dest = GsiOwner::Base(&c.base).locate(&self.dir)?.id.0 as usize - 1;
+                    if dest == self.local {
+                        local(&c.base)
+                    } else {
+                        crate::test_support::get(
+                            &self.engines[dest],
+                            schema.id,
+                            c.base.clone(),
+                            true,
+                        )
+                    }
+                })
+                .collect()
         }
         fn revalidate(&self) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn split_moves_drained_postings_without_subsequent_writes() -> Result<()> {
+        use contracts::table::{SplitGsiAction as A, SplitGsiRequest};
+        let cluster = K4TableCluster::new("drained-index")?;
+        let mut routes = Routes::new(&cluster)?;
+        let src = &routes.engines[0];
+        src.create_table(&gsi_schema(TID))?;
+        let tag = |bucket| {
+            (0..500)
+                .map(|i| format!("value-{i}"))
+                .find(|v| {
+                    let key = KeyScalar::String(v.clone()).encode_order_key().unwrap();
+                    contracts::table::gsi_partition_index("gsi_all", &key, 2).unwrap() == bucket
+                        && contracts::table::gsi_partition_index("gsi_all", &key, 4).unwrap()
+                            == bucket + 2
+                })
+                .unwrap()
+        };
+        let tags = [tag(0), tag(1)];
+        let mut rows = Vec::new();
+        for i in 0..40 {
+            let row = gsi_item("a", i, &tags[i as usize % 2], i, "cat", "retained");
+            put(src, TID, row.clone())?;
+            rows.push(row);
+        }
+        let applier = GsiApplier::new(src);
+        while applier.apply_local_gsi_batch(TID, 32)?.has_more {}
+        let before = applier.poll_cdc(&PollCdcReq {
+            table_id: TID,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 100,
+        })?;
+        assert_eq!(before.records.len(), 40);
+        let all = routes.dir.clone();
+        for count in 2..=4 {
+            let op = count as u64;
+            routes.dir = all.clone();
+            routes.dir.epoch = op;
+            routes.dir.partitions.truncate(count);
+            routes.dir.partitions[count - 1].end_key = None;
+            let boundary = &routes.dir.partitions[count - 1].start_key;
+            // The base split only moves an empty range. At the next splits
+            // shard zero is completely outside the split source.
+            let old = &routes.engines[count - 2];
+            let new = &routes.engines[count - 1];
+            new.import_range_snapshot(&old.export_range_snapshot(TID, boundary, None)?)?;
+            old.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+                TID,
+                routes.dir.partitions[count - 2].start_key.clone(),
+                Some(boundary.clone()),
+            ))?;
+            new.seal_split_range(&contracts::table::SplitSealReq::unconditional(
+                TID,
+                boundary.clone(),
+                None,
+            ))?;
+            routes
+                .dir
+                .prepare_gsi_split(op, PartitionId(op), |owner, request| {
+                    routes.engines[owner.id.0 as usize - 1].split_gsi(&request)
+                })?;
+            for engine in &routes.engines[..count] {
+                while engine
+                    .split_gsi(&SplitGsiRequest {
+                        table_id: TID,
+                        epoch: op,
+                        op_id: op,
+                        action: A::Publish,
+                    })?
+                    .more
+                {}
+            }
+            let mut expected = vec![0; count];
+            for (n, tag) in tags.iter().enumerate() {
+                let owner = routes.index(tag)?;
+                expected[owner] += 20;
+                let mut req = gsi_request(TID, "gsi_all", "tag", tag);
+                req.limit = 50;
+                assert_eq!(
+                    routes.engine(owner).query(&req)?.items,
+                    rows.iter().skip(n).step_by(2).cloned().collect::<Vec<_>>()
+                );
+            }
+            for (shard, expected) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    count_raw_gsi_keys(&cluster.primary_stores[shard], TID, "gsi_all")?,
+                    expected
+                );
+            }
+            assert_eq!(
+                applier
+                    .poll_cdc(&PollCdcReq {
+                        table_id: TID,
+                        partition_id: PartitionId(1),
+                        after_sequence: 0,
+                        limit: 100
+                    })?
+                    .records,
+                before.records
+            );
+        }
+        for engine in routes.engines.iter() {
+            engine.delete_table(TID)?;
+        }
+        assert_split_clean(&cluster)
+    }
+
+    fn assert_split_clean(cluster: &K4TableCluster) -> Result<()> {
+        for store in cluster
+            .primary_stores
+            .iter()
+            .chain(&cluster.follower_stores)
+        {
+            assert!(
+                store
+                    .snapshot()?
+                    .scan_prefix(&keys::table_prefix(TID)?, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+        assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
+        assert_eq!(
+            crate::test_support::slab_live_extent_count(&cluster.slab),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn aborted_target_can_rejoin_after_skipping_directory_epochs() -> Result<()> {
+        use contracts::table::{SplitGsiAction as A, SplitGsiRequest, SplitSealReq};
+        let cluster = K4TableCluster::open_at("split-reuse", None, false)?;
+        let routes = Routes::new(&cluster)?;
+        let src = &routes.engines[0];
+        let dst = &routes.engines[1];
+        let boundary = routes.dir.partitions[1].start_key.clone();
+        src.create_table(&gsi_schema(TID))?;
+        put(src, TID, gsi_item("z", 1, "tag", 1, "cat", "upper"))?;
+        let snapshot = src.export_range_snapshot(TID, &boundary, None)?;
+        for (op_id, epoch) in [(10, 2), (11, 5)] {
+            dst.import_range_snapshot_for_op(&snapshot, op_id)?;
+            let request = |action| SplitGsiRequest {
+                table_id: TID,
+                op_id,
+                epoch,
+                action,
+            };
+            dst.split_gsi(&request(A::Freeze))?;
+            dst.seal_split_range(&SplitSealReq::target_abort(
+                TID,
+                boundary.clone(),
+                None,
+                op_id,
+            ))?;
+            assert!(!dst.split_gsi(&request(A::Abort))?.more);
+            assert!(dst.split_gsi(&request(A::Freeze)).is_err());
+        }
+        for engine in [src, dst] {
+            engine.delete_table(TID)?;
+        }
+        assert_split_clean(&cluster)
+    }
+
+    #[test]
+    fn split_redistributes_drained_index_and_replays_tail() -> Result<()> {
+        use contracts::table::{SplitGsiAction as A, SplitGsiRequest, SplitPurgeReq, SplitSealReq};
+        const ROOT: &str = "GSI_SPLIT_RECOVERY_ROOT";
+        let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
+        let mut cluster = K4TableCluster::open_at("split-index", root.as_deref(), root.is_some())?;
+        let mut routes = Routes::new(&cluster)?;
+        routes.dir.epoch = 2;
+        routes.dir.partitions.truncate(2);
+        routes.dir.partitions[1].end_key = None;
+        for r in &mut routes.dir.partitions {
+            r.epoch = 2
+        }
+        let boundary = routes.dir.partitions[1].start_key.clone();
+        let src = &routes.engines[0];
+        let dst = &routes.engines[1];
+        let tag = |i| {
+            (0..100)
+                .map(|n| format!("tag-{n}"))
+                .find(|t| routes.index(t).unwrap() == i)
+                .unwrap()
+        };
+        let moved = tag(1);
+        let kept = tag(0);
+        let retained = gsi_item("a", 1, &moved, 1, "x", "lower");
+        let upper = gsi_item("z", 1, &kept, 2, "y", "upper");
+        let request = |op_id, action| SplitGsiRequest {
+            table_id: TID,
+            epoch: 2,
+            op_id,
+            action,
+        };
+        let transfer = |op_id, lost: bool| {
+            let mut interrupt = lost;
+            routes
+                .dir
+                .prepare_gsi_split(op_id, PartitionId(2), |range, req| {
+                    let e = &routes.engines[range.id.0 as usize - 1];
+                    let reply = e.split_gsi(&req)?;
+                    if interrupt && matches!(req.action, A::Stage { .. }) {
+                        interrupt = false;
+                        return Err(Error::OutcomeUnknown("lost stage reply".into()));
+                    }
+                    Ok(reply)
+                })
+        };
+        let cdc = |engine: &TableEngine| {
+            engine.poll_cdc(&PollCdcReq {
+                table_id: TID,
+                partition_id: PartitionId(1),
+                after_sequence: 0,
+                limit: 100,
+            })
+        };
+        let verify = || -> Result<()> {
+            assert_eq!(
+                query_gsi(&routes.engine(1), TID, "gsi_all", "tag", &moved)?,
+                std::slice::from_ref(&retained)
+            );
+            assert_eq!(
+                query_gsi(&routes.engine(0), TID, "gsi_all", "tag", &kept)?,
+                std::slice::from_ref(&upper)
+            );
+            for store in [&cluster.primary_stores, &cluster.follower_stores] {
+                for shard in &store[..2] {
+                    assert_eq!(count_raw_gsi_keys(shard, TID, "gsi_all")?, 1);
+                    assert!(
+                        shard
+                            .snapshot()?
+                            .scan_prefix(&keys::split_gsi_prefix(TID)?, None, 1)?
+                            .entries
+                            .is_empty()
+                    );
+                }
+            }
+            // Old cached single-owner routes cannot apply a fresh batch after the flip.
+            assert!(GsiApplier::new(src).admit_routed_batch(TID, 1, 5).is_err());
+            assert!(GsiApplier::new(src).admit_routed_batch(TID, 2, 4).is_err());
+            GsiApplier::new(src).admit_routed_batch(TID, 2, 5)?;
+            assert_eq!(cdc(src)?.records.len(), 4);
+            assert!(cdc(dst)?.records.is_empty());
+            Ok(())
+        };
+        if root.is_none() {
+            src.create_table(&gsi_schema(TID))?;
+            put(src, TID, retained.clone())?;
+            put(src, TID, upper.clone())?;
+            put(src, TID, gsi_item("a", 2, "deleted", 3, "x", "remove"))?;
+            assert_eq!(
+                GsiApplier::new(src).apply_local_gsi_batch(TID, 32)?.applied,
+                3
+            );
+            assert_eq!(
+                query_gsi(src, TID, "gsi_all", "tag", &moved)?,
+                std::slice::from_ref(&retained)
+            );
+            dst.import_range_snapshot_for_op(
+                &src.export_range_snapshot(TID, &boundary, None)?,
+                10,
+            )?;
+            transfer(10, false)?;
+            assert!(put(src, TID, upper.clone()).is_err());
+            for e in [src, dst] {
+                while e.split_gsi(&request(10, A::Abort))?.more {}
+                assert!(e.split_gsi(&request(10, A::Freeze)).is_err());
+            }
+            dst.seal_split_range(&SplitSealReq::target_abort(TID, boundary.clone(), None, 10))?;
+            assert_eq!(
+                query_gsi(src, TID, "gsi_all", "tag", &kept)?,
+                std::slice::from_ref(&upper)
+            );
+            // The retained half still accepts edits during the warm copy.
+            dst.import_range_snapshot_for_op(
+                &src.export_range_snapshot(TID, &boundary, None)?,
+                11,
+            )?;
+            del(src, TID, tkey("a", Some(2)))?;
+            let before = cdc(src)?;
+            src.seal_split_range(
+                &SplitSealReq::conditional(TID, vec![], Some(boundary.clone()), 0, 11)
+                    .with_op_id(11),
+            )?;
+            dst.import_range_snapshot_for_op(
+                &src.export_range_snapshot(TID, &boundary, None)?,
+                11,
+            )?;
+            dst.seal_split_range(&SplitSealReq::target_seal(TID, boundary.clone(), None, 11))?;
+            assert!(matches!(transfer(11, true), Err(Error::OutcomeUnknown(_))));
+            assert!(src.split_gsi(&request(11, A::Publish)).is_err());
+            transfer(11, false)?;
+            transfer(11, false)?;
+            for i in 0..2 {
+                // Ready means durable on the follower before the directory can flip.
+                let state = keys::meta_key(TID, crate::engine::split::gsi::STATE)?;
+                let primary = cluster.primary_stores[i].snapshot()?;
+                let follower = cluster.follower_stores[i].snapshot()?;
+                assert!(primary.get(&state)?.is_some());
+                assert_eq!(
+                    primary.get(&state)?.as_deref(),
+                    follower.get(&state)?.as_deref()
+                );
+                let prefix = keys::split_gsi_prefix(TID)?;
+                let staged = primary.scan_prefix(&prefix, None, 32)?;
+                assert!(!staged.entries.is_empty());
+                assert_eq!(
+                    staged.entries,
+                    follower.scan_prefix(&prefix, None, 32)?.entries
+                );
+                assert!(
+                    cluster.follower_engines[i]
+                        .split_gsi(&request(11, A::Publish))
+                        .is_err()
+                );
+            }
+            assert!(query_gsi(&routes.engine(1), TID, "gsi_all", "tag", &moved).is_err());
+            assert_eq!(
+                query_gsi(src, TID, "gsi_all", "tag", &moved)?,
+                std::slice::from_ref(&retained)
+            );
+            assert!(src.split_gsi(&request(11, A::Publish))?.more);
+            assert_eq!(before.records, cdc(src)?.records);
+            // Crash while the old directory is retired on one replica group.
+            assert!(query_gsi(&routes.engine(0), TID, "gsi_all", "tag", &kept).is_err());
+            drop(routes);
+            let dir = cluster._owned_dir.take().unwrap();
+            drop(cluster);
+            let module = module_path!().split_once("::").unwrap().1;
+            for phase in ["resume", "verify"] {
+                let status = std::process::Command::new(std::env::current_exe()?)
+                    .arg("--exact")
+                    .arg(format!(
+                        "{module}::split_redistributes_drained_index_and_replays_tail"
+                    ))
+                    .env(ROOT, dir.path())
+                    .status()?;
+                assert!(status.success() && dir.path().join(phase).is_file());
+            }
+            return Ok(());
+        }
+        let root = root.unwrap();
+        for e in [src, dst] {
+            while e.split_gsi(&request(11, A::Publish))?.more {}
+            assert!(!e.split_gsi(&request(11, A::Publish))?.more);
+        }
+        if !root.join("resume").exists() {
+            let purge = src.purge_fenced_out_split_range(&SplitPurgeReq {
+                table_id: TID,
+                op_id: 11,
+                keep_start_pk: vec![],
+                keep_end_pk: Some(boundary.clone()),
+                after_row_key: None,
+            })?;
+            assert!(purge.complete);
+            src.seal_split_range(&SplitSealReq::source_release(
+                TID,
+                vec![],
+                Some(boundary),
+                11,
+                11,
+            ))?;
+            verify()?;
+            return model::fs::atomic_write(&root.join("resume"), b"ok", Some(0o600));
+        }
+        verify()?;
+        for e in [src, dst] {
+            e.delete_table(TID)?;
+        }
+        assert_split_clean(&cluster)?;
+        model::fs::atomic_write(&root.join("verify"), b"ok", Some(0o600))
     }
 
     fn original(i: usize) -> Item {

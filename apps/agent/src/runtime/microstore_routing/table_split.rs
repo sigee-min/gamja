@@ -86,6 +86,12 @@ impl TableSplitPort for MicroStoreTableRouter {
         res
     }
 
+    fn split_gsi(
+        &self,
+        req: &contracts::table::SplitGsiRequest,
+    ) -> Result<contracts::table::SplitGsiReply> {
+        self.engine_for_table(req.table_id)?.split_gsi(req)
+    }
     fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64> {
         self.engine_for_table(req.table_id)?.seal_split_range(req)
     }

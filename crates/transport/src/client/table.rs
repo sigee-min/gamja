@@ -473,6 +473,15 @@ impl TableSplitPort for TableClient {
         }
     }
 
+    fn split_gsi(
+        &self,
+        req: &contracts::table::SplitGsiRequest,
+    ) -> Result<contracts::table::SplitGsiReply> {
+        match self.call_split(&table_wire::TableSplitRequest::Gsi(req.clone()))? {
+            table_wire::TableSplitResponse::Gsi(reply) => Ok(reply),
+            _ => Err(unexpected_resp()),
+        }
+    }
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
         match self.call_split(&table_wire::TableSplitRequest::SealSplitRange(req.clone()))? {
             table_wire::TableSplitResponse::SealedEpoch(epoch) => Ok(epoch),

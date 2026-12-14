@@ -289,6 +289,11 @@ impl GsiRecordSink for RoutedGsiRecordSink {
             return Ok(());
         }
         let dir = self.router.directory(schema.id)?;
+        GsiApplier::new(&self.engine).admit_routed_batch(
+            schema.id,
+            dir.epoch,
+            records[0].sequence,
+        )?;
         let mut by_partition: BTreeMap<PartitionId, (PartitionRange, Vec<GsiMutation>)> =
             BTreeMap::new();
 
@@ -346,6 +351,7 @@ impl GsiRecordSink for RoutedGsiRecordSink {
                 continue;
             }
             let req = ApplyGsiBatchReq {
+                directory_epoch: dir.epoch,
                 table_id: schema.id,
                 partition_id,
                 mutations,
@@ -385,7 +391,9 @@ impl GsiRecordSink for RoutedGsiRecordSink {
                 Ok(GsiPartitionTarget::Local(_))
             )
         {
-            return Some(GsiApplier::new(&self.engine).apply_local_gsi_batch(table_id, limit));
+            return Some(
+                GsiApplier::new(&self.engine).apply_local_at_epoch(table_id, limit, dir.epoch),
+            );
         }
         None
     }

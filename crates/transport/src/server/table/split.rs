@@ -144,6 +144,14 @@ fn dispatch_split(
                     .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64))
             }),
         ),
+        table_wire::TableSplitRequest::Gsi(req) => (
+            false,
+            require_nonzero_op_id(req.op_id, "index").and_then(|()| {
+                split
+                    .split_gsi(&req)
+                    .map(table_wire::TableSplitResponse::Gsi)
+            }),
+        ),
         table_wire::TableSplitRequest::SealSplitRange(req) => (
             true,
             require_nonzero_op_id(req.op_id, "seal").and_then(|()| {
