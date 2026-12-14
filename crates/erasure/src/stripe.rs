@@ -5,7 +5,7 @@
 
 use std::{ops::Range, sync::Arc};
 
-use model::{Result, STRIPE_CHUNK_BYTES, exec::global_fanout_pool};
+use model::{Error, Result, STRIPE_CHUNK_BYTES, exec::global_fanout_pool};
 
 use crate::simd;
 
@@ -21,9 +21,137 @@ pub(crate) fn stripe_worker_count_for(shard_len: usize, max_workers: usize) -> u
     max_workers.clamp(1, MAX_STRIPE_WORKERS).min(num_chunks)
 }
 
-pub(crate) fn stripe_worker_count(shard_len: usize) -> usize {
-    let available = std::thread::available_parallelism().map_or(1, |n| n.get());
+pub(crate) fn stripe_worker_count(shard_len: usize, forced: Option<usize>) -> usize {
+    let available =
+        forced.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()));
     stripe_worker_count_for(shard_len, available)
+}
+
+/// Only the codec kernels and decode-plan semantics differ between RS and LRC.
+pub(crate) trait StripeCodec: Clone + Send + Sync + 'static {
+    type Plan: Clone + Send + Sync + 'static;
+    const NAME: &'static str;
+    fn shape(&self) -> (usize, usize);
+    fn validate_plan(&self, plan: &Self::Plan) -> Result<()>;
+    fn is_noop(plan: &Self::Plan) -> bool;
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>);
+    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        range: Range<usize>,
+    );
+    fn reconstruct_chunk_range<S: AsMut<[u8]>>(
+        &self,
+        plan: &Self::Plan,
+        shards: &mut [S],
+        range: Range<usize>,
+    );
+    fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        forced_workers: Option<usize>,
+    ) -> Result<()> {
+        let (data_count, parity_count) = self.shape();
+        if data.len() != data_count {
+            return Err(Error::InvalidArgument(
+                format!("{} data shard count mismatch", Self::NAME).into(),
+            ));
+        }
+        if parity.len() != parity_count {
+            return Err(Error::InvalidArgument(
+                format!("{} parity shard count mismatch", Self::NAME).into(),
+            ));
+        }
+
+        let shard_len = data[0].as_ref().len();
+        if data.iter().any(|d| d.as_ref().len() != shard_len)
+            || parity.iter_mut().any(|p| p.as_mut().len() != shard_len)
+        {
+            return Err(Error::InvalidArgument(
+                format!("all {} shards must have equal length", Self::NAME).into(),
+            ));
+        }
+        if shard_len == 0 {
+            return Ok(());
+        }
+
+        let workers = stripe_worker_count(shard_len, forced_workers);
+        if workers <= 1 {
+            self.encode_range(data, parity, 0..shard_len);
+            return Ok(());
+        }
+
+        let codec = self.clone();
+        run_stripe_encode(
+            data,
+            parity,
+            shard_len,
+            workers,
+            |range, d, p| self.encode_range(d, p, range),
+            move |data_part, parity_part, len| {
+                codec.encode_range(data_part, parity_part, 0..len);
+            },
+        )
+    }
+
+    fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
+        &self,
+        plan: &Self::Plan,
+        shards: &mut [S],
+        forced_workers: Option<usize>,
+    ) -> Result<()> {
+        self.validate_plan(plan)?;
+        let (data_count, parity_count) = self.shape();
+        if shards.len() != data_count + parity_count {
+            return Err(Error::InvalidArgument(
+                format!("{} shard buffer count mismatch", Self::NAME).into(),
+            ));
+        }
+
+        let shard_len = shards[0].as_mut().len();
+        if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
+            return Err(Error::InvalidArgument(
+                format!("all {} shards must have equal length", Self::NAME).into(),
+            ));
+        }
+        if shard_len == 0 || Self::is_noop(plan) {
+            return Ok(());
+        }
+
+        let workers = stripe_worker_count(shard_len, forced_workers);
+        if workers <= 1 {
+            self.reconstruct_chunk_range(plan, shards, 0..shard_len);
+            return Ok(());
+        }
+
+        let (read_indices, write_indices) = Self::parallel_indices(plan);
+        let codec = self.clone();
+        let plan_owned = plan.clone();
+        run_stripe_reconstruct(
+            shards,
+            StripeReconstructSpec {
+                read_indices,
+                write_indices: &write_indices,
+                shard_len,
+                workers,
+            },
+            |range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, range);
+            },
+            move |remote_shards, len| {
+                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
+            },
+        )
+    }
+}
+
+pub(crate) fn stripe_chunks(range: Range<usize>) -> impl Iterator<Item = (usize, usize)> {
+    let end = range.end;
+    range
+        .step_by(STRIPE_CHUNK_BYTES)
+        .map(move |start| (start, (start + STRIPE_CHUNK_BYTES).min(end)))
 }
 
 struct EncodeScratch {
