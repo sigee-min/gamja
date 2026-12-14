@@ -304,12 +304,8 @@ fn process_loss_during_row_retirement() -> Result<()> {
                 let snap = shard.snapshot()?;
                 let page = snap.scan_prefix(contracts::table::TABLE_KEY_PREFIX, None, 128)?;
                 for (k, v) in &page.entries {
-                    if let Some(table_id) = table::engine::branch::parse_row_key_table_id(k) {
-                        rows.push((
-                            table_id,
-                            table::keys::decode_row_key(table_id, k)?,
-                            row::decode(v)?,
-                        ));
+                    if let Some((table_id, key)) = table::keys::parse_row_key(k)? {
+                        rows.push((table_id, key, row::decode(v)?));
                     }
                 }
             }

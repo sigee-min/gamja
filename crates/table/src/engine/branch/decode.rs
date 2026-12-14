@@ -8,32 +8,12 @@ use crate::{
     expr::update::seed_item_from_key,
     keys,
 };
-use contracts::table::{Item, TABLE_KEY_PREFIX, TableId, TableKey};
+use contracts::{
+    branch_merge::DecodedTableRow,
+    table::{TableId, TableKey},
+};
 use model::{Error, Result};
 use volume::Snapshot;
-
-const ROW_TAG: &[u8] = b"/row/";
-
-/// Decoded primary table row key and optional decoded item from a branch overlay snapshot.
-#[derive(Clone, Debug)]
-pub struct DecodedBranchRow {
-    pub table_id: TableId,
-    pub table_name: String,
-    pub key: TableKey,
-    pub pk: Item,
-    pub item: Option<Item>,
-}
-
-/// Extract the [`TableId`] from a `\x82tbl/<table_id_be>/row/...` key, returning `None` for
-/// non-row keys (e.g. derived `/lsi/`, `/gsi/`, `/ttl/`, `/cdc/` keys).
-pub fn parse_row_key_table_id(raw_key: &[u8]) -> Option<TableId> {
-    let rest = raw_key.strip_prefix(TABLE_KEY_PREFIX)?;
-    if rest.len() < 8 + ROW_TAG.len() || &rest[8..8 + ROW_TAG.len()] != ROW_TAG {
-        return None;
-    }
-    let tid = model::binary::read_u64_be(&rest[..8]).ok()?;
-    Some(TableId(tid))
-}
 
 /// Resolve the row range for a named table from the snapshot being diffed.
 pub fn branch_row_prefix(snap: &Snapshot, table: &str) -> Result<Vec<u8>> {
@@ -44,18 +24,14 @@ pub fn branch_row_prefix(snap: &Snapshot, table: &str) -> Result<Vec<u8>> {
 }
 
 impl TableEngine {
-    /// Decode a raw `\x82tbl/<tid>/row/...` key (and optional encoded row bytes) from `snap`.
-    /// Returns `Ok(None)` for derived non-row table keys such as `/lsi/` index entries.
+    /// Resolve a parsed primary row against the same snapshot as its payload.
     pub fn decode_branch_row(
         &self,
         snap: &Snapshot,
-        raw_key: &[u8],
+        table_id: TableId,
+        key: TableKey,
         raw_value: Option<&[u8]>,
-    ) -> Result<Option<DecodedBranchRow>> {
-        let Some(table_id) = parse_row_key_table_id(raw_key) else {
-            return Ok(None);
-        };
-        let key = keys::decode_row_key(table_id, raw_key)?;
+    ) -> Result<DecodedTableRow> {
         let schema = self.get_table_schema_from_snap(snap, table_id)?;
         // Merge admission decodes keys without payloads, including tombstones.
         validate_key_against_schema(&key, &schema.key_schema)?;
@@ -69,12 +45,12 @@ impl TableEngine {
             )?),
             None => None,
         };
-        Ok(Some(DecodedBranchRow {
+        Ok(DecodedTableRow {
             table_id,
             table_name: schema.name.as_str().to_owned(),
             key,
             pk,
             item,
-        }))
+        })
     }
 }

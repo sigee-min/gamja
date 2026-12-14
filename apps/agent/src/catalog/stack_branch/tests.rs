@@ -398,6 +398,74 @@ impl K4Fixture {
     }
 }
 
+#[test]
+fn branch_row_decoders_share_classification_and_snapshot_scope() -> Result<()> {
+    use crate::table_runtime::BranchRows;
+    use pool::branch::TableBranchDecoder;
+    use table::keys;
+
+    let fx = K4Fixture::open_new(1000);
+    let routed = BranchRows::Routed(fx.tables());
+    let key = TableKey {
+        pk: KeyScalar::String("same".into()),
+        sk: None,
+    };
+    let pk = Item::from([("pk".into(), AttributeValue::S("same".into()))]);
+    let mut previous = None;
+    for name in ["orders", "customers"] {
+        let id = fx.create_kv_table(name);
+        fx.put_table_str(id, "same", name);
+        let rt = fx.tables().engine_for_table(id)?;
+        let snap = rt.store.snapshot()?;
+        let direct = BranchRows::Direct(Arc::new(rt.engine().clone()));
+        let raw = keys::row_key(id, &key)?;
+        let bytes = snap
+            .get_with(&raw, |v| Ok(v.to_vec()))?
+            .ok_or(Error::NotFound)?;
+        if let Some(other) = previous {
+            assert!(matches!(
+                keys::decode_row_key(other, &raw),
+                Err(Error::Corruption(_))
+            ));
+        }
+        previous = Some(id);
+        for decoder in [&direct, &routed] {
+            for payload in [Some(bytes.as_slice()), None] {
+                let row = decoder
+                    .decode_row(&snap, &raw, payload)?
+                    .ok_or(Error::NotFound)?;
+                assert_eq!((row.table_id, row.table_name.as_str()), (id, name));
+                assert_eq!(row.key, key);
+                assert_eq!(row.pk, pk);
+                assert_eq!(
+                    row.item,
+                    payload.map(|_| {
+                        let mut item = pk.clone();
+                        item.insert("val".into(), AttributeValue::S(name.into()));
+                        item
+                    })
+                );
+            }
+            for derived in [
+                keys::lsi_table_prefix(id)?,
+                keys::gsi_table_prefix(id)?,
+                keys::ttl_prefix(id)?,
+                keys::cdc_prefix(id)?,
+                raw[1..].to_vec(),
+                raw[..contracts::table::TABLE_KEY_PREFIX.len() + 7].to_vec(),
+            ] {
+                assert!(decoder.decode_row(&snap, &derived, Some(&[255]))?.is_none());
+            }
+            assert!(
+                decoder
+                    .decode_row(&snap, &keys::row_prefix(id)?, None)
+                    .is_err()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn alice_ctx() -> StackAuthContext {
     StackAuthContext::new("alice", "root", "us-east-1")
 }

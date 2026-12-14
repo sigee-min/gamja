@@ -4,21 +4,12 @@
 use contracts::{
     ObjectService,
     branch::{BranchMergeApplier, MemberService},
-    table::{Item, TableId, TableKey},
 };
 use model::Result;
 use std::{collections::BTreeMap, sync::Arc};
 use volume::Snapshot;
 
-/// Decoded primary table row key and optional decoded item from a branch overlay snapshot.
-#[derive(Clone, Debug)]
-pub struct DecodedTableRow {
-    pub table_id: TableId,
-    pub table_name: String,
-    pub key: TableKey,
-    pub pk: Item,
-    pub item: Option<Item>,
-}
+pub use contracts::branch_merge::DecodedTableRow;
 
 /// Service-owned decoder turning raw `\x82tbl/<tid>/row/...` overlay entries into typed table keys/items.
 pub trait TableBranchDecoder: Send + Sync {

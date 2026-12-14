@@ -7,6 +7,16 @@ use crate::{
 };
 use model::{DatasetId, ObjectVersion, PreparedReceipt, Result};
 
+/// Decoded primary table row key and optional decoded item from a branch overlay snapshot.
+#[derive(Clone, Debug)]
+pub struct DecodedTableRow {
+    pub table_id: TableId,
+    pub table_name: String,
+    pub key: TableKey,
+    pub pk: Item,
+    pub item: Option<Item>,
+}
+
 /// Typed payload carried by a [`TypedChange`] for per-service write-path application.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypedChangePayload {
