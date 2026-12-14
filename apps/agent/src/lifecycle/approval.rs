@@ -928,13 +928,16 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn fenced_agent_replays_after_live_demotion_and_process_restart() -> Result<()> {
-        let result = run_fenced_agent();
-        if result.is_err() {
-            volume::durability::report(volume::durability::Failure::Test);
+    mod durability {
+        use super::*;
+        #[test]
+        fn fenced_agent_replays_after_live_demotion_and_process_restart() -> Result<()> {
+            let result = run_fenced_agent();
+            if result.is_err() {
+                volume::durability::report(volume::durability::Failure::Test);
+            }
+            result
         }
-        result
     }
 
     fn run_fenced_agent() -> Result<()> {
@@ -950,7 +953,7 @@ mod tests {
             let dir = tempfile::tempdir()?;
             let status = std::process::Command::new(std::env::current_exe()?)
                 .arg("--exact")
-                .arg("lifecycle::approval::tests::fenced_agent_replays_after_live_demotion_and_process_restart")
+                .arg("lifecycle::approval::tests::durability::fenced_agent_replays_after_live_demotion_and_process_restart")
                 .arg("--nocapture")
                 .env(ROOT, dir.path())
                 .env("TMPDIR", dir.path())

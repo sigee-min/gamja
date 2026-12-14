@@ -1427,27 +1427,16 @@ class CacheReplayTests(unittest.TestCase):
                 server.shutdown()
 
 
-TREE_CHECKS = {
-    "tree_faults::checksums_versions_lengths_and_large_counts_fail_with_bounded_reads",
-    "tree_faults::ordering_bounds_cycles_overflow_and_malformed_fields_fail_closed",
-}
-
-
 class TierTests(unittest.TestCase):
-    def test_fast_discovery_requires_tree_checks_but_defers_injection_and_restart(self):
-        injection = "fault_matrix::injected_io_faults_during_object_publication_fence_and_recover_atomically"
-        restart = "branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_restart"
+    def test_membership_follows_discovery(self):
         case = {"ignored": False, "filter-match": {"status": "matches"}}
-        suites = {
-            "volume::integration": {"status": "listed", "testcases": dict.fromkeys(TREE_CHECKS, case)},
-            "pool::integration": {"status": "listed", "testcases": {injection: case, restart: case}},
-        }
-        data = {"rust-suites": suites}
-        required = {"volume::integration " + name for name in TREE_CHECKS}
-        tiers.validate_inventory(data, [required], fast_only=True)
-        for name in required | {"pool::integration " + n for n in (injection, restart)}:
+        for names in (["one", "two"], ["renamed", "two"], ["merged"], ["merged", "new"]):
+            cases = {"fruit::" + n: case for n in names}
+            data = {"rust-suites": {"orchard": {"status": "listed", "testcases": cases}}}
+            required = {"orchard " + n for n in cases}
+            tiers.validate_inventory(data, [required])
             with self.assertRaisesRegex(ValueError, "uncovered or extra"):
-                tiers.validate_inventory(data, [required ^ {name}], fast_only=True)
+                tiers.validate_inventory(data, [set()])
 
     def test_queue_free_critical_path_and_peak(self):
         import evidence
@@ -1485,15 +1474,6 @@ class TierTests(unittest.TestCase):
         cases["new"]["ignored"] = True
         with self.assertRaisesRegex(ValueError, "unclassified"):
             tiers.validate_inventory(data, [set()])
-        nightly = {"bin " + name for name in tiers.heavy_cases()}
-        self.assertEqual(len(nightly), 6)
-        routed = "approval::table_kv::page_budget_tests::routed_tkv1_throughput"
-        self.assertIn("bin " + routed, nightly)
-        tiers.validate_inventory({"rust-suites": {"pool": {"testcases": {routed: cases["new"]}}}}, [set()])
-        tiers.check_heavy(nightly)
-        nightly.pop()
-        with self.assertRaises(ValueError):
-            tiers.check_heavy(nightly)
 
     def test_cache_isolation_and_bad_download(self):
         import compiler
@@ -1528,7 +1508,7 @@ class TierTests(unittest.TestCase):
             (crate / "tests/harvest.rs").write_text(
                 'fn check() { let p = std::process::Command::new(env!("CARGO_BIN_EXE_orchard")).output().unwrap();'
                 'assert_eq!(String::from_utf8(p.stdout).unwrap().trim(),include_str!("fruit.txt")); }'
-                '#[test] fn restart() { check(); } #[test] #[ignore] fn soak() { check(); }'
+                'mod recovery { #[test] fn restart() { super::check(); }} mod stress { #[test] #[ignore] fn soak() { super::check(); }}'
                 '#[test] fn archive_data() { assert_eq!(std::fs::read_to_string('
                 '"../../orchards/fruit.txt").unwrap(), "pear"); }')
             config = root / "nextest.toml"
@@ -1536,8 +1516,8 @@ class TierTests(unittest.TestCase):
                               + '[profile.fast]\nslow-timeout={period="1s",terminate-after=2}\n'
                               + '[profile.e2e]\nslow-timeout={period="1s",terminate-after=2}\n'
                               + ''.join(f'[profile.{profile}]\nslow-timeout={{period="1s",terminate-after=2}}\n'
-                                        f'junit.path="junit.xml"\ndefault-filter="test(={case})"\n'
-                                        for profile, case in (("heavy", "soak"), ("durability", "restart"))))
+                                        f'junit.path="junit.xml"\ndefault-filter="(binary_id(=orchard::harvest) & test(/^{case}::/))"\n'
+                                        for profile, case in (("heavy", "stress"), ("durability", "recovery"), ("manual", "manual"))))
             env = {k: v for k, v in os.environ.items() if not k.startswith(("SCCACHE_", "RUSTC_", "CARGO_TARGET_"))}
             # Keep this dependency-free fixture off the concurrent workspace build's package lock.
             env.update(CARGO_NET_OFFLINE="true", CARGO_HOME=str(root / ".cargo-home"),
@@ -1612,7 +1592,7 @@ class TierTests(unittest.TestCase):
     def test_measured_caps_and_scheduled_costs(self):
         sample = timing.load_timings()
         limits = tiers.budgets(tiers.CONFIG.read_text())
-        heavy = len(tiers.heavy_cases())
+        heavy = len(tiers.modules("heavy"))
         costs = timing.profile_costs(sample, limits, heavy)
         # The original five-case schedule costs 818.909s. Each additional unmeasured
         # case is charged at the existing heavy deadline.
@@ -1623,25 +1603,34 @@ class TierTests(unittest.TestCase):
                 timing.profile_costs(sample, limits | {profile: 1}, heavy)
 
     def test_scheduled_and_pr_witnesses(self):
-        import xml.etree.ElementTree as ET
-
-        golden = ET.Element("testsuite")
-        for case in tiers.heavy_cases():
-            ET.SubElement(golden, "testcase", classname="fixture", name=case, time="1")
-        with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "junit.xml"
-            ET.ElementTree(golden).write(path)
-            tiers.check_heavy(tiers.executed(path))
-        for binary, (full, small, index) in tiers.WITNESSES.items():
-            cases = {name: {"ignored": name == full, "filter-match": {"status": "matches"}}
-                     for name in (full, small)}
-            discovery = {"rust-suites": {binary: {"testcases": cases, "status": "listed"}}}
-            groups = [set(), set()]
-            groups[index].add(f"{binary} {small}")
-            tiers.validate_inventory(discovery, groups)
-            del cases[small]
-            with self.assertRaisesRegex(ValueError, "witness"):
-                tiers.validate_inventory(discovery, [set(), set()])
+        suites = {}
+        heavy = set()
+        ordinary = set()
+        for profile in ("heavy", "manual"):
+            for binary, prefix in tiers.modules(profile):
+                cases = suites.setdefault(binary, {"status": "listed", "testcases": {}})["testcases"]
+                for name in ("first", "additional"):
+                    cases[prefix + "::" + name] = {"ignored": True, "filter-match": {"status": "matches"}}
+                    if profile == "heavy":
+                        heavy.add(f"{binary} {prefix}::{name}")
+                if prefix.endswith("scale"):
+                    witness = prefix + "::small"
+                    cases[witness] = {"ignored": False, "filter-match": {"status": "matches"}}
+                    ordinary.add(binary + " " + witness)
+        data = {"rust-suites": suites}
+        tiers.validate_inventory(data, [ordinary])
+        tiers.validate_inventory(data, [heavy], scheduled=True)
+        with self.assertRaisesRegex(ValueError, "uncovered"):
+            tiers.validate_inventory(data, [set()], scheduled=True)
+        with mock.patch.object(tiers, "modules", return_value={("custom", "fruit")}):
+            with self.assertRaisesRegex(ValueError, "overlapping"):
+                tiers.validate_inventory({"rust-suites": {"custom": {"status": "listed", "testcases": {
+                    "fruit::case": {"ignored": True}}}}}, [set()])
+        self.assertTrue(ordinary)
+        binary, witness = next(iter(ordinary)).split()
+        del suites[binary]["testcases"][witness]
+        with self.assertRaisesRegex(ValueError, "witness"):
+            tiers.validate_inventory(data, [ordinary])
 
     def test_golden_placement(self):
         metadata = _metadata()
@@ -2254,24 +2243,25 @@ class ExecutionTests(unittest.TestCase):
             self.assertIn("default()", expr)
             if name.startswith("inventory"):
                 self.assertNotIn("test(/", expr)
-            elif "package(=volume)" in expr:
-                pattern = re.search(r"package\(=volume\) & test\(/(.+?)/\)", expr)[1]
-                self.assertRegex("transaction::drained_overlay_group_write_fault_fences_store_and_keeps_acknowledged_kv", pattern)
-                for case in TREE_CHECKS:
-                    self.assertNotRegex(case, pattern)
             pkgs = re.findall(r"package\(=([^)]+)\)", expr)
             ids = targets.binary_ids({pkg: scope["targets"][pkg] for pkg in pkgs})
+            modules = {b: prefix for b, prefix in tiers.modules("heavy") if prefix.endswith("scale")}
+            names = {b: modules.get(b, "ordinary") + "::fast_case" for b in ids}
             if stdout_path:
                 if omit == "inventory" and name.startswith("inventory"):
                     ids.clear()
                 case = {"ignored": False, "filter-match": {"status": "matches"}}
-                suites = {key: {"status": "listed", "testcases": {"fast_case": case}} for key in ids}
+                suites = {key: {"status": "listed", "testcases": {names[key]: case}} for key in ids}
+                if name.startswith("inventory"):
+                    for binary, prefix in tiers.modules("heavy"):
+                        if binary in suites:
+                            suites[binary]["testcases"][prefix + "::soak"] = dict(case, ignored=True)
                 pathlib.Path(stdout_path).write_text(json.dumps({"rust-suites": suites}))
             elif omit != "junit":
                 self.assertEqual(env["GAMJA_TEST_FAST_SYNC"], "1")
                 path = overlay / "target/nextest/fast/junit.xml"
                 path.parent.mkdir(exist_ok=True)
-                rows = "".join(f'<testcase classname="{key}" name="fast_case" time="0.1"/>' for key in ids)
+                rows = "".join(f'<testcase classname="{key}" name="{names[key]}" time="0.1"/>' for key in ids)
                 path.write_text(f"<testsuite>{rows}</testsuite>")
             return 0
 

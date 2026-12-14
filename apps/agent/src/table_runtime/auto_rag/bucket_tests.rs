@@ -360,15 +360,18 @@ fn plain_table_schema(id: TableId, name: &str) -> TableSchema {
 const PR_OBJECTS: usize = 289;
 const NIGHTLY_OBJECTS: usize = 10_000;
 
-#[test]
-fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
-    backfill_restart(32, 4, PR_OBJECTS)
-}
+mod scale {
+    use super::*;
+    #[test]
+    fn ac1_backfill_restart_zero_reembeds() -> Result<()> {
+        backfill_restart(32, 4, PR_OBJECTS)
+    }
 
-#[test]
-#[ignore = "heavy: full bucket backfill"]
-fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<()> {
-    backfill_restart(500, 8, NIGHTLY_OBJECTS)
+    #[test]
+    #[ignore = "heavy: full bucket backfill"]
+    fn ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds() -> Result<()> {
+        backfill_restart(500, 8, NIGHTLY_OBJECTS)
+    }
 }
 
 fn check_embeddings(objects: usize, calls: usize) -> std::result::Result<(), usize> {

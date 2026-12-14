@@ -62,7 +62,7 @@ filter = """
 (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)
   | test(/^shared_approval::/)
-  | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+  | test(/^online_gc::/)
 ))
 | (package(gamja-controller) & binary(integration) & (
     test(/^integration::failover::/)
@@ -84,7 +84,7 @@ filter = """
 ))
 | (package(transport) & binary(integration) & (
     test(/^block_import::/)
-  | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+  | test(/^owner_paths::durability::/)
 ))
 """
 test-group = "multi-node-durability"
@@ -149,10 +149,10 @@ all() - (
       test(/^recovery::/)
     | test(/^safety::/)
   ))
-  | (package(kv) & binary(integration) & test(=native::native_hook_errors_fault_fencing_and_snapshot_isolation))
+  | (package(kv) & binary(integration) & test(/^native::durability::/))
   | (package(transport) & binary(integration) & (
       test(/^block_import::/)
-    | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+    | test(/^owner_paths::durability::/)
   ))
   | (package(nfs) & binary(integration) & (
       test(/^native_handoff::/)
@@ -170,12 +170,12 @@ all() - (
   ))
   | (package(gamja-agent) & binary(integration) & (
       test(/^asymmetric_replication::/)
-    | test(=auto_rag_multishard::replicated_publication_retires_replaced_pins_on_both_agents)
+    | test(/^auto_rag_multishard::durability::/)
     | test(/^shared_approval::/)
-    | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+    | test(/^online_gc::/)
   ))
-  | (package(gamja-agent) & kind(lib) & test(=lifecycle::approval::tests::fenced_agent_replays_after_live_demotion_and_process_restart))
-  | (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
+  | (package(gamja-agent) & kind(lib) & test(/^lifecycle::approval::tests::durability::/))
+  | (package(gamja-agent) & kind(lib) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
   | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
   | (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))
   | (package(rdb) & binary(commit_seq_order_522) & test(/^branch_port::/))
@@ -236,10 +236,10 @@ default-filter = """
     test(/^recovery::/)
   | test(/^safety::/)
 ))
-| (package(kv) & binary(integration) & test(=native::native_hook_errors_fault_fencing_and_snapshot_isolation))
+| (package(kv) & binary(integration) & test(/^native::durability::/))
 | (package(transport) & binary(integration) & (
     test(/^block_import::/)
-  | test(=owner_paths::multi_owner_block_routing_fencing_and_flush_uncertainty)
+  | test(/^owner_paths::durability::/)
 ))
 | (package(nfs) & binary(integration) & (
     test(/^native_handoff::/)
@@ -257,12 +257,12 @@ default-filter = """
 ))
 | (package(gamja-agent) & binary(integration) & (
     test(/^asymmetric_replication::/)
-  | test(=auto_rag_multishard::replicated_publication_retires_replaced_pins_on_both_agents)
+  | test(/^auto_rag_multishard::durability::/)
   | test(/^shared_approval::/)
-  | test(=online_gc_rpc_prometheus_metrics_and_env_overrides)
+  | test(/^online_gc::/)
 ))
-| (package(gamja-agent) & kind(lib) & test(=lifecycle::approval::tests::fenced_agent_replays_after_live_demotion_and_process_restart))
-| (package(gamja-agent) & kind(lib) & test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_restart_zero_reembeds))
+| (package(gamja-agent) & kind(lib) & test(/^lifecycle::approval::tests::durability::/))
+| (package(gamja-agent) & kind(lib) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 | (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))
 | (package(rdb) & binary(commit_seq_order_522) & test(/^branch_port::/))
@@ -273,10 +273,26 @@ default-filter = """
 slow-timeout = { period = "30s", terminate-after = 10 }
 junit.path = "junit.xml"
 default-filter = """
-test(=approval::table_kv::page_budget_tests::routed_tkv1_throughput)
-| test(=tree_random::heavy_deterministic_random_mutations_2400_steps)
-| test(=parallel::parallel_eight_mib_uploads_fit_default_native_budget)
-| test(=table_runtime::auto_rag::bucket_tests::ac1_backfill_10k_objects_and_crash_restart_resume_zero_reembeds)
-| test(=data_api_max_rows_and_max_bytes_cap_five_million_row_select)
-| test(=transaction_store::delta_overlay_sustained_20k_ops_bg_flush_drop_join_and_rpo0_recovery)
+(binary_id(=pool) & test(/^approval::table_kv::page_budget_tests::/))
+| (binary_id(=volume::integration) & test(/^tree_random::/))
+| (binary_id(=registry::integration) & test(/^parallel::/))
+| (binary_id(=gamja-agent) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
+| (binary_id(=gamja-gw-rdb::data_api_result_cap) & test(/^scale::/))
+| (binary_id(=volume::integration) & test(/^transaction_store::scale::/))
+"""
+
+# Explicit opt-in benchmarks and child processes. Never scheduled.
+[profile.manual]
+default-filter = """
+(binary_id(=auth) & test(/^authz::denial_tests::/))
+| (binary_id(=filesystem::integration) & test(/^recovery::/))
+| (binary_id(=gamja-gw-s3) & test(/^integration_tests::denial_latency::/))
+| (binary_id(=pool) & test(/^block::approval::tests::/))
+| (binary_id(=pool) & test(/^block::migration::tests::/))
+| (binary_id(=pool) & test(/^block::tests::/))
+| (binary_id(=pool) & test(/^block::tier::tests::/))
+| (binary_id(=pool) & test(/^owner::files_approval::tests::/))
+| (binary_id(=rdb::wave18c_k4_harness) & test(/^manual::/))
+| (binary_id(=table) & test(/^engine::branch_search::tests::/))
+| (binary_id(=transport::integration) & test(/^block_import::/))
 """

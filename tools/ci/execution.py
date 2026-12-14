@@ -181,14 +181,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     def expression(profile, pkgs):
         if scope["full"]:
             return profile_expr("fast" if profile == "default" else profile, pkgs)
-        expr = f"(default() & ({package_filter_expr(pkgs)}))"
-        # Discover every fast case independently of the run exclusions.
-        if profile != "default":
-            for pkg in pkgs:
-                if names := tiers.PR_DEFERRED.get(pkg):
-                    cases = "|".join(sorted(names))
-                    expr += f" - (package(={pkg}) & test(/(^|::)({cases})$/))"
-        return expr
+        return f"default() & ({package_filter_expr(pkgs)})"
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
         extra = ["--run-ignored", "all"] if profile == "default" else []
@@ -248,7 +241,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
                 expected = targets.binary_ids({p: scope["targets"][p] for p in pkgs})
                 if any(data["rust-suites"].get(key, {}).get("status") != "listed" for key in expected):
                     raise ValueError("missing PR discovery evidence")
-            tiers.validate_inventory(data, selected, **({} if scope["full"] else {"fast_only": True}))
+            tiers.validate_inventory(data, selected)
         report["listed_tests"] = listing
         report["partition_proofs"] = proofs
         rc_all = 0

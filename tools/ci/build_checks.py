@@ -194,7 +194,7 @@ def cmd_check_workflow(args: argparse.Namespace) -> int:
         )
     )
     from timing import profile_costs
-    profile_costs(timings, tiers.budgets(nextest_toml), len(tiers.heavy_cases()))
+    profile_costs(timings, tiers.budgets(nextest_toml), len(tiers.modules("heavy")))
     nightly = (repo_root / ".github/workflows/nightly.yml").read_text()
     if not (0 < nightly.find("pipeline.py plan --nightly") < nightly.find("tools/ci/nightly.py")):
         errors.append("Nightly must execute the scheduled plan")

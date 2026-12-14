@@ -22,7 +22,11 @@ def run(plan):
                 ["cargo", "nextest", "list", *args, "--message-format", "json"], env=env))
             selected = {key for key, case in tiers.cases(data) if case["filter-match"]["status"] == "matches"}
             if profile == "heavy":
-                tiers.check_heavy(selected)
+                inventory = json.loads(subprocess.check_output([
+                    "cargo", "nextest", "list", "--config-file", str(tiers.CONFIG), "--locked",
+                    "--workspace", "--profile", "default", "--run-ignored", "all", "--message-format", "json",
+                ], env=env))
+                tiers.validate_inventory(inventory, [selected], scheduled=True)
             if not selected:
                 raise ValueError(f"empty scheduled profile {profile}")
             junit = Path("target/nextest") / profile / "junit.xml"
@@ -32,8 +36,7 @@ def run(plan):
             if actual != selected:
                 raise ValueError(f"{profile} discovery and execution differ: {actual ^ selected}")
             print(f"{profile} executed {len(actual)} cases")
-            if profile == "heavy":
-                tiers.check_heavy(actual)
+
 
 
 if __name__ == "__main__":

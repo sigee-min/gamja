@@ -126,159 +126,165 @@ fn mk_pool(p: &Path) -> Pool {
     Pool::create_image(p, 128 << 20, volume::Limits::default()).unwrap()
 }
 
-#[test]
-fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
-    let work = tempfile::tempdir().unwrap();
-    let (ids, paths) = (
-        [ShardId(7), ShardId(11)],
-        [work.path().join("w"), work.path().join("e")],
-    );
-    let (vol, epoch, att) = (
-        VolumeId([7; 16]),
-        OwnerEpoch(3),
-        Attachment {
-            generation: 1,
-            writer: [9; 16],
-        },
-    );
-    let layout = || {
-        VolumeLayout::new(
-            vol,
-            (SECTOR_BYTES * 8) as u64,
-            (SECTOR_BYTES * 2) as u64,
-            ids.to_vec(),
-        )
-        .unwrap()
-    };
-    let geom = layout();
-    let (mut owners, mut listeners) = (vec![], vec![]);
-    for (i, &id) in ids.iter().enumerate() {
-        let owner = Arc::new(
-            mk_pool(&paths[i])
-                .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02()),
+mod durability {
+    use super::*;
+    #[test]
+    fn multi_owner_block_routing_fencing_and_flush_uncertainty() {
+        let work = tempfile::tempdir().unwrap();
+        let (ids, paths) = (
+            [ShardId(7), ShardId(11)],
+            [work.path().join("w"), work.path().join("e")],
         );
-        owner
-            .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
-            .unwrap();
-        owner.attach(vol, epoch, att).unwrap();
-        let l = start_block(ServerConfig::loopback(0, TOKEN), owner, att.writer).unwrap();
-        let c = Arc::new(BlockClient::with_config(ClientConfig::new(l.address(), TOKEN)).unwrap());
-        owners.push((
-            id,
-            BlockRoute {
-                owner_epoch: epoch,
-                owner: c,
+        let (vol, epoch, att) = (
+            VolumeId([7; 16]),
+            OwnerEpoch(3),
+            Attachment {
+                generation: 1,
+                writer: [9; 16],
             },
-        ));
-        listeners.push(l);
-    }
-    let map = Arc::new(OwnerMap::new(5, owners).unwrap());
-    let fe = BlockFrontend::new(layout(), map.clone(), att).unwrap();
-    let mut data = vec![0x27; SECTOR_BYTES * 4];
-    data[SECTOR_BYTES * 2..].fill(0xa1);
-    fe.write_and_flush(0, &data).unwrap();
-    let wrong = BlockFrontend::new(
-        layout(),
-        map.clone(),
-        Attachment {
-            generation: 1,
-            writer: [8; 16],
-        },
-    )
-    .unwrap();
-    assert!(matches!(
-        wrong.write(0, &vec![0; SECTOR_BYTES]),
-        Err(Error::Unauthorized)
-    ));
-    let mut out = vec![0; data.len()];
-    fe.read(0, &mut out).unwrap();
-    assert_eq!(out, data);
-    drop((fe, wrong, map));
-    for l in listeners {
-        l.shutdown().unwrap();
-    }
-    for (i, &id) in ids.iter().enumerate() {
-        let mut local = vec![0; SECTOR_BYTES * 2];
-        Pool::open(&[paths[i].clone()], volume::Limits::default())
-            .unwrap()
-            .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .read(
-                Access {
-                    volume: vol,
-                    shard: id,
-                    owner_epoch: epoch,
-                    attachment: att,
-                },
-                0,
-                &mut local,
+        );
+        let layout = || {
+            VolumeLayout::new(
+                vol,
+                (SECTOR_BYTES * 8) as u64,
+                (SECTOR_BYTES * 2) as u64,
+                ids.to_vec(),
             )
-            .unwrap();
-        assert_eq!(local, data[i * SECTOR_BYTES * 2..][..SECTOR_BYTES * 2]);
-    }
+            .unwrap()
+        };
+        let geom = layout();
+        let (mut owners, mut listeners) = (vec![], vec![]);
+        for (i, &id) in ids.iter().enumerate() {
+            let owner =
+                Arc::new(mk_pool(&paths[i]).offline_block_owner(
+                    id,
+                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+                ));
+            owner
+                .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
+                .unwrap();
+            owner.attach(vol, epoch, att).unwrap();
+            let l = start_block(ServerConfig::loopback(0, TOKEN), owner, att.writer).unwrap();
+            let c =
+                Arc::new(BlockClient::with_config(ClientConfig::new(l.address(), TOKEN)).unwrap());
+            owners.push((
+                id,
+                BlockRoute {
+                    owner_epoch: epoch,
+                    owner: c,
+                },
+            ));
+            listeners.push(l);
+        }
+        let map = Arc::new(OwnerMap::new(5, owners).unwrap());
+        let fe = BlockFrontend::new(layout(), map.clone(), att).unwrap();
+        let mut data = vec![0x27; SECTOR_BYTES * 4];
+        data[SECTOR_BYTES * 2..].fill(0xa1);
+        fe.write_and_flush(0, &data).unwrap();
+        let wrong = BlockFrontend::new(
+            layout(),
+            map.clone(),
+            Attachment {
+                generation: 1,
+                writer: [8; 16],
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            wrong.write(0, &vec![0; SECTOR_BYTES]),
+            Err(Error::Unauthorized)
+        ));
+        let mut out = vec![0; data.len()];
+        fe.read(0, &mut out).unwrap();
+        assert_eq!(out, data);
+        drop((fe, wrong, map));
+        for l in listeners {
+            l.shutdown().unwrap();
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let mut local = vec![0; SECTOR_BYTES * 2];
+            Pool::open(&[paths[i].clone()], volume::Limits::default())
+                .unwrap()
+                .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02())
+                .read(
+                    Access {
+                        volume: vol,
+                        shard: id,
+                        owner_epoch: epoch,
+                        attachment: att,
+                    },
+                    0,
+                    &mut local,
+                )
+                .unwrap();
+            assert_eq!(local, data[i * SECTOR_BYTES * 2..][..SECTOR_BYTES * 2]);
+        }
 
-    // Combined write_and_flush reports OutcomeUnknown when flush fails after write.
-    struct FailFlush(AtomicBool, AtomicBool, bool);
-    impl BlockOwner for FailFlush {
-        fn read(&self, _: Access, _: u64, _: &mut [u8]) -> Result<()> {
-            unreachable!()
-        }
-        fn write(&self, _: Access, _: u64, _: &[u8]) -> Result<()> {
-            self.0.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        fn discard(&self, _: Access, _: u64, _: usize) -> Result<()> {
-            unreachable!()
-        }
-        fn flush(&self, _: Access) -> Result<()> {
-            assert!(self.0.load(Ordering::Relaxed));
-            if self.1.load(Ordering::Relaxed) {
-                Err(Error::Unauthorized)
-            } else {
+        // Combined write_and_flush reports OutcomeUnknown when flush fails after write.
+        struct FailFlush(AtomicBool, AtomicBool, bool);
+        impl BlockOwner for FailFlush {
+            fn read(&self, _: Access, _: u64, _: &mut [u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn write(&self, _: Access, _: u64, _: &[u8]) -> Result<()> {
+                self.0.store(true, Ordering::Relaxed);
                 Ok(())
             }
-        }
-        fn coalesces_sector_writes(&self) -> bool {
-            self.2
-        }
-    }
-    let access = Access {
-        volume: VolumeId([1; 16]),
-        shard: ShardId(0),
-        owner_epoch: OwnerEpoch(1),
-        attachment: Attachment {
-            generation: 1,
-            writer: [8; 16],
-        },
-    };
-    for buffered in [false, true] {
-        let owner = Arc::new(FailFlush(
-            AtomicBool::new(false),
-            AtomicBool::new(true),
-            buffered,
-        ));
-        let charged = Arc::new(AtomicUsize::new(0));
-        let mut cfg = ServerConfig::loopback(0, TOKEN);
-        let req = charged.clone();
-        cfg.memory_reserve = Some(Arc::new(move |b| {
-            req.fetch_max(b, Ordering::Relaxed);
-            if b > 2 * SECTOR_BYTES {
-                Err(Error::ResourceExhausted("budget".into()))
-            } else {
-                Ok(Box::new(()))
+            fn discard(&self, _: Access, _: u64, _: usize) -> Result<()> {
+                unreachable!()
             }
-        }));
-        let l = start_block(cfg, owner.clone(), [8; 16]).unwrap();
-        let c = BlockClient::with_config(ClientConfig::new(l.address(), TOKEN)).unwrap();
-        assert!(matches!(
-            c.write_and_flush(access, 0, &[9; SECTOR_BYTES]),
-            Err(Error::OutcomeUnknown(_))
-        ));
-        assert!(
-            owner.0.load(Ordering::Relaxed) && charged.load(Ordering::Relaxed) == SECTOR_BYTES + 75
-        );
-        owner.1.store(false, Ordering::Relaxed);
-        c.write_and_flush(access, 0, &[9; SECTOR_BYTES]).unwrap();
-        l.shutdown().unwrap();
+            fn flush(&self, _: Access) -> Result<()> {
+                assert!(self.0.load(Ordering::Relaxed));
+                if self.1.load(Ordering::Relaxed) {
+                    Err(Error::Unauthorized)
+                } else {
+                    Ok(())
+                }
+            }
+            fn coalesces_sector_writes(&self) -> bool {
+                self.2
+            }
+        }
+        let access = Access {
+            volume: VolumeId([1; 16]),
+            shard: ShardId(0),
+            owner_epoch: OwnerEpoch(1),
+            attachment: Attachment {
+                generation: 1,
+                writer: [8; 16],
+            },
+        };
+        for buffered in [false, true] {
+            let owner = Arc::new(FailFlush(
+                AtomicBool::new(false),
+                AtomicBool::new(true),
+                buffered,
+            ));
+            let charged = Arc::new(AtomicUsize::new(0));
+            let mut cfg = ServerConfig::loopback(0, TOKEN);
+            let req = charged.clone();
+            cfg.memory_reserve = Some(Arc::new(move |b| {
+                req.fetch_max(b, Ordering::Relaxed);
+                if b > 2 * SECTOR_BYTES {
+                    Err(Error::ResourceExhausted("budget".into()))
+                } else {
+                    Ok(Box::new(()))
+                }
+            }));
+            let l = start_block(cfg, owner.clone(), [8; 16]).unwrap();
+            let c = BlockClient::with_config(ClientConfig::new(l.address(), TOKEN)).unwrap();
+            assert!(matches!(
+                c.write_and_flush(access, 0, &[9; SECTOR_BYTES]),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(
+                owner.0.load(Ordering::Relaxed)
+                    && charged.load(Ordering::Relaxed) == SECTOR_BYTES + 75
+            );
+            owner.1.store(false, Ordering::Relaxed);
+            c.write_and_flush(access, 0, &[9; SECTOR_BYTES]).unwrap();
+            l.shutdown().unwrap();
+        }
     }
 }
 
