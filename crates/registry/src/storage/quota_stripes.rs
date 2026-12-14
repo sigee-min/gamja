@@ -81,6 +81,8 @@ fn read_u64(item: &contracts::table::Item, attr: &str) -> u64 {
 }
 
 fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
+    #[cfg(test)]
+    tables.quota_reads.fetch_add(1, Ordering::Relaxed);
     let keys = (0..QUOTA_STRIPES)
         .map(quota_stripe_key)
         .chain((0..leases::COUNT).map(|i| upload_key(&leases::address(i))))
@@ -130,15 +132,56 @@ struct Snapshot {
     leases: Vec<(String, leases::Lease, model::ChunkId)>,
 }
 
+impl Snapshot {
+    fn gross(&self) -> Counters {
+        let mut total = Counters::default();
+        for &(uploads, bytes) in &self.stripes {
+            total.uploads = total.uploads.saturating_add(uploads);
+            total.bytes = total.bytes.saturating_add(bytes);
+        }
+        total
+    }
+}
+
+// Include slots on formerly active stripes after a limit reduction. The
+// conditional stripe increment in create_upload_tx enforces concurrent admission.
+pub(crate) fn check_upload_slot(state: &State) -> Result<()> {
+    let view = snapshot(&state.tables, state.tables.uploads()?)?;
+    if view.gross().uploads >= state.config.max_uploads {
+        return Err(Error::busy());
+    }
+    Ok(())
+}
+
+// Count even unspent lease grants against preflight if the body still fits.
+// Only reclaim that headroom from a coherent view. The intent transaction
+// independently enforces the durable byte limit across gateways.
+pub(crate) fn preflight_bytes(state: &State, body: u64) -> Result<u64> {
+    let tid = state.tables.uploads()?;
+    let first = snapshot(&state.tables, tid)?;
+    let gross = first.gross().bytes;
+    if gross
+        .checked_add(state.inflight_bytes())
+        .and_then(|used| used.checked_add(body))
+        .is_some_and(|used| used <= state.config.max_spool_bytes)
+    {
+        return Ok(gross);
+    }
+    Ok(exact_counters(&state.tables, tid, first)?.bytes)
+}
+
 // BatchGet is consistent per partition only. Two equal outer reads fence
 // the middle read with monotonic stripe revisions and unique lease epochs.
 // Check the middle too: an absent lease can be granted before the first
 // stripe read and reclaimed after the last, missing both outer lease reads.
 // Only aggregate readers need this validation. Writers guard their plans
 // with per-row conditions in the transaction.
-fn stable_snapshot(tables: &RegistryTables, tid: TableId) -> Result<Snapshot> {
+fn stable_snapshot(
+    tables: &RegistryTables,
+    tid: TableId,
+    mut previous: Snapshot,
+) -> Result<Snapshot> {
     const MAX_READS: usize = 6;
-    let mut previous = snapshot(tables, tid)?;
     let mut matches = 1;
     for _ in 1..MAX_READS {
         let current = snapshot(tables, tid)?;
@@ -159,22 +202,19 @@ pub(crate) fn load_counters(tables: &RegistryTables) -> Result<Counters> {
     let Some(uploads_id) = tables.uploads_opt().map_err(map_table_err)? else {
         return Ok(Counters::default());
     };
-    let Snapshot {
-        stripes, leases, ..
-    } = stable_snapshot(tables, uploads_id)?;
-    let spare = leases
+    exact_counters(tables, uploads_id, snapshot(tables, uploads_id)?)
+}
+
+fn exact_counters(tables: &RegistryTables, tid: TableId, first: Snapshot) -> Result<Counters> {
+    let view = stable_snapshot(tables, tid, first)?;
+    let spare = view
+        .leases
         .iter()
         .try_fold(0u64, |sum, (_, lease, _)| sum.checked_add(lease.free))
         .ok_or_else(Error::unknown)?;
-    let (mut uploads, mut bytes) = (0u64, 0u64);
-    for (u, b) in stripes {
-        uploads = uploads.saturating_add(u);
-        bytes = bytes.saturating_add(b);
-    }
-    Ok(Counters {
-        uploads,
-        bytes: bytes.checked_sub(spare).ok_or_else(Error::busy)?,
-    })
+    let mut total = view.gross();
+    total.bytes = total.bytes.checked_sub(spare).ok_or_else(Error::busy)?;
+    Ok(total)
 }
 
 // Advance the stripe revision even when later credits undo this delta.

@@ -57,6 +57,8 @@ pub(crate) struct RegistryTables {
     #[cfg(test)]
     pub before_charge: Hook,
     #[cfg(test)]
+    pub quota_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
     pub quota_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub quota_conflicts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -108,6 +110,8 @@ impl RegistryTables {
             after_credit: Default::default(),
             #[cfg(test)]
             before_charge: Default::default(),
+            #[cfg(test)]
+            quota_reads: Default::default(),
             #[cfg(test)]
             quota_writes: Default::default(),
         }
