@@ -76,7 +76,7 @@ pub struct ApprovalJournal {
     truncation_generation: AtomicU64,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for journal checkpointing.
-    checkpoint: Mutex<()>,
+    checkpoint: Mutex<log::Positions>,
     #[allow(clippy::disallowed_types)]
     // Deliberate fail-closed panic fence for replication ordering.
     replication_gate: Mutex<()>,

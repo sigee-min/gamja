@@ -946,3 +946,63 @@ fn truncation_caps_same_term_fence_at_surviving_boundary() -> Result<()> {
     assert_eq!(c.journal.projected_order(), 2);
     Ok(())
 }
+
+use crate::log_archive_tests::{
+    RealJournalPort, append_entries, collect_archived_cursors, open_store,
+};
+
+fn durable_lane(
+    path: &Path,
+    create: bool,
+) -> Result<(Arc<RealJournalPort>, Arc<crate::ReplicatedLog>)> {
+    let store = open_store(path, create)?;
+    let journal = RealJournalPort::open(&store, create)?;
+    let archive = Arc::new(CatchupLog::open(
+        path.join("archive"),
+        store,
+        DEFAULT_MAX_CATCHUP_BYTES,
+    )?);
+    let port: Arc<dyn ApprovalApplyPort> = journal.clone();
+    Ok((
+        journal,
+        crate::ReplicatedLog::new(grp_id(GROUP), rep_id(1), &port, archive)?,
+    ))
+}
+
+#[test]
+fn incremental_commits_resume_both_lane_cuts_until_checkpoint_and_reopen() -> Result<()> {
+    for n in [20, 40] {
+        let dir = tempfile::tempdir()?;
+        let (journal, log) = durable_lane(dir.path(), true)?;
+        append_entries(&journal, 1, n, 1, 64)?;
+        let expected = journal
+            .read_log(0, None, usize::MAX, usize::MAX, false)?
+            .entries
+            .into_iter()
+            .map(|e| (e.order, e.term))
+            .collect::<Vec<_>>();
+        let before = journal.proof_read_count();
+        let start = std::time::Instant::now();
+        for order in 1..=n {
+            assert_eq!(log.commit_through(order)?, order);
+        }
+        let visits = journal.proof_read_count() - before;
+        eprintln!(
+            "commits={n} visits={visits} serialized_commit_time={:?}",
+            start.elapsed()
+        );
+        assert!(visits <= 4 * n, "{visits}");
+        assert_eq!(journal.checkpoint(10)?, 10);
+        append_entries(&journal, n + 1, 2, 2, 64)?;
+        log.truncate_after(n)?;
+        drop((log, journal));
+        let (journal, log) = durable_lane(dir.path(), false)?;
+        assert_eq!(log.committed_floor()?, n);
+        assert_eq!(log.commit_through(n)?, n);
+        assert_eq!(journal.projected_order(), n);
+        assert_eq!(collect_archived_cursors(log.archive(), n)?, expected);
+        append_entries(&journal, n + 1, 1, 3, 64)?;
+        assert_eq!(log.commit_through(n + 1)?, n + 1);
+    }
+    Ok(())
+}

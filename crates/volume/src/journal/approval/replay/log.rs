@@ -43,6 +43,22 @@ pub struct LogReadCursor {
     lanes: [Cursor; 2],
 }
 
+/// Validated lane cuts only, bounded by the two physical rings. Never skip an entry
+/// based on an order alone: streams_from checks identity, generation and lane bounds.
+#[derive(Default)]
+pub(super) struct Positions(std::collections::BTreeMap<u64, LogReadCursor>);
+impl Positions {
+    fn remember(&mut self, cursor: LogReadCursor) {
+        self.0.insert(cursor.order, cursor);
+        if self.0.len() > 2 * crate::journal::SLOTS as usize {
+            self.0.pop_first();
+        }
+    }
+    fn at(&self, order: u64) -> Option<LogReadCursor> {
+        self.0.get(&order).copied()
+    }
+}
+
 impl LogReadCursor {
     /// Highest approval order covered by this cursor.
     pub fn order(&self) -> u64 {
@@ -116,7 +132,7 @@ impl ApprovalJournal {
         order: u64,
         project: &mut impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<u64> {
-        let _scan = self.scan_lock()?;
+        let mut positions = self.scan_lock()?;
         self.healthy()?;
         let target = order.min(self.order.load(Ordering::Acquire));
         let before = self.projected.load(Ordering::Acquire);
@@ -126,33 +142,43 @@ impl ApprovalJournal {
         let visible = self.visible_sequences();
         let mut advanced = visible;
         let mut projected = before;
-        let mut streams = self.streams()?;
-        let result = merge(&mut streams, usize::MAX, |payload, record, decision| {
-            let lane = payload.lane();
-            if record.sequence() <= visible[lane] {
-                return Ok(true);
-            }
-            if decision.order > target {
-                return Ok(false);
-            }
-            let order = decision.order;
-            if !decision.is_barrier() {
-                let origin = super::ProjectionOrigin::from_decision(&decision)?;
-                project(payload, record, decision)?;
-                self.index_origin(lane, record.sequence(), origin);
-            }
-            advanced[lane] = record.sequence();
-            projected = order;
-            Ok(true)
-        });
-        if let Err(error) = result {
+        let (mut streams, resumed) = self.streams_from(before, positions.at(before))?;
+        let (start, term) = resumed.map_or((0, 0), |c| (c.order, c.term));
+        let result = merge_from(
+            &mut streams,
+            usize::MAX,
+            start,
+            term,
+            |payload, record, decision| {
+                let lane = payload.lane();
+                if record.sequence() <= visible[lane] {
+                    return Ok(true);
+                }
+                if decision.order > target {
+                    return Ok(false);
+                }
+                let order = decision.order;
+                if !decision.is_barrier() {
+                    let origin = super::ProjectionOrigin::from_decision(&decision)?;
+                    project(payload, record, decision)?;
+                    self.index_origin(lane, record.sequence(), origin);
+                }
+                advanced[lane] = record.sequence();
+                projected = order;
+                Ok(true)
+            },
+        );
+        let (_, order, term, lanes) = result.map_err(|error| {
             if projected == before {
-                return Err(error);
+                return error;
             }
             self.fence_with("project_log", &error);
-            return Err(Error::OutcomeUnknown(
+            Error::OutcomeUnknown(
                 format!("committed approval needs projection replay: {error}").into(),
-            ));
+            )
+        })?;
+        if projected > before {
+            positions.remember(self.position(order, term, lanes));
         }
         for (lane, sequence) in advanced.into_iter().enumerate() {
             self.visible[lane].store(sequence, Ordering::SeqCst);
@@ -177,17 +203,15 @@ impl ApprovalJournal {
         with_payload: bool,
     ) -> Result<LogRead> {
         self.healthy()?;
-        let _scan = self.scan_lock()?;
+        let mut positions = self.scan_lock()?;
         if max_entries == 0 || after_order >= self.order.load(Ordering::Acquire) {
             return Ok(LogRead {
                 entries: Vec::new(),
                 cursor: None,
             });
         }
-        let generation = self.truncation_generation.load(Ordering::Acquire);
-        let incarnations = self.lane_incarnations();
         let (mut streams, resumed) =
-            self.streams_from(after_order, cursor, generation, incarnations)?;
+            self.streams_from(after_order, cursor.or_else(|| positions.at(after_order)))?;
         let (maximum, start_order, start_term) = match resumed {
             Some(valid) => (max_entries, valid.order, valid.term),
             None => (usize::MAX, 0, 0),
@@ -237,14 +261,10 @@ impl ApprovalJournal {
                 Ok(true)
             },
         )?;
-        let next_cursor = (!entries.is_empty()).then_some(LogReadCursor {
-            order: last_order,
-            term: last_term,
-            instance: self.instance,
-            generation,
-            incarnations,
-            lanes: ends,
-        });
+        let next_cursor = (!entries.is_empty()).then(|| self.position(last_order, last_term, ends));
+        if let Some(c) = next_cursor {
+            positions.remember(c);
+        }
         Ok(LogRead {
             entries,
             cursor: next_cursor,
@@ -292,7 +312,7 @@ impl ApprovalJournal {
             self.fence();
             Error::OutcomeUnknown("approval replication gate poisoned".into())
         })?;
-        let _scan = self.scan_lock()?;
+        let mut positions = self.scan_lock()?;
         self.healthy()?;
         if order >= self.order.load(Ordering::Acquire) {
             return Ok(());
@@ -313,6 +333,7 @@ impl ApprovalJournal {
                 Ok(true)
             })?;
         }
+        positions.0.clear();
         self.truncation_generation.fetch_add(1, Ordering::Release);
         let visible = self.visible_sequences();
         for (lane, cut) in cuts.into_iter().enumerate() {
@@ -342,7 +363,7 @@ impl ApprovalJournal {
 
     /// Hold the checkpoint lock so no proof slot of the scanned window is reused mid-read.
     #[allow(clippy::disallowed_types)]
-    pub(super) fn scan_lock(&self) -> Result<MutexGuard<'_, ()>> {
+    pub(super) fn scan_lock(&self) -> Result<MutexGuard<'_, Positions>> {
         self.checkpoint.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("approval checkpoint lock poisoned".into())
@@ -360,20 +381,29 @@ impl ApprovalJournal {
         ]
     }
 
+    fn position(&self, order: u64, term: u64, lanes: [Cursor; 2]) -> LogReadCursor {
+        LogReadCursor {
+            order,
+            term,
+            instance: self.instance,
+            generation: self.truncation_generation.load(Ordering::Acquire),
+            incarnations: self.lane_incarnations(),
+            lanes,
+        }
+    }
+
     fn streams_from(
         &self,
         after_order: u64,
         cursor: Option<LogReadCursor>,
-        generation: u64,
-        incarnations: [[u8; 16]; 2],
     ) -> Result<([Replay<'_>; 2], Option<LogReadCursor>)> {
         let Some(candidate) = cursor else {
             return Ok((self.streams()?, None));
         };
         if candidate.order != after_order
             || candidate.instance != self.instance
-            || candidate.generation != generation
-            || candidate.incarnations != incarnations
+            || candidate.generation != self.truncation_generation.load(Ordering::Acquire)
+            || candidate.incarnations != self.lane_incarnations()
         {
             return Ok((self.streams()?, None));
         }

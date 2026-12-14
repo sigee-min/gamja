@@ -16,12 +16,12 @@ use volume::{
     },
 };
 
-struct RealJournalPort {
+pub(super) struct RealJournalPort {
     exec: Executor<(), (), 16>,
 }
 
 impl RealJournalPort {
-    fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
+    pub(super) fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
         let container = store.block_container();
         let shards = if create {
             [
@@ -39,7 +39,7 @@ impl RealJournalPort {
         Ok(Arc::new(Self { exec }))
     }
 
-    fn proof_read_count(&self) -> u64 {
+    pub(super) fn proof_read_count(&self) -> u64 {
         self.exec.proof_read_count()
     }
 }
@@ -108,7 +108,7 @@ impl ApprovalApplyPort for RealJournalPort {
     fn notify_checkpoint_if_needed(&self) {}
 }
 
-fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
+pub(super) fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
     let store_path = path.join("store.bin");
     let limits = Limits::default();
     let store = if create {
@@ -124,7 +124,7 @@ fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
     Ok(Arc::new(store))
 }
 
-fn append_entries(
+pub(super) fn append_entries(
     port: &RealJournalPort,
     start_order: u64,
     count: u64,
@@ -160,7 +160,10 @@ fn append_entries(
     Ok(())
 }
 
-fn collect_archived_cursors(archive: &CatchupLog, total: u64) -> Result<Vec<(u64, u64)>> {
+pub(super) fn collect_archived_cursors(
+    archive: &CatchupLog,
+    total: u64,
+) -> Result<Vec<(u64, u64)>> {
     let mut after = 0u64;
     let mut out = Vec::new();
     while after < total {
