@@ -7,7 +7,7 @@ pub mod outbox;
 mod runner;
 mod tier2_review;
 
-pub use ask::{AskExecutionPlan, CompletedAskExecution, PreparedAsk};
+pub use ask::{AskExecutionPlan, AskOperation, AskReceipt, CompletedAskExecution, PreparedAsk};
 pub use error::AutopilotError;
 
 use crate::{
@@ -171,6 +171,7 @@ pub struct AutopilotEngine {
     pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
     policy_epoch: Option<u64>,
     revision: u64,
+    pub(crate) asks: std::collections::VecDeque<AskReceipt>,
     pub(crate) outbox: Option<outbox::Event>,
     attempt: Option<crate::CommitFence>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
@@ -216,6 +217,7 @@ impl AutopilotEngine {
             durability,
             policy_epoch: None,
             revision: 0,
+            asks: Default::default(),
             outbox: None,
             attempt: None,
             tier2_approval_mode,

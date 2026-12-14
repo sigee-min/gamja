@@ -79,6 +79,8 @@ struct Checkpoint {
     cards: Vec<Record>,
     prescriptions: Vec<Record>,
     audit: Vec<Record>,
+    #[serde(default)]
+    asks: Vec<Record>,
 }
 
 impl Checkpoint {
@@ -87,6 +89,7 @@ impl Checkpoint {
             .iter()
             .chain(&self.prescriptions)
             .chain(&self.audit)
+            .chain(&self.asks)
     }
 }
 
@@ -208,6 +211,11 @@ impl PlatformTableAutopilotStore {
         }
         let cp = Self::read_checkpoint(row, revision)?;
         let state = PersistedEngineState {
+            asks: cp
+                .asks
+                .iter()
+                .map(|r| self.load_record(r))
+                .collect::<Save<_>>()?,
             approval_window: cp.approval_window,
             outbox: cp.outbox,
             next_card_seq: cp.next_card_seq,
@@ -290,10 +298,11 @@ impl PlatformTableAutopilotStore {
     pub(super) fn publish_records<'a>(
         &self,
         fence: &CommitFence,
-        (next_card_seq, audit_checkpoint, outbox, approval_window): (
+        (next_card_seq, audit_checkpoint, outbox, asks, approval_window): (
             u64,
             AuditCheckpoint,
             Option<crate::engine::outbox::Event>,
+            &std::collections::VecDeque<crate::engine::AskReceipt>,
             Option<crate::decision::review::ApprovalWindow>,
         ),
         cards: impl Iterator<Item = Source<'a, HumanApprovalCard>>,
@@ -371,6 +380,9 @@ impl PlatformTableAutopilotStore {
         for rx in prescriptions {
             cp.prescriptions
                 .push(rx.save(&mut writer, &mut cache.prescriptions)?);
+        }
+        for receipt in asks {
+            cp.asks.push(writer.record(receipt)?);
         }
         for entry in audit.clone() {
             cp.audit.push(writer.record(entry)?);

@@ -432,3 +432,41 @@ fn poll_jitter_respects_minimum_interval_and_bounds() {
         );
     }
 }
+
+#[tokio::test]
+async fn concurrent_keyed_asks_replay_only_for_the_same_authenticated_input() {
+    let service = AutopilotService::new_in_memory_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::new(crate::backend::MockDisconnectedBackend),
+    )
+    .unwrap();
+    let request = |question: &str, id: &str| crate::AskRequest {
+        question: question.into(),
+        request_id: Some(id.into()),
+        context: Some("context".into()),
+    };
+    let ask = || service.ask_with_actor(request("status?", "key"), Some("console:a"));
+    let (one, two) = tokio::join!(ask(), ask());
+    let answer = one.unwrap();
+    assert_eq!(answer, two.unwrap());
+    for (q, id) in [
+        ("status? ", "key"),
+        ("status?", " "),
+        ("status?", &"x".repeat(129)),
+        ("confirm card-000001", "directive"),
+    ] {
+        assert!(
+            service
+                .ask_with_actor(request(q, id), Some("console:a"))
+                .await
+                .is_err()
+        );
+    }
+    assert!(service.ask(request("status?", "key")).await.is_err());
+    let other = service
+        .ask_with_actor(request("status?", "key"), Some("console:b"))
+        .await
+        .unwrap();
+    assert_ne!(other["audit_seq"], answer["audit_seq"]);
+    assert_eq!(ask().await.unwrap(), answer);
+}

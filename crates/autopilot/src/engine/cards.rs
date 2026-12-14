@@ -42,6 +42,7 @@ impl AutopilotEngine {
             .unwrap_or_default();
         self.attempt = None;
         self.revision = revision;
+        self.asks = state.asks;
         self.outbox = state.outbox;
         self.coalescer =
             crate::coalescer::IncidentCoalescer::new(self.config().coalesce_window_secs);
@@ -790,6 +791,7 @@ mod tests {
             audit_entries: legacy.entries().iter().cloned().collect(),
             audit_checkpoint: AuditCheckpoint::default(),
             approval_window: None,
+            asks: Default::default(),
             outbox: None,
         };
         let store = Arc::new(StubDurability {
@@ -858,6 +860,7 @@ mod tests {
                     audit_entries: Vec::new(),
                     audit_checkpoint: bad_checkpoint,
                     approval_window: None,
+                    asks: Default::default(),
                     outbox: None,
                 }),
                 fail_save: false,

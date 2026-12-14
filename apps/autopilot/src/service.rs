@@ -430,7 +430,18 @@ impl AutopilotService {
             ));
         }
 
+        let op = autopilot::engine::AskOperation::new(
+            actor,
+            req.request_id.as_deref(),
+            &req.question,
+            req.context.as_deref(),
+        )?;
         if let Some(directive) = parse_conversational_directive(question) {
+            if req.request_id.is_some() {
+                return Err(Error::InvalidArgument(
+                    "request_id unsupported for directives".into(),
+                ));
+            }
             let service = self.clone();
             let actor = actor.map(str::to_owned);
             return gateway_kit::runtime::spawn_blocking_mutation(
@@ -466,12 +477,18 @@ impl AutopilotService {
         let plan = {
             self.metrics.ask_total.fetch_add(1, Ordering::Relaxed);
             let prompt = question.to_owned();
+
             let (engine, prepared) = self
-                .engine_phase(move |engine| engine.prepare_ask(&prompt, &context, now_ms()))
+                .engine_phase(move |engine| {
+                    engine.prepare_request(op, &prompt, &context, now_ms(), |e, a| {
+                        Self::render_ask(e, &prompt, a)
+                    })
+                })
                 .await?;
             match prepared {
                 PreparedAsk::Immediate(ans) => {
-                    return self.finish_ask_response(&engine, question, ans);
+                    self.publish_snapshot_and_metrics(&engine);
+                    return Ok(ans);
                 }
                 PreparedAsk::Execute(plan) => plan,
             }
@@ -481,19 +498,22 @@ impl AutopilotService {
         let completed = plan.execute().await?;
 
         // Phase 3 (Short Lock): commit audit entries/cards and publish snapshot.
+        let prompt = question.to_owned();
         let (engine, ans) = self
-            .engine_phase(move |engine| engine.commit_ask(completed))
+            .engine_phase(move |engine| {
+                engine.commit_request(completed, |e, a| Self::render_ask(e, &prompt, a))
+            })
             .await?;
-        self.finish_ask_response(&engine, question, ans)
+        self.publish_snapshot_and_metrics(&engine);
+        Ok(ans)
     }
 
-    fn finish_ask_response(
-        &self,
+    fn render_ask(
         engine: &AutopilotEngine,
         question: &str,
         ans: OperatorAnswer,
-    ) -> Result<serde_json::Value> {
-        let audit_seq = self.publish_snapshot_and_metrics(engine).audit_head_seq();
+    ) -> std::result::Result<serde_json::Value, autopilot::AutopilotError> {
+        let audit_seq = engine.audit_log().head_seq();
         let llm_enabled = engine.is_llm_enabled();
         let pending = engine.pending_cards();
         let rx_list = engine.prescriptions();
@@ -526,7 +546,7 @@ impl AutopilotService {
             card: None,
             execution_result: None,
         };
-        serde_json::to_value(resp).map_err(Error::backend)
+        serde_json::to_value(resp).map_err(|e| autopilot::AutopilotError::Backend(e.to_string()))
     }
 
     fn publish_snapshot_and_metrics(&self, engine: &AutopilotEngine) -> Arc<AutopilotReadSnapshot> {
@@ -673,6 +693,7 @@ mod tests {
         // Conversational confirm on expired card rejects strictly from persisted `created_at_ms`.
         let expired_reply = svc
             .ask(AskRequest {
+                request_id: None,
                 question: format!("confirm {}", pending[1].card_id),
                 context: None,
             })

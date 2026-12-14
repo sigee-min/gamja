@@ -49,6 +49,8 @@ pub struct PersistedEngineState {
     #[serde(default)]
     pub approval_window: Option<crate::decision::review::ApprovalWindow>,
     #[serde(default)]
+    pub asks: std::collections::VecDeque<crate::engine::AskReceipt>,
+    #[serde(default)]
     pub outbox: Option<crate::engine::outbox::Event>,
     pub cards: Vec<HumanApprovalCard>,
     pub next_card_seq: u64,
@@ -104,12 +106,13 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<u64, String> {
         let state = PersistedEngineState {
+            approval_window: Some(engine.circuit_breaker().window.clone()),
+            asks: engine.asks.clone(),
             outbox: engine.outbox.clone(),
             cards: engine.cards.iter().map(|c| c.as_ref().clone()).collect(),
             next_card_seq: engine.next_card_seq,
             prescriptions: engine.decision.list_prescriptions(),
             audit_entries: engine.audit.entries().iter().cloned().collect(),
-            approval_window: Some(engine.circuit_breaker().window.clone()),
             audit_checkpoint: engine.audit.checkpoint(),
         };
         self.commit(fence, StateWrite::Snapshot(&state))
@@ -445,6 +448,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
                 engine.next_card_seq,
                 engine.audit.checkpoint(),
                 engine.outbox.clone(),
+                &engine.asks,
                 Some(engine.circuit_breaker().window.clone()),
             ),
             engine.cards.iter().map(records::Source::Shared),
@@ -595,6 +599,7 @@ mod tests {
         tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
         decision_ms: AtomicU64,
+        deny_ask: std::sync::atomic::AtomicBool,
         lose_ack: std::sync::atomic::AtomicBool,
         fail_audit_once: AtomicU64,
         policy_fault: Mutex<Option<PolicyFault>>,
@@ -611,6 +616,7 @@ mod tests {
                 next_id: AtomicU64::new(1),
                 items: Mutex::new(BTreeMap::new()),
                 decision_ms: AtomicU64::new(1),
+                deny_ask: Default::default(),
                 lose_ack: Default::default(),
                 fail_audit_once: AtomicU64::default(),
                 policy_fault: Mutex::default(),
@@ -760,6 +766,9 @@ mod tests {
                 if let Some(pause) = pause {
                     pause();
                 }
+            }
+            if self.deny_ask.swap(false, Ordering::AcqRel) {
+                return Err(Error::backend_message("rejected decision"));
             }
             deadline::decide(
                 &mut self.items.lock(),
@@ -1248,6 +1257,69 @@ mod tests {
             store.clone(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn ask_response_and_cards_share_one_fenced_commit() {
+        use crate::{PreparedAsk, engine::AskOperation};
+        let key = |actor: &str, context: Option<&str>| {
+            AskOperation::new(Some(actor), Some("id"), "question", context).unwrap()
+        };
+        let op = key("a", None);
+        for assisted in [false, true] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+            let t = u64::MAX - 10000;
+            a.try_become_leader(t).unwrap();
+            let mut engine = durable_engine(&a);
+            let run = |engine: &mut AutopilotEngine, op: AskOperation| {
+                engine.require_leader()?;
+                if assisted {
+                    let completed = engine.test_ask_completion(op);
+                    engine.commit_ask(completed)
+                } else {
+                    engine
+                        .prepare_request(op, "question", "dynamic", 1, |_, a| Ok(a))
+                        .map(|p| match p {
+                            PreparedAsk::Immediate(a) => a,
+                            _ => panic!(),
+                        })
+                }
+            };
+            table.deny_ask.store(true, Ordering::Release);
+            assert!(run(&mut engine, op.clone()).is_err());
+            assert!(engine.pending_cards().is_empty());
+            assert_eq!(engine.audit_log().head_seq(), None);
+            let duplicate = engine.test_ask_completion(op.clone());
+            let stale = engine.test_ask_completion(key("b", None));
+            table.lose_ack.store(true, Ordering::Release);
+            let answer = run(&mut engine, op.clone()).unwrap();
+            assert_eq!(answer.blocked_cards.len(), usize::from(assisted));
+            assert_eq!(engine.commit_ask(duplicate).unwrap(), answer);
+            assert!(engine.commit_ask(stale).is_err());
+            let mut restarted = durable_engine(&a);
+            assert_eq!(run(&mut restarted, op.clone()).unwrap(), answer);
+            assert!(run(&mut restarted, key("a", Some(""))).is_err());
+            let fence = restarted.test_ask_completion(key("b", None));
+            table.decision_ms.store(t + 1000, Ordering::Release);
+            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+            b.try_become_leader(t + 1000).unwrap();
+            assert!(restarted.commit_ask(fence).is_err());
+            assert!(run(&mut restarted, op.clone()).is_err());
+            let mut successor = durable_engine(&b);
+            assert_eq!(run(&mut successor, op.clone()).unwrap(), answer);
+            let seq = successor.audit_log().head_seq().unwrap();
+            run(&mut successor, key("b", None)).unwrap();
+            for _ in 0..2 {
+                run(
+                    &mut successor,
+                    AskOperation::new(None, None, "question", None).unwrap(),
+                )
+                .unwrap();
+            }
+            assert_eq!(successor.audit_log().head_seq(), Some(seq + 3));
+            assert_eq!(successor.pending_cards().len(), 4 * usize::from(assisted));
+        }
     }
 
     fn incident() -> AlertEvent {
