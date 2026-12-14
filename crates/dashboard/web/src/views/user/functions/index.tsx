@@ -9,6 +9,7 @@ import { functionClient } from '@/lib/api/functions';
 import { LiveTrace } from './LiveTrace';
 import { History } from './History';
 import { Triggers } from './Triggers';
+import { useRedrive } from './useRedrive';
 import { DeadLetters } from './DeadLetters';
 import { Pager, FunctionSelect } from './Controls';
 
@@ -29,10 +30,16 @@ export default function FunctionsView({
   const api = functionClient(csrf);
   const [marker, setMarker] = useState<string>();
   const [name, setName] = useState('');
-  const [moving, setMoving] = useState(false);
   const [tab, setTab] = useState(panels[0]);
   const catalog = useResource(({ signal }) => api.list(marker, signal), [], { key: marker });
   const fn = catalog.data?.Functions.find((item) => item.FunctionName === name);
+  const redrive = useRedrive(api, name, fn?.FunctionArn);
+  const { busy: moving, progress } = redrive;
+  const moved = progress?.moved;
+  function select(value: string) {
+    redrive.reset();
+    setName(value);
+  }
   const choose = <EmptyState title={t('functions.choose')} />;
   return (
     <section className="space-y-4 text-sm text-ink">
@@ -45,7 +52,7 @@ export default function FunctionsView({
                 label={t('functions.function')}
                 disabled={moving}
                 value={name}
-                onChange={setName}
+                onChange={select}
                 options={[
                   { value: '', label: t('functions.all') },
                   ...(name && !fn
@@ -54,16 +61,6 @@ export default function FunctionsView({
                   ...data.Functions.map(({ FunctionName: value }) => ({ value, label: value })),
                 ]}
               />
-              {!moving && (
-                <Pager
-                  page={marker}
-                  next={data.NextMarker}
-                  go={(value) => {
-                    setName('');
-                    setMarker(value);
-                  }}
-                />
-              )}
               <Button
                 disabled={moving}
                 loading={catalog.refreshing}
@@ -74,6 +71,16 @@ export default function FunctionsView({
             </>
           )}
         </ResourceView>
+        {!moving && (
+          <Pager
+            page={marker}
+            next={catalog.data?.NextMarker}
+            go={(value) => {
+              select('');
+              setMarker(value);
+            }}
+          />
+        )}
       </div>
       <Tabs value={tab} onValueChange={setTab}>
         <div className="overflow-x-auto">
@@ -96,16 +103,25 @@ export default function FunctionsView({
           {fn ? <Triggers key={fn.FunctionArn} api={api} fn={fn} buckets={buckets} /> : choose}
         </TabsContent>
         <TabsContent forceMount={moving || undefined} hidden={tab !== panels[3]} value={panels[3]}>
+          {moved !== undefined && (
+            <span role="status">
+              {t(
+                moving
+                  ? moved === 1
+                    ? 'functions.moving_one'
+                    : 'functions.moving_many'
+                  : moved === 1
+                    ? 'functions.moved_one'
+                    : 'functions.moved_many',
+                { count: moved },
+              )}
+            </span>
+          )}
+          {progress?.warning && <p role="alert">{t(progress.warning)}</p>}
           {name && !fn ? (
             choose
           ) : (
-            <DeadLetters
-              key={name}
-              api={api}
-              name={name || undefined}
-              busy={moving}
-              setBusy={setMoving}
-            />
+            <DeadLetters key={name} api={api} name={name || undefined} redrive={redrive} />
           )}
         </TabsContent>
       </Tabs>

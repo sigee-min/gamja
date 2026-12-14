@@ -60,7 +60,7 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
       </div>
       {lookup && <Detail api={api} lookup={lookup} close={() => open(undefined)} />}
       <ResourceView resource={result} subject={t('functions.history')}>
-        {({ invocations, next_page }) => (
+        {({ invocations }) => (
           <>
             {!invocations.length && <EmptyState title={t('functions.no_invocations')} />}
             {invocations.map((row) => (
@@ -80,17 +80,17 @@ export function History({ name, api }: { name: string; api: FunctionClient }) {
                 </Button>
               </div>
             ))}
-            <Pager
-              page={page}
-              next={next_page}
-              go={(value) => {
-                open(undefined);
-                go(value);
-              }}
-            />
           </>
         )}
       </ResourceView>
+      <Pager
+        page={page}
+        next={result.data?.next_page}
+        go={(value) => {
+          open(undefined);
+          go(value);
+        }}
+      />
     </div>
   );
 }

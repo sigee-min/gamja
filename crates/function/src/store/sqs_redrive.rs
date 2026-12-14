@@ -19,6 +19,8 @@ const CLAIM_VISIBILITY_TIMEOUT_SECS: u32 = 30;
 const CLAIM_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 /// Bounded requested-entry budget per filtered/capped redrive pass.
 const MAX_DLQ_REDRIVE_SCAN_MESSAGES: usize = 10_000;
+/// Interactive capped requests yield after at most 20 peeks, even on empty pages.
+const CAPPED_SCAN_MESSAGES: usize = 2_000;
 /// Upper bound per `peek_messages` RPC batch.
 const PEEK_BATCH_SIZE: u32 = 100;
 
@@ -33,13 +35,17 @@ pub(super) async fn redrive_filtered_dead_letters(
     page: Option<&str>,
 ) -> FunctionResult<RedriveDeadLettersResponse> {
     let limit = max_messages.unwrap_or(MAX_DLQ_REDRIVE_SCAN_MESSAGES);
+    let scan_budget = if max_messages.is_some() {
+        CAPPED_SCAN_MESSAGES
+    } else {
+        MAX_DLQ_REDRIVE_SCAN_MESSAGES
+    };
     let mut cursor = page.filter(|s| !s.is_empty()).map(str::to_owned);
     let mut redriven_count = 0u64;
     let mut scanned = 0usize;
 
-    while scanned < MAX_DLQ_REDRIVE_SCAN_MESSAGES && (redriven_count as usize) < limit {
-        let batch_size =
-            (MAX_DLQ_REDRIVE_SCAN_MESSAGES - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
+    while scanned < scan_budget && (redriven_count as usize) < limit {
+        let batch_size = (scan_budget - scanned).min(PEEK_BATCH_SIZE as usize) as u32;
         let resp = sqs
             .peek_messages(&PeekMessagesReq {
                 queue_url: source_url.to_owned(),
@@ -90,6 +96,9 @@ pub(super) async fn redrive_filtered_dead_letters(
                     },
                 });
             }
+        }
+        if resp.next_cursor == cursor {
+            break;
         }
         cursor = resp.next_cursor;
         if cursor.is_none() {

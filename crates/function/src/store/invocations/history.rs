@@ -2,7 +2,7 @@
 use super::{
     FunctionKey, FunctionResult, GetInvocationRequest, InvocationSummary, ListInvocationsRequest,
     ListInvocationsResponse, PK_ATTR, PlatformFunctionMetadataStore, SK_ATTR, decode_record,
-    invocation_pk, invocation_sk, not_found, service_error,
+    invocation_pk, invocation_sk, service_error,
 };
 use crate::FunctionError;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -82,7 +82,12 @@ impl PlatformFunctionMetadataStore {
             .transpose()?
             .filter(|r| r.ttl > model::time::now_secs())
             .map(InvocationSummary::from)
-            .ok_or_else(|| not_found("Invocation", &req.request_id))
+            .ok_or_else(|| {
+                FunctionError::InvocationNotFound(format!(
+                    "Invocation {} does not exist",
+                    req.request_id
+                ))
+            })
     }
 
     pub(super) fn list_invocations_blocking(

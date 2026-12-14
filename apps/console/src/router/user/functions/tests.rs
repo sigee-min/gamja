@@ -29,6 +29,34 @@ const NOTIFICATIONS: &str = concat!(
     "<Event>s3:ObjectCreated:*</Event></CloudFunctionConfiguration></NotificationConfiguration>"
 );
 
+#[test]
+fn notification_catalog_identity_preserves_scope_and_removes_only_qualifiers() {
+    for (raw, account, name) in [
+        (
+            "arn:gamja:function:us-west-2:root:function:demo:prod",
+            "000000000000",
+            "demo",
+        ),
+        (
+            "arn:aws:lambda:us-west-2:000000000000:function:demo2",
+            "000000000000",
+            "demo2",
+        ),
+        (
+            "arn:gamja:function:us-west-2:123456789012:function:demo:2",
+            "123456789012",
+            "demo",
+        ),
+    ] {
+        assert_eq!(
+            catalog_function_arn(raw).ok(),
+            Some(format!(
+                "arn:aws:lambda:us-west-2:{account}:function:{name}"
+            ))
+        );
+    }
+}
+
 struct Case {
     route: &'static str,
     input: Value,
@@ -155,6 +183,7 @@ fn cases() -> Vec<Case> {
             action: s3::GET_BUCKET_NOTIFICATION,
             body: None,
             output: json!([{"id":"photos",
+            "catalog_arn":"arn:aws:lambda:us-west-2:000000000000:function:demo",
             "function_arn":"arn:gamja:function:us-west-2:root:function:demo","events":["s3:ObjectCreated:*"]}]),
         },
     ]

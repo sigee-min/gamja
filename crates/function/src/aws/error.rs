@@ -15,6 +15,7 @@ pub enum FunctionError {
     InvalidParameterValue(String),
     RequestTooLarge(String),
     ResourceNotFound(String),
+    InvocationNotFound(String),
     ResourceConflict(String),
     PreconditionFailed(String),
     AccessDenied(String),
@@ -35,6 +36,7 @@ impl FunctionError {
             Self::InvalidParameterValue(_) => "InvalidParameterValueException",
             Self::RequestTooLarge(_) => "RequestTooLargeException",
             Self::ResourceNotFound(_) => "ResourceNotFoundException",
+            Self::InvocationNotFound(_) => "InvocationNotFoundException",
             Self::ResourceConflict(_) => "ResourceConflictException",
             Self::PreconditionFailed(_) => "PreconditionFailedException",
             Self::AccessDenied(_) => "AccessDeniedException",
@@ -50,7 +52,7 @@ impl FunctionError {
                 StatusCode::BAD_REQUEST
             }
             Self::RequestTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
-            Self::ResourceNotFound(_) => StatusCode::NOT_FOUND,
+            Self::ResourceNotFound(_) | Self::InvocationNotFound(_) => StatusCode::NOT_FOUND,
             Self::ResourceConflict(_) => StatusCode::CONFLICT,
             Self::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Self::AccessDenied(_) => StatusCode::FORBIDDEN,
@@ -73,6 +75,7 @@ impl FunctionError {
             Self::InvalidParameterValue(m)
             | Self::RequestTooLarge(m)
             | Self::ResourceNotFound(m)
+            | Self::InvocationNotFound(m)
             | Self::ResourceConflict(m)
             | Self::PreconditionFailed(m)
             | Self::AccessDenied(m)

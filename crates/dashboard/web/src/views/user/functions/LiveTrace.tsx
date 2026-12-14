@@ -12,6 +12,20 @@ import {
 import { Detail, rowStyle, FunctionSelect } from './Controls';
 
 const traceLimit = 250;
+
+function validTrace(event: Partial<TraceEvent> | null): event is TraceEvent {
+  if (!event?.data) return false;
+  const { data } = event;
+  const required = [event.id, event.type, event.time, data.function_name, data.status];
+  const optional = [data.invocation_id, data.schedule_id, data.esm_uuid, data.error_type];
+  return (
+    required.every((field) => typeof field === 'string' && field.length > 0) &&
+    optional.every((field) => field === undefined || typeof field === 'string') &&
+    (data.started_ms === undefined ||
+      (Number.isSafeInteger(data.started_ms) && data.started_ms >= 0))
+  );
+}
+
 export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) {
   const [events, setEvents] = useState<TraceEvent[]>([]);
   const [type, setType] = useState('');
@@ -32,8 +46,8 @@ export function LiveTrace({ name, api }: { name: string; api: FunctionClient }) 
     stream.addEventListener('resync', () => setWarning('functions.gap'));
     stream.addEventListener('cloudevent', (message) => {
       try {
-        const event: TraceEvent = JSON.parse((message as MessageEvent<string>).data);
-        if (!event.id || !event.type || !event.data?.status) throw new Error();
+        const event: Partial<TraceEvent> | null = JSON.parse((message as MessageEvent<string>).data);
+        if (!validTrace(event)) throw new Error();
         setEvents((rows) =>
           [event, ...rows.filter((row) => row.id !== event.id)].slice(0, traceLimit),
         );

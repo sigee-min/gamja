@@ -970,24 +970,25 @@ async fn invocation_records_persist_and_expire_by_ttl() {
         .unwrap()
         .invocations;
     assert_eq!(all, vec![InvocationSummary::from(live.clone())]);
+    // Expiry must look like a missing invocation both before and after physical removal.
+    let expired_key = GetInvocationRequest {
+        function: "ttl-fn".into(),
+        started_ms: expired.started_ms,
+        request_id: expired.request_id,
+    };
     assert!(matches!(
-        store
-            .get_invocation(
-                NS,
-                GetInvocationRequest {
-                    function: "ttl-fn".into(),
-                    started_ms: expired.started_ms,
-                    request_id: expired.request_id
-                }
-            )
-            .await,
-        Err(FunctionError::ResourceNotFound(_))
+        store.get_invocation(NS, expired_key.clone()).await,
+        Err(FunctionError::InvocationNotFound(_))
     ));
 
     // Reaping at now_secs=5_000 removes only the expired record (ttl=1_000).
     let reaper = TtlReaper::new(sharded.engine(table_id));
     let reaped_first = reaper.reap_expired_once(table_id, 5_000, 100).unwrap();
     assert_eq!(reaped_first, 1);
+    assert!(matches!(
+        store.get_invocation(NS, expired_key).await,
+        Err(FunctionError::InvocationNotFound(_))
+    ));
     let remaining = store
         .list_invocations(NS, "ttl-fn".into())
         .await
