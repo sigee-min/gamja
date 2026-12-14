@@ -358,9 +358,10 @@ impl MicroStoreBranchRouter {
             let key = super::active::container_key(kind, name);
             if let Some(raw) = self.catalog.records.load(&key)? {
                 let record: super::active::ContainerRecord = super::active::decode(&raw)?;
-                if record.phase == "deleting" {
-                    return Err(Error::DatasetRetiring);
+                if !record.matches_identity(kind, name) {
+                    return Err(Error::corruption("invalid branch container identity"));
                 }
+                record.phase.check_branch_create()?;
             }
         }
         let Some(dataset) = existing.or_else(|| parse_dataset_name(name)) else {

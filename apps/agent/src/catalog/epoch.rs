@@ -6,7 +6,7 @@
 //! built in Follower mode, which skips `creating` records) triggers exactly one rebuild.
 
 use super::{
-    Catalog,
+    Catalog, RecoveryPass,
     active::{ActiveSet, ControlRecord, decode},
     kv_store,
 };
@@ -16,12 +16,12 @@ use std::sync::{Arc, atomic::Ordering};
 impl Catalog {
     pub(in crate::catalog) fn reload_active_containers(&self, is_follower: bool) -> Result<()> {
         let mut next = ActiveSet::default();
-        for phase in ["active", "creating"] {
+        for pass in [RecoveryPass::Active, RecoveryPass::Creating] {
             let mut after = None;
             loop {
                 let (keys, next_cursor) = self.records.list("active/", after.as_deref(), 128)?;
                 for key in keys {
-                    self.recover_container_entry(&mut next, &key, phase, is_follower)?;
+                    self.recover_container_entry(&mut next, &key, pass, is_follower)?;
                 }
                 after = next_cursor;
                 if after.is_none() {

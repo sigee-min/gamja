@@ -62,7 +62,8 @@ impl Drop for ClosedGate {
 #[derive(Serialize, Deserialize)]
 pub(super) struct ContainerRecord {
     pub(super) container: Container,
-    pub(super) phase: String,
+    #[serde(deserialize_with = "super::phase::ContainerPhase::decode")]
+    pub(super) phase: super::phase::ContainerPhase,
     pub(super) uid: u32,
     pub(super) gid: u32,
     pub(super) mode: u32,

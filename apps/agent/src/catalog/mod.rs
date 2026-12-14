@@ -10,6 +10,7 @@ mod epoch;
 #[cfg(test)]
 mod epoch_tests;
 mod kv_store;
+mod phase;
 mod retire;
 mod routing;
 pub mod stack_branch;
@@ -38,6 +39,7 @@ use contracts::{
 use kv_store::{CatalogKv, KvCondition, KvMutation};
 use model::{CachePadded, DatasetId, Error, Result};
 use parking_lot::{Mutex, RwLock};
+use phase::{ContainerPhase, RecoveryPass};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -236,7 +238,7 @@ impl Catalog {
         &self,
         target: &mut ActiveSet,
         key: &str,
-        phase: &str,
+        pass: RecoveryPass,
         is_follower: bool,
     ) -> Result<()> {
         let primary = load_active_index_primary(&self.records, key)?;
@@ -254,14 +256,11 @@ impl Catalog {
         if primary != container_key(record.container.kind, &record.container.name) {
             return Err(Error::Corruption("container key and name disagree".into()));
         }
-        if record.phase != phase {
-            if record.phase != "active" && record.phase != "creating" {
-                return Err(Error::Corruption("invalid active container phase".into()));
-            }
+        if record.phase.recovery_pass()? != pass {
             return Ok(());
         }
         target.validate_insert(&record.container)?;
-        if record.phase == "creating" {
+        if pass == RecoveryPass::Creating {
             if is_follower {
                 return Ok(());
             }
@@ -280,7 +279,7 @@ impl Catalog {
                 }
                 return Err(error);
             }
-            record.phase = "active".into();
+            record.phase = record.phase.activate()?;
             let bytes = encode(&record)?;
             self.records
                 .commit(|_| Ok(vec![kv_store::put_kv(primary.clone(), bytes)]))?;
@@ -307,7 +306,7 @@ impl Catalog {
                     condition: KvCondition::Missing,
                     value: Some(encode(&ContainerRecord {
                         container: c,
-                        phase: "active".into(),
+                        phase: ContainerPhase::Active,
                         uid: 0,
                         gid: 0,
                         mode: 0o755,
