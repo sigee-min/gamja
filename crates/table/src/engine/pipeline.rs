@@ -470,7 +470,7 @@ impl contracts::branch::TableMergePort for TableEngine {
         &self,
         table_id: TableId,
         key: &TableKey,
-        item: Option<&Item>,
+        item: Option<Item>,
         base_etag: Option<&str>,
         merge: &contracts::branch::MergeCtx,
     ) -> Result<contracts::branch::ApplyOutcome> {
@@ -490,7 +490,7 @@ impl contracts::branch::TableMergePort for TableEngine {
         validate_platform_key_not_reserved(&schema, key)?;
         let put = item.map(|item| PutItemReq {
             table_id,
-            item: item.clone(),
+            item,
             condition: None,
             return_values: contracts::table::ReturnValues::None,
         });

@@ -11,7 +11,7 @@ use contracts::{
     ObjectService,
     branch::{
         BranchFrameFormatSource, BranchId, BranchMergeApplier, CreateBranchReq, DiffKey,
-        TypedChange,
+        TypedChangePayload,
     },
     branch_cow::branch_obj_key,
 };
@@ -129,12 +129,17 @@ impl BranchMergeApplier for RaceOnApply {
         MemberService::S3
     }
 
-    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
+    fn apply(
+        &self,
+        entry: &contracts::branch::BranchDiffEntry,
+        payload: TypedChangePayload,
+        ctx: &MergeCtx,
+    ) -> Result<ApplyOutcome> {
         // a and b must skip in the scan. Only c reaches the conditional writer.
         assert_eq!(ctx.cursor, branch_obj_key(DATASET, "c")?);
         self.0
             .put_object_bytes(DATASET, "c", b"winner", ObjectCondition::Any, &[])?;
-        S3MergeApplier::new(self.0.clone()).apply(change, ctx)
+        S3MergeApplier::new(self.0.clone()).apply(entry, payload, ctx)
     }
 }
 

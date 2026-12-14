@@ -210,6 +210,13 @@ pub(super) fn scan_typed_page(
         inherited.chain.remove(0);
         inherited.overlay_cutoffs.remove(0);
     }
+    // Reserve a worst-case logical body before decoding a table put. A full
+    // page still classifies lookahead, but never loads its slab. Display and
+    // preflight scans carry only keys, as do deletes.
+    const TABLE_BODY_BUDGET: usize = 4 * 1024 * 1024;
+    const BODY: usize = contracts::table::MAX_ITEM_BYTES;
+    const _: () = assert!(BODY <= TABLE_BODY_BUDGET);
+    let mut remaining = TABLE_BODY_BUDGET;
     let mut changes = Vec::with_capacity(limit.min(256));
     let mut has_more = false;
 
@@ -234,6 +241,8 @@ pub(super) fn scan_typed_page(
         // then advance every matching stream even for a filtered-out row.
         let src_val = overlay_head(&src_iter, &user_key)?;
         let dst_val = overlay_head(&dst_iter, &user_key)?;
+        let emit =
+            changes.len() < limit && (remaining >= BODY || !user_key.starts_with(TABLE_KEY_PREFIX));
         let classified = classify_typed_change(
             ctx,
             scope,
@@ -248,7 +257,7 @@ pub(super) fn scan_typed_page(
             ),
             &inherited,
             target_view.as_ref(),
-            changes.len() < limit,
+            emit,
         )?;
         if src_val.is_some() {
             src_iter.discard_head();
@@ -264,7 +273,7 @@ pub(super) fn scan_typed_page(
         let Some((mut typed, history_changed)) = classified else {
             continue;
         };
-        if changes.len() >= limit {
+        if !emit {
             has_more = true;
             break;
         }
@@ -279,6 +288,12 @@ pub(super) fn scan_typed_page(
         } else {
             typed.entry.main_etag != typed.entry.base_etag || history_changed
         };
+        if let TypedChangePayload::TableItem {
+            item: Some(item), ..
+        } = &typed.payload
+        {
+            remaining -= contracts::table::validated_item_bytes(item, BODY)?;
+        }
         changes.push(ScannedChange {
             main_changed,
             raw_key: user_key,

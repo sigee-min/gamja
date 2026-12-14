@@ -1675,7 +1675,8 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
     }
     fn apply(
         &self,
-        change: &contracts::branch::TypedChange,
+        entry: &contracts::branch::BranchDiffEntry,
+        payload: contracts::branch::TypedChangePayload,
         ctx: &contracts::branch::MergeCtx,
     ) -> Result<contracts::branch::ApplyOutcome> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1684,7 +1685,7 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
         {
             before()?;
         }
-        let report = self.inner.apply(change, ctx)?;
+        let report = self.inner.apply(entry, payload, ctx)?;
         if call == self.fail_after {
             return Err(model::Error::OutcomeUnknown(
                 "injected loss after committed service effect".into(),
@@ -1767,7 +1768,7 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
 -> Result<()> {
     use contracts::branch::{BranchStatus, DeleteBranchReq};
     use model::Error;
-    for fail_after in [1, 2] {
+    for (fail_after, page_size) in [(1, 1), (1, 1000), (2, 2)] {
         let dir = tempfile::tempdir()?;
         let cfg = k4_agent_cfg(
             "merge-restart",
@@ -1791,7 +1792,7 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
         let req = test_merge_req(&id, "merge-restart-id");
         let injected = interrupted_store(&rt, fail_after, None);
         assert!(matches!(
-            injected.merge_branch_with_page_size(&req, 2),
+            injected.merge_branch_with_page_size(&req, page_size),
             Err(Error::OutcomeUnknown(_))
         ));
         assert_eq!(cdc_count(&rt, schema.id)?, fail_after);
@@ -1857,7 +1858,7 @@ fn table_merge_restart_after_mid_page_and_last_effect_keeps_exact_cdc_and_source
 fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -> Result<()> {
     use contracts::branch::{BranchStatus, DeleteBranchReq};
 
-    for committed_prefix in [0, 1] {
+    for (committed_prefix, page_size) in [(0, 3), (1, 1), (1, 1000)] {
         let dir = tempfile::tempdir()?;
         let cfg = k4_agent_cfg(
             "merge-conflict",
@@ -1893,7 +1894,7 @@ fn table_merge_conflict_at_service_boundary_can_resume_without_replaying_cdc() -
             )),
         );
         let req = test_merge_req(&source, "race-before-service");
-        let stopped = injected.merge_branch_with_page_size(&req, 3)?.0;
+        let stopped = injected.merge_branch_with_page_size(&req, page_size)?.0;
         assert_eq!(
             (stopped.applied, stopped.skipped),
             (committed_prefix as u64, 0)
@@ -2357,4 +2358,167 @@ fn routed_merge_id_cannot_attach_to_recreated_branch_on_another_shard() -> Resul
     ));
     drop((br, tables, stores));
     node.shutdown()
+}
+
+#[test]
+fn table_merge_bounds_wide_slab_decodes() -> Result<()> {
+    use contracts::branch::{
+        ApplyOutcome, BranchDiffEntry, BranchMergeApplier, MergeCtx, TypedChangePayload,
+    };
+    use contracts::table::{MAX_ITEM_BYTES, validated_item_bytes};
+    const ROWS: usize = 12;
+    use pool::branch::{DecodedTableRow, TableBranchDecoder};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountBodies {
+        inner: Arc<dyn TableBranchDecoder>,
+        applier: Arc<dyn BranchMergeApplier>,
+        bodies: AtomicUsize,
+        retained: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl BranchMergeApplier for CountBodies {
+        fn service(&self) -> MemberService {
+            MemberService::Table
+        }
+        fn apply(
+            &self,
+            entry: &BranchDiffEntry,
+            payload: TypedChangePayload,
+            ctx: &MergeCtx,
+        ) -> Result<ApplyOutcome> {
+            let TypedChangePayload::TableItem {
+                item: Some(item), ..
+            } = &payload
+            else {
+                panic!("expected put")
+            };
+            let bytes = validated_item_bytes(item, MAX_ITEM_BYTES)?;
+            let outcome = self.applier.apply(entry, payload, ctx)?;
+            self.retained.fetch_sub(bytes, Ordering::SeqCst);
+            Ok(outcome)
+        }
+    }
+    impl TableBranchDecoder for CountBodies {
+        fn row_prefix(&self, snap: &volume::Snapshot, table: &str) -> Result<Vec<u8>> {
+            self.inner.row_prefix(snap, table)
+        }
+
+        fn decode_row(
+            &self,
+            snap: &volume::Snapshot,
+            key: &[u8],
+            raw: Option<&[u8]>,
+        ) -> Result<Option<DecodedTableRow>> {
+            if let Some(bytes) = raw {
+                assert!(bytes.len() < 1024, "expected a slab reference");
+                self.bodies.fetch_add(1, Ordering::SeqCst);
+            }
+            let row = self.inner.decode_row(snap, key, raw)?;
+            if let Some(item) = row.as_ref().and_then(|r| r.item.as_ref()) {
+                let bytes = validated_item_bytes(item, MAX_ITEM_BYTES)?;
+                let live = self.retained.fetch_add(bytes, Ordering::SeqCst) + bytes;
+                assert!(live <= 4 * 1024 * 1024);
+                self.peak.fetch_max(live, Ordering::SeqCst);
+            }
+            Ok(row)
+        }
+    }
+
+    for page_size in [1, 1000] {
+        let dir = tempfile::tempdir()?;
+        let cfg = k4_agent_cfg(
+            "wide-merge",
+            "rack-a",
+            &dir.path().join("data"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            128,
+        );
+        let node = AgentNode::start(cfg.clone())?;
+        let tables = node.table_router().unwrap();
+        let mut spec = table_spec_with_stream("wide_merge");
+        spec.lsis.clear();
+        spec.gsis.clear();
+        spec.vector_indexes.clear();
+        let schema = tables.create_table(&spec)?;
+        let rt = tables.engine_for_table(schema.id)?;
+        let id = BranchId::parse("wide-source")?;
+        create_table_branch(&rt, &id, &schema.name, None)?;
+        for i in 0..ROWS {
+            let mut put = test_put(schema.id, &format!("row-{i:04}"), "branch");
+            put.item
+                .insert("data".into(), AttributeValue::S("x".repeat(399 * 1024)));
+            rt.put_item_branch(&put, Some(&branch_context(&id)))?;
+        }
+        let store = rt.branch_store();
+        let registry = store.merge_registry().as_ref().clone();
+        let counts = Arc::new(CountBodies {
+            inner: registry.table_decoder().unwrap().clone(),
+            applier: registry.applier(MemberService::Table).unwrap().clone(),
+            bodies: AtomicUsize::new(0),
+            retained: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        });
+        let registry = registry
+            .with_table_decoder(counts.clone())
+            .with_applier(counts.clone());
+        let store = store.with_merge_registry(Arc::new(registry));
+        let last = format!("row-{:04}", ROWS - 1);
+        rt.put_item(&test_put(schema.id, &last, "main"))?;
+        let mut req = test_merge_req(&id, "wide-merge-id");
+        let conflict = store.merge_branch_with_page_size(&req, page_size)?.0;
+        assert_eq!(conflict.applied, 0);
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert!(
+            matches!(&conflict.conflicts[0].key, DiffKey::Table { pk, .. }
+            if pk.get("pk") == Some(&AttributeValue::S(last)))
+        );
+        assert_eq!(counts.bodies.load(Ordering::SeqCst), 0);
+        req.strategy = MergeStrategy::PreferMain;
+        let report = store.merge_branch_with_page_size(&req, page_size)?.0;
+        assert_eq!((report.applied, report.skipped), (ROWS as u64 - 1, 1));
+        assert!(report.conflicts.is_empty());
+        assert!(report.committed_generation.is_some());
+        assert_eq!(store.merge_branch(&req)?, report);
+        // Preflight and lookahead never load a slab. Each put reaches the live conflict check once.
+        assert_eq!(counts.bodies.load(Ordering::SeqCst), ROWS);
+        assert_eq!(counts.retained.load(Ordering::SeqCst), 0);
+        let peak = counts.peak.load(Ordering::SeqCst);
+        assert!(
+            (399 * 1024 * page_size.min(10)..=MAX_ITEM_BYTES * page_size.min(10)).contains(&peak)
+        );
+        drop((store, counts, rt, tables));
+        node.shutdown()?;
+        let node = AgentNode::start(cfg)?;
+        let tables = node.table_router().unwrap();
+        let rt = tables.engine_for_table(schema.id)?;
+        assert_eq!(rt.merge_branch(&req)?, report);
+        // CDC pages can hit their byte bound well before the record limit.
+        let mut after_sequence = 0;
+        let mut seen = 0;
+        loop {
+            let page = rt.poll_cdc(&PollCdcReq {
+                table_id: schema.id,
+                partition_id: PartitionId(1),
+                after_sequence,
+                limit: 100,
+            })?;
+            if page.records.is_empty() {
+                break;
+            }
+            for record in page.records {
+                assert!(record.sequence > after_sequence);
+                after_sequence = record.sequence;
+                assert_eq!(record.kind, CdcEventKind::Insert);
+                let index = (seen + ROWS - 1) % ROWS;
+                assert_eq!(record.key.pk, KeyScalar::String(format!("row-{index:04}")));
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, ROWS);
+        drop((rt, tables));
+        node.shutdown()?;
+    }
+    Ok(())
 }
