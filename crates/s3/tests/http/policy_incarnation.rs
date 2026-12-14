@@ -1,5 +1,6 @@
 use super::*;
 use auth::authz::{ActorAuthority, Authorizer, AuthzStore, DenialEmitter, store::PolicyCondition};
+use contracts::containers::ownership::PolicyPlan;
 use contracts::containers::{BucketInstance, BucketLifecycle, Container, Create, Directory, Kind};
 
 #[derive(Default)]
@@ -387,11 +388,11 @@ async fn wrong_positive_generation_denies_signed_and_anonymous_before_cache_fill
     let dir = Arc::new(Catalog::default());
     let c = parent(&dir, store)?;
     let port = tables.tables().clone();
-    let mut actions = s3::bucket::PolicyPublisher {
+    let PolicyPlan::Publish(mut actions) = (s3::bucket::PolicyPublisher {
         authorizer: &auth,
         inline_policy: None,
         session_policy: None,
-    }
+    })
     .actions(
         OwnerSource {
             schema: tables.ensure().clone(),
@@ -404,7 +405,10 @@ async fn wrong_positive_generation_denies_signed_and_anonymous_before_cache_fill
             expected_revision: None,
             document: Some(OLD.into()),
         },
-    )?;
+    )?
+    else {
+        panic!("expected final policy plan")
+    };
     // Keep the catalog, owner, bucket id, document and revision intact.
     let TransactWriteAction::Put { item, .. } = &mut actions[1] else {
         panic!("expected policy put")
@@ -534,7 +538,10 @@ fn ordinary_put_and_recreation_defeat_prepared_create() -> Result<()> {
             },
         )
     };
-    let apply = |actions: Vec<TransactWriteAction>| {
+    let apply = |plan: PolicyPlan| {
+        let PolicyPlan::Publish(actions) = plan else {
+            panic!("expected final policy plan")
+        };
         tables.tables().transact_write(&TransactWriteReq {
             items: actions.into_iter().map(Arc::new).collect(),
             client_request_token: None,
@@ -571,5 +578,96 @@ fn ordinary_put_and_recreation_defeat_prepared_create() -> Result<()> {
     assert!(apply(stale).is_err());
     assert!(store.get_resource_policy(&c.name)?.is_none());
     assert_eq!(store.epoch_pair()?.1, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn stack_policy_plans_only_the_guarded_close_until_the_last_ack() -> Result<()> {
+    use contracts::containers::ownership::{BucketPolicy, OwnerSource, PolicyWrite};
+    let tables = mem_tables();
+    let writer = gateway_auth(&tables);
+    let mut cfg = auth::Config::new("http://127.0.0.1:8087")?;
+    cfg.network.allow_insecure_loopback = true;
+    let reader = auth::Authority::new(tables.clone(), cfg).await?;
+    let store = writer.store();
+    let c = parent(&Catalog::default(), store)?;
+    let publisher = s3::bucket::PolicyPublisher {
+        authorizer: &writer,
+        inline_policy: None,
+        session_policy: None,
+    };
+    let plan = |revision, document: &str| {
+        let port = tables.tables().clone();
+        publisher.actions(
+            OwnerSource {
+                schema: tables.ensure().clone(),
+                read: Arc::new(move |req| port.get_item(req)),
+            },
+            &c,
+            &http_principal(),
+            &PolicyWrite {
+                parent_id: c.bucket_instance_id(),
+                expected_revision: revision,
+                document: Some(document.into()),
+            },
+        )
+    };
+    let apply = |actions| {
+        tables
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(actions))
+    };
+    let PolicyPlan::Publish(initial) = plan(None, OLD)? else {
+        panic!("holder-free create")
+    };
+    assert_eq!(initial.len(), 3);
+    apply(initial)?;
+    let epoch = store.epoch_pair()?;
+    let read = |auth: &Authorizer| {
+        let mut req = auth::authz::AuthzRequest::new(
+            contracts::iam_actions::s3::LIST_BUCKET,
+            "arn:aws:s3:::test-bucket",
+        );
+        req.bucket_instance = Some(c.bucket_instance());
+        auth.capabilities_with_freshness(
+            &contracts::authz::Principal::anonymous(),
+            &[req],
+            auth::VerificationFreshness::CachedDataPlane,
+        )
+        .map(|result| result[0].decision.is_allow())
+    };
+    assert!(read(reader.authorizer())?);
+    let original = store.get_bucket_owner_record(&c.name)?;
+    let PolicyPlan::Close(close) = plan(Some(epoch.1), NEW)? else {
+        panic!("expected close")
+    };
+    assert_eq!(store.get_bucket_owner_record(&c.name)?, original);
+    let action = close.into_action(&c)?;
+    apply(vec![action.clone()])?;
+    assert!(apply(vec![action]).is_err());
+    assert!(matches!(plan(Some(epoch.1), NEW)?, PolicyPlan::Draining));
+    assert_eq!(
+        store.get_resource_policy(&c.name)?.unwrap().policy_json,
+        OLD
+    );
+    assert_eq!(store.epoch_pair()?, epoch);
+    assert!(matches!(read(&writer), Err(Error::ResourceExhausted(_))));
+    reader.sync_authz_epoch()?;
+    assert!(matches!(
+        read(reader.authorizer()),
+        Err(Error::ResourceExhausted(_))
+    ));
+    let PolicyPlan::Publish(actions) = plan(Some(epoch.1), NEW)? else {
+        panic!("expected fresh final plan")
+    };
+    assert_eq!(actions.len(), 3);
+    apply(actions.clone())?;
+    assert!(apply(actions).is_err());
+    assert_eq!(store.epoch_pair()?.1, epoch.1 + 1);
+    assert_eq!(
+        store.get_resource_policy(&c.name)?.unwrap().policy_json,
+        NEW
+    );
+    assert!(!read(reader.authorizer())?);
     Ok(())
 }

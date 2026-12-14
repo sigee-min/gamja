@@ -1,5 +1,9 @@
 //! Policy and owner preimages participate in the same transaction as the epoch.
-use super::{AuthzStore, bucket_owner_s3_key, condition_for, encode_json, resource_s3_key};
+use super::{
+    AuthzStore, bucket_owner_s3_key, condition_for, encode_json,
+    publication::{Drain, pending},
+    resource_s3_key,
+};
 use crate::{
     authz::types::{
         ActorAuthority, BucketOwnerRecord, BucketOwnerState, PolicyInput, ResourcePolicyRecord,
@@ -10,10 +14,14 @@ use crate::{
 };
 use contracts::{
     authz::{PolicyKind, validate_namespace},
-    containers::BucketInstance,
+    containers::{
+        BucketInstance,
+        ownership::{PolicyClose, PolicyPlan},
+    },
     validation::validate_bucket_name,
 };
 use model::{Error, Result, time::now_secs};
+use std::ops::ControlFlow;
 
 #[derive(Clone, Copy)]
 pub enum PolicyCondition {
@@ -82,6 +90,53 @@ fn verify_binding(
         return Err(Error::Unauthorized);
     }
     Ok(())
+}
+
+struct PreparedPolicy {
+    fence: AuthRecordMutation,
+    previous: Option<Vec<u8>>,
+    document: Option<(String, String)>,
+    bucket: String,
+    instance: BucketInstance,
+}
+
+impl PreparedPolicy {
+    fn changes(
+        &self,
+        store: &AuthzStore,
+    ) -> Result<(
+        Vec<AuthRecordMutation>,
+        Option<ResourcePolicyRecord>,
+        u64,
+        u64,
+    )> {
+        let (revision, combined, epoch_mut) = store.bump_resource_epoch_mutation()?;
+        let guard = condition_for(self.previous.as_ref());
+        let key = resource_s3_key(&self.bucket);
+        let mut result = None;
+        let mutation = if let Some((ns, json)) = &self.document {
+            let record = ResourcePolicyRecord {
+                bucket: self.bucket.clone(),
+                bucket_id: self.instance.id(),
+                owner_generation: self.instance.owner_generation,
+                revision,
+                authoring_namespace: ns.clone(),
+                policy_json: json.clone(),
+                updated_at: now_secs(),
+            };
+            let data = encode_json(&record)?;
+            result = Some(record);
+            AuthRecordMutation::put(key, guard, data).with_epoch(combined)
+        } else {
+            AuthRecordMutation::delete(key, guard)
+        };
+        Ok((
+            vec![self.fence.clone(), mutation, epoch_mut],
+            result,
+            combined,
+            revision,
+        ))
+    }
 }
 
 impl AuthzStore {
@@ -210,6 +265,50 @@ impl AuthzStore {
         .map(|(_, e)| e)
     }
 
+    /// Stack planning returns only proposed actions. It never submits a
+    /// transaction or advances a local epoch on the strength of a plan.
+    pub fn plan_bucket_policy(
+        &self,
+        actor: &ActorAuthority,
+        bucket: &str,
+        instance: BucketInstance,
+        condition: PolicyCondition,
+        document: Option<String>,
+    ) -> Result<PolicyPlan> {
+        let step = self.prepare_policy(
+            actor,
+            bucket,
+            Some(instance),
+            Some(condition),
+            document.map(|doc| (actor.caller_namespace.clone(), PolicyInput::Raw(doc))),
+        )?;
+        let table = self.resources.resolve_ro()?.ok_or(Error::NotFound)?;
+        match step {
+            ControlFlow::Break(Drain::Waiting) => Ok(PolicyPlan::Draining),
+            ControlFlow::Break(Drain::Close(change)) => {
+                let crate::table_store::RecordCondition::Revision(previous) = change.condition
+                else {
+                    return Err(changed());
+                };
+                Ok(PolicyPlan::Close(Box::new(PolicyClose::new(
+                    bucket,
+                    instance,
+                    previous,
+                    self.resources.record_action(table, &change),
+                )?)))
+            }
+            ControlFlow::Continue(prepared) => {
+                let (changes, ..) = prepared.changes(self)?;
+                Ok(PolicyPlan::Publish(
+                    changes
+                        .iter()
+                        .map(|change| self.resources.record_action(table, change))
+                        .collect(),
+                ))
+            }
+        }
+    }
+
     fn mutate_policy(
         &self,
         actor: &ActorAuthority,
@@ -218,6 +317,34 @@ impl AuthzStore {
         condition: Option<PolicyCondition>,
         document: Option<(String, PolicyInput)>,
     ) -> Result<(Option<ResourcePolicyRecord>, u64)> {
+        let prepared = match self.prepare_policy(actor, bucket, instance, condition, document)? {
+            ControlFlow::Continue(plan) => plan,
+            ControlFlow::Break(Drain::Waiting) => return Err(pending()),
+            ControlFlow::Break(Drain::Close(change)) => match self.resources.apply(&[change]) {
+                Ok(()) | Err(Error::Conflict(_)) => return Err(pending()),
+                Err(err) => return Err(err),
+            },
+        };
+        let mut result = None;
+        let epoch = self.commit_resource_cas_epoch("bucket policy CAS contention", || {
+            let (changes, record, combined, revision) = prepared.changes(self)?;
+            result = record;
+            Ok(CasStep::Apply {
+                changes,
+                output: (combined, revision),
+            })
+        })?;
+        Ok((result, epoch))
+    }
+
+    fn prepare_policy(
+        &self,
+        actor: &ActorAuthority,
+        bucket: &str,
+        instance: Option<BucketInstance>,
+        condition: Option<PolicyCondition>,
+        document: Option<(String, PolicyInput)>,
+    ) -> Result<ControlFlow<Drain, PreparedPolicy>> {
         validate_bucket_name(bucket)?;
         let document = document
             .map(|(ns, policy)| {
@@ -264,37 +391,25 @@ impl AuthzStore {
         if document.is_none() && previous.is_none() {
             return Err(Error::NotFound);
         }
-        let mut result = None;
-        let epoch = self.commit_resource_cas_epoch("bucket policy CAS contention", || {
-            let (revision, combined, epoch_mut) = self.bump_resource_epoch_mutation()?;
-            let guard = condition_for(previous.as_ref().map(|(_, raw)| raw));
-            let mutation = if let Some((ns, json)) = &document {
-                let record = ResourcePolicyRecord {
-                    bucket: bucket.into(),
-                    bucket_id: id.clone(),
-                    owner_generation: owner.generation,
-                    revision,
-                    authoring_namespace: ns.clone(),
-                    policy_json: json.clone(),
-                    updated_at: now_secs(),
-                };
-                let data = encode_json(&record)?;
-                result = Some(record);
-                AuthRecordMutation::put(key.clone(), guard, data).with_epoch(combined)
-            } else {
-                AuthRecordMutation::delete(key.clone(), guard)
-            };
-            // Preserve the exact owner CAS even when a retry observes a newer epoch.
-            let fence = AuthRecordMutation::put(
-                owner_key.clone(),
+        let owner_after = match self.close_publication(
+            owner,
+            &owner_raw,
+            active,
+            previous.as_ref().map_or(0, |(p, _)| p.revision),
+        )? {
+            ControlFlow::Break(drain) => return Ok(ControlFlow::Break(drain)),
+            ControlFlow::Continue(owner) => owner,
+        };
+        Ok(ControlFlow::Continue(PreparedPolicy {
+            fence: AuthRecordMutation::put(
+                owner_key,
                 condition_for(Some(&owner_raw)),
-                owner_raw.clone(),
-            );
-            Ok(CasStep::Apply {
-                changes: vec![fence, mutation, epoch_mut],
-                output: (combined, revision),
-            })
-        })?;
-        Ok((result, epoch))
+                encode_json(&owner_after)?,
+            ),
+            previous: previous.map(|(_, raw)| raw),
+            document,
+            bucket: bucket.into(),
+            instance: active,
+        }))
     }
 }

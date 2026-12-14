@@ -146,6 +146,52 @@ impl Publications {
         Ok(receipt.map(|r| r.incarnation))
     }
 
+    /// The owner close is the only mutation. The deployment header participates
+    /// as a condition check, so a takeover or receipt commit fences this attempt.
+    pub(in crate::catalog) fn close_policy(
+        &self,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        bucket: &contracts::containers::Container,
+        close: contracts::containers::ownership::PolicyClose,
+    ) -> Result<()> {
+        use contracts::table::{TransactWriteReq, platform_specs::auth_resource_policies_spec};
+        let db = self.db(scope, intent)?;
+        let h = self.header(&db)?;
+        h.check(lease, SystemClock.now_ms())?;
+        if intent.address.kind != stack::engine::ResourceKind::BucketPolicy
+            || bucket.name != intent.name.as_str()
+            || self.receipt(&db, &h, scope.region, intent)?.is_some()
+            || !auth_resource_policies_spec().matches_existing(
+                &self
+                    .0
+                    .router
+                    .get_table_schema(close.table_id())
+                    .map_err(storage)?,
+            )
+        {
+            return Err(storage("invalid policy close"));
+        }
+        let deadline = h
+            .lease
+            .as_ref()
+            .ok_or_else(|| storage("missing lease"))?
+            .expires_at_ms;
+        let mut req = TransactWriteReq::untokenized(vec![
+            Action::ConditionCheck {
+                table_id: db.id,
+                key: db.key(&db.dep()),
+                condition: db::condition("row_etag", Some(AttributeValue::S(h.etag))),
+            },
+            close.into_action(bucket).map_err(storage)?,
+        ]);
+        req.client_request_token = Some(token()?);
+        db.table
+            .transact_write_before(&req, deadline)
+            .map_err(storage)
+    }
+
     /// Replay checks current authorization and the complete immutable plan.
     /// No participant is invoked on a successful replay.
     pub fn publish(

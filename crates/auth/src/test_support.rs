@@ -39,6 +39,9 @@ pub(crate) struct CountingMemTable {
     pub scan_calls: AtomicUsize,
     pub fail_next_write: AtomicBool,
     pub fail_next_transact: AtomicBool,
+    pub transact_calls: AtomicUsize,
+    pub lose_next_transact_reply: AtomicBool,
+    pub after_get: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub last_get_projection: parking_lot::Mutex<Option<String>>,
     pub last_query_projection: parking_lot::Mutex<Option<String>>,
     pub batch_get_key_counts: parking_lot::Mutex<Vec<usize>>,
@@ -115,7 +118,12 @@ impl TablePort for CountingMemTable {
         self.get_calls.fetch_add(1, Ordering::AcqRel);
         self.get_item_keys.lock().push(format!("{:?}", req.key));
         *self.last_get_projection.lock() = req.projection_expr.clone();
-        self.inner.get_item(req)
+        let result = self.inner.get_item(req)?;
+        let hook = self.after_get.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(result)
     }
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
         self.inner.update_item(req)
@@ -142,12 +150,17 @@ impl TablePort for CountingMemTable {
         self.inner.batch_write(req)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
+        self.transact_calls.fetch_add(1, Ordering::Relaxed);
         if self.fail_next_transact.swap(false, Ordering::SeqCst)
             || self.fail_next_write.swap(false, Ordering::SeqCst)
         {
             return Err(Error::backend_message("injected transact failure"));
         }
-        self.inner.transact_write(req)
+        let response = self.inner.transact_write(req)?;
+        if self.lose_next_transact_reply.swap(false, Ordering::SeqCst) {
+            return Err(Error::OutcomeUnknown("lost transaction reply".into()));
+        }
+        Ok(response)
     }
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         self.inner.prepare_transact_item(req)

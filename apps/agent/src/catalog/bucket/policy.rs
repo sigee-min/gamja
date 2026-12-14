@@ -3,7 +3,7 @@
 use super::*;
 use contracts::{
     authz::AuthMethod,
-    containers::ownership::{BucketPolicy, PolicyWrite},
+    containers::ownership::{BucketPolicy, PolicyPlan, PolicyWrite},
     iam_actions::s3,
 };
 use stack::engine::canonical_json_digest;
@@ -20,26 +20,52 @@ impl Catalog {
     ) -> std::result::Result<Option<PhysicalId>, StateError> {
         use crate::catalog::stack_deploy::storage;
         let svc = Publications::new(tables.clone());
-        let (epoch, record) = self
-            .policy_parent(scope, intent, write, adapter, lease.is_none())
-            .map_err(storage)?;
-        let receipt = match lease {
-            Some(lease) => svc.replay(scope, lease, intent)?,
-            None => svc.lookup(scope, intent)?,
-        };
-        if receipt
-            .as_ref()
-            .is_some_and(|id| id.as_str() != write.parent_id)
-        {
-            return Err(storage("policy receipt parent conflict"));
+        let mut failed_close = None;
+        loop {
+            let parent = self
+                .policy_parent(scope, intent, write, adapter, lease.is_none())
+                .map_err(storage)?;
+            let receipt = match lease {
+                Some(lease) => svc.replay(scope, lease, intent)?,
+                None => svc.lookup(scope, intent)?,
+            };
+            if receipt
+                .as_ref()
+                .is_some_and(|id| id.as_str() != write.parent_id)
+            {
+                return Err(storage("policy receipt parent conflict"));
+            }
+            let Some(lease) = lease.filter(|_| receipt.is_none()) else {
+                return Ok(receipt);
+            };
+            let bucket = &parent.1.container;
+            let pending = || storage(contracts::containers::ownership::publication_pending());
+            match adapter
+                .actions(owner_source(&tables), bucket, scope.principal, write)
+                .map_err(storage)?
+            {
+                PolicyPlan::Draining => return Err(pending()),
+                PolicyPlan::Close(close) => {
+                    if let Some(error) = failed_close {
+                        return Err(error);
+                    }
+                    match svc.close_policy(scope, lease, intent, bucket, *close) {
+                        Ok(()) => return Err(pending()),
+                        // A conflicting or lost reply is not evidence of a close.
+                        // Recheck settled state once, including scope and receipt.
+                        Err(error) => failed_close = Some(error),
+                    }
+                }
+                PolicyPlan::Publish(actions) => {
+                    let owner =
+                        Buckets::policy(self, tables, scope, intent, write, actions, parent)
+                            .map_err(storage)?;
+                    return svc
+                        .publish(scope, lease, owner.descriptor().map_err(storage)?, &owner)
+                        .map(Some);
+                }
+            }
         }
-        let Some(lease) = lease.filter(|_| receipt.is_none()) else {
-            return Ok(receipt);
-        };
-        let owner = Buckets::policy(self, tables, scope, intent, write, adapter, (epoch, record))
-            .map_err(storage)?;
-        svc.publish(scope, lease, owner.descriptor().map_err(storage)?, &owner)
-            .map(Some)
     }
 
     fn policy_parent(
@@ -115,6 +141,56 @@ impl Catalog {
     }
 }
 
+// Auth table resolution normally allows provisioning or migration. A stack
+// policy plan may only inspect the existing tables, even on its first read.
+struct ExistingPolicyTables(Arc<MicroStoreTableRouter>);
+
+impl contracts::table::PlatformTableEnsurePort for ExistingPolicyTables {
+    fn ensure_platform_tables(
+        &self,
+        req: &contracts::table::EnsurePlatformTablesRequest,
+    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+        use contracts::table::{
+            EnsurePlatformTablesReply, EnsuredPlatformTable, TableName,
+            platform_specs::auth_policies_spec,
+        };
+        req.validate()?;
+        let [spec] = req.tables.as_slice() else {
+            return Err(changed());
+        };
+        if spec != &auth_resource_policies_spec() && spec != &auth_policies_spec() {
+            return Err(Error::Unauthorized);
+        }
+        let schema = self
+            .0
+            .get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
+        if !spec.matches_existing(&schema) {
+            return Err(changed());
+        }
+        Ok(EnsurePlatformTablesReply {
+            tables: vec![EnsuredPlatformTable {
+                table_id: schema.id,
+                name: schema.name,
+                service: spec.service,
+                created: false,
+            }],
+        })
+    }
+}
+
+fn owner_source(tables: &Arc<MicroStoreTableRouter>) -> OwnerSource {
+    let router = tables.clone();
+    OwnerSource {
+        schema: Arc::new(ExistingPolicyTables(tables.clone())),
+        read: Arc::new(move |req| {
+            router
+                .engine_for_table(req.table_id)?
+                .engine()
+                .get_settled_item(req)
+        }),
+    }
+}
+
 impl<'a> Buckets<'a> {
     #[cfg(test)]
     pub(crate) fn plan_policy(
@@ -126,7 +202,16 @@ impl<'a> Buckets<'a> {
         adapter: &dyn BucketPolicy,
     ) -> Result<Self> {
         let parent = catalog.policy_parent(scope, intent, write, adapter, false)?;
-        Self::policy(catalog, tables, scope, intent, write, adapter, parent)
+        let PolicyPlan::Publish(actions) = adapter.actions(
+            owner_source(&tables),
+            &parent.1.container,
+            scope.principal,
+            write,
+        )?
+        else {
+            return Err(changed());
+        };
+        Self::policy(catalog, tables, scope, intent, write, actions, parent)
     }
     fn policy(
         catalog: &'a Catalog,
@@ -134,21 +219,10 @@ impl<'a> Buckets<'a> {
         scope: &Scope<'_>,
         intent: &Intent,
         write: &PolicyWrite,
-        adapter: &dyn BucketPolicy,
+        actions: Vec<Action>,
         parent: (u64, ContainerRecord),
     ) -> Result<Self> {
         let (epoch, record) = parent;
-        let router = tables.clone();
-        let source = OwnerSource {
-            schema: tables.clone(),
-            read: Arc::new(move |req| {
-                router
-                    .engine_for_table(req.table_id)?
-                    .engine()
-                    .get_settled_item(req)
-            }),
-        };
-        let actions = adapter.actions(source, &record.container, scope.principal, write)?;
         let [
             Action::Put {
                 table_id,

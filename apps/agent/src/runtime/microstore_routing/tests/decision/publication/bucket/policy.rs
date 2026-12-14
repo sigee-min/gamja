@@ -1,7 +1,7 @@
 //! Test decision delivery independently of the protocol adapter. All three
 //! conditional owner actions target the real resource policy table.
 use super::*;
-use contracts::containers::ownership::{BucketPolicy, PolicyWrite};
+use contracts::containers::ownership::{BucketPolicy, PolicyPlan, PolicyWrite};
 
 impl BucketPolicy for Fixture {
     fn authorize(&self, p: &Principal, c: &Container, action: &str) -> Result<()> {
@@ -20,7 +20,7 @@ impl BucketPolicy for Fixture {
         c: &Container,
         _: &Principal,
         write: &PolicyWrite,
-    ) -> Result<Vec<TransactWriteAction>> {
+    ) -> Result<PolicyPlan> {
         let table_id = owner_table(source)?;
         let id = c.bucket_instance_id();
         let put = |pk: &str, value: &str, guard| {
@@ -32,7 +32,7 @@ impl BucketPolicy for Fixture {
                 condition: Some(guard),
             }
         };
-        Ok(vec![
+        Ok(PolicyPlan::Publish(vec![
             put(
                 "test",
                 &id,
@@ -51,7 +51,7 @@ impl BucketPolicy for Fixture {
                 condition(None),
             ),
             put("epoch", "1", condition(None)),
-        ])
+        ]))
     }
 }
 
@@ -272,5 +272,205 @@ fn undecided_policy_stays_fenced_until_abort() -> Result<()> {
     assert_eq!(cat.bucket("orders")?, dataset(&p.descriptor));
     assert!(owner.pending(None, 1)?.entries.is_empty());
     assert_eq!(usage(&t), stopped.baseline);
+    Ok(())
+}
+
+// The agent cannot depend on auth or S3. Exercise the typed port with opaque
+// images and the real conditional owner key, registry, quorum and decision log.
+use contracts::containers::ownership::{BUCKET_OWNER_S3_PREFIX, PolicyClose, revision_condition};
+use model::ChunkId;
+
+struct HeldPolicy;
+
+fn owner_image(table_id: TableId, before: Option<&[u8]>, after: &[u8]) -> TransactWriteAction {
+    use AttributeValue::{B, S};
+    let key = format!("{BUCKET_OWNER_S3_PREFIX}orders");
+    TransactWriteAction::Put {
+        table_id,
+        item: Item::from([
+            ("pk".into(), S("other".into())),
+            ("sk".into(), S(key.clone())),
+            ("full_key".into(), S(key)),
+            ("key_bucket".into(), S("all".into())),
+            ("val".into(), B(after.into())),
+            ("rev".into(), B(ChunkId::from_bytes(after).0.to_vec())),
+        ]),
+        condition: Some(before.map_or_else(
+            || condition(None),
+            |value| revision_condition(ChunkId::from_bytes(value)),
+        )),
+    }
+}
+
+fn image_read(table_id: TableId) -> GetItemReq {
+    GetItemReq {
+        table_id,
+        key: TableKey {
+            pk: KeyScalar::String("other".into()),
+            sk: Some(KeyScalar::String(format!("{BUCKET_OWNER_S3_PREFIX}orders"))),
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    }
+}
+
+fn read_image(t: &MicroStoreTableRouter, id: TableId) -> Result<AttributeValue> {
+    Ok(t.engine_for_table(id)?
+        .engine()
+        .get_settled_item(&image_read(id))?
+        .item
+        .unwrap()["val"]
+        .clone())
+}
+
+impl BucketPolicy for HeldPolicy {
+    fn authorize(&self, p: &Principal, c: &Container, action: &str) -> Result<()> {
+        Fixture.authorize(p, c, action)
+    }
+
+    fn actions(
+        &self,
+        source: OwnerSource,
+        c: &Container,
+        p: &Principal,
+        write: &PolicyWrite,
+    ) -> Result<PolicyPlan> {
+        let read = source.read.clone();
+        let PolicyPlan::Publish(mut actions) = Fixture.actions(source, c, p, write)? else {
+            unreachable!()
+        };
+        let table = actions[0].table_id();
+        let row = read(&image_read(table))?.item.unwrap();
+        let AttributeValue::B(value) = &row["val"] else {
+            unreachable!()
+        };
+        match value.as_slice() {
+            b"held" => Ok(PolicyPlan::Close(Box::new(PolicyClose::new(
+                &c.name,
+                c.bucket_instance(),
+                ChunkId::from_bytes(value),
+                owner_image(table, Some(value), b"closed"),
+            )?))),
+            b"closed" => Ok(PolicyPlan::Draining),
+            b"acked" => {
+                actions[0] = owner_image(table, Some(value), b"published");
+                Ok(PolicyPlan::Publish(actions))
+            }
+            _ => panic!("a completed receipt must bypass planning"),
+        }
+    }
+}
+
+#[test]
+fn policy_close_survives_promotion_and_replans_only_after_ack() -> Result<()> {
+    use AttributeValue::B;
+    let principal = principal();
+    let scope = scope(&principal);
+    with_promotion(
+        |t| {
+            let cat = catalog(t)?;
+            let tables = Arc::new(t.clone());
+            let stale = acquire(t, "old");
+            let id = cat
+                .publish_bucket(tables.clone(), &scope, &stale, &intent(), &Fixture)
+                .unwrap();
+            let (i, write) = request(&id);
+            let table = t
+                .get_table_schema_by_name(&TableName::parse(
+                    &platform_specs::auth_resource_policies_spec().name,
+                )?)?
+                .id;
+            t.transact_write(&TransactWriteReq::untokenized(vec![owner_image(
+                table, None, b"held",
+            )]))?;
+            let publish =
+                |lease| cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy);
+            assert!(release(t, &stale));
+            let lease = acquire(t, "next");
+            assert!(publish(Some(&stale)).is_err());
+            assert!(publish(None).unwrap().is_none());
+            assert_eq!(read_image(t, table)?, B(b"held".to_vec()));
+            let start = std::time::Instant::now();
+            let err = publish(Some(&lease)).unwrap_err();
+            println!("quorum close {:?}", start.elapsed());
+            assert!(
+                err.to_string()
+                    .contains("bucket policy publication pending"),
+                "{err}"
+            );
+            assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
+            assert!(publish(None).unwrap().is_none());
+            assert!(Buckets::recovery(&cat).pending(None, 1)?.entries.is_empty());
+            check(t, false)?;
+            Ok((id, table, lease))
+        },
+        |t, state| {
+            assert!(read_image(t, state.1).is_err());
+            Ok(state)
+        },
+        |t, (id, table, lease)| {
+            let cat = catalog(t)?;
+            let (i, write) = request(&id);
+            let tables = Arc::new(t.clone());
+            let publish =
+                |lease| cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy);
+            assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
+            assert!(
+                publish(Some(&lease))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("bucket policy publication pending")
+            );
+            assert!(publish(None).unwrap().is_none());
+            check(t, false)?;
+            let ack =
+                TransactWriteReq::untokenized(vec![owner_image(table, Some(b"closed"), b"acked")]);
+            t.transact_write(&ack)?;
+            assert!(t.transact_write(&ack).is_err());
+            let start = std::time::Instant::now();
+            assert_eq!(publish(Some(&lease)).unwrap().as_ref(), Some(&id));
+            println!("quorum publish {:?}", start.elapsed());
+            assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
+            check(t, true)?;
+            for l in [None, Some(&lease)] {
+                assert_eq!(publish(l).unwrap().as_ref(), Some(&id));
+            }
+            assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
+            check(t, true)
+        },
+    )
+}
+
+#[test]
+fn close_requires_exact_owner_key_instance_and_revision() -> Result<()> {
+    let mut c = Container {
+        kind: Kind::Bucket,
+        name: "orders".into(),
+        id: "orders".into(),
+        dataset: 12,
+        revision: 7,
+        slot: 0,
+        read_only: false,
+        creation_token: Some(contracts::containers::bucket_creation_token("orders", 3, 1)),
+    };
+    let instance = c.bucket_instance();
+    let guard = ChunkId::from_bytes(b"held");
+    let valid = || owner_image(TableId(9), Some(b"held"), b"closed");
+    let mut wrong = valid();
+    let TransactWriteAction::Put { item, .. } = &mut wrong else {
+        unreachable!()
+    };
+    item.insert(
+        "sk".into(),
+        AttributeValue::S(format!("{BUCKET_OWNER_S3_PREFIX}other")),
+    );
+    assert!(PolicyClose::new("orders", instance, guard, wrong).is_err());
+    assert!(
+        PolicyClose::new("orders", instance, ChunkId::from_bytes(b"changed"), valid()).is_err()
+    );
+    let close = PolicyClose::new("orders", instance, guard, valid())?;
+    c.revision += 1;
+    assert!(close.into_action(&c).is_err());
     Ok(())
 }
