@@ -99,9 +99,16 @@ impl MicroStoreRouter {
         updated.dataset_routes.extend(discovered.datasets);
         updated.key_routes.extend(discovered.keys);
         let first = updated.shards.len();
-        let mut disks = self.lock_disks()?;
-        prepare(first..first + new_shards.len())?;
         updated.shards.extend(new_shards);
+        // Rebuild the sorted ID index so every new routing candidate is also
+        // resolvable by its durable pin in the same published snapshot.
+        let updated = routing::RouterTopology::new(
+            updated.shards,
+            updated.dataset_routes,
+            updated.key_routes,
+        );
+        let mut disks = self.lock_disks()?;
+        prepare(first..updated.shards.len())?;
 
         disks.insert(disk_id);
         self.topology.store(Arc::new(updated));
