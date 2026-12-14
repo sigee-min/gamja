@@ -388,6 +388,7 @@ pub struct OverlayView {
     store: Arc<Store>,
     branch_id: BranchId,
     resolved: View,
+    historical: Option<Arc<Snapshot>>,
     base_snapshot: Option<Arc<Snapshot>>,
 }
 
@@ -400,6 +401,9 @@ impl OverlayView {
             store,
             branch_id: branch_id.clone(),
             resolved,
+            historical: as_of
+                .filter(|point| !point.is_latest())
+                .map(|_| Arc::new(snap)),
             base_snapshot: None,
         })
     }
@@ -440,7 +444,10 @@ impl OverlayView {
         Ok(OverlaySnapshot {
             resolved: Cow::Borrowed(&self.resolved),
             base_snapshot: self.base_snapshot.as_deref(),
-            snapshot: self.store.snapshot()?,
+            snapshot: match &self.historical {
+                Some(snapshot) => Arc::clone(snapshot),
+                None => Arc::new(self.store.snapshot()?),
+            },
         })
     }
 
@@ -484,7 +491,7 @@ impl OverlayView {
 pub struct OverlaySnapshot<'a> {
     resolved: Cow<'a, View>,
     base_snapshot: Option<&'a Snapshot>,
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
 }
 
 impl OverlaySnapshot<'static> {
@@ -498,7 +505,7 @@ impl OverlaySnapshot<'static> {
         Ok(Self {
             resolved: Cow::Owned(resolved),
             base_snapshot: None,
-            snapshot,
+            snapshot: Arc::new(snapshot),
         })
     }
 
@@ -510,7 +517,7 @@ impl OverlaySnapshot<'static> {
 
 impl OverlaySnapshot<'_> {
     /// Borrow the same Store snapshot for reads of referenced data.
-    pub const fn store_snapshot(&self) -> &Snapshot {
+    pub fn store_snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
 

@@ -312,6 +312,45 @@ fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
 }
 
 #[test]
+fn open_historical_handle_survives_delete_recreate_and_prune() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let clock = Arc::new(AtomicU64::new(1000));
+    let branches = BranchStore::with_clock(
+        open_test_store(&dir.path().join("handle.img"), 64 << 20),
+        Arc::new({
+            let clock = clock.clone();
+            move || clock.load(Ordering::Relaxed)
+        }),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    branches.put_main(b"k", b"original")?;
+    clock.store(2000, Ordering::Relaxed);
+    branches.delete_main(b"k")?;
+    clock.store(3000, Ordering::Relaxed);
+    branches.put_main(b"k", b"new")?;
+    let main = BranchId::main();
+    let old = branches.open_view(&main, Some(AsOfPoint::TimestampMs(1000)))?;
+    let deleted = branches.open_view(&main, Some(AsOfPoint::TimestampMs(2000)))?;
+    let control = old.snapshot()?;
+    for prune in [false, true] {
+        if prune {
+            branches.prune_history_through(None)?;
+        }
+        assert_eq!(old.get(b"k")?, control.get(b"k")?);
+        assert_eq!(
+            old.scan_merged(b"k", None, 1)?,
+            vec![(b"k".to_vec(), b"original".to_vec())]
+        );
+        assert_eq!(deleted.get(b"k")?, None);
+        assert_eq!(
+            branches.open_view(&main, None)?.get(b"k")?.as_deref(),
+            Some(b"new".as_slice())
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<()> {
     use contracts::branch_cow::pins::{self, HistoryPinKind};
     let kinds = [
