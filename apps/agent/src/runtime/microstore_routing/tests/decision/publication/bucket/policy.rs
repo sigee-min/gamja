@@ -261,6 +261,11 @@ fn undecided_policy_stays_fenced_until_abort() -> Result<()> {
         bucket: p.decision.bucket(),
         after: None,
     })?;
+    // The owner vote has been released, but projection still owes the
+    // directory its parent. Ordinary lifecycle mutations remain fenced.
+    hidden(&cat, &p)?;
+    assert!(visible_owner(&t)?.is_some());
+    check(&t, false)?;
     assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
     check(&t, false)?;
     assert!(svc.lookup(&scope, &p.descriptor.intent).unwrap().is_none());

@@ -29,14 +29,32 @@ impl BucketOwnerRecord {
     /// Control-plane callers that already check ownership must evaluate
     /// against the same active record, never an independently resolved name.
     pub fn active_instance(&self, name: &str) -> Result<BucketInstance> {
+        if self.state != BucketOwnerState::Active {
+            return Err(Error::Unauthorized);
+        }
+        self.bound_instance(name)
+    }
+
+    /// A stale catalog miss must never reclaim an owner whose parent
+    /// was published after that observation.
+    pub fn deleting_through(&self, name: &str, retired_through: u64) -> Result<bool> {
+        Ok(self.state == BucketOwnerState::Deleting
+            && self.bound_instance(name)?.revision <= retired_through)
+    }
+
+    fn bound_instance(&self, name: &str) -> Result<BucketInstance> {
         let id = self.bucket_id.as_deref().ok_or(Error::Unauthorized)?;
         let (ds, rev) = id.split_once(':').ok_or(Error::Unauthorized)?;
         let instance = BucketInstance {
+            owner_generation: self.generation,
             dataset: model::DatasetId(ds.parse().map_err(|_| Error::Unauthorized)?),
             revision: rev.parse().map_err(|_| Error::Unauthorized)?,
         };
-        if self.state != BucketOwnerState::Active
-            || self.creation_token.as_deref().is_none_or(str::is_empty)
+        if self
+            .creation_token
+            .as_deref()
+            .and_then(|token| contracts::containers::bucket_owner_generation(name, token))
+            != Some(self.generation)
             || self.bucket != name
             || instance.revision == 0
             || instance.id() != id
@@ -46,6 +64,24 @@ impl BucketOwnerRecord {
         }
         Ok(instance)
     }
+}
+
+fn verify_binding(
+    bucket: &str,
+    row: &ResourcePolicyRecord,
+    instance: Option<BucketInstance>,
+) -> Result<()> {
+    let admitted = instance.ok_or(Error::Unauthorized)?;
+    if row.bucket != bucket
+        || row.revision == 0
+        || admitted.revision == 0
+        || admitted.owner_generation == 0
+        || admitted.owner_generation != row.owner_generation
+        || admitted.id() != row.bucket_id
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 impl AuthzStore {
@@ -77,19 +113,21 @@ impl AuthzStore {
 
     pub fn get_resource_policy(&self, bucket: &str) -> Result<Option<ResourcePolicyRecord>> {
         validate_bucket_name(bucket)?;
-        let row = self.load_json_with_raw::<ResourcePolicyRecord>(
-            &self.resources,
-            &resource_s3_key(bucket),
-        )?;
-        if let Some((r, _)) = &row
-            && (r.bucket != bucket
-                || r.owner_generation == 0
-                || r.revision == 0
-                || r.bucket_id.is_empty())
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(row.map(|(r, _)| r))
+        // Management callers have no admission. Fetch both bindings in
+        // one batch. Data-plane callers use resource_policy_for directly.
+        let key = resource_s3_key(bucket);
+        let owner_key = bucket_owner_s3_key(bucket);
+        let rows = self
+            .resources
+            .load_batch(&[key.clone(), owner_key.clone()])?;
+        let Some(raw) = rows.get(&key) else {
+            return Ok(None);
+        };
+        let owner: BucketOwnerRecord =
+            super::decode_json(rows.get(&owner_key).ok_or(Error::Unauthorized)?)?;
+        let record = super::decode_json(raw)?;
+        verify_binding(bucket, &record, Some(owner.active_instance(bucket)?))?;
+        Ok(Some(record))
     }
 
     /// Control-plane policy simulation has no S3 request lease. Pin the
@@ -112,13 +150,16 @@ impl AuthzStore {
         bucket: &str,
         instance: Option<BucketInstance>,
     ) -> Result<Option<ResourcePolicyRecord>> {
-        let row = self.get_resource_policy(bucket)?;
-        if let Some(r) = &row
-            && !instance.is_some_and(|i| i.id() == r.bucket_id)
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(row)
+        validate_bucket_name(bucket)?;
+        let Some((row, _)) = self.load_json_with_raw::<ResourcePolicyRecord>(
+            &self.resources,
+            &resource_s3_key(bucket),
+        )?
+        else {
+            return Ok(None);
+        };
+        verify_binding(bucket, &row, instance)?;
+        Ok(Some(row))
     }
 
     pub fn put_resource_policy(

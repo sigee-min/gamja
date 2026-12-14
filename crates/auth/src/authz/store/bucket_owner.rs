@@ -6,7 +6,9 @@ use crate::{
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
     table_store::{AuthRecordMutation, RecordCondition},
 };
-use contracts::{authz::validate_namespace, validation::validate_bucket_name};
+use contracts::{
+    authz::validate_namespace, containers::bucket_creation_token, validation::validate_bucket_name,
+};
 use model::{
     ChunkId, Error, Result,
     time::{now_ms, now_secs},
@@ -88,11 +90,16 @@ impl AuthzStore {
                             )
                         } else {
                             let next_gen = rec.generation.saturating_add(1).max(1);
-                            let token = format!("{bucket}:{next_gen}:{next_attempt}");
+                            let token = bucket_creation_token(bucket, next_gen, next_attempt);
                             (next_gen, next_attempt, token, condition_for(Some(&raw)))
                         }
                     }
-                    None => (1, 1, format!("{bucket}:1:1"), RecordCondition::Missing),
+                    None => (
+                        1,
+                        1,
+                        bucket_creation_token(bucket, 1, 1),
+                        RecordCondition::Missing,
+                    ),
                 };
                 let record = BucketOwnerRecord {
                     bucket: bucket.to_owned(),

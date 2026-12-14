@@ -107,9 +107,9 @@ impl S3Access for Access {
                 })
                 .await
                 .map_err(|_| s3s::s3_error!(ServiceUnavailable))?
-                .map(|live| {
-                    let instance = live.as_ref().map(|c| c.bucket_instance());
-                    lifecycle = live;
+                .map(|observation| {
+                    let instance = observation.live.as_ref().map(|c| c.bucket_instance());
+                    lifecycle = Some(observation);
                     (instance, None)
                 })
             }
@@ -564,6 +564,7 @@ mod tests {
         fn bucket_instance(&self, name: &str) -> model::Result<BucketInstance> {
             Ok(BucketInstance {
                 dataset: self.bucket(name)?,
+                owner_generation: 0,
                 revision: 1,
             })
         }

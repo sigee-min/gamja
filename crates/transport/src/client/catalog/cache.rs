@@ -96,6 +96,7 @@ mod tests {
                 BucketInstance {
                     dataset: DatasetId(i + 1),
                     revision: 1,
+                    owner_generation: 0,
                 },
             );
         }
@@ -141,6 +142,7 @@ mod tests {
                             BucketInstance {
                                 dataset: DatasetId(t * 1000 + i + 1),
                                 revision: 1,
+                                owner_generation: 0,
                             },
                         );
                         let _ = c.get(Kind::Bucket, &name);

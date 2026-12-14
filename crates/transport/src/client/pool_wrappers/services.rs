@@ -37,6 +37,7 @@ impl PooledCatalogClient {
 
 impl Directory for PooledCatalogClient {
     delegate_pooled! {
+        fn bucket_lifecycle(&self, name: &str) -> Result<contracts::containers::BucketLifecycle>;
         fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>>;
         fn create(&self, request: Create) -> Result<Container>;
         fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()>;

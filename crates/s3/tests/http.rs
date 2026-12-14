@@ -492,7 +492,7 @@ impl contracts::containers::Directory for StaticDirectory {
                 revision: 1,
                 slot: 0,
                 read_only: false,
-                creation_token: None,
+                creation_token: Some(contracts::containers::bucket_creation_token(name, 1, 1)),
             })
             .collect())
     }

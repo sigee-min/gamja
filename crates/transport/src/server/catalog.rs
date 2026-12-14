@@ -108,7 +108,17 @@ fn dispatch(
     match cmd {
         cat_wire::CMD_LIST => {
             let kind = cat_wire::decode_kind(&mut d)?;
+            let name = cat_wire::decode_opt_string(&mut d)?;
             d.finish()?;
+            if let Some(name) = name {
+                if kind != contracts::containers::Kind::Bucket {
+                    return Err(Error::InvalidArgument(
+                        "expected bucket lifecycle lookup".into(),
+                    ));
+                }
+                cat_wire::encode_lifecycle(&mut enc, &directory.bucket_lifecycle(&name)?)?;
+                return enc.finish();
+            }
             let list = directory.containers(kind)?;
             if list.len() > cat_wire::MAX_CATALOG_CONTAINERS {
                 return Err(Error::Corruption(
@@ -151,6 +161,7 @@ fn dispatch(
                 let id = leases.insert(admission.guard, Duration::from_millis(u64::from(ttl)))?;
                 cat_wire::encode_dataset(&mut enc, admission.instance.dataset);
                 enc.u64(admission.instance.revision);
+                enc.u64(admission.instance.owner_generation);
                 enc.u64(id);
                 enc.u32(ttl);
                 return enc.finish();
@@ -166,6 +177,7 @@ fn dispatch(
             };
             cat_wire::encode_dataset(&mut enc, dataset.dataset);
             enc.u64(dataset.revision);
+            enc.u64(dataset.owner_generation);
         }
         cat_wire::CMD_LEASE_ENTER => {
             let dataset = cat_wire::decode_dataset(&mut d)?;

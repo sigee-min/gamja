@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 mod policy;
 const PENDING: &str = "bucket-publication/";
-const STAGED: &str = "reserved";
+pub(super) const STAGED: &str = "reserved";
 
 fn pending_key(name: &str) -> String {
     format!("{PENDING}{name}")

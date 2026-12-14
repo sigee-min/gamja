@@ -1,10 +1,12 @@
 use super::*;
 use auth::authz::{ActorAuthority, Authorizer, AuthzStore, DenialEmitter, store::PolicyCondition};
-use contracts::containers::{BucketInstance, Container, Create, Directory, Kind};
+use contracts::containers::{BucketInstance, BucketLifecycle, Container, Create, Directory, Kind};
 
 #[derive(Default)]
 struct Catalog {
     current: Mutex<Option<Container>>,
+    reserved: Mutex<Option<Container>>,
+    delete_attempts: AtomicU64,
     next: AtomicU64,
     reads: AtomicU64,
     active: Arc<AtomicU64>,
@@ -16,6 +18,27 @@ impl Drop for Guard {
     }
 }
 impl Directory for Catalog {
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
+        if let Some(c) = self
+            .reserved
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|c| c.name == name)
+        {
+            return Ok(BucketLifecycle::Reserved(c.clone()));
+        }
+        Ok(self
+            .containers(Kind::Bucket)?
+            .into_iter()
+            .find(|c| c.name == name)
+            .map_or(
+                BucketLifecycle::Absent {
+                    retired_through: self.next.load(Ordering::SeqCst),
+                },
+                BucketLifecycle::Active,
+            ))
+    }
     fn containers(&self, _: Kind) -> Result<Vec<Container>> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(self.current.lock().unwrap().iter().cloned().collect())
@@ -49,6 +72,7 @@ impl Directory for Catalog {
     }
     fn delete(&self, _: Kind, name: &str, revision: u64) -> Result<()> {
         let mut current = self.current.lock().unwrap();
+        self.delete_attempts.fetch_add(1, Ordering::SeqCst);
         if self.active.load(Ordering::SeqCst) != 0
             || current
                 .as_ref()
@@ -266,6 +290,153 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     assert!(a.store().get_resource_policy("test-bucket")?.is_none());
     reader.stop().await;
     writer.stop().await;
+    Ok(())
+}
+
+async fn policy_reader(
+    dir: Arc<Catalog>,
+    tables: &PlatformTableClient,
+    auth: &Arc<Authorizer>,
+    gate: Arc<Gate>,
+) -> Running {
+    let mut cfg = Config::new(memory_persistent_state(), dir);
+    cfg.security.credential_provider = Some(Arc::new(Delayed {
+        gate,
+        inner: HttpAuthzProvider {
+            authorizer: auth.clone(),
+            principal: http_principal(),
+        },
+    }));
+    cfg.security.authorizer = Some(gateway_kit::security::GatewayAuthorizer::for_test(
+        auth.clone(),
+        tables.clone(),
+    ));
+    Running::serve_config(Arc::new(MemoryStore::default()), cfg).await
+}
+
+fn parent(dir: &Catalog, store: &AuthzStore) -> Result<Container> {
+    let owner = store.record_bucket_owner("test-bucket", "root", "1:1")?;
+    dir.create(Create {
+        kind: Kind::Bucket,
+        name: owner.bucket,
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: owner.creation_token,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorized_delete_during_policy_prepare_preserves_parent_on_abort() -> Result<()> {
+    let tables = mem_tables();
+    let auth = gateway_auth(&tables);
+    let store = auth.store();
+    let dir = Arc::new(Catalog::default());
+    let c = parent(&dir, store)?;
+    // Allow DeleteBucket but retain an explicit deny on ListBucket.
+    let document = NEW.replace("s3:GetBucketLocation", "s3:DeleteBucket");
+    store.write_bucket_policy(
+        &ActorAuthority::root(),
+        &c.name,
+        c.bucket_instance(),
+        None,
+        Some(document),
+    )?;
+    let owner = store.get_bucket_owner(&c.name)?.unwrap();
+    let policy = store.get_resource_policy(&c.name)?.unwrap();
+    let epoch = store.epoch_pair()?;
+    let gate = Arc::new(Gate::default());
+    let server = policy_reader(dir.clone(), &tables, &auth, gate.clone()).await;
+    gate.pause.store(true, Ordering::SeqCst);
+    let addr = server.address;
+    let delete = tokio::spawn(async move {
+        request(addr, "DELETE", "/test-bucket", vec![], &[], Some(SECRET))
+            .await
+            .status
+    });
+    gate.started.notified().await;
+    // Catalog prepare hides the parent. Keep it reserved through the
+    // failed delete and its recovery lookup, then project the abort.
+    *dir.reserved.lock().unwrap() = dir.current.lock().unwrap().take();
+    gate.resume.notify_one();
+    assert_eq!(delete.await.unwrap(), 409);
+    assert_eq!(dir.delete_attempts.load(Ordering::SeqCst), 1);
+    assert!(dir.containers(Kind::Bucket)?.is_empty());
+    *dir.current.lock().unwrap() = dir.reserved.lock().unwrap().take();
+    assert_eq!(dir.bucket_instance(&c.name)?, c.bucket_instance());
+    assert_eq!(store.get_bucket_owner(&c.name)?, Some(owner));
+    assert_eq!(store.get_resource_policy(&c.name)?, Some(policy));
+    assert_eq!(store.epoch_pair()?, epoch);
+    assert_eq!(
+        request(addr, "HEAD", "/test-bucket", vec![], &[], Some(SECRET))
+            .await
+            .status,
+        403
+    );
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_positive_generation_denies_signed_and_anonymous_before_cache_fill() -> Result<()> {
+    use contracts::containers::ownership::{BucketPolicy, OwnerSource, PolicyWrite};
+    let tables = mem_tables();
+    let auth = gateway_auth(&tables);
+    let store = auth.store();
+    let dir = Arc::new(Catalog::default());
+    let c = parent(&dir, store)?;
+    let port = tables.tables().clone();
+    let mut actions = s3::bucket::PolicyPublisher {
+        authorizer: &auth,
+        inline_policy: None,
+        session_policy: None,
+    }
+    .actions(
+        OwnerSource {
+            schema: tables.ensure().clone(),
+            read: Arc::new(move |req| port.get_item(req)),
+        },
+        &c,
+        &http_principal(),
+        &PolicyWrite {
+            parent_id: c.bucket_instance_id(),
+            expected_revision: None,
+            document: Some(OLD.into()),
+        },
+    )?;
+    // Keep the catalog, owner, bucket id, document and revision intact.
+    let TransactWriteAction::Put { item, .. } = &mut actions[1] else {
+        panic!("expected policy put")
+    };
+    let AttributeValue::B(raw) = item.get_mut("val").unwrap() else {
+        panic!("expected policy bytes")
+    };
+    let mut row: auth::authz::ResourcePolicyRecord = serde_json::from_slice(raw).unwrap();
+    assert_eq!(row.bucket_id, c.bucket_instance_id());
+    row.owner_generation += 1;
+    *raw = serde_json::to_vec(&row).unwrap();
+    let rev = model::ChunkId::from_bytes(raw).0.to_vec();
+    item.insert("rev".into(), AttributeValue::B(rev));
+    tables.tables().transact_write(&TransactWriteReq {
+        items: actions.into_iter().map(Arc::new).collect(),
+        client_request_token: None,
+    })?;
+    assert!(matches!(
+        store.get_resource_policy(&c.name),
+        Err(Error::Unauthorized)
+    ));
+    let reader = policy_reader(dir, &tables, &auth, Arc::new(Gate::default())).await;
+    for secret in [Some(SECRET), None] {
+        assert_eq!(
+            request(reader.address, "HEAD", "/test-bucket", vec![], &[], secret)
+                .await
+                .status,
+            403
+        );
+        assert_eq!(auth.cache().effective_len(), 0);
+    }
+    reader.stop().await;
     Ok(())
 }
 

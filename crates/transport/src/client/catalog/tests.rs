@@ -155,6 +155,12 @@ fn setup(t: CatalogTimings) -> Result<(Arc<CountingCatalog>, crate::ServerHandle
 #[test]
 fn admission_reuses_the_grant_and_rejects_a_stale_resolution() -> Result<()> {
     let (cat, _server, client) = setup(CatalogTimings::default())?;
+    assert!(matches!(
+        client.bucket_lifecycle("absent")?,
+        contracts::containers::BucketLifecycle::Absent { retired_through: 0 }
+    ));
+    assert!(matches!(client.bucket_lifecycle("alpha")?,
+        contracts::containers::BucketLifecycle::Active(c) if c.dataset == 10));
     let first = client.admit_bucket("alpha")?;
     let reads = cat.resolves.load(Ordering::SeqCst);
     let second = client.admit_bucket("alpha")?;
@@ -166,12 +172,14 @@ fn admission_reuses_the_grant_and_rejects_a_stale_resolution() -> Result<()> {
     let mut list = cat.list.lock().unwrap();
     list[0].dataset = 11;
     list[0].revision = 2;
+    list[0].creation_token = Some("alpha:7:9".into());
     drop(list);
     assert_eq!(
         client.admit_bucket("alpha")?.instance,
         BucketInstance {
             dataset: DatasetId(11),
-            revision: 2
+            revision: 2,
+            owner_generation: 7,
         }
     );
     assert_eq!(cat.enters.load(Ordering::SeqCst), 2);

@@ -200,14 +200,20 @@ pub(super) fn reserve(
     tables: &PlatformTableClient,
     name: &str,
     account: &str,
+    retired_through: u64,
 ) -> Result<BucketOwnerRecord> {
     let port = tables.tables().clone();
     let (plan, store) = Plan::open(OwnerSource {
         schema: tables.ensure().clone(),
         read: Arc::new(move |req| port.get_item(req)),
     })?;
-    let live = store.get_bucket_owner(name)?.and_then(|r| r.bucket_id);
-    let reserved = store.reserve_bucket_owner(name, account, live.as_deref())?;
+    if let Some(row) = store.get_bucket_owner_record(name)?
+        && row.state != BucketOwnerState::Creating
+        && !row.deleting_through(name, retired_through)?
+    {
+        return Err(Error::Conflict("bucket ownership is still reserved".into()));
+    }
+    let reserved = store.reserve_bucket_owner(name, account, None)?;
     let items = std::mem::take(&mut *plan.writes.lock());
     if items.len() != 1 {
         return Err(invalid());
@@ -327,7 +333,7 @@ mod tests {
         assert!(store.get_bucket_owner_record("orders")?.is_none());
         apply(vec![create.clone()])?;
         assert!(apply(vec![create]).is_err());
-        assert!(reserve(&tables, "orders", "racer").is_err());
+        assert!(reserve(&tables, "orders", "racer", 0).is_err());
         assert!(Ownership.remove(source(), &c, "other").is_err());
         let delete = Ownership.remove(source(), &c, "acme")?;
         assert_eq!(

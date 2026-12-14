@@ -213,6 +213,22 @@ fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
     assert!(cat.containers(Kind::Bucket)?.is_empty());
     assert!(cat.enter(ds).is_err());
     assert!(cat.create(ordinary()).is_err());
+    if p.descriptor.intent.address.kind == ResourceKind::BucketPolicy && !cat.is_follower() {
+        let contracts::containers::BucketLifecycle::Reserved(parent) =
+            cat.bucket_lifecycle("orders")?
+        else {
+            panic!("prepared policy must preserve the lifecycle parent");
+        };
+        assert_eq!(
+            parent.bucket_instance_id(),
+            p.descriptor.incarnation.as_str()
+        );
+        assert!(cat.delete(Kind::Bucket, "orders", parent.revision).is_err());
+        assert!(matches!(
+            cat.bucket_lifecycle("orders")?,
+            contracts::containers::BucketLifecycle::Reserved(_)
+        ));
+    }
     Ok(())
 }
 

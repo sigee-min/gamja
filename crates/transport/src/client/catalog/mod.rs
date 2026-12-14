@@ -112,6 +112,7 @@ impl CatalogClient {
             Ok(contracts::containers::BucketInstance {
                 dataset: cat_wire::decode_dataset(d)?,
                 revision: d.u64()?,
+                owner_generation: d.u64()?,
             })
         }) {
             Ok(dataset) => {
@@ -205,9 +206,24 @@ fn send_lease_release(connection: &Connection, lease_id: u64) -> Result<()> {
 }
 
 impl Directory for CatalogClient {
+    fn bucket_lifecycle(&self, name: &str) -> Result<contracts::containers::BucketLifecycle> {
+        let mut enc = Encoder::request(cat_wire::CMD_LIST);
+        cat_wire::encode_kind(&mut enc, Kind::Bucket);
+        cat_wire::encode_opt_string(&mut enc, Some(name))?;
+        let state = self
+            .connection
+            .message(cat_wire::PATH, enc, cat_wire::decode_lifecycle)?;
+        if let contracts::containers::BucketLifecycle::Active(c) = &state {
+            self.shared
+                .resolution
+                .record_containers(Kind::Bucket, std::slice::from_ref(c));
+        }
+        Ok(state)
+    }
     fn containers(&self, kind: Kind) -> Result<Vec<Container>> {
         let mut enc = Encoder::request(cat_wire::CMD_LIST);
         cat_wire::encode_kind(&mut enc, kind);
+        cat_wire::encode_opt_string(&mut enc, None)?;
         let list = self.connection.message(cat_wire::PATH, enc, |d| {
             let count = d.u32()? as usize;
             if count > cat_wire::MAX_CATALOG_CONTAINERS {
@@ -278,6 +294,7 @@ impl Directory for CatalogClient {
             let instance = BucketInstance {
                 dataset: cat_wire::decode_dataset(d)?,
                 revision: d.u64()?,
+                owner_generation: d.u64()?,
             };
             Ok((instance, d.u64()?, d.u32()?))
         })?;

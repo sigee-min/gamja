@@ -538,6 +538,7 @@ mod tests {
             contracts::containers::BucketInstance {
                 dataset: DatasetId(1),
                 revision: 1,
+                owner_generation: 1,
             },
         );
         req

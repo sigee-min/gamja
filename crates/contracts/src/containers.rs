@@ -98,6 +98,18 @@ pub struct BucketAdmission {
     pub guard: Box<dyn Send + Sync>,
 }
 
+/// Lifecycle lookups must account for parents temporarily hidden from admission.
+#[derive(Clone, Debug)]
+pub enum BucketLifecycle {
+    /// Only revisions at or below the observed catalog epoch are proven
+    /// retired. A stale miss cannot displace a newer Deleting owner.
+    Absent {
+        retired_through: u64,
+    },
+    Active(Container),
+    Reserved(Container),
+}
+
 /// Control and admission directory for buckets and file shares.
 ///
 /// Implementations own lifecycle transactions, active-container bounds, and per-dataset
@@ -105,16 +117,28 @@ pub struct BucketAdmission {
 /// completion so closing or deleted containers reject new work cleanly, and lookups for
 /// missing containers return [`model::Error::NotFound`].
 pub trait Directory: Send + Sync {
-    fn bucket_instance(&self, name: &str) -> Result<BucketInstance> {
+    /// Directories with publication reservations must override this lookup.
+    /// Only a definitive absence permits recovery to retire ownership.
+    fn bucket_lifecycle(&self, name: &str) -> Result<BucketLifecycle> {
         let mut matches = self
             .containers(Kind::Bucket)?
             .into_iter()
             .filter(|c| c.name == name && c.kind == Kind::Bucket);
-        let c = matches.next().ok_or(model::Error::NotFound)?;
+        let live = matches.next();
         if matches.next().is_some() {
             return Err(model::Error::Unauthorized);
         }
-        Ok(c.bucket_instance())
+        Ok(live.map_or(
+            BucketLifecycle::Absent { retired_through: 0 },
+            BucketLifecycle::Active,
+        ))
+    }
+
+    fn bucket_instance(&self, name: &str) -> Result<BucketInstance> {
+        match self.bucket_lifecycle(name)? {
+            BucketLifecycle::Active(c) => Ok(c.bucket_instance()),
+            _ => Err(model::Error::NotFound),
+        }
     }
     /// Remote implementations coalesce the guard with name resolution.
     fn admit_bucket(&self, name: &str) -> Result<BucketAdmission> {
@@ -151,6 +175,27 @@ pub trait UploadActivity: Send + Sync {
 pub struct BucketInstance {
     pub dataset: DatasetId,
     pub revision: u64,
+    /// Zero means admission supplied no verifiable owner token. Such an
+    /// instance can never select a stored resource policy.
+    pub owner_generation: u64,
+}
+
+/// The ownership reservation and the catalog share this token format.
+pub fn bucket_creation_token(bucket: &str, generation: u64, attempt: u64) -> String {
+    format!("{bucket}:{generation}:{attempt}")
+}
+
+pub fn bucket_owner_generation(bucket: &str, token: &str) -> Option<u64> {
+    let (name, suffix) = token.split_once(':')?;
+    let (generation, attempt) = suffix.split_once(':')?;
+    let positive = |part: &str| {
+        if part.starts_with(['0', '+']) {
+            return None;
+        }
+        part.parse::<u64>().ok()
+    };
+    positive(attempt)?;
+    (name == bucket).then_some(positive(generation)?)
 }
 impl BucketInstance {
     pub fn id(self) -> String {
@@ -162,6 +207,11 @@ impl Container {
         BucketInstance {
             dataset: DatasetId(self.dataset),
             revision: self.revision,
+            owner_generation: self
+                .creation_token
+                .as_deref()
+                .and_then(|token| bucket_owner_generation(&self.name, token))
+                .unwrap_or_default(),
         }
     }
     /// Stable S3 ownership identity across deletion and same-name recreation.
