@@ -105,6 +105,7 @@ struct MintUserReq<'a> {
 
 #[derive(Clone)]
 pub struct OidcIdp {
+    pub(super) session_clock: Arc<dyn model::time::Clock>,
     pub(super) issuer: String,
     pub(super) webauthn_rp: Option<(String, String)>,
     pub store: VaultStore,
@@ -131,6 +132,7 @@ impl OidcIdp {
             dir,
             audit,
             allow_loopback_webhooks: false,
+            session_clock: Arc::new(model::time::SystemClock),
         }
     }
 
@@ -229,7 +231,11 @@ impl OidcIdp {
             &session.tenant,
             &session.sub,
             approve,
-            session.auth_time.ok_or(Error::Unauthorized)?,
+            super::vault_token::checked_auth_time(
+                session.auth_time,
+                self.session_clock.now_secs(),
+                Some(super::vault_token::RECENT_SESSION_MAX_AGE_SECS),
+            )?,
         )
     }
 
@@ -280,7 +286,12 @@ impl OidcIdp {
         device_code: &str,
         client_id: &str,
     ) -> Result<TokenResponse> {
-        let grant = device::device_grant(&self.store, device_code, client_id)?;
+        let grant = device::device_grant(
+            &self.store,
+            device_code,
+            client_id,
+            self.session_clock.now_secs(),
+        )?;
         let (client, check) = self.dir.enabled_client(&grant.tenant, client_id)?;
         self.mint_user_tokens(MintUserReq {
             actions: vec![check, grant.consume],
@@ -312,7 +323,7 @@ impl OidcIdp {
         let used = item.get("used") == Some(&AttributeValue::Bool(true));
         let (mut grant, raw_prev): (StoredRefreshGrant, String) = decode_payload_with_raw(item)?;
         let rec = &mut grant.token;
-        if rec.client_id != client_id || rec.expires_at_sec <= now_secs() {
+        if rec.client_id != client_id || rec.expires_at_sec <= self.session_clock.now_secs() {
             return Err(Error::Unauthorized);
         }
         let fam_rev_pk = format!("{PK_FAMILY_REVOKED_PREFIX}{}", rec.family_id);

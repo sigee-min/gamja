@@ -230,6 +230,7 @@ pub(super) fn device_grant(
     store: &VaultStore,
     device_code: &str,
     client_id: &str,
+    now: u64,
 ) -> Result<DeviceGrant> {
     let (code, secret) = device_code.split_once('.').ok_or(Error::Unauthorized)?;
     let pk = device_key(code)?;
@@ -237,7 +238,7 @@ pub(super) fn device_grant(
         .get_json_with_raw::<DeviceDecision>(store.ids.idp_tokens, &pk, SK_META)?
         .ok_or(Error::Unauthorized)?;
     let rec = decision.code;
-    if rec.expires_at_sec <= now_secs()
+    if rec.expires_at_sec <= now
         || rec.client_id != client_id
         || rec.denied
         || !ct_eq(blake3::hash(secret.as_bytes()).as_bytes(), &rec.poll_hash)
@@ -247,7 +248,7 @@ pub(super) fn device_grant(
     let user_id = rec
         .authorized_user_id
         .ok_or_else(|| Error::Conflict("authorization_pending".into()))?;
-    let auth_time = decision.auth_time.ok_or(Error::Unauthorized)?;
+    let auth_time = super::vault_token::checked_auth_time(decision.auth_time, now, None)?;
     Ok(DeviceGrant {
         consume: TransactWriteAction::Delete {
             table_id: store.ids.idp_tokens,
