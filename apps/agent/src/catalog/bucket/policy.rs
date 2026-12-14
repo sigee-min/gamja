@@ -78,16 +78,17 @@ impl Catalog {
             self.refresh_from_store_locked()?;
             let control: ControlRecord =
                 decode(&self.records.load(CONTROL_KEY)?.ok_or_else(changed)?)?;
-            let record: ContainerRecord = decode(
+            let mut record: ContainerRecord = decode(
                 &self
                     .records
                     .load(&container_key(Kind::Bucket, name))?
                     .ok_or_else(changed)?,
             )?;
             let c = &record.container;
-            if record.phase != "active"
-                || c.kind != Kind::Bucket
-                || c.name != name
+            record.phase = Reservation::Policy
+                .reserve(Some(record.phase))
+                .ok_or(Error::Unauthorized)?;
+            if !record.matches_identity(Kind::Bucket, name)
                 || c.bucket_instance_id() != write.parent_id
                 || c.creation_token.as_deref().is_none_or(str::is_empty)
                 || self.records.load(&binding_key(name))?
@@ -136,7 +137,7 @@ impl<'a> Buckets<'a> {
         adapter: &dyn BucketPolicy,
         parent: (u64, ContainerRecord),
     ) -> Result<Self> {
-        let (epoch, mut record) = parent;
+        let (epoch, record) = parent;
         let router = tables.clone();
         let source = OwnerSource {
             schema: tables.clone(),
@@ -183,7 +184,6 @@ impl<'a> Buckets<'a> {
         {
             return Err(changed());
         }
-        record.phase = STAGED.into();
         let descriptor = Descriptor {
             intent: intent.clone(),
             region: scope.region.into(),
