@@ -58,42 +58,68 @@ pub fn decide(
     if now >= before {
         return Err(Error::Conflict("decision expired".into()));
     }
-    let (last, checks) = request.items.split_last().unwrap();
-    for check in checks {
-        let Action::ConditionCheck {
-            table_id,
-            key,
-            condition,
-        } = check.as_ref()
-        else {
-            panic!()
-        };
-        let KeyScalar::String(pk) = &key.pk else {
-            panic!()
-        };
-        assert_eq!(
-            condition.expr_attr_values[":expiry"],
-            AttributeValue::N(before.to_string())
-        );
-        if !eval(condition, rows.get(&(*table_id, pk.clone()))) {
-            return Err(Error::Conflict("lease mismatch".into()));
+    let mut writes = Vec::new();
+    for (i, action) in request.items.iter().enumerate() {
+        match action.as_ref() {
+            Action::ConditionCheck {
+                table_id,
+                key,
+                condition,
+            } if i == 0 => {
+                let KeyScalar::String(pk) = &key.pk else {
+                    panic!()
+                };
+                assert_eq!(
+                    condition.expr_attr_values[":expiry"],
+                    AttributeValue::N(before.to_string())
+                );
+                if !eval(condition, rows.get(&(*table_id, pk.clone()))) {
+                    return Err(Error::Conflict("lease mismatch".into()));
+                }
+            }
+            Action::Put {
+                table_id,
+                item,
+                condition,
+            } => {
+                let pk = (*table_id, key(item));
+                if !pk.1.starts_with("record/") {
+                    assert!(condition.is_some());
+                }
+                if condition.as_ref().is_some_and(|c| !eval(c, rows.get(&pk))) {
+                    return Err(Error::Conflict("CAS mismatch".into()));
+                }
+                writes.push((pk, Some(item)));
+            }
+            Action::Delete {
+                table_id,
+                key,
+                condition: None,
+            } => {
+                let KeyScalar::String(pk) = &key.pk else {
+                    panic!()
+                };
+                assert!(pk.starts_with("record/"));
+                writes.push(((*table_id, pk.clone()), None));
+            }
+            _ => panic!(),
         }
     }
-    let Action::Put {
-        table_id,
-        item,
-        condition: Some(cond),
-    } = last.as_ref()
-    else {
-        panic!()
-    };
-    if item.contains_key("state_key") {
-        assert_eq!(checks.len(), 1);
+    if writes
+        .iter()
+        .any(|(_, item)| item.is_some_and(|row| row.contains_key("state_key")))
+    {
+        assert!(matches!(
+            request.items[0].as_ref(),
+            Action::ConditionCheck { .. }
+        ));
     }
-    let pk = (*table_id, key(item));
-    if !eval(cond, rows.get(&pk)) {
-        return Err(Error::Conflict("CAS mismatch".into()));
+    for (pk, item) in writes {
+        if let Some(item) = item {
+            rows.insert(pk, item.clone());
+        } else {
+            rows.remove(&pk);
+        }
     }
-    rows.insert(pk, item.clone());
     Ok(())
 }

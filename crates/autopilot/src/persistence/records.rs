@@ -1,0 +1,476 @@
+//! Changed records are immutable. Every transaction advances a journal CAS,
+//! so an interrupted writer cannot publish after a successor reclaims its rows.
+use super::*;
+use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, TransactWriteAction as Action};
+use serde::de::DeserializeOwned;
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Weak},
+};
+
+/// Immutable Arc identities let repeated decisions reuse encoded descriptors
+/// without visiting dossier bodies. A cache miss only costs a streaming hash.
+#[derive(Default)]
+pub(super) struct Cache {
+    pub cards: BTreeMap<usize, (Weak<HumanApprovalCard>, Record)>,
+    pub prescriptions: BTreeMap<usize, (Weak<DecisionPrescription>, Record)>,
+}
+pub(super) enum Source<'a, T> {
+    Owned(&'a T),
+    Shared(&'a Arc<T>),
+}
+impl<T: Serialize> Source<'_, T> {
+    fn save(
+        self,
+        writer: &mut Writer<'_>,
+        cache: &mut BTreeMap<usize, (Weak<T>, Record)>,
+    ) -> Save<Record> {
+        let value = match self {
+            Self::Owned(value) => return writer.record(value),
+            Self::Shared(value) => value,
+        };
+        let key = Arc::as_ptr(value) as usize;
+        if let Some((identity, record)) = cache.get(&key)
+            && identity.ptr_eq(&Arc::downgrade(value))
+            && (writer.seen.contains(record) || writer.retired.remove(record))
+        {
+            writer.seen.insert(record.clone());
+            return Ok(record.clone());
+        }
+        let record = writer.record(value.as_ref())?;
+        cache.insert(key, (Arc::downgrade(value), record.clone()));
+        Ok(record)
+    }
+}
+
+type Save<T> = std::result::Result<T, String>;
+pub(crate) const CAPACITY: &str = "autopilot card capacity exhausted";
+const JOURNAL: &str = "engine-staging";
+// The transaction path may still enforce the ordinary table item limit.
+const CHUNK: usize = contracts::table::MAX_ITEM_BYTES - 16 * 1024;
+const BATCH: usize = 3 * 1024 * 1024;
+const CARD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_RECORD: usize = contracts::table::MAX_PLATFORM_ITEM_BYTES;
+const RESERVE: usize = 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Record {
+    hash: String,
+    bytes: usize,
+}
+
+impl Record {
+    fn key(&self, index: usize) -> String {
+        format!("record/{}/{index}", self.hash)
+    }
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Checkpoint {
+    version: u8,
+    #[serde(default)]
+    approval_window: Option<crate::decision::review::ApprovalWindow>,
+
+    generation: u64,
+    next_card_seq: u64,
+    audit_checkpoint: AuditCheckpoint,
+    audit_head: Option<String>,
+    cards: Vec<Record>,
+    prescriptions: Vec<Record>,
+    audit: Vec<Record>,
+}
+
+impl Checkpoint {
+    fn records(&self) -> impl Iterator<Item = &Record> {
+        self.cards
+            .iter()
+            .chain(&self.prescriptions)
+            .chain(&self.audit)
+    }
+}
+
+// Keep small manifests as JSON. At the full retention limits the hashes
+// alone span hundreds of KiB, so compress only the oversized metadata rows.
+fn encode(value: &impl Serialize) -> Save<Vec<u8>> {
+    use std::io::Write;
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    if bytes.len() <= CHUNK {
+        return Ok(bytes);
+    }
+    if bytes.len() > BATCH {
+        return Err("autopilot manifest too large".into());
+    }
+    let mut encoder = flate2::write::ZlibEncoder::new(vec![0], flate2::Compression::fast());
+    encoder.write_all(&bytes).map_err(|e| e.to_string())?;
+    let packed = encoder.finish().map_err(|e| e.to_string())?;
+    if packed.len() > CHUNK {
+        return Err("autopilot manifest exceeds transaction item limit".into());
+    }
+    Ok(packed)
+}
+
+fn manifest<T: DeserializeOwned>(bytes: &[u8]) -> Save<T> {
+    use std::io::Read;
+    let Some(body) = bytes.strip_prefix(&[0]) else {
+        return decode(bytes);
+    };
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(body)
+        .take(BATCH as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() > BATCH {
+        return Err("oversized autopilot manifest".into());
+    }
+    decode(&raw)
+}
+
+fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Save<T> {
+    serde_json::from_slice(bytes).map_err(|e| format!("corrupt autopilot engine state: {e}"))
+}
+
+fn payload(row: &Item) -> Save<&[u8]> {
+    match row.get("payload") {
+        Some(AttributeValue::B(b)) => Ok(b),
+        _ => Err("missing autopilot payload".into()),
+    }
+}
+
+pub(super) fn cas(expected: u64) -> ConditionExpr {
+    if expected == 0 {
+        ConditionExpr {
+            expression: "attribute_not_exists(state_key)".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::new(),
+        }
+    } else {
+        ConditionExpr {
+            expression: "revision = :revision".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":revision".into(),
+                AttributeValue::N(expected.to_string()),
+            )]),
+        }
+    }
+}
+
+impl PlatformTableAutopilotStore {
+    fn checked_payload(row: &Item) -> Save<&[u8]> {
+        let bytes = payload(row)?;
+        if row.get("digest") != Some(&AttributeValue::S(blake3::hash(bytes).to_hex().to_string())) {
+            return Err("invalid autopilot checkpoint digest".into());
+        }
+        Ok(bytes)
+    }
+    fn read_checkpoint(row: &Item, revision: u64) -> Save<Checkpoint> {
+        let cp: Checkpoint = manifest(Self::checked_payload(row)?)?;
+        if cp.version != 1 || cp.generation != revision {
+            return Err("invalid autopilot checkpoint".into());
+        }
+        Ok(cp)
+    }
+
+    #[cfg(test)]
+    pub(super) fn committed_keys(row: &Item) -> Save<BTreeSet<String>> {
+        let checkpoint = Self::read_checkpoint(row, Self::revision(row)?)?;
+        Ok(checkpoint
+            .records()
+            .flat_map(|r| (0..r.bytes.div_ceil(CHUNK)).map(move |i| r.key(i)))
+            .collect())
+    }
+
+    fn load_record<T: DeserializeOwned>(&self, r: &Record) -> Save<T> {
+        if r.bytes > MAX_RECORD + RESERVE {
+            return Err("oversized autopilot record".into());
+        }
+        let mut bytes = Vec::with_capacity(r.bytes);
+        for i in 0..r.bytes.div_ceil(CHUNK) {
+            let row = self
+                .read_state(&r.key(i))?
+                .ok_or("missing committed autopilot record")?;
+            let chunk = payload(&row)?;
+            if chunk.len() != CHUNK.min(r.bytes - bytes.len()) {
+                return Err("incomplete autopilot record".into());
+            }
+            bytes.extend_from_slice(chunk);
+        }
+        if blake3::hash(&bytes).to_hex().as_str() != r.hash {
+            return Err("corrupt autopilot record".into());
+        }
+        decode(&bytes)
+    }
+
+    pub(super) fn restore_records(&self, row: &Item, revision: u64) -> Save<PersistedEngineState> {
+        if !row.contains_key("digest") {
+            return decode(payload(row)?);
+        }
+        let cp = Self::read_checkpoint(row, revision)?;
+        let state = PersistedEngineState {
+            approval_window: cp.approval_window,
+
+            next_card_seq: cp.next_card_seq,
+            audit_checkpoint: cp.audit_checkpoint,
+            cards: cp
+                .cards
+                .iter()
+                .map(|r| self.load_record(r))
+                .collect::<Save<_>>()?,
+            prescriptions: cp
+                .prescriptions
+                .iter()
+                .map(|r| self.load_record(r))
+                .collect::<Save<_>>()?,
+            audit_entries: cp
+                .audit
+                .iter()
+                .map(|r| self.load_record(r))
+                .collect::<Save<_>>()?,
+        };
+        if state.audit_entries.last().map(|a| &a.entry_hash) != cp.audit_head.as_ref() {
+            return Err("autopilot audit head mismatch".into());
+        }
+        Ok(state)
+    }
+
+    pub(super) fn publish_records<'a>(
+        &self,
+        fence: &CommitFence,
+        (next_card_seq, audit_checkpoint, approval_window): (
+            u64,
+            AuditCheckpoint,
+            Option<crate::decision::review::ApprovalWindow>,
+        ),
+        cards: impl Iterator<Item = Source<'a, HumanApprovalCard>>,
+        prescriptions: impl Iterator<Item = Source<'a, DecisionPrescription>>,
+        audit: impl DoubleEndedIterator<Item = &'a AuditEntry> + Clone,
+    ) -> Save<u64> {
+        if self.usable_epoch() != Some(fence.epoch.get()) || self.holder_id != fence.holder_id {
+            return Err("autopilot commit fenced".into());
+        }
+        let generation = fence.revision.checked_add(1).ok_or("revision exhausted")?;
+        // Read the journal first. Any concurrent stage, cleanup or publication
+        // changes its revision and invalidates every proposed write below.
+        let (serial, garbage) = match self.read_state(JOURNAL)? {
+            Some(row) => (
+                Self::revision(&row)?,
+                manifest(Self::checked_payload(&row)?)?,
+            ),
+            None => (0, Vec::new()),
+        };
+        let row = self.read_state(ENGINE_STATE_KEY)?;
+        if row.as_ref().map(Self::revision).transpose()?.unwrap_or(0) != fence.revision {
+            return Err("stale engine state".into());
+        }
+        let prior = match row.as_ref() {
+            Some(row) if row.contains_key("digest") => Self::read_checkpoint(row, fence.revision)?,
+            _ => Checkpoint::default(),
+        };
+        let mut cache = std::mem::take(&mut *self.cache.lock());
+        cache.cards.retain(|_, (id, _)| id.strong_count() != 0);
+        cache
+            .prescriptions
+            .retain(|_, (id, _)| id.strong_count() != 0);
+        let previous_sequence = match row.as_ref() {
+            Some(row) if !row.contains_key("digest") => {
+                decode::<PersistedEngineState>(payload(row)?)?.next_card_seq
+            }
+            _ => prior.next_card_seq,
+        };
+        let mut writer = Writer {
+            store: self,
+            fence,
+            serial,
+            garbage,
+            actions: Vec::new(),
+            bytes: 0,
+            retired: prior.records().collect(),
+            staged: Vec::new(),
+            seen: BTreeSet::new(),
+        };
+        writer.reclaim()?;
+        let mut cp = Checkpoint {
+            version: 1,
+            generation,
+            approval_window,
+            next_card_seq,
+            audit_checkpoint,
+            audit_head: audit.clone().next_back().map(|a| a.entry_hash.clone()),
+            ..Default::default()
+        };
+        let admitting = next_card_seq > previous_sequence;
+        let mut used = 0usize;
+        for card in cards {
+            let record = card.save(&mut writer, &mut cache.cards)?;
+            used += record.bytes;
+            if admitting
+                && (used > CARD_BYTES
+                    || cp.cards.len() >= crate::MAX_RETAINED_CARDS
+                    || record.bytes > MAX_RECORD - RESERVE)
+            {
+                return Err(CAPACITY.into());
+            }
+            cp.cards.push(record);
+        }
+        for rx in prescriptions {
+            cp.prescriptions
+                .push(rx.save(&mut writer, &mut cache.prescriptions)?);
+        }
+        for entry in audit.clone() {
+            cp.audit.push(writer.record(entry)?);
+        }
+        writer.publish(&cp)?;
+        *self.cache.lock() = cache;
+        self.sync_audit_entries(audit);
+        Ok(generation)
+    }
+}
+
+struct Writer<'a> {
+    store: &'a PlatformTableAutopilotStore,
+    fence: &'a CommitFence,
+    serial: u64,
+    garbage: Vec<String>,
+    actions: Vec<Action>,
+    bytes: usize,
+    retired: BTreeSet<&'a Record>,
+    staged: Vec<String>,
+    seen: BTreeSet<Record>,
+}
+
+impl Writer<'_> {
+    fn put(&self, key: String, bytes: Vec<u8>, revision: Option<u64>) -> Save<Action> {
+        let mut item = BTreeMap::from([
+            (STATE_PK_ATTR.into(), AttributeValue::S(key)),
+            ("payload".into(), AttributeValue::B(bytes)),
+        ]);
+        if let Some(prev) = revision {
+            let next = prev.checked_add(1).ok_or("engine revision exhausted")?;
+            item.insert("revision".into(), AttributeValue::N(next.to_string()));
+            item.insert(
+                "fence_epoch".into(),
+                AttributeValue::N(self.fence.epoch.to_string()),
+            );
+            item.insert(
+                "updated_at_ms".into(),
+                AttributeValue::N(now_ms().to_string()),
+            );
+            item.insert(
+                "digest".into(),
+                AttributeValue::S(blake3::hash(payload(&item)?).to_hex().to_string()),
+            );
+        }
+        Ok(Action::Put {
+            table_id: self.store.state_table,
+            item,
+            condition: revision.map(cas),
+        })
+    }
+
+    fn flush(&mut self, root: Option<Action>) -> Save<()> {
+        let journal = self.put(JOURNAL.into(), encode(&self.garbage)?, Some(self.serial))?;
+        self.actions.push(journal);
+        self.actions.extend(root);
+        self.store
+            .fenced_actions(self.fence, std::mem::take(&mut self.actions))
+            .map_err(|e| e.to_string())?;
+        self.serial += 1;
+        self.bytes = 0;
+        Ok(())
+    }
+
+    fn reclaim(&mut self) -> Save<()> {
+        while !self.garbage.is_empty() {
+            for _ in 0..(MAX_TRANSACT_WRITE_ITEMS - 2).min(self.garbage.len()) {
+                let key = self.garbage.pop().ok_or("missing retired record")?;
+                if !key.starts_with("record/") {
+                    return Err("invalid retired record".into());
+                }
+                self.actions.push(Action::Delete {
+                    table_id: self.store.state_table,
+                    key: TableKey {
+                        pk: KeyScalar::String(key),
+                        sk: None,
+                    },
+                    condition: None,
+                });
+            }
+            self.flush(None)?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, value: &impl Serialize) -> Save<Record> {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, value).map_err(|e| e.to_string())?;
+        let r = Record {
+            hash: hash.finalize().to_hex().to_string(),
+            bytes: hash.count() as usize,
+        };
+        if r.bytes > MAX_RECORD + RESERVE {
+            return Err("autopilot record too large".into());
+        }
+        if self.seen.insert(r.clone()) && !self.retired.remove(&r) {
+            let mut bytes = Vec::with_capacity(r.bytes);
+            serde_json::to_writer(&mut bytes, value).map_err(|e| e.to_string())?;
+            for (i, chunk) in bytes.chunks(CHUNK).enumerate() {
+                if self.bytes + chunk.len() > BATCH
+                    || self.actions.len() >= MAX_TRANSACT_WRITE_ITEMS - 3
+                {
+                    std::mem::swap(&mut self.staged, &mut self.garbage);
+                    self.flush(None)?;
+                    std::mem::swap(&mut self.staged, &mut self.garbage);
+                }
+                let key = r.key(i);
+                self.actions
+                    .push(self.put(key.clone(), chunk.to_vec(), None)?);
+                self.staged.push(key);
+                self.bytes += chunk.len();
+            }
+        }
+        Ok(r)
+    }
+
+    fn publish(&mut self, cp: &Checkpoint) -> Save<()> {
+        let root = self.put(
+            ENGINE_STATE_KEY.into(),
+            encode(cp)?,
+            Some(self.fence.revision),
+        )?;
+        for record in &self.retired {
+            for i in 0..record.bytes.div_ceil(CHUNK) {
+                self.garbage.push(record.key(i));
+            }
+        }
+        self.flush(Some(root))?;
+        // Cleanup can be resumed from the journal even after a lost reply.
+        let _ = self.reclaim();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn full_manifest_and_cleanup_fit_transaction_rows() {
+        let mut cp = Checkpoint {
+            version: 1,
+            ..Default::default()
+        };
+        for i in 0..7000u64 {
+            cp.cards.push(Record {
+                hash: blake3::hash(&i.to_be_bytes()).to_hex().to_string(),
+                bytes: 1024 + (i as usize % 256),
+            });
+        }
+        let packed = encode(&cp).unwrap();
+        assert!(packed.len() <= CHUNK);
+        let restored: Checkpoint = manifest(&packed).unwrap();
+        assert!(restored.cards == cp.cards);
+        let retired: Vec<_> = cp.records().map(|r| r.key(0)).collect();
+        let packed = encode(&retired).unwrap();
+        assert!(packed.len() <= CHUNK);
+        assert_eq!(manifest::<Vec<String>>(&packed).unwrap(), retired);
+    }
+}

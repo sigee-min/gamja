@@ -84,39 +84,33 @@ impl PlatformTableAutopilotStore {
             .revision
             .checked_add(1)
             .ok_or("autopilot revision exhausted")?;
-        let (key, field, value) = match write {
-            StateWrite::Snapshot(state) => (
-                ENGINE_STATE_KEY,
-                "payload",
-                AttributeValue::B(serde_json::to_vec(state).map_err(|e| e.to_string())?),
-            ),
-            StateWrite::Cursor(seq) => (
-                CURSOR_STATE_KEY,
-                "last_seq",
-                AttributeValue::N(seq.to_string()),
-            ),
-        };
-        let mut condition = ConditionExpr {
-            expression: "attribute_not_exists(state_key)".into(),
-            expr_attr_names: BTreeMap::new(),
-            expr_attr_values: BTreeMap::new(),
-        };
-        if fence.revision != 0 {
-            condition.expression = "revision = :revision".into();
-            condition.expr_attr_values.insert(
-                ":revision".into(),
-                AttributeValue::N(fence.revision.to_string()),
-            );
-            if let StateWrite::Cursor(seq) = write {
-                condition.expression.push_str(" AND last_seq < :seq");
-                condition
-                    .expr_attr_values
-                    .insert(":seq".into(), AttributeValue::N(seq.to_string()));
+        let seq = match write {
+            StateWrite::Snapshot(state) => {
+                return self.publish_records(
+                    fence,
+                    (
+                        state.next_card_seq,
+                        state.audit_checkpoint,
+                        state.approval_window.clone(),
+                    ),
+                    state.cards.iter().map(records::Source::Owned),
+                    state.prescriptions.iter().map(records::Source::Owned),
+                    state.audit_entries.iter(),
+                );
             }
+            StateWrite::Cursor(seq) => seq,
+        };
+        let key = CURSOR_STATE_KEY;
+        let mut condition = records::cas(fence.revision);
+        if fence.revision != 0 {
+            condition.expression.push_str(" AND last_seq < :seq");
+            condition
+                .expr_attr_values
+                .insert(":seq".into(), AttributeValue::N(seq.to_string()));
         }
         let item = BTreeMap::from([
             (STATE_PK_ATTR.into(), AttributeValue::S(key.into())),
-            (field.into(), value),
+            ("last_seq".into(), AttributeValue::N(seq.to_string())),
             ("revision".into(), AttributeValue::N(revision.to_string())),
             ("fence_epoch".into(), AttributeValue::N(epoch.to_string())),
             (
@@ -126,9 +120,6 @@ impl PlatformTableAutopilotStore {
         ]);
         self.fenced_put(fence, item, condition)
             .map_err(|e| format!("autopilot {key} commit failed: {e}"))?;
-        if let StateWrite::Snapshot(state) = write {
-            self.sync_audit_entries(&state.audit_entries);
-        }
         Ok(revision)
     }
     pub(super) fn fenced_put(
@@ -137,6 +128,21 @@ impl PlatformTableAutopilotStore {
         item: Item,
         condition: ConditionExpr,
     ) -> Result<()> {
+        self.fenced_actions(
+            fence,
+            vec![Action::Put {
+                table_id: self.state_table,
+                item,
+                condition: Some(condition),
+            }],
+        )
+    }
+
+    pub(super) fn fenced_actions(
+        &self,
+        fence: &CommitFence,
+        mut actions: Vec<Action>,
+    ) -> Result<()> {
         let epoch = fence.epoch.get();
         let mut lease = self.owned_lease_condition(epoch);
         lease.expression.push_str(" AND expires_at_ms = :expiry");
@@ -144,23 +150,17 @@ impl PlatformTableAutopilotStore {
             ":expiry".into(),
             AttributeValue::N(fence.expires_at_ms.to_string()),
         );
-        self.decide_before(
-            vec![
-                Action::ConditionCheck {
-                    table_id: self.leases_table,
-                    key: TableKey {
-                        pk: KeyScalar::String(ACTIVE_LEASE_KEY.into()),
-                        sk: None,
-                    },
-                    condition: lease,
+        actions.insert(
+            0,
+            Action::ConditionCheck {
+                table_id: self.leases_table,
+                key: TableKey {
+                    pk: KeyScalar::String(ACTIVE_LEASE_KEY.into()),
+                    sk: None,
                 },
-                Action::Put {
-                    table_id: self.state_table,
-                    item,
-                    condition: Some(condition),
-                },
-            ],
-            fence.expires_at_ms,
-        )
+                condition: lease,
+            },
+        );
+        self.decide_before(actions, fence.expires_at_ms)
     }
 }

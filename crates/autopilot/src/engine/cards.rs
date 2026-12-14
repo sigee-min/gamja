@@ -4,9 +4,10 @@ use super::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError,
     tier2_review::format_review_audit_detail,
 };
+#[cfg(test)]
+use crate::PersistedEngineState;
 use crate::{
     audit::AuditLog,
-    persistence::PersistedEngineState,
     playbooks::ExecutionContext,
     policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, check_maintenance_gate},
 };
@@ -125,24 +126,15 @@ impl AutopilotEngine {
         };
         let fence = self
             .attempt
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
-        let state = PersistedEngineState {
-            approval_window: Some(self.circuit_breaker.window.clone()),
-            cards: self
-                .cards
-                .iter()
-                .map(|card| card.as_ref().clone())
-                .collect(),
-            next_card_seq: self.next_card_seq,
-            prescriptions: self.decision.list_prescriptions(),
-            audit_entries: self.audit.entries().iter().cloned().collect(),
-            audit_checkpoint: self.audit.checkpoint(),
-        };
-        match store.commit(fence, crate::StateWrite::Snapshot(&state)) {
+        match store.commit_engine(fence, self) {
             Ok(revision) => {
                 self.revision = revision;
-                fence.revision = revision;
+                self.attempt = Some(crate::CommitFence {
+                    revision,
+                    ..fence.clone()
+                });
                 // A successful decision can outlive its caller, including
                 // while the idempotent audit mirror is catching up.
                 if let Err(err) = self.validate_attempt(&self.attempt) {
@@ -150,6 +142,12 @@ impl AutopilotEngine {
                     return Err(err);
                 }
                 Ok(())
+            }
+            Err(err) if err == crate::persistence::CAPACITY => {
+                // Admission failed before publication. Restore the committed view
+                // so operators can still resolve an existing card.
+                self.reload_from_durability()?;
+                Err(AutopilotError::Unavailable(err))
             }
             Err(err) => {
                 // The decision may have committed. Block further mutations until reload.
