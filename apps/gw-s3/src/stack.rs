@@ -23,22 +23,31 @@ pub(crate) struct StackS3 {
 
 #[async_trait::async_trait]
 impl s3::bucket::StackPort for StackS3 {
-    async fn publish(&self, request: SigV4Request<'_>, check: AuthzRequest<'_>) -> Result<Vec<u8>> {
-        let allow = self.verifier.authorize_stack(request, check).await?;
+    async fn publish(
+        &self,
+        request: SigV4Request<'_>,
+        check: AuthzRequest<'_>,
+        resolve: s3::bucket::ResolveBucket,
+    ) -> Result<Vec<u8>> {
+        let allow = self
+            .verifier
+            .authorize_stack(request, check, |principal, key| {
+                let admitted = principal.auth_method() == AuthMethod::SigV4
+                    && !self.quarantine.is_quarantined(key)
+                    && !principal
+                        .quarantine_keys()
+                        .iter()
+                        .any(|v| self.quarantine.is_quarantined(v));
+                async move {
+                    if !admitted {
+                        return Err(Error::Unauthorized);
+                    }
+                    resolve.await
+                }
+            })
+            .await?;
         let principal = allow.caller().clone();
         let instance = allow.instance();
-        let key = auth::sigv4::authorization_access_key(request.headers)
-            .map_err(Error::from)?
-            .ok_or(Error::Unauthorized)?;
-        if principal.auth_method() != AuthMethod::SigV4
-            || self.quarantine.is_quarantined(key)
-            || principal
-                .quarantine_keys()
-                .iter()
-                .any(|v| self.quarantine.is_quarantined(v))
-        {
-            return Err(Error::Unauthorized);
-        }
         let recover = allow.context().action == Action::Recover;
         let mut call = ServiceCall {
             evaluation: allow.into_evaluation(),

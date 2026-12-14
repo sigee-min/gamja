@@ -106,6 +106,7 @@ struct State {
 #[derive(Clone)]
 pub struct Gateway(Arc<State>);
 impl Gateway {
+    pub const REQUEST_CAPACITY: usize = 4;
     pub fn new(
         files: Arc<dyn Storage>,
         tables: PlatformTableClient,
@@ -133,7 +134,7 @@ impl Gateway {
     }
 }
 impl State {
-    const REQUEST_LANE_CAPACITY: u32 = 4;
+    const REQUEST_LANE_CAPACITY: u32 = Gateway::REQUEST_CAPACITY as u32;
     const WORKER_LANE_CAPACITY: u32 = 2;
     const TRANSFER_LANE_CAPACITY: u32 = 2;
 

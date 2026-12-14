@@ -377,9 +377,14 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         &mtls.ca,
     )?;
 
+    use gateway_kit::{
+        PlaneClass,
+        http::test_support::{assert_stream_metrics, single_slot_planes},
+    };
     let mut cfg = WebdavGatewayConfig {
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: None,
+        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        plane_isolation: Some(single_slot_planes()),
         public_origin: "http://127.0.0.1:8081".into(),
         allow_insecure_loopback: true,
         bootstrap: Some(BootstrapSettings {
@@ -499,6 +504,55 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         assert_eq!(deny.status, 403);
     }
 
+    let plane = gw.plane();
+    let call = |method: &str| {
+        let req = transport::http_client::HttpRequest::new(
+            method.parse().unwrap(),
+            format!("{base}/dav/acme/"),
+        )
+        .header("x-forwarded-proto", "https")
+        .unwrap()
+        .header("depth", "0")
+        .unwrap()
+        .header("authorization", &bearer)
+        .unwrap();
+        client.send(req)
+    };
+    let pre = plane.try_acquire_preauth().unwrap();
+    let busy = call("PROPFIND").await.unwrap();
+    assert_eq!(busy.status, 429);
+    assert_eq!(busy.headers["retry-after"], "3");
+    assert_eq!(busy.headers["cache-control"], "no-store");
+    drop(pre);
+    let dp = plane.try_acquire_post_auth(PlaneClass::Data).unwrap();
+    assert_eq!(call("HEAD").await.unwrap().status, 429);
+    assert_eq!(call("PROPFIND").await.unwrap().status, 207);
+    drop(dp);
+    let cp = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
+    assert_eq!(call("PROPFIND").await.unwrap().status, 429);
+    let data = plane.snapshot().data.admitted_total;
+    assert_ne!(call("HEAD").await.unwrap().status, 429);
+    assert_eq!(plane.snapshot().data.admitted_total, data + 1);
+    drop(cp);
+    let tid = PlatformTableClient::from_unified(mem_tables.clone())
+        .ensure_table(&shield_quarantine_spec())?;
+    let record = contracts::security_shield::QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: "tenant-dav-user".into(),
+            reason: "blocked".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-live".into(),
+        quarantined_at_ms: model::time::now_ms(),
+        quarantined_by: "controller".into(),
+    };
+    mem_tables.transact_write(&contracts::shield::put_quarantine_record_transact(
+        tid, &record, None,
+    )?)?;
+    let before = plane.snapshot().control.admitted_total;
+    assert_eq!(call("MKCOL").await.unwrap().status, 403);
+    assert_eq!(plane.snapshot().control.admitted_total, before);
+    assert_stream_metrics(gw.metrics_addr().unwrap(), plane).await;
     oidc_task.abort();
     gw.shutdown().await?;
     agent.shutdown()?;

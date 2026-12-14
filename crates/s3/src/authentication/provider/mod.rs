@@ -91,11 +91,11 @@ pub struct RequestCredential {
 }
 
 tokio::task_local! {
-    pub(crate) static PUT_SIGNING: std::cell::RefCell<Option<(String, RequestCredential)>>;
+    pub(crate) static SIGNING: std::cell::RefCell<Option<(String, RequestCredential)>>;
 }
 
 pub(crate) fn take_request_credential(access: &str) -> Option<RequestCredential> {
-    PUT_SIGNING
+    SIGNING
         .try_with(|session| {
             session
                 .borrow_mut()
@@ -112,6 +112,14 @@ pub trait CredentialProvider: Send + Sync {
     async fn request_credential(
         &self,
         _access_key: &str,
+    ) -> model::Result<Option<RequestCredential>> {
+        Ok(None)
+    }
+    /// Revalidate the signed credential before bucket mutation admission.
+    async fn refresh_mutation(
+        &self,
+        _access: &str,
+        _signed: &SigningCredential,
     ) -> model::Result<Option<RequestCredential>> {
         Ok(None)
     }
@@ -156,18 +164,18 @@ pub(crate) struct Signer(pub std::sync::Arc<dyn CredentialProvider>);
 #[async_trait::async_trait]
 impl s3s::auth::S3Auth for Signer {
     async fn get_secret_key(&self, access_key: &str) -> s3s::S3Result<s3s::auth::SecretKey> {
-        if PUT_SIGNING.try_with(|_| ()).is_ok()
+        if SIGNING.try_with(|_| ()).is_ok()
             && valid_key(access_key)
-            && let Some(mut session) = self
+            && let Some(session) = self
                 .0
                 .request_credential(access_key)
                 .await
                 .map_err(super::provider_error)?
         {
             validate(&session.credential)?;
-            let secret = std::mem::take(&mut session.credential.secret_key);
-            PUT_SIGNING.with(|slot| *slot.borrow_mut() = Some((access_key.to_owned(), session)));
-            return Ok(secret.expose_secret().to_owned().into());
+            let secret = session.credential.secret_key.expose_secret().to_owned();
+            SIGNING.with(|slot| *slot.borrow_mut() = Some((access_key.to_owned(), session)));
+            return Ok(secret.into());
         }
         let credential = lookup(self.0.as_ref(), access_key).await?;
         Ok(credential.secret_key.expose_secret().to_owned().into())

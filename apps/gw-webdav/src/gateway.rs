@@ -38,6 +38,7 @@ const WEBDAV_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Running stateless `gamja-gw-webdav` server handle.
 pub struct WebdavGatewayNode {
     webdav_addr: SocketAddr,
+    plane: Arc<gateway_kit::PlaneIsolation>,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
@@ -84,7 +85,7 @@ impl WebdavGatewayNode {
         )?);
 
         let mut auth_cfg = config.build_auth_config()?;
-        auth_cfg.ports.webdav = Some(Arc::clone(&dav_gateway) as _);
+        auth_cfg.ports.webdav = Some(Arc::new(crate::plane::CredentialDav(dav_gateway.clone())));
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
         let (probes, start_authority) = open_readonly_gateway_authority(
@@ -94,9 +95,11 @@ impl WebdavGatewayNode {
             auth_cfg,
         )?;
         let (authority, sync_tracker) = start_authority.await?;
+        let plane = crate::plane::isolation(&config)?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(
             Arc::clone(&authority),
             dav_gateway,
+            plane.clone(),
             &config,
             Arc::clone(&sync_tracker),
         )?);
@@ -122,11 +125,14 @@ impl WebdavGatewayNode {
             auth::Authority::replace_quarantine_list,
         );
 
-        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        let metrics_plane = plane.clone();
+        let (ready, metrics, metrics_addr) =
+            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
         ready.store(true, Ordering::Release);
 
         Ok(Self {
             webdav_addr,
+            plane,
             metrics_addr,
             drain_timeout,
             ready,
@@ -141,6 +147,10 @@ impl WebdavGatewayNode {
 
     pub fn webdav_addr(&self) -> SocketAddr {
         self.webdav_addr
+    }
+
+    pub fn plane(&self) -> &Arc<gateway_kit::PlaneIsolation> {
+        &self.plane
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
@@ -166,6 +176,7 @@ impl WebdavGatewayNode {
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
+        let plane = self.plane;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -178,6 +189,7 @@ impl WebdavGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }
@@ -219,13 +231,24 @@ async fn serve_webdav_http(
             let authority = Arc::clone(&authority);
             let role_gateway = Arc::clone(&role_gateway);
             async move {
+                let pre = match role_gateway.plane.try_acquire_preauth() {
+                    Ok(permit) => permit,
+                    Err(err) => return crate::plane::throttle(err.retry_after_secs),
+                };
                 // Forwarded-trust SSOT: `X-Forwarded-*` only from a verified `PeerRole::Edge`.
                 let transport = request_edge_transport(&request, peer.map(|p| p.ip()));
                 match route_webdav_request(&request) {
                     WebdavRoute::RoleFirst => {
-                        role_gateway.handle_role_dav(request, transport).await
+                        role_gateway.handle_role_dav(request, transport, pre).await
                     }
                     WebdavRoute::Credential => {
+                        let mut request = request;
+                        request.extensions_mut().insert(Arc::new(
+                            crate::plane::CredentialAdmission {
+                                pre,
+                                authority: authority.clone(),
+                            },
+                        ));
                         authority.handle_dav_request(request, transport).await
                     }
                     WebdavRoute::NotWebdav => not_webdav_reply(),

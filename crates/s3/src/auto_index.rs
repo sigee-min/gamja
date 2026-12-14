@@ -108,6 +108,7 @@ pub(crate) async fn handle_http_request(
     let admission = match authorize_request(
         state,
         &AutoIndexAuthInput {
+            permit: parts.extensions.get(),
             method: &method,
             uri: &uri,
             headers: &headers,
@@ -241,6 +242,7 @@ pub(crate) async fn handle_http_request(
 }
 
 struct AutoIndexAuthInput<'a> {
+    permit: Option<&'a Arc<contracts::stream_admission::Admission>>,
     method: &'a Method,
     uri: &'a Uri,
     headers: &'a HeaderMap,
@@ -349,6 +351,15 @@ async fn authorize_request(
     };
     if signed.is_none() && state.config.security.authorizer.is_none() {
         return Err(denied());
+    }
+    if let Some(permit) = input.permit {
+        permit.handoff(false).map_err(|_| {
+            Box::new(json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "SlowDown",
+                "request capacity exceeded",
+            ))
+        })?;
     }
     let directory = state.config.security.bucket_directory.clone();
     let bucket = input.bucket.to_owned();

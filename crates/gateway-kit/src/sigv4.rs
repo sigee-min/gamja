@@ -37,6 +37,7 @@ pub enum GatewaySigV4Error {
 
 /// Verified SigV4 caller session ready for one or more IAM `Authorizer` checks.
 pub struct VerifiedSigV4Session {
+    freshness: VerificationFreshness,
     pub access_key: String,
     pub session: SigningSession,
     authority: Arc<auth::Authority>,
@@ -298,6 +299,7 @@ impl GatewaySigV4Authorizer {
         )
         .await?;
         Ok(VerifiedSigV4Session {
+            freshness,
             access_key,
             session,
             authority: Arc::clone(authority),
@@ -335,13 +337,14 @@ impl GatewaySigV4Authorizer {
         token_binding: impl FnOnce(&SigningSession) -> bool,
         quarantine_mode: QuarantineMode,
         now_secs: u64,
+        freshness: VerificationFreshness,
     ) -> Result<VerifiedSigV4Session, GatewaySigV4Error> {
         self.check_sync_freshness()?;
         let Some(authority) = &self.authority else {
             return Err(GatewaySigV4Error::NoAuthority);
         };
         let session = authority
-            .signing_session(access_key)
+            .signing_session_with_freshness(access_key, freshness)
             .await
             .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?
             .ok_or(GatewaySigV4Error::UnknownAccessKey)?;
@@ -367,7 +370,19 @@ impl GatewaySigV4Authorizer {
         if blocked {
             return Err(GatewaySigV4Error::Quarantined);
         }
+        if matches!(freshness, VerificationFreshness::LiveControlPlane) {
+            check_session_quarantine(
+                authority,
+                &session,
+                access_key,
+                quarantine_mode,
+                now_secs,
+                freshness,
+            )
+            .await?;
+        }
         Ok(VerifiedSigV4Session {
+            freshness,
             access_key: access_key.to_owned(),
             session,
             authority: Arc::clone(authority),
@@ -459,7 +474,7 @@ impl GatewaySigV4Authorizer {
             input,
             equivalent_actions,
             None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
-            VerificationFreshness::CachedDataPlane,
+            verified.freshness,
             None,
         )
         .await

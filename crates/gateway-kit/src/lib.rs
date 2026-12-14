@@ -14,6 +14,7 @@ pub mod runtime;
 pub mod security;
 #[cfg(feature = "sigv4")]
 pub mod sigv4;
+pub mod streaming;
 pub mod supervisor;
 
 #[cfg(test)]

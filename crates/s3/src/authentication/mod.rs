@@ -45,9 +45,30 @@ impl S3Access for Access {
             .extensions_mut()
             .get::<contracts::RequestId>()
             .copied();
+        let permit = context
+            .extensions_mut()
+            .get::<Arc<contracts::stream_admission::Admission>>()
+            .cloned();
         let bucket = context.s3_path().get_bucket_name();
         let key = context.s3_path().as_object().map(|(_, key)| key);
         let op = context.s3_op().name();
+        let mutation = matches!(
+            op,
+            "CreateBucket"
+                | "DeleteBucket"
+                | "PutBucketPolicy"
+                | "DeleteBucketPolicy"
+                | "PutBucketNotificationConfiguration"
+        );
+        let control = mutation
+            || matches!(
+                op,
+                "ListBuckets"
+                    | "HeadBucket"
+                    | "GetBucketLocation"
+                    | "GetBucketPolicy"
+                    | "GetBucketNotificationConfiguration"
+            );
         let action = action(op);
         let resource = resource(bucket, key);
         let (s3_prefix, s3_delimiter, s3_max_keys) = extract_list_params(op, context.uri().query());
@@ -81,6 +102,16 @@ impl S3Access for Access {
                 _ => return Err(s3s::s3_error!(InvalidToken)),
             }
 
+            let policy = if mutation
+                && let Some(live) = provider
+                    .refresh_mutation(&access_key, &credential)
+                    .await
+                    .map_err(provider_error)?
+            {
+                Some(live.policy)
+            } else {
+                policy
+            };
             Some((access_key, session_token, credential, policy, provider))
         } else {
             if bucket.is_none() || self.0.config.security.authorizer.is_none() {
@@ -88,6 +119,14 @@ impl S3Access for Access {
             }
             None
         };
+        if self.0.config.security.plane.is_some() && permit.is_none() {
+            return Err(s3s::s3_error!(ServiceUnavailable));
+        }
+        if let Some(permit) = permit {
+            permit
+                .handoff(signed.is_some() && control)
+                .map_err(|_| s3s::s3_error!(SlowDown))?;
+        }
         // Keep directory failures private until the caller has independently
         // established permission. A failed admission never reaches a handler.
         let mut lifecycle = None;

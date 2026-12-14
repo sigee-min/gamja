@@ -13,8 +13,10 @@ use transport::BootstrapConfig;
 const fn default_bind() -> SocketAddr {
     loopback_addr(5000)
 }
+// Admission rejects excess streams immediately. Allow a full 16-stream
+// push/pull fan-out on a pooled edge connection by default.
 const fn default_active() -> usize {
-    8
+    16
 }
 const fn default_timeout_secs() -> u64 {
     60

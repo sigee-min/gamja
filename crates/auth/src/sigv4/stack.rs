@@ -76,17 +76,22 @@ pub struct StackVerifier<'a> {
 impl Authority {
     /// The gateway supplies the action and ARN derived from the actual route.
     /// Capture all counters *before* resolving the signing session or its role.
-    pub async fn authorize_stack(
+    pub async fn authorize_stack<F>(
         &self,
         request: SigV4Request<'_>,
         verifier: &StackVerifier<'_>,
-        check: AuthzRequest<'_>,
-    ) -> Result<StackAllow> {
+        mut check: AuthzRequest<'_>,
+        resolve: impl FnOnce(&Principal, &str) -> F,
+    ) -> Result<StackAllow>
+    where
+        F: Future<Output = Result<Option<contracts::containers::BucketInstance>>>,
+    {
         let context = signed_context(request)?;
         let region = verifier.region;
         let service = context.service().sigv4_name();
         if !verifier.services.contains(&service)
             || check.action != context.permission()?
+            || check.bucket_instance.is_some()
             || check.tag_loader.is_some()
             || !check.resource_tags.is_empty()
             || !check.existing_object_tags.is_empty()
@@ -94,27 +99,6 @@ impl Authority {
             || check.resource_policy_namespace.is_some()
         {
             return Err(Error::Unauthorized);
-        }
-        match context.kind {
-            Kind::BucketPolicy => {
-                let instance = check.bucket_instance.ok_or(Error::Unauthorized)?;
-                if instance.owner_generation == 0 || instance.revision == 0 {
-                    return Err(Error::Unauthorized);
-                }
-                if context.dependencies.get("bucket") != Some(&instance.id()) {
-                    return Err(Error::Unauthorized);
-                }
-                match &context.action {
-                    Action::Delete(id) | Action::Update(id) if *id != instance.id() => {
-                        return Err(Error::Unauthorized);
-                    }
-                    _ => {}
-                }
-            }
-            Kind::Table | Kind::Queue if check.bucket_instance.is_some() => {
-                return Err(Error::Unauthorized);
-            }
-            _ => {}
         }
         // Avoid triggering provisioning through the ordinary auth table
         // resolver during recovery, even when a required table is missing.
@@ -187,9 +171,32 @@ impl Authority {
         if contracts::authz::parse_arn(check.resource)?.to_gamja_arn() != arn.to_gamja_arn() {
             return Err(Error::Unauthorized);
         }
+        // Resolve only after verifying the caller and exact target. IAM and the
+        // returned proof must use this same admitted observation.
+        check.bucket_instance = resolve(caller, &access).await?;
+        match context.kind {
+            Kind::BucketPolicy => {
+                let instance = check.bucket_instance.ok_or(Error::Unauthorized)?;
+                if instance.owner_generation == 0 || instance.revision == 0 {
+                    return Err(Error::Unauthorized);
+                }
+                if context.dependencies.get("bucket") != Some(&instance.id()) {
+                    return Err(Error::Unauthorized);
+                }
+                match &context.action {
+                    Action::Delete(id) | Action::Update(id) if *id != instance.id() => {
+                        return Err(Error::Unauthorized);
+                    }
+                    _ => {}
+                }
+            }
+            Kind::Table | Kind::Queue if check.bucket_instance.is_some() => {
+                return Err(Error::Unauthorized);
+            }
+            _ => {}
+        }
         // Never interpret an unavailable tag source as an empty tag set:
         // a deny clause may depend on a mutable tag.
-        let mut check = check;
         check.tag_loader = Some(&|_| Err(Error::Unauthorized));
         check.inline_policy_json = session.inline_policy_json();
         check.session_policy_json = session.session_policy_json();

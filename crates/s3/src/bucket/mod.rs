@@ -9,7 +9,7 @@ pub(crate) mod stack;
 pub(crate) use lifecycle::{create, delete, find_live_bucket};
 pub(crate) use listing::{buckets, list};
 pub(crate) use policy::{delete as delete_policy, get as get_policy, put as put_policy};
-pub use stack::StackPort;
+pub use stack::{ResolveBucket, StackPort};
 pub(crate) async fn head(
     gateway: &Gateway,
     req: S3Request<HeadBucketInput>,

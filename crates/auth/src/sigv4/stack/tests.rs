@@ -109,7 +109,8 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
         body: b"",
     };
     let check = AuthzRequest::new(c.permission()?, "arn:aws:s3:::orders");
-    let allow = || auth.authorize_stack(request, &verifier, check.clone());
+    let allow =
+        || auth.authorize_stack(request, &verifier, check.clone(), |_, _| async { Ok(None) });
     let commit = |proof: StackAllow| {
         let (actions, _) = proof
             .guards
@@ -129,7 +130,8 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
                 ..request
             },
             &verifier,
-            check.clone()
+            check.clone(),
+            |_, _| async { Ok(None) }
         )
         .await
         .is_err()
@@ -146,7 +148,8 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
         auth.authorize_stack(
             request,
             &verifier,
-            AuthzRequest::new(check.action, "arn:aws:s3:::other")
+            AuthzRequest::new(check.action, "arn:aws:s3:::other"),
+            |_, _| async { Ok(None) }
         )
         .await
         .is_err()
@@ -158,7 +161,8 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
                 region: "other",
                 ..verifier
             },
-            check.clone()
+            check.clone(),
+            |_, _| async { Ok(None) }
         )
         .await
         .is_err()
@@ -179,7 +183,7 @@ async fn live_allow_is_fenced_by_each_epoch_and_key_revocation() -> Result<()> {
         },
     ] {
         assert!(matches!(
-            auth.authorize_stack(request, &verifier, request_check)
+            auth.authorize_stack(request, &verifier, request_check, |_, _| async { Ok(None) })
                 .await,
             Err(Error::Unauthorized)
         ));
@@ -362,11 +366,13 @@ async fn signed_authorization_covers_bucket_policy_table_stream_and_queue() -> R
             body: b"",
         };
         let resource = arn.to_gamja_arn();
-        let mut check = AuthzRequest::new(c.permission()?, &resource);
-        if matches!(kind, Kind::Bucket | Kind::BucketPolicy) {
-            check.bucket_instance = Some(parent);
-        }
-        let allow = || auth.authorize_stack(request, &verifier, check.clone());
+        let check = AuthzRequest::new(c.permission()?, &resource);
+        let instance = matches!(kind, Kind::Bucket | Kind::BucketPolicy).then_some(parent);
+        let allow = || {
+            auth.authorize_stack(request, &verifier, check.clone(), |_, _| async {
+                Ok(instance)
+            })
+        };
         let commit = |proof: StackAllow| {
             let (actions, _) = proof
                 .guards

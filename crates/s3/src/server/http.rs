@@ -35,7 +35,7 @@ pub(crate) use auth::http::front_door::FrontDoorTransport as ClientTransportMeta
 struct HttpRuntime {
     service: S3Service,
     state: Arc<State>,
-    requests: Arc<Semaphore>,
+    embedded_requests: Option<Arc<Semaphore>>,
     ingress: Option<Arc<Semaphore>>,
     credits: Option<Arc<contracts::admission::Credits>>,
     middleware: Option<Arc<dyn HttpMiddleware>>,
@@ -147,7 +147,11 @@ fn build_http_runtime(
 ) -> HttpRuntime {
     let cfg = &gateway.state.config;
     let service = build_s3_service(gateway);
-    let requests = Arc::new(Semaphore::new(cfg.limits.max_active_requests));
+    let embedded_requests = cfg
+        .security
+        .plane
+        .is_none()
+        .then(|| Arc::new(Semaphore::new(cfg.limits.max_active_requests)));
     let ingress = cfg
         .admission
         .node_credits
@@ -163,7 +167,7 @@ fn build_http_runtime(
     HttpRuntime {
         service,
         state: Arc::clone(&gateway.state),
-        requests,
+        embedded_requests,
         ingress,
         credits: cfg.admission.node_credits.clone(),
         middleware,
@@ -215,12 +219,24 @@ async fn handle_http_request_inner(
         MiddlewareDecision::passthrough()
     };
     let single_put = request.method() == http::Method::PUT && request.uri().query().is_none();
-    let permit =
-        match tokio::time::timeout_at(token.at, runtime.requests.clone().acquire_owned()).await {
-            Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => permit,
+    use contracts::stream_admission::Admission;
+    let permit = if let Some(hook) = &runtime.state.config.security.plane {
+        match Admission::begin(hook.as_ref()) {
+            Ok(admission) => Arc::new(admission),
+            Err(err) => return token.respond_generated(throttled(req_id, err)),
+        }
+    } else if let Some(slots) = &runtime.embedded_requests {
+        match tokio::time::timeout_at(token.at, slots.clone().acquire_owned()).await {
+            Ok(Ok(permit)) if tokio::time::Instant::now() < token.at => {
+                Arc::new(Admission::embedded(Box::new(permit)))
+            }
             Ok(Err(_)) => return token.respond_generated(overload(req_id)),
             _ => return token.respond_generated(timeout_response(req_id)),
-        };
+        }
+    } else {
+        return token.respond_generated(overload(req_id));
+    };
+    request.extensions_mut().insert(permit.clone());
     if let Some(trace) = &trace {
         trace.mark(Stage::HttpAdmitted);
     }
@@ -280,13 +296,9 @@ async fn handle_http_request_inner(
             .await)
         } else {
             let call = runtime.service.call(request.map(Body::from));
-            if single_put {
-                crate::authentication::provider::PUT_SIGNING
-                    .scope(std::cell::RefCell::new(None), call)
-                    .await
-            } else {
-                call.await
-            }
+            crate::authentication::provider::SIGNING
+                .scope(std::cell::RefCell::new(None), call)
+                .await
         }
     });
     let upload = contracts::upload::UploadControl::new(timeout, Some(token.at));
@@ -312,8 +324,14 @@ async fn handle_http_request_inner(
     let Ok(mut response) = response else {
         return token.respond_generated(internal_error(req_id));
     };
+    if let Some(err) = permit.rejection() {
+        return token.respond_generated(throttled(req_id, err));
+    }
     attach_s3_request_id(&mut response, req_id);
     apply_response_headers(&mut response, response_headers);
+    if !response.status().is_success() {
+        permit.release();
+    }
     token.respond(response, permit)
 }
 
@@ -445,6 +463,14 @@ pub(crate) fn static_xml_error(
     if let Ok(val) = http::HeaderValue::from_str(&id_str) {
         response.headers_mut().insert(headers::amz::REQUEST_ID, val);
     }
+    response
+}
+
+fn throttled(req_id: RequestId, err: crate::PlaneThrottleError) -> http::Response<Body> {
+    let mut response = overload(req_id);
+    response
+        .headers_mut()
+        .insert(http::header::RETRY_AFTER, err.retry_after_secs.into());
     response
 }
 

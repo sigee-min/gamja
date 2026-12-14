@@ -1,4 +1,5 @@
 use super::*;
+use contracts::stream_admission::Admission;
 use gateway_kit::http::{ClusterTlsSlot, HttpServerConfig, PeerRole, serve_api_http};
 impl Gateway {
     /// Serve OCI v2 + ECR as HTTP/2 (`h2`, [`Http2Tuning::streaming`]) + HTTP/1.1 over the
@@ -81,12 +82,12 @@ impl Gateway {
     pub async fn quiesce(&self, timeout: Duration) -> DomainResult<()> {
         self.state.mark_closed();
         tokio::time::timeout(timeout, async {
-            let _requests = self
-                .state
-                .requests
-                .clone()
-                .acquire_many_owned(self.state.config.max_active_requests as u32)
-                .await;
+            if let Some(slots) = &self.state.embedded_requests {
+                let _ = slots
+                    .clone()
+                    .acquire_many_owned(self.state.config.max_active_requests as u32)
+                    .await;
+            }
             let _workers = self
                 .state
                 .workers
@@ -107,33 +108,56 @@ impl Gateway {
         if self.state.is_closed() {
             return Error::busy().response();
         }
-        // One service future per HTTP request/stream: the FIFO is bounded by
-        // `max_connections * max_concurrent_streams` and no body is polled before admission.
-        let permit =
-            match tokio::time::timeout_at(deadline, self.state.requests.clone().acquire_owned())
-                .await
-            {
-                Ok(Ok(permit)) if tokio::time::Instant::now() < deadline => permit,
+        let ecr = crate::ecr::extract_target_action(&request);
+        let throttle =
+            |err: crate::PlaneThrottleError| wire::throttled(ecr.is_some(), err.retry_after_secs);
+        let permit = if let Some(hook) = &self.state.config.plane {
+            match Admission::begin(hook.as_ref()) {
+                Ok(permit) => permit,
+                Err(err) => return throttle(err),
+            }
+        } else if let Some(slots) = &self.state.embedded_requests {
+            match tokio::time::timeout_at(deadline, slots.clone().acquire_owned()).await {
+                Ok(Ok(permit)) if tokio::time::Instant::now() < deadline => {
+                    Admission::embedded(Box::new(permit))
+                }
                 Ok(Err(_)) => return Error::busy().response(),
                 _ => {
-                    let timeout =
-                        Error::new(408, "UNKNOWN", "registry admission deadline exceeded");
-                    return wire::generated(timeout.response(), None);
+                    return wire::generated(
+                        Error::new(408, "UNKNOWN", "registry admission deadline exceeded")
+                            .response(),
+                    );
                 }
-            };
+            }
+        } else {
+            return Error::busy().response();
+        };
         if self.state.is_closed() {
             return Error::busy().response();
         }
         // The admission permit lives until the response body is fully sent, the stream is
         // reset, or the deadline watchdog fires; the deadline bounds the response body as well
         // as routing. A handler timeout is a generated payload with its own write budget.
-        match tokio::time::timeout_at(deadline, router::route(self, request, &peer)).await {
-            Ok(Ok(reply)) => wire::with_deadline(reply, deadline, permit),
-            Ok(Err(error)) => wire::with_deadline(error.response(), deadline, permit),
+        let reply = match tokio::time::timeout_at(
+            deadline,
+            router::route(self, request, &peer, ecr.as_deref(), &permit),
+        )
+        .await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(error)) => error.response(),
             Err(_) => {
-                let timeout = Error::new(408, "UNKNOWN", "registry request deadline exceeded");
-                wire::generated(timeout.response(), Some(permit))
+                return wire::generated(
+                    Error::new(408, "UNKNOWN", "registry request deadline exceeded").response(),
+                );
             }
+        };
+        if let Some(err) = permit.rejection() {
+            return throttle(err);
         }
+        if !reply.status().is_success() {
+            permit.release();
+        }
+        wire::with_deadline(reply, deadline, permit)
     }
 }

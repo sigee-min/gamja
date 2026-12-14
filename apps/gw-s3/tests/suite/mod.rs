@@ -184,7 +184,7 @@ impl AutoRagRpcHandler for MemAutoRag {
     }
 }
 
-struct MemCatalog(Mutex<Vec<Container>>);
+struct MemCatalog(Mutex<Vec<Container>>, std::sync::atomic::AtomicUsize);
 
 impl MemCatalog {
     fn buckets(names: &[&str]) -> Arc<Self> {
@@ -202,12 +202,13 @@ impl MemCatalog {
                 creation_token: Some(contracts::containers::bucket_creation_token(n, 1, 1)),
             })
             .collect();
-        Arc::new(Self(Mutex::new(list)))
+        Arc::new(Self(Mutex::new(list), Default::default()))
     }
 }
 
 impl Directory for MemCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self
             .0
             .lock()
@@ -720,7 +721,12 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         stack::{Change, context},
     };
     use std::sync::atomic::Ordering::SeqCst;
-    let h = Harness::start(&["orders"], Duration::ZERO, |_| {}).await?;
+    let h = Harness::start(&["orders"], Duration::ZERO, |cfg| {
+        cfg.base.plane_isolation = Some(gateway_kit::http::test_support::single_slot_planes());
+    })
+    .await?;
+    let plane = h.gw.plane();
+    let reads = || h.catalog.1.load(SeqCst);
     h.boundary.prepare()?;
     let session = h
         .seed_auth
@@ -775,6 +781,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
             )
         };
         let send = || h2_send(&h.edge_tls, h.gw.s3_addr(), sign(&signed));
+        let before = reads();
         let wrong_region = sign(&SignedCall {
             method: signed.method.clone(),
             region: "eu-west-1",
@@ -816,6 +823,55 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
                 .is_success()
         );
         assert_eq!(h.boundary.attempts.load(SeqCst), index * 3);
+        assert_eq!(reads(), before);
+        let held = plane
+            .try_acquire_post_auth(gateway_kit::PlaneClass::Control)
+            .unwrap();
+        let throttled = send().await;
+        assert_eq!(throttled.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(throttled.headers()["retry-after"], "3");
+        assert_eq!(reads(), before);
+        assert_eq!(h.boundary.attempts.load(SeqCst), index * 3);
+        drop(held);
+        if kind == Kind::BucketPolicy {
+            // Cancel after verified admission while the resolver is suspended.
+            let mut req = sign(&signed);
+            let host = req.uri().authority().unwrap().as_str().parse().unwrap();
+            req.headers_mut().insert(http::header::HOST, host);
+            let verifier = gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+                signed.region,
+                &["s3"],
+                900,
+                Some(h.seed_auth.clone()),
+            );
+            let admission = contracts::stream_admission::Admission::begin(
+                &gateway_kit::streaming::Adapter(plane.clone()),
+            )
+            .unwrap();
+            let (entered, wait) = tokio::sync::oneshot::channel();
+            let arn = contracts::authz::Arn::s3_bucket("orders").to_gamja_arn();
+            let resolving = verifier.authorize_stack(
+                auth::SigV4Request {
+                    method: req.method().as_str(),
+                    path: req.uri().path(),
+                    query: req.uri().query().unwrap_or_default(),
+                    headers: req.headers(),
+                    body,
+                },
+                auth::authz::AuthzRequest::new(c.permission()?, &arn),
+                |_, _| async move {
+                    admission.handoff(true).unwrap();
+                    assert_eq!(plane.snapshot().control.inflight, 1);
+                    entered.send(()).unwrap();
+                    std::future::pending().await
+                },
+            );
+            tokio::select! {
+                _ = resolving => panic!("verification did not enter the resolver"),
+                r = wait => { r.unwrap(); }
+            }
+            assert_eq!(plane.snapshot().control.inflight, 0);
+        }
         h.boundary.arm(Change::Policy);
         let response = send().await;
         assert!(!response.status().is_success(), "{response:?}");
@@ -826,6 +882,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         );
         assert_eq!(send().await.status(), http::StatusCode::FORBIDDEN);
         assert_eq!(h.boundary.attempts.load(SeqCst), index * 3 + 1);
+        assert_eq!(plane.snapshot().control.inflight, 0);
         h.boundary.deny(false)?;
         h.boundary.arm(Change::Resource);
         let response = send().await;
@@ -874,7 +931,10 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         } else {
             "/orders?policy"
         };
+        let before = reads();
         let response = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
+        assert_eq!(reads(), before + 1);
+        assert_eq!(plane.snapshot().control.inflight, 0);
         assert!(response.status().is_success(), "{response:?}");
         assert!(
             matches!(contracts::stack_rpc::decode::<contracts::stack_rpc::mutation::ServiceReply>(response.body())?,contracts::stack_rpc::mutation::ServiceReply::Recovered{incarnation,..} if incarnation=="10:1")
@@ -943,5 +1003,94 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         assert_eq!(h.boundary.committed.load(SeqCst), 3);
     }
     assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
+    h.shutdown().await
+}
+
+#[tokio::test]
+async fn streaming_plane_isolation() -> Result<()> {
+    use gateway_kit::{
+        PlaneClass,
+        http::test_support::{assert_stream_metrics, single_slot_planes},
+    };
+    use std::sync::atomic::Ordering;
+    let h = Harness::start(&["demo"], Duration::ZERO, |cfg| {
+        cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        cfg.base.plane_isolation = Some(single_slot_planes());
+    })
+    .await?;
+    let plane = h.gw.plane();
+    let pre = plane.try_acquire_preauth().unwrap();
+    let reads = h.catalog.1.load(Ordering::Relaxed);
+    let denied = h.call("GET", "/demo/a", "", b"", &[]).await;
+    assert_eq!(denied.status, 503);
+    assert_eq!(denied.headers["retry-after"], "3");
+    assert_eq!(
+        xml_tag(&String::from_utf8_lossy(&denied.body), "Code"),
+        "SlowDown"
+    );
+    assert_eq!(plane.snapshot().control.admitted_total, 0);
+    drop(pre);
+    let dp = plane.try_acquire_post_auth(PlaneClass::Data).unwrap();
+    assert_eq!(h.put_status("/demo/a", b"x").await, 503);
+    let anon = h
+        .client
+        .send(transport::http_client::HttpRequest::head(format!(
+            "https://{}/demo",
+            h.gw.s3_addr()
+        )))
+        .await
+        .unwrap();
+    assert_eq!(anon.status, 503);
+    assert_eq!(plane.snapshot().control.admitted_total, 0);
+    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    assert_eq!(h.call("HEAD", "/demo", "", b"", &[]).await.status, 200);
+    drop(dp);
+    let cp = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
+    let reads = h.catalog.1.load(Ordering::Relaxed);
+    assert_eq!(h.del_status("/demo").await, 503);
+    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    h.put_ok("/demo/a", b"x").await;
+    drop(cp);
+    let (ak, sk) = create_test_sa(
+        &h.seed_auth,
+        "denied",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#,
+    )
+    .await;
+    let deny = send_signed(
+        &h.client,
+        "GET",
+        h.gw.s3_addr(),
+        "/absent/object",
+        "",
+        b"",
+        &[],
+        (&ak, &sk, None),
+    )
+    .await;
+    assert_eq!(deny.status, 403);
+    assert_eq!(plane.snapshot().data.inflight, 0);
+    assert_eq!(
+        h.call("GET", "/demo/a", "", b"", &[]).await.body.as_ref(),
+        b"x"
+    );
+    let before = plane.snapshot().control.admitted_total;
+    h.set_quarantine(&contracts::security_shield::QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: h.principal.clone(),
+            reason: "blocked".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-live".into(),
+        quarantined_at_ms: model::time::now_ms(),
+        quarantined_by: "controller".into(),
+    })?;
+    assert_eq!(h.del_status("/demo").await, 403);
+    assert_eq!(
+        h.call("PUT", "/demo", "policy", b"{}", &[]).await.status,
+        403
+    );
+    assert_eq!(plane.snapshot().control.admitted_total, before);
+    assert_stream_metrics(h.gw.metrics_addr().unwrap(), plane).await;
     h.shutdown().await
 }
