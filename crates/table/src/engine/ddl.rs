@@ -246,10 +246,8 @@ impl TableEngine {
                 let plan = DeleteTablePlan::new(&schema, local_schema_key, scope)?;
                 plan.check_scope(&snap, &schema)?;
                 drop(snap);
-                let migration = WriteContext {
-                    table_id,
-                    kind: WriteOpKind::VectorDirectoryMigration,
-                };
+                // Retire under the same exclusive delete fence as the drop pages.
+                let retirement = lifecycle::Retirement::Drop(&ctx, &plan);
                 for spec in &schema.vector_indexes {
                     let index_id = keys::deterministic_index_id(&spec.name);
                     for key in [
@@ -259,7 +257,7 @@ impl TableEngine {
                         self.abandon_pending_manifest(table_id, &key)?;
                     }
                     let prefix = keys::spfresh_dir_release_prefix(table_id, index_id)?;
-                    self.drain_vector_directory_release_locked(&migration, &prefix)?;
+                    self.drain_vector_directory_release_locked(retirement, &prefix)?;
                 }
                 for spec in &schema.sparse_indexes {
                     let key = keys::sparse_cold_meta_key(
@@ -268,7 +266,7 @@ impl TableEngine {
                     )?;
                     self.abandon_pending_manifest(table_id, &key)?;
                 }
-                self.drain_manifest_releases(&migration)?;
+                self.drain_manifest_releases(retirement)?;
                 let pending = self.delete_table_pages(&ctx, &plan)?;
                 let generation = self.store.generation()?;
                 self.schema_catalog.finish_delete(table_id, generation);
@@ -1159,6 +1157,131 @@ mod tests {
         fn after_commit(&self, _: u64, _: u64) -> Result<()> {
             panic!("drop must not be acknowledged before release cleanup")
         }
+    }
+
+    #[test]
+    fn publication_delete_drains_vector_retirements_after_promotion() -> Result<()> {
+        use crate::{
+            engine::vector_migration::stage_retirement,
+            test_support::{full_schema, slab_live_extent_count},
+        };
+        use contracts::{
+            slab::{SlabPort, release_intent::MANIFEST_RELEASE_TAG},
+            table::{
+                QuantizationKind, TransactId,
+                ddl_publication::{Change, DirectDdlStore, Plan},
+                decision::{DecisionId, Outcome},
+            },
+        };
+
+        const ROOT: &str = "PUBLICATION_VECTOR_DROP_ROOT";
+        let tag = "publication-vector-drop";
+        let tid = TableId(396);
+        let name = "retiring-vectors";
+        let delete = |schema| Plan {
+            schema,
+            change: Change::Delete,
+            transition_ms: 1,
+        };
+        let id = DecisionId::publication(TransactId([17; 16]));
+        let index = keys::deterministic_index_id("vec-idx");
+        let directory = keys::spfresh_dir_key(tid, index)?;
+        let releases = keys::spfresh_dir_release_prefix(tid, index)?;
+        let manifests = keys::meta_key(tid, MANIFEST_RELEASE_TAG)?;
+        let ctx = WriteContext {
+            table_id: tid,
+            kind: WriteOpKind::VectorDirectoryMigration,
+        };
+        if let Some(root) = std::env::var_os(ROOT) {
+            let promoted = K4TableCluster::open_at(tag, Some(std::path::Path::new(&root)), true)?;
+            assert_eq!(
+                slab_live_extent_count(&promoted.slab),
+                2 * promoted.shard_count() as u64
+            );
+            for engine in &promoted.primary_engines {
+                {
+                    let snap = engine.store.snapshot()?;
+                    for prefix in [&releases, &manifests] {
+                        assert_eq!(snap.scan_prefix(prefix, None, 1)?.entries.len(), 1);
+                    }
+                }
+                let image = engine.ddl_image(id)?.unwrap();
+                let plan = delete(contracts::table::decode_table_schema(&image)?);
+                engine.settle_ddl(&plan, id, &image, Outcome::Commit)?;
+                engine.settle_ddl(&plan, id, &image, Outcome::Commit)?;
+            }
+            return Ok(());
+        }
+        let mut cluster = K4TableCluster::new(tag)?;
+        let plan = delete(full_schema(tid, name, QuantizationKind::Float32, 128, 7));
+        let image = contracts::table::encode_table_schema(&plan.schema)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&plan.schema)?;
+            let old = cluster.slab.put(&[shard as u8 + 1; 4096])?;
+            let cold = cluster.slab.put(&[shard as u8 + 9; 4096])?;
+            engine.execute_write_tx(tid, &ctx, |tx| {
+                stage_retirement(tx, &releases, &directory, &[old])?;
+                stage_retirement(
+                    tx,
+                    &manifests,
+                    &keys::spfresh_cold_meta_key(tid, index)?,
+                    &[cold],
+                )
+            })?;
+            engine.stage_ddl(&plan, id, &image)?;
+            {
+                let _shard = engine.lock_write_shard(tid);
+                let maintenance = super::lifecycle::Retirement::Maintenance(&ctx);
+                assert!(matches!(
+                    engine.drain_vector_directory_release_locked(maintenance, &releases),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+                assert!(matches!(
+                    engine.drain_manifest_releases(maintenance),
+                    Err(Error::OutcomeUnknown(_))
+                ));
+            }
+            assert!(matches!(
+                engine.delete_table(tid),
+                Err(Error::OutcomeUnknown(_))
+            ));
+            assert!(matches!(
+                engine.settle_ddl(&plan, id, b"foreign", Outcome::Commit),
+                Err(Error::Conflict(_))
+            ));
+        }
+        let dir = cluster._owned_dir.take().unwrap();
+        drop(cluster);
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!(
+                "{module}::publication_delete_drains_vector_retirements_after_promotion"
+            ))
+            .env(ROOT, dir.path())
+            .status()?;
+        assert!(status.success());
+        let recovered = K4TableCluster::open_at(tag, Some(dir.path()), false)?;
+        for stores in [&recovered.primary_stores, &recovered.follower_stores] {
+            assert_zero_residual_storage(stores, &[tid], &recovered.slab)?;
+            for store in stores {
+                let snap = store.snapshot()?;
+                super::publication::check_id(&snap, tid)?;
+                super::publication::check_name(&snap, name)?;
+                super::publication::check_list(&snap)?;
+                assert!(snap.get(&global_table_id_key(tid)?)?.is_none());
+                assert!(snap.get(&global_table_name_key(name)?)?.is_none());
+            }
+        }
+        for engine in recovered
+            .primary_engines
+            .iter()
+            .chain(&recovered.follower_engines)
+        {
+            assert!(engine.released_ddl(id)?);
+            assert!(engine.ddl_image(id)?.is_none());
+        }
+        Ok(())
     }
 
     #[test]

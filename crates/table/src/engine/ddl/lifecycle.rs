@@ -22,7 +22,30 @@ pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> 
     Ok(())
 }
 
-pub(super) struct DeleteTablePlan {
+/// A drop may retire pins under its own reservation. Ordinary maintenance
+/// must pass the normal visibility fence before touching the slab.
+#[derive(Clone, Copy)]
+pub(in crate::engine) enum Retirement<'a> {
+    Maintenance(&'a WriteContext),
+    Drop(&'a WriteContext, &'a DeleteTablePlan),
+}
+
+impl<'a> Retirement<'a> {
+    pub(in crate::engine) fn context(self) -> &'a WriteContext {
+        match self {
+            Self::Maintenance(ctx) | Self::Drop(ctx, _) => ctx,
+        }
+    }
+
+    pub(in crate::engine) fn verify(self, snap: &Snapshot) -> Result<()> {
+        match self {
+            Self::Maintenance(ctx) => check_drop(snap, ctx.table_id),
+            Self::Drop(_, plan) => plan.verify_current(snap),
+        }
+    }
+}
+
+pub(in crate::engine) struct DeleteTablePlan {
     scope: DeleteScope,
     marker: Vec<u8>,
     incarnation: [u8; 8],
@@ -110,15 +133,19 @@ impl DeleteTablePlan {
         )
     }
 
+    fn verify_current(&self, snap: &Snapshot) -> Result<()> {
+        let current = snap
+            .get_with(&self.local_schema_key, decode_table_schema)?
+            .ok_or(Error::NotFound)?;
+        if current.incarnation.to_be_bytes() != self.incarnation {
+            return Err(Error::Conflict("table replaced before drop".into()));
+        }
+        self.check_scope(snap, &current)
+    }
+
     pub(super) fn resume(&self, snap: &Snapshot, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
         let Some(raw) = snap.get(&self.marker)? else {
-            let current = snap
-                .get_with(&self.local_schema_key, decode_table_schema)?
-                .ok_or(Error::NotFound)?;
-            if current.incarnation.to_be_bytes() != self.incarnation {
-                return Err(Error::Conflict("table replaced before drop".into()));
-            }
-            self.check_scope(snap, &current)?;
+            self.verify_current(snap)?;
             return Ok(None);
         };
         let cursor = raw
