@@ -294,7 +294,28 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
         store.anchor_snapshot_cut(&stack, AsOfPoint::Latest, None, 1)?;
         let parent = fork_req(&format!("stk/{stack}/s3/00"))?;
         let id = parent.branch_id.clone();
-        store.fenced_create_branch(&parent, &stack, 1)?;
+        let created = store.fenced_create_branch(&parent, &stack, 1)?;
+        assert_eq!(store.fenced_create_branch(&parent, &stack, 1)?, created);
+        assert!(matches!(
+            store.delete_branch(&DeleteBranchReq {
+                branch_id: id.clone()
+            }),
+            Err(Error::Conflict(_))
+        ));
+        let absent = fork_req(&format!("stk/{stack}/s3/01"))?;
+        assert!(matches!(
+            store.create_branch(&absent),
+            Err(Error::Conflict(_))
+        ));
+        let foreign = fork_req(&format!("foreign-{i}"))?;
+        store.create_branch(&foreign)?;
+        store
+            .open_view(&foreign.branch_id, None)?
+            .put(b"owned", b"foreign")?;
+        assert!(matches!(
+            store.fenced_create_branch(&foreign, &stack, 1),
+            Err(Error::Conflict(_))
+        ));
         store.open_view(&id, None)?.put(b"owned", b"parent")?;
         let delete = DeleteBranchReq {
             branch_id: id.clone(),
@@ -304,6 +325,14 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
             ..fork_req(&format!("child-{i}"))?
         };
         store.fence_snapshot_anchor(&stack, 2, phase)?;
+        store.fenced_delete_branch(
+            &DeleteBranchReq {
+                branch_id: absent.branch_id,
+            },
+            &stack,
+            2,
+            phase,
+        )?;
         store.create_branch(&child)?;
         let sibling = CreateBranchReq {
             parent_branch: Some(id.clone()),
@@ -321,11 +350,17 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
             Ok(())
         })?;
         shard.runtime().read_fence()?;
-        cases.push((stack, phase, delete, [child.branch_id, sibling.branch_id]));
+        cases.push((
+            stack,
+            phase,
+            delete,
+            [child.branch_id, sibling.branch_id],
+            foreign.branch_id,
+        ));
     }
     assert_eq!(cases.len(), 4);
     pair.restart(true)?;
-    for (shard, (stack, phase, delete, children)) in pair
+    for (shard, (stack, phase, delete, children, foreign)) in pair
         .primary()
         .microstore_router()
         .shards()
@@ -334,6 +369,16 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
     {
         let store = shard.branch_store();
         store.fence_snapshot_anchor(&stack, 3, phase)?;
+        let other = DeleteBranchReq { branch_id: foreign };
+        assert!(matches!(
+            store.fenced_delete_branch(&other, &stack, 3, phase),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store.open_view(&other.branch_id, None)?.get(b"owned")?,
+            Some(b"foreign".to_vec())
+        );
+        store.delete_branch(&other)?;
         for child in children {
             assert!(matches!(
                 store.fenced_delete_branch(&delete, &stack, 3, phase),

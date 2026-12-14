@@ -483,3 +483,36 @@ pub fn versioned_user_key(key: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
 }
+
+/// Ordinary catalog operations cannot allocate or retire stack slots.
+pub fn require_unmanaged(id: &BranchId) -> Result<()> {
+    if id.as_str().starts_with("stk/") {
+        return Err(Error::conflict("reserved stack member"));
+    }
+    Ok(())
+}
+
+/// NUL cannot begin an ordinary branch name.
+pub fn member_key(id: &BranchId) -> Vec<u8> {
+    [STATE, b"\0member/", id.as_bytes()].concat()
+}
+
+/// Bind immutable creation facts. Status, overlay size and legacy owner
+/// adoption can change without replacing the underlying incarnation.
+pub fn member_identity(stack: &str, meta: &BranchRef) -> Result<Vec<u8>> {
+    let mut initial = meta.clone();
+    initial.status = contracts::branch::BranchStatus::Active;
+    initial.overlay_key_count = 0;
+    initial.owner = None;
+    let encoded =
+        crate::codec::encode_branch_ref(&initial, contracts::branch::BranchFrameFormat::Gjbr02)?;
+    Ok([stack.as_bytes(), b"\0", encoded.as_slice()].concat())
+}
+
+pub fn verify_member(snap: &volume::Snapshot, stack: &str, meta: &BranchRef) -> Result<()> {
+    let expected = member_identity(stack, meta)?;
+    if snap.get_with(&member_key(&meta.branch_id), |raw| Ok(raw == expected))? != Some(true) {
+        return Err(Error::conflict("stack member incarnation mismatch"));
+    }
+    Ok(())
+}

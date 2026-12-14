@@ -243,7 +243,12 @@ fn gjbr01_mutates_legacy_frames_and_refuses_new_branches() -> Result<()> {
             Err(Error::FeatureNotActive)
         ));
     }
-    seed_legacy_branch(&store, &member)?;
+    let seeded = BranchStore::new(store.clone(), BranchFrameFormatSource::new_gjbr02())
+        .fenced_create_branch(&member, "stack-v1", 1)?;
+    store.put_kv(
+        &branch::keys::branch_meta_key(&b_stk),
+        &branch::codec::encode_branch_ref(&seeded, BranchFrameFormat::Gjbr01)?,
+    )?;
     branches.fence_snapshot_anchor("stack-v1", 2, crate::branch::AnchorPhase::Deleting)?;
     branches.fenced_delete_branch(
         &DeleteBranchReq {
@@ -439,7 +444,33 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     )?;
     assert_eq!(stk_created.owner.as_ref(), Some(&alice));
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_stk)?, &b_stk, Some(&alice));
+    branches
+        .open_view(&b_stk, None)?
+        .put(b"protected", b"replacement")?;
+    let key = branch::keys::branch_meta_key(&b_stk);
+    let original = raw_ref_bytes(&store, &b_stk)?;
+    let mut replacement = branch::codec::decode_ref(&original)?;
+    replacement.created_at_ms += 1;
+    store.put_kv(
+        &key,
+        &branch::codec::encode_branch_ref(&replacement, BranchFrameFormat::Gjbr02)?,
+    )?;
     branches.fence_snapshot_anchor("stack-v2", 2, crate::branch::AnchorPhase::Deleting)?;
+    let pins = crate::branch::active_pin_count(&store.snapshot()?)?;
+    let req = DeleteBranchReq {
+        branch_id: b_stk.clone(),
+    };
+    assert!(matches!(
+        branches.fenced_delete_branch(&req, "stack-v2", 2, crate::branch::AnchorPhase::Deleting),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(branches.get_branch(&b_stk)?, replacement);
+    assert_eq!(
+        branches.open_view(&b_stk, None)?.get(b"protected")?,
+        Some(b"replacement".to_vec())
+    );
+    assert_eq!(crate::branch::active_pin_count(&store.snapshot()?)?, pins);
+    store.put_kv(&key, &original)?;
     branches.fenced_delete_branch(
         &DeleteBranchReq {
             branch_id: b_stk.clone(),
@@ -449,6 +480,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         crate::branch::AnchorPhase::Deleting,
     )?;
 
+    assert!(store.get(&branch::keys::member_key(&b_stk))?.is_none());
     // 4. Merge preserves BOTH source (Merged) and target adopted owners as GJBR02.
     branches.merge_branch(&MergeBranchReq {
         source_branch: b_src.clone(),
@@ -545,6 +577,10 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
             },
         )?;
     }
+    store.put_kv(
+        &branch::keys::member_key(&member),
+        &branch::keys::member_identity("pending", &branches.get_branch(&member)?)?,
+    )?;
     source.latch_gjbr02();
     branches.open_view(&target, None)?.put(b"key", b"v")?;
     assert_gjbr01_frame(&raw_ref_bytes(&store, &child)?, &child);

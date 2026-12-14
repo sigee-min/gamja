@@ -215,6 +215,7 @@ impl BranchStore {
 
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if let Some(existing) = snap.get_with(&meta_key, decode_ref)? {
+            keys::verify_member(&snap, stack_id, &existing)?;
             drop(snap);
             if existing.status == BranchStatus::Active
                 && existing.scope == req.scope
@@ -256,7 +257,13 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
+        let mut ops = vec![
+            OwnedKvOp::Put(meta_key, encoded_ref),
+            OwnedKvOp::Put(
+                keys::member_key(&req.branch_id),
+                keys::member_identity(stack_id, &branch_ref)?,
+            ),
+        ];
         stage_pins(
             &mut ops,
             base_generation,
@@ -367,6 +374,7 @@ impl BranchStore {
         else {
             return Ok(());
         };
+        keys::verify_member(&snap, stack_id, &branch_ref)?;
         if branch::view::has_live_child(&snap, &req.branch_id)? {
             return Err(Error::conflict("branch has children"));
         }

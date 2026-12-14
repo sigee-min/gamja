@@ -529,7 +529,8 @@ impl StackBranchService {
             let db = self
                 .branch_router
                 .database_port(&session)
-                .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
+                .map_err(|e| MemberMutationErr::Failed(e.to_string()))?
+                .for_stack(stack_id);
             let created = match db.get_branch(&member.branch_id) {
                 Err(Error::NotFound) => db.create_branch(&req),
                 Ok(existing)
@@ -582,7 +583,7 @@ impl StackBranchService {
                 .branch_router
                 .database_port(&Default::default())
                 .and_then(|db| {
-                    db.delete_branch(&DeleteBranchReq {
+                    db.for_stack(stack_id).delete_branch(&DeleteBranchReq {
                         branch_id: member.branch_id.clone(),
                     })
                 }) {

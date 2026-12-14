@@ -7,6 +7,7 @@ use contracts::{
         MergeBranchReq, MergePass, MergeStrategy,
     },
     branch_stack::*,
+    containers::Directory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -428,7 +429,16 @@ impl StackBranchService {
             member.branch_id = op.restore_pin(i)?;
             let (req, present) = self.restore_pin_request(row, &member)?;
             if !present {
-                self.branch_router.create_branch(&req).map_err(internal)?;
+                let dataset = row.index.identities[i].dataset();
+                let _admission = dataset
+                    .map(|id| self.catalog.enter(id))
+                    .transpose()
+                    .map_err(internal)?;
+                self.healthy_shard_by_id(member.shard_id)
+                    .map_err(internal)?
+                    .branch_store()
+                    .create_restore_pin(&req, dataset, &row.stack.stack_id)
+                    .map_err(internal)?;
             }
         }
         Ok(member)
@@ -457,6 +467,13 @@ impl StackBranchService {
                 || b.parent_branch.is_some())
         {
             return Err(internal("restore pin changed"));
+        }
+        if let Some(meta) = &pin {
+            self.healthy_shard_by_id(member.shard_id)
+                .map_err(internal)?
+                .branch_store()
+                .verify_restore_pin(&row.stack.stack_id, meta)
+                .map_err(internal)?;
         }
         Ok((req, pin.is_some()))
     }
@@ -493,9 +510,16 @@ impl StackBranchService {
                     pool::branch::AnchorPhase::Deleting,
                 )?;
             } else {
-                match self.branch_router.delete_branch(&DeleteBranchReq {
-                    branch_id: pin.branch_id,
-                }) {
+                match self
+                    .healthy_shard_by_id(pin.shard_id)
+                    .map_err(internal)?
+                    .branch_store()
+                    .release_restore_pin(
+                        &DeleteBranchReq {
+                            branch_id: pin.branch_id,
+                        },
+                        &row.stack.stack_id,
+                    ) {
                     Ok(()) | Err(model::Error::NotFound) => {}
                     Err(e) => return Err(internal(e)),
                 }
