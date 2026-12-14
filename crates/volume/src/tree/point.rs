@@ -234,24 +234,27 @@ fn descend_to_leaf<R: PageRead + ?Sized>(
     Err(Error::corruption("tree depth limit or child-pointer cycle"))
 }
 
+pub(super) fn with_value<R: PageRead + ?Sized, T>(
+    reader: &R,
+    root: Address,
+    target: &[u8],
+    visit: impl FnOnce(ValueRef<'_>) -> Result<T>,
+) -> Result<Option<T>> {
+    let (bytes, bounds) = descend_to_leaf(reader, root, target)?;
+    let leaf = LeafView::checked(reader, &bytes, &bounds)?;
+    leaf.value(reader, target)?.map(visit).transpose()
+}
+
 pub(super) fn get<R: PageRead + ?Sized>(
     reader: &R,
     root: Address,
     target: &[u8],
     reserve_value: impl FnOnce(usize) -> Result<()>,
 ) -> Result<Option<Vec<u8>>> {
-    let (bytes, bounds) = descend_to_leaf(reader, root, target)?;
-    let leaf = LeafView::checked(reader, &bytes, &bounds)?;
-    let Some(value) = leaf.value(reader, target)? else {
-        return Ok(None);
-    };
-    let length = match value {
-        ValueRef::Inline(bytes) => bytes.len(),
-        ValueRef::External { length, .. } => length,
-        ValueRef::Packed { .. } => crate::PAGE_BYTES,
-    };
-    reserve_value(length)?;
-    Ok(Some(value.read(reader)?))
+    with_value(reader, root, target, |value| {
+        reserve_value(value.len())?;
+        value.read(reader)
+    })
 }
 
 pub(super) fn get_with<R: PageRead + ?Sized, T>(
@@ -261,24 +264,19 @@ pub(super) fn get_with<R: PageRead + ?Sized, T>(
     reserve_overflow: impl FnOnce(usize) -> Result<()>,
     visit: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<Option<T>> {
-    let (bytes, bounds) = descend_to_leaf(reader, root, target)?;
-    let leaf = LeafView::checked(reader, &bytes, &bounds)?;
-    let Some(value) = leaf.value(reader, target)? else {
-        return Ok(None);
-    };
-    match value {
-        ValueRef::Inline(inline) => visit(inline).map(Some),
+    with_value(reader, root, target, |value| match value {
+        ValueRef::Inline(inline) => visit(inline),
         ValueRef::External { length, first } => {
             reserve_overflow(length)?;
             let payload = super::overflow::read(reader, first, length, codec::VALUE_BLOB)?;
-            visit(&payload).map(Some)
+            visit(&payload)
         }
         ValueRef::Packed { page, digest } => {
             reserve_overflow(crate::PAGE_BYTES)?;
             let payload = node::read_packed(reader, page, &digest)?;
-            visit(&payload).map(Some)
+            visit(&payload)
         }
-    }
+    })
 }
 
 struct Lookup {

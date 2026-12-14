@@ -1902,3 +1902,185 @@ fn paused_duplicate_cannot_reinstall_after_marker_gc_or_attempt_change() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn history_projection_length_boundaries() -> Result<()> {
+    use contracts::branch_cow::{encode_live_overlay_value, live_overlay_value_len};
+    use volume::tree::MAX_VALUE_BYTES as max;
+    for n in [0, max - 1, max] {
+        let raw = vec![7; n];
+        let len = live_overlay_value_len(n, max);
+        let encoded = encode_live_overlay_value(&raw, max);
+        assert_eq!(len.is_ok(), n < max);
+        assert_eq!(len.ok(), encoded.ok().map(|v| v.len()));
+    }
+    assert!(live_overlay_value_len(usize::MAX, usize::MAX).is_err());
+    let (_dir, store, _) = temp_engine("history-length")?;
+    for len in [0, 1, volume::PAGE_BYTES, max - 1, max] {
+        let bytes = vec![9; len];
+        store.transaction_wait(std::time::Duration::from_secs(5), |tx| {
+            tx.put(b"key", &bytes)
+        })?;
+        let snap = store.snapshot()?;
+        let stats =
+            allocation_counter::measure(|| assert_eq!(snap.value_len(b"key").unwrap(), Some(len)));
+        if len >= max - 1 {
+            assert!(stats.bytes_total < len as u64, "{stats:?}");
+        }
+        assert_eq!(snap.get(b"key")?.as_deref(), Some(bytes.as_slice()));
+    }
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(b"key", b"overlay")],
+        std::time::Duration::from_secs(5),
+    )?;
+    assert_eq!(store.snapshot()?.value_len(b"key")?, Some(7));
+    store.commit_kv_ops(
+        &[volume::KvOp::Delete(b"key")],
+        std::time::Duration::from_secs(5),
+    )?;
+    assert_eq!(store.snapshot()?.value_len(b"key")?, None);
+    Ok(())
+}
+
+#[test]
+fn history_projection_indexed_vote() -> Result<()> {
+    use crate::test_support::{create_branch_meta, make_item};
+    use contracts::table::{
+        AttributeType, KeyAttribute, LocalSecondaryIndex, Projection, decision::*,
+    };
+    let table_id = TableId(57);
+    let mut schema = simple_schema(table_id, "starlight", "pk", true);
+    schema.lsis.push(LocalSecondaryIndex {
+        name: "by-time".into(),
+        sort_key: KeyAttribute {
+            name: "ts".into(),
+            kind: AttributeType::Number,
+        },
+        projection: Projection::All,
+    });
+    let key = tkey("row", Some(1));
+    let row_key = keys::row_key(table_id, &key)?;
+    let tx_id = TransactId([55; 16]);
+    let partition_id = PartitionId(1);
+    let decision_id = DecisionId::table(tx_id);
+    let item = make_item("row", 1, 2, "tag", &"y".repeat(3800), None, None);
+    let req = PrepareTransactReq {
+        tx_id,
+        partition_id,
+        decision_id,
+        action: TransactWriteAction::Put {
+            table_id,
+            item: item.clone(),
+            condition: None,
+        }
+        .into(),
+    };
+    // Raw charge of the indexed replacement, including the three prepare
+    // records deleted by phase two. One byte less must fail before a vote.
+    const EXACT: usize = 17_814;
+    let mut narrow = None;
+    let mut unpinned = None;
+    for (pinned, max_write_bytes, width) in [
+        (false, EXACT - 1, 3800),
+        (true, EXACT, 128),
+        (true, EXACT, 3800),
+        (true, EXACT - 1, 3800),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(volume::Store::new(
+            volume::device::Group::create_image(dir.path().join("history"), 32 << 20)?,
+            volume::Limits {
+                max_write_bytes,
+                ..Default::default()
+            },
+        )?);
+        let (_dir, follower) = crate::test_support::temp_store("follower", 32 << 20)?;
+        let bridge =
+            crate::test_support::ReplicatedTableKvBridge::primary(store.clone(), follower.clone());
+        let engine = TableEngine::with_bridge_for_test(store.clone(), bridge);
+        engine.create_table(&schema)?;
+        put(
+            &engine,
+            table_id,
+            make_item("row", 1, 1, "tag", &"x".repeat(width), None, None),
+        )?;
+        if pinned {
+            for copy in [&store, &follower] {
+                create_branch_meta(copy, "prior", None, &schema.name, None, 0);
+            }
+        }
+        let old_row = store.snapshot()?.get(&row_key)?.unwrap().to_vec();
+        let index = keys::lsi_table_prefix(table_id)?;
+        let old_index = &store.snapshot()?.scan_prefix(&index, None, 2)?.entries;
+        assert_eq!(old_index.len(), 1);
+        let mut tx = engine.write_tx_from_snapshot(store.snapshot()?);
+        let old = load_row_preimage_tx(&tx, &row_key, schema.max_item_bytes())?;
+        let plan = PlannedAction {
+            action: &req.action,
+            update_image: None,
+            key: &key,
+            old: &old,
+        };
+        tx.probe_empty_overlay(|probe| {
+            plan.project(probe, &schema, partition_id, 1)?;
+            let stats = allocation_counter::measure(|| {
+                engine
+                    .validate_batch_write_bytes(probe, &mut Default::default(), false)
+                    .unwrap();
+            });
+            // Isolate history sizing from action projection, scheduling and
+            // encoding at commit. Wider preimages must not increase allocation.
+            if !pinned {
+                unpinned = Some(stats.bytes_total);
+            } else if width == 128 {
+                narrow = Some(stats.bytes_total);
+            } else {
+                assert!(stats.bytes_total > unpinned.unwrap());
+                assert!(stats.bytes_total <= narrow.unwrap(), "{stats:?}");
+            }
+            Ok(())
+        })?;
+        drop(tx);
+        let decisions = Arc::new(TestDecisions::default());
+        engine.attach_decisions(decisions.clone())?;
+        decisions.reserve(tx_id, table_id, partition_id);
+        let vote = engine.prepare_transact_item(&req);
+        if pinned && max_write_bytes < EXACT {
+            assert!(vote.is_err_and(|e| TableEngine::is_write_byte_limit_error(&e)));
+            for prefix in [b"2pc/".as_slice(), b"2pc_lock/", b"2pc_gc/"] {
+                assert_eq!(count_global_prefix(&engine, prefix)?, 0);
+            }
+            assert_eq!(
+                store.snapshot()?.get(&row_key)?.as_deref(),
+                Some(old_row.as_slice())
+            );
+            continue;
+        }
+        assert!(vote?.prepared);
+        decisions.finish(tx_id, Outcome::Commit);
+        engine.commit_transact(&CommitTransactReq {
+            decision_id,
+            table_id,
+            partition_id,
+            tx_id,
+        })?;
+        assert_eq!(
+            get(&engine, table_id, key.clone(), true)?,
+            Some(item.clone())
+        );
+        let snap = store.snapshot()?;
+        let current = &snap.scan_prefix(&index, None, 2)?.entries;
+        assert_eq!(current.len(), 1);
+        assert_ne!(current[0].0, old_index[0].0);
+        for (k, v) in [(&row_key, &old_row), (&old_index[0].0, &old_index[0].1)] {
+            let hist = &snap
+                .scan_prefix(&branch::keys::branch_hist_prefix(k)?, None, 2)?
+                .entries;
+            assert_eq!(hist.len(), usize::from(pinned));
+            if pinned {
+                assert_eq!(hist[0].1, branch::keys::encode_live_value(v)?);
+            }
+        }
+    }
+    Ok(())
+}

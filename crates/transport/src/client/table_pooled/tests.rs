@@ -1239,8 +1239,8 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
     srv.shutdown()
 }
 
-#[test]
-fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<()> {
     let port = Arc::new(MockPort {
         epoch: AtomicU64::new(1),
         schema_calls: AtomicUsize::new(0),
@@ -1250,8 +1250,14 @@ fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<
         pki::PeerRole::Agent,
         pki::PeerRole::GatewayTable,
     )?;
+    // Keep both ports reserved across shutdown. Otherwise a parallel test can
+    // take the address and turn a transport failure into an mTLS rejection.
+    let listener = crate::PreboundListener::bind_loopback_ephemeral(true)?;
+    let (tcp, _udp) = listener.duplicate_sockets()?;
+    let mut config = ServerConfig::mtls(listener.addr());
+    config.prebound_listener = Some(listener);
     let srv = crate::start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        config,
         MultiplexServices::default().with_table(
             TableServices::from_ports(port.clone(), port.clone(), port.clone())
                 .with_directory(port),
@@ -1284,9 +1290,18 @@ fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<
     let first_conn = pool.table_client_at(addr)?;
     assert_eq!(pool.peer_connection_cache_len(), 1);
 
-    // Shut down peer server; next RPC fails with a transport error and evicts cached peer conn.
     srv.shutdown()?;
-    assert!(cli.get_item(&req).is_err());
+    // The next TLS lane opens a fresh connection. Drop it before the handshake.
+    let listener = tokio::net::TcpListener::from_std(tcp)?;
+    let reset = tokio::spawn(async move {
+        drop(streaming::net::accept_resilient(&listener).await);
+    });
+    let error = cli.get_item(&req).unwrap_err();
+    assert!(
+        matches!(error, Error::Io(_) | Error::OutcomeUnknown(_)),
+        "{error:?}"
+    );
+    reset.await.expect("connection reset task");
     assert_eq!(pool.peer_connection_cache_len(), 0);
     let rebuilt_conn = pool.table_client_at(addr)?;
     assert!(!first_conn.shares_connection(&rebuilt_conn));
