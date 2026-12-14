@@ -671,6 +671,8 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
     }
 }
 
+#[path = "../../src/autorag_ops/fixture.rs"]
+mod autorag_fixture;
 #[derive(Default)]
 pub struct MockAutoRagStateHandler {
     records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
@@ -680,6 +682,11 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
         match req {
+            AutoRagRpcReq::Mutate { policy_id, change } => autorag_fixture::mutate_fixture(
+                &mut self.records.lock().unwrap(),
+                &policy_id,
+                change,
+            ),
             AutoRagRpcReq::ListPolicies => {
                 let g = self.records.lock().unwrap();
                 Ok(AutoRagRpcResp::Policies(

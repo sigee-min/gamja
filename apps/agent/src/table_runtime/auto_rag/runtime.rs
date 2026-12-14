@@ -8,7 +8,7 @@ use contracts::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
         AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord, DEFAULT_BACKFILL_CONCURRENCY,
         DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, EmbedEndpointConfig,
-        bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
+        PolicyBinding, PolicyOwner, bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
     },
     table::{TableId, TableSchema},
 };
@@ -387,7 +387,17 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         precondition: UpsertPrecondition,
     ) -> Result<()> {
+        self.publish_policy(policy, precondition, None).map(drop)
+    }
+
+    pub(super) fn publish_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        precondition: UpsertPrecondition,
+        caller: Option<(String, Option<PolicyBinding>)>,
+    ) -> Result<PolicyBinding> {
         let mut epoch_guard = self.policy_gate.write();
+        self.require_migrated()?;
         let prev = self.get_policy(&policy.policy_id)?;
         if matches!(precondition, UpsertPrecondition::MustExist) && prev.is_none() {
             return Err(Error::Conflict(
@@ -395,9 +405,19 @@ impl AutoRagRuntime {
             ));
         }
         let mut next = policy.clone();
-        if let Some(prev) = prev {
+        let binding = match (caller, prev.as_ref()) {
+            (Some((name, expected)), current) => PolicyBinding::successor(current, name, expected)?,
+            (None, Some(current)) => current
+                .binding
+                .as_ref()
+                .ok_or(Error::Unauthorized)?
+                .next_revision()?,
+            (None, None) => PolicyBinding::new(PolicyOwner::Operator)?,
+        };
+        next.binding = Some(binding.clone());
+        if let Some(prev) = &prev {
             next.created_at_ms = prev.created_at_ms;
-            next.preserve_secrets_from(&prev);
+            next.preserve_secrets_from(prev);
         }
         if self
             .zero_egress_worker()
@@ -414,10 +434,11 @@ impl AutoRagRuntime {
         if let Some(dense) = &next.dense_embed {
             dense.validate()?;
         }
-        self.zero_egress_worker().upsert_policy(&next)?;
+        self.zero_egress_worker()
+            .replace_policy(&next, prev.as_ref())?;
         *epoch_guard = epoch_guard.saturating_add(1);
         self.policy_epoch.store(*epoch_guard, Ordering::Release);
-        Ok(())
+        Ok(binding)
     }
 
     /// Ensure `policy.target_table` exists in `TableEngine` with `table_id`.
@@ -436,8 +457,22 @@ impl AutoRagRuntime {
     }
 
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
+        self.delete_checked(policy_id, None)
+    }
+
+    pub(super) fn delete_checked(
+        &self,
+        policy_id: &str,
+        expected: Option<&PolicyBinding>,
+    ) -> Result<()> {
         let mut epoch_guard = self.policy_gate.write();
-        self.zero_egress_worker().delete_policy(policy_id)?;
+        self.require_migrated()?;
+        let current = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
+        if let Some(binding) = expected {
+            binding.check(&current)?;
+        }
+        self.zero_egress_worker()
+            .delete_observed(policy_id, Some(&current))?;
         *epoch_guard = epoch_guard.saturating_add(1);
         self.policy_epoch.store(*epoch_guard, Ordering::Release);
         Ok(())
@@ -480,6 +515,7 @@ impl AutoRagRuntime {
                         "replay_dlq limit must be >= 1".into(),
                     ));
                 }
+                self.require_migrated()?;
                 let _guard = self.process_lock.lock();
                 io::with_class(io::Class::Background, || {
                     self.replay_all_dlq_policies(limit)
@@ -495,6 +531,17 @@ impl AutoRagRuntime {
         entry_id: Option<&str>,
         limit: usize,
     ) -> Result<ReplayDlqReport> {
+        self.replay_checked(policy_id, entry_id, limit, None)
+    }
+
+    pub(super) fn replay_checked(
+        &self,
+        policy_id: &str,
+        entry_id: Option<&str>,
+        limit: usize,
+        expected: Option<&PolicyBinding>,
+    ) -> Result<ReplayDlqReport> {
+        self.require_migrated()?;
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -505,7 +552,10 @@ impl AutoRagRuntime {
             let expected_epoch = *self.policy_gate.read();
             let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
             let worker = self.worker_for_policy(&policy, expected_epoch)?;
-            worker.replay_dlq_filtered(Some(policy_id), entry_id, limit)
+            if let Some(binding) = expected {
+                binding.check(&policy)?;
+            }
+            worker.replay_checked(Some(policy_id), entry_id, limit, policy.binding.as_ref())
         })
     }
 

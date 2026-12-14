@@ -7,7 +7,7 @@ use super::{
 use crate::{
     auto_rag::{
         AutoRagPolicy, EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_ID_BYTES,
-        MAX_AUTO_RAG_PROVIDER_ID_BYTES,
+        MAX_AUTO_RAG_PROVIDER_ID_BYTES, PolicyBinding, PolicyOwner,
     },
     validation::MAX_OBJECT_KEY_BYTES,
 };
@@ -21,6 +21,7 @@ use model::{
 
 /// Sealed frame magic for [`AutoRagPolicy`] records under `\x82rag_policy/`.
 pub const AUTO_RAG_POLICY_MAGIC: &[u8; 8] = &Magic::AutoRagPolicy.as_8();
+const OWNED_POLICY: u16 = 3;
 const POLICY_CODEC_V2: u16 = 2;
 
 fn write_embed_config(writer: &mut BinaryWriter, cfg: &EmbedEndpointConfig) -> Result<()> {
@@ -66,7 +67,12 @@ fn read_embed_config(reader: &mut BinaryReader<'_>) -> Result<EmbedEndpointConfi
 
 /// Encode [`AutoRagPolicy`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
-    seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, POLICY_CODEC_V2, ENDIAN, 256, |w| {
+    let version = if policy.binding.is_some() {
+        OWNED_POLICY
+    } else {
+        POLICY_CODEC_V2
+    };
+    seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, version, ENDIAN, 256, |w| {
         w.write_str_u16(
             &policy.policy_id,
             MAX_AUTO_RAG_ID_BYTES,
@@ -147,6 +153,26 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
         for sfx in &policy.include_suffixes {
             w.write_str_u16(sfx, MAX_OBJECT_KEY_BYTES, "include_suffix", ENDIAN)?;
         }
+        if let Some(binding) = &policy.binding {
+            binding.validate()?;
+            w.write_bool(matches!(binding.owner, PolicyOwner::Staged(_)));
+            w.write_opt_str_u16(
+                match &binding.owner {
+                    PolicyOwner::Staged(name) | PolicyOwner::User(name) => Some(name.as_str()),
+                    PolicyOwner::Operator => None,
+                },
+                PolicyBinding::MAX_OWNER_BYTES,
+                "owner",
+                ENDIAN,
+            )?;
+            w.write_str_u16(
+                &binding.incarnation.to_string(),
+                crate::ULID_STR_LEN,
+                "incarnation",
+                ENDIAN,
+            )?;
+            w.write_u64(binding.revision, ENDIAN);
+        }
         Ok(())
     })
 }
@@ -156,7 +182,7 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
     let payload = verify_blake3_frame(bytes, AUTO_RAG_POLICY_MAGIC, 2)?;
     let mut r = BinaryReader::new(payload, "auto_rag policy");
     let version = r.read_u16(ENDIAN)?;
-    if version != CODEC_VERSION && version != POLICY_CODEC_V2 {
+    if version != CODEC_VERSION && version != POLICY_CODEC_V2 && version != OWNED_POLICY {
         return Err(Error::Corruption(
             format!("corrupt auto_rag policy: unsupported version {version}").into(),
         ));
@@ -219,8 +245,36 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
     } else {
         (None, Vec::new(), Vec::new())
     };
+    let binding = if version == OWNED_POLICY {
+        let staged = r.read_bool()?;
+        let owner = match (
+            staged,
+            r.read_opt_str_u16(PolicyBinding::MAX_OWNER_BYTES, "owner", ENDIAN)?,
+        ) {
+            (true, Some(name)) => PolicyOwner::Staged(name.into()),
+            (false, Some(name)) => PolicyOwner::User(name.into()),
+            (false, None) => PolicyOwner::Operator,
+            (true, None) => return Err(Error::corruption("missing staged owner")),
+        };
+        let incarnation = crate::Ulid::parse_strict(r.read_str_u16(
+            crate::ULID_STR_LEN,
+            "incarnation",
+            ENDIAN,
+        )?)
+        .map_err(|_| Error::corruption("invalid Auto-RAG incarnation"))?;
+        let b = PolicyBinding {
+            owner,
+            incarnation,
+            revision: r.read_u64(ENDIAN)?,
+        };
+        b.validate()?;
+        Some(b)
+    } else {
+        None
+    };
     r.finish()?;
     Ok(AutoRagPolicy {
+        binding,
         policy_id,
         source_bucket,
         prefix_filter,

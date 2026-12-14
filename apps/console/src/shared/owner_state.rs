@@ -1,5 +1,5 @@
 //! Canonical owner-persistence port (`_gamja.console.owners`) shared by the User Portal
-//! (`UserOpsService` ACLs) and the Admin Console (branch/Auto-RAG owner registration).
+//! (`UserOpsService` ACLs) and the Admin Console (resource registration).
 
 #[cfg(test)]
 use crate::shared::controller_unavailable;
@@ -26,7 +26,7 @@ pub(crate) struct OwnerPage {
 
 #[cfg(feature = "user")]
 const KIND_TABLE_OWNER: &str = "table";
-const KIND_AUTORAG_OWNER: &str = "autorag";
+
 #[cfg(feature = "user")]
 const KIND_VOLUME_OWNER: &str = "volume";
 #[cfg(feature = "user")]
@@ -38,7 +38,7 @@ const BRANCH_OWNER_MIGRATION_MARKER_ID: &str = "v2_gjbr02_done";
 #[cfg(any(test, feature = "user"))]
 const MAX_OWNER_SCAN_PAGES: usize = 32;
 
-/// Persistence port for table/branch/autorag/volume ownership metadata.
+/// Persistence port for table/branch/volume ownership metadata.
 ///
 /// Never stores standalone block volumes or snapshots; real volumes and COW snapshots
 /// live exclusively in `gamja-agent`'s `pool::block` and `BranchStore`.
@@ -49,12 +49,6 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
     #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()>;
-    #[cfg(any(test, feature = "user"))]
-    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
-    #[cfg(feature = "user")]
-    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>>;
-    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()>;
-    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()>;
     #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>>;
     #[cfg(feature = "user")]
@@ -90,6 +84,42 @@ pub(crate) struct TableOwnerStateBackend {
 }
 
 impl TableOwnerStateBackend {
+    /// Migration only. Normal Auto-RAG routes never access this partition.
+    #[cfg(feature = "user")]
+    pub(crate) fn legacy_rag_rows(&self) -> Result<BTreeMap<String, String>> {
+        let mut owners = BTreeMap::new();
+        let mut cursor = None;
+        for _ in 0..MAX_OWNER_SCAN_PAGES {
+            let page = self.record_page("autorag", cursor)?;
+            for row in page.rows {
+                let (id, raw) = row?;
+                contracts::auto_rag::validate_free_form_policy_id(&id)?;
+                let owner = String::from_utf8(raw)
+                    .map_err(|_| Error::corruption("invalid Auto-RAG owner"))?;
+                if owners.insert(id, owner).is_some() {
+                    return Err(Error::conflict("duplicate Auto-RAG owner"));
+                }
+            }
+            cursor = page.next;
+            if cursor.is_none() {
+                return Ok(owners);
+            }
+        }
+        Err(Error::ResourceExhausted(
+            "incomplete Auto-RAG owner migration scan".into(),
+        ))
+    }
+
+    #[cfg(feature = "user")]
+    pub(crate) fn retire_rag_row(&self, id: &str) -> Result<()> {
+        self.delete_record("autorag", id)
+    }
+
+    #[cfg(all(test, feature = "user"))]
+    pub(crate) fn seed_rag_row(&self, id: &str, owner: &str) -> Result<()> {
+        self.put_record("autorag", id, owner.as_bytes())
+    }
+
     pub(crate) fn new(tables: PlatformTableClient) -> Self {
         Self { tables }
     }
@@ -224,7 +254,7 @@ impl TableOwnerStateBackend {
         ))
     }
 
-    #[cfg(any(test, feature = "user"))]
+    #[cfg(test)]
     fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         for (sk, raw) in self.list_records(kind)? {
@@ -250,32 +280,6 @@ impl OwnerStateBackend for TableOwnerStateBackend {
     #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.delete_record(KIND_TABLE_OWNER, table)
-    }
-
-    #[cfg(any(test, feature = "user"))]
-    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
-        self.load_str_owners(KIND_AUTORAG_OWNER)
-    }
-
-    #[cfg(feature = "user")]
-    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>> {
-        let Some(mut item) = self.get_record(KIND_AUTORAG_OWNER, policy_id)? else {
-            return Ok(None);
-        };
-        let Some(AttributeValue::B(raw)) = item.remove("val") else {
-            return Err(Error::corruption("missing Auto-RAG owner value"));
-        };
-        String::from_utf8(raw)
-            .map(Some)
-            .map_err(|_| Error::corruption("invalid Auto-RAG owner value"))
-    }
-
-    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
-        self.put_record(KIND_AUTORAG_OWNER, policy_id, owner.as_bytes())
-    }
-
-    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()> {
-        self.delete_record(KIND_AUTORAG_OWNER, policy_id)
     }
 
     #[cfg(feature = "user")]
@@ -379,24 +383,6 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
         Err(controller_unavailable())
     }
 
-    #[cfg(any(test, feature = "user"))]
-    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
-        Err(controller_unavailable())
-    }
-
-    #[cfg(feature = "user")]
-    fn find_autorag_owner(&self, _policy_id: &str) -> Result<Option<String>> {
-        Err(controller_unavailable())
-    }
-
-    fn save_autorag_owner(&self, _policy_id: &str, _owner: &str) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    fn remove_autorag_owner(&self, _policy_id: &str) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
     #[cfg(feature = "user")]
     fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         Err(controller_unavailable())
@@ -453,7 +439,7 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 struct InMemoryOwnerState {
     #[cfg(feature = "user")]
     table_owners: BTreeMap<String, String>,
-    autorag_owners: BTreeMap<String, String>,
+
     #[cfg(feature = "user")]
     volume_meta: BTreeMap<String, VolumeOwnerMeta>,
     #[cfg(feature = "user")]
@@ -501,29 +487,6 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     #[cfg(feature = "user")]
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.state.lock().table_owners.remove(table);
-        Ok(())
-    }
-
-    #[cfg(any(test, feature = "user"))]
-    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
-        Ok(self.state.lock().autorag_owners.clone())
-    }
-
-    #[cfg(feature = "user")]
-    fn find_autorag_owner(&self, policy_id: &str) -> Result<Option<String>> {
-        Ok(self.state.lock().autorag_owners.get(policy_id).cloned())
-    }
-
-    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
-        self.state
-            .lock()
-            .autorag_owners
-            .insert(policy_id.to_owned(), owner.to_owned());
-        Ok(())
-    }
-
-    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()> {
-        self.state.lock().autorag_owners.remove(policy_id);
         Ok(())
     }
 
@@ -744,7 +707,7 @@ pub(crate) mod tests {
         let (tables, queries) = test_paginated_owner_tables(MAX_OWNER_SCAN_PAGES, false);
         let backend = TableOwnerStateBackend::new(tables);
         let owners = backend
-            .load_autorag_owners()
+            .load_str_owners("test")
             .expect("exact page cap succeeds");
         assert_eq!(owners.len(), MAX_OWNER_SCAN_PAGES);
         assert_eq!(queries.load(Ordering::SeqCst), MAX_OWNER_SCAN_PAGES);
@@ -761,8 +724,8 @@ pub(crate) mod tests {
     fn list_records_fails_closed_when_page_cap_leaves_continuation_key() {
         for (label, call) in [
             (
-                "autorag",
-                (|b: &TableOwnerStateBackend| b.load_autorag_owners().map(|_| ()))
+                "test",
+                (|b: &TableOwnerStateBackend| b.load_str_owners("test").map(|_| ()))
                     as fn(&TableOwnerStateBackend) -> Result<()>,
             ),
             #[cfg(feature = "user")]

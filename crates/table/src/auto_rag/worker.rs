@@ -122,7 +122,16 @@ impl AutoRagWorker {
 
     /// Persist or update a validated [`AutoRagPolicy`] under `\x82rag_policy/`.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        self.write_policy(policy, None, false)
+        self.write_policy(policy, None, false, None)
+    }
+
+    /// Compare the policy observed by the agent inside the publication transaction.
+    pub fn replace_policy(
+        &self,
+        policy: &AutoRagPolicy,
+        observed: Option<&AutoRagPolicy>,
+    ) -> Result<()> {
+        self.write_policy(policy, None, false, observed)
     }
 
     /// Checkpoint bucket policy and generation routing in the same metadata transaction.
@@ -139,7 +148,7 @@ impl AutoRagWorker {
                 "bucket job does not match policy".into(),
             ));
         }
-        self.write_policy(policy, Some(job), false)
+        self.write_policy(policy, Some(job), false, None)
     }
 
     pub(super) fn write_policy(
@@ -147,6 +156,7 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         job: Option<&BucketAutoIndexJobRecord>,
         reserve_target: bool,
+        observed: Option<&AutoRagPolicy>,
     ) -> Result<()> {
         let encoded_job = job
             .map(|job| {
@@ -169,6 +179,17 @@ impl AutoRagWorker {
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
             super::publication::require_idle(tx, &policy.policy_id)?;
+            if policy.binding.is_some() {
+                guard_policy(tx, &policy.policy_id, observed)?;
+            } else if tx
+                .get(&pkey)?
+                .as_deref()
+                .map(decode_policy)
+                .transpose()?
+                .is_some_and(|p| p.binding.is_some())
+            {
+                return Err(Error::Unauthorized);
+            }
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
             if reserve_target {
                 tx.put_auto_rag_kv(&disabled_reservation_key(&policy.policy_id), Vec::new())?;
@@ -254,9 +275,16 @@ impl AutoRagWorker {
 
     /// Fetch masked policy, cumulative stats, and the first page of pending DLQ entries.
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
-        let stats = self.stats(policy_id)?;
-        let page = self.list_dlq(Some(policy_id), DLQ_PAGE_SIZE, None)?;
+        let snap = self.engine.store().snapshot()?;
+        let policy = load_policy_snap(&snap, policy_id)?.ok_or(Error::NotFound)?;
+        let stats = load_stats_snap(&snap, policy_id)?;
+        let page = list_dlq_page(
+            &snap,
+            self.engine.slab_port().as_ref(),
+            Some(policy_id),
+            DLQ_PAGE_SIZE,
+            None,
+        )?;
         Ok(AutoRagStatusReply {
             policy: policy.masked(),
             stats,
@@ -349,6 +377,16 @@ impl AutoRagWorker {
         entry_id: Option<&str>,
         limit: usize,
     ) -> Result<ReplayDlqReport> {
+        self.replay_checked(policy_id, entry_id, limit, None)
+    }
+
+    pub fn replay_checked(
+        &self,
+        policy_id: Option<&str>,
+        entry_id: Option<&str>,
+        limit: usize,
+        expected: Option<&contracts::auto_rag::PolicyBinding>,
+    ) -> Result<ReplayDlqReport> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -365,7 +403,7 @@ impl AutoRagWorker {
                     .snapshot()?
                     .get(&key)?
                     .ok_or(Error::NotFound)?;
-                self.replay_record(&key, &raw, &mut report)?;
+                self.replay_record(&key, &raw, &mut report, expected)?;
                 return Ok(report);
             }
             let prefix = dlq_prefix(policy_id);
@@ -383,7 +421,7 @@ impl AutoRagWorker {
                 )?;
                 for (key, raw) in &page.entries {
                     if entry_id.is_none() || entry_id == Some(dlq_identity(key)?.1) {
-                        self.replay_record(key, raw, &mut report)?;
+                        self.replay_record(key, raw, &mut report, expected)?;
                         if report.attempted == limit {
                             break;
                         }
@@ -401,13 +439,22 @@ impl AutoRagWorker {
         })
     }
 
-    fn replay_record(&self, key: &[u8], raw: &[u8], report: &mut ReplayDlqReport) -> Result<()> {
+    fn replay_record(
+        &self,
+        key: &[u8],
+        raw: &[u8],
+        report: &mut ReplayDlqReport,
+        expected: Option<&contracts::auto_rag::PolicyBinding>,
+    ) -> Result<()> {
         let (policy_id, entry_id) = dlq_identity(key)?;
         report.attempted += 1;
         let Some(policy) = self.get_policy(policy_id)? else {
             report.still_failing += 1;
             return Ok(());
         };
+        if let Some(binding) = expected {
+            binding.check(&policy)?;
+        }
         // Existing bucket DLQ records carry no generation or policy-revision binding.
         if !policy.enabled || is_bucket_auto_index_policy_id(&policy.policy_id) {
             report.still_failing += 1;
@@ -439,7 +486,7 @@ impl AutoRagWorker {
                 rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                 rec.entry.error = bound_dlq_error(&err.to_string());
                 rec.entry.failed_at_ms = now_ms();
-                self.commit_dlq_failure(&rec, Some(raw))?;
+                self.commit_dlq_failure(&policy, &rec, Some(raw))?;
                 report.still_failing += 1;
             }
         }
@@ -489,7 +536,7 @@ impl AutoRagWorker {
             },
             event.clone(),
         )?;
-        self.commit_dlq_failure(&dlq_rec, None)?;
+        self.commit_dlq_failure(policy, &dlq_rec, None)?;
         Ok(AutoRagProcessOutcome {
             policy_id: policy.policy_id.clone(),
             succeeded: false,
@@ -507,4 +554,17 @@ pub(super) struct ExecutedOutcome {
     pub(super) indexed_chunks: u64,
     pub(super) skipped_unchanged_chunks: u64,
     pub(super) deleted_chunks: u64,
+}
+
+pub(super) fn guard_policy(
+    tx: &mut crate::engine::write_tx::TableWriteTx,
+    id: &str,
+    observed: Option<&AutoRagPolicy>,
+) -> Result<()> {
+    let key = policy_key(id);
+    let current = tx.get(&key)?.as_deref().map(decode_policy).transpose()?;
+    if current.as_ref() != observed {
+        return Err(PolicyRevisionSuperseded.into_error());
+    }
+    tx.guard_key(&key, None)
 }

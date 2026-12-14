@@ -187,6 +187,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
 
     let policy_id = "bucket.docs".to_owned();
     let policy0 = AutoRagPolicy {
+        binding: None,
         policy_id: policy_id.clone(),
         source_bucket: "docs".into(),
         prefix_filter: String::new(),

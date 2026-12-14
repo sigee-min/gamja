@@ -1177,6 +1177,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     // Extra AC2: pre-existing `bucket.conflict` bound to a DIFFERENT `source_bucket` fails closed with
     // `AutoIndexIdConflict` and writes NOTHING.
     let foreign_policy = AutoRagPolicy {
+        binding: None,
         policy_id: "bucket.conflict".into(),
         source_bucket: "other-bucket".into(),
         prefix_filter: String::new(),
@@ -1231,6 +1232,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     let adopt_tid = TableId(600);
     engine.create_table(&plain_table_schema(adopt_tid, &disabled.target_table))?;
     let caller_policy = AutoRagPolicy {
+        binding: None,
         policy_id: "caller-adopt".into(),
         source_bucket: "adopt".into(),
         target_table: disabled.target_table.clone(),
@@ -2386,6 +2388,7 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
 
     // Free-form create RPC MUST reject `bucket.` policy ID prefix.
     let bad_policy = AutoRagPolicy {
+        binding: None,
         policy_id: "bucket.sneaky".into(),
         source_bucket: "k4docs".into(),
         prefix_filter: String::new(),

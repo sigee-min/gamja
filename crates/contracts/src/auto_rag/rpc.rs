@@ -37,9 +37,38 @@ pub struct AutoRagDlqReplayReport {
     pub replayed_ids: Vec<String>,
 }
 
+/// Trusted Console supplies the authenticated principal on create only.
+/// All other mutations compare the complete binding from the authorized read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PolicyMutation {
+    Upsert {
+        policy: Box<AutoRagPolicy>,
+        principal: String,
+        expected: Option<super::PolicyBinding>,
+    },
+    Delete {
+        expected: super::PolicyBinding,
+    },
+    Replay {
+        expected: super::PolicyBinding,
+        entry_id: Option<String>,
+        limit: usize,
+    },
+    Activate {
+        expected: super::PolicyBinding,
+    },
+    Adopt {
+        principal: String,
+    },
+}
+
 /// Typed binary-framed request routed to `/v1/autorag/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcReq {
+    Mutate {
+        policy_id: String,
+        change: PolicyMutation,
+    },
     ListPolicies,
     GetStatus {
         policy_id: String,
@@ -101,6 +130,7 @@ pub enum AutoRagRpcReq {
 /// Typed binary-framed reply returned by `/v1/autorag/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcResp {
+    Replayed(AutoRagDlqReplayReport, Box<AutoRagStatusReply>),
     Policies(Vec<AutoRagPolicy>),
     Status(Option<Box<AutoRagStatusReply>>),
     Dlq(AutoRagDlqPage),
@@ -169,6 +199,7 @@ mod tests {
         };
         let resp = AutoRagRpcResp::PolicyDlq(AutoRagPolicyDlqPage {
             policy: super::super::AutoRagPolicySnapshot {
+                binding: None,
                 policy_id: "policy-1".to_owned(),
                 source_bucket: "docs".to_owned(),
                 prefix_filter: "public/".to_owned(),

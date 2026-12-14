@@ -19,6 +19,7 @@ impl AutoRagWorker {
     /// record it read, never resurrecting a concurrently recovered entry.
     pub(super) fn commit_dlq_failure(
         &self,
+        policy: &contracts::auto_rag::AutoRagPolicy,
         record: &AutoRagDlqRecord,
         retry_of: Option<&[u8]>,
     ) -> Result<()> {
@@ -40,6 +41,7 @@ impl AutoRagWorker {
                 }
                 return Ok(());
             }
+            super::guard_policy(tx, policy_id, Some(policy))?;
             let snap = tx
                 .snapshot_ref()
                 .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;

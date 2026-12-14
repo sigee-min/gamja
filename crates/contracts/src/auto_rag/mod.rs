@@ -4,7 +4,9 @@
 
 pub mod bucket;
 pub mod codec;
+mod ownership;
 mod policy;
+pub use ownership::{PolicyBinding, PolicyOwner};
 #[cfg(feature = "control")]
 pub mod rpc;
 mod status;

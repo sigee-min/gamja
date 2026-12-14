@@ -397,7 +397,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn branch_and_autorag_ownership_checks_fail_closed_when_owner_scan_exceeds_page_cap() {
+    async fn autorag_ownership_is_independent_of_truncated_console_owner_pages() {
         use crate::{
             autorag_ops::{AutoRagCatalogService, InMemoryAutoRagBackend},
             router::user::UserHttpAuth,
@@ -418,10 +418,12 @@ pub(crate) mod tests {
             br#"{"policy_id":"tenant-a-rag","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
         )
         .unwrap();
-        ops.catalogs.autorag.upsert_policy(&policy_req).unwrap();
+        ops.catalogs
+            .autorag
+            .upsert_policy(&policy_req, "tenant-a", None)
+            .unwrap();
 
-        // Grant tenant-b broad non-admin IAM permissions that would allow access if the
-        // owner map silently omitted tenant-a's records past the 32-page cap.
+        // Broad resource permissions must not confer ownership, even with an unreadable legacy partition.
         let actor = auth::authz::ActorAuthority::root();
         ops.authority
             .authorizer()
@@ -486,29 +488,21 @@ pub(crate) mod tests {
             authz_principal: Some(principal),
         };
 
-        let assert_page_cap_err = |label: &str, err: UserApiError| {
-            assert!(
-                matches!(err, UserApiError::Core(Error::ResourceExhausted(ref msg)) if msg.contains("page cap")),
-                "{label}: expected fail-closed page-cap ResourceExhausted, got {err:?}"
-            );
-        };
-
-        assert_page_cap_err(
-            "user_list_autorag",
-            ops.user_list_autorag(&tenant_b, None).await.unwrap_err(),
-        );
-        assert_page_cap_err(
-            "user_get_autorag_status",
-            ops.user_get_autorag_status(&tenant_b, "tenant-a-rag")
+        assert!(
+            ops.user_list_autorag(&tenant_b, None)
                 .await
-                .unwrap_err(),
+                .unwrap()
+                .is_empty()
         );
-        assert_page_cap_err(
-            "user_delete_autorag",
-            ops.user_delete_autorag(&tenant_b, "tenant-a-rag")
-                .await
-                .unwrap_err(),
-        );
+        assert!(matches!(
+            ops.user_get_autorag_status(&tenant_b, "tenant-a-rag").await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(matches!(
+            ops.user_delete_autorag(&tenant_b, "tenant-a-rag").await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert!(ops.catalogs.autorag.get_status("tenant-a-rag").is_ok());
     }
 
     #[tokio::test]
