@@ -14,8 +14,8 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{invocations::FUNCTION_INSTANCE_ID_ATTR, service_error};
 use crate::{FunctionError, FunctionResult, ports::Page};
 
-const REVISION: &str = "revision_id";
-const ETAG: &str = "row_etag";
+pub(super) const REVISION: &str = "revision_id";
+pub(super) const ETAG: &str = "row_etag";
 const PAYLOAD: &str = FUNCTION_ROW_PAYLOAD_ATTR;
 
 fn condition_failed(error: &Error) -> bool {
@@ -63,7 +63,7 @@ pub(super) fn conflict(kind: &str, name: &str) -> FunctionError {
 
 pub(super) struct Row<T> {
     pub record: T,
-    etag: String,
+    pub(super) etag: String,
 }
 
 impl<T> Row<T> {
@@ -275,6 +275,15 @@ impl RowTable {
         revision: &str,
     ) -> FunctionResult<Item> {
         // A fresh storage token also fences writers across delete and recreate.
+        let mut item = self.versioned_item(key, revision)?;
+        item.insert(
+            PAYLOAD.into(),
+            AttributeValue::S(serde_json::to_string(record).map_err(service_error)?),
+        );
+        Ok(item)
+    }
+
+    pub fn versioned_item(&self, key: TableKey, revision: &str) -> FunctionResult<Item> {
         let mut token = [0; 16];
         getrandom::fill(&mut token).map_err(service_error)?;
         Ok([
@@ -284,10 +293,6 @@ impl RowTable {
                 key.sk
                     .ok_or_else(|| service_error("missing Function sort key"))?
                     .to_attribute_value(),
-            ),
-            (
-                PAYLOAD.into(),
-                AttributeValue::S(serde_json::to_string(record).map_err(service_error)?),
             ),
             (REVISION.into(), AttributeValue::S(revision.into())),
             (ETAG.into(), AttributeValue::S(model::hex::encode(&token))),

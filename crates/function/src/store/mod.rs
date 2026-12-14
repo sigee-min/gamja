@@ -6,6 +6,7 @@ mod children;
 mod cleanup;
 mod code;
 mod esm;
+pub(crate) use esm::Checkpoint;
 mod event_invoke_config;
 mod invocations;
 mod legacy_guard;

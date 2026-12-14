@@ -6,6 +6,8 @@ use crate::esm::record::{
     MAX_ESM_BATCHING_WINDOW_SECS, MAX_ESM_MAX_CONCURRENCY, MIN_ESM_BATCH_SIZE,
     MIN_ESM_MAX_CONCURRENCY, scoped_source_arn,
 };
+use crate::esm::record::{StartingPosition, TableStream};
+use crate::record::{DestinationConfig, DestinationTarget};
 use contracts::authz::Arn;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +34,11 @@ pub struct CreateEventSourceMappingRequest {
     pub function_response_types: Option<Vec<FunctionResponseType>>,
     #[serde(default)]
     pub scaling_config: Option<ScalingConfig>,
+    pub starting_position: Option<StartingPosition>,
+    pub maximum_retry_attempts: Option<i32>,
+    pub bisect_batch_on_function_error: Option<bool>,
+    pub destination_config: Option<DestinationConfig>,
+
     pub schedule_expression: Option<String>,
     pub schedule_expression_timezone: Option<String>,
     #[serde(default, deserialize_with = "present_json")]
@@ -60,6 +67,11 @@ pub struct UpdateEventSourceMappingRequest {
     pub function_response_types: Option<Vec<FunctionResponseType>>,
     #[serde(default)]
     pub scaling_config: Option<ScalingConfig>,
+    pub starting_position: Option<StartingPosition>,
+    pub maximum_retry_attempts: Option<i32>,
+    pub bisect_batch_on_function_error: Option<bool>,
+    pub destination_config: Option<DestinationConfig>,
+
     #[serde(default, deserialize_with = "present_json")]
     pub input: Option<serde_json::Value>,
 }
@@ -81,6 +93,15 @@ pub struct EventSourceMappingConfiguration {
     pub function_response_types: Vec<FunctionResponseType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scaling_config: Option<ScalingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub starting_position: Option<StartingPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maximum_retry_attempts: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bisect_batch_on_function_error: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination_config: Option<DestinationConfig>,
+
     pub event_source_mapping_arn: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_expression: Option<String>,
@@ -108,8 +129,22 @@ impl EventSourceMappingConfiguration {
         if target.region != region {
             return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
         }
+        let stream = match &record.source {
+            EventSource::TableStream(s) => Some(s.clone()),
+            _ => None,
+        };
+        let state = if record.enabled
+            && stream.as_ref().is_some_and(|s| !s.positions_initialized)
+            && record.state == crate::esm::EventSourceMappingState::Enabled
+        {
+            "Creating"
+        } else {
+            record.state.as_str()
+        };
         let (event_source_arn, expression, timezone, input, window) = match record.source {
-            EventSource::Sqs => (source.to_aws_arn(), None, None, None, None),
+            EventSource::Sqs | EventSource::TableStream(_) => {
+                (source.to_aws_arn(), None, None, None, None)
+            }
             EventSource::Schedule(schedule) => (
                 source.to_gamja_arn(),
                 Some(schedule.expression),
@@ -128,7 +163,18 @@ impl EventSourceMappingConfiguration {
             function_arn: target.to_aws_arn(),
             batch_size: record.batch_size,
             maximum_batching_window_in_seconds: record.maximum_batching_window_in_seconds,
-            state: record.state.as_str().to_owned(),
+            state: state.to_owned(),
+            starting_position: stream.as_ref().map(|s| s.starting_position),
+            maximum_retry_attempts: stream.as_ref().map(|s| s.maximum_retry_attempts),
+            bisect_batch_on_function_error: stream
+                .as_ref()
+                .map(|s| s.bisect_batch_on_function_error),
+            destination_config: stream.and_then(|s| s.destination).map(|destination| {
+                DestinationConfig {
+                    on_failure: Some(DestinationTarget { destination }),
+                    on_success: None,
+                }
+            }),
             state_transition_reason: record.state_transition_reason,
             last_processing_result: record.last_processing_result,
             last_modified: record.last_modified_ms as f64 / 1000.0,
@@ -178,10 +224,12 @@ pub fn validate_esm_bounds(
     batch_size: u32,
     batching_window_secs: u32,
     maximum_concurrency: Option<u32>,
+    stream: bool,
 ) -> FunctionResult<()> {
-    if !(MIN_ESM_BATCH_SIZE..=MAX_ESM_BATCH_SIZE).contains(&batch_size) {
+    let max_batch = if stream { 1000 } else { MAX_ESM_BATCH_SIZE };
+    if !(MIN_ESM_BATCH_SIZE..=max_batch).contains(&batch_size) {
         return Err(FunctionError::invalid(format!(
-            "BatchSize must be between {MIN_ESM_BATCH_SIZE} and {MAX_ESM_BATCH_SIZE}"
+            "BatchSize must be between {MIN_ESM_BATCH_SIZE} and {max_batch}"
         )));
     }
     if batching_window_secs > MAX_ESM_BATCHING_WINDOW_SECS {
@@ -210,4 +258,66 @@ pub fn normalize_response_types(
         }
     }
     out
+}
+
+pub(crate) fn stream_options(
+    current: Option<&TableStream>,
+    start: Option<StartingPosition>,
+    retries: Option<i32>,
+    bisect: Option<bool>,
+    destination: Option<&DestinationConfig>,
+    scaling: bool,
+    scope: Option<(&str, &str)>,
+) -> FunctionResult<Option<TableStream>> {
+    let Some((region, ns)) = scope else {
+        if start.is_some() || retries.is_some() || bisect.is_some() || destination.is_some() {
+            return Err(FunctionError::invalid(
+                "Stream options require a DynamoDB stream",
+            ));
+        }
+        return Ok(None);
+    };
+    let starting_position = start
+        .or_else(|| current.map(|s| s.starting_position))
+        .ok_or_else(|| FunctionError::invalid("StartingPosition is required"))?;
+    if scaling || current.is_some_and(|s| s.starting_position != starting_position) {
+        return Err(FunctionError::invalid(
+            "ScalingConfig and changes to StartingPosition are unsupported for streams",
+        ));
+    }
+    let maximum_retry_attempts = retries
+        .or_else(|| current.map(|s| s.maximum_retry_attempts))
+        .unwrap_or(-1);
+    if !(-1..=10000).contains(&maximum_retry_attempts) {
+        return Err(FunctionError::invalid(
+            "MaximumRetryAttempts must be -1 through 10000",
+        ));
+    }
+    let dest = if let Some(config) = destination {
+        if config.on_success.is_some() {
+            return Err(FunctionError::invalid(
+                "Only OnFailure is supported for streams",
+            ));
+        }
+        super::validation::validate_destination_config(config, region, ns)?
+            .on_failure
+            .map(|target| target.destination)
+    } else {
+        current.and_then(|s| s.destination.clone())
+    };
+    Ok(Some(TableStream {
+        starting_position,
+        positions_initialized: current
+            .map_or(starting_position == StartingPosition::TrimHorizon, |s| {
+                s.positions_initialized
+            }),
+        maximum_retry_attempts,
+        bisect_batch_on_function_error: bisect
+            .or_else(|| current.map(|s| s.bisect_batch_on_function_error))
+            .unwrap_or(false),
+        destination: dest,
+        drained_shards: current
+            .map(|s| s.drained_shards.clone())
+            .unwrap_or_default(),
+    }))
 }

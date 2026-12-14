@@ -40,6 +40,16 @@ where
     ) -> FunctionResult<EventSourceMappingConfiguration> {
         let now = now_ms();
         let is_schedule = source_arn.starts_with("arn:gamja:scheduler:");
+        let is_stream = source_arn.starts_with("arn:gamja:table:");
+        let stream = crate::aws::esm_types::stream_options(
+            None,
+            request.starting_position,
+            request.maximum_retry_attempts,
+            request.bisect_batch_on_function_error,
+            request.destination_config.as_ref(),
+            request.scaling_config.is_some(),
+            is_stream.then_some((&self.region, ns)),
+        )?;
         let source = if is_schedule {
             if request.batch_size.is_some()
                 || request.maximum_batching_window_in_seconds.is_some()
@@ -69,10 +79,12 @@ where
                     "Schedule options require a schedule EventSourceArn",
                 ));
             }
-            EventSource::Sqs
+            stream.map_or(EventSource::Sqs, EventSource::TableStream)
         };
         let enabled = request.enabled.unwrap_or(true);
-        let batch_size = request.batch_size.unwrap_or(if is_schedule {
+        let batch_size = request.batch_size.unwrap_or(if is_stream {
+            100
+        } else if is_schedule {
             1
         } else {
             DEFAULT_ESM_BATCH_SIZE
@@ -82,7 +94,7 @@ where
             .scaling_config
             .as_ref()
             .and_then(|cfg| cfg.maximum_concurrency);
-        validate_esm_bounds(batch_size, batching_window, max_concurrency)?;
+        validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
         let response_types = normalize_response_types(request.function_response_types);
 
         // Verify target function (and qualifier, if any) exists.
@@ -176,6 +188,20 @@ where
                     "SQS batching and scaling options do not apply to schedules",
                 ));
             }
+            let old_stream = match &current.source {
+                EventSource::TableStream(s) => Some(s),
+                _ => None,
+            };
+            let is_stream = old_stream.is_some();
+            let stream = crate::aws::esm_types::stream_options(
+                old_stream,
+                request.starting_position,
+                request.maximum_retry_attempts,
+                request.bisect_batch_on_function_error,
+                request.destination_config.as_ref(),
+                request.scaling_config.is_some(),
+                is_stream.then_some((&self.region, ns)),
+            )?;
             let enabled = request.enabled.unwrap_or(current.enabled);
             let batch_size = request.batch_size.unwrap_or(current.batch_size);
             let batching_window = request
@@ -185,7 +211,7 @@ where
                 Some(cfg) => cfg.maximum_concurrency,
                 None => current.maximum_concurrency,
             };
-            validate_esm_bounds(batch_size, batching_window, max_concurrency)?;
+            validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
             let response_types = match &request.function_response_types {
                 Some(types) => normalize_response_types(Some(types.clone())),
                 None => current.function_response_types.clone(),
@@ -220,7 +246,8 @@ where
                 )
             };
             let source_arn = source_arn.to_gamja_arn();
-            let mut source = current.source.clone();
+            let mut source =
+                stream.map_or_else(|| current.source.clone(), EventSource::TableStream);
             match &mut source {
                 EventSource::Schedule(schedule) => {
                     if let Some(input) = &request.input {
@@ -232,12 +259,12 @@ where
                         self.async_payload_limit(),
                     )?;
                 }
-                EventSource::Sqs if request.input.is_some() => {
+                _ if request.input.is_some() => {
                     return Err(FunctionError::invalid(
                         "Input requires a schedule EventSourceArn",
                     ));
                 }
-                EventSource::Sqs => {}
+                _ => {}
             }
             let next = EventSourceMappingRecord {
                 uuid: current.uuid.clone(),

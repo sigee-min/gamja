@@ -180,13 +180,18 @@ impl FunctionGatewayNode {
             Arc::clone(&service),
             esm_owner_id.clone(),
         ));
+        let supervisor_config = function::esm::EsmSupervisorConfig::from_gateway(
+            esm_owner_id,
+            config.runtime.max_isolates,
+        );
+        let stream_poller = Arc::new(function::esm::table_stream::TableStreamPoller::new(
+            Arc::clone(&service),
+            supervisor_config.clone(),
+        ));
         let esm_supervisor = Some(function::esm::EsmSupervisor::spawn(
             Arc::new(service.metadata().clone()),
-            vec![esm_poller, schedule_poller],
-            function::esm::EsmSupervisorConfig::from_gateway(
-                esm_owner_id,
-                config.runtime.max_isolates,
-            ),
+            vec![esm_poller, schedule_poller, stream_poller],
+            supervisor_config,
         ));
         let cleanup_task = service::spawn_cleanup(service, stop.subscribe());
         let listener_app = Arc::clone(&app);

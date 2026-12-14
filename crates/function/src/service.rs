@@ -71,6 +71,7 @@ pub struct FunctionService<M, C, R> {
 }
 
 /// Code and settings of `$LATEST` or one published version.
+#[derive(Clone)]
 pub(crate) struct FunctionSnapshot {
     version: VersionRef,
     pub(crate) instance_id: String,
