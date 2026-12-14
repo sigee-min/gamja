@@ -235,25 +235,29 @@ impl Snapshot {
         result
     }
 
+    /// Return the stored length from the overlay or checked leaf descriptor.
+    /// Does not fetch or verify external bodies. Materialization still verifies them.
+    pub fn value_len(&self, key: &[u8]) -> Result<Option<usize>> {
+        self.inner.count_key_reads(1);
+        let started = self.sample_read_start();
+        let result = self.point_lookup(key, |overlay| match overlay {
+            Some(bytes) => Ok(Some(bytes.len())),
+            None => self.tree.value_len(self, key),
+        });
+        self.inner.metrics.observe_optional(
+            false,
+            0,
+            started.map(|s| s.elapsed()),
+            result.is_err(),
+        );
+        result
+    }
+
     fn get_measured(&self, key: &[u8]) -> Result<Option<Value>> {
-        self.check_pin()?;
-        if key.len() > tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
-        }
-        if let Some(entry) = self.overlay.get(key) {
-            return match entry {
-                Some(bytes) => Ok(Some(retain_value(&self.inner, bytes)?)),
-                None => Ok(None),
-            };
-        }
-        if !self.filter.may_contain_key(key) {
-            return Ok(None);
-        }
-        let _working = self.inner.reserve(
-            tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
-            Class::General,
-        )?;
-        get_value(&self.tree, self, &self.inner, key)
+        self.point_lookup(key, |overlay| match overlay {
+            Some(bytes) => retain_value(&self.inner, bytes).map(Some),
+            None => get_value(&self.tree, self, &self.inner, key),
+        })
     }
 
     fn get_with_measured<R>(
@@ -261,13 +265,25 @@ impl Snapshot {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> Result<R>,
     ) -> Result<Option<R>> {
+        self.point_lookup(key, |overlay| match overlay {
+            Some(bytes) => f(bytes).map(Some),
+            None => get_value_with(&self.tree, self, &self.inner, key, f),
+        })
+    }
+
+    // Skip misses and tombstones. None delegates to the tree under the point lease.
+    fn point_lookup<R>(
+        &self,
+        key: &[u8],
+        read: impl FnOnce(Option<&[u8]>) -> Result<Option<R>>,
+    ) -> Result<Option<R>> {
         self.check_pin()?;
         if key.len() > tree::MAX_KEY_BYTES {
             return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
         }
         if let Some(entry) = self.overlay.get(key) {
             return match entry {
-                Some(bytes) => f(bytes).map(Some),
+                Some(bytes) => read(Some(bytes)),
                 None => Ok(None),
             };
         }
@@ -278,7 +294,7 @@ impl Snapshot {
             tree::POINT_WORKING_BYTES + crate::budget::BACKEND_WORKING_BYTES,
             Class::General,
         )?;
-        get_value_with(&self.tree, self, &self.inner, key, f)
+        read(None)
     }
 
     /// Read a bounded batch from this root. Values are borrowed for each callback.

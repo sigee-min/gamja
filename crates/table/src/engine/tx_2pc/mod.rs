@@ -352,19 +352,22 @@ impl TableEngine {
                 key: &key,
                 old: &old,
             };
-            tx.probe_empty_overlay(|probe| {
-                self.limit_table_write_ops(probe)?;
-                plan.project(probe, &schema, req.partition_id, now_ms)?;
-                stage_commit_decision(probe, &record, &rec_key, now_ms)?;
-                self.validate_batch_write_bytes(probe, &mut Default::default(), false)
-            })?;
-
             tx.put(&lock_key, &record.row_lock().encode()?)?;
             record.store_tx(tx, &rec_key)?;
             tx.put(
                 &gc_prepare_key(expires_at_ms, req.tx_id, req.partition_id)?,
                 &table_id.get().to_be_bytes(),
             )?;
+            // At commit the lock, record and GC entry are live, even though
+            // the prepare snapshot still sees absence for all three keys.
+            let mut sizes = self.prepare_history_sizes(tx)?;
+            tx.probe_empty_overlay(|probe| {
+                self.limit_table_write_ops(probe)?;
+                plan.project(probe, &schema, req.partition_id, now_ms)?;
+                stage_commit_decision(probe, &record, &rec_key, now_ms)?;
+                self.validate_batch_write_bytes(probe, &mut sizes, false)
+            })?;
+
             Ok(PrepareTransactResp { prepared: true })
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;

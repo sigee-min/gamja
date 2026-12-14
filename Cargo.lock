@@ -6130,6 +6130,7 @@ dependencies = [
 name = "table"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "arc-swap",
  "blake3",
  "branch",
