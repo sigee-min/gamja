@@ -42,7 +42,7 @@ fn unique_btree_entry_key(
     ))
 }
 
-fn collect_unique_btree_keys(
+pub(super) fn collect_unique_btree_keys(
     dctx: &DmlTableCtx<'_>,
     values: &[RdbValue],
     skip_oids: &BTreeSet<u32>,

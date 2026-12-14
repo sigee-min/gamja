@@ -4,6 +4,7 @@
 mod constraints;
 mod copy;
 mod merge;
+pub(crate) use merge::MergeRow;
 
 use super::{
     RdbEngine, eval_projection_row,

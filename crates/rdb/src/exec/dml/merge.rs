@@ -2,6 +2,12 @@ use super::{
     DatabaseMeta, DmlTableCtx, RdbEngine, RdbError, RdbResult, RdbValue, TableMeta, table_row_key,
 };
 
+pub(crate) enum MergeRow<'a> {
+    ReleaseTransfers(&'a crate::storage::branch_io::DeltaCut),
+    Delete,
+    Claim(&'a [RdbValue]),
+}
+
 impl RdbEngine {
     /// Apply a typed, already materialized row through ordinary SQL DML.
     pub(crate) fn stage_merge_row(
@@ -10,7 +16,7 @@ impl RdbEngine {
         db: &DatabaseMeta,
         tbl: &TableMeta,
         pk: &[RdbValue],
-        row: Option<&[RdbValue]>,
+        row: MergeRow<'_>,
     ) -> RdbResult<()> {
         let tx_id = session
             .tx_id
@@ -34,7 +40,7 @@ impl RdbEngine {
         };
         let pk = crate::storage::keys::encode_order_key(pk);
         let key = table_row_key(db.db_id, tbl.table_oid, &pk);
-        if let Some(values) = row {
+        if let MergeRow::Claim(values) = row {
             self.validate_row_constraints(&statement, &ctx, values, &[])?;
             if self.compute_pk_bytes(&ctx, values)? != pk {
                 return Err(RdbError::internal("merge primary key mismatch"));
@@ -45,6 +51,24 @@ impl RdbEngine {
             self.stage_insert(&ctx, &key, &pk, values)?;
         } else if let Some(raw) = self.read_kv_in_tx(Some(tx_id), db, db.db_id, &key, None)? {
             let old = crate::storage::tuple::decode_tuple(&raw, &types, self.slab.as_ref())?;
+            if let MergeRow::ReleaseTransfers(cut) = row {
+                // Leave unrelated rows fully visible until their ordinary page.
+                let mut transfer = false;
+                for (index, _) in
+                    super::constraints::collect_unique_btree_keys(&ctx, &old, &Default::default())
+                {
+                    if cut
+                        .transferred(&index, &pk)
+                        .map_err(RdbError::from_model_error)?
+                    {
+                        transfer = true;
+                        break;
+                    }
+                }
+                if !transfer {
+                    return Ok(());
+                }
+            }
             self.delete_row_in_tx(&ctx, &key, &pk, &raw, &old)?;
         }
         Ok(())

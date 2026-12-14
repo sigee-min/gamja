@@ -660,6 +660,15 @@ fn expired_restore_pin_is_reclaimed_after_restart() {
 
 #[test]
 fn resumed_rollback_preserves_a_write_after_the_safety_cut() {
+    failed_rollback(false);
+}
+
+#[test]
+fn expired_failed_rollback_reclaims_all_pins() {
+    failed_rollback(true);
+}
+
+fn failed_rollback(expire: bool) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -671,7 +680,7 @@ fn resumed_rollback_preserves_a_write_after_the_safety_cut() {
             rt.block_on(
                 CreateRestorePoint {
                     name: "stable".into(),
-                    ttl_secs: None,
+                    ttl_secs: expire.then_some(60),
                 }
                 .authorize(alice_ctx(), scope(), &ALLOW),
             )
@@ -736,7 +745,25 @@ fn resumed_rollback_preserves_a_write_after_the_safety_cut() {
     for pin in &pins {
         assert!(fx.branch_router.get_branch(pin).unwrap().is_some());
     }
-    fx.stack.delete(&alice_ctx(), &point.stack).unwrap();
+    if expire {
+        fx.clock.advance(60_000);
+        assert_eq!(fx.stack.reconcile_once().unwrap().resumed_deleting, 1);
+        assert_eq!(fx.stack.reconcile_once().unwrap().resumed_deleting, 0);
+    } else {
+        fx.stack.delete(&alice_ctx(), &point.stack).unwrap();
+    }
+    assert!(matches!(
+        fx.stack.get(&alice_ctx(), &point.stack),
+        Err(StackBranchError::StackNotFound(_))
+    ));
+    for member in failed.members {
+        assert!(
+            fx.branch_router
+                .get_branch(&member.branch_id)
+                .unwrap()
+                .is_none()
+        );
+    }
     for pin in &pins {
         assert!(fx.branch_router.get_branch(pin).unwrap().is_none());
     }
@@ -987,4 +1014,114 @@ fn sql_commit_before_stack_checkpoint_survives_promotion() -> Result<()> {
         );
     }
     pair.shutdown()
+}
+
+#[test]
+fn sql_cross_page_unique_swap_and_transfer() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let (stack, db) = sql_stack(
+        fx.router.clone(),
+        fx.slab.clone(),
+        fx.tables(),
+        fx.catalog.clone(),
+        &fx.clock,
+    );
+    let main = RdbSessionContext::default();
+    let sql = |session: &RdbSessionContext, statement: &str| {
+        rt.block_on(db.execute_statement(session, statement, &[]))
+            .unwrap()
+            .rows
+    };
+    sql(&main, "CREATE TABLE items (id INT PRIMARY KEY, v INT)");
+    sql(&main, "CREATE UNIQUE INDEX uq_items ON items (v)");
+    let end = rdb::storage::branch_io::RdbBranchAdapter::MERGE_PAGE_ROWS + 2;
+    let values = (1..=end)
+        .map(|i| format!("({i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    sql(&main, &format!("INSERT INTO items VALUES {values}"));
+    let scope = StackScope {
+        name: "sql".into(),
+        members: vec![MemberSpec::new(MemberService::Rdb, &main.database)],
+    };
+    let point = stack
+        .create_restore_point(
+            rt.block_on(
+                CreateRestorePoint {
+                    name: "initial".into(),
+                    ttl_secs: None,
+                }
+                .authorize(alice_ctx(), scope.clone(), &ALLOW),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let child = fork(&stack, scope.clone());
+    let session = RdbSessionContext {
+        database: child.members[0].branch_id.to_string(),
+        ..main.clone()
+    };
+    sql(&session, "UPDATE items SET v=v+100");
+    sql(&session, &format!("UPDATE items SET v={end} WHERE id=1"));
+    sql(&session, &format!("UPDATE items SET v=1 WHERE id={end}"));
+    sql(
+        &session,
+        &format!("UPDATE items SET v={} WHERE id=2", end - 1),
+    );
+    // Stop at the first claim, after both release checkpoints are durable.
+    let clock = fx.clock.clone();
+    let pages = AtomicU64::new(0);
+    let stack = stack.with_fault_hook(Arc::new(move |phase| {
+        if matches!(phase, SagaFaultPoint::SqlPage) && pages.fetch_add(1, Ordering::SeqCst) == 2 {
+            clock.advance(STACK_SAGA_LEASE_MS + 1);
+        }
+        SagaFaultAction::Continue
+    }));
+    let err = stack
+        .promote(
+            rt.block_on(Promote.authorize(alice_ctx(), scope.clone(), &ALLOW))
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            StackBranchError::StackBusy {
+                state: StackState::Merging
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(sql(&main, "SELECT id FROM items").len(), end - 3);
+    assert_eq!(stack.reconcile_once().unwrap().resumed_merging, 1);
+    assert_eq!(stack.reconcile_once().unwrap().resumed_merging, 0);
+    assert_eq!(sql(&main, "SELECT id FROM items").len(), end);
+    for (i, v) in [(1, end), (end, 1), (2, end - 1), (end - 1, end + 99)] {
+        assert_eq!(
+            sql(
+                &main,
+                &format!("SELECT id FROM items WHERE v={v} AND id={i}")
+            )
+            .len(),
+            1
+        );
+    }
+    assert!(sql(&main, "SELECT id FROM items WHERE v=2").is_empty());
+
+    stack
+        .rollback(
+            rt.block_on(RollbackReq::RestorePoint(point.name).authorize(
+                alice_ctx(),
+                scope,
+                &ALLOW,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(sql(&main, "SELECT id FROM items WHERE id=v").len(), end);
+    assert!(sql(&main, "SELECT id FROM items WHERE v>100").is_empty());
 }

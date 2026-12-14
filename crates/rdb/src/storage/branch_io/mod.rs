@@ -4,6 +4,7 @@
 
 mod adapter;
 mod delta;
+pub(crate) use delta::DeltaCut;
 mod merge;
 mod upgrade;
 pub use adapter::RdbBranchAdapter;

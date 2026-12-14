@@ -417,9 +417,11 @@ impl StackRegistry {
         let mut expired = Vec::new();
         for (name, item) in records {
             // Never follow a stale index entry to a replacement or an active rollback.
-            if req_str(&item, attrs::STATE)? == StackState::Ready.as_str()
-                && pins.get(&name)
-                    == Some(&StackPlanPart::Members.pk(&req_str(&item, attrs::STACK_ID)?))
+            if matches!(
+                StackState::parse(&req_str(&item, attrs::STATE)?)?,
+                StackState::Ready | StackState::Failed
+            ) && pins.get(&name)
+                == Some(&StackPlanPart::Members.pk(&req_str(&item, attrs::STACK_ID)?))
             {
                 expired.push(item);
             }

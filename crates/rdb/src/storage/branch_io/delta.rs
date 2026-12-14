@@ -18,15 +18,37 @@ use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Snapshot, Store};
 
-pub(super) struct DeltaCut {
+pub(crate) struct DeltaCut {
     pub store: Arc<Store>,
     pub seq: u64,
     pub source_revision: u64,
     pub tables: BTreeMap<u32, TableMeta>,
+    // During the claim pass read main as it was before our own releases.
+    original: Option<u64>,
     snap: Snapshot,
     meta: BranchRef,
     prefix: Vec<u8>,
     restore_cut: Option<u64>,
+}
+
+impl DeltaCut {
+    /// A unique index stores the owning primary key. An unchanged overlay
+    /// cannot transfer a key, and a tombstone has no claimant.
+    pub(crate) fn transferred(&self, index: &[u8], pk: &[u8]) -> Result<bool> {
+        if self.restore_cut.is_some() {
+            return Ok(
+                read_base_at(&self.snap, None, self.meta.base_generation, index)?
+                    .is_some_and(|owner| owner.as_ref() != pk),
+            );
+        }
+        let key = keys::branch_overlay_key(&self.meta.branch_id, index)?;
+        let Some(bytes) = self.snap.get(&key)? else {
+            return Ok(false);
+        };
+        Ok(
+            matches!(keys::decode_overlay_value(&bytes)?, keys::OverlayEntry::Live(owner) if owner != pk),
+        )
+    }
 }
 
 #[derive(Default)]
@@ -42,7 +64,7 @@ fn hash(row: Option<&[SqlValue]>) -> Option<String> {
 impl RdbBranchAdapter<'_> {
     pub(super) fn diff(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         let _schema = self.engine.schema_guard.lock();
-        Ok(self.delta(req, None)?.1.page)
+        Ok(self.delta(req, None, None)?.1.page)
     }
 
     fn schema(
@@ -109,6 +131,7 @@ impl RdbBranchAdapter<'_> {
         &self,
         req: &DiffBranchReq,
         restore_cut: Option<u64>,
+        original: Option<u64>,
     ) -> Result<(DeltaCut, Delta)> {
         req.validate()?;
         let meta = self.get_branch(&req.source_branch)?;
@@ -146,6 +169,7 @@ impl RdbBranchAdapter<'_> {
             seq: read_persisted_commit_seq_snap(&snap)?,
             tables,
             restore_cut,
+            original,
             prefix: if restore_cut.is_some() {
                 [keys::HIST, &db_row_prefix(main.db_id)].concat()
             } else {
@@ -205,7 +229,8 @@ impl RdbBranchAdapter<'_> {
                     if cursor.as_deref().is_some_and(|prev| prev >= key.as_slice()) {
                         continue;
                     }
-                    if let Some(safety) = cut.restore_cut
+                    if cut.original.is_none()
+                        && let Some(safety) = cut.restore_cut
                         && branch::view::changed_after(&cut.snap, safety, raw)?
                     {
                         return Err(Error::conflict("SQL row changed after safety cut"));
@@ -230,7 +255,7 @@ impl RdbBranchAdapter<'_> {
                 } else {
                     key.to_vec()
                 };
-                if let Some((entry, row)) = self.row(&cut.snap, &cut.meta, t, raw, value)? {
+                if let Some((entry, row)) = self.row(cut, t, raw, value)? {
                     let size = row.as_ref().map_or(0, |r| encode_order_key(r).len()) + key.len();
                     bytes = bytes.saturating_add(size);
                     if delta.page.entries.len() == limit
@@ -255,8 +280,7 @@ impl RdbBranchAdapter<'_> {
 
     fn row(
         &self,
-        snap: &Snapshot,
-        meta: &BranchRef,
+        cut: &DeltaCut,
         t: &TableMeta,
         key: &[u8],
         value: Option<&[u8]>,
@@ -267,11 +291,19 @@ impl RdbBranchAdapter<'_> {
             .map(|c| c.col_type.clone())
             .collect::<Vec<_>>();
         let decode = |bytes: &[u8]| decode_tuple(bytes, &types, self.engine.slab.as_ref());
+        let (snap, meta) = (&cut.snap, &cut.meta);
         let base = read_base_at(snap, None, meta.base_generation, key)?
             .as_deref()
             .map(decode)
             .transpose()?;
-        let main = snap.get_with(key, decode)?;
+        let main = if let Some(seq) = cut.original {
+            read_base_at(snap, None, seq, key)?
+                .as_deref()
+                .map(decode)
+                .transpose()?
+        } else {
+            snap.get_with(key, decode)?
+        };
         let (base, row) = if let Some(value) = value {
             (
                 base,
