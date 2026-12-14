@@ -1,72 +1,25 @@
 # Gamja
 
-- Delete or simplify existing code before adding more.
-- Give each concept one authoritative source of truth.
-- Avoid temporary guards, duplicate branches and unnecessary wrappers.
-- Verify claims by running the relevant checks and showing their output.
-- Finish and verify one small unit of work at a time.
+## Starting a change
 
-## GitHub Collaboration
+- Branches, commits and collaboration — [GitHub Flow](.agents/skills/github-flow/SKILL.md)
+- Component ownership and shared primitives — [Architecture skill](.agents/skills/gamja-architecture/SKILL.md)
 
-- Follow GitHub Flow for repository changes: create a purpose-scoped branch from the default branch and integrate via pull request. Do not use Git worktrees. Follow the [GitHub Flow rules](.agents/skills/github-flow/SKILL.md).
-- Write PR titles and descriptions in English. Fill in the Why, What, How, and Verification sections of the [PR template](.github/pull_request_template.md) with actual evidence and any unverified items, keeping them accurate to the final scope of changes.
+## Choosing checks
 
-## Code and Verification
+- Build, test and lint commands — [CI guide](tools/ci/README.md)
+- Tool versions and task definitions — [mise configuration](.config/mise.toml)
+- Test profiles — [nextest configuration](.config/nextest.toml)
+- Durability test selection — [durability filter](.config/nextest.durability.filter)
 
-- Before making changes, verify the owning component and boundary contracts. Shared contracts live in `crates/contracts`, storage format and persistent I/O in `crates/volume`, Pool in `crates/pool`, replication in `crates/replication`, protocol adapters in their respective protocol crates, and the CSI Controller/Node in `apps/csi`. `apps/*` own MSA binary configuration and composition. User deployment files and Helm tests belong in `tools/deploy`, while CI checks, chaos harnesses, and test profile configuration belong in `tools/` and `.config/nextest.toml`.
-- Do not directly mutate another component's internal state or duplicate its authority. Changes that cross boundaries must update both the explicit contracts and their consumers. Files and directories reflect the true owner of each capability, while higher-level modules handle composition.
-- When changing contracts for write approval, `FLUSH`, writer fencing, or crash recovery, verify both the approval ordering and post-restart recovery results. Record the deployment conditions and measurements used in verification so they can be reproduced.
-- Follow [.config/mise.toml](.config/mise.toml) and [tools/ci](tools/ci/README.md) for development tooling and task commands. Run build, test, and lint checks for every modified component. Validate deployment configurations with `mise run check deploy` for rendering and native config checks. Run local tests in small resource-bounded environments and clean up test containers, networks, volumes, and temporary credentials afterward.
+## Investigating a failed check
 
-## Architecture Constitution & SSOT Catalog
+- Crate dependency boundaries — [DAG check](tools/ci/dag.sh)
+- Architecture and storage invariants — [architecture tests](crates/contracts/tests/architecture.rs)
+- Restricted APIs — [Clippy configuration](clippy.toml)
+- Dependency and license checks — [cargo-deny configuration](.config/deny.toml)
 
-Gamja's Clean Architecture boundaries, dependency rules, and hygiene invariants are enforced automatically by [crates/contracts/tests/architecture.rs](crates/contracts/tests/architecture.rs), [clippy.toml](clippy.toml), [.config/deny.toml](.config/deny.toml), and [tools/ci/dag.sh](tools/ci/dag.sh). Before adding any new utility, codec, constant, HTTP client, or UI hook, read [.agents/skills/gamja-architecture/SKILL.md](.agents/skills/gamja-architecture/SKILL.md) and reuse the canonical authority below:
+## Preparing a pull request
 
-| Domain | Canonical SSOT | Reuses / Prevents |
-| --- | --- | --- |
-| Error classification & HTTP/RPC status | `model::ErrorKind`, `model::Error` | Canonical error taxonomy; never reinvent ad-hoc error status mappings |
-| Write-failure fencing & retry policy | `volume::fault::{WritePhase, must_fence, retry_class}` | Single fail-closed fence/retry authority for store, journal, and WAL writes |
-| Pure KV atomic WAL commits & zero-copy point reads | `volume::Store::commit_kv_ops`, `volume::Snapshot::get_with` | RPO=0 delta-overlay WAL group commit and zero-copy overlay/inline point reads (`table::engine::write_tx::codec`, `pool::approval::table_kv`, `BranchOverlayView::write_batch`, `projection::catalog::sync`, `auto_rag::worker`); never reintroduce `put_overlay`/`delete_overlay`/`apply_overlay_batch`/`OverlayOp` or bypass `commit_kv_ops` for pure KV writes (enforced by `ssot_guards.rs`) |
-| Single-table flat-combining write batching & savepoint isolation | `table::engine::write_tx::combiner::TableWriteCoordinator` | 64-shard flat-combining OLTP write coalescing with `TableWriteTx::with_savepoint` isolation and deadlock-free exclusive barriers; never reintroduce raw per-shard `Mutex<()>` serialization |
-| Binary magics, framing & codec proofs | `model::binary::{Magic, BinaryWriter, BinaryReader, frame, contract}` | Compile-time unique 84-entry magic registry; `assert_codec_contract` for binary codecs |
-| Crash-safe file I/O & bounded reads | `model::fs::{atomic_write, atomic_rename, sync_dir, read_bounded, read_text}` | Enforced by `clippy.toml`; never call raw `std::fs::{read, read_to_string, write}` |
-| Wall clock, `Clock` port & UTC dates | `model::time::{Clock, SystemClock, now_ms, now_secs, format_rfc3339_utc, parse_rfc3339_utc}` | Enforced by `clippy.toml`; never call `std::time::SystemTime::now()` directly |
-| Bounded caches | `model::cache::{ClockCache, ShardedCache, ShardedTtlClockCache, ShardedWeightedClockCache}` | O(1) bounded caches; never build unbounded `HashMap` caches |
-| Bounded deadlock-free fan-out executor | `model::exec::{FanoutPool, global_fanout_pool}` | Work-helping scoped fan-out pool; never spawn unbounded `std::thread::scope`/`std::thread::spawn` on hot paths (enforced by `architecture.rs`) |
-| `GAMJA_*` environment variable keys | `model::env` | Shared cross-service env var constants |
-| XML escaping & RFC 3986 percent-encoding | `model::encoding` | Banned `percent-encoding` crate via `.config/deny.toml` |
-| Hex encoding & validated decoding | `model::hex` | Zero-panic lowercase hex encode/decode helpers; external `hex` crate banned (`.config/deny.toml`, `architecture.rs`, `ssot_guards.rs`) |
-| UTF-8 safe string truncation | `model::text::{truncate_utf8, truncate_utf8_owned, truncate_utf8_in_place}` | Canonical char-boundary truncation; duplicate `fn truncate_utf8` banned (`ssot_guards.rs`) |
-| Host & cgroup memory detection | `model::sys_mem` | Single `/proc/meminfo` & cgroup v1/v2 memory reader; duplicate `parse_proc_meminfo` / `parse_cgroup_v2_memory_max` banned (`ssot_guards.rs`) |
-| Constant-time equality & glob matching | `model::crypto::ct_eq`, `model::pattern::glob_match` | Single cryptographic constant-time comparison and glob matcher SSOT; duplicate `fn ct_eq` / `fn glob_match` banned (`ssot_guards.rs`) |
-| Role-only IAM authz contracts & evaluator | `contracts::authz`, `auth::authz` (`Authorizer`, `AuthzStore`, `verify_no_legacy_rbac_keys`) | Pure role-centric IAM compiler/evaluator (`contracts::authz::evaluate` allowlisted to `crates/auth/src/authz` and `crates/transport/src/server`); purged legacy RBAC/Mapping/`iam_policy`/`admin_claim` symbols permanently banned (`ssot_guards.rs`) |
-| Auth HTTP front-door & CAS retries | `auth::http::front_door`, `auth::cas` (`DEFAULT_CAS_RETRIES`, `cas_mutate`, `cas_mutate_authority`) | Shared proxy/XFF/auth-header/CSRF trust checks and bounded optimistic `StateStore` CAS retries |
-| Object preconditions | `contracts::object_condition` | Protocol-agnostic ETag/date precondition specification and evaluator |
-| `TableId` allocation & platform-table id bindings | `contracts::table::{TableIdCatalog, PlatformTableIdRecord, TableIdAuthorityPort, EmbeddedTableIdCatalog}`, controller `allocate_table_id` and `/v1/ctrl/tables/platform/{ensure,adopt}` | Single `TableId` authority (#889): every id comes from the catalog allocator; platform names bind idempotently through the versioned all-or-nothing `reserve_platform_table_ids` Raft record and fail closed with `TableIdConflict` (no renumbering); user DDL (`CreateTableRequest`, `TableDdlPort`) carries an id-less `TableSpec` and a caller-supplied id is rejected; agents and table engines take ids only from a `TableIdAuthorityPort` (cluster: `ControllerClient`; direct mode: `EmbeddedTableIdCatalog` over the durable per-engine id watermark advanced in the create transaction; enrolled agents never fall back locally); never add an id derivation (`max + 1`, name hashes) outside the catalog (client name hashes tombstoned in `ssot_guards.rs`, `next_local_platform_id` and new mint sites in `table_id_guards.rs`) |
-| System metadata dataset identifier | `model::DatasetId::SYSTEM` | Canonical `u64::MAX` system dataset sentinel |
-| Shared HTTP headers, secrets & config cap | `contracts::{headers, SecretString, validation::MAX_CONFIG_BYTES}` | Canonical `x-gamja-*`/`x-amz-*` headers, redacted secrets, and 256 KiB config bound |
-| COW branch keyspace, selector & `as_of` views | `crates/branch` (`branch::{codec, keys, iter, view}`), `contracts::branch::BranchSelector` | Single authority for `GJBR01` catalog encoding, branch key envelopes (`BranchSelector::encode_envelope`), and time-travel overlay reads |
-| Pool prefix scan cursor iterator | `pool::scan::PageCursorIter` | Bounded cursor-paginated prefix-scan iterator (`may_contain_prefix` fast-path + corruption detection) |
-| Unified HTTP/1.1 + TLS client | `transport::http_client::HttpClient` | `hyper` + `rustls` client; `reqwest` is banned in `.config/deny.toml` |
-| Pooled mTLS peer client cache | `transport::AgentPool` (`peer_connections`), `transport::DirectPeerPool` (`table_client` / `agent_client` / `state_client`) | Single peer connection cache SSOT (`AgentPool::peer_connections` + flyweight `DirectPeerPool`); forbids `AgentClient::with_tls`/`StateClient::with_tls`/`TableClient::with_tls` in controller, duplicate `ClientCache` in `table_pooled`, and `FallbackAgentCache` in Console (enforced by `ssot_guards.rs`) |
-| Keep-alive Raft consensus RPC client | `transport::ConsensusPeerClient` | Flyweight keep-alive mTLS consensus client (`request_vote`, `consensus_heartbeat`, `replicate_batch`); one-shot `*_once`/`post_single_peer_json` helpers banned (`ssot_guards.rs`) |
-| Single table schema & directory cache + parallel scatter | `transport::PooledTableClient` | Single bounded `TableName -> TableId -> Arc<TableSchema>` & partition directory cache + `FanoutPool` parallel query fan-out; duplicate `gw-table` `schemas_by_name` and Console serial `scatter_query` banned (`ssot_guards.rs`) |
-| MSA gateway CLI, config & lifecycle harness | `crates/gateway-kit` (`gateway_kit::{cli, config, defaults, lifecycle, runtime, security, supervisor}`) | Shared daemon config, env parsing, runtime, metrics, and graceful drain |
-| Stateless gateway security & revocation sync | `gateway_kit::security::{sync_security_state, sync_security_state_tracked}`, `gateway_kit::security::{spawn_authority_security_sync, sync_authority_security_state}` (feature `authority`) | DIP-clean single authority for unified quarantine + revocation-epoch + authz-epoch sync across all `gw-*` gateways; `Authority::sync_authz_epoch` is the sole `record_security_sync` owner; superseded `sync_quarantine*`, per-gateway sync loops, and app-level `record_security_sync` calls banned (`ssot_guards.rs`) |
-| IAM action identifiers & platform table names | `contracts::iam_actions` (`s3::GET_OBJECT`, `iam::PASS_ROLE`), `contracts::table::platform_specs` (`SQS_QUEUES_TABLE`, `IDP_DIRECTORY_TABLE`, ...) | Raw `"s3:GetObject"`/`"iam:PassRole"` literals outside `iam_actions` banned (`ssot_guards.rs`); one spelling per `_gamja.*` table name |
-| Unified periodic & blocking task helpers | `gateway_kit::runtime::{spawn_periodic_blocking_task, spawn_blocking_mutation}` | DIP-clean periodic sync loops with graceful shutdown and panic-to-`OutcomeUnknown` blocking mutation execution |
-| Console Web design tokens | `crates/dashboard/web/src/styles/globals.css` (`@theme`) | Semantic color and type-scale utilities; raw hex colors and `text-[Npx]` sizes are banned in TS/TSX (enforced by `architectureHygiene.test.ts`) |
-| Console Web async & clipboard hooks | `crates/dashboard/web/src/hooks/{useLatestRequest.ts, useCopyToClipboard.ts}` | Stale-response-safe async state updates and unified clipboard access |
-| Console Web load states | `crates/dashboard/web/src/hooks/useResource.ts`, `components/shared/state/`, `components/shared/TableEmptyRow.tsx`, `lib/api` `settle`/`classifyLoadError` | Load failures render inline (`ErrorState`/`StaleNotice`/`TableStateRow`) and stay distinct from empty results; empty table bodies go through `TableEmptyRow`/`TableStateRow`; `.catch(() => null)`, silent `catch {}`, and hand-rolled centered `colSpan` empty cells are banned (enforced by `architectureHygiene.test.ts`) |
-| Console Web notifications | `crates/dashboard/web/src/components/shared/notifications/` (`useNotifications`/`useToast`, `useDockFootprint`) | Single owner of the bottom-right stack for user-action results and system events (dedup key, per-tone countdown, actions); other floating widgets report their footprint instead of overlapping it, and new `fixed ... bottom-*` overlays outside `notifications/` and `pilot/` are banned (enforced by `architectureHygiene.test.ts`) |
-
-### Structural Hard-Cut & Anti-Regression Constitution
-
-All changes must also uphold the 4 Constitutional Laws defined in Section 5 of [.agents/skills/gamja-architecture/SKILL.md](.agents/skills/gamja-architecture/SKILL.md) and verified via the **`Hard-Cut, SSOT & Storage Invariant Gate (Zero Legacy Residue)`** checklist in [.github/pull_request_template.md](.github/pull_request_template.md):
-
-| Law | Constitutional Rule | Non-Negotiable Requirement |
-| --- | --- | --- |
-| **Law 1** | Zero Additive Layering & Zero Dual-Backend Coexistence | Physically delete superseded storage, WAL, index, RPC, auth, cache, or router implementations, config toggles (`bool` / `Option` / `enum *Backend`), fallback branches, and `#[serde(alias)]` shims in the same PR. |
-| **Law 2** | Type-Level Capability Sealing | `apps/*` (except raw microbenchmarks in `apps/bench`) and stateless adapters never hold or mutate raw `volume::Store` handles — durable KV mutations flow exclusively through shard-scoped replicated `KvDurabilityPort`. `TablePort` exposes only `O(1)` / `O(log N + K)` key/index ops; full-table `Scan` is isolated in `TableScanPort` for `apps/gw-table` and `apps/console` only. |
-| **Law 3** | Schema & Keyspace Purity | Zero `"__*"` magic-key smuggling in platform tables or user metadata (rejected fail-closed by engine validators), zero single-row global hot-key counters (use `N`-way striping or leased reservations), and zero local duplicate primitives (hoist to the canonical owning crate). |
-| **Law 4** | Multi-Shard (`K >= 4`), Restart/Failover & Exact Zero-Residual Tests | Run stateful integration fixtures with `shard_count >= 4`, verify survival across process restart and Primary->Follower failover, and assert `0` orphaned KV keys in `volume::Store` and `0` leaked refcounts/extents in `CasIndex` after delete/drop/TTL/abort/split/compaction. |
+- Change summary, verification evidence and review checklist —
+  [PR template](.github/pull_request_template.md)
