@@ -1,7 +1,7 @@
 use super::ControllerStore;
 use super::snapshot::PersistentMap;
 use contracts::{
-    events::{HookConfig, HookDlqEntry, OutboxEventRecord},
+    events::{HookConfig, HookDlqEntry, HookDlqPage, HookDlqQuery, OutboxEventRecord},
     ops::{
         ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
         SnapshotSchedule, TenantQuota,
@@ -94,10 +94,72 @@ impl ControllerStore {
             .collect())
     }
 
+    #[cfg(test)]
+    pub fn retained_hook_bytes(&self) -> usize {
+        self.snapshot.load().ops.dlq_bytes
+    }
+
     pub fn hook_dlq_count(&self) -> usize {
         self.snapshot.load().ops.hook_dlq.len()
     }
-    pub fn list_hook_dlq(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
+    pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+        let ops = &self.snapshot.load().ops;
+        let mut page = HookDlqPage::default();
+        if let Some(id) = query.entry_id {
+            contracts::events::validate_hook_dlq_entry_id(&id)?;
+            if let Some(entry) = ops
+                .hook_dlq
+                .get(id.as_str())
+                .filter(|e| e.hook_id.starts_with(&query.hook_prefix))
+            {
+                page.entries.push((**entry).clone());
+            }
+            return Ok(page);
+        }
+        let start = query.cursor.as_deref().unwrap_or(&query.hook_prefix);
+        let limit = query.limit.unwrap_or(50);
+        if !start.starts_with(&query.hook_prefix)
+            || start.len() > 1024
+            || !(1..=100).contains(&limit)
+        {
+            return Err(Error::InvalidArgument("invalid DLQ cursor or limit".into()));
+        }
+        // Reserve space for the envelope, delimiters and escaped continuation.
+        let mut remaining = 256 * 1024usize - 8192;
+        let mut previous: Option<&str> = None;
+        for (key, id) in ops.dlq_order.range_from(start) {
+            if !key.starts_with(&query.hook_prefix) {
+                break;
+            }
+            if Some(key.as_ref()) == query.cursor.as_deref() {
+                continue;
+            }
+            let entry = ops
+                .hook_dlq
+                .get(id)
+                .ok_or_else(|| Error::Corruption("missing hook summary".into()))?;
+            let size = serde_json::to_vec(entry.as_ref())
+                .map_err(Error::backend)?
+                .len()
+                + 1;
+            if page.entries.len() == limit || size > remaining {
+                if previous.is_none() {
+                    return Err(Error::ResourceExhausted(
+                        "hook summary exceeds page budget".into(),
+                    ));
+                }
+                page.next_cursor = previous.map(str::to_owned);
+                break;
+            }
+            remaining -= size;
+            page.entries.push((**entry).clone());
+            previous = Some(key);
+        }
+        Ok(page)
+    }
+
+    #[cfg(test)]
+    pub fn test_dlq_payloads(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
         self.snapshot
             .load()
             .ops

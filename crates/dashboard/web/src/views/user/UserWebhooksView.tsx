@@ -1,3 +1,4 @@
+import { Pager } from '@/components/shared/CursorPager';
 import * as React from 'react';
 import { PageTabs } from '@/components/layout/PageTabs';
 import { ResourceView } from '@/components/shared/state';
@@ -21,6 +22,8 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
   const {
     hooksResource,
     dlqResource,
+    cursor,
+    setCursor,
     busyHookId,
     busyDlqId,
     replayingAll,
@@ -59,11 +62,12 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       </TabsContent>
 
       <TabsContent value="dlq" className="space-y-4">
+        <Pager page={cursor} next={dlqResource.data?.next_cursor ?? undefined} go={setCursor} />
         <ResourceView
           resource={dlqResource}
           subject={t('webhooks.dlq_title', undefined, locale)}
         >
-          {(entries) => (
+          {({ entries }) => (
             <DlqCard
               dlq={entries}
               busyDlqId={busyDlqId}

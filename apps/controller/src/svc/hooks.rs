@@ -1106,7 +1106,7 @@ mod tests {
             },
         );
         assert_eq!(reopened.raft_meta().hook_dlq_head_seq, 2);
-        let all_dlq = reopened.list_hook_dlq().unwrap();
+        let all_dlq = reopened.test_dlq_payloads().unwrap();
         assert_eq!(all_dlq.len(), 2);
         assert!(all_dlq.iter().any(|e| e.entry_id == e1.entry_id));
         assert!(all_dlq.iter().any(|e| e.entry_id == e2.entry_id));
@@ -1211,7 +1211,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rec1.status, HookDeliveryStatus::DeadLetter);
-        let dlq_entries = store.list_hook_dlq().unwrap();
+        let dlq_entries = store.test_dlq_payloads().unwrap();
         assert_eq!(dlq_entries.len(), 1);
         let entry_id = dlq_entries[0].entry_id.clone();
         assert_eq!(dlq_entries[0].attempts, 3);
@@ -1228,7 +1228,7 @@ mod tests {
         // 3. Successful replay removes the entry from Raft HOOK_DLQ.
         let rec3 = hooks_b.replay_dlq(&consensus, &entry_id).await.unwrap();
         assert_eq!(rec3.status, HookDeliveryStatus::Delivered);
-        assert!(store.list_hook_dlq().unwrap().is_empty());
+        assert!(store.test_dlq_payloads().unwrap().is_empty());
 
         consensus.shutdown();
         srv.abort();

@@ -88,8 +88,10 @@ impl UserRouterState {
                 self.user_ops.test_webhook(ctx.auth, req).await
             }
             (UserRouteMethod::Get, Some("dlq")) => {
-                let entries = self.user_ops.list_webhook_dlq(ctx.auth).await?;
-                Ok(serde_json::json!({ "entries": entries }))
+                let query = crate::router::codec::dlq_query(ctx.query)?;
+                Ok(to_val(
+                    self.user_ops.list_webhook_dlq(ctx.auth, query).await?,
+                )?)
             }
             (UserRouteMethod::Post, Some(_)) => self.dispatch_user_webhook_item_post(ctx).await,
             _ => Err(Error::NotFound.into()),

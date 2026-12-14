@@ -21,8 +21,11 @@ export const deleteUserWebhook = (id: string, csrf: string, options?: RequestOpt
     options,
   );
 
-export const getUserWebhookDlq = (options?: RequestOptions) =>
-  fetchJson<{ entries: HookDlqEntry[] }>('/console/api/user/webhooks/dlq', options);
+export const getUserWebhookDlq = (options?: RequestOptions, cursor?: string) =>
+  fetchJson<{ entries: HookDlqEntry[]; next_cursor?: string | null }>(
+    '/console/api/user/webhooks/dlq' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
+    options,
+  );
 
 export const replayUserWebhookDlq = (id: string, csrf: string, options?: RequestOptions) =>
   jsonPost<unknown>(

@@ -249,7 +249,9 @@ impl HookEngine {
                 MAX_CONCURRENT_FANOUT - join_set.len()
             };
             let mut available = available;
-            while available > 0 && let Some((cfg, incarnation)) = pending.next() {
+            while available > 0
+                && let Some((cfg, incarnation)) = pending.next()
+            {
                 if !Self::matches_hook(cfg, event) {
                     ordered.push(Some(HookDispatchReport::skipped_filter(&cfg.id)));
                     continue;

@@ -10,7 +10,7 @@ import {
   testUserWebhook,
   upsertUserWebhook,
 } from '@/lib/api';
-import type { HookConfig, HookDlqEntry, HookPreset } from '@/lib/types';
+import type { HookConfig, HookPreset } from '@/lib/types';
 import { t } from '@/lib/i18n';
 
 export interface CreateUserWebhookInput {
@@ -36,13 +36,12 @@ async function loadOptionalWebhooks(): Promise<HookConfig[]> {
   }
 }
 
-async function loadOptionalWebhookDlq(): Promise<HookDlqEntry[]> {
+async function loadOptionalWebhookDlq(cursor?: string): ReturnType<typeof getUserWebhookDlq> {
   try {
-    const res = await getUserWebhookDlq();
-    return res.entries ?? [];
+    return await getUserWebhookDlq(undefined, cursor);
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
-      return [];
+      return { entries: [] };
     }
     throw err;
   }
@@ -56,7 +55,10 @@ export function useUserWebhooks(csrfToken: string) {
   const [saving, setSaving] = React.useState(false);
 
   const hooksResource = useResource<HookConfig[]>(loadOptionalWebhooks, []);
-  const dlqResource = useResource<HookDlqEntry[]>(loadOptionalWebhookDlq, []);
+  const [cursor, setCursor] = React.useState<string>();
+  const dlqResource = useResource(() => loadOptionalWebhookDlq(cursor), [cursor], {
+    key: cursor ?? '',
+  });
 
   const loadAll = React.useCallback(async () => {
     await Promise.all([hooksResource.reload(), dlqResource.reload()]);
@@ -217,7 +219,7 @@ export function useUserWebhooks(csrfToken: string) {
   );
 
   const replayAll = React.useCallback(async () => {
-    const entries = dlqResource.data ?? [];
+    const entries = dlqResource.data?.entries ?? [];
     if (entries.length === 0 || replayingAll) return;
     setReplayingAll(true);
     let okCount = 0;
@@ -241,6 +243,8 @@ export function useUserWebhooks(csrfToken: string) {
   return {
     hooksResource,
     dlqResource,
+    cursor,
+    setCursor,
     busyHookId,
     busyDlqId,
     replayingAll,

@@ -48,8 +48,8 @@ impl AdminRouterState {
                 run_ops(&self.ops, move |ops| ops.hooks().delete_hook(&id)).await
             }
             (true, false, "/console/api/hooks/dlq") => {
-                let list = run_ops(&self.ops, |ops| ops.hooks().list_hook_dlq()).await?;
-                Ok(serde_json::json!({ "entries": list }))
+                let q = super::codec::dlq_query(query)?;
+                to_val(run_ops(&self.ops, move |ops| ops.hooks().list_hook_dlq(q)).await?)
             }
             (false, true, p)
                 if p.starts_with("/console/api/hooks/dlq/") && p.ends_with("/replay") =>

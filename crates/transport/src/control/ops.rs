@@ -5,7 +5,7 @@
 use crate::control::ControllerClient;
 use contracts::{
     events::{
-        CloudEvent, HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest,
+        CloudEvent, HookConfig, HookDeliveryRecord, HookDlqPage, HookDlqQuery, HookUpsertRequest,
         OutboxEventRecord, OutboxReplayRequest,
     },
     ops::{
@@ -213,8 +213,8 @@ impl ControllerClient {
         Ok(())
     }
 
-    pub fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        self.query_json("/v1/ctrl/hooks/dlq/list", &serde_json::json!({}), None)
+    pub fn list_hook_dlq(&self, query: HookDlqQuery) -> Result<HookDlqPage> {
+        self.query_json("/v1/ctrl/hooks/dlq/list", &query, None)
     }
 
     pub fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {

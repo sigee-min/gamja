@@ -90,10 +90,15 @@ impl EngineState {
     }
 
     pub(super) fn enabled(&mut self) -> Enabled {
-        self.enabled.get_or_insert_with(|| self.hooks.values()
-            .filter(|hook| hook.config.enabled)
-            .map(|hook| (hook.config.clone(), hook.incarnation))
-            .collect()).clone()
+        self.enabled
+            .get_or_insert_with(|| {
+                self.hooks
+                    .values()
+                    .filter(|hook| hook.config.enabled)
+                    .map(|hook| (hook.config.clone(), hook.incarnation))
+                    .collect()
+            })
+            .clone()
     }
 
     pub(super) fn replace_hooks(&mut self, mut next: BTreeMap<String, RegisteredHook>) {

@@ -181,7 +181,7 @@ async fn replay_long_outbox_id_after_restart() {
             .dispatch_with_progress(&rec.event, 100, progress(&store, &rec).await)
             .await
             .unwrap();
-        let entries = store.list_hook_dlq().unwrap();
+        let entries = store.test_dlq_payloads().unwrap();
         assert_eq!(entries.len(), 1);
         let id = entries[0].entry_id.clone();
         assert_eq!(
@@ -217,7 +217,7 @@ async fn replay_long_outbox_id_after_restart() {
     }
     replay_request(&consensus, &entry_id, 200).await;
     assert_eq!(hits.load(Ordering::SeqCst), 2);
-    assert!(store.list_hook_dlq().unwrap().is_empty());
+    assert!(store.test_dlq_payloads().unwrap().is_empty());
     consensus.shutdown();
     server.abort();
 }
@@ -281,7 +281,7 @@ async fn evicted_inflight_failure_survives_rejection_and_restart() {
         fail(Some(store.clone()))
     );
     assert!(result.is_err());
-    assert!(store.list_hook_dlq().unwrap().is_empty());
+    assert!(store.test_dlq_payloads().unwrap().is_empty());
     drop(store);
     let store = open(&dir);
     let retry = store
@@ -303,7 +303,7 @@ async fn evicted_inflight_failure_survives_rejection_and_restart() {
         .dispatch_with_progress(&rec.event, 11, progress(&store, &rec).await)
         .await
         .unwrap();
-    let entries = store.list_hook_dlq().unwrap();
+    let entries = store.test_dlq_payloads().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].event, rec.event);
     assert_eq!(entries[0].last_http_status, Some(503));
@@ -351,11 +351,11 @@ async fn open_circuit_commits_without_blocking_healthy_sibling() {
                     .is_err()
             );
             assert_eq!(store.outbox_dispatch_cursor(), 3);
-            assert_eq!(store.list_hook_dlq().unwrap().len(), 3);
+            assert_eq!(store.test_dlq_payloads().unwrap().len(), 3);
             assert_eq!(ok.load(Ordering::SeqCst), 4);
         }
         e.dispatch_with_progress(&rec.event, seq, p).await.unwrap();
-        let entries = store.list_hook_dlq().unwrap();
+        let entries = store.test_dlq_payloads().unwrap();
         assert_eq!(entries.len() as u64, seq);
         let entry = entries
             .iter()
@@ -391,7 +391,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     assert!(a.is_err() && b.is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(e.dedup_cache_len(), 0);
-    assert!(store.list_hook_dlq().unwrap().is_empty());
+    assert!(store.test_dlq_payloads().unwrap().is_empty());
 
     let lost = Arc::new(Mutex::new(None));
     let capture = lost.clone();
@@ -408,7 +408,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     assert!(a.is_ok() && b.is_ok());
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     assert_eq!(e.dedup_cache_len(), 1);
-    let entries = store.list_hook_dlq().unwrap();
+    let entries = store.test_dlq_payloads().unwrap();
     assert_eq!(entries.len(), 1);
     let cmd = lost.lock().take().unwrap();
     commit_store_cmd(&store, &cmd);
@@ -422,7 +422,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
     drop(store);
     let store = open(&dir);
     commit_store_cmd(&store, &cmd);
-    assert!(store.list_hook_dlq().unwrap().is_empty());
+    assert!(store.test_dlq_payloads().unwrap().is_empty());
     let fresh = engine(&store);
     fresh
         .dispatch_with_progress(&rec.event, 200, progress(&store, &rec).await)
@@ -434,7 +434,7 @@ async fn rejected_then_lost_ack_coalesces_and_removal_does_not_resurrect_dlq() {
         &ControllerCommand::SetOutboxDispatchCursor { seq: rec.seq },
     );
     commit_store_cmd(&store, &cmd);
-    assert!(store.list_hook_dlq().unwrap().is_empty());
+    assert!(store.test_dlq_payloads().unwrap().is_empty());
     server.abort();
 }
 
@@ -475,7 +475,7 @@ async fn restart_skips_only_acknowledged_siblings() {
         .unwrap();
     assert_eq!(ok.load(Ordering::SeqCst), 1);
     assert_eq!(failed.load(Ordering::SeqCst), 2);
-    assert_eq!(store.list_hook_dlq().unwrap().len(), 1);
+    assert_eq!(store.test_dlq_payloads().unwrap().len(), 1);
     first.abort();
     second.abort();
 }
@@ -505,7 +505,7 @@ async fn cancelled_owner_releases_reservation() {
     e.dispatch_with_progress(&rec.event, 101, progress(&store, &rec).await)
         .await
         .unwrap();
-    assert_eq!(store.list_hook_dlq().unwrap().len(), 1);
+    assert_eq!(store.test_dlq_payloads().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -824,7 +824,7 @@ async fn deferred_target_survives_restart_before_cursor_and_probe_closes_circuit
         .await
         .unwrap();
     let entry = store
-        .list_hook_dlq()
+        .test_dlq_payloads()
         .unwrap()
         .into_iter()
         .find(|r| r.event == deferred.event)
@@ -888,7 +888,7 @@ async fn replay_requires_original_registration_across_restart() {
         .dispatch_with_progress(&rec.event, 1, progress(&store, &rec).await)
         .await
         .unwrap();
-    let entry = store.list_hook_dlq().unwrap().pop().unwrap();
+    let entry = store.test_dlq_payloads().unwrap().pop().unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         entry.incarnation,
@@ -1019,9 +1019,132 @@ fn pin_decodes_once_per_event_and_compact_failures_validate_exact_body() {
     assert_eq!(OUTBOX_DECODES.get(), 64);
     drop(store);
     let store = open(&dir);
-    let failures = store.list_hook_dlq().unwrap();
+    let failures = store.test_dlq_payloads().unwrap();
     assert_eq!(failures.len(), expected.len());
     for event in expected {
         assert!(failures.iter().any(|f| f.event == event));
     }
+}
+
+#[test]
+fn dlq_pressure_preserves_the_pin_and_paging_never_reads_event_data() {
+    use crate::store::{ApplyOutcome, PinnedEvent};
+    use contracts::events::HookDlqQuery;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    register(&store, "orchard", "https://example.org/test");
+    let rec = record(&store);
+    commit_store_cmd(&store, &ControllerCommand::PinHookBatch { first: 1 });
+    let target = HookTarget {
+        seq: 1,
+        source: rec.event.source.clone(),
+        hook_id: "orchard".into(),
+        incarnation: store.hook_registrations().1[0].incarnation,
+    };
+    let mut event = rec.event.clone();
+    event.data = serde_json::json!("x".repeat(64000));
+    let failure = HookDlqEntry {
+        incarnation: Some(target.incarnation),
+        entry_id: "failure-000".into(),
+        hook_id: target.hook_id.clone(),
+        event,
+        attempts: 1,
+        last_error: "HTTP 503".into(),
+        last_http_status: Some(503),
+        failed_at_ms: 1,
+    };
+    let unit = serde_json::to_vec(&failure).unwrap().len() + failure.entry_id.len();
+    let mut ids = std::collections::BTreeSet::new();
+    for i in 0..100 {
+        let mut item = failure.clone();
+        item.entry_id = format!("failure-{i:03}");
+        let id = item.entry_id.clone();
+        let b = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &ControllerCommand::UpsertHookDlq {
+                    entry: Box::new(item),
+                },
+            )
+            .unwrap();
+        if matches!(
+            store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+            ApplyOutcome::Rejected { .. }
+        ) {
+            break;
+        }
+        ids.insert(id);
+    }
+    assert!((2..100).contains(&ids.len()));
+    let retained = unit * ids.len();
+    assert_eq!(store.retained_hook_bytes(), retained);
+    drop(store);
+    let store = open(&dir);
+    assert_eq!(store.retained_hook_bytes(), retained);
+    let mut cursor = None;
+    let mut seen = std::collections::BTreeSet::new();
+    loop {
+        let page = store
+            .list_hook_dlq(HookDlqQuery {
+                cursor,
+                limit: Some(3),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(page.entries.len() <= 3);
+        assert!(serde_json::to_vec(&page).unwrap().len() < 2048);
+        for entry in page.entries {
+            assert!(seen.insert(entry.entry_id));
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(seen, ids);
+    assert_eq!(
+        store
+            .get_hook_dlq(&failure.entry_id)
+            .unwrap()
+            .unwrap()
+            .event,
+        failure.event
+    );
+    // Attempting another full-size failure cannot install a completion marker.
+    let mut pinned = failure
+        .clone()
+        .map_event(|_| PinnedEvent::of(&rec.event).unwrap());
+    pinned.last_error = "e".repeat(64000);
+    let complete = ControllerCommand::CompleteHookTarget {
+        target: Box::new(target.clone()),
+        entry: Some(Box::new(pinned)),
+    };
+    let b = store
+        .stage_leader_batch(AuthorityTerm(1), &complete)
+        .unwrap();
+    assert!(matches!(
+        store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+        ApplyOutcome::Rejected { .. }
+    ));
+    assert!(store.hook_record_pinned(1));
+    assert!(!store.hook_target_complete(&target));
+    assert_eq!(store.outbox_dispatch_cursor(), 0);
+    assert_eq!(store.retained_hook_bytes(), retained);
+    for _ in 0..2 {
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::RemoveHookDlq {
+                entry_id: failure.entry_id.clone(),
+            },
+        );
+        assert_eq!(store.retained_hook_bytes(), retained - unit);
+    }
+    commit_store_cmd(&store, &complete);
+    assert!(store.hook_target_complete(&target));
+    let bytes = store.retained_hook_bytes();
+    drop(store);
+    let store = open(&dir);
+    commit_store_cmd(&store, &complete);
+    assert_eq!(store.retained_hook_bytes(), bytes);
+    assert_eq!(store.hook_dlq_count(), ids.len());
 }

@@ -105,8 +105,11 @@ export const deleteHook = (id: string, csrf: string, options?: RequestOptions) =
 export const testHook = (payload: { hook_id: string }, csrf: string, options?: RequestOptions) =>
   jsonPost<{ ok: boolean }>('/console/api/hooks/test', payload, csrf, options);
 
-export const getHookDlq = (options?: RequestOptions) =>
-  fetchJson<{ entries: HookDlqEntry[] }>('/console/api/hooks/dlq', options);
+export const getHookDlq = (options?: RequestOptions, cursor?: string) =>
+  fetchJson<{ entries: HookDlqEntry[]; next_cursor?: string | null }>(
+    '/console/api/hooks/dlq' + (cursor ? '?cursor=' + encodeURIComponent(cursor) : ''),
+    options,
+  );
 
 export const replayHookDlq = (id: string, csrf: string, options?: RequestOptions) =>
   jsonPost<unknown>(`/console/api/hooks/dlq/${encodeURIComponent(id)}/replay`, {}, csrf, options);

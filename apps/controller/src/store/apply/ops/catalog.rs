@@ -116,7 +116,8 @@ pub(super) fn apply_delete_hook(
 }
 
 // Replicated admission limit, independent of local memory and startup options.
-pub(in crate::store) const MAX_DLQ_BYTES: usize = 64 * 1024 * 1024;
+// Leave room in the default 64 MiB controller image for progress and recovery.
+const MAX_DLQ_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) fn apply_upsert_hook_dlq(
     ctx: crate::store::apply::ApplyContext<'_>,
@@ -131,7 +132,10 @@ pub(super) fn apply_upsert_hook_dlq(
         .get(key)?
         .map(|v| v.value().len() + key.len())
         .unwrap_or_default();
-    let total = ctx.dlq_bytes.get().checked_sub(previous)
+    let total = ctx
+        .dlq_bytes
+        .get()
+        .checked_sub(previous)
         .and_then(|n| n.checked_add(key.len() + bytes.len()))
         .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?;
     // Already over budget after upgrade? Permit draining or shrinking only.
@@ -147,7 +151,7 @@ pub(super) fn apply_upsert_hook_dlq(
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
-            dlq_changes: vec![(entry.entry_id.clone(), Some(entry.map_event(|_| ())))],
+            dlq_changes: vec![(entry.entry_id.clone(), Some(entry.map_event(Into::into)))],
             dlq_bytes: Some(total),
             ..OpsSnapshotDelta::default()
         },
@@ -170,8 +174,12 @@ pub(super) fn apply_remove_hook_dlq(
 ) -> ApplyResult {
     let mut tbl = tx.open_table(HOOK_DLQ_TABLE.def())?;
     if let Some(old) = tbl.remove(entry_id.as_bytes())? {
-        ctx.dlq_bytes.set(ctx.dlq_bytes.get().checked_sub(entry_id.len() + old.value().len())
-            .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?);
+        ctx.dlq_bytes.set(
+            ctx.dlq_bytes
+                .get()
+                .checked_sub(entry_id.len() + old.value().len())
+                .ok_or_else(|| model::Error::Corruption("invalid hook byte accounting".into()))?,
+        );
     }
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
