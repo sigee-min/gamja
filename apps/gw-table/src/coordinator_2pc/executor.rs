@@ -172,6 +172,19 @@ impl Tx2pcResolver for GatewayTx2pcResolver<'_> {
         Ok(out)
     }
 
+    fn delivery_port(
+        &self,
+        p: contracts::table::decision::Participant,
+        group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        let directory = self.executor.directory(p.table).ok()?;
+        let range = directory.partitions.iter().find(|r| r.id == p.partition)?;
+        if range.group_id != group {
+            return None;
+        }
+        self.executor.port_for_partition(p.table, p.partition).ok()
+    }
+
     fn refresh_directory(&self, table_id: TableId) {
         let _ = self.executor.refresh_directory(table_id);
     }

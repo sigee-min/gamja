@@ -93,6 +93,19 @@ impl Tx2pcResolver for PooledTableClient {
         Ok(out)
     }
 
+    fn delivery_port(
+        &self,
+        p: contracts::table::decision::Participant,
+        group: contracts::replication::ReplicaGroupId,
+    ) -> Option<Arc<dyn TablePort>> {
+        let directory = self.directory_for(p.table).ok()?;
+        let range = directory.partitions.iter().find(|r| r.id == p.partition)?;
+        if range.group_id != group {
+            return None;
+        }
+        Some(self.client_for_range(range).ok()?)
+    }
+
     fn refresh_directory(&self, table_id: TableId) {
         let _ = PooledTableClient::refresh_directory(self, table_id);
     }

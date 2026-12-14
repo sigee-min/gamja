@@ -346,6 +346,7 @@ fn open_table_services(
             .with_directory(Arc::clone(&directory_port))
             .with_split(routed.clone())
             .with_platform_ensure(Arc::clone(&ensure_port))
+            .with_gateway_decisions(routed.clone())
             .with_ddl(routed.clone());
     Ok(OpenedTableServices {
         table_router: routed,

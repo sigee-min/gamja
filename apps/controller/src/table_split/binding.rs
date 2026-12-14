@@ -38,6 +38,19 @@ fn current_authority(original: &ReplicaGroupRecord, current: &ReplicaGroupRecord
             || (current.term == original.term && current.leader_replica == original.leader_replica))
 }
 
+// A controller-created standalone target has no committed group until flip.
+// Enrolled single-member primaries already have a committed group and must
+// use the same term-fenced RPCs and recovery as larger quorum groups.
+pub(super) fn replicated(store: &ControllerStore, op: &TableSplitOp) -> Result<bool> {
+    if op.source_group.members.len() != 1 || op.target_group.members.len() != 1 {
+        return Ok(true);
+    }
+    let agent = store
+        .find_agent_by_replica_id(op.source_group.leader_replica)?
+        .ok_or(Error::NotFound)?;
+    Ok(!standalone(&op.source_group, &agent))
+}
+
 pub(crate) fn eligible(group: &ReplicaGroupRecord) -> bool {
     group.members.len() >= 2 && group.is_quorum_group()
 }
@@ -168,14 +181,19 @@ pub(super) fn client(
     if standalone(group, agent) {
         return Ok(client);
     }
-    if !eligible(group) || group.leader_replica != agent.replica_id {
+    if !group.is_quorum_group() || !registered(group, group.leader_replica, agent) {
         return Err(Error::conflict("invalid split primary"));
     }
     Ok(client.with_split_primary(group.group_id, group.leader_replica, group.term))
 }
 
 pub(super) fn probe(consensus: &ConsensusEngine, group: &ReplicaGroupRecord) -> Result<()> {
-    live(
+    let verify = if group.members.len() == 1 {
+        live_quorum
+    } else {
+        live
+    };
+    verify(
         group,
         |id| {
             consensus
@@ -183,7 +201,7 @@ pub(super) fn probe(consensus: &ConsensusEngine, group: &ReplicaGroupRecord) -> 
                 .find_agent_by_replica_id(id)?
                 .ok_or(Error::NotFound)
         },
-        |a| {
+        |a: &AgentRecord| {
             consensus
                 .peer_pool()
                 .agent_client(parse_agent_addr(&a.rpc_addr)?, SPLIT_RPC_TIMEOUT)?
@@ -315,7 +333,7 @@ pub(super) fn resolve<'a>(
     if !successor(&op.source_group, &source) {
         return Err(Error::conflict("split source membership or term changed").into());
     }
-    if op.target_group.members.len() == 1 && source.members.len() == 1 {
+    if !replicated(consensus.store(), op)? {
         return Ok(None);
     }
     let target = consensus

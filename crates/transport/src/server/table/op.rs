@@ -511,6 +511,17 @@ pub(super) fn exec_rpc_request(
             if allow_platform || !matches!(role, Some(PeerRole::GatewayTable | PeerRole::Agent)) {
                 return Err(Error::Unauthorized);
             }
+            // The gateway bootstrap group need not own the decision bucket.
+            // Only gateway requests may forward. Agent RPCs terminate locally.
+            if role == Some(PeerRole::GatewayTable)
+                && request.id().is_some_and(|id| id.authority.is_none())
+            {
+                let router = services
+                    .gateway_decisions
+                    .as_ref()
+                    .ok_or_else(|| Error::outcome_unknown("decision router unavailable"))?;
+                return encode_resp(&TableRpcResponse::Decision(router.decision(&request)?));
+            }
             let store = crate::table_2pc::decision::DecisionStore {
                 clock: &model::time::SystemClock,
                 table: services.table.as_ref(),
