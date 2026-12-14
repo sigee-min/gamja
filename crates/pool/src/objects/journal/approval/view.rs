@@ -98,6 +98,10 @@ impl View {
         self.slots.retire(checkpoint)
     }
 
+    pub(crate) fn has_pending(&self) -> Result<bool> {
+        self.slots.any(|_| true)
+    }
+
     pub(crate) fn has_pending_dataset(&self, dataset: DatasetId) -> Result<bool> {
         self.slots.any(|row| row.object.dataset_id == dataset)
     }

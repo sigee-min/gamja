@@ -147,7 +147,7 @@ impl ApprovalJournal {
         order: u64,
         project: &mut impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<u64> {
-        let mut positions = self.scan_lock()?;
+        let positions = self.scan_lock()?;
         self.healthy()?;
         let target = order.min(self.order.load(Ordering::Acquire));
         let before = self.projected.load(Ordering::Acquire);
@@ -155,7 +155,6 @@ impl ApprovalJournal {
             return Ok(before);
         }
         let visible = self.visible_sequences();
-        let mut advanced = visible;
         let mut projected = before;
         // A read cursor can also come from an archive or predecessor lookup. Only
         // skip the cut if it exactly represents both currently visible lane ends.
@@ -164,6 +163,10 @@ impl ApprovalJournal {
             .filter(|c| c.lanes.map(|lane| lane.sequence) == visible);
         let (mut streams, resumed) = self.streams_from(before, hint)?;
         let (start, term) = resumed.map_or((0, 0), |c| (c.order, c.term));
+        // Hold the scan lock until we have consumed the old visible prefix.
+        // The replication gate pins the suffix against truncation. An unprojected
+        // record cannot be retired, so a callback can safely settle predecessors.
+        let mut scan = Some(positions);
         let result = merge_from(
             &mut streams,
             LogReadLimit {
@@ -178,13 +181,17 @@ impl ApprovalJournal {
                 if record.sequence() <= visible[lane] {
                     return Ok(true);
                 }
+                drop(scan.take());
                 let order = decision.order;
                 if !decision.is_barrier() {
                     let origin = super::ProjectionOrigin::from_decision(&decision)?;
                     project(payload, record, decision)?;
                     self.index_origin(lane, record.sequence(), origin);
                 }
-                advanced[lane] = record.sequence();
+                // A later decision in this committed batch may depend on the
+                // preceding prefix being checkpointable (e.g. a branch cut).
+                self.projected.store(order, Ordering::Release);
+                self.visible[lane].store(record.sequence(), Ordering::SeqCst);
                 projected = order;
                 Ok(true)
             },
@@ -199,12 +206,9 @@ impl ApprovalJournal {
             )
         })?;
         if projected > before {
-            positions.remember(self.position(order, term, lanes));
+            self.scan_lock()?
+                .remember(self.position(order, term, lanes));
         }
-        for (lane, sequence) in advanced.into_iter().enumerate() {
-            self.visible[lane].store(sequence, Ordering::SeqCst);
-        }
-        self.projected.store(projected, Ordering::Release);
         Ok(projected)
     }
 

@@ -278,6 +278,15 @@ impl BranchStore {
         let mut ops = Vec::with_capacity(5);
         // Only a fresh cut of main describes main at the creation time.
         if parent_base_gen.is_none() && resolved_as_of_gen.is_none() {
+            // A replica's physical store generation may trail this fork. Replicate
+            // the lower bound with the pin so its first checkpoint cannot land
+            // at or below the cut. COW apply takes the max with its local frontier.
+            if dataset.is_some() && self.runtime.is_some() {
+                ops.push(OwnedKvOp::Put(
+                    keys::MAIN_LAST_GEN.to_vec(),
+                    base_generation.to_be_bytes().to_vec(),
+                ));
+            }
             ops.push(OwnedKvOp::Put(
                 keys::fork_timestamp_key(&branch_ref),
                 Vec::new(),

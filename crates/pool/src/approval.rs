@@ -145,7 +145,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 decision,
                 ProjectionOptions {
                     router: None,
-                    table_kv_observer: None,
+                    runtime: None,
                 },
             )
         })?;
@@ -167,7 +167,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     /// Project one committed decision, routing `GJS1` secondary-shard entries through `router`.
     pub(crate) fn project_with_router(
         &self,
-        pool: &Pool,
+        runtime: &Runtime,
         payload: Payload<'_>,
         record: &Record,
         decision: Decision<'_>,
@@ -175,13 +175,13 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
     ) -> Result<()> {
         project_decision(
             (&self.block, &self.files, &self.objects, &self.merges),
-            pool,
+            runtime.pool(),
             payload,
             record,
             decision,
             ProjectionOptions {
                 router,
-                table_kv_observer: Some(&self.table_kv_observer),
+                runtime: Some(runtime),
             },
         )
     }
@@ -273,7 +273,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
 
 struct ProjectionOptions<'a> {
     router: Option<&'a ShardProjectHook>,
-    table_kv_observer: Option<&'a table_kv::ProjectObserverSlot>,
+    runtime: Option<&'a Runtime>,
 }
 
 /// The single dispatch of a committed approval decision to the view that owns its kind.
@@ -357,7 +357,7 @@ fn project_decision(
             payload,
             record,
             decision,
-            options.table_kv_observer,
+            options.runtime,
             Some(pool),
         )
     } else {
