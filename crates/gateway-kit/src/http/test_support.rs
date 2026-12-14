@@ -320,3 +320,48 @@ pub fn attach_edge_request_id<B>(request: &mut Request<B>) -> String {
         .insert(contracts::headers::REQUEST_ID, id.parse().unwrap());
     id
 }
+
+/// Single-slot budgets make exhaustion deterministic without waiting for a clock tick.
+pub fn single_slot_planes() -> crate::PlaneIsolationLimitsWire {
+    let budget = Some(crate::PlaneBudgetLimitsWire {
+        max_concurrent: Some(1),
+        ..Default::default()
+    });
+    crate::PlaneIsolationLimitsWire {
+        preauth: budget,
+        control: budget,
+        data: budget,
+        concurrency_retry_after_secs: Some(3),
+    }
+}
+
+pub async fn assert_stream_metrics(addr: SocketAddr, plane: &crate::PlaneIsolation) {
+    use transport::http_client::{HttpClient, HttpRequest};
+    let res = HttpClient::new(Default::default())
+        .unwrap()
+        .send(HttpRequest::get(format!("http://{addr}/metrics")))
+        .await
+        .unwrap();
+    assert_eq!(res.status, StatusCode::OK);
+    let body = res.text().unwrap();
+    let snapshot = plane.snapshot();
+    for (name, s) in [
+        ("preauth", snapshot.preauth),
+        ("data", snapshot.data),
+        ("control", snapshot.control),
+    ] {
+        assert_eq!(s.inflight, 0);
+        assert!(
+            s.admitted_total > 0 && s.rejected_concurrency_total > 0,
+            "{name}: {s:?}"
+        );
+        let expected = format!(
+            r#"gamja_gateway_plane_admitted_total{{plane="{name}"}} {}"#,
+            s.admitted_total
+        );
+        assert!(
+            body.lines().any(|line| line == expected),
+            "{expected} missing: {body}"
+        );
+    }
+}

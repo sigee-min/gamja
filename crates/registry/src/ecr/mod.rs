@@ -112,8 +112,9 @@ pub(crate) async fn handle(
     action: &str,
     request: Request<Incoming>,
     peer: &ClientPeer,
+    permit: &contracts::stream_admission::Admission,
 ) -> Reply {
-    match dispatch(gateway, action, request, peer).await {
+    match dispatch(gateway, action, request, peer, permit).await {
         Ok(reply) => reply,
         Err(err) => err.response(),
     }
@@ -122,6 +123,7 @@ pub(crate) async fn handle(
 /// Per-request authorization scope: one `authorize_ecr` call per operation, then the wire
 /// context for the authorized registry account.
 struct EcrCall<'a> {
+    permit: &'a contracts::stream_admission::Admission,
     gateway: &'a Gateway,
     peer: &'a ClientPeer,
     headers: &'a http::HeaderMap,
@@ -154,6 +156,17 @@ impl EcrCall<'_> {
             }
             Err(_) => return Err(EcrError::access_denied("registry access denied")),
         };
+        self.permit
+            .handoff(matches!(
+                self.operation,
+                "CreateRepository"
+                    | "DescribeRepositories"
+                    | "DeleteRepository"
+                    | "ListImages"
+                    | "DescribeImages"
+                    | "BatchDeleteImage"
+            ))
+            .map_err(|_| EcrError::limit_exceeded("request capacity exceeded"))?;
         Ok(match self.gateway.state.config.ecr_hook.as_ref() {
             Some(hook) => hook.context(self.headers, &grant.account),
             None => Arc::new(DefaultEcrContext::from_headers(
@@ -181,6 +194,7 @@ async fn dispatch(
     action: &str,
     request: Request<Incoming>,
     peer: &ClientPeer,
+    permit: &contracts::stream_admission::Admission,
 ) -> Result<Reply, EcrError> {
     let (parts, body) = request.into_parts();
     let headers = parts.headers;
@@ -208,6 +222,7 @@ async fn dispatch(
     let _memory = gateway.json_memory_size(charge).await?;
     let bytes = crate::server::manifest_bytes(body, max_bytes).await?;
     let call = EcrCall {
+        permit,
         gateway,
         peer,
         headers: &headers,
@@ -325,6 +340,9 @@ async fn dispatch(
             let authorization_data = hook
                 .get_authorization_token(peer, &headers, &bytes, req.registry_ids.as_deref())
                 .await?;
+            permit
+                .handoff(true)
+                .map_err(|_| EcrError::limit_exceeded("request capacity exceeded"))?;
             json_reply(&GetAuthorizationTokenResp { authorization_data })
         }
         other => Err(EcrError::unsupported_operation(format!(

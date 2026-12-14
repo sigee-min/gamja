@@ -193,7 +193,7 @@ impl EcrAuth {
         &self,
         headers: &HeaderMap,
         body: &[u8],
-        is_write: bool,
+        operation: &str,
     ) -> std::result::Result<VerifiedSigV4Session, GatewaySigV4Error> {
         let request = auth::sigv4::SigV4Request {
             method: "POST",
@@ -203,10 +203,13 @@ impl EcrAuth {
             body,
         };
         self.sigv4
-            .verify_session_at(
+            .verify_session_at_with_freshness(
                 request,
-                QuarantineMode::WriteOrConfiguredReads { is_write },
+                QuarantineMode::WriteOrConfiguredReads {
+                    is_write: is_write_operation(operation),
+                },
                 now_secs(),
+                crate::plane::freshness(is_write_operation(operation) && operation != "PutImage"),
             )
             .await
     }
@@ -254,8 +257,10 @@ impl EcrAuth {
     ) -> Result<Option<EcrGrant>> {
         let transport = self.front_door.transport(peer, headers)?;
         let action = ecr_iam_action(request.operation).ok_or(Error::Unauthorized)?;
-        let is_write = is_write_operation(request.operation);
-        let verified = match self.verify_signed(headers, request.body, is_write).await {
+        let verified = match self
+            .verify_signed(headers, request.body, request.operation)
+            .await
+        {
             Ok(verified) => verified,
             Err(err) => return unauthenticated(err),
         };
@@ -285,7 +290,7 @@ impl EcrAuth {
     pub(crate) async fn verify_login(
         &self,
         token: &str,
-        is_write: bool,
+        action: registry::Action,
     ) -> Result<Option<VerifiedSigV4Session>> {
         let Some((claims, body, mac)) = open_token(token) else {
             return Ok(None);
@@ -301,10 +306,18 @@ impl EcrAuth {
                 credential.session_token.as_deref(),
             ) && claims.expires_at > now
         };
-        let mode = QuarantineMode::WriteOrConfiguredReads { is_write };
+        let mode = QuarantineMode::WriteOrConfiguredReads {
+            is_write: matches!(action, registry::Action::Delete | registry::Action::Push),
+        };
         match self
             .sigv4
-            .resume_session_at(&claims.access_key, binding, mode, now)
+            .resume_session_at(
+                &claims.access_key,
+                binding,
+                mode,
+                now,
+                crate::plane::freshness(matches!(action, registry::Action::Delete)),
+            )
             .await
         {
             Ok(verified) => Ok(Some(verified)),
@@ -323,7 +336,7 @@ impl EcrAuth {
             .transport(peer, headers)
             .map_err(|_| EcrError::access_denied("registry access denied"))?;
         let verified = self
-            .verify_signed(headers, body, false)
+            .verify_signed(headers, body, "GetAuthorizationToken")
             .await
             .map_err(ecr_error)?;
         self.allow(

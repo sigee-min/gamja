@@ -28,6 +28,7 @@ const COMPONENT: &str = "gamja-gw-registry";
 /// Running stateless `gamja-gw-registry` server handle.
 pub struct RegistryGatewayNode {
     registry_addr: SocketAddr,
+    plane: Arc<gateway_kit::PlaneIsolation>,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
@@ -82,6 +83,12 @@ impl RegistryGatewayNode {
         let authorizer: Arc<dyn registry::Authorizer> = custom_authorizer.unwrap_or(identity);
 
         let mut reg_cfg = config.build_registry_config();
+        let plane = gateway_kit::PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.limits.stream.max_active_requests),
+        )?;
+        reg_cfg.plane = Some(Arc::new(gateway_kit::streaming::Adapter(plane.clone())));
         reg_cfg.ecr_hook = Some(ecr_hook);
         let persistent_state = registry::PersistentState::new(objects, tables);
         let gateway =
@@ -113,11 +120,14 @@ impl RegistryGatewayNode {
             res
         });
 
-        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        let metrics_plane = plane.clone();
+        let (ready, metrics, metrics_addr) =
+            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
         ready.store(true, Ordering::Release);
 
         Ok(Self {
             registry_addr,
+            plane,
             metrics_addr,
             drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
@@ -134,6 +144,10 @@ impl RegistryGatewayNode {
 
     pub fn registry_addr(&self) -> SocketAddr {
         self.registry_addr
+    }
+
+    pub fn plane(&self) -> &Arc<gateway_kit::PlaneIsolation> {
+        &self.plane
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
@@ -173,6 +187,7 @@ impl RegistryGatewayNode {
     pub async fn shutdown(mut self) -> Result<()> {
         let gw = self.gateway.take();
         let auth = self.authority.take();
+        let plane = self.plane;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -185,6 +200,7 @@ impl RegistryGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 let mut err = None;
                 if let Some(gw) = gw {
                     capture_error(&mut err, gw.quiesce(remaining_drain(deadline)).await);

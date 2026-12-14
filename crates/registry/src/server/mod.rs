@@ -30,7 +30,7 @@ pub(crate) struct State {
     pub config: Config,
     pub auth: Option<Arc<dyn Authorizer>>,
     pub workers: Arc<Semaphore>,
-    pub requests: Arc<Semaphore>,
+    pub embedded_requests: Option<Arc<Semaphore>>,
     pub memory: Arc<Semaphore>,
     /// Local in-flight bytes currently being received on this replica before durable commit.
     inflight_bytes: AtomicU64,
@@ -125,7 +125,10 @@ pub(crate) fn init_state(
     };
     Ok(Arc::new(State {
         workers: Arc::new(Semaphore::new(config.storage_workers)),
-        requests: Arc::new(Semaphore::new(config.max_active_requests)),
+        embedded_requests: config
+            .plane
+            .is_none()
+            .then(|| Arc::new(Semaphore::new(config.max_active_requests))),
         memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
         objects,
         tables,
@@ -359,7 +362,10 @@ mod tests {
         let tables = RegistryTables::ensure(client).unwrap();
         State {
             workers: Arc::new(Semaphore::new(config.storage_workers)),
-            requests: Arc::new(Semaphore::new(config.max_active_requests)),
+            embedded_requests: config
+                .plane
+                .is_none()
+                .then(|| Arc::new(Semaphore::new(config.max_active_requests))),
             memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
             objects: Arc::new(NoopObjects),
             tables,

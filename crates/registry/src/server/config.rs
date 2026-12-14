@@ -18,6 +18,7 @@ impl PersistentState {
 }
 
 pub struct Config {
+    pub plane: Option<Arc<dyn crate::PlaneAdmissionHook>>,
     pub dataset: DatasetId,
     pub public_origin: Option<String>,
     pub max_connections: usize,
@@ -41,6 +42,7 @@ impl Config {
     /// Construct a stateless OCI registry configuration (zero local-disk spooling or locks).
     pub fn stateless(dataset: DatasetId) -> Self {
         Self {
+            plane: None,
             dataset,
             public_origin: None,
             max_connections: 16,

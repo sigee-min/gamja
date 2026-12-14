@@ -18,6 +18,7 @@ pub use authentication::provider::{
     SigningCredential,
 };
 pub use auto_index::{AUTO_INDEX_QUERY_KEY, BucketAutoIndexPort};
+pub use contracts::stream_admission::{PlaneAdmissionHook, PlaneThrottleError};
 pub use kms::{GeneratedDataKey, SseKmsPort};
 pub use server::{
     Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision, MiddlewareError,

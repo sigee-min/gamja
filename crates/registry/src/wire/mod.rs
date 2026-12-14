@@ -343,6 +343,20 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
     response
 }
 
+pub(crate) fn throttled(ecr: bool, retry: u64) -> Reply {
+    let message = "request capacity exceeded";
+    let mut reply = if ecr {
+        crate::ecr::errors::EcrError::limit_exceeded(message).response()
+    } else {
+        Error::new(429, "TOOMANYREQUESTS", message).response()
+    };
+    *reply.status_mut() = http::StatusCode::TOO_MANY_REQUESTS;
+    reply
+        .headers_mut()
+        .insert(http::header::RETRY_AFTER, retry.into());
+    reply
+}
+
 /// Bound `response` by the per-request `deadline` with the shared
 /// [`gateway_kit::http::DeadlineBody`] watchdog: the admission `permit` and the body producer
 /// (blob reader) are released when the body ends, fails, is reset, or the deadline passes,
@@ -350,24 +364,56 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
 pub(crate) fn with_deadline(
     response: Reply,
     deadline: tokio::time::Instant,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    permit: contracts::stream_admission::Admission,
 ) -> Reply {
-    let lease = gateway_kit::http::PermitLease::new(Some(permit));
+    let response = hold(response, permit);
+    let lease = gateway_kit::http::PermitLease::new(None);
     response.map(|body| gateway_kit::http::DeadlineBody::new(body, deadline, lease).boxed_unsync())
 }
 
-/// A bounded, gateway-generated error (admission or handler deadline): `permit` is released
-/// now and the payload gets its own write budget instead of the expired request deadline.
-pub(crate) fn generated(
-    response: Reply,
-    permit: Option<tokio::sync::OwnedSemaphorePermit>,
-) -> Reply {
-    let lease = gateway_kit::http::PermitLease::new(permit);
+/// A generated timeout gets its own write budget.
+pub(crate) fn generated(response: Reply) -> Reply {
+    let lease = gateway_kit::http::PermitLease::new(None);
     response.map(|body| gateway_kit::http::DeadlineBody::generated(body, lease).boxed_unsync())
 }
 
 #[cfg(test)]
 mod error_tests {
+    #[tokio::test]
+    async fn streaming_plane_release_on_eof_and_cancel() {
+        use http_body_util::BodyExt;
+        for eof in [true, false] {
+            let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let lease = contracts::stream_admission::Admission::embedded(Box::new(
+                slots.clone().try_acquire_owned().unwrap(),
+            ));
+            let response = super::with_deadline(
+                super::reply(200, b"done".to_vec(), "application/octet-stream"),
+                tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+                lease,
+            );
+            assert_eq!(slots.available_permits(), 0);
+            if eof {
+                let mut body = response.into_body();
+                assert_eq!(
+                    body.frame()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .unwrap()
+                        .as_ref(),
+                    b"done"
+                );
+                assert!(body.frame().await.is_none());
+                assert_eq!(slots.available_permits(), 1);
+            } else {
+                drop(response);
+            }
+            assert_eq!(slots.available_permits(), 1);
+        }
+    }
+
     use super::Error;
     use model::ErrorKind;
 

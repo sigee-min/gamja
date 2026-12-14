@@ -8,6 +8,7 @@
 
 pub mod config;
 mod gateway;
+mod plane;
 mod role_auth;
 mod storage;
 

@@ -184,7 +184,7 @@ impl AutoRagRpcHandler for MemAutoRag {
     }
 }
 
-struct MemCatalog(Mutex<Vec<Container>>);
+struct MemCatalog(Mutex<Vec<Container>>, std::sync::atomic::AtomicUsize);
 
 impl MemCatalog {
     fn buckets(names: &[&str]) -> Arc<Self> {
@@ -202,12 +202,13 @@ impl MemCatalog {
                 creation_token: Some(contracts::containers::bucket_creation_token(n, 1, 1)),
             })
             .collect();
-        Arc::new(Self(Mutex::new(list)))
+        Arc::new(Self(Mutex::new(list), Default::default()))
     }
 }
 
 impl Directory for MemCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(self
             .0
             .lock()
@@ -943,5 +944,94 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         assert_eq!(h.boundary.committed.load(SeqCst), 3);
     }
     assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
+    h.shutdown().await
+}
+
+#[tokio::test]
+async fn streaming_plane_isolation() -> Result<()> {
+    use gateway_kit::{
+        PlaneClass,
+        http::test_support::{assert_stream_metrics, single_slot_planes},
+    };
+    use std::sync::atomic::Ordering;
+    let h = Harness::start(&["demo"], Duration::ZERO, |cfg| {
+        cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        cfg.base.plane_isolation = Some(single_slot_planes());
+    })
+    .await?;
+    let plane = h.gw.plane();
+    let pre = plane.try_acquire_preauth().unwrap();
+    let reads = h.catalog.1.load(Ordering::Relaxed);
+    let denied = h.call("GET", "/demo/a", "", b"", &[]).await;
+    assert_eq!(denied.status, 503);
+    assert_eq!(denied.headers["retry-after"], "3");
+    assert_eq!(
+        xml_tag(&String::from_utf8_lossy(&denied.body), "Code"),
+        "SlowDown"
+    );
+    assert_eq!(plane.snapshot().control.admitted_total, 0);
+    drop(pre);
+    let dp = plane.try_acquire_post_auth(PlaneClass::Data).unwrap();
+    assert_eq!(h.put_status("/demo/a", b"x").await, 503);
+    let anon = h
+        .client
+        .send(transport::http_client::HttpRequest::head(format!(
+            "https://{}/demo",
+            h.gw.s3_addr()
+        )))
+        .await
+        .unwrap();
+    assert_eq!(anon.status, 503);
+    assert_eq!(plane.snapshot().control.admitted_total, 0);
+    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    assert_eq!(h.call("HEAD", "/demo", "", b"", &[]).await.status, 200);
+    drop(dp);
+    let cp = plane.try_acquire_post_auth(PlaneClass::Control).unwrap();
+    let reads = h.catalog.1.load(Ordering::Relaxed);
+    assert_eq!(h.del_status("/demo").await, 503);
+    assert_eq!(h.catalog.1.load(Ordering::Relaxed), reads);
+    h.put_ok("/demo/a", b"x").await;
+    drop(cp);
+    let (ak, sk) = create_test_sa(
+        &h.seed_auth,
+        "denied",
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#,
+    )
+    .await;
+    let deny = send_signed(
+        &h.client,
+        "GET",
+        h.gw.s3_addr(),
+        "/absent/object",
+        "",
+        b"",
+        &[],
+        (&ak, &sk, None),
+    )
+    .await;
+    assert_eq!(deny.status, 403);
+    assert_eq!(plane.snapshot().data.inflight, 0);
+    assert_eq!(
+        h.call("GET", "/demo/a", "", b"", &[]).await.body.as_ref(),
+        b"x"
+    );
+    let before = plane.snapshot().control.admitted_total;
+    h.set_quarantine(&contracts::security_shield::QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: h.principal.clone(),
+            reason: "blocked".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-live".into(),
+        quarantined_at_ms: model::time::now_ms(),
+        quarantined_by: "controller".into(),
+    })?;
+    assert_eq!(h.del_status("/demo").await, 403);
+    assert_eq!(
+        h.call("PUT", "/demo", "policy", b"{}", &[]).await.status,
+        403
+    );
+    assert_eq!(plane.snapshot().control.admitted_total, before);
+    assert_stream_metrics(h.gw.metrics_addr().unwrap(), plane).await;
     h.shutdown().await
 }

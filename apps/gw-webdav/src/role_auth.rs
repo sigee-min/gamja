@@ -25,13 +25,15 @@ pub(crate) struct WebdavRoleGateway {
     origin_guard: CsrfOriginGuard,
     allow_insecure_loopback: bool,
     sync_tracker: Arc<SecuritySyncTracker>,
-    requests: Arc<Semaphore>,
+    pub(crate) plane: Arc<gateway_kit::PlaneIsolation>,
+    transport_leases: Arc<Semaphore>,
 }
 
 impl WebdavRoleGateway {
     pub(crate) fn new(
         authority: Arc<auth::Authority>,
         dav: Arc<dyn DavService>,
+        plane: Arc<gateway_kit::PlaneIsolation>,
         config: &WebdavGatewayConfig,
         sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Result<Self> {
@@ -47,7 +49,9 @@ impl WebdavRoleGateway {
             origin_guard,
             allow_insecure_loopback: config.allow_insecure_loopback,
             sync_tracker,
-            requests: Arc::new(Semaphore::new(32)),
+            plane,
+            // DavContext requires a transport lease. Only plane admission limits concurrency.
+            transport_leases: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
         })
     }
 
@@ -68,8 +72,9 @@ impl WebdavRoleGateway {
         &self,
         request: Request<Incoming>,
         transport: FrontDoorTransport,
+        pre: gateway_kit::PreAuthPermit,
     ) -> DavReply {
-        match self.handle_role_dav_inner(request, transport).await {
+        match self.handle_role_dav_inner(request, transport, pre).await {
             Ok(resp) => resp,
             Err(err) => {
                 let sync_stale = matches!(err, Error::Unauthorized)
@@ -83,12 +88,8 @@ impl WebdavRoleGateway {
         &self,
         request: Request<Incoming>,
         transport: FrontDoorTransport,
+        pre: gateway_kit::PreAuthPermit,
     ) -> Result<DavReply> {
-        let permit = self
-            .requests
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Error::ResourceExhausted("WebDAV request limit reached".into()))?;
         let transport = transport.require_https_or_loopback(self.allow_insecure_loopback)?;
         if self.sync_tracker.is_stale_configured(now_ms()) {
             return Err(Error::Unauthorized);
@@ -105,29 +106,48 @@ impl WebdavRoleGateway {
             .await?
             .ok_or(Error::Unauthorized)?;
 
+        let class = crate::plane::class(request.method().as_str());
+        let freshness = if class == gateway_kit::PlaneClass::Control && is_write {
+            gateway_kit::streaming::verify_role(self.roles.authority(), &session).await?;
+            auth::VerificationFreshness::LiveControlPlane
+        } else {
+            auth::VerificationFreshness::CachedDataPlane
+        };
+        let permit = match pre.handoff(class) {
+            Ok(permit) => permit,
+            Err(err) => return Ok(crate::plane::throttle(err.retry_after_secs)),
+        };
         let owner = session.principal_id.clone();
         let permissions = Arc::new(RoleWebdavPermissions {
+            freshness,
             authority: Arc::clone(self.roles.authority()),
             session,
             source_ip: transport.source_ip,
             secure_transport: transport.secure_transport,
         });
         let origin = self.origin_guard.public_origin().to_owned();
-        self.dav
+        let reply = self
+            .dav
             .handle(
                 request,
                 DavContext {
                     owner,
                     origin,
                     permissions,
-                    admission: permit,
+                    admission: self
+                        .transport_leases
+                        .clone()
+                        .try_acquire_owned()
+                        .map_err(|_| Error::ResourceExhausted("DAV transport closed".into()))?,
                 },
             )
-            .await
+            .await;
+        crate::plane::stream(reply, permit)
     }
 }
 
 struct RoleWebdavPermissions {
+    freshness: auth::VerificationFreshness,
     authority: Arc<auth::Authority>,
     session: Arc<CachedRoleSession>,
     source_ip: Option<IpAddr>,
@@ -143,7 +163,7 @@ impl Permissions for RoleWebdavPermissions {
         req.secure_transport = self.secure_transport;
         self.authority
             .authorizer()
-            .authorize(&self.session.principal, &req)
+            .authorize_with_freshness(&self.session.principal, &req, self.freshness)
             .is_ok_and(|d| d.is_allow())
     }
 
@@ -161,12 +181,12 @@ impl Permissions for RoleWebdavPermissions {
             r2.secure_transport = self.secure_transport;
             self.authority
                 .authorizer()
-                .authorize(&self.session.principal, &r1)
+                .authorize_with_freshness(&self.session.principal, &r1, self.freshness)
                 .is_ok_and(|d| d.is_allow())
                 && self
                     .authority
                     .authorizer()
-                    .authorize(&self.session.principal, &r2)
+                    .authorize_with_freshness(&self.session.principal, &r2, self.freshness)
                     .is_ok_and(|d| d.is_allow())
         })
     }

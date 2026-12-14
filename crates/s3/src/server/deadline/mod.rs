@@ -15,7 +15,7 @@ pub(super) type ResponseBody = DeadlineBody<Body>;
 
 pub(super) struct Token {
     pub(super) at: Instant,
-    permit: Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
+    permit: Mutex<Option<Box<dyn Send + Sync>>>,
     io: Mutex<Option<Arc<super::request::RequestIo>>>,
     trace: Option<Arc<Trace>>,
 }
@@ -49,10 +49,10 @@ impl Token {
     pub(super) fn respond(
         self: Arc<Self>,
         mut response: http::Response<Body>,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: impl Send + Sync + 'static,
     ) -> http::Response<ResponseBody> {
         self.mark_reply(&mut response);
-        *self.permit.lock() = Some(permit);
+        *self.permit.lock() = Some(Box::new(permit));
         let at = self.at;
         response.map(|body| DeadlineBody::new(body, at, self))
     }
@@ -83,6 +83,39 @@ impl DeadlineLease for Token {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn streaming_plane_release_on_eof_and_cancel() {
+        for eof in [true, false] {
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let lease = contracts::stream_admission::Admission::embedded(Box::new(
+                slots.clone().try_acquire_owned().unwrap(),
+            ));
+            let response = Token::begin(Duration::from_secs(5), None).respond(
+                http::Response::new(Body::from("done".to_owned())),
+                Arc::new(lease),
+            );
+            assert_eq!(slots.available_permits(), 0);
+            if eof {
+                let mut body = response.into_body();
+                assert_eq!(
+                    body.frame()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .into_data()
+                        .unwrap()
+                        .as_ref(),
+                    b"done"
+                );
+                assert!(body.frame().await.is_none());
+                assert_eq!(slots.available_permits(), 1);
+            } else {
+                drop(response);
+            }
+            assert_eq!(slots.available_permits(), 1);
+        }
+    }
 
     #[tokio::test]
     async fn token_releases_permit_on_end_and_generated_errors_outlive_the_deadline() {

@@ -38,6 +38,8 @@ pub struct WebdavGatewayConfig {
     pub bind: SocketAddr,
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_isolation: Option<gateway_kit::PlaneIsolationLimitsWire>,
     #[serde(default = "default_public_origin")]
     pub public_origin: String,
     #[serde(default)]
@@ -77,6 +79,7 @@ impl Default for WebdavGatewayConfig {
         let origin = OriginSecurity::default();
         Self {
             bind: base.bind,
+            plane_isolation: base.plane_isolation,
             metrics_bind: base.metrics_bind,
             public_origin: origin.public_origin,
             allow_insecure_loopback: origin.allow_insecure_loopback,
@@ -106,7 +109,7 @@ impl WebdavGatewayConfig {
             drain_timeout_seconds: self.drain_timeout_seconds,
             agent_wait_seconds: self.agent_wait_seconds,
             bootstrap: self.bootstrap.as_ref(),
-            plane_isolation: None,
+            plane_isolation: self.plane_isolation,
         }
     }
 
@@ -137,7 +140,7 @@ impl WebdavGatewayConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
-            plane_isolation: None,
+            plane_isolation: Some(&mut self.plane_isolation),
         }
     }
 

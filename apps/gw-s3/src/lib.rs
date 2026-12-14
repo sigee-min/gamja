@@ -10,6 +10,7 @@ pub mod function_trigger;
 mod gateway;
 pub mod kms;
 mod notification;
+mod plane;
 mod shield_auth;
 mod stack;
 

@@ -19,6 +19,7 @@ pub struct PersistentState {
 
 #[derive(Clone)]
 pub struct S3SecurityConfig {
+    pub plane: Option<Arc<dyn crate::PlaneAdmissionHook>>,
     pub bucket_directory: Arc<dyn contracts::containers::Directory>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub authorizer: Option<gateway_kit::security::GatewayAuthorizer>,
@@ -33,6 +34,7 @@ pub struct S3SecurityConfig {
 impl S3SecurityConfig {
     pub fn new(bucket_directory: Arc<dyn contracts::containers::Directory>) -> Self {
         Self {
+            plane: None,
             bucket_directory,
             credential_provider: None,
             authorizer: None,

@@ -59,9 +59,11 @@ pub(super) async fn route(
     gateway: &Gateway,
     request: Request<Incoming>,
     peer: &ClientPeer,
+    ecr: Option<&str>,
+    permit: &contracts::stream_admission::Admission,
 ) -> Result<Reply> {
-    if let Some(action) = crate::ecr::extract_target_action(&request) {
-        return Ok(crate::ecr::handle(gateway, &action, request, peer).await);
+    if let Some(action) = ecr {
+        return Ok(crate::ecr::handle(gateway, action, request, peer, permit).await);
     }
     let route = parse(request.uri().path())?;
     let fields = query(request.uri().query())?;
@@ -109,6 +111,11 @@ pub(super) async fn route(
             ));
         }
     };
+    let control = matches!(
+        route,
+        Route::Ping | Route::Catalog | Route::Tags(_) | Route::Referrers(..)
+    ) || matches!(action, Action::Delete);
+    permit.handoff(control).map_err(|_| Error::busy())?;
     match route {
         Route::Ping if matches!(method, http::Method::GET | http::Method::HEAD) => {
             Ok(wire::reply(200, b"{}".to_vec(), "application/json"))

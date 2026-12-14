@@ -84,6 +84,7 @@ mod shared_ids;
 pub mod shield;
 #[cfg(feature = "object")]
 mod sql_value;
+pub mod stream_admission;
 #[cfg(feature = "object")]
 pub mod upload;
 #[cfg(feature = "control")]

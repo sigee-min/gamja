@@ -131,8 +131,7 @@ impl IdentityAuthorizer {
         action: Action,
         transport: FrontDoorTransport,
     ) -> Result<Option<String>> {
-        let is_write = matches!(action, Action::Push | Action::Delete);
-        let Some(verified) = self.ecr.verify_login(token, is_write).await? else {
+        let Some(verified) = self.ecr.verify_login(token, action).await? else {
             return Ok(None);
         };
         let resource = registry_arn(&self.region, verified.namespace(), repository);
@@ -171,6 +170,10 @@ impl Authorizer for IdentityAuthorizer {
         let Some(session) = self.roles.authenticate(headers, is_write).await? else {
             return Ok(None);
         };
+        let sensitive = matches!(action, Action::Delete);
+        if sensitive {
+            gateway_kit::streaming::verify_role(self.roles.authority(), &session).await?;
+        }
         let resource = registry_arn(&self.region, session.principal.namespace(), repository);
         let action_name = oci_actions(action).0;
         let principal = session.principal.clone();
@@ -184,7 +187,11 @@ impl Authorizer for IdentityAuthorizer {
                 let mut req = auth::authz::AuthzRequest::new(action_name, &resource);
                 req.source_ip = source_ip;
                 req.secure_transport = secure_transport;
-                authorizer.authorize(&principal, &req)
+                authorizer.authorize_with_freshness(
+                    &principal,
+                    &req,
+                    crate::plane::freshness(sensitive),
+                )
             })
             .await?;
         if decision.is_allow() {

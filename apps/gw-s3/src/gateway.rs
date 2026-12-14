@@ -26,6 +26,7 @@ use transport::{BootstrapHandle, MetricsServerHandle};
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
     s3_addr: SocketAddr,
+    plane: Arc<gateway_kit::PlaneIsolation>,
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
@@ -269,6 +270,12 @@ impl S3GatewayNode {
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
         }
 
+        let plane = gateway_kit::PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.limits.stream.max_active_requests),
+        )?;
+        s3_cfg.security.plane = Some(Arc::new(gateway_kit::streaming::Adapter(plane.clone())));
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
         let s3_addr = listener.local_addr()?;
@@ -289,11 +296,14 @@ impl S3GatewayNode {
         let task =
             spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
 
-        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        let metrics_plane = plane.clone();
+        let (ready, metrics, metrics_addr) =
+            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
         ready.store(true, Ordering::Release);
 
         Ok(Self {
             s3_addr,
+            plane,
             metrics_addr,
             drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
@@ -312,6 +322,10 @@ impl S3GatewayNode {
 
     pub fn s3_addr(&self) -> SocketAddr {
         self.s3_addr
+    }
+
+    pub fn plane(&self) -> &Arc<gateway_kit::PlaneIsolation> {
+        &self.plane
     }
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
@@ -363,6 +377,7 @@ impl S3GatewayNode {
     pub async fn shutdown(mut self) -> Result<()> {
         let gw = self.gateway.take();
         let auth = self.authority;
+        let plane = self.plane;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -375,6 +390,7 @@ impl S3GatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 let mut err = None;
                 if let Some(gw) = gw {
                     capture_error(&mut err, gw.quiesce(remaining_drain(deadline)).await);

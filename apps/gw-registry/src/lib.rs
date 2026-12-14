@@ -10,6 +10,7 @@ pub mod config;
 mod ecr_auth;
 mod gateway;
 mod identity;
+mod plane;
 
 pub use config::RegistryGatewayConfig;
 pub use gateway::RegistryGatewayNode;

@@ -40,16 +40,25 @@ impl GatewayCredentialProvider {
             !is_read_only_s3_action(action),
         )
     }
-}
-
-#[async_trait::async_trait]
-impl s3::CredentialProvider for GatewayCredentialProvider {
-    async fn request_credential(&self, access: &str) -> Result<Option<s3::RequestCredential>> {
+    async fn credential(
+        &self,
+        access: &str,
+        freshness: auth::VerificationFreshness,
+    ) -> Result<Option<s3::RequestCredential>> {
         let mut session = self
             .authority
-            .signing_session(access)
+            .signing_session_with_freshness(access, freshness)
             .await?
             .ok_or(Error::NotFound)?;
+        if freshness == auth::VerificationFreshness::LiveControlPlane
+            && (self.sync_tracker.is_stale_configured(now_ms())
+                || self
+                    .authority
+                    .check_session_quarantine_live(access, &session, model::time::now_secs())
+                    .await?)
+        {
+            return Err(Error::Unauthorized);
+        }
         let principal = std::mem::take(&mut session.credential.principal);
         let secret_key = std::mem::take(&mut session.credential.secret_key);
         let session_token = session.credential.session_token.take();
@@ -89,6 +98,7 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                         session.inline_policy_json(),
                         session.session_policy_json(),
                         true,
+                        freshness,
                     )
                 } else {
                     session
@@ -97,6 +107,27 @@ impl s3::CredentialProvider for GatewayCredentialProvider {
                 }
             }),
         }))
+    }
+}
+
+#[async_trait::async_trait]
+impl s3::CredentialProvider for GatewayCredentialProvider {
+    async fn request_credential(&self, access: &str) -> Result<Option<s3::RequestCredential>> {
+        self.credential(access, auth::VerificationFreshness::CachedDataPlane)
+            .await
+    }
+
+    async fn refresh_mutation(
+        &self,
+        access: &str,
+        signed: &s3::SigningCredential,
+    ) -> Result<Option<s3::RequestCredential>> {
+        let live = self
+            .credential(access, auth::VerificationFreshness::LiveControlPlane)
+            .await?
+            .ok_or(Error::Unauthorized)?;
+        crate::plane::check_binding(signed, &live.credential)?;
+        Ok(Some(live))
     }
 
     async fn lookup(&self, access: &str) -> Result<Option<s3::SigningCredential>> {
@@ -188,6 +219,7 @@ impl GatewayCredentialProvider {
                     session.inline_policy_json(),
                     session.session_policy_json(),
                     capture_owner,
+                    auth::VerificationFreshness::CachedDataPlane,
                 )
             })
         } else {
@@ -205,6 +237,7 @@ fn eval_authorizer_with_policies(
     inline_policy_json: Option<&str>,
     session_policy_json: Option<&str>,
     capture_owner: bool,
+    freshness: auth::VerificationFreshness,
 ) -> Result<s3::RequestAuthorization> {
     ctx.with_authz_request(session_policy_json, |req| {
         let req = match inline_policy_json {
@@ -219,7 +252,7 @@ fn eval_authorizer_with_policies(
             })
         } else {
             authorizer
-                .authorize(principal, &req)
+                .authorize_with_freshness(principal, &req, freshness)
                 .map(|decision| decision.is_allow().into())
         }
     })
