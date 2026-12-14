@@ -119,14 +119,72 @@ async fn send(svc: &IdVaultService, request: http::Request<Bytes>, expected: Sta
     bytes
 }
 
-#[test]
-fn exact_skew_boundaries() {
-    let key = Key(Credentials {
+fn example_key() -> Key {
+    Key(Credentials {
         access_key_id: "AKIDEXAMPLE".into(),
         secret_access_key: contracts::SecretString::new("secret"),
         session_token: None,
         expires_at: None,
+    })
+}
+
+#[tokio::test]
+async fn lost_exchange_rechecks_the_lease_but_never_replays_release() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client = example_key().client(&endpoint);
+    let lease = stack_rpc::Lease {
+        token: "token".into(),
+        holder: "owner".into(),
+        expires_at_ms: 123,
+    };
+    let server = tokio::spawn(async move {
+        // Lose the response after receiving the complete POST. A fresh check
+        // must honor the current fence even if the original check succeeded.
+        for attempt in 0..3 {
+            let (socket, _) = streaming::net::accept_resilient(&listener).await;
+            let service = hyper::service::service_fn(
+                move |req: http::Request<hyper::body::Incoming>| async move {
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let call: Call<Registry> = stack_rpc::decode(&body).unwrap();
+                    if attempt == 0 {
+                        assert!(matches!(call.op, Operation::ReleaseLease { .. }));
+                    } else {
+                        assert!(matches!(call.op, Operation::CheckLease { .. }));
+                    }
+                    if attempt < 2 {
+                        return Err(std::io::Error::other("drop response"));
+                    }
+                    Ok(response(Err(StateError::LeaseLost {
+                        holder: "owner".into(),
+                    }))
+                    .unwrap())
+                },
+            );
+            let result = transport::http_server::hardened_http1_builder()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(socket), service)
+                .await;
+            assert_eq!(result.is_err(), attempt < 2);
+        }
     });
+    let t = target("secure");
+    assert!(matches!(
+        client.release_lease(&t, &lease).await,
+        Err(StateError::Storage(_))
+    ));
+    assert_eq!(
+        client.check_lease(&t, &lease).await,
+        Err(StateError::LeaseLost {
+            holder: lease.holder
+        })
+    );
+    server.await.unwrap();
+}
+
+#[test]
+fn exact_skew_boundaries() {
+    let key = example_key();
     let now = 1_800_000_000;
     let service = ServiceId::Stack.sigv4_name();
     let request = key.signed(&acquire(false), service, now);
