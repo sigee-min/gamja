@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
-//! Small generation windows use a bounded probe. Cold continuations
-//! seek the durable, escaped user-key index without rebuilding a sorted run.
+//! Small generation windows use a bounded probe. Spill larger windows and
+//! cold continuations in user-key order from the same generation index.
+mod ordered;
 use super::diff_scan::ScanCtx;
 use contracts::branch::BranchRef;
 use model::{Result, cache::ShardedTtlClockCache};
@@ -76,10 +77,9 @@ enum Run {
         position: usize,
     },
     Ordered {
-        prefix: Vec<u8>,
-        after: Option<Vec<u8>>,
+        run: Arc<parking_lot::Mutex<ordered::Run>>,
+        position: u64,
         head: Option<Vec<u8>>,
-        done: bool,
     },
 }
 
@@ -158,47 +158,28 @@ impl HistoryScan {
             });
             Run::Small { sorted, position }
         } else {
+            let run = ordered::open(ctx, window, prefix)?;
+            let position = run.lock().seek(after)?;
             Run::Ordered {
-                prefix: contracts::branch_cow::history_namespace(prefix),
-                after: after
-                    .map(|key| branch::keys::branch_hist_key(key, u64::MAX))
-                    .transpose()?,
+                run,
+                position,
                 head: None,
-                done: false,
             }
         };
         Ok(Self { window, run })
     }
 
     pub(super) fn ensure_buffered(&mut self, ctx: &mut ScanCtx<'_>) -> Result<()> {
-        let Run::Ordered {
-            prefix,
-            after,
+        if let Run::Ordered {
+            run,
+            position,
             head,
-            done,
         } = &mut self.run
-        else {
-            return Ok(());
-        };
-        while !*done && head.is_none() {
-            let page = ctx.snap.scan_prefix(prefix, after.as_deref(), 1)?;
-            let Some((raw, _)) = page.entries.first() else {
-                *done = true;
-                break;
-            };
-            ctx.history_index_visits += 1;
-            ctx.peak_history_keys = ctx.peak_history_keys.max(page.entries.len());
-            let (key, generation) = branch::keys::decode_branch_hist_key(raw)?;
-            // Seek over all older versions at once. If the next key is
-            // different it becomes the next candidate without any rescan.
-            let seek = if generation <= self.window.lower {
-                self.window.lower
-            } else {
-                u64::MAX
-            };
-            *after = Some(branch::keys::branch_hist_key(&key, seek)?);
-            if generation > self.window.lower && generation <= self.window.upper {
-                *head = Some(key);
+            && head.is_none()
+        {
+            *head = run.lock().next(position)?;
+            if head.is_some() {
+                ctx.peak_history_keys = ctx.peak_history_keys.max(1);
             }
         }
         Ok(())
@@ -222,6 +203,8 @@ impl HistoryScan {
             } else {
                 cache.0.remove(&self.window);
             }
+        } else if !more {
+            ordered::release(&self.window);
         }
     }
 }

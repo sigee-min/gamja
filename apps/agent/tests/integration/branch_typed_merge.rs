@@ -1748,6 +1748,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
     fn measure_for_pre_base_history(
         pre_base_rows: i64,
         delta_rows: i64,
+        widen: bool,
     ) -> Result<(u64, u64, u64, u64)> {
         let dir = tempfile::tempdir()?;
         let tid = TableId(507);
@@ -1870,6 +1871,12 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         })?;
         store.flush_delta_overlay()?;
 
+        if widen {
+            // Advance the physical generation without adding any history rows.
+            for i in 0..70u8 {
+                store.transaction(|tx| tx.put(b"independent", &[i]))?;
+            }
+        }
         let newer = BranchId::parse("hist/newer")?;
         let newer_ref = rt.create_branch(&CreateBranchReq {
             branch_id: newer.clone(),
@@ -1879,7 +1886,10 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             owner: None,
         })?;
         assert!(older_ref.base_generation < newer_ref.base_generation);
-        if delta_rows > 64 {
+        if widen {
+            assert!(newer_ref.base_generation - older_ref.base_generation > 64);
+        }
+        if widen || delta_rows > 64 {
             let mut req = DiffBranchReq {
                 source_branch: older.clone(),
                 target_branch: newer.clone(),
@@ -2030,18 +2040,24 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         ))
     }
 
-    let (_, _, cold, _) = measure_for_pre_base_history(80, 80)?;
-    let (_, _, double, _) = measure_for_pre_base_history(160, 160)?;
+    // After row-000003 the ordered scan must skip the entire retained
+    // pre-base tail to reach row-added-delta, including on a cold registry.
+    let narrow = measure_for_pre_base_history(25, 5, true)?;
+    let retained = measure_for_pre_base_history(2_000, 5, true)?;
+    assert_eq!(retained, narrow);
+    assert!(retained.2 <= 6 * 5, "wide cold visits {retained:?}");
+    let (_, _, cold, _) = measure_for_pre_base_history(80, 80, false)?;
+    let (_, _, double, _) = measure_for_pre_base_history(160, 160, false)?;
     eprintln!("cold history visits {cold} -> {double}");
     assert!(
         double <= 2 * cold + 4 && double <= 6 * 160,
         "cold history visits {cold} -> {double}"
     );
-    let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5)?;
-    let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5)?;
+    let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5, false)?;
+    let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5, false)?;
 
-    let (_, _, visits, reads) = measure_for_pre_base_history(64, 16)?;
-    let (_, _, twice_visits, twice_reads) = measure_for_pre_base_history(64, 32)?;
+    let (_, _, visits, reads) = measure_for_pre_base_history(64, 16, false)?;
+    let (_, _, twice_visits, twice_reads) = measure_for_pre_base_history(64, 32, false)?;
     assert!(twice_visits <= 2 * visits);
     assert!(
         twice_reads <= 2 * reads + 8,
