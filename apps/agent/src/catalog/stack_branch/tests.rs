@@ -1790,8 +1790,9 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let mut expected_keys = fx.kv_key_set_across_all_shards();
     fx.assert_empty_cas();
     let mut check_cleanup = |stack: &contracts::branch_stack::StackRef| {
-        // Pool retains one Released fence per incarnation and one shared history
-        // watermark per shard. No pin, proof, member or registry row may remain.
+        // Pool retains one Released fence per incarnation. The history watermark
+        // and child index readiness marker belong to the shard.
+        // No pin, proof, member or registry row may remain.
         let [member] = stack.members.as_slice() else {
             panic!("expected one bucket member");
         };
@@ -1813,8 +1814,11 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
         )));
         let watermark = contracts::branch_cow::BRANCH_MAIN_LAST_GEN;
         expected_keys.insert((member.shard_id, watermark.to_vec()));
+        let ready = contracts::branch_cow::BRANCH_CHILD_READY;
+        expected_keys.insert((member.shard_id, ready.to_vec()));
         // No later main writes in this fixture, so the exact cut must survive release.
         let snap = shard.raw_store().snapshot().unwrap();
+        assert_eq!(snap.get(ready).unwrap().as_deref(), Some([].as_slice()));
         assert_eq!(
             snap.get(watermark).unwrap().as_deref(),
             Some(member.base_generation.to_be_bytes().as_slice())

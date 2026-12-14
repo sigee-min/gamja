@@ -1984,7 +1984,16 @@ fn bounded_dense_expansion_1m_scale_invariant() {
 fn branch_search_nested_child_respects_overlay_cutoffs() {
     let (_dir, store, engine) = setup_engine("branch-nested-cutoffs.img", 32 << 20);
     let tid = TableId(505);
-    let schema = make_schema(tid, 4, 4, 4);
+    use contracts::table::{AttributeType, KeyAttribute, LocalSecondaryIndex, Projection};
+    let mut schema = make_schema(tid, 4, 4, 4);
+    schema.lsis.push(LocalSecondaryIndex {
+        name: "by-tag".into(),
+        sort_key: KeyAttribute {
+            name: "tag".into(),
+            kind: AttributeType::String,
+        },
+        projection: Projection::All,
+    });
     engine.create_table(&schema).unwrap();
 
     put_main_batch(
@@ -1999,7 +2008,23 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         )],
     );
 
-    create_branch_meta(&store, "parent", None, &schema.name, None, 1_000);
+    let parent_id = create_branch_meta(&store, "parent", None, &schema.name, None, 1_000);
+    // An unrelated malformed catalog entry makes any metadata walk fail.
+    let unrelated = branch::keys::branch_meta_key(&BranchId::parse("unrelated").unwrap());
+    store
+        .transaction(|tx| tx.put(&unrelated, b"unreadable"))
+        .unwrap();
+    let item = |id| {
+        make_item(
+            id,
+            vec![1.0; 4],
+            "revived".into(),
+            "extra",
+            vec![vec![1.0; 4]],
+        )
+    };
+    put_branch(&engine, tid, "parent", item(4));
+    delete_branch(&engine, tid, "parent", 4);
     put_branch(
         &engine,
         tid,
@@ -2013,40 +2038,34 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
         ),
     );
 
-    let parent_id = BranchId::parse("parent").unwrap();
-    let parent_cutoff_gen = store.generation().unwrap();
-    create_branch_meta(&store, "child", Some("parent"), &schema.name, None, 2_000);
-    let child_id = BranchId::parse("child").unwrap();
-    let state = branch::codec::State {
-        base_main_write_gen: 0,
-        base_target_overlay_gen: parent_cutoff_gen,
-        last_overlay_gen: 0,
-    };
-    let encoded_state = state.encode();
-    let row2_key = crate::keys::row_key(tid, &doc_key(2)).unwrap();
-    let row3_key = crate::keys::row_key(tid, &doc_key(3)).unwrap();
-    let parent_row2_before = store
-        .get(&branch::keys::branch_overlay_key(&parent_id, &row2_key).unwrap())
-        .unwrap()
-        .expect("parent row 2 overlay before child fork");
-    let post_fork_gen = parent_cutoff_gen + 1;
-    store
-        .transaction_wait(std::time::Duration::from_secs(5), |tx| {
-            tx.put(&branch::keys::branch_state_key(&child_id), &encoded_state)?;
-            // Record parent overlay pre-images at post_fork_gen (> parent_cutoff_gen)
-            // for row 2 (pre-existing live bytes) and row 3 (absent before child forked).
-            tx.put(
-                &branch::keys::branch_ohist_key(&parent_id, &row2_key, post_fork_gen)?,
-                &parent_row2_before,
-            )?;
-            tx.put(
-                &branch::keys::branch_ohist_key(&parent_id, &row3_key, post_fork_gen)?,
-                &branch::keys::encode_absent(),
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
+    let snap = store.snapshot().unwrap();
+    assert!(
+        snap.scan_prefix(branch::keys::OHIST, None, 1)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let parent = branch::get_branch_from_snapshot(&snap, &parent_id).unwrap();
+    drop(snap);
+    store.transaction(|tx| tx.delete(&unrelated)).unwrap();
+    let child_id = create_branch_meta(
+        &store,
+        "child",
+        Some("parent"),
+        &schema.name,
+        Some(parent.base_generation),
+        2_000,
+    );
+    let prefix = crate::keys::lsi_pk_prefix(
+        tid,
+        crate::keys::deterministic_index_id("by-tag"),
+        &doc_key(2).pk,
+    )
+    .unwrap();
+    let view = branch::OverlayView::open(store.clone(), &child_id, None).unwrap();
+    let before = view.scan_merged(&prefix, None, 16).unwrap();
+    assert_eq!(before.len(), 2);
+    put_branch(&engine, tid, "parent", item(4));
     put_branch(
         &engine,
         tid,
@@ -2067,11 +2086,21 @@ fn branch_search_nested_child_respects_overlay_cutoffs() {
             2,
             vec![0.0, 1.0, 0.0, 0.0],
             "parent_mutated_after_child".into(),
-            "sys",
+            "changed",
             vec![vec![0.0, 1.0, 0.0, 0.0]],
         ),
     );
 
+    delete_branch(&engine, tid, "parent", 2);
+    assert_eq!(view.scan_merged(&prefix, None, 16).unwrap(), before);
+    for (id, present) in [(2, true), (3, false), (4, false)] {
+        assert_eq!(
+            view.get(&crate::keys::row_key(tid, &doc_key(id)).unwrap())
+                .unwrap()
+                .is_some(),
+            present
+        );
+    }
     let child_sel = branch_selector("child");
     let resp = engine
         .vector_query_selector(

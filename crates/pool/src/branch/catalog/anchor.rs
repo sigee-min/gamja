@@ -222,6 +222,7 @@ impl BranchStore {
             ));
         }
 
+        let initialize_children = branch::view::initialize_child_index(&snap)?;
         let base_generation = anchor.base_generation;
         let base_timestamp_ms = anchor.base_timestamp_ms;
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
@@ -245,7 +246,7 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let ops = [
+        let mut ops = vec![
             OwnedKvOp::Put(meta_key, encoded_ref),
             scoped_branch_pin(
                 base_generation,
@@ -255,6 +256,12 @@ impl BranchStore {
             ),
             OwnedKvOp::Put(keys::branch_state_key(&req.branch_id), encoded_state),
         ];
+        if initialize_children {
+            ops.push(OwnedKvOp::Put(
+                branch::view::CHILD_READY.to_vec(),
+                Vec::new(),
+            ));
+        }
         self.pin_cache.note_pin_created();
         if let Err(err) = self.commit_anchor_ops(dataset.as_slice(), &ops) {
             self.pin_cache.note_pin_deleted();
@@ -347,6 +354,9 @@ impl BranchStore {
         else {
             return Ok(());
         };
+        if branch::view::has_live_child(&snap, &req.branch_id)? {
+            return Err(Error::conflict("branch has children"));
+        }
         drop(snap);
 
         if branch_ref.status != BranchStatus::Deleted {
