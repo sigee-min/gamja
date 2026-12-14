@@ -15,7 +15,7 @@ use crate::{
     keys,
 };
 use contracts::{
-    slab::{ExtentPtr, SlabPort},
+    slab::SlabPort,
     table::{
         SplitPurgeReq, SplitSealReq, SplitSealRole, TableId, TableKey,
         split_fence_token_mismatch_error,
@@ -208,7 +208,7 @@ pub(super) fn apply_split_seal_transition(
 
 /// Only a fully checked page can supply the sorted keys and bounds for reconciliation.
 pub(super) struct SplitReconcileWindow<'a> {
-    page: &'a DecodedSplitSnapshot,
+    pub(super) page: &'a DecodedSplitSnapshot,
     table_id: TableId,
     op_id: u64,
     range_start: Vec<u8>,
@@ -219,7 +219,10 @@ pub(super) struct SplitReconcileWindow<'a> {
 }
 
 impl<'a> SplitReconcileWindow<'a> {
-    pub(super) fn validate(page: &'a DecodedSplitSnapshot, op_id: u64) -> Result<Self> {
+    pub(super) fn validate(
+        page: &'a mut DecodedSplitSnapshot,
+        op_id: u64,
+    ) -> Result<(Self, Vec<SplitSnapshotRow>)> {
         let table_id = page.schema.id;
         let schema = &page.schema.key_schema;
         validate_split_range(&page.start_pk, page.end_pk.as_deref())
@@ -257,23 +260,22 @@ impl<'a> SplitReconcileWindow<'a> {
                     "split snapshot row outside range or out of order",
                 ));
             }
-            if let SplitSnapshotRow::PinnedSlabRaw { raw, .. } = row
-                && (super::codec::row_is_expired(raw) || decode_slab_row_ptrs(raw)?.is_empty())
-            {
-                return Err(Error::corruption("invalid pinned split row extents"));
-            }
             live_row_keys.push(raw_key);
         }
-        Ok(Self {
-            page,
-            table_id,
-            op_id,
-            range_start,
-            range_end,
-            after_row_key,
-            is_final_page: page.is_final_page,
-            live_row_keys,
-        })
+        let rows = std::mem::take(&mut page.rows);
+        Ok((
+            Self {
+                page,
+                table_id,
+                op_id,
+                range_start,
+                range_end,
+                after_row_key,
+                is_final_page: page.is_final_page,
+                live_row_keys,
+            },
+            rows,
+        ))
     }
 }
 
@@ -466,17 +468,6 @@ impl TableEngine {
             }
         }
         Ok(())
-    }
-}
-
-/// Keep preflight references protected until their row enters a write batch.
-pub(super) struct ScopedSlabPin(pub(super) super::write_tx::Staging);
-
-impl ScopedSlabPin {
-    pub(super) fn pin_batch(engine: &TableEngine, ptrs: &[ExtentPtr]) -> Result<Self> {
-        let mut staged = engine.slab_staging();
-        staged.pin_batch(ptrs)?;
-        Ok(Self(staged))
     }
 }
 
