@@ -11,7 +11,7 @@ use contracts::{
     table::TableName,
 };
 use model::{DatasetId, Error};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Resolved pre-flight placement and stable resource identity for a stack member.
 pub(super) struct ResolvedMember {
@@ -62,12 +62,12 @@ impl StackBranchService {
     /// The Creating row owns these durable reservations, including across an interrupted sample.
     pub(super) fn capture_latest_cut(&self, row: &mut StackRow) -> StackBranchResult<()> {
         let mut stores = Vec::with_capacity(row.shard_cuts.len());
-        for cut in &row.shard_cuts {
+        for (cut, targets) in row.shard_cuts.iter().zip(&row.index.targets) {
             let store = self
                 .healthy_shard_by_id(cut.shard_id)
                 .map_err(StackBranchError::Internal)?
                 .branch_store();
-            let (datasets, pin_non_dataset_members) = shard_pin_targets(row, cut.shard_id)?;
+            let datasets = &targets.datasets;
             let _admissions = datasets
                 .iter()
                 .map(|dataset| self.catalog.enter(*dataset))
@@ -77,8 +77,8 @@ impl StackBranchService {
                 .reserve_stack_cut(
                     &row.stack.stack_id,
                     row.lease_epoch,
-                    &datasets,
-                    pin_non_dataset_members,
+                    datasets,
+                    targets.non_dataset,
                 )
                 .map_err(cut_error)?;
             stores.push(store);
@@ -105,16 +105,20 @@ impl StackBranchService {
             if sample()?.as_ref() == Some(&before) {
                 // Keep an interrupted attempt out of the registry, including compensation.
                 // Shard zero goes first because it also orders routed secondary commits.
-                let committed = stores
-                    .iter()
-                    .zip(&before)
-                    .map(|(store, sample)| store.commit_stack_cut(sample, timestamp_ms))
-                    .collect::<model::Result<Vec<_>>>();
-                let cuts = match committed {
-                    Ok(cuts) => cuts,
-                    Err(Error::Conflict(_)) => continue,
-                    Err(err) => return Err(cut_error(err)),
-                };
+                // First writes can advance each standalone shard’s generation.
+                // Visit every reservation on conflict so one cold shard cannot
+                // consume a whole attempt. Never publish a partial vector.
+                let mut cuts = Vec::with_capacity(stores.len());
+                for (store, sample) in stores.iter().zip(&before) {
+                    match store.commit_stack_cut(sample, timestamp_ms) {
+                        Ok(cut) => cuts.push(cut),
+                        Err(Error::Conflict(_)) => continue,
+                        Err(err) => return Err(cut_error(err)),
+                    }
+                }
+                if cuts.len() != stores.len() {
+                    continue;
+                }
                 for ((store, cut), expected) in stores.iter().zip(&cuts).zip(&row.shard_cuts) {
                     if cut.shard_id != expected.shard_id {
                         return Err(cut_error(Error::Conflict("stack cut shard changed".into())));
@@ -232,26 +236,67 @@ fn cut_error(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("resolve stack cut: {err}"))
 }
 
-pub(super) fn shard_pin_targets(
-    row: &StackRow,
-    shard_id: u32,
-) -> StackBranchResult<(Vec<DatasetId>, bool)> {
-    let mut datasets = BTreeSet::new();
-    let mut pin_non_dataset_members = false;
-    for member in row
-        .stack
-        .members
-        .iter()
-        .filter(|member| member.shard_id == shard_id)
-    {
-        match member_dataset(member).map_err(StackBranchError::Internal)? {
-            Some(dataset) => {
-                datasets.insert(dataset);
+/// Positions stay valid while capture and replay fill in generations in place.
+#[derive(Clone, Debug)]
+pub(super) struct PlanIndex {
+    pub(super) targets: Vec<PinTargets>,
+    pub(super) member_cuts: Vec<usize>,
+    #[cfg(test)]
+    pub(super) visits: (usize, usize),
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PinTargets {
+    pub(super) datasets: Vec<DatasetId>,
+    pub(super) non_dataset: bool,
+}
+
+impl PlanIndex {
+    pub(super) fn build(
+        members: &[StackMember],
+        cuts: &[StackShardCut],
+    ) -> StackBranchResult<Self> {
+        #[cfg(test)]
+        super::tests::INDEX_BUILDS.set(super::tests::INDEX_BUILDS.get() + 1);
+        let mut positions = HashMap::with_capacity(cuts.len());
+        let mut index = Self {
+            targets: vec![PinTargets::default(); cuts.len()],
+            member_cuts: Vec::with_capacity(members.len()),
+            #[cfg(test)]
+            visits: (0, 0),
+        };
+        for (pos, cut) in cuts.iter().enumerate() {
+            #[cfg(test)]
+            {
+                index.visits.0 += 1;
             }
-            None => pin_non_dataset_members = true,
+            if positions.insert(cut.shard_id, pos).is_some() {
+                return Err(StackBranchError::Internal(
+                    "duplicate stack shard cut".into(),
+                ));
+            }
         }
+        for member in members {
+            #[cfg(test)]
+            {
+                index.visits.1 += 1;
+            }
+            let &pos = positions.get(&member.shard_id).ok_or_else(|| {
+                StackBranchError::Internal(format!("missing cut for shard {}", member.shard_id))
+            })?;
+            index.member_cuts.push(pos);
+            let targets = &mut index.targets[pos];
+            match member_dataset(member).map_err(StackBranchError::Internal)? {
+                Some(dataset) => targets.datasets.push(dataset),
+                None => targets.non_dataset = true,
+            }
+        }
+        for targets in &mut index.targets {
+            targets.datasets.sort_unstable();
+            targets.datasets.dedup();
+        }
+        Ok(index)
     }
-    Ok((datasets.into_iter().collect(), pin_non_dataset_members))
 }
 
 pub(super) fn member_dataset(member: &StackMember) -> Result<Option<DatasetId>, String> {

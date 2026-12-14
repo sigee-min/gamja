@@ -22,6 +22,8 @@ pub mod attrs {
     pub const STACK_ID: &str = "stack_id";
     pub const AS_OF_MS: &str = "as_of_ms";
     pub const STATE: &str = "state";
+    pub const ANCHORED_COUNT: &str = "anchored_count";
+    pub const CUTS_PUBLISHED: &str = "cuts_published";
     pub const STEP: &str = "step";
     pub const UPDATED_AT_MS: &str = "updated_at_ms";
     pub const CREATED_AT_MS: &str = "created_at_ms";
@@ -34,6 +36,27 @@ pub mod attrs {
     pub const ERROR: &str = "error";
 }
 
+/// Immutable stack records omit both GSI keys. Their slash-free keys cannot
+/// collide with a named checkpoint, even across stack reincarnations.
+#[derive(Clone, Copy)]
+pub enum StackPlanPart {
+    Members,
+    Cuts,
+}
+
+impl StackPlanPart {
+    pub fn pk(self, stack_id: &str) -> String {
+        format!("{}:{stack_id}", self.attribute())
+    }
+
+    pub fn attribute(self) -> &'static str {
+        match self {
+            Self::Members => attrs::MEMBERS_JSON,
+            Self::Cuts => attrs::SHARD_CUTS_JSON,
+        }
+    }
+}
+
 /// Canonical primary key for `_gamja.branch.stacks`: `{account}/{stack_name}`.
 #[inline]
 pub fn branch_stack_pk(account: &str, stack_name: &str) -> String {
@@ -42,7 +65,7 @@ pub fn branch_stack_pk(account: &str, stack_name: &str) -> String {
 
 /// Canonical `_gamja.branch.stacks` platform table specification.
 ///
-/// Base table is keyed by `pk = "{account}/{stack_name}"` (`S`).
+/// The checkpoint is keyed by `pk = "{account}/{stack_name}"` (`S`).
 /// Two synchronous GSIs provide `O(log N + K)` access without full-table scans:
 /// - `by_account`: `pk = account (S)`, `sk = stack_name (S)` -> `list(prefix, page)`
 /// - `by_state`: `pk = state (S)`, `sk = updated_at_ms (N)` -> reconcile stuck `Creating`/`Deleting`
