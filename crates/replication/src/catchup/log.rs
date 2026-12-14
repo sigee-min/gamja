@@ -4,6 +4,7 @@ use super::{
     FRAME_HEADER_BYTES,
     codec::parse_frame_header,
     matching::{FrameCheck, classify_against_inner},
+    prefix::Prefixes,
     retention::{PendingDeletions, evict_excess_segments},
 };
 use bytes::Bytes;
@@ -23,6 +24,7 @@ use volume::{Store, budget::MemoryLease};
 
 #[derive(Clone)]
 pub(super) struct FrameIndex {
+    pub prefixes: Prefixes,
     pub first_order: u64,
     pub last_order: u64,
     pub entry_term: AuthorityTerm,
@@ -61,6 +63,7 @@ pub(super) struct SegmentAppendTarget<'a> {
 
 /// Owned BLAKE3-sealed frame payload and metadata queued for group commit.
 pub(super) struct OwnedEncodedFrame {
+    pub prefixes: Prefixes,
     pub first_order: u64,
     pub last_order: u64,
     pub entry_term: AuthorityTerm,
@@ -74,6 +77,7 @@ pub(super) struct OwnedEncodedFrame {
 impl OwnedEncodedFrame {
     pub(super) fn as_borrowed(&self) -> EncodedFrame<'_> {
         EncodedFrame {
+            prefixes: &self.prefixes,
             first_order: self.first_order,
             last_order: self.last_order,
             entry_term: self.entry_term,
@@ -86,6 +90,7 @@ impl OwnedEncodedFrame {
 
 /// Borrowed BLAKE3-sealed frame payload and metadata ready to append to a `.clog` segment.
 pub(super) struct EncodedFrame<'a> {
+    pub prefixes: &'a Prefixes,
     pub first_order: u64,
     pub last_order: u64,
     pub entry_term: AuthorityTerm,
@@ -197,6 +202,7 @@ fn build_frame_indices(
     for frame in frames {
         let body_len = model::binary::checked_u32_len(frame.body.len(), "catchup log frame body")?;
         indices.push(FrameIndex {
+            prefixes: frame.prefixes.clone(),
             first_order: frame.first_order,
             last_order: frame.last_order,
             entry_term: frame.entry_term,
@@ -442,7 +448,7 @@ fn scan_next_clog_frame(
         );
     };
 
-    let batch = decode_batch(body)?;
+    let batch = decode_batch(body.clone())?;
     if batch.first_order() != first_order
         || batch.last_order() != last_order
         || batch.entry_term != entry_term
@@ -455,6 +461,7 @@ fn scan_next_clog_frame(
 
     Ok(FrameScanStep::Frame {
         header: FrameIndex {
+            prefixes: Prefixes::new(&batch, &header_buf, &body),
             first_order,
             last_order,
             entry_term,
@@ -518,6 +525,7 @@ pub(super) fn recover_segment(
 }
 
 pub(super) fn read_verified_frame_from_file(
+    through: u64,
     file: &mut File,
     frame: &FrameIndex,
     store: &Store,
@@ -536,6 +544,11 @@ pub(super) fn read_verified_frame_from_file(
         return Err(Error::Corruption(
             "catchup log index disagrees with on-disk frame header".into(),
         ));
+    }
+    if through < last_order {
+        return frame
+            .prefixes
+            .read(file, store, &header, first_order, through);
     }
     let body =
         read_verified_body(file, &header, body_len, &expected_hash, store)?.ok_or_else(|| {
@@ -568,10 +581,23 @@ fn read_verified_body(
     expected_hash: &[u8; 32],
     store: &Store,
 ) -> Result<Option<Bytes>> {
-    let lease = store.reserve_memory(body_len as usize)?;
-    let mut body = vec![0u8; body_len as usize];
+    read_sealed(file, store, body_len as usize, |body| {
+        frame::verify(&header[..FRAME_HEADER_BYTES - 32], body, expected_hash)
+    })
+}
+
+pub(super) fn read_sealed(
+    file: &mut File,
+    store: &Store,
+    size: usize,
+    verify: impl FnOnce(&[u8]) -> bool,
+) -> Result<Option<Bytes>> {
+    #[cfg(test)]
+    crate::election_tests::count_overlap(0, size);
+    let lease = store.reserve_memory(size)?;
+    let mut body = vec![0; size];
     file.read_exact(&mut body)?;
-    if !frame::verify(&header[..FRAME_HEADER_BYTES - 32], &body, expected_hash) {
+    if !verify(&body) {
         return Ok(None);
     }
     Ok(Some(Bytes::from_owner(LeasedFrameBody {

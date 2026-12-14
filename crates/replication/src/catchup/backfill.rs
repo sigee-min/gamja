@@ -32,7 +32,12 @@ enum FetchPlan {
     },
 }
 
-fn plan_fetch_locations(inner: &Inner, after_order: u64, max_entries: usize) -> Result<FetchPlan> {
+fn plan_fetch_locations(
+    inner: &Inner,
+    after_order: u64,
+    through: u64,
+    max_entries: usize,
+) -> Result<FetchPlan> {
     if inner.segments.is_empty() {
         return Ok(FetchPlan::Empty);
     }
@@ -55,7 +60,7 @@ fn plan_fetch_locations(inner: &Inner, after_order: u64, max_entries: usize) -> 
         .partition_point(|seg| seg.last_order <= after_order);
     let mut locations = Vec::new();
     let mut has_more = false;
-    for (seg_offset, seg) in inner.segments.range(start_seg..).enumerate() {
+    'segments: for (seg_offset, seg) in inner.segments.range(start_seg..).enumerate() {
         let start_frame = if seg_offset == 0 {
             seg.frames
                 .partition_point(|frame| frame.last_order <= after_order)
@@ -63,14 +68,14 @@ fn plan_fetch_locations(inner: &Inner, after_order: u64, max_entries: usize) -> 
             0
         };
         for frame in &seg.frames[start_frame..] {
+            if frame.first_order > through {
+                break 'segments;
+            }
             if locations.len() >= max_entries {
                 has_more = true;
-                break;
+                break 'segments;
             }
             locations.push((seg.path.clone(), frame.clone()));
-        }
-        if has_more {
-            break;
         }
     }
 
@@ -128,6 +133,7 @@ fn split_oversized_batch(
 }
 
 fn read_frame_with_cached_file<'p>(
+    through: u64,
     open_segment: &mut Option<(&'p Path, File)>,
     path: &'p Path,
     frame: &FrameIndex,
@@ -138,17 +144,18 @@ fn read_frame_with_cached_file<'p>(
         .is_some_and(|(open_path, _)| *open_path == path)
         && let Some((_, file)) = open_segment.as_mut()
     {
-        return read_verified_frame_from_file(file, frame, store);
+        return read_verified_frame_from_file(through, file, frame, store);
     }
     *open_segment = None;
     let file = File::open(path)?;
     let (_, file) = open_segment.insert((path, file));
-    read_verified_frame_from_file(file, frame, store)
+    read_verified_frame_from_file(through, file, frame, store)
 }
 
 pub(super) fn fetch_slice(
     log: &CatchupLog,
     after_order: u64,
+    through: u64,
     max_entries: usize,
     max_bytes: usize,
 ) -> Result<FetchSlice> {
@@ -157,7 +164,7 @@ pub(super) fn fetch_slice(
 
     let (earliest, to_read, remaining_after) = {
         let inner = log.inner.lock();
-        match plan_fetch_locations(&inner, after_order, max_entries)? {
+        match plan_fetch_locations(&inner, after_order, through, max_entries)? {
             FetchPlan::Empty => {
                 return Ok(FetchSlice {
                     earliest_retained_order: 0,
@@ -188,18 +195,27 @@ pub(super) fn fetch_slice(
 
     let mut open_segment: Option<(&Path, File)> = None;
     for (idx, (path, frame)) in to_read.iter().enumerate() {
-        let mut batch =
-            match read_frame_with_cached_file(&mut open_segment, path, frame, &log.store) {
-                Ok(batch) => batch,
-                Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                    let earliest_now = log.earliest_retained_order();
-                    if frame.last_order < earliest_now {
-                        return Err(CatchupLog::cursor_pruned_error(after_order, earliest_now));
-                    }
-                    return Err(Error::Io(err));
+        let mut batch = match read_frame_with_cached_file(
+            through,
+            &mut open_segment,
+            path,
+            frame,
+            &log.store,
+        ) {
+            Ok(batch) => batch,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                let earliest_now = log.earliest_retained_order();
+                if frame.last_order < earliest_now {
+                    return Err(CatchupLog::cursor_pruned_error(after_order, earliest_now));
                 }
-                Err(err) => return Err(err),
-            };
+                return Err(Error::Io(err));
+            }
+            Err(err) => return Err(err),
+        };
+        #[cfg(test)]
+        for e in &batch.entries {
+            crate::election_tests::count_overlap(e.payload.len(), 0);
+        }
         if !slice_overlapping_batch(&mut batch, after_order) {
             continue;
         }
@@ -421,7 +437,7 @@ mod tests {
             // Exhaustive equivalence check against reference linear scan across every cursor and cap.
             for after_order in 0..=(last_order + 2) {
                 for max_entries in [1usize, 2, 3, 5, 11, 64] {
-                    let actual = plan_fetch_locations(&inner, after_order, max_entries);
+                    let actual = plan_fetch_locations(&inner, after_order, u64::MAX, max_entries);
                     let expected = reference_linear_plan(&inner, after_order, max_entries);
                     assert_eq!(
                         actual.as_ref().map(snapshot_plan).ok(),
@@ -516,7 +532,7 @@ mod tests {
         {
             let inner = log.inner.lock();
             for after_order in 0..=(last_order + 2) {
-                let actual = plan_fetch_locations(&inner, after_order, 4);
+                let actual = plan_fetch_locations(&inner, after_order, u64::MAX, 4);
                 let expected = reference_linear_plan(&inner, after_order, 4);
                 match (&actual, &expected) {
                     (Ok(a), Ok(e)) => assert_eq!(snapshot_plan(a), snapshot_plan(e)),
@@ -556,7 +572,8 @@ mod tests {
         };
         let mut open_segment: Option<(&Path, File)> = None;
         for (path, frame) in &locations {
-            let batch = read_frame_with_cached_file(&mut open_segment, path, frame, &log.store)?;
+            let batch =
+                read_frame_with_cached_file(u64::MAX, &mut open_segment, path, frame, &log.store)?;
             assert_eq!(batch.first_order(), frame.first_order);
             assert_eq!(batch.last_order(), frame.last_order);
             assert_eq!(open_segment.as_ref().map(|(p, _)| *p), Some(path.as_path()));
@@ -569,6 +586,7 @@ mod tests {
         {
             let mut cached: Option<(&Path, File)> = None;
             let first = read_frame_with_cached_file(
+                u64::MAX,
                 &mut cached,
                 &oldest_seg_path,
                 &oldest_seg_frames[0],
@@ -577,6 +595,7 @@ mod tests {
             assert_eq!(first.first_order(), oldest_seg_frames[0].first_order);
             fs::remove_file(&oldest_seg_path)?;
             let second = read_frame_with_cached_file(
+                u64::MAX,
                 &mut cached,
                 &oldest_seg_path,
                 &oldest_seg_frames[1],

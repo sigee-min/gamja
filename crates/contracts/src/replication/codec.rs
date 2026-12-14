@@ -7,6 +7,15 @@ use super::{
 use bytes::Bytes;
 use model::{ChunkId, Error, Result, binary::ByteCursor};
 
+/// End offsets for the canonical entry boundaries in a validated encoded batch.
+pub fn entry_ends(batch: &ReplicatedBatch) -> impl Iterator<Item = usize> + '_ {
+    batch.entries.iter().scan(76usize, |offset, entry| {
+        *offset =
+            offset.saturating_add(44 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len());
+        Some(*offset)
+    })
+}
+
 /// A validated batch and its exact encoded size, ready to encode after memory admission.
 pub struct BatchEncoding<'a> {
     batch: &'a ReplicatedBatch,
@@ -17,14 +26,9 @@ impl<'a> BatchEncoding<'a> {
     /// Validate and size the encoding without building an output buffer.
     pub fn new(batch: &'a ReplicatedBatch) -> Result<Self> {
         batch.validate()?;
-        let mut encoded_len = 76usize;
-        for entry in &batch.entries {
-            encoded_len = encoded_len
-                .checked_add(44 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
-                .ok_or(Error::InvalidArgument(
-                    "replicated batch encoding overflow".into(),
-                ))?;
-        }
+        let encoded_len = entry_ends(batch)
+            .last()
+            .ok_or(Error::InvalidArgument("empty replicated batch".into()))?;
         Ok(Self { batch, encoded_len })
     }
 
@@ -76,6 +80,12 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
 /// allocation, so callers that verify a frame checksum first decode from those same bytes
 /// without a second payload copy. The backing lives until the last payload slice is dropped.
 pub fn decode_batch(bytes: Bytes) -> Result<ReplicatedBatch> {
+    decode_batch_prefix(bytes, u64::MAX)
+}
+
+/// Decode a separately verified prefix ending exactly at the requested entry boundary.
+/// The original header still declares the complete frame count.
+pub fn decode_batch_prefix(bytes: Bytes, through: u64) -> Result<ReplicatedBatch> {
     let mut cursor = ByteCursor::new(bytes.as_ref());
     let group = ReplicaGroupId(cursor.read_bytes::<16>()?);
     let term = AuthorityTerm(cursor.read_u64_be()?);
@@ -85,11 +95,13 @@ pub fn decode_batch(bytes: Bytes) -> Result<ReplicatedBatch> {
     let entry_term = AuthorityTerm(cursor.read_u64_be()?);
     let leader_commit = cursor.read_u64_be()?;
     let count = cursor.read_u32_be()? as usize;
-    if count == 0 || count > MAX_BATCH_ENTRIES {
+    if count == 0 || count > MAX_BATCH_ENTRIES || prev_order.checked_add(count as u64).is_none() {
         return Err(Error::Corruption(
             "replicated batch entry count invalid".into(),
         ));
     }
+    let count =
+        count.min(usize::try_from(through.saturating_sub(prev_order)).unwrap_or(usize::MAX));
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         let shard_id = cursor.read_u32_be()?;

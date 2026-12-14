@@ -12,12 +12,13 @@ use volume::{
     device::Group,
     journal::{
         Shard,
-        approval::{ApprovalJournal, Executor, LogRead, LogReadCursor, ReplicatedRecord},
+        approval::{ApprovalJournal, Executor, LogRead, ReplicatedRecord},
     },
 };
 
 pub(super) struct RealJournalPort {
     exec: Executor<(), (), 16>,
+    pub(super) projected: parking_lot::Mutex<Vec<(u64, u64)>>,
 }
 
 impl RealJournalPort {
@@ -36,7 +37,10 @@ impl RealJournalPort {
         };
         let journal = ApprovalJournal::recover(shards, |_, _, _| Ok(()))?;
         let exec = Executor::new(journal)?;
-        Ok(Arc::new(Self { exec }))
+        Ok(Arc::new(Self {
+            exec,
+            projected: Default::default(),
+        }))
     }
 
     pub(super) fn proof_read_count(&self) -> u64 {
@@ -66,7 +70,10 @@ impl ApprovalApplyPort for RealJournalPort {
     }
 
     fn project_through(&self, order: u64) -> Result<u64> {
-        self.exec.project_through(order, |_, _, _| Ok(()))
+        self.exec.project_through(order, |_, _, d| {
+            self.projected.lock().push((d.order, d.term));
+            Ok(())
+        })
     }
 
     fn truncate_after(&self, order: u64) -> Result<()> {
@@ -76,15 +83,18 @@ impl ApprovalApplyPort for RealJournalPort {
     fn read_log(
         &self,
         after_order: u64,
-        cursor: Option<LogReadCursor>,
+        through: u64,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {
         self.exec.read_log(
             after_order,
-            cursor,
-            max_entries,
+            None,
+            volume::journal::approval::LogReadLimit {
+                entries: max_entries,
+                through,
+            },
             max_payload_bytes,
             with_payload,
         )
@@ -216,7 +226,7 @@ fn archive_extension_same_term_tail_visits_bounded_proofs() -> Result<()> {
 
     let archived = collect_archived_cursors(&archive, total)?;
     let authoritative: Vec<(u64, u64)> = journal
-        .read_log(0, None, usize::MAX, usize::MAX, false)?
+        .read_log(0, u64::MAX, usize::MAX, usize::MAX, false)?
         .entries
         .into_iter()
         .map(|entry| (entry.order, entry.term))

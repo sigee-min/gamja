@@ -799,37 +799,48 @@ fn single_replica_group_commits_earlier_term_tail_via_barrier_quorum_of_one() ->
     Ok(())
 }
 
+struct FixedPeer(FetchLogReply);
+impl QuorumReplica for FixedPeer {
+    fn replica_id(&self) -> ReplicaId {
+        rep_id(1)
+    }
+    fn replicate_batch(&self, _: &ReplicatedBatch) -> Result<ReplicateReply> {
+        unreachable!()
+    }
+    fn read_fence(&self, _: ReadFenceRequest) -> Result<ReadFenceReply> {
+        unreachable!()
+    }
+    fn request_vote(&self, _: VoteRequest) -> Result<VoteReply> {
+        unreachable!()
+    }
+    fn fetch_log(&self, _: FetchLogRequest) -> Result<FetchLogReply> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn old_peer_mixed_page_only_transfers_its_committed_prefix() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let follower = Replica::create(dir.path(), 2)?;
+    let mut batch = dummy_batch(grp_id(GROUP), 1, 1, 0, payload(1));
+    batch.entries.push(entry(2));
+    batch.validate()?;
+    let peer = FixedPeer(FetchLogReply {
+        term: AuthorityTerm(2),
+        leader_commit: 1,
+        earliest_retained_order: 1,
+        batches: vec![batch],
+        has_more: false,
+    });
+    let report = follower.applier.catch_up_from(&peer)?;
+    assert_eq!((report.applied_entries, report.durable_order), (1, 1));
+    assert_eq!(follower.journal.payloads(), vec![payload(1)]);
+    Ok(())
+}
+
 #[test]
 fn fetch_log_reply_is_cursor_pruned_and_catch_up_fails_closed_on_pruned_empty_reply() -> Result<()>
 {
-    struct PrunedEmptyLeader {
-        id: ReplicaId,
-        earliest_retained_order: u64,
-    }
-    impl QuorumReplica for PrunedEmptyLeader {
-        fn replica_id(&self) -> ReplicaId {
-            self.id
-        }
-        fn replicate_batch(&self, _: &ReplicatedBatch) -> Result<ReplicateReply> {
-            unreachable!()
-        }
-        fn read_fence(&self, _: ReadFenceRequest) -> Result<ReadFenceReply> {
-            unreachable!()
-        }
-        fn request_vote(&self, _: VoteRequest) -> Result<VoteReply> {
-            unreachable!()
-        }
-        fn fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
-            Ok(FetchLogReply {
-                term: req.min_term,
-                leader_commit: 20,
-                earliest_retained_order: self.earliest_retained_order,
-                batches: Vec::new(),
-                has_more: false,
-            })
-        }
-    }
-
     let reply = FetchLogReply {
         term: AuthorityTerm(1),
         leader_commit: 20,
@@ -852,10 +863,7 @@ fn fetch_log_reply_is_cursor_pruned_and_catch_up_fails_closed_on_pruned_empty_re
     let dir = tempfile::tempdir()?;
     let follower = Replica::create(dir.path(), 2)?;
     follower.applier.observe_term(AuthorityTerm(1))?;
-    let leader = PrunedEmptyLeader {
-        id: rep_id(1),
-        earliest_retained_order: 10,
-    };
+    let leader = FixedPeer(reply);
     let err = follower.applier.catch_up_from(&leader).unwrap_err();
     assert!(CatchupLog::is_log_gap_pruned(&err), "unexpected err: {err}");
     Ok(())
@@ -936,6 +944,13 @@ fn truncation_caps_same_term_fence_at_surviving_boundary() -> Result<()> {
     ));
     c.append_with_commit(2, 2, 1)?;
     c.append_with_commit(3, 2, 1)?;
+    c.applier.read_fence(ReadFenceRequest {
+        group: grp_id(GROUP),
+        term: AuthorityTerm(2),
+        leader: rep_id(4),
+        read_order: 3,
+    })?;
+    assert_eq!(c.journal.projected_order(), 1);
     c.applier.replicated_log().truncate_after(2)?;
     c.applier.read_fence(ReadFenceRequest {
         group: grp_id(GROUP),
@@ -976,7 +991,7 @@ fn incremental_commits_resume_both_lane_cuts_until_checkpoint_and_reopen() -> Re
         let (journal, log) = durable_lane(dir.path(), true)?;
         append_entries(&journal, 1, n, 1, 64)?;
         let expected = journal
-            .read_log(0, None, usize::MAX, usize::MAX, false)?
+            .read_log(0, u64::MAX, usize::MAX, usize::MAX, false)?
             .entries
             .into_iter()
             .map(|e| (e.order, e.term))
@@ -991,8 +1006,20 @@ fn incremental_commits_resume_both_lane_cuts_until_checkpoint_and_reopen() -> Re
             "commits={n} visits={visits} serialized_commit_time={:?}",
             start.elapsed()
         );
-        assert!(visits <= 4 * n, "{visits}");
+        assert_eq!(visits, 2 * n);
+        assert_eq!(*journal.projected.lock(), expected);
         assert_eq!(journal.checkpoint(10)?, 10);
+        // Re-anchoring at order 10 cannot move the requested end to 11.
+        assert!(
+            journal
+                .read_log(0, 1, 1, usize::MAX, true)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            journal.read_log(0, 11, 4, usize::MAX, true)?.entries.len(),
+            1
+        );
         append_entries(&journal, n + 1, 2, 2, 64)?;
         log.truncate_after(n)?;
         drop((log, journal));
@@ -1000,9 +1027,17 @@ fn incremental_commits_resume_both_lane_cuts_until_checkpoint_and_reopen() -> Re
         assert_eq!(log.committed_floor()?, n);
         assert_eq!(log.commit_through(n)?, n);
         assert_eq!(journal.projected_order(), n);
+        assert_eq!(&journal.projected.lock()[..], &expected[10..]);
         assert_eq!(collect_archived_cursors(log.archive(), n)?, expected);
         append_entries(&journal, n + 1, 1, 3, 64)?;
         assert_eq!(log.commit_through(n + 1)?, n + 1);
+        assert_eq!(journal.checkpoint((n - 9) as usize)?, (n - 9) as usize);
+        assert!(
+            journal
+                .read_log(0, u64::MAX, usize::MAX, usize::MAX, true)?
+                .entries
+                .is_empty()
+        );
     }
     Ok(())
 }
@@ -1023,7 +1058,7 @@ fn sequential_predecessors_and_replaced_suffix_match_exhaustive_replay() -> Resu
             visits += journal.proof_read_count() - before;
         }
         eprintln!("predecessors={n} visits={visits} lookup_time={elapsed:?}");
-        assert!(visits <= 2 * n);
+        assert_eq!(visits, n);
         assert_eq!(log.committed_floor()?, 0);
         drop((log, journal));
         let store = open_store(dir.path(), false)?;
@@ -1050,7 +1085,7 @@ fn sequential_predecessors_and_replaced_suffix_match_exhaustive_replay() -> Resu
         append_entries(&journal, n, 1, 2, 64)?;
         let verify = |journal: &RealJournalPort, log: &crate::ReplicatedLog| -> Result<()> {
             let entries = journal
-                .read_log(0, None, usize::MAX, usize::MAX, false)?
+                .read_log(0, u64::MAX, usize::MAX, usize::MAX, false)?
                 .entries;
             assert_eq!(entries.len() as u64, n);
             assert_eq!(log.term_at(n)?, Some(AuthorityTerm(2)));
@@ -1063,6 +1098,110 @@ fn sequential_predecessors_and_replaced_suffix_match_exhaustive_replay() -> Resu
         drop((log, journal));
         let (journal, log) = durable_lane(dir.path(), false)?;
         verify(&journal, &log)?;
+    }
+    Ok(())
+}
+
+// Count materialized payload bytes, copied mutations and frame body bytes admitted for
+// checksum verification before any slicing. Each materialized entry validates its payload.
+thread_local! {static OVERLAP:std::cell::Cell<(usize,usize,usize)>=const{std::cell::Cell::new((0,0,0))};}
+pub(super) fn count_overlap(payload: usize, frame: usize) {
+    let (p, m, f) = OVERLAP.get();
+    OVERLAP.set((p + payload, m + usize::from(frame == 0), f + frame));
+}
+
+#[test]
+fn tiny_overlap_stops_inside_large_frame_and_journal_even_after_restart() -> Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let tiny = |log: &crate::ReplicatedLog| -> Result<_> {
+        OVERLAP.set((0, 0, 0));
+        let held = log.held_entries(0, 1)?;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].1.payload.len(), 8);
+        Ok(OVERLAP.get())
+    };
+    // A full shipping page exceeds the embedded fixture's payload ring. Exercise
+    // it on the same replication port with a real archive and memory-backed journal.
+    let large = tempfile::tempdir()?;
+    let c = Replica::create(large.path(), 3)?;
+    for order in 1..=8 {
+        let mut batch = dummy_batch(
+            grp_id(GROUP),
+            1,
+            order,
+            u64::from(order > 1),
+            Bytes::from(vec![7; if order == 1 { 8 } else { 1 << 20 }]),
+        );
+        batch.leader_commit = 0;
+        c.applier.replicate_batch(&batch)?;
+    }
+    let large_log = c.applier.replicated_log();
+    assert_eq!(tiny(large_log)?, (8, 1, 0));
+    large_log.commit_through(8)?;
+    let large_cost = tiny(large_log)?;
+    let first = dummy_batch(grp_id(GROUP), 1, 1, 0, Bytes::from_static(&[7; 8]));
+    let first_size = contracts::replication::codec::encode_batch(&first)?.len();
+    assert_eq!(large_cost, (8, 1, first_size));
+    eprintln!("tail=7MiB archive={large_cost:?}");
+    assert_eq!(large_log.held_entries(0, 7)?.len(), 7);
+    let mut baseline = None;
+    for tail in [0, 7] {
+        let dir = tempfile::tempdir()?;
+        let (journal, log) = durable_lane(dir.path(), true)?;
+        append_entries(&journal, 1, 1, 1, 8)?;
+        if tail > 0 {
+            append_entries(&journal, 2, tail, 1, 4096)?;
+        }
+        let before = journal.proof_read_count();
+        assert_eq!(tiny(&log)?, (8, 1, 0));
+        assert_eq!(journal.proof_read_count() - before, 1);
+        log.commit_through(1 + tail)?;
+        let costs = tiny(&log)?;
+        eprintln!("tail={tail} archive={costs:?}");
+        assert_eq!((costs.0, costs.1), (8, 1));
+        assert_eq!(*baseline.get_or_insert(costs), costs);
+        drop((log, journal));
+        let (_journal, log) = durable_lane(dir.path(), false)?;
+        assert_eq!(tiny(&log)?, costs);
+        if tail > 0 {
+            let path = dir.path().join("archive/seg-00000000000000000001.clog");
+            let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+            file.seek(SeekFrom::End(-1))?;
+            file.write_all(&[0xff])?;
+            assert_eq!(tiny(&log)?, costs);
+            assert!(matches!(log.held_entries(0, 8), Err(Error::Corruption(_))));
+            file.seek(SeekFrom::Start(crate::catchup::FRAME_HEADER_BYTES as u64))?;
+            file.write_all(&[0xff])?;
+            assert!(matches!(tiny(&log), Err(Error::Corruption(_))));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlap_compares_both_sides_of_archive_journal_boundary() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = Replica::create(dir.path(), 3)?;
+    c.append(1, 1)?;
+    c.append_with_commit(2, 1, 1)?;
+    let mut both = dummy_batch(grp_id(GROUP), 1, 1, 0, payload(1));
+    both.entries
+        .extend(dummy_batch(grp_id(GROUP), 1, 2, 1, payload(2)).entries);
+    assert!(matches!(
+        c.applier.replicate_batch(&both)?,
+        ReplicateReply::Accepted {
+            durable_order: 2,
+            ..
+        }
+    ));
+    for i in 0..2 {
+        let mut conflict = both.clone();
+        conflict.entries[i].mutation.push(7);
+        assert!(matches!(
+            c.applier.replicate_batch(&conflict),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(c.applier.replicated_log().committed_floor()?, 1);
     }
     Ok(())
 }

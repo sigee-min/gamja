@@ -101,6 +101,21 @@ pub(super) fn log_end(lanes: &[Shard; 2], base: (u64, u64)) -> Result<(u64, u64)
     })
 }
 
+/// Maximum page length and inclusive order fence, independent of checkpoint re-anchoring.
+#[derive(Clone, Copy)]
+pub struct LogReadLimit {
+    pub entries: usize,
+    pub through: u64,
+}
+impl From<usize> for LogReadLimit {
+    fn from(entries: usize) -> Self {
+        Self {
+            entries,
+            through: u64::MAX,
+        }
+    }
+}
+
 impl ApprovalJournal {
     /// Highest approval order projected into read views (the locally known committed prefix).
     pub fn projected_order(&self) -> u64 {
@@ -142,20 +157,26 @@ impl ApprovalJournal {
         let visible = self.visible_sequences();
         let mut advanced = visible;
         let mut projected = before;
-        let (mut streams, resumed) = self.streams_from(before, positions.at(before))?;
+        // A read cursor can also come from an archive or predecessor lookup. Only
+        // skip the cut if it exactly represents both currently visible lane ends.
+        let hint = positions
+            .at(before)
+            .filter(|c| c.lanes.map(|lane| lane.sequence) == visible);
+        let (mut streams, resumed) = self.streams_from(before, hint)?;
         let (start, term) = resumed.map_or((0, 0), |c| (c.order, c.term));
         let result = merge_from(
             &mut streams,
-            usize::MAX,
+            LogReadLimit {
+                entries: usize::MAX,
+                through: target,
+            },
+            0,
             start,
             term,
-            |payload, record, decision| {
+            |payload, record, decision, _| {
                 let lane = payload.lane();
                 if record.sequence() <= visible[lane] {
                     return Ok(true);
-                }
-                if decision.order > target {
-                    return Ok(false);
                 }
                 let order = decision.order;
                 if !decision.is_barrier() {
@@ -198,13 +219,17 @@ impl ApprovalJournal {
         &self,
         after_order: u64,
         cursor: Option<LogReadCursor>,
-        max_entries: usize,
+        max_entries: impl Into<LogReadLimit>,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {
         self.healthy()?;
         let mut positions = self.scan_lock()?;
-        if max_entries == 0 || after_order >= self.order.load(Ordering::Acquire) {
+        let limit = max_entries.into();
+        if limit.entries == 0
+            || after_order >= limit.through
+            || after_order >= self.order.load(Ordering::Acquire)
+        {
             return Ok(LogRead {
                 entries: Vec::new(),
                 cursor: None,
@@ -212,23 +237,18 @@ impl ApprovalJournal {
         }
         let (mut streams, resumed) =
             self.streams_from(after_order, cursor.or_else(|| positions.at(after_order)))?;
-        let (maximum, start_order, start_term) = match resumed {
-            Some(valid) => (max_entries, valid.order, valid.term),
-            None => (usize::MAX, 0, 0),
-        };
+        let (start_order, start_term) = resumed.map_or((0, 0), |c| (c.order, c.term));
         let mut entries = Vec::new();
         let mut payload_bytes = 0usize;
         let (_, last_order, last_term, ends) = merge_from(
             &mut streams,
-            maximum,
+            limit,
+            after_order,
             start_order,
             start_term,
-            |payload, record, decision| {
+            |payload, record, decision, _| {
                 if decision.order <= after_order {
                     return Ok(true);
-                }
-                if entries.len() >= max_entries {
-                    return Ok(false);
                 }
                 let (origin_incarnation, origin_sequence) = decision.origin.ok_or_else(|| {
                     Error::Conflict("approval journal record is not a replicated entry".into())
@@ -303,17 +323,16 @@ impl ApprovalJournal {
         }
         let (mut streams, resumed) = self.streams_from(hint.map_or(0, |c| c.order), hint)?;
         let (start, term) = resumed.map_or((0, 0), |c| (c.order, c.term));
-        let mut lanes = streams.each_ref().map(|s| s.cursor);
         merge_from(
             &mut streams,
-            usize::try_from(order - start).unwrap_or(usize::MAX),
+            LogReadLimit {
+                entries: usize::MAX,
+                through: order,
+            },
+            0,
             start,
             term,
-            |payload, record, decision| {
-                if decision.order > order {
-                    return Ok(false);
-                }
-                lanes[payload.lane()] = record.cut;
+            |_, _, decision, lanes| {
                 positions.remember(self.position(decision.order, decision.term, lanes));
                 Ok(true)
             },

@@ -8,7 +8,7 @@ mod origin;
 pub use origin::ProjectionOrigin;
 mod supersede;
 
-pub use log::{LogEntry, LogRead, LogReadCursor};
+pub use log::{LogEntry, LogRead, LogReadCursor, LogReadLimit};
 pub use supersede::{ActiveSlot, SlotReplacement};
 
 use crate::journal::format::Identity;

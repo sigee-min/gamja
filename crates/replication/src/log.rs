@@ -27,9 +27,7 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Weak},
 };
-use volume::journal::approval::{
-    ApprovalJournal, LogEntry, LogRead, LogReadCursor, ReplicatedRecord,
-};
+use volume::journal::approval::{ApprovalJournal, LogEntry, LogRead, ReplicatedRecord};
 
 /// One logical mutation emitted by a secondary `MicroStoreShard` (`shard_id > 0`)
 /// to be sequenced and quorum-replicated through Shard 0's Raft log.
@@ -65,11 +63,11 @@ pub trait ApprovalApplyPort: Send + Sync {
     fn truncate_after(&self, order: u64) -> Result<()>;
 
     /// Read held entries after `after_order` (entries below the checkpoint are not held),
-    /// resuming from `cursor` when it still points into the current journal window.
+    /// bounded by the inclusive end order even when the checkpoint advances.
     fn read_log(
         &self,
         after_order: u64,
-        cursor: Option<LogReadCursor>,
+        through: u64,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
@@ -327,7 +325,7 @@ impl ReplicatedLog {
             }
             let remaining = usize::try_from(target - archived).unwrap_or(usize::MAX);
             let limit = remaining.min(MAX_BATCH_ENTRIES);
-            let read = journal.read_log(archived, None, limit, MAX_BATCH_BYTES, true)?;
+            let read = journal.read_log(archived, target, limit, MAX_BATCH_BYTES, true)?;
             let mut entries: VecDeque<LogEntry> = read.entries.into();
             let Some(first) = entries.front() else {
                 return Err(Error::Corruption(
@@ -412,11 +410,23 @@ impl ReplicatedLog {
         max_batches: usize,
         max_bytes: usize,
     ) -> Result<FetchSlice> {
+        self.read_through(after_order, u64::MAX, max_batches, max_bytes)
+    }
+
+    fn read_through(
+        &self,
+        after_order: u64,
+        through: u64,
+        max_batches: usize,
+        max_bytes: usize,
+    ) -> Result<FetchSlice> {
         let journal = self.journal()?;
         let committed = self.committed_floor()?;
-        let last = journal.last_order();
+        let last = journal.last_order().min(through);
         if after_order < self.archive.last_order() {
-            let mut slice = self.archive.fetch(after_order, max_batches, max_bytes)?;
+            let mut slice =
+                self.archive
+                    .fetch_through(after_order, last, max_batches, max_bytes)?;
             slice.has_more |= slice
                 .batches
                 .last()
@@ -435,13 +445,17 @@ impl ReplicatedLog {
         let mut entries: VecDeque<LogEntry> = journal
             .read_log(
                 after_order,
-                None,
+                last,
                 max_batches.saturating_mul(MAX_BATCH_ENTRIES),
                 max_bytes,
                 true,
             )?
             .entries
             .into();
+        #[cfg(test)]
+        for e in &entries {
+            crate::election_tests::count_overlap(e.payload.as_ref().map_or(0, Vec::len), 0);
+        }
         match entries.front() {
             Some(first) if first.order == after_order + 1 => {}
             Some(first) => {
@@ -471,15 +485,12 @@ impl ReplicatedLog {
         let mut held = Vec::new();
         let mut cursor = after_order;
         while cursor < through {
-            let slice = self.read(cursor, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)?;
+            let slice = self.read_through(cursor, through, MAX_BATCH_ENTRIES, MAX_BATCH_BYTES)?;
             if slice.batches.is_empty() {
                 break;
             }
             for batch in slice.batches {
                 for entry in batch.entries {
-                    if entry.order > through {
-                        return Ok(held);
-                    }
                     if entry.order != cursor + 1 {
                         return Err(Error::Corruption(
                             "replicated log read is not contiguous".into(),

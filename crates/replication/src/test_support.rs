@@ -367,7 +367,7 @@ impl ApprovalApplyPort for MemoryJournal {
     fn read_log(
         &self,
         after_order: u64,
-        _cursor: Option<volume::journal::approval::LogReadCursor>,
+        through: u64,
         max_entries: usize,
         _max_payload_bytes: usize,
         with_payload: bool,
@@ -376,7 +376,7 @@ impl ApprovalApplyPort for MemoryJournal {
             .entries
             .lock()
             .iter()
-            .filter(|entry| entry.order > after_order)
+            .filter(|entry| entry.order > after_order && entry.order <= through)
             .take(max_entries)
             .map(|entry| {
                 let mut entry = entry.clone();

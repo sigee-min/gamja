@@ -79,8 +79,7 @@ impl ReplicaApplier {
     }
 
     /// Optionally link a local Primary [`QuorumCoordinator`] via a `Weak` handle so
-    /// incoming higher-term RPCs step down leadership immediately and `FetchLog` reports
-    /// the live `committed_order`.
+    /// incoming higher-term RPCs step down leadership immediately.
     pub fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
         *self.coordinator.lock() = Some(Arc::downgrade(coordinator));
     }
