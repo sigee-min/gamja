@@ -12,13 +12,10 @@ use crate::{
     vector::VectorGatewayBackend,
 };
 use contracts::table::{
-    AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-    GetItemReq, GetItemResp, Item, KeyAttribute, KeyScalar, KeySchema, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-    QueryReq, QueryResp, ReplicaGroupId, TableId, TableKey, TableMetricsSnapshot, TablePort,
-    TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-    VectorSearchPort,
+    AttributeType, CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, Item,
+    KeyAttribute, KeyScalar, KeySchema, PartitionDirectorySnapshot, PartitionId, PartitionRange,
+    PutItemReq, PutItemResp, ReplicaGroupId, TableId, TableKey, TableMetricsSnapshot, TablePort,
+    TableSchema, VectorSearchPort,
 };
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
@@ -163,7 +160,10 @@ impl FencedMemStorage {
     }
 }
 
-impl TablePort for FencedMemStorage {
+impl contracts::test_support::TestTablePort for FencedMemStorage {
+    fn unexpected_call(&self) -> model::Error {
+        unreachable!()
+    }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         let schema = self.load_fenced_schema(req.table_id)?;
         let key = TableKey::from_item(&req.item, &schema.key_schema)?;
@@ -182,33 +182,6 @@ impl TablePort for FencedMemStorage {
         })
     }
 
-    fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        unreachable!()
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-        unreachable!()
-    }
-    fn query(&self, _: &QueryReq) -> model::Result<QueryResp> {
-        unreachable!()
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
-        unreachable!()
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        unreachable!()
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> model::Result<TransactWriteResp> {
-        unreachable!()
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> model::Result<PrepareTransactResp> {
-        unreachable!()
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
-        unreachable!()
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
-        unreachable!()
-    }
     fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
         unreachable!()
     }
@@ -218,6 +191,7 @@ impl TablePort for FencedMemStorage {
         Some(Arc::new(cloned))
     }
 }
+contracts::test_support::impl_table_port!(FencedMemStorage);
 
 struct FencedExecutor {
     storage: Arc<FencedMemStorage>,

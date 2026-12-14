@@ -16,7 +16,7 @@ use crate::{
 use bytes::Bytes;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId, TableId,
-    TablePort, TableScanPort, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    TablePort, VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
@@ -146,66 +146,6 @@ impl TestTablePort for GatedTablePort {
         self.dp_gate.maybe_block();
         Ok(GetItemResp { item: None })
     }
-}
-
-impl TablePort for GatedTablePort {
-    fn put_item(
-        &self,
-        r: &contracts::table::PutItemReq,
-    ) -> ModelResult<contracts::table::PutItemResp> {
-        TestTablePort::put_item(self, r)
-    }
-    fn get_item(&self, r: &GetItemReq) -> ModelResult<GetItemResp> {
-        TestTablePort::get_item(self, r)
-    }
-    fn update_item(
-        &self,
-        r: &contracts::table::UpdateItemReq,
-    ) -> ModelResult<contracts::table::UpdateItemResp> {
-        TestTablePort::update_item(self, r)
-    }
-    fn delete_item(
-        &self,
-        r: &contracts::table::DeleteItemReq,
-    ) -> ModelResult<contracts::table::DeleteItemResp> {
-        TestTablePort::delete_item(self, r)
-    }
-    fn batch_get(
-        &self,
-        r: &contracts::table::BatchGetReq,
-    ) -> ModelResult<contracts::table::BatchGetResp> {
-        TestTablePort::batch_get(self, r)
-    }
-    fn batch_write(
-        &self,
-        r: &contracts::table::BatchWriteReq,
-    ) -> ModelResult<contracts::table::BatchWriteResp> {
-        TestTablePort::batch_write(self, r)
-    }
-    fn query(&self, r: &contracts::table::QueryReq) -> ModelResult<contracts::table::QueryResp> {
-        TestTablePort::query(self, r)
-    }
-    fn transact_write(
-        &self,
-        r: &contracts::table::TransactWriteReq,
-    ) -> ModelResult<contracts::table::TransactWriteResp> {
-        TestTablePort::transact_write(self, r)
-    }
-    fn prepare_transact_item(
-        &self,
-        r: &contracts::table::PrepareTransactReq,
-    ) -> ModelResult<contracts::table::PrepareTransactResp> {
-        TestTablePort::prepare_transact_item(self, r)
-    }
-    fn commit_transact(&self, r: &contracts::table::CommitTransactReq) -> ModelResult<()> {
-        TestTablePort::commit_transact(self, r)
-    }
-    fn abort_transact(&self, r: &contracts::table::AbortTransactReq) -> ModelResult<()> {
-        TestTablePort::abort_transact(self, r)
-    }
-    fn table_metrics(&self, id: TableId) -> ModelResult<contracts::table::TableMetricsSnapshot> {
-        TestTablePort::table_metrics(self, id)
-    }
     fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
         Some(Arc::new(Self {
             dp_gate: Arc::clone(&self.dp_gate),
@@ -213,11 +153,7 @@ impl TablePort for GatedTablePort {
     }
 }
 
-impl TableScanPort for GatedTablePort {
-    fn scan(&self, r: &contracts::table::ScanReq) -> ModelResult<contracts::table::ScanResp> {
-        TestTablePort::scan(self, r)
-    }
-}
+contracts::test_support::impl_table_port!(GatedTablePort, scan);
 
 impl VectorSearchPort for GatedTablePort {
     fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {

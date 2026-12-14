@@ -470,7 +470,7 @@ mod tests {
             })
         }
     }
-    impl_table_port!(Index);
+    impl_table_port!(Index, scan);
 
     #[test]
     fn query_round_trips_secondary_positions() {

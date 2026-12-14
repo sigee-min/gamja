@@ -306,13 +306,10 @@ fn merge_telemetry(
 mod fanout_tests {
     use super::*;
     use contracts::table::{
-        AbortTransactReq, AttributeType, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
-        GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema,
-        MultiVectorQueryReq, MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, StreamConsumerPort, TableName, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AttributeType, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
+        HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq,
+        MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp, ProvisionedThroughput,
+        StreamConsumerPort, TableName, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     };
     use model::{Error, Result};
     use parking_lot::{Condvar, Mutex};
@@ -379,33 +376,9 @@ mod fanout_tests {
         }
     }
 
-    impl TablePort for StubTableNode {
-        fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-            Err(Error::NotFound)
-        }
-        fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-            Err(Error::NotFound)
-        }
-        fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-            Err(Error::NotFound)
-        }
-        fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-            Err(Error::NotFound)
-        }
-        fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            Err(Error::NotFound)
+    impl contracts::test_support::TestTablePort for StubTableNode {
+        fn unexpected_call(&self) -> model::Error {
+            Error::NotFound
         }
         fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
             Ok(())
@@ -423,6 +396,7 @@ mod fanout_tests {
             self.metrics.get(&table_id).copied().ok_or(Error::NotFound)
         }
     }
+    contracts::test_support::impl_table_port!(StubTableNode);
 
     impl VectorSearchPort for StubTableNode {
         fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

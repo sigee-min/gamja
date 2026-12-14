@@ -7,11 +7,8 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use contracts::table::{
-    AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CommitTransactReq,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp,
+    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
+    QueryResp, TableId, TableMetricsSnapshot, TablePort, UpdateItemReq, UpdateItemResp,
 };
 use kvstore::pubsub::{
     DEFAULT_ACTIVATION_TIMEOUT, DEFAULT_MAX_INFLIGHT_POLLS, PubSubBroker, PubSubConfig, PubSubScope,
@@ -41,7 +38,10 @@ impl SlowQueryTablePort {
     }
 }
 
-impl TablePort for SlowQueryTablePort {
+impl contracts::test_support::TestTablePort for SlowQueryTablePort {
+    fn unexpected_call(&self) -> model::Error {
+        Error::InvalidArgument("unused in test".into())
+    }
     fn put_item(&self, _req: &PutItemReq) -> Result<PutItemResp> {
         Ok(PutItemResp { attributes: None })
     }
@@ -69,34 +69,11 @@ impl TablePort for SlowQueryTablePort {
         })
     }
 
-    fn batch_get(&self, _req: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
-    fn batch_write(&self, _req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
-    fn transact_write(&self, _req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
-    fn prepare_transact_item(&self, _req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
-    fn commit_transact(&self, _req: &CommitTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
-    fn abort_transact(&self, _req: &AbortTransactReq) -> Result<()> {
-        Err(Error::InvalidArgument("unused in test".into()))
-    }
-
     fn table_metrics(&self, _table_id: TableId) -> Result<TableMetricsSnapshot> {
         Ok(TableMetricsSnapshot::default())
     }
 }
+contracts::test_support::impl_table_port!(SlowQueryTablePort);
 
 #[tokio::test]
 async fn psubscribe_64_pattern_burst_activates_under_agent_max_workers_2() {

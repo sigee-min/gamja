@@ -510,13 +510,10 @@ mod tests {
     use crate::{Config, multipart::records::read_quota};
     use contracts::{
         table::{
-            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-            EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
+            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, PartitionDirectoryPort,
             PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
-            TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            PlatformTableEnsurePort, TableId, TableName, TablePort, TableSchema, TransactWriteReq,
+            TransactWriteResp,
         },
         test_support::MemTable,
     };
@@ -553,27 +550,9 @@ mod tests {
         }
     }
 
-    impl TablePort for CountingTablePort {
-        fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
-            self.inner.query(req)
-        }
-        fn batch_get(&self, req: &BatchGetReq) -> model::Result<BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(&self, req: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-            self.inner.batch_write(req)
+    impl contracts::test_support::TestTablePort for CountingTablePort {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.inner)
         }
         fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
             if let Some(gate) = self.gate.lock().take() {
@@ -585,22 +564,8 @@ mod tests {
                 .fetch_max(req.items.len(), AtomicOrdering::SeqCst);
             self.inner.transact_write(req)
         }
-        fn prepare_transact_item(
-            &self,
-            req: &PrepareTransactReq,
-        ) -> model::Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> model::Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> model::Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, table_id: TableId) -> model::Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
     }
+    contracts::test_support::impl_table_port!(CountingTablePort);
 
     impl PartitionDirectoryPort for CountingTablePort {
         fn get_table_schema(&self, table_id: TableId) -> model::Result<TableSchema> {

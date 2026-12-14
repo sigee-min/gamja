@@ -254,14 +254,11 @@ pub(crate) mod tests {
     use super::*;
     use contracts::{
         table::{
-            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+            AttributeValue, BatchGetReq, BatchGetResp, DeleteItemReq, DeleteItemResp,
             EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
             KeyScalar, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-            PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-            PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, TableId, TableKey,
-            TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            PlatformTableClient, PlatformTableEnsurePort, PutItemReq, PutItemResp, QueryReq,
+            QueryResp, ReturnValues, TableId, TableKey, TableName, TablePort, TableSchema,
             platform_specs::{registry_manifests_spec, registry_tags_spec},
         },
         test_support::MemTable,
@@ -368,7 +365,10 @@ pub(crate) mod tests {
         }
     }
 
-    impl TablePort for CountingTables {
+    impl contracts::test_support::TestTablePort for CountingTables {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.inner)
+        }
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
             self.check_write()?;
             self.inner.put_item(req)
@@ -376,9 +376,6 @@ pub(crate) mod tests {
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
             self.get_calls.lock().push(format!("{:?}", req.key.sk));
             self.inner.get_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.inner.update_item(req)
         }
         fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
             self.check_write()?;
@@ -471,25 +468,8 @@ pub(crate) mod tests {
                 }
             }
         }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
     }
+    contracts::test_support::impl_table_port!(CountingTables);
 
     impl PartitionDirectoryPort for CountingTables {
         fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {

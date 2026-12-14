@@ -25,7 +25,10 @@ impl Router {
     }
 }
 
-impl TablePort for Router {
+impl contracts::test_support::TestTablePort for Router {
+    fn unexpected_call(&self) -> model::Error {
+        unreachable!()
+    }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         let KeyScalar::String(pk) = &req.key.pk else {
             panic!("expected string partition key")
@@ -54,31 +57,11 @@ impl TablePort for Router {
         self.engine(pk).transact_write(req)
     }
 
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        unreachable!()
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        unreachable!()
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unreachable!()
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        unreachable!()
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        unreachable!()
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        unreachable!()
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        unreachable!()
-    }
     fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
         unreachable!()
     }
 }
+contracts::test_support::impl_table_port!(Router);
 
 struct Client {
     store: VaultStore,

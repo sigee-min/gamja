@@ -1,11 +1,9 @@
 use super::{ResolvedTxAction, Table2pcCoordinator, Tx2pcError, Tx2pcResolver};
 use contracts::table::decision::*;
 use contracts::table::{
-    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PartitionId,
-    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactId, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, UpdateItemReq, UpdateItemResp,
+    AbortTransactReq, AttributeValue, CommitTransactReq, PartitionId, PrepareTransactReq,
+    PrepareTransactResp, TableId, TableMetricsSnapshot, TablePort, TransactId, TransactWriteAction,
+    TransactWriteReq, TransactWriteResp,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -73,27 +71,9 @@ impl MockParticipant {
     }
 }
 
-impl TablePort for MockParticipant {
-    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
+impl contracts::test_support::TestTablePort for MockParticipant {
+    fn unexpected_call(&self) -> model::Error {
+        Error::invalid_input("table_2pc_mock", "unused in 2pc mock")
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         assert!(req.client_request_token.is_none());
@@ -167,6 +147,7 @@ impl TablePort for MockParticipant {
         Err(Error::invalid_input("table_2pc_mock", "unused in 2pc mock"))
     }
 }
+contracts::test_support::impl_table_port!(MockParticipant);
 
 type Routes = Vec<(PartitionId, Arc<dyn TablePort>)>;
 

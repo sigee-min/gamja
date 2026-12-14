@@ -109,7 +109,7 @@ impl TestTablePort for SplitAgent {
         })
     }
 }
-impl_table_port!(SplitAgent);
+impl_table_port!(SplitAgent, scan);
 impl VectorSearchPort for SplitAgent {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
         Err(Error::NotFound)

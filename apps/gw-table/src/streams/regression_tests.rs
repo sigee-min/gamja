@@ -795,7 +795,7 @@ struct RpcStreamFixturePort {
 }
 
 impl TestTablePort for RpcStreamFixturePort {}
-impl_table_port!(RpcStreamFixturePort);
+impl_table_port!(RpcStreamFixturePort, scan);
 
 impl VectorSearchPort for RpcStreamFixturePort {
     fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {

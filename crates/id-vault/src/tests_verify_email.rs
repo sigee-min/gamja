@@ -13,11 +13,8 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use contracts::table::{
-    AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CommitTransactReq,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp,
+    GetItemReq, GetItemResp, PutItemReq, PutItemResp, TableId, TablePort, TransactWriteReq,
+    TransactWriteResp,
 };
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
@@ -98,7 +95,10 @@ impl BarrierTablePort {
     }
 }
 
-impl TablePort for BarrierTablePort {
+impl contracts::test_support::TestTablePort for BarrierTablePort {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         if req.table_id == self.target_table {
             self.pause_before_write();
@@ -136,26 +136,6 @@ impl TablePort for BarrierTablePort {
         res
     }
 
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         if req
             .items
@@ -169,23 +149,8 @@ impl TablePort for BarrierTablePort {
         }
         self.inner.transact_write(req)
     }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(BarrierTablePort);
 
 fn extract_otp(mail_body: &str) -> String {
     mail_body

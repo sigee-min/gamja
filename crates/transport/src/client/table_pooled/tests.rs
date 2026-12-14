@@ -69,7 +69,10 @@ struct MockPort {
     epoch: AtomicU64,
     schema_calls: AtomicUsize,
 }
-impl TablePort for MockPort {
+impl contracts::test_support::TestTablePort for MockPort {
+    fn unexpected_call(&self) -> model::Error {
+        Error::NotFound
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         if self.epoch.load(Ordering::Acquire) == 1 {
             return Err(contracts::table::partition_out_of_split_range(
@@ -87,27 +90,6 @@ impl TablePort for MockPort {
             )])),
         })
     }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::NotFound)
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::NotFound)
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::NotFound)
-    }
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
         Ok(())
     }
@@ -118,6 +100,7 @@ impl TablePort for MockPort {
         Err(Error::NotFound)
     }
 }
+contracts::test_support::impl_table_port!(MockPort);
 impl VectorSearchPort for MockPort {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
         Err(Error::NotFound)
@@ -1110,33 +1093,9 @@ struct SchemaRpcMock {
     by_name_calls: AtomicUsize,
 }
 
-impl TablePort for SchemaRpcMock {
-    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-        Err(Error::NotFound)
-    }
-    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-        Err(Error::NotFound)
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::NotFound)
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::NotFound)
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::NotFound)
+impl contracts::test_support::TestTablePort for SchemaRpcMock {
+    fn unexpected_call(&self) -> model::Error {
+        Error::NotFound
     }
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
         Ok(())
@@ -1148,6 +1107,7 @@ impl TablePort for SchemaRpcMock {
         Err(Error::NotFound)
     }
 }
+contracts::test_support::impl_table_port!(SchemaRpcMock);
 
 impl VectorSearchPort for SchemaRpcMock {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

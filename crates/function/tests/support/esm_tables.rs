@@ -13,11 +13,10 @@ use bytes::Bytes;
 use contracts::{
     slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     table::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_PLATFORM_ITEM_BYTES,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
+        AbortTransactReq, CommitTransactReq, DeleteItemReq, DeleteItemResp,
+        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+        MAX_PLATFORM_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
         PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName,
         TablePort, TableSchema, TransactId, TransactWriteReq, TransactWriteResp, UpdateItemReq,
         UpdateItemResp,
@@ -185,7 +184,10 @@ impl PlatformTableEnsurePort for ShardedEsmTables {
     }
 }
 
-impl TablePort for ShardedEsmTables {
+impl contracts::test_support::TestTablePort for ShardedEsmTables {
+    fn unexpected_call(&self) -> model::Error {
+        unreachable!()
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         let response = self.engine(req.table_id).put_item(req)?;
         if self.lose_next_put_ack.swap(false, Ordering::SeqCst) {
@@ -216,12 +218,6 @@ impl TablePort for ShardedEsmTables {
                 .fetch_add(1, Ordering::SeqCst);
         }
         self.engine(req.table_id).query(req)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        unreachable!()
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        unreachable!()
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         assert!(
@@ -287,16 +283,8 @@ impl TablePort for ShardedEsmTables {
             committed_at_ms: now_ms(),
         })
     }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        unreachable!()
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        unreachable!()
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        unreachable!()
-    }
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
         self.engine(table_id).table_metrics(table_id)
     }
 }
+contracts::test_support::impl_table_port!(ShardedEsmTables);

@@ -10,13 +10,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::{InMemoryTablePort, MockClock};
-use contracts::table::{
-    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PrepareTransactReq,
-    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp,
-};
+use contracts::table::{AttributeValue, QueryReq, QueryResp, TableId, TablePort};
 use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope, channel_stripe, pubsub_pk};
 use kvstore::resp::RespValue;
 use model::{Error, Result};
@@ -61,23 +55,10 @@ impl FaultingTablePort {
     }
 }
 
-impl TablePort for FaultingTablePort {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
+impl contracts::test_support::TestTablePort for FaultingTablePort {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
     }
-
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         let previous = self.query_attempts.fetch_add(1, Ordering::SeqCst);
         if previous > 0
@@ -121,35 +102,8 @@ impl TablePort for FaultingTablePort {
             _ => self.inner.query(req),
         }
     }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.inner.transact_write(req)
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(FaultingTablePort);
 
 fn broker_with(
     table: &Arc<FaultingTablePort>,

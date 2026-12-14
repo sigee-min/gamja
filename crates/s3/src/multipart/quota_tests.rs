@@ -9,13 +9,11 @@ use std::{
 use contracts::{
     ObjectService,
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, MAX_TRANSACT_WRITE_ITEMS,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-        PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
-        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeValue, BatchGetReq, BatchGetResp, EnsurePlatformTablesReply,
+        EnsurePlatformTablesRequest, MAX_TRANSACT_WRITE_ITEMS, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
+        TableId, TableName, TablePort, TableSchema, TransactWriteAction, TransactWriteReq,
+        TransactWriteResp,
     },
     test_support::MemTable,
 };
@@ -87,23 +85,10 @@ impl CrashInjectTable {
     }
 }
 
-impl TablePort for CrashInjectTable {
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
+impl contracts::test_support::TestTablePort for CrashInjectTable {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(self.inner.as_ref())
     }
-
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         let resp = self.inner.batch_get(req)?;
         let pause = self.pause_on_batch_get.lock().take();
@@ -112,10 +97,6 @@ impl TablePort for CrashInjectTable {
             resume.wait();
         }
         Ok(resp)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -145,27 +126,8 @@ impl TablePort for CrashInjectTable {
         }
         Ok(resp)
     }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(CrashInjectTable);
 
 impl PartitionDirectoryPort for CrashInjectTable {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {

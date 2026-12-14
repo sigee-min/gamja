@@ -759,7 +759,10 @@ mod checkpoint_failure {
         fail_at: usize,
     }
 
-    impl TablePort for Fault {
+    impl contracts::test_support::TestTablePort for Fault {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(self.inner.as_ref())
+        }
         fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
             for action in &req.items {
                 if let TransactWriteAction::Put { item, .. } = action.as_ref()
@@ -776,41 +779,8 @@ mod checkpoint_failure {
             }
             self.inner.transact_write(req)
         }
-
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.inner.get_item(req)
-        }
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            self.inner.put_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
-        fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            self.inner.query(req)
-        }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(id)
-        }
     }
+    contracts::test_support::impl_table_port!(Fault);
 
     #[tokio::test]
     async fn bisected_partial_failure_resumes_only_uncommitted_work() {

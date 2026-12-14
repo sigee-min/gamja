@@ -4,13 +4,7 @@ use super::{ClusterTestPki, SignedCall, h2_send, signed_h2_request};
 use crate::{BaseConfig, http::ClusterTlsSlot};
 use auth::{Authority, static_key::CreateStaticKeyRequest};
 use contracts::iam_actions::{dynamodb, ecr, lambda, sqs};
-use contracts::table::{
-    AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, CommitTransactReq,
-    DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PlatformTableClient,
-    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId,
-    TableMetricsSnapshot, TablePort, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-    UpdateItemResp, platform_specs::auth_sessions_spec,
-};
+use contracts::table::{PlatformTableClient, platform_specs::auth_sessions_spec};
 use contracts::test_support::MemTable;
 use http::{Response, StatusCode};
 use model::{Error, Result};
@@ -98,12 +92,17 @@ where
     let mem = Arc::new(MemTable::new());
     let tables = PlatformTableClient::from_unified(Arc::clone(&mem));
     let sessions_id = tables.ensure_table(&auth_sessions_spec())?;
-    let table = Arc::new(ObservedTable {
-        mem: Arc::clone(&mem),
-        sessions_id,
-        missing: Notify::new(),
+    let missing = Arc::new(Notify::new());
+    let observed = missing.clone();
+    let table = contracts::test_support::HookedTable::new(mem.clone()).on_get(move |port, req| {
+        let response = port.get_item(req)?;
+        // Before Console starts, the first auth sessions read is for the master.
+        if req.table_id == sessions_id && response.item.is_none() {
+            observed.notify_one();
+        }
+        Ok(response)
     });
-    let mut table_services = TableServices::new(Arc::clone(&table) as Arc<dyn TablePort>);
+    let mut table_services = TableServices::new(Arc::new(table));
     table_services.directory = Some(mem.clone());
     table_services.platform_ensure = Some(mem);
     let agent = start_multiplex_tls(
@@ -138,7 +137,7 @@ where
     let probes = HttpClient::new(Default::default()).map_err(Error::backend)?;
     let mut startup = Box::pin(start(binds));
     let cold = async {
-        table.missing.notified().await;
+        missing.notified().await;
         assert_eq!(
             probe(&probes, probe_addr, "/livez").await?.status,
             StatusCode::OK,
@@ -244,65 +243,4 @@ async fn probe(client: &HttpClient, addr: SocketAddr, path: &str) -> Result<Http
         .send(HttpRequest::get(format!("http://{addr}{path}")))
         .await
         .map_err(Error::backend)
-}
-
-struct ObservedTable {
-    mem: Arc<MemTable>,
-    sessions_id: TableId,
-    missing: Notify,
-}
-
-impl TablePort for ObservedTable {
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let response = self.mem.get_item(req)?;
-        // Before Console is launched, startup's first auth sessions read is for the master.
-        if req.table_id == self.sessions_id && response.item.is_none() {
-            self.missing.notify_one();
-        }
-        Ok(response)
-    }
-
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.mem.put_item(req)
-    }
-
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.mem.update_item(req)
-    }
-
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.mem.delete_item(req)
-    }
-
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.mem.query(req)
-    }
-
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.mem.batch_get(req)
-    }
-
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.mem.batch_write(req)
-    }
-
-    fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        self.mem.transact_write(req)
-    }
-
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.mem.prepare_transact_item(req)
-    }
-
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.mem.commit_transact(req)
-    }
-
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.mem.abort_transact(req)
-    }
-
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.mem.table_metrics(table_id)
-    }
 }

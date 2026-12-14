@@ -249,7 +249,43 @@ def resolve_edges(metadata: dict) -> None:
             raise ValueError("unresolved dependency")
     for pkg in workspace_packages(metadata):
         deps = nodes[pkg["id"]]["dependencies"]
-        pkg["dependencies"] = [{"name": names[key]} for key in deps if key in members]
+        pkg["workspace_deps"] = {names[key] for key in deps if key in members}
+
+
+def fixture_consumers(graph):
+    """Follow feature forwarding and normal dependencies. Dev edges end at the test owner."""
+    packages = workspace_packages(graph)
+    if not any(pkg["name"] == "contracts" and "test-support" in pkg["features"] for pkg in packages):
+        return None
+    users = {"contracts"}
+    active = {("contracts", "test-support")}
+    while True:
+        before = len(active)
+        for pkg in packages:
+            name = pkg["name"]
+            deps = pkg["dependencies"]
+            if "workspace_deps" in pkg and pkg["workspace_deps"] - {d["name"] for d in deps}:
+                return None
+            aliases = {d.get("rename") or d["name"]: d["name"] for d in deps}
+            for feature, refs in pkg["features"].items():
+                for ref in refs:
+                    alias, sep, key = ref.partition("/")
+                    edge = (aliases[alias.rstrip("?")], key) if sep else (name, ref)
+                    if edge in active:
+                        active.add((name, feature))
+            for dep in deps:
+                target = dep["name"]
+                features = [*dep["features"], None]
+                if dep["uses_default_features"]:
+                    features.append("default")
+                if any((target, feature) in active for feature in features):
+                    users.add(name)
+                    if dep["kind"] != "dev":
+                        active.add((name, None))
+            if (name, "default") in active:
+                users.add(name)
+        if len(active) == before:
+            return users if len(users) > 1 else None
 
 
 def select(paths, graphs, *, local=False, changed_only=False):
@@ -267,10 +303,25 @@ def select(paths, graphs, *, local=False, changed_only=False):
             name = pkg["name"]
             folder = Path(pkg["manifest_path"]).parent.relative_to(root).as_posix() + "/"
             folders[folder] = name
-            for dep in pkg["dependencies"]:
-                reverse.setdefault(dep["name"], set()).add(name)
+            for dep in pkg.get("workspace_deps", (d["name"] for d in pkg["dependencies"])):
+                reverse.setdefault(dep, set()).add(name)
+
+    shared = set()
+    fixture_paths = {path for path in paths if path.startswith("crates/contracts/src/test_support/")}
+    if fixture_paths:
+        for graph in graphs:
+            try:
+                users = fixture_consumers(graph)
+            except (KeyError, TypeError):
+                users = None
+            if not users:
+                shared.clear()
+                break
+            shared.update(users)
 
     for path in paths:
+        if shared and path in fixture_paths:
+            continue
         owner = input_owner(path)
         if owner:
             runtime.update(owner.runtime_tests)
@@ -304,6 +355,11 @@ def select(paths, graphs, *, local=False, changed_only=False):
                     reasons[dependent] = f"depends on {current}"
                     if local:
                         queue.append(dependent)
+    # Treat these as test roots only after production reverse expansion.
+    if shared:
+        for name in ({"contracts"} if changed_only else shared):
+            direct.add(name)
+            reasons.setdefault(name, "contracts test support")
     return direct, reasons, tests, runtime, unknown
 
 

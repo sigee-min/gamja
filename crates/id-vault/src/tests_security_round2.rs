@@ -266,7 +266,10 @@ mod round2_tests {
             reads: AtomicUsize,
         }
 
-        impl TablePort for UserReads {
+        impl contracts::test_support::TestTablePort for UserReads {
+            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+                Some(self.inner.as_ref())
+            }
             fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
                 if req.table_id == self.directory
                     && matches!(&req.key.pk, KeyScalar::String(pk) if pk.starts_with("USER#"))
@@ -275,43 +278,8 @@ mod round2_tests {
                 }
                 self.inner.get_item(req)
             }
-            fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-                self.inner.put_item(req)
-            }
-            fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-                self.inner.query(req)
-            }
-            fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-                self.inner.delete_item(req)
-            }
-            fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-                self.inner.update_item(req)
-            }
-            fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-                self.inner.batch_get(req)
-            }
-            fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-                self.inner.batch_write(req)
-            }
-            fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-                self.inner.transact_write(req)
-            }
-            fn prepare_transact_item(
-                &self,
-                req: &PrepareTransactReq,
-            ) -> Result<PrepareTransactResp> {
-                self.inner.prepare_transact_item(req)
-            }
-            fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-                self.inner.commit_transact(req)
-            }
-            fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-                self.inner.abort_transact(req)
-            }
-            fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
-                self.inner.table_metrics(id)
-            }
         }
+        contracts::test_support::impl_table_port!(UserReads);
 
         #[tokio::test]
         async fn one_read_requires_an_active_matching_subject() -> Result<()> {
@@ -1328,48 +1296,9 @@ mod round2_tests {
             hook: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
         }
 
-        impl contracts::table::TablePort for OnCredWriteIntercept {
-            fn put_item(
-                &self,
-                req: &contracts::table::PutItemReq,
-            ) -> Result<contracts::table::PutItemResp> {
-                self.inner.put_item(req)
-            }
-            fn get_item(
-                &self,
-                req: &contracts::table::GetItemReq,
-            ) -> Result<contracts::table::GetItemResp> {
-                self.inner.get_item(req)
-            }
-            fn update_item(
-                &self,
-                req: &contracts::table::UpdateItemReq,
-            ) -> Result<contracts::table::UpdateItemResp> {
-                self.inner.update_item(req)
-            }
-            fn delete_item(
-                &self,
-                req: &contracts::table::DeleteItemReq,
-            ) -> Result<contracts::table::DeleteItemResp> {
-                self.inner.delete_item(req)
-            }
-            fn query(
-                &self,
-                req: &contracts::table::QueryReq,
-            ) -> Result<contracts::table::QueryResp> {
-                self.inner.query(req)
-            }
-            fn batch_get(
-                &self,
-                req: &contracts::table::BatchGetReq,
-            ) -> Result<contracts::table::BatchGetResp> {
-                self.inner.batch_get(req)
-            }
-            fn batch_write(
-                &self,
-                req: &contracts::table::BatchWriteReq,
-            ) -> Result<contracts::table::BatchWriteResp> {
-                self.inner.batch_write(req)
+        impl contracts::test_support::TestTablePort for OnCredWriteIntercept {
+            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+                Some(self.inner.as_ref())
             }
             fn transact_write(
                 &self,
@@ -1394,25 +1323,8 @@ mod round2_tests {
                 }
                 self.inner.transact_write(req)
             }
-            fn prepare_transact_item(
-                &self,
-                req: &contracts::table::PrepareTransactReq,
-            ) -> Result<contracts::table::PrepareTransactResp> {
-                self.inner.prepare_transact_item(req)
-            }
-            fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
-                self.inner.commit_transact(req)
-            }
-            fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
-                self.inner.abort_transact(req)
-            }
-            fn table_metrics(
-                &self,
-                table_id: contracts::table::TableId,
-            ) -> Result<contracts::table::TableMetricsSnapshot> {
-                self.inner.table_metrics(table_id)
-            }
         }
+        contracts::test_support::impl_table_port!(OnCredWriteIntercept);
 
         impl contracts::table::PlatformTableEnsurePort for OnCredWriteIntercept {
             fn ensure_platform_tables(

@@ -9,13 +9,11 @@ use contracts::{
         AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
         BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq, BatchWriteResp,
         BatchWriteTableOps, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-        DeleteItemReq, DeleteItemResp, FusionStrategy, GetItemReq, GetItemResp, HybridQueryReq,
-        HybridQueryResp, HybridScoredItem, KeyAttribute, KeyScalar, KeySchema, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq,
-        PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScoredTableItem, StreamConsumerPort, TableKey, TableMetricsSnapshot, TableName, TablePort,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp, VectorSearchHit, VectorSearchPort,
+        FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem, KeyAttribute, KeyScalar,
+        KeySchema, MultiVectorQueryReq, MultiVectorQueryResp, PartitionRange, PollCdcReq,
+        PollCdcResp, ProvisionedThroughput, QueryReq, ScoredTableItem, StreamConsumerPort,
+        TableKey, TableMetricsSnapshot, TableName, TablePort, VectorQueryReq, VectorQueryResp,
+        VectorSearchHit, VectorSearchPort,
     },
 };
 use parking_lot::{Condvar, Mutex};
@@ -117,21 +115,9 @@ impl FanoutAgent {
     }
 }
 
-impl TablePort for FanoutAgent {
-    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-        Err(Error::NotFound)
-    }
-    fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
-        Err(Error::NotFound)
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::NotFound)
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::NotFound)
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
+impl contracts::test_support::TestTablePort for FanoutAgent {
+    fn unexpected_call(&self) -> model::Error {
+        Error::NotFound
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_calls.fetch_add(1, Ordering::AcqRel);
@@ -203,12 +189,6 @@ impl TablePort for FanoutAgent {
         }
         Ok(BatchWriteResp { unprocessed })
     }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::NotFound)
-    }
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
         Ok(())
     }
@@ -219,6 +199,7 @@ impl TablePort for FanoutAgent {
         Err(Error::NotFound)
     }
 }
+contracts::test_support::impl_table_port!(FanoutAgent);
 
 impl VectorSearchPort for FanoutAgent {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {

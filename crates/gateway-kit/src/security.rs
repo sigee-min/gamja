@@ -487,13 +487,10 @@ mod tests {
             put_quarantine_record_transact, quarantine_record_item, quarantine_record_key,
         },
         table::{
-            AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-            BatchWriteResp, CommitTransactReq, DeleteItemReq, DeleteItemResp,
-            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
-            KeyCondition, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemReq,
-            PutItemResp, QueryReq, QueryResp, TableId, TableMetricsSnapshot, TableName, TablePort,
-            TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            AttributeValue, DeleteItemReq, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+            GetItemReq, GetItemResp, KeyCondition, PartitionDirectoryPort,
+            PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PutItemReq,
+            QueryReq, QueryResp, TableId, TableName, TablePort, TableSchema, TransactWriteReq,
             platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
@@ -633,9 +630,9 @@ mod tests {
         }
     }
 
-    impl TablePort for ToggleShieldTable {
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            self.inner.put_item(req)
+    impl contracts::test_support::TestTablePort for ToggleShieldTable {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.inner)
         }
         fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
             self.get_item_calls.fetch_add(1, Ordering::AcqRel);
@@ -664,12 +661,6 @@ mod tests {
                 )),
             }
         }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.inner.update_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.inner.delete_item(req)
-        }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
             let call_no = self.query_calls.fetch_add(1, Ordering::AcqRel) + 1;
             if !req.consistent_read {
@@ -691,28 +682,8 @@ mod tests {
             }
             Ok(resp)
         }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            self.inner.batch_get(req)
-        }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.inner.batch_write(req)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            self.inner.transact_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.inner.prepare_transact_item(req)
-        }
-        fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-            self.inner.commit_transact(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.inner.abort_transact(req)
-        }
-        fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-            self.inner.table_metrics(table_id)
-        }
     }
+    contracts::test_support::impl_table_port!(ToggleShieldTable);
 
     impl PartitionDirectoryPort for ToggleShieldTable {
         fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
