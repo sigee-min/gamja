@@ -418,7 +418,6 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     let mut sender = edge.h2c::<Full<Bytes>>().await;
     let session = login(&mut sender).await;
     let dav_auth = issue_dav_credential(&mut sender, &session).await;
-    assert_static_key_crud(&mut sender, &session).await;
 
     let doc = Bytes::from("webdav-over-edge-h2|".repeat(4096));
     let put = session.request(b"PUT", "/dav/docs/edge.txt", doc.clone());
@@ -440,6 +439,9 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     let (status, body) = send(&mut sender, native).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, doc);
+    // Advance the cluster epoch immediately before a sensitive DAV mutation.
+    // Revoking this separate static key must not quarantine the session.
+    assert_static_key_crud(&mut sender, &session).await;
     assert_proppatch_multistatus(&mut sender, &session).await;
     let mut propfind = session.request(b"PROPFIND", "/dav/docs/", Bytes::new());
     propfind
