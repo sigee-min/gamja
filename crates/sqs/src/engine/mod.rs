@@ -237,7 +237,12 @@ impl SqsEngine {
                 .self_weak
                 .upgrade()
                 .ok_or_else(|| SqsError::internal("SQS engine stopped"))?;
-            tokio::task::spawn_blocking(move || run(&engine, req))
+            // Blocking callers can poll the port directly without a Tokio runtime.
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return run(&engine, req);
+            };
+            handle
+                .spawn_blocking(move || run(&engine, req))
                 .await
                 .map_err(|_| SqsError::internal("SQS storage worker failed"))?
         })
