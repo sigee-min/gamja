@@ -219,10 +219,7 @@ impl PlatformFunctionMetadataStore {
                     ))
                 })
                 .collect::<FunctionResult<Vec<_>>>()?;
-            let req = TransactWriteReq {
-                client_request_token: None,
-                items,
-            };
+            let req = TransactWriteReq::untokenized(items);
             if !retry_item_lock(|| self.client.tables().transact_write(&req))? {
                 return Err(service_error("Checkpoint cleanup failed"));
             }
