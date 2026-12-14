@@ -13,8 +13,9 @@ use contracts::{
         encode_branch_rpc_req, encode_stack_branch_rpc_req,
     },
     branch_stack::{
-        CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchError, StackBranchPort,
-        StackBranchResult, StackRef,
+        Admitted, CreateRestorePoint, CreateStackReq, ListStackReq, MergeReq, Page, Promote,
+        RestorePoint, RollbackReport, RollbackReq, StackAuthContext, StackBranchError,
+        StackBranchPort, StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
     },
     rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
@@ -167,19 +168,25 @@ impl BranchClient {
     }
 }
 
+macro_rules! stack_reply {
+    ($client:expr,$wire:expr,$variant:ident) => {
+        match $client.stack_call(&$wire) {
+            Ok(StackBranchRpcResp::$variant(res)) => res,
+            Ok(_) => Err(StackBranchError::Internal(
+                "unexpected stack branch RPC reply variant".into(),
+            )),
+            Err(e) => Err(StackBranchError::Internal(e.to_string())),
+        }
+    };
+}
+
 impl StackBranchPort for BranchClient {
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
         let wire = StackBranchRpcReq::Create {
             ctx: ctx.clone(),
             req,
         };
-        match self.stack_call(&wire) {
-            Ok(StackBranchRpcResp::Stack(res)) => res,
-            Ok(_) => Err(StackBranchError::Internal(
-                "unexpected stack branch RPC reply variant".into(),
-            )),
-            Err(e) => Err(StackBranchError::Internal(e.to_string())),
-        }
+        stack_reply!(self, wire, Stack)
     }
 
     fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
@@ -187,13 +194,7 @@ impl StackBranchPort for BranchClient {
             ctx: ctx.clone(),
             name: name.to_owned(),
         };
-        match self.stack_call(&wire) {
-            Ok(StackBranchRpcResp::Stack(res)) => res,
-            Ok(_) => Err(StackBranchError::Internal(
-                "unexpected stack branch RPC reply variant".into(),
-            )),
-            Err(e) => Err(StackBranchError::Internal(e.to_string())),
-        }
+        stack_reply!(self, wire, Stack)
     }
 
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
@@ -201,13 +202,7 @@ impl StackBranchPort for BranchClient {
             ctx: ctx.clone(),
             req,
         };
-        match self.stack_call(&wire) {
-            Ok(StackBranchRpcResp::Page(res)) => res,
-            Ok(_) => Err(StackBranchError::Internal(
-                "unexpected stack branch RPC reply variant".into(),
-            )),
-            Err(e) => Err(StackBranchError::Internal(e.to_string())),
-        }
+        stack_reply!(self, wire, Page)
     }
 
     fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
@@ -215,13 +210,29 @@ impl StackBranchPort for BranchClient {
             ctx: ctx.clone(),
             name: name.to_owned(),
         };
-        match self.stack_call(&wire) {
-            Ok(StackBranchRpcResp::Unit(res)) => res,
-            Ok(_) => Err(StackBranchError::Internal(
-                "unexpected stack branch RPC reply variant".into(),
-            )),
-            Err(e) => Err(StackBranchError::Internal(e.to_string())),
-        }
+        stack_reply!(self, wire, Unit)
+    }
+    fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage> {
+        stack_reply!(self, StackBranchRpcReq::Diff(req), Diff)
+    }
+    fn merge(&self, req: Admitted<MergeReq>) -> StackBranchResult<StackRef> {
+        stack_reply!(self, StackBranchRpcReq::Merge(req), Stack)
+    }
+    fn promote(&self, req: Admitted<Promote>) -> StackBranchResult<()> {
+        stack_reply!(self, StackBranchRpcReq::Promote(req), Unit)
+    }
+    fn create_restore_point(
+        &self,
+        req: Admitted<CreateRestorePoint>,
+    ) -> StackBranchResult<RestorePoint> {
+        stack_reply!(
+            self,
+            StackBranchRpcReq::CreateRestorePoint(req),
+            RestorePoint
+        )
+    }
+    fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport> {
+        stack_reply!(self, StackBranchRpcReq::Rollback(req), Rollback)
     }
 }
 

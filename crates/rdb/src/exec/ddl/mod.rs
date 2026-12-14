@@ -73,8 +73,8 @@ impl RdbEngine {
                 }
                 let store = self.store_for_database(db.db_id)?;
                 let lock = crate::storage::branch_io::store_commit_lock(&store);
-                self.reclaim_database_storage(&lock.lock(), cluster, &db)?;
-                self.catalog.delete_database(cluster, &name)?;
+                let indexes = self.reclaim_database_storage(&lock.lock(), &db)?;
+                self.delete_database_catalog(cluster, &db, &indexes)?;
                 Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id))
             }
             Statement::CreateSchema {

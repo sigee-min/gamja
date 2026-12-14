@@ -44,7 +44,13 @@ impl BranchStore {
         req: &MergeBranchReq,
         page_size: usize,
     ) -> Result<(MergeReport, DiffReadStats)> {
-        self.merge_branch_checked(req, page_size, |_| Ok(()))
+        self.merge_branch_checked(
+            req,
+            page_size,
+            contracts::branch::MergePass::Apply,
+            |_| Ok(()),
+            || Ok(()),
+        )
     }
 
     /// Routed callers validate merge-ID uniqueness across shards while the canonical execution
@@ -53,7 +59,9 @@ impl BranchStore {
         &self,
         req: &MergeBranchReq,
         page_size: usize,
+        pass: contracts::branch::MergePass,
         check_identity: impl FnOnce(&str) -> Result<()>,
+        check_lease: impl Fn() -> Result<()>,
     ) -> Result<(MergeReport, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
@@ -63,7 +71,7 @@ impl BranchStore {
             &self.registry,
             req,
             self.now_ms(),
-            page_size,
+            (page_size, pass, check_lease),
             check_identity,
         )?;
         Ok((

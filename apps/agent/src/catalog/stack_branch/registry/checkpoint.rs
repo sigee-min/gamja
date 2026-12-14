@@ -64,6 +64,20 @@ pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_et
         attrs::CUTS_PUBLISHED.into(),
         AttributeValue::Bool(row.cuts_published),
     );
+    if let Some(op) = &row.operation {
+        item.insert("operation".into(), AttributeValue::S(op.clone()));
+    }
+    for (i, m) in stack
+        .members
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.service == contracts::branch_stack::MemberService::Rdb)
+    {
+        item.insert(
+            format!("sql_seq_{i}"),
+            AttributeValue::N(m.base_generation.to_string()),
+        );
+    }
     if let Some(err) = &stack.error {
         item.insert(attrs::ERROR.to_owned(), AttributeValue::S(err.clone()));
     }
@@ -84,6 +98,7 @@ pub(in crate::catalog::stack_branch) fn decode_row(
         cut.anchored = true;
     }
     Ok(StackRow {
+        operation: opt_str(item, "operation"),
         index,
         anchored_count,
         cuts_published: plan::published(item)?,
@@ -140,7 +155,9 @@ fn decode_ref(
     for (i, member) in members.iter_mut().enumerate() {
         let pos = position(i, member.shard_id)?;
         member.base_timestamp_ms = as_of_ms;
-        if i < step as usize {
+        if member.service == contracts::branch_stack::MemberService::Rdb {
+            member.base_generation = req_u64(item, &format!("sql_seq_{i}"))?;
+        } else if i < step as usize || item.contains_key("operation") {
             member.base_generation = shard_cuts[pos].base_generation;
         }
     }

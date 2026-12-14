@@ -31,9 +31,9 @@ pub const VAULT_SECRETS_TABLE: &str = "_gamja.vault.secrets";
 pub const VAULT_KMS_AUDIT_TABLE: &str = "_gamja.vault.kms_audit";
 
 pub use branch::{
-    BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
-    StackPlanPart, attrs as branch_stack_attrs, branch_platform_table_specs, branch_stack_pk,
-    branch_stacks_spec,
+    BRANCH_RESTORE_POINTS_TABLE, BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX,
+    BRANCH_STACKS_TABLE, StackPlanPart, attrs as branch_stack_attrs, branch_platform_table_specs,
+    branch_stack_pk, branch_stacks_spec,
 };
 pub use function::{
     ESM_BY_POLL_STATE_INDEX, FUNCTION_ALIAS_BY_TARGET_INDEX, FUNCTION_ALIAS_RECORD_TARGET_FIELD,

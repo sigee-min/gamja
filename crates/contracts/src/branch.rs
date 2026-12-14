@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use std::{fmt, str::FromStr};
 
 pub use crate::branch_merge::{
-    ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, TableMergePort, TypedChange,
-    TypedChangePayload,
+    ApplyOutcome, ApplyReport, BranchMergeApplier, MergeCtx, MergePass, TableMergePort,
+    TypedChange, TypedChangePayload,
 };
 
 /// Reserved canonical name for the default trunk branch.

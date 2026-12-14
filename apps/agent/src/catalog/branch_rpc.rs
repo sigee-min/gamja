@@ -426,6 +426,19 @@ impl BranchRpcHandler for AgentBranchRpc {
 
     fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
         Ok(match req {
+            StackBranchRpcReq::Diff(req) => StackBranchRpcResp::Diff(self.stack_service.diff(req)),
+            StackBranchRpcReq::Merge(req) => {
+                StackBranchRpcResp::Stack(self.stack_service.merge(req))
+            }
+            StackBranchRpcReq::Promote(req) => {
+                StackBranchRpcResp::Unit(self.stack_service.promote(req))
+            }
+            StackBranchRpcReq::CreateRestorePoint(req) => {
+                StackBranchRpcResp::RestorePoint(self.stack_service.create_restore_point(req))
+            }
+            StackBranchRpcReq::Rollback(req) => {
+                StackBranchRpcResp::Rollback(self.stack_service.rollback(req))
+            }
             StackBranchRpcReq::Create { ctx, req } => {
                 StackBranchRpcResp::Stack(self.stack_service.create(&ctx, req))
             }

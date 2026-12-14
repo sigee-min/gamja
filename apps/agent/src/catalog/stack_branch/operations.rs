@@ -1,0 +1,586 @@
+//! Stack operations share A1's lease and cursor. Each member's applier owns
+//! the finer-grained cursor, committed in the transaction with its effects.
+use super::{Recovery, StackBranchService, registry::StackRow, saga::member_scope};
+use contracts::{
+    branch::{
+        AsOfPoint, BranchId, BranchOwner, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+        MergeBranchReq, MergePass, MergeStrategy,
+    },
+    branch_stack::*,
+};
+use serde::{Deserialize, Serialize};
+
+fn internal(e: impl std::fmt::Display) -> StackBranchError {
+    StackBranchError::Internal(e.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+struct Operation {
+    request: MergeReq,
+    safety: String,
+    delete_after: bool,
+    restore: bool,
+}
+
+impl Operation {
+    fn restore_pin(&self, i: usize) -> StackBranchResult<BranchId> {
+        BranchId::parse(format!("rollback/{}/{i}", self.request.merge_id)).map_err(internal)
+    }
+}
+
+impl StackBranchPort for StackBranchService {
+    fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef> {
+        ctx.validate()?;
+        self.execute_create(ctx, req, None)
+    }
+
+    fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef> {
+        ctx.validate()?;
+        validate_stack_name(name)?;
+
+        let Some(row) = self.registry.get(ctx, name)? else {
+            return Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                name.to_owned(),
+            ));
+        };
+        match self.recover(row)? {
+            Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
+            Recovery::Deleted => Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                name.to_owned(),
+            )),
+        }
+    }
+
+    fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
+        ctx.validate()?;
+        self.registry
+            .list_scoped(ctx, req.prefix.as_deref(), &req.page)
+    }
+
+    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+        ctx.validate()?;
+        validate_stack_name(name)?;
+        self.execute_delete(ctx, name)
+    }
+
+    fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage> {
+        let (ctx, scope, req) = req.into_parts();
+        let row = self.checked_row(&ctx, &scope, &scope.name)?;
+        let member = row
+            .stack
+            .members
+            .get(req.member as usize)
+            .ok_or_else(|| StackBranchError::InvalidArgument("member index out of range".into()))?
+            .clone();
+        let page = self
+            .branch_router
+            .diff_branches(&DiffBranchReq {
+                source_branch: member.branch_id.clone(),
+                target_branch: BranchId::main(),
+                cursor: req.cursor,
+                limit: req.limit,
+            })
+            .map_err(internal)?;
+        let next_member = req.member + u32::from(page.next_cursor.is_none());
+        let next = ((next_member as usize) < row.stack.members.len()).then(|| StackDiffReq {
+            member: next_member,
+            cursor: page.next_cursor.clone(),
+            limit: req.limit,
+        });
+        Ok(StackDiffPage { member, page, next })
+    }
+
+    fn merge(&self, req: Admitted<MergeReq>) -> StackBranchResult<StackRef> {
+        let (ctx, scope, request) = req.into_parts();
+        match self.start_merge(ctx, scope, request, false)? {
+            Recovery::Resumed(stack) => Ok(stack),
+            _ => Err(internal("unexpected merge result")),
+        }
+    }
+
+    fn promote(&self, req: Admitted<Promote>) -> StackBranchResult<()> {
+        let (ctx, scope, _) = req.into_parts();
+        self.start_merge(
+            ctx,
+            scope,
+            MergeReq {
+                merge_id: "promote".into(),
+                strategy: MergeStrategy::FailOnConflict,
+            },
+            true,
+        )
+        .map(|_| ())
+    }
+
+    fn create_restore_point(
+        &self,
+        req: Admitted<CreateRestorePoint>,
+    ) -> StackBranchResult<RestorePoint> {
+        let (ctx, scope, request) = req.into_parts();
+        ctx.validate()?;
+        scope.validate()?;
+        validate_stack_name(&request.name)?;
+        let ttl = request.ttl_secs.unwrap_or(DEFAULT_RESTORE_TTL_SECS);
+        let now = self.now_ms();
+        let expires_at = (now / 1000)
+            .checked_add(ttl)
+            .filter(|expires| ttl > 0 && expires.checked_mul(1000).is_some())
+            .ok_or_else(|| StackBranchError::InvalidArgument("invalid restore point TTL".into()))?;
+        let stack = self.execute_create(
+            &ctx,
+            CreateStackReq {
+                name: format!("restore-{}", generate_stack_ulid(now)?),
+                members: scope.members,
+                as_of: AsOfPoint::Latest,
+            },
+            Some(expires_at * 1000),
+        )?;
+        let point = RestorePoint {
+            name: request.name,
+            as_of_ms: stack.as_of_ms,
+            expires_at,
+            stack: stack.name,
+            stack_id: stack.stack_id,
+        };
+        if let Err(e) = self.registry.save_point(&ctx, &scope.name, &point) {
+            if matches!(e, StackBranchError::StackExists(_)) {
+                self.execute_delete(&ctx, &point.stack)?;
+            }
+            return Err(e);
+        }
+        Ok(point)
+    }
+
+    fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport> {
+        let (ctx, scope, to) = req.into_parts();
+        ctx.validate()?;
+        scope.validate()?;
+        let now = self.now_ms();
+        let temporary = matches!(to, RollbackReq::AsOfMs(_));
+        let (name, id) = match to {
+            RollbackReq::RestorePoint(name) => {
+                validate_stack_name(&name)?;
+                let point = self
+                    .registry
+                    .load_point(&ctx, &scope.name, &name, now / 1000)?;
+                (point.stack, Some(point.stack_id))
+            }
+            RollbackReq::SafetyStack(name) => {
+                if !name.starts_with("pre-rollback-") && !name.starts_with("pre-merge-") {
+                    return Err(StackBranchError::InvalidArgument(
+                        "expected safety stack".into(),
+                    ));
+                }
+                (name, None)
+            }
+            RollbackReq::AsOfMs(ms) => {
+                let stack = self.execute_create(
+                    &ctx,
+                    CreateStackReq {
+                        name: format!("as-of-{}", generate_stack_ulid(now)?),
+                        members: scope.members.clone(),
+                        as_of: AsOfPoint::TimestampMs(ms),
+                    },
+                    Some(now.saturating_add(STACK_SAGA_LEASE_MS)),
+                )?;
+                (stack.name, Some(stack.stack_id))
+            }
+        };
+        let mut row = self.checked_row(&ctx, &scope, &name)?;
+        if id.is_some_and(|id| id != row.stack.stack_id) {
+            return Err(StackBranchError::StackNotFound(name));
+        }
+        if row.stack.state == StackState::Failed
+            && let Some(op) = row.operation.as_deref()
+        {
+            let op: Operation = serde_json::from_str(op).map_err(internal)?;
+            if op.restore {
+                self.claim_operation(&mut row, &op)?;
+                self.drive_operation(row)?;
+                return Ok(RollbackReport {
+                    safety_stack: op.safety,
+                });
+            }
+        }
+        Self::ready(&row)?;
+        let safety = self.execute_create(
+            &ctx,
+            CreateStackReq {
+                name: format!("pre-rollback-{now}"),
+                members: scope.members,
+                as_of: AsOfPoint::Latest,
+            },
+            None,
+        )?;
+        let op = Operation {
+            request: MergeReq {
+                merge_id: safety.stack_id,
+                strategy: MergeStrategy::FailOnConflict,
+            },
+            safety: safety.name.clone(),
+            delete_after: temporary,
+            restore: true,
+        };
+        row.stack.step = 0;
+        self.claim_operation(&mut row, &op)?;
+        self.drive_operation(row)?;
+        Ok(RollbackReport {
+            safety_stack: safety.name,
+        })
+    }
+}
+
+impl StackBranchService {
+    fn ready(row: &StackRow) -> StackBranchResult<()> {
+        if row.stack.state != StackState::Ready {
+            return Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            });
+        }
+        Ok(())
+    }
+    fn checked_row(
+        &self,
+        ctx: &StackAuthContext,
+        scope: &StackScope,
+        name: &str,
+    ) -> StackBranchResult<StackRow> {
+        ctx.validate()?;
+        scope.validate()?;
+        validate_stack_name(name)?;
+        let row = self
+            .registry
+            .get(ctx, name)?
+            .ok_or_else(|| StackBranchError::StackNotFound(name.to_owned()))?;
+        if StackScope::from_stack(&row.stack).members != scope.members {
+            return Err(StackBranchError::Unauthorized(
+                "admitted members differ from stack".into(),
+            ));
+        }
+        for m in &row.stack.members {
+            self.verify_member_identity(m).map_err(internal)?
+        }
+        Ok(row)
+    }
+
+    fn start_merge(
+        &self,
+        ctx: StackAuthContext,
+        scope: StackScope,
+        request: MergeReq,
+        promote: bool,
+    ) -> StackBranchResult<Recovery> {
+        request.validate()?;
+        let mut row = self.checked_row(&ctx, &scope, &scope.name)?;
+        if let Some(saved) = &row.operation {
+            let op: Operation = serde_json::from_str(saved).map_err(internal)?;
+            if op.request == request && op.delete_after == promote && !op.restore {
+                if row.stack.state == StackState::Ready {
+                    return Ok(Recovery::Resumed(row.stack));
+                }
+                if row.stack.state == StackState::Failed {
+                    self.claim_operation(&mut row, &op)?;
+                    return self.drive_operation(row);
+                }
+            }
+            return Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            });
+        }
+        Self::ready(&row)?;
+        self.preflight(&row, &request)?;
+        let safety = self.execute_create(
+            &ctx,
+            CreateStackReq {
+                name: format!("pre-merge-{}", generate_stack_ulid(self.now_ms())?),
+                members: scope.members,
+                as_of: AsOfPoint::Latest,
+            },
+            None,
+        )?;
+        row.stack.step = 0;
+        self.claim_operation(
+            &mut row,
+            &Operation {
+                request,
+                delete_after: promote,
+                safety: safety.name,
+                restore: false,
+            },
+        )?;
+        self.drive_operation(row)
+    }
+
+    // One stable read-only interval for all members, including the first
+    // member while later ones are being checked. No claim on a changed cut.
+    fn preflight(&self, row: &StackRow, req: &MergeReq) -> StackBranchResult<()> {
+        let sample = || {
+            let mut revisions = Vec::new();
+            for cut in &row.shard_cuts {
+                let shard = self.healthy_shard_by_id(cut.shard_id).map_err(internal)?;
+                let rt = shard.runtime();
+                rt.read_fence().map_err(internal)?;
+                // SQL main and overlay commits both advance the persisted
+                // sequence. Physical checkpoints do not change that cut.
+                let mut pool = false;
+                for m in row
+                    .stack
+                    .members
+                    .iter()
+                    .filter(|m| m.shard_id == cut.shard_id)
+                {
+                    if m.service == MemberService::Rdb {
+                        let seq = self
+                            .branch_router
+                            .database_port(&Default::default())
+                            .and_then(|db| db.stack_sequence(&m.resource, shard.store_id()))
+                            .map_err(internal)?;
+                        revisions.push((shard.store_id(), seq, None));
+                    } else {
+                        pool = true;
+                    }
+                }
+                if pool {
+                    revisions.push((
+                        shard.store_id(),
+                        shard.snapshot().map_err(internal)?.generation(),
+                        Some((rt.last_order(), rt.visible_sequences())),
+                    ));
+                }
+            }
+            Ok::<_, StackBranchError>(revisions)
+        };
+        let before = sample()?;
+        for member in &row.stack.members {
+            self.run_member(row, member, req, MergePass::Check)?;
+        }
+        #[cfg(test)]
+        self.crash_at(super::SagaFaultPoint::Checked)?;
+        if sample()? != before {
+            return Err(internal("stack changed during merge preflight"));
+        }
+        Ok(())
+    }
+
+    fn claim_operation(&self, row: &mut StackRow, op: &Operation) -> StackBranchResult<()> {
+        row.operation = Some(serde_json::to_string(op).map_err(internal)?);
+        row.stack.state = if op.restore {
+            StackState::RollingBack
+        } else {
+            StackState::Merging
+        };
+        row.stack.error = None;
+        self.registry.takeover(row, self.now_ms())
+    }
+
+    fn run_member(
+        &self,
+        row: &StackRow,
+        m: &StackMember,
+        req: &MergeReq,
+        pass: MergePass,
+    ) -> StackBranchResult<()> {
+        self.verify_member_identity(m).map_err(internal)?;
+        let mut hash = blake3::Hasher::new();
+        hash.update(m.branch_id.as_bytes());
+        hash.update(&[0]);
+        hash.update(req.merge_id.as_bytes());
+        let report = self
+            .branch_router
+            .merge_pass(
+                &MergeBranchReq {
+                    source_branch: m.branch_id.clone(),
+                    target_branch: BranchId::main(),
+                    merge_id: Some(hash.finalize().to_hex().to_string()),
+                    strategy: req.strategy,
+                },
+                pass,
+                || {
+                    #[cfg(test)]
+                    if m.service == MemberService::Rdb {
+                        self.crash_at(super::SagaFaultPoint::SqlPage)
+                            .map_err(model::Error::from)?;
+                    }
+                    self.ensure_lease_active(row).map_err(model::Error::from)
+                },
+            )
+            .map_err(internal)?;
+        if !report.conflicts.is_empty() {
+            return Err(StackBranchError::InvalidArgument(format!(
+                "merge conflict on {}:{}",
+                m.service, m.resource
+            )));
+        }
+        Ok(())
+    }
+
+    // Pool merges consume a branch. Use a per-operation pin so a restore
+    // point stays reusable, and never include edits to the point's overlay.
+    fn restore_source(
+        &self,
+        row: &StackRow,
+        op: &Operation,
+        i: usize,
+    ) -> StackBranchResult<StackMember> {
+        let mut member = row.stack.members[i].clone();
+        if member.service != MemberService::Rdb {
+            self.verify_member_identity(&member).map_err(internal)?;
+            member.branch_id = op.restore_pin(i)?;
+            let (req, present) = self.restore_pin_request(row, &member)?;
+            if !present {
+                self.branch_router.create_branch(&req).map_err(internal)?;
+            }
+        }
+        Ok(member)
+    }
+
+    fn restore_pin_request(
+        &self,
+        row: &StackRow,
+        member: &StackMember,
+    ) -> StackBranchResult<(CreateBranchReq, bool)> {
+        let req = CreateBranchReq {
+            branch_id: member.branch_id.clone(),
+            scope: member_scope(member.service, &member.resource),
+            as_of: Some(AsOfPoint::Generation(member.base_generation)),
+            parent_branch: None,
+            owner: Some(BranchOwner::parse(&row.stack.owner_principal).map_err(internal)?),
+        };
+        let pin = self
+            .branch_router
+            .get_branch(&member.branch_id)
+            .map_err(internal)?;
+        if let Some(b) = &pin
+            && (b.scope != req.scope
+                || b.base_generation != member.base_generation
+                || b.owner != req.owner
+                || b.parent_branch.is_some())
+        {
+            return Err(internal("restore pin changed"));
+        }
+        Ok((req, pin.is_some()))
+    }
+
+    pub(super) fn delete_restore_pins(&self, row: &StackRow) -> StackBranchResult<()> {
+        let Some(raw) = &row.operation else {
+            return Ok(());
+        };
+        let op: Operation = serde_json::from_str(raw).map_err(internal)?;
+        if !op.restore {
+            return Ok(());
+        }
+        for (i, member) in row
+            .stack
+            .members
+            .iter()
+            .enumerate()
+            .take(row.stack.step as usize + 1)
+        {
+            if member.service == MemberService::Rdb {
+                continue;
+            }
+            self.ensure_lease_active(row)?;
+            let mut pin = member.clone();
+            pin.branch_id = op.restore_pin(i)?;
+            if !self.restore_pin_request(row, &pin)?.1 {
+                continue;
+            }
+            if row.stack.state == StackState::Deleting {
+                self.delete_member_branch_fenced(
+                    &pin,
+                    &row.stack.stack_id,
+                    row.lease_epoch,
+                    pool::branch::AnchorPhase::Deleting,
+                )?;
+            } else {
+                match self.branch_router.delete_branch(&DeleteBranchReq {
+                    branch_id: pin.branch_id,
+                }) {
+                    Ok(()) | Err(model::Error::NotFound) => {}
+                    Err(e) => return Err(internal(e)),
+                }
+            }
+            #[cfg(test)]
+            self.crash_at(super::SagaFaultPoint::RestoreCleanup)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn drive_operation(&self, mut row: StackRow) -> StackBranchResult<Recovery> {
+        let op: Operation = serde_json::from_str(
+            row.operation
+                .as_deref()
+                .ok_or_else(|| internal("missing stack operation"))?,
+        )
+        .map_err(internal)?;
+        if op.restore != (row.stack.state == StackState::RollingBack) {
+            return Err(internal("operation state mismatch"));
+        }
+        let safety = if op.restore {
+            let ctx = StackAuthContext::new(
+                &row.stack.owner_principal,
+                &row.stack.account,
+                &row.stack.region,
+            );
+            let safety = self.checked_row(&ctx, &StackScope::from_stack(&row.stack), &op.safety)?;
+            if safety.stack.stack_id != op.request.merge_id
+                || safety.stack.state != StackState::Ready
+            {
+                return Err(internal("safety stack changed"));
+            }
+            Some(safety.stack)
+        } else {
+            None
+        };
+        for i in row.stack.step as usize..row.stack.members.len() {
+            self.ensure_lease_active(&row)?;
+            let result = if let Some(safety) = &safety {
+                let safety_generation = safety.members[i].base_generation;
+                self.restore_source(&row, &op, i).and_then(|m| {
+                    self.run_member(
+                        &row,
+                        &m,
+                        &op.request,
+                        MergePass::Restore { safety_generation },
+                    )
+                })
+            } else {
+                // A safety capture or takeover can outlive the original preflight.
+                let check = if i == 0 && op.request.strategy == MergeStrategy::FailOnConflict {
+                    self.preflight(&row, &op.request)
+                } else {
+                    Ok(())
+                };
+                check.and_then(|()| {
+                    self.run_member(&row, &row.stack.members[i], &op.request, MergePass::Apply)
+                })
+            };
+            if let Err(e) = result {
+                self.ensure_lease_active(&row)?;
+                let m = &row.stack.members[i];
+                row.stack.error = Some(format!("{}:{} step {i}: {e}", m.service, m.resource));
+                row.stack.state = StackState::Failed;
+                row.stack.updated_at_ms = self.now_ms();
+                self.registry.cas_update(&row, row.row_etag)?;
+                return Err(e);
+            }
+            #[cfg(test)]
+            self.crash_at(super::SagaFaultPoint::MemberApplied)?;
+            self.advance(&mut row, i)?;
+        }
+        if op.restore {
+            self.delete_restore_pins(&row)?;
+            row.operation = None;
+        }
+        self.ensure_lease_active(&row)?;
+        if op.delete_after {
+            row.stack.state = StackState::Deleting;
+            self.registry.takeover(&mut row, self.now_ms())?;
+            return self.drive_delete_saga(row).map(|()| Recovery::Deleted);
+        }
+        row.stack.state = StackState::Ready;
+        row.stack.updated_at_ms = self.now_ms();
+        self.registry.cas_update(&row, row.row_etag)?;
+        Ok(Recovery::Resumed(row.stack))
+    }
+}

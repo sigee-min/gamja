@@ -1213,7 +1213,9 @@ fn kvstore_platform_table_specs_validate_cleanly() {
 #[test]
 fn branch_platform_table_specs_validate_cleanly() {
     let specs = crate::table::platform_specs::branch_platform_table_specs();
-    assert_eq!(specs.len(), 1);
+    assert_eq!(specs.len(), 2);
+    assert_eq!(specs[1].name, "_gamja.branch.restore_points");
+    specs[1].validate().unwrap();
     let spec = &specs[0];
     assert_eq!(spec.name, "_gamja.branch.stacks");
     assert_eq!(spec.service, PlatformService::Branch);

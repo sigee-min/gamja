@@ -43,6 +43,7 @@ pub(super) struct ScanCtx<'a> {
     pub(super) source_ref: &'a BranchRef,
     pub(super) decode_payload: bool,
     pub(super) merge_candidates: bool,
+    pub(super) restore_cut: Option<u64>,
 }
 
 pub(super) fn scan_typed_page(
@@ -69,9 +70,9 @@ pub(super) fn scan_typed_page(
         (source, _) => source,
     };
     let scope_prefix = match scope {
-        BranchScope::Bucket(_) if !target_branch.is_main() => {
+        BranchScope::Bucket(_) if ctx.restore_cut.is_some() || !target_branch.is_main() => {
             use contracts::branch_cow::{branch_obj_prefix, pins};
-            let member = target_ref.as_ref().ok_or(Error::NotFound)?;
+            let member = target_ref.as_ref().unwrap_or(ctx.source_ref);
             let pin_keys = super::catalog::matching_history_pin_keys(
                 ctx.snap,
                 member.base_generation,
@@ -143,7 +144,21 @@ pub(super) fn scan_typed_page(
     let mut dst_iter = RangeScanner::new(ctx.snap, target_branch, range)?;
     let mut extra = Vec::new();
     let table_end = keys::prefix_end(TABLE_KEY_PREFIX);
-    if !ctx.merge_candidates
+    if ctx.restore_cut.is_some() {
+        // Resolve the pinned historical image, including deleted keys. The
+        // ordinary merge cursor and service appliers still own publication.
+        let prefix = scope_prefix
+            .as_deref()
+            .ok_or_else(|| Error::conflict("unscoped restore"))?;
+        extra.push(ExtraScanner::Changed(HistoryScan::open(
+            ctx,
+            binding,
+            prefix,
+            source_view.as_of_gen,
+            None,
+            after_exclusive,
+        )?));
+    } else if !ctx.merge_candidates
         && let Some(target_view) = &target_view
         && matches!(
             scope,
@@ -223,7 +238,14 @@ pub(super) fn scan_typed_page(
             ctx,
             scope,
             &user_key,
-            (src_val, dst_val),
+            (
+                if ctx.restore_cut.is_some() {
+                    None
+                } else {
+                    src_val
+                },
+                dst_val,
+            ),
             &inherited,
             target_view.as_ref(),
             changes.len() < limit,
@@ -239,14 +261,24 @@ pub(super) fn scan_typed_page(
                 iter.discard_head();
             }
         }
-        let Some((typed, history_changed)) = classified else {
+        let Some((mut typed, history_changed)) = classified else {
             continue;
         };
         if changes.len() >= limit {
             has_more = true;
             break;
         }
-        let main_changed = typed.entry.main_etag != typed.entry.base_etag || history_changed;
+        let main_changed = if let Some(cut) = ctx.restore_cut {
+            // A rollback targets the historical image, but compares against
+            // the safety image. The applier rechecks this ETag or HEAD version.
+            if branch::view::changed_after(ctx.snap, cut, &user_key)? {
+                return Err(Error::conflict("main changed after safety cut"));
+            }
+            typed.entry.base_etag.clone_from(&typed.entry.main_etag);
+            false
+        } else {
+            typed.entry.main_etag != typed.entry.base_etag || history_changed
+        };
         changes.push(ScannedChange {
             main_changed,
             raw_key: user_key,
@@ -330,6 +362,12 @@ fn classify_typed_change(
             .then(|| ctx.store.snapshot())
             .transpose()?;
         let snap = fresh.as_ref().unwrap_or(ctx.snap);
+        if let Some(cut) = ctx.restore_cut
+            && fresh.is_some()
+            && branch::view::changed_after(snap, cut, user_key)?
+        {
+            return Err(Error::conflict("object changed after safety cut"));
+        }
         let base = inherited.get_key(snap, user_key)?;
         let history_changed = ctx.merge_candidates
             && branch::view::read_base_at(snap, None, inherited.as_of_gen, user_key)?.is_some();

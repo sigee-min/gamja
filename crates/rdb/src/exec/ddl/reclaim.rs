@@ -3,7 +3,7 @@
 //! `DROP DATABASE`, and `DROP INDEX`.
 
 use crate::{
-    catalog::{DatabaseMeta, IndexMethod, TableMeta},
+    catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableMeta},
     exec::RdbEngine,
     storage::{
         branch_io::{
@@ -121,15 +121,13 @@ impl RdbEngine {
         }
     }
 
-    /// Reclaim all storage, branches, vector indexes, and catalog metadata for `DROP DATABASE`.
+    /// Reclaim storage and vector indexes for `DROP DATABASE`.
     pub(crate) fn reclaim_database_storage(
         &self,
         guard: &StoreCommitGuard<'_>,
-        cluster: &str,
         db: &DatabaseMeta,
-    ) -> RdbResult<()> {
+    ) -> RdbResult<Vec<IndexMeta>> {
         let root_db_id = db.parent_db_id.unwrap_or(db.db_id);
-        let tables = self.catalog.list_tables(db.db_id)?;
         let indexes = self.catalog.list_indexes(db.db_id)?;
         let store = self.store_for_database(root_db_id)?;
 
@@ -166,8 +164,19 @@ impl RdbEngine {
                 .map_err(RdbError::from_model_error)?;
         }
 
-        // Clean up catalog rows belonging to this database.
-        for ix in &indexes {
+        Ok(indexes)
+    }
+
+    // Keep the schema guard, but release the history writer first. Catalog
+    // writes can share the database shard and take the table side of its cut fence.
+    pub(crate) fn delete_database_catalog(
+        &self,
+        cluster: &str,
+        db: &DatabaseMeta,
+        indexes: &[IndexMeta],
+    ) -> RdbResult<()> {
+        let tables = self.catalog.list_tables(db.db_id)?;
+        for ix in indexes {
             self.catalog
                 .delete_index(cluster, db.db_id, &ix.schema_name, &ix.name)?;
         }
@@ -178,7 +187,7 @@ impl RdbEngine {
         for schema in self.catalog.list_schemas(db.db_id)? {
             self.catalog.delete_schema(db.db_id, &schema.name)?;
         }
-        Ok(())
+        self.catalog.delete_database(cluster, &db.name)
     }
 
     fn reclaim_main_prefixes(

@@ -160,6 +160,7 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
                 registry: &registry,
                 source_ref: &source,
                 decode_payload,
+                restore_cut: None,
                 merge_candidates,
             },
             &BranchId::main(),

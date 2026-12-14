@@ -1,4 +1,5 @@
 mod failover;
+mod operations;
 use super::{
     ReconcileReport, SagaFaultAction, SagaFaultPoint, StackBranchDeps, StackBranchService,
 };
@@ -285,40 +286,44 @@ impl K4Fixture {
 
     fn create_vector_table(&self, name: &str) -> contracts::table::TableId {
         self.table_router
-            .create_table(&TableSpec {
-                name: name.to_owned(),
-                ownership: Default::default(),
-                key_schema: KeySchema {
-                    partition_key: KeyAttribute {
-                        name: "pk".into(),
-                        kind: AttributeType::String,
-                    },
-                    sort_key: None,
-                },
-                lsis: Vec::new(),
-                gsis: Vec::new(),
-                vector_indexes: vec![VectorIndexSpec {
-                    name: "emb_idx".into(),
-                    vector_attr: "emb".into(),
-                    dimension: 4,
-                    metric: DistanceMetric::Cosine,
-                    quantization: QuantizationKind::Float32,
-                    nlist: 1,
-                }],
-                sparse_indexes: Vec::new(),
-                payload_indexes: Vec::new(),
-                multi_vector_indexes: Vec::new(),
-                ttl: None,
-                throughput: ProvisionedThroughput {
-                    read_capacity_units: 0,
-                    write_capacity_units: 0,
-                },
-                created_at_ms: 0,
-                incarnation: 0,
-                stream_specification: None,
-            })
+            .create_table(&Self::vector_spec(name))
             .unwrap()
             .id
+    }
+
+    fn vector_spec(name: &str) -> TableSpec {
+        TableSpec {
+            name: name.to_owned(),
+            ownership: Default::default(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            lsis: Vec::new(),
+            gsis: Vec::new(),
+            vector_indexes: vec![VectorIndexSpec {
+                name: "emb_idx".into(),
+                vector_attr: "emb".into(),
+                dimension: 4,
+                metric: DistanceMetric::Cosine,
+                quantization: QuantizationKind::Float32,
+                nlist: 1,
+            }],
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput {
+                read_capacity_units: 0,
+                write_capacity_units: 0,
+            },
+            created_at_ms: 0,
+            incarnation: 0,
+            stream_specification: None,
+        }
     }
 
     fn put_table_str(&self, table_id: contracts::table::TableId, pk: &str, val: &str) {
@@ -950,6 +955,8 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
             resumed_creating: 1,
             resumed_compensating: 0,
             resumed_deleting: 0,
+            resumed_merging: 0,
+            resumed_rollback: 0,
             errors: 0,
         }
     );
@@ -1718,6 +1725,8 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
             resumed_creating: 0,
             resumed_compensating: 1,
             resumed_deleting: 0,
+            resumed_merging: 0,
+            resumed_rollback: 0,
             errors: 0,
         }
     );
@@ -2326,7 +2335,7 @@ fn dense_stack_pages_read_each_full_member_plan_once() {
         row.stack.name = format!("dense-{i:03}");
         row.stack.stack_id =
             contracts::branch_stack::generate_stack_ulid(fx.clock.now_ms()).unwrap();
-        reg.insert_creating(&row).unwrap();
+        reg.insert_creating(&row, None).unwrap();
     }
     let mut page = PageReq {
         limit: Some(1),
@@ -2547,7 +2556,7 @@ fn sparse_list_bounds_queries_and_resumes_across_foreign_runs() {
             // Each checkpoint claims its own immutable plan keys.
             foreign.stack.stack_id =
                 contracts::branch_stack::generate_stack_ulid(fx.clock.now_ms()).unwrap();
-            reg.insert_creating(&foreign).unwrap();
+            reg.insert_creating(&foreign, None).unwrap();
         }
     }
     let mut cursor = None;

@@ -36,6 +36,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub(super) struct StackRow {
     pub(super) stack: StackRef,
+    pub(super) operation: Option<String>,
     pub(super) row_etag: u64,
     pub(super) lease_epoch: u64,
     pub(super) index: PlanIndex,
@@ -50,6 +51,9 @@ struct ListCursor {
     prefix: Option<String>,
     key: TableKey,
 }
+
+const RESTORE_PIN: &str = "RestorePin";
+const CHECKPOINT: &str = "checkpoint";
 
 fn next(value: u64) -> StackBranchResult<u64> {
     value
@@ -100,6 +104,11 @@ impl StackRegistry {
         if let Some(&id) = self.table_id.get() {
             return Ok(id);
         }
+        let id = self.ensure_table(BRANCH_STACKS_TABLE)?;
+        let _ = self.table_id.set(id);
+        Ok(id)
+    }
+    fn ensure_table(&self, name: &str) -> StackBranchResult<TableId> {
         let reply = self
             .ensure
             .ensure_platform_tables(&EnsurePlatformTablesRequest {
@@ -111,14 +120,12 @@ impl StackRegistry {
         let id = reply
             .tables
             .into_iter()
-            .find(|t| t.name == BRANCH_STACKS_TABLE)
+            .find(|t| t.name == name)
             .map(|t| t.table_id)
             .ok_or_else(|| {
-                StackBranchError::Internal(format!(
-                    "{BRANCH_STACKS_TABLE} missing from ensure reply"
-                ))
+                StackBranchError::Internal(format!("{name} missing from ensure reply"))
             })?;
-        let _ = self.table_id.set(id);
+
         Ok(id)
     }
 
@@ -149,11 +156,29 @@ impl StackRegistry {
         .map(|mut rows| rows.pop())
     }
 
-    pub(super) fn insert_creating(&self, row: &StackRow) -> StackBranchResult<u64> {
+    pub(super) fn insert_creating(
+        &self,
+        row: &StackRow,
+        pin_expiry_ms: Option<u64>,
+    ) -> StackBranchResult<u64> {
         let id = self.table_id()?;
+        // The point's TTL may remove its row before reconciliation. Index
+        // the backing pin in the claim transaction, before any member exists.
+        let mut members = plan::record(row, StackPlanPart::Members)?;
+        if let Some(expiry) = pin_expiry_ms {
+            members.insert(attrs::STATE.into(), AttributeValue::S(RESTORE_PIN.into()));
+            members.insert(
+                attrs::UPDATED_AT_MS.into(),
+                AttributeValue::N(expiry.to_string()),
+            );
+            members.insert(
+                CHECKPOINT.into(),
+                AttributeValue::S(branch_stack_pk(&row.stack.account, &row.stack.name)),
+            );
+        }
         let mut items = vec![
             plan::insert(id, encode_checkpoint(row, 1)),
-            plan::insert(id, plan::record(row, StackPlanPart::Members)?),
+            plan::insert(id, members),
         ];
         if row.cuts_published {
             items.push(plan::insert(id, plan::record(row, StackPlanPart::Cuts)?));
@@ -370,18 +395,56 @@ impl StackRegistry {
         cutoff_ms: u64,
         limit: usize,
     ) -> StackBranchResult<Vec<StackRow>> {
+        let checkpoints = self
+            .due(table_id, state.as_str(), cutoff_ms, limit)?
+            .into_iter()
+            .filter(|item| stored_scope(item).is_some())
+            .collect();
+        self.hydrate(table_id, checkpoints, decode_row)
+    }
+
+    pub(super) fn expired_pins(
+        &self,
+        table_id: TableId,
+        now: u64,
+        limit: usize,
+    ) -> StackBranchResult<Vec<StackRow>> {
+        let mut pins = BTreeMap::new();
+        for item in self.due(table_id, RESTORE_PIN, now, limit)? {
+            pins.insert(req_str(&item, CHECKPOINT)?, req_str(&item, attrs::PK)?);
+        }
+        let records = self.batch_records(table_id, pins.keys().cloned().map(key).collect())?;
+        let mut expired = Vec::new();
+        for (name, item) in records {
+            // Never follow a stale index entry to a replacement or an active rollback.
+            if matches!(
+                StackState::parse(&req_str(&item, attrs::STATE)?)?,
+                StackState::Ready | StackState::Failed
+            ) && pins.get(&name)
+                == Some(&StackPlanPart::Members.pk(&req_str(&item, attrs::STACK_ID)?))
+            {
+                expired.push(item);
+            }
+        }
+        self.hydrate(table_id, expired, decode_row)
+    }
+
+    fn due(
+        &self,
+        table_id: TableId,
+        state: &'static str,
+        cutoff_ms: u64,
+        limit: usize,
+    ) -> StackBranchResult<Vec<Item>> {
         let mut names = BTreeMap::new();
         names.insert("#st".to_owned(), attrs::STATE.to_owned());
         let mut values = BTreeMap::new();
-        values.insert(
-            ":st".to_owned(),
-            AttributeValue::S(state.as_str().to_owned()),
-        );
+        values.insert(":st".to_owned(), AttributeValue::S(state.to_owned()));
         values.insert(
             ":cutoff".to_owned(),
             AttributeValue::N(cutoff_ms.to_string()),
         );
-        let start = self.recovery.lock().get(state.as_str()).cloned();
+        let start = self.recovery.lock().get(state).cloned();
         let resp = self
             .table
             .query(&QueryReq {
@@ -407,17 +470,12 @@ impl StackRegistry {
         {
             let mut recovery = self.recovery.lock();
             if let Some(key) = resp.last_evaluated_key {
-                recovery.insert(state.as_str(), key);
+                recovery.insert(state, key);
             } else {
-                recovery.remove(state.as_str());
+                recovery.remove(state);
             }
         }
-        let checkpoints = resp
-            .items
-            .into_iter()
-            .filter(|raw| stored_scope(raw).is_some())
-            .collect();
-        self.hydrate(table_id, checkpoints, decode_row)
+        Ok(resp.items)
     }
 }
 
@@ -470,4 +528,72 @@ fn key(pk: String) -> TableKey {
 
 fn map_table_err(err: Error) -> StackBranchError {
     StackBranchError::Internal(format!("stack registry error: {err}"))
+}
+
+use contracts::{branch_stack::RestorePoint, table::platform_specs::BRANCH_RESTORE_POINTS_TABLE};
+impl StackRegistry {
+    pub(super) fn save_point(
+        &self,
+        ctx: &StackAuthContext,
+        scope: &str,
+        point: &RestorePoint,
+    ) -> StackBranchResult<()> {
+        let table = self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?;
+        let item = Item::from([
+            (
+                attrs::PK.into(),
+                AttributeValue::S(branch_stack_pk(&ctx.account, scope)),
+            ),
+            ("name".into(), AttributeValue::S(point.name.clone())),
+            (attrs::REGION.into(), AttributeValue::S(ctx.region.clone())),
+            (
+                "expires_at".into(),
+                AttributeValue::N(point.expires_at.to_string()),
+            ),
+            (
+                "point".into(),
+                AttributeValue::S(
+                    serde_json::to_string(point)
+                        .map_err(|e| StackBranchError::Internal(e.to_string()))?,
+                ),
+            ),
+        ]);
+        self.write_stack_items(
+            vec![plan::insert(table, item)],
+            StackBranchError::StackExists(point.name.clone()),
+        )
+    }
+    pub(super) fn load_point(
+        &self,
+        ctx: &StackAuthContext,
+        scope: &str,
+        name: &str,
+        now: u64,
+    ) -> StackBranchResult<RestorePoint> {
+        let missing = || StackBranchError::StackNotFound(name.to_owned());
+        let item = self
+            .table
+            .get_item(&GetItemReq {
+                table_id: self.ensure_table(BRANCH_RESTORE_POINTS_TABLE)?,
+                key: TableKey {
+                    pk: KeyScalar::String(branch_stack_pk(&ctx.account, scope)),
+                    sk: Some(KeyScalar::String(name.to_owned())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .map_err(map_table_err)?
+            .item
+            .ok_or_else(missing)?;
+        let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
+            .map_err(|e| StackBranchError::Internal(e.to_string()))?;
+        if point.expires_at <= now
+            || point.name != name
+            || req_str(&item, attrs::REGION)? != ctx.region
+        {
+            return Err(missing());
+        }
+        Ok(point)
+    }
 }

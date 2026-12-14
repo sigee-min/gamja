@@ -51,32 +51,50 @@ pub fn read_base_at(
     {
         return Ok(base.get(key)?.map(Bytes::from_owner));
     }
+    if let Some(value) = first_change_after(snap, as_of_gen, key, |value| {
+        Ok(match keys::decode_overlay_value(value)? {
+            OverlayEntry::Live(bytes) => Some(Bytes::copy_from_slice(bytes)),
+            OverlayEntry::Tombstone => None,
+        })
+    })? {
+        return Ok(value);
+    }
+    Ok(snap.get(key)?.map(Bytes::from_owner))
+}
+
+/// A tombstone also counts as a change. Never conflate a missing preimage
+/// with a key inserted after the pinned safety cut.
+pub fn changed_after(snap: &Snapshot, cut: u64, key: &[u8]) -> Result<bool> {
+    Ok(first_change_after(snap, cut, key, |_| Ok(()))?.is_some())
+}
+
+fn first_change_after<T>(
+    snap: &Snapshot,
+    as_of_gen: u64,
+    key: &[u8],
+    project: impl Fn(&[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
         // Binary keys may contain the separator, so a prefix hit can belong
         // to a longer key. Only interpret the matching preimage's value.
-        let found =
-            volume::PageCursorIter::from_fetcher(&hist_pfx, 8, |cursor: Option<&[u8]>, limit| {
+        return volume::PageCursorIter::from_fetcher(
+            &hist_pfx,
+            8,
+            |cursor: Option<&[u8]>, limit| {
                 snap.scan_prefix(&hist_pfx, cursor.or(Some(&after)), limit)
-            })
-            .visit_until(|candidate, value| {
-                let (user_key, generation) = keys::decode_branch_hist_key(candidate)?;
-                if user_key != key || generation <= as_of_gen {
-                    return Ok(std::ops::ControlFlow::Continue(()));
-                }
-                Ok(std::ops::ControlFlow::Break(
-                    match keys::decode_overlay_value(value)? {
-                        OverlayEntry::Live(bytes) => Some(Bytes::copy_from_slice(bytes)),
-                        OverlayEntry::Tombstone => None,
-                    },
-                ))
-            })?;
-        if let Some(value) = found {
-            return Ok(value);
-        }
+            },
+        )
+        .visit_until(|candidate, value| {
+            let (user_key, generation) = keys::decode_branch_hist_key(candidate)?;
+            if user_key != key || generation <= as_of_gen {
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+            Ok(std::ops::ControlFlow::Break(project(value)?))
+        });
     }
-    Ok(snap.get(key)?.map(Bytes::from_owner))
+    Ok(None)
 }
 
 /// Read one branch overlay key as of `cutoff`, returning:
