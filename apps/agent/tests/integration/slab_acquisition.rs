@@ -1518,8 +1518,8 @@ fn dense_fixture(pair: &K4ReplicatedAgentPair, dim: usize) -> Result<contracts::
 }
 
 #[test]
-#[ignore = "manual SlabPort throughput comparison"]
-fn normal_put_and_dense_seal_benchmark() -> Result<()> {
+fn normal_put_round_trip_and_dense_seal() -> Result<()> {
+    // Timings are diagnostic only. Correctness is independent of host load.
     use std::time::Instant;
     let pair = K4ReplicatedAgentPair::start("put-bench", 89)?;
     let slab: &dyn SlabPort = pair.primary().slab_fabric().as_ref();
@@ -1542,6 +1542,9 @@ fn normal_put_and_dense_seal_benchmark() -> Result<()> {
         ptrs.push(slab.put(raw)?);
     }
     let rate = 256.0 / start.elapsed().as_secs_f64();
+    for (ptr, raw) in ptrs.iter().zip(&chunks) {
+        assert_eq!(slab.get(ptr)?.as_ref(), raw.as_slice());
+    }
     for batch in ptrs.chunks(16) {
         slab.release_batch(batch)?;
     }
@@ -1557,7 +1560,15 @@ fn normal_put_and_dense_seal_benchmark() -> Result<()> {
         "normal put {rate:.1} ops/s, {} lists sealed in {elapsed:?}",
         seal.sealed_lists
     );
+    router.delete_table(tid)?;
+    rt.pool_runtime().read_fence()?;
     drop((rt, router));
+    for node in [pair.primary(), pair.follower()] {
+        super::replicated_pair::assert_zero_residual_storage(
+            node,
+            &[&table::keys::table_prefix(tid)?, b"\x80repl/slab/owner/"],
+        )?;
+    }
     pair.shutdown()
 }
 
