@@ -658,3 +658,75 @@ async fn approved_openid_device_without_auth_time_is_rejected() -> Result<()> {
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn device_approval_age_survives_restart_poll_and_refresh() -> Result<()> {
+    use crate::idp::vault_token::RECENT_SESSION_MAX_AGE_SECS;
+    struct At(u64);
+    impl model::time::Clock for At {
+        fn now_ms(&self) -> u64 {
+            self.0 * 1000
+        }
+    }
+
+    let h = identity_fixture().await?;
+    let mut idp = (*h.svc.idp).clone();
+    let now = now_secs();
+    let original = now - 890;
+    idp.session_clock = Arc::new(At(now));
+    let mut session =
+        idp.verify_access_token(&redeem_with_nonce(&idp, "openid", None)?.access_token)?;
+    let recent = Some(RECENT_SESSION_MAX_AGE_SECS);
+    let mut pending = Vec::new();
+    for age in [899, 900, 901, 920] {
+        let device = idp.start_device_authorization("acme", CLIENT, Some("openid"))?;
+        let preview = device::preview(&idp.store, &device.user_code, "acme", "kim")?;
+        for invalid in [0, now + 61, now - 901] {
+            session.auth_time = Some(invalid);
+            assert!(matches!(
+                idp.approve_device_code(&preview.confirmation, &session, true),
+                Err(Error::Unauthorized)
+            ));
+        }
+        session.auth_time = Some(original);
+        let signed = jwks::sign_jwt(&idp.store, &idp.keys, &session)?;
+        let verified = idp.verify_interactive_session_token(&signed, recent)?;
+        idp.approve_device_code(&preview.confirmation, &verified, true)?;
+        pending.push((age, device.device_code));
+    }
+    drop(idp);
+    drop(h.svc);
+    let restarted = crate::tests::test_vault_on_engine(
+        None,
+        h.engine,
+        Arc::new(StaticAutoUnseal::from_bytes([0x11; 32])),
+        None,
+        |_| {},
+    )
+    .await?;
+    restarted.svc.bootstrap_auto_unseal()?;
+    let mut idp = (*restarted.svc.idp).clone();
+    for (age, code) in pending {
+        idp.session_clock = Arc::new(At(original + age));
+        let issued = idp.exchange_device_code(&code, CLIENT)?;
+        let rotated = idp.refresh_token(
+            issued.refresh_token.as_deref().expect("refresh"),
+            CLIENT,
+            None,
+        )?;
+        for response in [issued, rotated] {
+            let token = &response.access_token;
+            let claims = idp.verify_access_token(token)?;
+            assert_eq!(claims.auth_time, Some(original));
+            assert_eq!(claims.sub, "kim");
+            assert_eq!(claims.tenant, "acme");
+            let result = idp.verify_interactive_session_token(token, recent);
+            if age <= 900 {
+                result?;
+            } else {
+                assert!(matches!(result, Err(Error::Unauthorized)));
+            }
+        }
+    }
+    Ok(())
+}

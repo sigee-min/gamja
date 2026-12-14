@@ -46,6 +46,22 @@ pub enum SuspensionNotification {
 /// such as initiating or confirming email address changes.
 pub const RECENT_SESSION_MAX_AGE_SECS: u64 = 900;
 
+/// Device polling requires valid evidence, but only recent-session operations
+/// impose an age limit. Preserve the existing clock skew allowance.
+pub(super) fn checked_auth_time(
+    auth_time: Option<u64>,
+    now: u64,
+    max_age: Option<u64>,
+) -> Result<u64> {
+    auth_time
+        .filter(|&at| {
+            at != 0
+                && at <= now.saturating_add(60)
+                && max_age.is_none_or(|limit| now.saturating_sub(at) <= limit)
+        })
+        .ok_or(Error::Unauthorized)
+}
+
 /// Build the federated trust principal used to evaluate a role's IAM trust policy for an OIDC user.
 pub(crate) fn build_federated_trust_principal(
     claims: &OidcClaims,
@@ -250,13 +266,11 @@ impl OidcIdp {
             .get_client(&claims.tenant, &claims.aud)?
             .filter(|c| c.enabled && !c.redirect_uris.is_empty())
             .ok_or(Error::Unauthorized)?;
-        let auth_time = claims.auth_time.ok_or(Error::Unauthorized)?;
-        if let Some(max_age) = max_age_secs {
-            let now = now_secs();
-            if auth_time > now.saturating_add(60) || now.saturating_sub(auth_time) > max_age {
-                return Err(Error::Unauthorized);
-            }
-        }
+        checked_auth_time(
+            claims.auth_time,
+            self.session_clock.now_secs(),
+            max_age_secs,
+        )?;
         let user = self
             .dir
             .get_user(&claims.tenant, &claims.sub)?
