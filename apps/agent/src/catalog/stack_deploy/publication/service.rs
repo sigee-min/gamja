@@ -28,6 +28,16 @@ fn unknown(_: StateError) -> Error {
     Error::outcome_unknown("stack publication was not confirmed")
 }
 
+impl From<super::PublicationFailure> for Error {
+    fn from(failure: super::PublicationFailure) -> Self {
+        match failure {
+            // Same public denial as the authorization deadline recheck.
+            super::PublicationFailure::Expired => Error::Unauthorized,
+            super::PublicationFailure::Unconfirmed(error) => unknown(error),
+        }
+    }
+}
+
 impl ServiceOwner for Owners {
     fn execute(&self, request: ServiceCall) -> Result<ServiceReply> {
         let e = request.evaluation;
@@ -127,8 +137,7 @@ impl ServiceOwner for Owners {
                     },
                     _ => return Err(Error::Unauthorized),
                 };
-                svc.publish_queue(&self.queues, &scope, &c.lease, &intent, &change)
-                    .map_err(unknown)?
+                svc.publish_queue(&self.queues, &scope, &c.lease, &intent, &change)?
             }
             (Kind::Table, action, effect) => {
                 let plan = match (action, effect) {
@@ -164,8 +173,7 @@ impl ServiceOwner for Owners {
                     return Ok(ServiceReply::Published(prior.0));
                 }
                 let (plan, placement) = svc.plan_table(plan)?;
-                svc.publish_table(&scope, &c.lease, intent, plan, placement)
-                    .map_err(unknown)?
+                svc.publish_table(&scope, &c.lease, intent, plan, placement)?
             }
             _ => return Err(Error::Unauthorized),
         };

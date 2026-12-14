@@ -46,7 +46,7 @@ impl MicroStoreTableRouter {
             PartitionRequest::Verify(p) => {
                 return p
                     .projection_evidence(&MicroStoreTx2pcResolver(self))
-                    .map(PartitionReply::Evidence);
+                    .map(|record| PartitionReply::Evidence(record.decision));
             }
             PartitionRequest::Stage(i)
             | PartitionRequest::Install(i)

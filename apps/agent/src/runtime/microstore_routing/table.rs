@@ -32,7 +32,7 @@ pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
     pub(super) publication_client: Arc<std::sync::OnceLock<transport::ControllerClient>>,
     pub(super) decision_routes: Arc<super::table_batch::DecisionRoutes>,
-    pub(super) decision_clock: Arc<dyn model::time::Clock>,
+    pub(crate) decision_clock: Arc<dyn model::time::Clock>,
     pub(super) config: TableRuntimeConfig,
     pub(super) slab: Arc<dyn SlabPort>,
     pub(super) maintenance: Option<Arc<ActiveMaintenanceTracker>>,

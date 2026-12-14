@@ -45,6 +45,20 @@ fn receipt_key(intent: &Intent, region: &str) -> String {
     format!("receipt/{region}/{}", intent.operation_id.as_str())
 }
 
+#[derive(Debug)]
+pub(crate) enum PublicationFailure {
+    Expired,
+    Unconfirmed(StateError),
+}
+
+impl From<StateError> for PublicationFailure {
+    fn from(error: StateError) -> Self {
+        Self::Unconfirmed(error)
+    }
+}
+
+type Attempt<T> = std::result::Result<T, PublicationFailure>;
+
 impl Publications {
     pub fn new(router: Arc<MicroStoreTableRouter>) -> Self {
         Self(Service::new(router))
@@ -240,13 +254,27 @@ impl Publications {
         descriptor: &Descriptor,
         owner: &dyn PublicationParticipant,
     ) -> Result<PhysicalId> {
+        self.attempt(scope, lease, descriptor, owner)
+            .map_err(|failure| match failure {
+                PublicationFailure::Expired => storage("publication authorization expired"),
+                PublicationFailure::Unconfirmed(error) => error,
+            })
+    }
+
+    pub(crate) fn attempt(
+        &self,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        descriptor: &Descriptor,
+        owner: &dyn PublicationParticipant,
+    ) -> Attempt<PhysicalId> {
         let intent = &descriptor.intent;
         let db = self.db(scope, intent)?;
         if scope.region != descriptor.region
             || descriptor.incarnation.as_str().trim().is_empty()
             || matches!(&intent.mutation, Mutation::Update(id) | Mutation::Delete(id) if id != &descriptor.incarnation)
         {
-            return Err(storage("invalid publication scope or incarnation"));
+            return Err(storage("invalid publication scope or incarnation").into());
         }
         let mut h = self.header(&db)?;
         h.check(lease, SystemClock.now_ms())?;
@@ -258,12 +286,12 @@ impl Publications {
         let binding = digest(descriptor)?;
         if let Some(r) = self.receipt(&db, &h, scope.region, intent)? {
             if r.binding != binding || r.incarnation != descriptor.incarnation {
-                return Err(storage("publication descriptor conflict"));
+                return Err(storage("publication descriptor conflict").into());
             }
             let current = self.header(&db)?;
             current.check(lease, SystemClock.now_ms())?;
             if current.deployment != h.deployment {
-                return Err(storage("deployment replaced"));
+                return Err(storage("deployment replaced").into());
             }
             return Ok(r.incarnation);
         }
@@ -308,7 +336,7 @@ impl Publications {
                     }
                 )
             {
-                return Err(storage("invalid participant action"));
+                return Err(storage("invalid participant action").into());
             }
         }
         let (mut actions, deadline) = self.guarded(scope, actions, deadline)?;
@@ -319,9 +347,10 @@ impl Publications {
         ));
         // Every registry writer rotates row_etag. The locked header CAS binds
         // the stored token, holder, deployment and expiry to this revision.
-        let mut req = db.prepare(Some(previous), Some(&h), actions)?;
+        let mut req = db.prepare(Some(previous.clone()), Some(&h), actions)?;
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
+        let mut rejected_expired = false;
         let result = Table2pcCoordinator::publish_before(
             &PlatformTx(&self.0.router),
             &req,
@@ -333,14 +362,48 @@ impl Publications {
                     revision_digest: revision_digest.clone(),
                     transaction_digest: reservation.digest,
                 };
-                owner.prepare(voted.insert(p))
+                owner.prepare(voted.insert(p))?;
+                // The header, receipt and all epoch predicates are reserved.
+                // A negative owner vote here is direct evidence of the cause.
+                // The volume still checks validity under its writer lock.
+                let now = self.0.router.decision_clock.now_ms();
+                if now == 0 {
+                    return Err(model::Error::outcome_unknown(
+                        "publication clock unavailable",
+                    ));
+                }
+                if now >= deadline {
+                    rejected_expired = true;
+                    return Err(model::Error::Unauthorized);
+                }
+                Ok(())
             },
         );
         if let Some(p) = voted {
-            let outcome = self.projection(&p)?;
+            let evidence = p
+                .projection_evidence(&MicroStoreTx2pcResolver(&self.0.router))
+                .map_err(storage)?;
+            let outcome = evidence
+                .decision
+                .ok_or_else(|| storage("publication decision unknown"))?;
             owner.finalize(&p, outcome).map_err(storage)?;
+            // A rejected volume stamp, a failed predicate or an ambiguous
+            // delivery alone never proves expiry. Check for a racing publication
+            // under the original deployment revision after all locks settle.
+            if outcome == Outcome::Abort
+                && rejected_expired
+                && evidence.settled()
+                && evidence.reservation.commit_before_ms == Some(deadline)
+                && self.receipt(&db, &h, scope.region, intent)?.is_none()
+                && {
+                    let current = self.header(&db)?;
+                    current.deployment == h.deployment && current.etag == previous
+                }
+            {
+                return Err(PublicationFailure::Expired);
+            }
             if outcome != Outcome::Commit {
-                return Err(storage("publication aborted"));
+                return Err(storage("publication aborted").into());
             }
         }
         result.map_err(storage)?;
@@ -359,6 +422,7 @@ impl Publications {
     pub(crate) fn projection(&self, p: &Preparation) -> Result<Outcome> {
         p.projection_evidence(&MicroStoreTx2pcResolver(&self.0.router))
             .map_err(storage)?
+            .decision
             .ok_or_else(|| storage("publication decision unknown"))
     }
 
