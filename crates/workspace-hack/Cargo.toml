@@ -116,9 +116,9 @@ zerofrom = { version = "0.1.8", default-features = false, features = ["alloc", "
 zeroize = { version = "1.9.2", features = ["alloc", "derive", "zeroize_derive"] }
 zerotrie = { version = "0.2.5", features = ["alloc", "yoke", "zerofrom"] }
 zerovec = { version = "0.11.9", default-features = false, features = ["alloc", "derive", "yoke"] }
-zstd = { version = "0.14.4", features = ["arrays", "legacy", "rust-backend", "zdict_builder"] }
-zstd-safe = { version = "8.3.0", features = ["alloc", "arrays", "legacy", "rust-backend", "std", "zdict_builder"] }
-zstd-sys = { version = "2.1.3", default-features = false, features = ["legacy", "rust-backend", "std", "zdict_builder"] }
+zstd = { version = "0.14.5", features = ["arrays", "legacy", "rust-backend", "zdict_builder"] }
+zstd-safe = { version = "8.4.0", features = ["alloc", "arrays", "legacy", "rust-backend", "std", "zdict_builder"] }
+zstd-sys = { version = "2.2.0", default-features = false, features = ["legacy", "rust-backend", "std", "zdict_builder"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 linux-raw-sys = { version = "0.12.1", default-features = false, features = ["auxvec", "elf", "errno", "general", "if_ether", "ioctl", "net", "netlink", "no_std", "prctl", "xdp"] }
