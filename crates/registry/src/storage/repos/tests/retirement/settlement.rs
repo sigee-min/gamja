@@ -49,7 +49,7 @@ pub(super) fn interrupt(state: Arc<State>, i: usize) -> (String, String) {
         let (mut end, rev) = storage::load_upload_kv::<Upload>(&state, &k)
             .unwrap()
             .unwrap();
-        end.phase = "canceled".into();
+        end.phase = crate::upload::UploadPhase::Canceled;
         storage::terminal_upload_tx(&state, &k, rev, &end).unwrap();
         // Replaying the same decision cannot consume another upload's slot.
         assert!(storage::terminal_upload_tx(&state, &k, rev, &end).is_err());
@@ -179,7 +179,7 @@ fn finish_wins_duplicate_cancel_and_lease_takeover() {
     }));
     let digest = wire::sha(BODY);
     let result = upload::finish(&a, REPO, &id, "writer", &digest).unwrap();
-    assert_eq!(result.phase, "complete");
+    assert_eq!(result.phase, crate::upload::UploadPhase::Complete);
     assert_eq!(b.durable_spool_counters().unwrap(), (0, 0));
     blobs::mount(&b, REPO, "mounted/app", &digest).unwrap();
     delete_repo(&b, REPO, true, None, None).unwrap();
@@ -358,7 +358,7 @@ fn concurrent_hot_stripe_refills() {
             owner: "writer".into(),
             bytes: 0,
             parts: 0,
-            phase: "active".into(),
+            phase: crate::upload::UploadPhase::Active,
             expires: storage::now() + state.config.upload_ttl.as_secs(),
             digest: None,
             generation: None,

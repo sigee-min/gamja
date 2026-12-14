@@ -2,25 +2,18 @@ use super::*;
 use model::ChunkId;
 use sha2::Digest;
 
+/// Use the revision admitted under the upload lock. The inline part CAS
+/// must lose if another gateway changes that row while we store the bytes.
+/// Streamed objects revalidate on each registration attempt below.
 pub(crate) fn append(
     state: &Arc<State>,
-    repo: &str,
     id: &str,
-    owner: &str,
+    value: Upload,
+    rev: ChunkId,
     staged: &mut StagedBody,
     range: Option<&str>,
     finalizing: bool,
 ) -> Result<Upload> {
-    let (value, rev) = get(state, repo, id, owner)?;
-    if value.phase != "active" {
-        return Err(Error::unknown());
-    }
-    validate_append(
-        &value,
-        range,
-        Some(staged.bytes),
-        state.config.max_blob_bytes,
-    )?;
     if staged.bytes == 0 {
         return Ok(value);
     }
@@ -30,9 +23,9 @@ pub(crate) fn append(
         StagedPayload::Object(obj) => append_staged_object(
             state,
             &AppendStageReq {
-                repo,
+                repo: &value.binding.repo,
                 id,
-                owner,
+                owner: &value.owner,
                 range,
                 finalizing,
                 expires: value.expires,
@@ -74,9 +67,7 @@ pub(crate) fn append_inline(
         .as_ref()
         .filter(|cp| cp.total_bytes == value.bytes)
         .and_then(|cp| cp.advance(bytes));
-    if finalizing {
-        next.phase = "finalizing".into();
-    }
+    next.phase = value.phase.append(finalizing)?;
 
     let intent_rev = match storage::put_intent(state, &intent_key, &intent, value.expires) {
         Ok(r) => r,
@@ -245,17 +236,13 @@ fn append_staged_object(
             .binding
             .owns(&obj.intent.binding, &obj.object_key)
             .is_err()
-            || value.phase != "active"
         {
             staged.restore_object(obj);
             return Err(Error::unknown());
         }
-        if let Err(err) = validate_append(
-            &value,
-            req.range,
-            Some(staged_bytes),
-            state.config.max_blob_bytes,
-        ) {
+        if let Err(err) =
+            value.validate_append(req.range, Some(staged_bytes), state.config.max_blob_bytes)
+        {
             staged.restore_object(obj);
             return Err(err);
         }
@@ -276,9 +263,7 @@ fn append_staged_object(
             .filter(|(before, _)| *before == value.bytes)
             .map(|(_, cp)| cp.clone())
             .or_else(|| advance_staged_object_checkpoint(state, &value, &obj));
-        if req.finalizing {
-            next.phase = "finalizing".into();
-        }
+        next.phase = value.phase.append(req.finalizing)?;
         match storage::commit_append_part(
             state,
             &storage::AppendPartCommit {

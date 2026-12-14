@@ -4,7 +4,7 @@ use sha2::Digest;
 mod clone;
 mod compose;
 fn digest_failure(state: &State, value: &mut Upload, rev: ChunkId) -> Result<Error> {
-    value.phase = "active".into();
+    value.phase = value.phase.reset()?;
     let _ = storage::put_upload_kv_rev(state, &key(&value.binding.id), rev, value);
     Ok(Error::new(
         400,
@@ -20,15 +20,13 @@ pub(crate) fn finish(
     digest: &str,
 ) -> Result<Upload> {
     let (mut value, mut rev) = get(state, repo, id, owner)?;
-    if value.phase == "complete" {
-        return storage::blobs::decision(state, value, digest);
-    }
-    if !matches!(value.phase.as_str(), "active" | "finalizing") {
-        return Err(Error::unknown());
-    }
-    if value.phase == "active" {
-        value.phase = "finalizing".into();
-        rev = storage::put_upload_kv_rev(state, &key(id), rev, &value)?;
+    match value.close(digest)? {
+        Close::Replay => return storage::blobs::decision(state, value, digest),
+        Close::Resume => {}
+        Close::Begin => {
+            value.phase = value.phase.append(true)?;
+            rev = storage::put_upload_kv_rev(state, &key(id), rev, &value)?;
+        }
     }
 
     value.binding.active(state)?;

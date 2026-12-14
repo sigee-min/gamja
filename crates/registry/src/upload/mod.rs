@@ -67,7 +67,8 @@ pub(crate) struct Upload {
     pub owner: String,
     pub bytes: u64,
     pub parts: u32,
-    pub phase: String,
+    #[serde(deserialize_with = "UploadPhase::decode")]
+    pub phase: UploadPhase,
     pub expires: u64,
     pub digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +191,7 @@ impl Intent {
 mod append;
 pub(crate) mod cleanup;
 mod finish;
+mod phase;
 mod preflight;
 mod start;
 pub(crate) use append::append;
@@ -198,7 +200,8 @@ pub(crate) use append::append_inline;
 use cleanup::cleanup_parts;
 pub(crate) use cleanup::{cancel, cleanup, cleanup_intent};
 pub(crate) use finish::finish;
-pub(crate) use preflight::{validate_append, validate_start};
+pub(crate) use phase::{Close, Terminal, UploadPhase};
+pub(crate) use preflight::{Admission, validate_start};
 pub(crate) use start::{create, get};
 
 #[cfg(test)]
