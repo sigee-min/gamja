@@ -46,23 +46,27 @@ impl<T: Serialize> Source<'_, T> {
 type Save<T> = std::result::Result<T, String>;
 pub(crate) const CAPACITY: &str = "autopilot card capacity exhausted";
 const JOURNAL: &str = "engine-staging";
-// The transaction path may still enforce the ordinary table item limit.
+// Reserve room for keys, digests and fencing attributes in every transaction row.
 const CHUNK: usize = contracts::table::MAX_ITEM_BYTES - 16 * 1024;
 const BATCH: usize = 3 * 1024 * 1024;
 const CARD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RECORD: usize = contracts::table::MAX_PLATFORM_ITEM_BYTES;
 const RESERVE: usize = 1024 * 1024;
 
-#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Record {
-    hash: String,
+    hash: [u8; 32],
     bytes: usize,
 }
 
 impl Record {
     fn key(&self, index: usize) -> String {
-        format!("record/{}/{index}", self.hash)
+        chunk_key(self.hash, index)
     }
+}
+
+fn chunk_key(hash: [u8; 32], index: usize) -> String {
+    format!("record/{}/{index}", blake3::Hash::from_bytes(hash))
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -76,10 +80,13 @@ struct Checkpoint {
     next_card_seq: u64,
     audit_checkpoint: AuditCheckpoint,
     audit_head: Option<String>,
+    #[serde(skip)]
     cards: Vec<Record>,
+    #[serde(skip)]
     prescriptions: Vec<Record>,
+    #[serde(skip)]
     audit: Vec<Record>,
-    #[serde(default)]
+    #[serde(skip)]
     asks: Vec<Record>,
 }
 
@@ -93,40 +100,124 @@ impl Checkpoint {
     }
 }
 
-// Keep small manifests as JSON. At the full retention limits the hashes
-// alone span hundreds of KiB, so compress only the oversized metadata rows.
-fn encode(value: &impl Serialize) -> Save<Vec<u8>> {
-    use std::io::Write;
-    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    if bytes.len() <= CHUNK {
-        return Ok(bytes);
-    }
-    if bytes.len() > BATCH {
-        return Err("autopilot manifest too large".into());
-    }
-    let mut encoder = flate2::write::ZlibEncoder::new(vec![0], flate2::Compression::fast());
-    encoder.write_all(&bytes).map_err(|e| e.to_string())?;
-    let packed = encoder.finish().map_err(|e| e.to_string())?;
-    if packed.len() > CHUNK {
-        return Err("autopilot manifest exceeds transaction item limit".into());
-    }
-    Ok(packed)
+// A descriptor costs exactly 36 bytes regardless of hash entropy or the
+// compression backend. Only the small checkpoint header uses JSON.
+const DESCRIPTOR: usize = 32 + 4;
+
+trait Manifest: Sized {
+    fn write(&self, out: &mut Vec<u8>) -> Save<()>;
+    fn read(bytes: &[u8]) -> Save<Self>;
 }
 
-fn manifest<T: DeserializeOwned>(bytes: &[u8]) -> Save<T> {
-    use std::io::Read;
-    let Some(body) = bytes.strip_prefix(&[0]) else {
-        return decode(bytes);
-    };
-    let mut raw = Vec::new();
-    flate2::read::ZlibDecoder::new(body)
-        .take(BATCH as u64 + 1)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
-    if raw.len() > BATCH {
+fn encode(value: &impl Manifest) -> Save<Vec<u8>> {
+    let mut bytes = Vec::new();
+    value.write(&mut bytes)?;
+    if bytes.len() > CHUNK {
+        return Err("autopilot manifest exceeds transaction item limit".into());
+    }
+    Ok(bytes)
+}
+
+fn manifest<T: Manifest>(bytes: &[u8]) -> Save<T> {
+    if bytes.len() > CHUNK {
         return Err("oversized autopilot manifest".into());
     }
-    decode(&raw)
+    T::read(bytes)
+}
+
+fn append(out: &mut Vec<u8>, hash: &[u8; 32], number: usize) -> Save<()> {
+    if out.len() + DESCRIPTOR > CHUNK {
+        return Err("autopilot manifest exceeds transaction item limit".into());
+    }
+    out.extend_from_slice(hash);
+    out.extend_from_slice(
+        &u32::try_from(number)
+            .map_err(|_| "descriptor overflow")?
+            .to_be_bytes(),
+    );
+    Ok(())
+}
+
+fn descriptor(input: &mut model::binary::ByteCursor<'_>) -> Save<([u8; 32], usize)> {
+    let hash = input.read_bytes().map_err(|e| e.to_string())?;
+    let number = input.read_u32_be().map_err(|e| e.to_string())?;
+    Ok((hash, number as usize))
+}
+
+impl Manifest for Checkpoint {
+    fn write(&self, out: &mut Vec<u8>) -> Save<()> {
+        for list in [&self.cards, &self.prescriptions, &self.audit, &self.asks] {
+            out.extend_from_slice(
+                &u32::try_from(list.len())
+                    .map_err(|_| "too many records")?
+                    .to_be_bytes(),
+            );
+            for r in list {
+                append(out, &r.hash, r.bytes)?;
+            }
+        }
+        serde_json::to_writer(out, self).map_err(|e| e.to_string())
+    }
+
+    fn read(bytes: &[u8]) -> Save<Self> {
+        let mut input = model::binary::ByteCursor::new(bytes);
+        let mut list = || -> Save<Vec<Record>> {
+            let count = input.read_u32_be().map_err(|e| e.to_string())? as usize;
+            if count > input.remaining().len() / DESCRIPTOR {
+                return Err("truncated autopilot manifest".into());
+            }
+            (0..count)
+                .map(|_| {
+                    let (hash, bytes) = descriptor(&mut input)?;
+                    Ok(Record { hash, bytes })
+                })
+                .collect()
+        };
+        Ok(Self {
+            cards: list()?,
+            prescriptions: list()?,
+            audit: list()?,
+            asks: list()?,
+            ..decode(input.remaining())?
+        })
+    }
+}
+
+impl Manifest for Vec<String> {
+    fn write(&self, out: &mut Vec<u8>) -> Save<()> {
+        if self.is_empty() {
+            out.extend_from_slice(b"[]");
+        }
+        for key in self {
+            let (hash, index) = key
+                .strip_prefix("record/")
+                .and_then(|s| s.split_once('/'))
+                .ok_or("invalid retired record")?;
+            let hash = blake3::Hash::from_hex(hash).map_err(|e| e.to_string())?;
+            append(
+                out,
+                hash.as_bytes(),
+                index.parse().map_err(|_| "invalid chunk index")?,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn read(bytes: &[u8]) -> Save<Self> {
+        if bytes == b"[]" {
+            return Ok(Vec::new());
+        }
+        if bytes.is_empty() || !bytes.len().is_multiple_of(DESCRIPTOR) {
+            return Err("invalid cleanup journal".into());
+        }
+        let mut input = model::binary::ByteCursor::new(bytes);
+        let mut keys = Vec::with_capacity(bytes.len() / DESCRIPTOR);
+        while !input.is_empty() {
+            let (hash, index) = descriptor(&mut input)?;
+            keys.push(chunk_key(hash, index));
+        }
+        Ok(keys)
+    }
 }
 
 fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Save<T> {
@@ -199,7 +290,7 @@ impl PlatformTableAutopilotStore {
             }
             bytes.extend_from_slice(chunk);
         }
-        if blake3::hash(&bytes).to_hex().as_str() != r.hash {
+        if blake3::hash(&bytes).as_bytes() != &r.hash {
             return Err("corrupt autopilot record".into());
         }
         decode(&bytes)
@@ -451,9 +542,6 @@ impl Writer<'_> {
         while !self.garbage.is_empty() {
             for _ in 0..(MAX_TRANSACT_WRITE_ITEMS - 2).min(self.garbage.len()) {
                 let key = self.garbage.pop().ok_or("missing retired record")?;
-                if !key.starts_with("record/") {
-                    return Err("invalid retired record".into());
-                }
                 self.actions.push(Action::Delete {
                     table_id: self.store.state_table,
                     key: TableKey {
@@ -472,7 +560,7 @@ impl Writer<'_> {
         let mut hash = blake3::Hasher::new();
         serde_json::to_writer(&mut hash, value).map_err(|e| e.to_string())?;
         let r = Record {
-            hash: hash.finalize().to_hex().to_string(),
+            hash: *hash.finalize().as_bytes(),
             bytes: hash.count() as usize,
         };
         if r.bytes > MAX_RECORD + RESERVE {
@@ -520,6 +608,21 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn validate_row(key: &str, bytes: &[u8]) {
+        let mut row = Item::from([
+            (STATE_PK_ATTR.into(), AttributeValue::S(key.into())),
+            ("payload".into(), AttributeValue::B(bytes.to_vec())),
+            (
+                "digest".into(),
+                AttributeValue::S(blake3::hash(bytes).to_hex().to_string()),
+            ),
+        ]);
+        for name in ["revision", "fence_epoch", "updated_at_ms"] {
+            row.insert(name.into(), AttributeValue::N(u64::MAX.to_string()));
+        }
+        contracts::table::validate_item_with_limit(&row, contracts::table::MAX_ITEM_BYTES).unwrap();
+    }
+
     #[test]
     fn full_manifest_and_cleanup_fit_transaction_rows() {
         let mut cp = Checkpoint {
@@ -528,17 +631,28 @@ mod tests {
         };
         for i in 0..7000u64 {
             cp.cards.push(Record {
-                hash: blake3::hash(&i.to_be_bytes()).to_hex().to_string(),
+                hash: *blake3::hash(&i.to_be_bytes()).as_bytes(),
                 bytes: 1024 + (i as usize % 256),
             });
         }
         let packed = encode(&cp).unwrap();
         assert!(packed.len() <= CHUNK);
+        assert!(packed.len() <= 7000 * DESCRIPTOR + 1024);
+        assert!(manifest::<Checkpoint>(&packed[..packed.len() - 1]).is_err());
+        validate_row(ENGINE_STATE_KEY, &packed);
         let restored: Checkpoint = manifest(&packed).unwrap();
         assert!(restored.cards == cp.cards);
         let retired: Vec<_> = cp.records().map(|r| r.key(0)).collect();
         let packed = encode(&retired).unwrap();
         assert!(packed.len() <= CHUNK);
+        validate_row(JOURNAL, &packed);
+        assert_eq!(packed.len(), 7000 * DESCRIPTOR);
+        assert!(manifest::<Vec<String>>(&packed[..packed.len() - 1]).is_err());
         assert_eq!(manifest::<Vec<String>>(&packed).unwrap(), retired);
+        let mut too_many = retired;
+        too_many.resize(CHUNK / DESCRIPTOR + 1, cp.cards[0].key(1));
+        assert!(encode(&too_many).is_err());
+        cp.cards.resize(CHUNK / DESCRIPTOR + 1, cp.cards[0].clone());
+        assert!(encode(&cp).is_err());
     }
 }

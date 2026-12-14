@@ -341,7 +341,6 @@ dependencies = [
  "allocation-counter",
  "blake3",
  "contracts",
- "flate2",
  "gamja-agent",
  "getrandom 0.4.4",
  "model",
