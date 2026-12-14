@@ -280,7 +280,7 @@ use crate::runtime::{
     sqs::MicroStoreSqsRouter,
 };
 use contracts::rdb::{RdbPort, RdbSessionContext};
-fn sql_stack(
+pub(super) fn sql_stack(
     router: Arc<MicroStoreRouter>,
     slab: Arc<dyn SlabPort>,
     tables: Arc<MicroStoreTableRouter>,

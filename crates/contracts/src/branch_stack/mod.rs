@@ -276,15 +276,23 @@ pub struct CreateStackReq {
     pub as_of: AsOfPoint,
 }
 
+/// Convert a public stack selector to its optional historical timestamp.
+/// Persisted per-shard generations are internal replay coordinates.
+pub fn stack_timestamp(point: AsOfPoint) -> StackBranchResult<Option<u64>> {
+    match point {
+        AsOfPoint::Latest => Ok(None),
+        AsOfPoint::TimestampMs(ms) => Ok(Some(ms)),
+        AsOfPoint::Generation(_) => Err(StackBranchError::InvalidArgument(
+            "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
+        )),
+    }
+}
+
 impl CreateStackReq {
     /// Validates request name, timestamp anchor, and deduplicated member list.
     pub fn validate(&self) -> StackBranchResult<()> {
         validate_stack_name(&self.name)?;
-        if matches!(self.as_of, AsOfPoint::Generation(_)) {
-            return Err(StackBranchError::InvalidArgument(
-                "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
-            ));
-        }
+        stack_timestamp(self.as_of)?;
         if self.members.is_empty() {
             return Err(StackBranchError::InvalidArgument(
                 "stack branch requires at least one member".into(),

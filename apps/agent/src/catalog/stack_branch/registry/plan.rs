@@ -39,82 +39,109 @@ impl StackRegistry {
         &self,
         table_id: TableId,
         items: Vec<Item>,
+        mut invalid: impl FnMut(&Item, StackBranchError) -> StackBranchResult<()>,
         decode: impl Fn(&Item, Vec<StackMember>, Vec<StackShardCut>) -> StackBranchResult<T>,
     ) -> StackBranchResult<Vec<T>> {
         let mut rows = Vec::with_capacity(items.len());
         for chunk in items.chunks(MAX_BATCH_GET_ITEMS / 2) {
-            let mut keys = Vec::with_capacity(chunk.len() * 2);
+            let mut keys = BTreeSet::new();
+            let mut valid = Vec::with_capacity(chunk.len());
             for item in chunk {
-                let id = req_str(item, attrs::STACK_ID)?;
-                keys.push(key(StackPlanPart::Members.pk(&id)));
-                if published(item)? {
-                    keys.push(key(StackPlanPart::Cuts.pk(&id)));
+                let metadata = req_str(item, attrs::STACK_ID).and_then(|id| {
+                    if contracts::Ulid::parse_strict(&id).is_err() {
+                        return Err(StackBranchError::Internal("invalid stack id".into()));
+                    }
+                    Ok((id, published(item)?))
+                });
+                match metadata {
+                    Ok((id, has_cuts)) => {
+                        keys.insert(StackPlanPart::Members.pk(&id));
+                        if has_cuts {
+                            keys.insert(StackPlanPart::Cuts.pk(&id));
+                        }
+                        valid.push((item, id, has_cuts));
+                    }
+                    Err(err) => invalid(item, err)?,
                 }
             }
             #[cfg(test)]
             if let Some(action) = super::super::tests::BEFORE_PLAN_READ.take() {
                 action();
             }
-            let records = self.batch_records(table_id, keys)?;
+            let records = self.batch_records(table_id, keys.into_iter().map(key).collect())?;
             // Deletion removes the checkpoint and both immutable plans atomically.
             // Re-read only names with missing records, in one consistent batch.
             let mut missing = BTreeMap::new();
-            for item in chunk {
-                let id = req_str(item, attrs::STACK_ID)?;
-                let read = |part: StackPlanPart| -> StackBranchResult<Option<&str>> {
-                    let Some(record) = records.get(&part.pk(&id)) else {
+            for (item, id, has_cuts) in valid {
+                let result = (|| -> StackBranchResult<Option<T>> {
+                    let read = |part: StackPlanPart| -> StackBranchResult<Option<&str>> {
+                        let Some(record) = records.get(&part.pk(&id)) else {
+                            return Ok(None);
+                        };
+                        match record.get(part.attribute()) {
+                            Some(AttributeValue::S(json)) => Ok(Some(json)),
+                            _ => Err(StackBranchError::Internal(format!(
+                                "invalid stack plan for {id}"
+                            ))),
+                        }
+                    };
+                    let Some(member_json) = read(StackPlanPart::Members)? else {
+                        missing.insert(req_str(item, attrs::PK)?, id);
                         return Ok(None);
                     };
-                    match record.get(part.attribute()) {
-                        Some(AttributeValue::S(json)) => Ok(Some(json)),
-                        _ => Err(StackBranchError::Internal(format!(
-                            "invalid stack plan for {id}"
-                        ))),
-                    }
-                };
-                let Some(member_json) = read(StackPlanPart::Members)? else {
-                    missing.insert(req_str(item, attrs::PK)?, id);
-                    continue;
-                };
-                let members: Vec<StackMember> = serde_json::from_str(member_json).map_err(|e| {
-                    StackBranchError::Internal(format!("decode stack members: {e}"))
-                })?;
-                let cuts = if published(item)? {
-                    let Some(cut_json) = read(StackPlanPart::Cuts)? else {
-                        missing.insert(req_str(item, attrs::PK)?, id);
-                        continue;
+                    let members: Vec<StackMember> =
+                        serde_json::from_str(member_json).map_err(|e| {
+                            StackBranchError::Internal(format!("decode stack members: {e}"))
+                        })?;
+                    let cuts = if has_cuts {
+                        let Some(cut_json) = read(StackPlanPart::Cuts)? else {
+                            missing.insert(req_str(item, attrs::PK)?, id);
+                            return Ok(None);
+                        };
+                        serde_json::from_str(cut_json).map_err(|e| {
+                            StackBranchError::Internal(format!("decode stack cuts: {e}"))
+                        })?
+                    } else {
+                        // A Latest claim can crash before sampling. Recreate the sorted
+                        // reservation order from durable placement, never from live routing.
+                        members
+                            .iter()
+                            .map(|m| m.shard_id)
+                            .collect::<BTreeSet<_>>()
+                            .into_iter()
+                            .map(|shard_id| StackShardCut {
+                                latest: true,
+                                proof: None,
+                                shard_id,
+                                anchored: false,
+                                base_generation: 0,
+                                base_timestamp_ms: 0,
+                            })
+                            .collect()
                     };
-                    serde_json::from_str(cut_json).map_err(|e| {
-                        StackBranchError::Internal(format!("decode stack cuts: {e}"))
-                    })?
-                } else {
-                    // A Latest claim can crash before sampling. Recreate the sorted
-                    // reservation order from durable placement, never from live routing.
-                    members
-                        .iter()
-                        .map(|m| m.shard_id)
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(|shard_id| StackShardCut {
-                            latest: true,
-                            proof: None,
-                            shard_id,
-                            anchored: false,
-                            base_generation: 0,
-                            base_timestamp_ms: 0,
-                        })
-                        .collect()
-                };
-                rows.push(decode(item, members, cuts)?);
+                    decode(item, members, cuts).map(Some)
+                })();
+                match result {
+                    Ok(Some(row)) => rows.push(row),
+                    Ok(None) => {}
+                    Err(err) => invalid(item, err)?,
+                }
             }
             if !missing.is_empty() {
                 let names = missing.keys().cloned().map(key).collect();
                 for (name, current) in self.batch_records(table_id, names)? {
-                    let id = req_str(&current, attrs::STACK_ID)?;
+                    let id = match req_str(&current, attrs::STACK_ID) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            invalid(&current, err)?;
+                            continue;
+                        }
+                    };
                     if missing.get(&name) == Some(&id) {
-                        return Err(StackBranchError::Internal(format!(
-                            "missing stack plan for {id}"
-                        )));
+                        invalid(
+                            &current,
+                            StackBranchError::Internal(format!("missing stack plan for {id}")),
+                        )?;
                     }
                 }
             }
