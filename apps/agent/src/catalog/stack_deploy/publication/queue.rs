@@ -58,6 +58,7 @@ impl Publications {
         intent: &Intent,
         change: &QueueChange,
     ) -> Result<(Descriptor, impl PublicationParticipant + use<>)> {
+        change.validate_shape().map_err(storage)?;
         let arn = queue_scope(engine, scope, intent)?;
         if !matches!(
             (&intent.mutation, change),
@@ -165,5 +166,60 @@ impl Publications {
         Ok(row
             .filter(|r| !r.deleting && r.queue_arn == arn && incarnation(&arn, r.generation) == id)
             .map(|r| (id, r)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::sqs::{SqsError, validation::MAX_TAGS_PER_QUEUE};
+
+    fn create(count: usize) -> QueueChange {
+        QueueChange::Create {
+            attributes: BTreeMap::from([("DelaySeconds".into(), "1".into())]),
+            tags: (0..count)
+                .map(|i| (format!("tag-{i}"), "value".into()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn queue_publication_tag_boundary_preserves_request_identity() -> Result<()> {
+        let change = create(MAX_TAGS_PER_QUEUE);
+        change.validate_shape().map_err(storage)?;
+        // Canonical Create digest before moving the tag check.
+        assert_eq!(
+            digest(&change)?.as_str(),
+            "2a757823c90a2a512f00c6b198da01b229a57f37c4f243fdb3c357b71be52645"
+        );
+        for count in [MAX_TAGS_PER_QUEUE + 1, MAX_TAGS_PER_QUEUE * 100] {
+            assert_eq!(
+                create(count).validate_shape(),
+                Err(SqsError::invalid_param("Exceeded max tags per queue"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn queue_publication_checks_shape_before_digest_lookup_and_map_clones() {
+        // Guard both entry points directly. A late rejection returns the same
+        // error, so checking only the result would miss the extra work.
+        for (source, entry, check) in [
+            (
+                include_str!("queue.rs"),
+                "fn queue_plan(",
+                "change.validate_shape().map_err(storage)?;",
+            ),
+            (
+                include_str!("../../../../../../crates/sqs/src/catalog/publication.rs"),
+                "fn queue_action(",
+                "change.validate_shape()?;",
+            ),
+        ] {
+            let (_, signature) = source.split_once(entry).unwrap();
+            let (_, body) = signature.split_once('{').unwrap();
+            assert!(body.trim_start().starts_with(check), "{entry}");
+        }
     }
 }
