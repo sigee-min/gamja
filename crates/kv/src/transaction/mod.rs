@@ -128,6 +128,16 @@ impl Database {
     /// Begin a sharded WAL-backed KV write transaction (`Store::commit_kv_ops` on commit).
     /// Disjoint `shard_key` values run concurrently over `OverlayWal` without global contention.
     pub fn begin_write_for(&self, shard_key: u64) -> Result<WriteTransaction<'_>> {
+        self.begin_write_for_with_snapshot(shard_key, |_| Ok(()))
+            .map(|(tx, ())| tx)
+    }
+
+    /// Inspect the exact starting snapshot under the shard and overlay writer guards.
+    pub fn begin_write_for_with_snapshot<T>(
+        &self,
+        shard_key: u64,
+        inspect: impl FnOnce(&volume::Snapshot) -> Result<T>,
+    ) -> Result<(WriteTransaction<'_>, T)> {
         let shared_guard = self
             .exclusive_lock
             .read()
@@ -138,18 +148,22 @@ impl Database {
             .map_err(|_| Error::Conflict("native database shard write lock poisoned".into()))?;
         let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
+        let observed = inspect(&snapshot)?;
         let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard)?;
-        Ok(WriteTransaction {
-            writer: Box::new(RawWriter::new(WriterParts {
-                backend: WriterBackend::Overlay(overlay),
-                namespace: self.namespace.clone(),
-                table_paths: Some(self.table_paths.clone()),
-                shard_idx: Some(shard_idx),
-                shard_guard: Some(shard_guard),
-                shared_guard: Some(shared_guard),
-                exclusive_guard: None,
-            })),
-        })
+        Ok((
+            WriteTransaction {
+                writer: Box::new(RawWriter::new(WriterParts {
+                    backend: WriterBackend::Overlay(overlay),
+                    namespace: self.namespace.clone(),
+                    table_paths: Some(self.table_paths.clone()),
+                    shard_idx: Some(shard_idx),
+                    shard_guard: Some(shard_guard),
+                    shared_guard: Some(shared_guard),
+                    exclusive_guard: None,
+                })),
+            },
+            observed,
+        ))
     }
 
     /// Begin a WAL-backed KV write transaction (`Store::commit_kv_ops` on commit).
