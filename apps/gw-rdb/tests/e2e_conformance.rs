@@ -18,6 +18,99 @@ use gamja_gw_rdb::{PgTlsMode, RdbGatewayConfig};
 use pki::now_secs;
 use serde_json::json;
 
+#[test]
+fn sql_markers_ignore_protected_text_across_protocols() {
+    use gamja_gw_rdb::{
+        data_api::params::rewrite_named_sql,
+        pgwire::sql_util::{count_positional_params, split_sql_statements},
+    };
+
+    for protected in [
+        "'한글'' :hidden $9 ;'",
+        r#""字"" :hidden $9 ;""#,
+        "-- :hidden $9 ;\n",
+        "/* outer /* $8 */ :hidden $9 ; */",
+        "$$:hidden $9 ; 漢字$$",
+        "$tag_1$:hidden $9 ; $$ $Tag_1$ 🥔$tag_1$",
+    ] {
+        let first = format!("SELECT :z::text, {protected} :_a2, :z, x:=:z, $3");
+        let sql = format!(" ; {first} ; ; SELECT :_a2; ");
+        let (rewritten, names) = rewrite_named_sql(&sql);
+        assert_eq!(names, ["z", "_a2"]);
+        assert_eq!(
+            rewritten,
+            format!(" ; SELECT $1::text, {protected} $2, $1, x:=$1, $3 ; ; SELECT $2; ")
+        );
+        assert_eq!(count_positional_params(&sql).unwrap(), 3);
+        assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT :_a2"]);
+    }
+
+    for opener in ["'", "\"", "--", "/*", "/* nested /* */", "$$", "$tag$"] {
+        for tail in ["한", ";"] {
+            let sql = format!("SELECT {opener}:hidden $9 ; {tail}");
+            assert_eq!(rewrite_named_sql(&sql), (sql.clone(), vec![]));
+            assert_eq!(count_positional_params(&sql).unwrap(), 0);
+            assert_eq!(split_sql_statements(&sql), [sql.as_str()]);
+        }
+    }
+    for ident in ["a$b$", "a$1", "_a$2"] {
+        let first = format!("SELECT {ident}, :param");
+        let sql = format!("{first}; SELECT $1");
+        assert_eq!(
+            rewrite_named_sql(&sql),
+            (
+                format!("SELECT {ident}, $1; SELECT $1"),
+                vec!["param".to_owned()]
+            )
+        );
+        assert_eq!(count_positional_params(&first).unwrap(), 0);
+        assert_eq!(count_positional_params(&sql).unwrap(), 1);
+        assert_eq!(split_sql_statements(&sql), [first.as_str(), "SELECT $1"]);
+    }
+    assert!(split_sql_statements(" ; ; \n").is_empty());
+}
+
+#[test]
+fn sql_markers_keep_binding_order_and_validate_before_parse_allocation() {
+    use contracts::rdb::RdbValue;
+    use gamja_gw_rdb::{
+        data_api::{
+            params::{bind_parameters, rewrite_named_sql},
+            types::SqlParameter,
+        },
+        pgwire::{extended::ExtendedState, sql_util::count_positional_params},
+    };
+    let params: Vec<SqlParameter> = serde_json::from_value(json!([
+        {"name":"b","value":{"longValue":2}},
+        {"name":"a","value":{"longValue":1}}
+    ]))
+    .unwrap();
+    let (_, names) = rewrite_named_sql("SELECT :a,:b,:a");
+    assert_eq!(
+        bind_parameters(&names, &params).unwrap(),
+        [RdbValue::Int8(1), RdbValue::Int8(2)]
+    );
+    assert!(
+        bind_parameters(&names, &params[..1])
+            .unwrap_err()
+            .message
+            .contains(":a")
+    );
+    let (_, positional) = rewrite_named_sql("SELECT $1,$2");
+    assert_eq!(
+        bind_parameters(&positional, &params).unwrap(),
+        [RdbValue::Int8(2), RdbValue::Int8(1)]
+    );
+    assert_eq!(count_positional_params("$32767").unwrap(), 32767);
+    let mut state = ExtendedState::default();
+    for bad in ["$0", "$32768", "$184467440737095516160"] {
+        let sql = format!("SELECT $$ $9 $$, {bad}");
+        assert!(count_positional_params(&sql).is_err());
+        assert!(state.parse("stmt".into(), sql, vec![]).is_err());
+        assert_eq!(state.statement_count(), 0);
+    }
+}
+
 #[tokio::test]
 async fn pgwire_scram_and_rds_iam_auth_conformance() {
     let stack = LiveRdbStack::start().await;
