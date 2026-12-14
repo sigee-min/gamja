@@ -9,9 +9,8 @@ use crate::auto_rag::schema::{ResolvedRagTableAttrs, chunk_fields};
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
     table::{
-        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, Item, KeyCondition,
-        KeyScalar, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, QueryReq,
-        TableId, TableKey, TableName, TableSchema, TransactWriteAction, TransactWriteReq,
+        AttributeValue, BatchWriteOp, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, QueryReq,
+        TableKey, TableName, TableSchema,
     },
 };
 use model::{Error, Result};
@@ -26,92 +25,88 @@ impl AutoRagIndexer<'_> {
         object_key: &str,
         prev_record: Option<&DocChunkIndexRecord>,
     ) -> Result<u64> {
-        let table_name = TableName::parse(&policy.target_table)?;
-        let schema = match self.target.get_table_schema_by_name(&table_name) {
-            Ok(s) => s,
-            Err(Error::NotFound) => return Ok(0),
-            Err(err) => return Err(err),
+        use crate::auto_rag::publication::{Admission, Completion, Plan, Publication};
+        let owner = self.target.publication_owner()?;
+        let schema = self
+            .target
+            .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
+        let publication = Publication {
+            owner,
+            target: self.target,
+            schema: &schema,
+            policy,
+            bucket,
+            key: object_key,
+            admission: Admission::Standalone,
+            completion: Completion::Normal,
         };
-        self.delete_object_chunks_from_schema(&schema, bucket, object_key, prev_record)
-    }
-
-    /// Atomically delete ALL derived chunk items for `(bucket, object_key)` from an explicit
-    /// generation `target_table_id`.
-    pub fn delete_object_chunks_from_table_id(
-        &self,
-        target_table_id: TableId,
-        bucket: &str,
-        object_key: &str,
-        prev_record: Option<&DocChunkIndexRecord>,
-    ) -> Result<u64> {
-        let schema = match self.target.get_table_schema_by_id(target_table_id) {
-            Ok(s) => s,
-            Err(Error::NotFound) => return Ok(0),
-            Err(err) => return Err(err),
-        };
-        self.delete_object_chunks_from_schema(&schema, bucket, object_key, prev_record)
-    }
-
-    fn delete_object_chunks_from_schema(
-        &self,
-        schema: &TableSchema,
-        bucket: &str,
-        object_key: &str,
-        prev_record: Option<&DocChunkIndexRecord>,
-    ) -> Result<u64> {
-        let pk = object_partition_key(bucket, object_key);
-        let sk_attr = schema
-            .key_schema
-            .sort_key
-            .as_ref()
-            .map(|k| k.name.as_str())
-            .unwrap_or("sk");
-
-        let mut keys_to_delete: BTreeMap<(String, String), TableKey> = BTreeMap::new();
-        for item in query_object_items(self.target, schema, &pk)? {
-            if let Some(AttributeValue::S(sk)) = item.get(sk_attr) {
-                keys_to_delete.insert(
-                    (pk.clone(), sk.clone()),
-                    TableKey {
-                        pk: KeyScalar::String(pk.clone()),
-                        sk: Some(KeyScalar::String(sk.clone())),
-                    },
-                );
-            }
-        }
-        if let Some(rec) = prev_record {
-            for (rec_pk, rec_sk) in &rec.chunk_item_keys {
-                keys_to_delete.insert(
-                    (rec_pk.clone(), rec_sk.clone()),
-                    TableKey {
-                        pk: KeyScalar::String(rec_pk.clone()),
-                        sk: Some(KeyScalar::String(rec_sk.clone())),
-                    },
-                );
-            }
-        }
-        if keys_to_delete.is_empty() {
-            return Ok(0);
-        }
-        let count = keys_to_delete.len() as u64;
-        let all_keys: Vec<TableKey> = keys_to_delete.into_values().collect();
-        if all_keys.len() <= MAX_TRANSACT_WRITE_ITEMS {
-            let actions = all_keys
-                .into_iter()
-                .map(|key| TransactWriteAction::Delete {
-                    table_id: schema.id,
-                    key,
-                    condition: None,
-                })
-                .collect();
-            self.target
-                .transact_write(&TransactWriteReq::untokenized(actions))?;
-        } else {
-            let ops = all_keys.into_iter().map(BatchWriteOp::Delete).collect();
-            apply_batch_ops(self.target, schema.id, ops)?;
-        }
+        let seen = publication.observe()?;
+        let ops = self.plan_delete(&schema, policy, bucket, object_key, prev_record)?;
+        let count = ops.len() as u64;
+        let intent = publication.publish(
+            seen,
+            Plan {
+                ops,
+                record: None,
+                indexed: 0,
+                skipped: 0,
+                timestamp: model::time::now_ms(),
+            },
+        )?;
+        intent.finish(owner)?;
         Ok(count)
     }
+
+    pub(crate) fn plan_delete(
+        &self,
+        schema: &TableSchema,
+        policy: &AutoRagPolicy,
+        bucket: &str,
+        object_key: &str,
+        prev_record: Option<&DocChunkIndexRecord>,
+    ) -> Result<Vec<BatchWriteOp>> {
+        if prev_record.is_some_and(|rec| {
+            rec.policy_id != policy.policy_id
+                || rec.bucket != bucket
+                || rec.object_key != object_key
+        }) {
+            return Err(Error::conflict("foreign Auto-RAG manifest"));
+        }
+        let pk = object_partition_key(bucket, object_key);
+        let mut ops = Vec::new();
+        for row in query_owned_items(self.target, schema, &pk, policy, bucket, object_key)? {
+            ops.push(BatchWriteOp::Delete(TableKey::from_item(
+                &row,
+                &schema.key_schema,
+            )?));
+        }
+        Ok(ops)
+    }
+}
+
+/// Validate every slot before either reuse or stale-slot deletion. The
+/// revision CAS protects against later writers, not a prior foreign owner.
+pub(super) fn query_owned_items(
+    target: &dyn AutoRagTableTarget,
+    schema: &TableSchema,
+    pk: &str,
+    policy: &AutoRagPolicy,
+    bucket: &str,
+    object_key: &str,
+) -> Result<Vec<Item>> {
+    let rows = query_object_items(target, schema, pk)?;
+    for row in &rows {
+        for (attr, expected) in [
+            (chunk_fields::POLICY_ID, policy.policy_id.as_str()),
+            (chunk_fields::BUCKET, bucket),
+            (chunk_fields::OBJECT_KEY, object_key),
+        ] {
+            if !matches!(row.get(attr),Some(AttributeValue::S(value)) if value==expected) {
+                return Err(Error::conflict("foreign Auto-RAG chunk"));
+            }
+        }
+    }
+    Ok(rows)
 }
 
 /// A queried row with shareable payload buffers and the remaining attributes intact.
@@ -287,31 +282,4 @@ pub(super) fn query_object_items(
         }
     }
     Ok(items)
-}
-
-pub(crate) fn apply_batch_ops(
-    target: &dyn AutoRagTableTarget,
-    table_id: TableId,
-    ops: Vec<BatchWriteOp>,
-) -> Result<()> {
-    let mut ops = ops.into_iter();
-    for batch_number in 1..=ops.len().div_ceil(MAX_BATCH_WRITE_ITEMS) {
-        let batch: Vec<_> = ops.by_ref().take(MAX_BATCH_WRITE_ITEMS).collect();
-        let requested = batch.len();
-        let resp = target.batch_write(&BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id,
-                ops: batch,
-            }],
-        })?;
-        // Do not publish a successful index/delete outcome for a partially applied batch.
-        // The worker's existing DLQ handling can replay the event against the actual table state.
-        if !resp.unprocessed.is_empty() {
-            let unprocessed: usize = resp.unprocessed.iter().map(|table| table.ops.len()).sum();
-            return Err(Error::backend_message(format!(
-                "auto-rag incomplete batch write: {unprocessed} unprocessed operations in batch {batch_number} ({requested} requested)",
-            )));
-        }
-    }
-    Ok(())
 }

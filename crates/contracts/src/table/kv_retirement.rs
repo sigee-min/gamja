@@ -82,6 +82,9 @@ impl Retirement {
     }
 }
 
+/// Immutable releases for standalone journaled CDC images.
+pub const CDC_RELEASE_TAG: &[u8] = b"/cdc_release/";
+
 /// Table-local queue key tag, following the table id.
 pub const QUEUE_TAG: &[u8] = b"/kv_retire/";
 

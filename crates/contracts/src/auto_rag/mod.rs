@@ -77,6 +77,31 @@ pub const AUTO_RAG_STATS_PREFIX: &[u8] = b"\x82rag_stats/";
 /// Reserved `volume::Store` keyspace prefix for Auto-RAG document chunk index records.
 pub const AUTO_RAG_IDX_PREFIX: &[u8] = b"\x82rag_idx/";
 
+/// Per-object publication decisions, pin receipts and immutable release intents.
+pub const AUTO_RAG_PUBLICATION_PREFIX: &[u8] = b"\x82rag_publish/";
+/// Pins and immutable retirement records share a table and operation scope.
+pub fn publication_pin_prefix(table: u64, operation: &[u8; 32]) -> Vec<u8> {
+    [
+        AUTO_RAG_PUBLICATION_PREFIX,
+        b"pin/",
+        &table.to_be_bytes(),
+        operation,
+    ]
+    .concat()
+}
+
+/// Only full release keys can authorize replay. Acquisition ordinals have
+/// a four-byte suffix and never authorize a decrement on deletion.
+pub fn publication_release_suffix(key: &[u8]) -> Option<&[u8]> {
+    use crate::slab::release_intent::{RELEASE_INTENT_KEY_LEN, RELEASE_INTENT_PREFIX};
+    let suffix = key
+        .strip_prefix(AUTO_RAG_PUBLICATION_PREFIX)?
+        .strip_prefix(b"pin/")?
+        .get(8 + 32..)?;
+    (suffix.len() == RELEASE_INTENT_KEY_LEN && suffix.starts_with(RELEASE_INTENT_PREFIX))
+        .then_some(suffix)
+}
+
 /// Reserved `volume::Store` keyspace prefix for Auto-RAG dead-letter queue entries.
 pub const AUTO_RAG_DLQ_PREFIX: &[u8] = b"\x82rag_dlq/";
 

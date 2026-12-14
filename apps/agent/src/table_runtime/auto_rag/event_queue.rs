@@ -58,6 +58,15 @@ impl AutoRagRuntime {
     pub fn step_once(&self, limit: usize) -> Result<usize> {
         let _guard = self.process_lock.lock();
         let count = self.queue.lock().len().min(limit.max(1));
+        // Recovery gates the head event. A blocked pass leaves it queued just like
+        // a failed policy read, while idle recovery has no event to charge.
+        self.zero_egress_worker()
+            .recover_publications(limit.clamp(1, 16))
+            .inspect_err(|_| {
+                if count > 0 {
+                    self.failed_events_total.fetch_add(1, Ordering::Relaxed);
+                }
+            })?;
         let mut processed = 0;
         while processed < count {
             // Keep the head in the queue until it completes, including in the capacity

@@ -181,8 +181,7 @@ fn encode_wal_op(w: &mut BinaryWriter, op: &WalOp, seen: &mut HashSet<SlabId>) -
             Ok(())
         }
         WalOp::ReleaseToken(token) => {
-            w.write_u8(OP_RELEASE_TOKEN);
-            w.write_bytes(token);
+            encode_release_token(w, token);
             Ok(())
         }
         WalOp::PendingDeleteSlab(loc) => encode_pending_delete_slab(w, loc),
@@ -265,6 +264,11 @@ fn decode_slab_loc(r: &mut BinaryReader<'_>) -> Result<SlabLoc> {
         primary_replica,
         shards,
     })
+}
+
+pub(super) fn encode_release_token(w: &mut BinaryWriter, token: &[u8; 32]) {
+    w.write_u8(OP_RELEASE_TOKEN);
+    w.write_bytes(token);
 }
 
 pub(super) fn encode_acquisition(

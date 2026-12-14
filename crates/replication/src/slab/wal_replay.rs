@@ -4,9 +4,9 @@
 use super::{
     cas::CasIndex,
     wal_codec::{
-        OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RELEASE_TOKEN,
-        OP_RESERVE_SLAB, OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops,
-        encode_acquisition, encode_allocation_fence, encode_pending_delete_slab, encode_ptr_op,
+        OP_CHECKPOINT_BEGIN, OP_CHECKPOINT_STRIPE, OP_REGISTER_SLAB_TOTAL, OP_RESERVE_SLAB,
+        OP_RESTORE_LIVE, WalOp, checked_op_count, decode_wal_ops, encode_acquisition,
+        encode_allocation_fence, encode_pending_delete_slab, encode_ptr_op, encode_release_token,
         encode_slab_loc_op, encode_stripe_record,
     },
     writer::StripeDir,
@@ -511,8 +511,7 @@ pub(super) fn build_ring_snapshot(
         super::wal_codec::encode_settlement(&mut w, token, item);
     }
     for tok in &release_tokens {
-        w.write_u8(OP_RELEASE_TOKEN);
-        w.write_bytes(tok);
+        encode_release_token(&mut w, tok);
     }
     for loc in &pending {
         encode_pending_delete_slab(&mut w, loc)?;

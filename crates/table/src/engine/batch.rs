@@ -536,7 +536,7 @@ impl TableEngine {
         Ok(items.len())
     }
 
-    fn apply_batch_write_op(
+    pub(crate) fn apply_batch_write_op(
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,

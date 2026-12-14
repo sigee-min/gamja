@@ -17,7 +17,7 @@ pub(super) fn dirty_generation_prefix(policy_id: &str, generation: u64) -> Vec<u
     key
 }
 
-fn dirty_key(policy_id: &str, generation: u64, object_key: &str) -> Vec<u8> {
+pub(super) fn dirty_key(policy_id: &str, generation: u64, object_key: &str) -> Vec<u8> {
     let mut key = dirty_generation_prefix(policy_id, generation);
     key.extend_from_slice(object_key.as_bytes());
     key
@@ -66,20 +66,14 @@ impl AutoRagWorker {
         object: &AutoRagObjectEvent,
     ) -> Result<()> {
         object.validate()?;
-        let key = dirty_key(&policy.policy_id, pending.generation, &object.object_key);
+
         let outcome = self.execute_policy_event_for_generation(
             policy,
             object,
             Some(pending.table_id),
             pending.generation,
+            super::publication::Completion::Repair,
         )?;
-        self.commit_success_for_generation(
-            policy,
-            object,
-            &outcome,
-            None,
-            pending.generation,
-            Some(&key),
-        )
+        outcome.intent.finish(&self.engine)
     }
 }

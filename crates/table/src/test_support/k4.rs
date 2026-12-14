@@ -113,6 +113,26 @@ impl ReplicatedTableKvBridge {
         })
     }
 
+    fn project_checked(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<Option<u64>> {
+        self.before_write(scope_id)?;
+        let (guards, ops) = Self::decode(encoded_ops)?;
+        let _order = self.order.lock();
+        let timeout = Duration::from_secs(5);
+        let generation = self
+            .primary_store
+            .commit_kv_ops_checked_with_generation(&guards, &ops, timeout)?;
+        if generation.is_some()
+            && !self
+                .follower_store
+                .commit_kv_ops_checked(&guards, &ops, timeout)?
+        {
+            return Err(model::Error::Conflict(
+                "follower precondition failed".into(),
+            ));
+        }
+        Ok(generation)
+    }
+
     fn decode(encoded_ops: &[u8]) -> Result<(Vec<volume::KvGuard<'_>>, Vec<volume::KvOp<'_>>)> {
         let decoded = contracts::storage::decode_tkv1_ops(
             encoded_ops,
@@ -166,26 +186,23 @@ impl KvDurabilityPort for ReplicatedTableKvBridge {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<Option<u64>> {
-        self.before_write(scope_id)?;
-        let (guards, ops) = Self::decode(encoded_ops)?;
-        let _order = self.order.lock();
-        let timeout = Duration::from_secs(5);
-        let generation = self
-            .primary_store
-            .commit_kv_ops_checked_with_generation(&guards, &ops, timeout)?;
-        if generation.is_some()
-            && !self
-                .follower_store
-                .commit_kv_ops_checked(&guards, &ops, timeout)?
-        {
-            return Err(model::Error::Conflict(
-                "follower precondition failed".into(),
-            ));
-        }
-        generation
+        self.project_checked(scope_id, encoded_ops)?
             .map(Some)
             .ok_or_else(|| model::Error::Conflict("failed replicated KV precondition".into()))
     }
+
+    fn commit_conditional_kv_ops(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<KvCommitStatus> {
+        Ok(if self.project_checked(scope_id, encoded_ops)?.is_some() {
+            KvCommitStatus::Committed
+        } else {
+            KvCommitStatus::ConditionFailed
+        })
+    }
+
     fn commit_conditional_before(
         &self,
         scope_id: u64,

@@ -391,7 +391,7 @@ pub(super) fn global_table_id_key(table_id: TableId) -> Result<Vec<u8>> {
     keys::global_meta_key(&suffix)
 }
 
-pub(super) fn global_table_name_key(name: &str) -> Result<Vec<u8>> {
+pub(crate) fn global_table_name_key(name: &str) -> Result<Vec<u8>> {
     let mut suffix = Vec::with_capacity(12 + name.len());
     suffix.extend_from_slice(b"table_names/");
     suffix.extend_from_slice(name.as_bytes());
@@ -407,7 +407,7 @@ fn decode_name_binding(raw: &[u8]) -> Result<TableId> {
     Ok(id)
 }
 
-pub(super) fn global_table_generation_key(table_id: TableId) -> Result<Vec<u8>> {
+pub(crate) fn global_table_generation_key(table_id: TableId) -> Result<Vec<u8>> {
     let mut suffix = Vec::with_capacity(26);
     suffix.extend_from_slice(b"table_generations/");
     suffix.extend_from_slice(&table_id.get().to_be_bytes());

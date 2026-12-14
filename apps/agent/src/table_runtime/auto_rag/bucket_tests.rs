@@ -666,21 +666,6 @@ fn maximum_size_backfill_page_fits_body_budget() {
     assert_eq!(backfill_batch_limits(MAX_AUTO_RAG_OBJECT_BYTES, 4), (1, 1));
 }
 
-type BeforeBinding = Box<dyn FnOnce() -> Result<()> + Send>;
-
-#[derive(Default)]
-struct BindingDelay(parking_lot::Mutex<Option<BeforeBinding>>);
-
-impl contracts::storage::KvDurabilityPort for BindingDelay {
-    fn before_write(&self, _scope_id: u64) -> Result<()> {
-        let hook = self.0.lock().take();
-        if let Some(hook) = hook {
-            hook()?;
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<()> {
     struct Unavailable;
@@ -692,7 +677,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
 
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("swap-retry.img"), 64 << 20)?;
-    let delay = Arc::new(BindingDelay::default());
+    let delay = super::tests::FaultBridge::new(&fx.tr);
     let engine = table::engine::TableEngine::with_bridge(
         fx.owner.raw_store(),
         delay.clone(),
@@ -773,7 +758,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.generation_clock_ms
         .store(before_switch, Ordering::Relaxed);
     rt.reader.store(None);
-    *delay.0.lock() = Some(Box::new(move || {
+    *delay.before_write.lock() = Some(Box::new(move || {
         assert!(delayed_runtime.enqueue_cloud_event(
             put_event("docs", "during.txt"),
             Some(b"document ingested before binding commits".to_vec()),

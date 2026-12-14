@@ -3,7 +3,7 @@
 
 use super::{
     AutoRagIndexer, ChunkEmbedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
-    batch::{ExistingItem, apply_batch_ops, build_chunk_write_ops, query_object_items},
+    batch::{ExistingItem, build_chunk_write_ops, query_owned_items},
     chunk_sort_key, object_partition_key,
 };
 use crate::auto_rag::{
@@ -46,8 +46,31 @@ impl AutoRagIndexer<'_> {
         req: IndexObjectRequest<'_>,
         schema: &TableSchema,
     ) -> Result<IndexedObjectOutcome> {
+        use crate::auto_rag::publication::{Admission, Completion, Plan, Publication};
+        let owner = self.target.publication_owner()?;
+        let publication = Publication {
+            owner,
+            target: self.target,
+            schema,
+            policy: req.policy,
+            bucket: req.bucket,
+            key: req.object_key,
+            admission: Admission::Standalone,
+            completion: Completion::Normal,
+        };
+        let seen = publication.observe()?;
         let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
-        apply_batch_ops(self.target, schema.id, ops)?;
+        let intent = publication.publish(
+            seen,
+            Plan {
+                ops,
+                record: Some(outcome.record.clone()),
+                indexed: outcome.indexed_chunks,
+                skipped: outcome.skipped_unchanged_chunks,
+                timestamp: req.now_ms,
+            },
+        )?;
+        intent.finish(owner)?;
         Ok(outcome)
     }
 
@@ -88,7 +111,14 @@ impl AutoRagIndexer<'_> {
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_object_items(self.target, schema, &pk)?;
+        let existing_items = query_owned_items(
+            self.target,
+            schema,
+            &pk,
+            req.policy,
+            req.bucket,
+            req.object_key,
+        )?;
 
         let mut planned = plan_chunks(
             &req,
@@ -351,14 +381,6 @@ fn is_canonical_usize(raw: &str, expected: usize) -> bool {
         && raw.parse::<usize>().ok() == Some(expected)
 }
 
-fn matches_source_identity(item: &Item, req: &IndexObjectRequest<'_>) -> bool {
-    use crate::auto_rag::schema::chunk_fields::{BUCKET, OBJECT_KEY, POLICY_ID};
-
-    matches!(item.get(POLICY_ID), Some(AttributeValue::S(v)) if v == &req.policy.policy_id)
-        && matches!(item.get(BUCKET), Some(AttributeValue::S(v)) if v == req.bucket)
-        && matches!(item.get(OBJECT_KEY), Some(AttributeValue::S(v)) if v == req.object_key)
-}
-
 fn fast_path_matches_target(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
@@ -408,9 +430,6 @@ fn fast_path_matches_target(
         if !attrs.payload_overrides(&attrs.pk_attr)
             && !matches!(item.get(&attrs.pk_attr), Some(AttributeValue::S(v)) if v == pk)
         {
-            return false;
-        }
-        if !matches_source_identity(item, req) {
             return false;
         }
         if !attrs.payload_overrides("chunk_index")
@@ -482,7 +501,6 @@ fn index_existing_items(
         };
         let sk = sk.clone();
         let body_matches_plan = req.prev_record.is_some()
-            && matches_source_identity(&item, req)
             && matches!(
                 item.get(&attrs.body_attr),
                 Some(AttributeValue::S(body)) if expected_hashes_by_body

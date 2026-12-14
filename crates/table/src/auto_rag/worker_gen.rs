@@ -4,14 +4,14 @@
 
 use super::{
     catchup::{dirty_generation_prefix, dirty_policy_prefix},
-    indexer::{AutoRagIndexer, PolicyRevisionSuperseded, apply_batch_ops},
+    indexer::{AutoRagIndexer, PolicyRevisionSuperseded},
+    publication::Completion,
     store::{
         bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
         doc_generation_prefix, doc_key, doc_policy_prefix, encode_doc_meta_inline,
-        encode_job_inline, encode_stats_inline, encode_tagged_index, idx_generation_prefix,
-        idx_key_for_generation, idx_policy_prefix, is_idx_key_for_generation, job_key,
-        load_idx_snap_for_generation, load_job_snap, load_stats_snap, policy_key,
-        read_tagged_index_snap, stats_key,
+        encode_job_inline, encode_stats_inline, idx_generation_prefix, idx_policy_prefix,
+        is_idx_key_for_generation, job_key, load_idx_snap_for_generation, load_job_snap,
+        load_stats_snap, policy_key, read_tagged_index_snap, stats_key,
     },
     worker::{
         AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, WORKER_RMW_LOCKS, policy_rmw_shard,
@@ -89,11 +89,10 @@ impl AutoRagWorker {
                 event,
                 target_table_id,
                 generation,
+                Completion::Normal,
             ) {
                 Ok(success) => {
-                    self.commit_success_for_generation(
-                        policy, event, &success, None, generation, None,
-                    )?;
+                    success.intent.finish(&self.engine)?;
                     Ok(AutoRagProcessOutcome {
                         policy_id: policy.policy_id.clone(),
                         succeeded: true,
@@ -131,7 +130,29 @@ impl AutoRagWorker {
         event: &AutoRagObjectEvent,
         target_table_id: Option<TableId>,
         generation: u64,
+        completion: Completion,
     ) -> Result<ExecutedOutcome> {
+        use super::{
+            IndexObjectRequest,
+            publication::{Admission, Plan, Publication},
+        };
+        let schema = match target_table_id {
+            Some(tid) => self.table_target.get_table_schema_by_id(tid)?,
+            None => self
+                .table_target
+                .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?,
+        };
+        let publication = Publication {
+            owner: &self.engine,
+            target: self.table_target.as_ref(),
+            schema: &schema,
+            policy,
+            bucket: &event.bucket,
+            key: &event.object_key,
+            admission: Admission::Worker(generation),
+            completion,
+        };
+        let seen = publication.observe()?;
         let prev = self.get_index_record_for_generation(
             &policy.policy_id,
             generation,
@@ -144,48 +165,61 @@ impl AutoRagWorker {
             self.fastcdc,
         )
         .with_embed_batch_size(self.embed_batch_size);
-        match event.kind {
+        let timestamp = event.timestamp_ms.max(now_ms());
+        let plan = match event.kind {
             AutoRagEventKind::Put => {
-                let schema = match target_table_id {
-                    Some(tid) => self.table_target.get_table_schema_by_id(tid)?,
-                    None => self
-                        .table_target
-                        .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?,
-                };
-                let (ops, outcome) = self.plan_put_event(
-                    &indexer,
-                    policy,
-                    event,
-                    prev.as_ref(),
-                    &schema,
-                    generation,
-                )?;
-                apply_batch_ops(self.table_target.as_ref(), schema.id, ops)?;
-                Ok(outcome)
-            }
-            AutoRagEventKind::Delete => {
-                let deleted_chunks = match target_table_id {
-                    Some(tid) => indexer.delete_object_chunks_from_table_id(
-                        tid,
-                        &event.bucket,
-                        &event.object_key,
-                        prev.as_ref(),
-                    )?,
-                    None => indexer.delete_object_chunks(
+                if event.payload.is_none() && event.source_chunks.is_none() {
+                    return Err(Error::InvalidArgument(
+                        "Auto-RAG Put event requires payload or source_chunks".into(),
+                    ));
+                }
+                let (ops, outcome) = indexer.plan_object_write_ops(
+                    IndexObjectRequest {
                         policy,
-                        &event.bucket,
-                        &event.object_key,
-                        prev.as_ref(),
-                    )?,
-                };
-                Ok(ExecutedOutcome {
-                    new_record: None,
-                    indexed_chunks: 0,
-                    skipped_unchanged_chunks: 0,
-                    deleted_chunks,
-                })
+                        bucket: &event.bucket,
+                        object_key: &event.object_key,
+                        etag: event.etag.as_deref(),
+                        content_type: event.content_type.as_deref(),
+                        payload: event.payload.as_deref().unwrap_or_default(),
+                        exact_source_chunks: event.source_chunks.as_deref(),
+                        prev_record: prev.as_ref(),
+                        now_ms: timestamp,
+                    },
+                    &schema,
+                )?;
+                Plan {
+                    ops,
+                    record: Some(outcome.record),
+                    indexed: outcome.indexed_chunks,
+                    skipped: outcome.skipped_unchanged_chunks,
+                    timestamp,
+                }
             }
-        }
+            AutoRagEventKind::Delete => Plan {
+                ops: indexer.plan_delete(
+                    &schema,
+                    policy,
+                    &event.bucket,
+                    &event.object_key,
+                    prev.as_ref(),
+                )?,
+                record: None,
+                indexed: 0,
+                skipped: 0,
+                timestamp,
+            },
+        };
+        let deleted_chunks = if plan.record.is_none() {
+            plan.ops.len() as u64
+        } else {
+            0
+        };
+        Ok(ExecutedOutcome {
+            indexed_chunks: plan.indexed,
+            skipped_unchanged_chunks: plan.skipped,
+            deleted_chunks,
+            intent: publication.publish(seen, plan)?,
+        })
     }
 
     /// Delete all `\x82rag_idx/` manifests (releasing any spilled slab extents) and `\x82rag_doc/`
@@ -193,6 +227,8 @@ impl AutoRagWorker {
     pub fn delete_generation_manifests(&self, policy_id: &str, generation: u64) -> Result<usize> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
+        self.engine
+            .commit_auto_rag_tx(|tx| super::publication::require_idle(tx, policy_id))?;
         let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
         let idx_prefix = idx_generation_prefix(policy_id, generation);
         let doc_prefix = doc_generation_prefix(policy_id, generation);
@@ -421,21 +457,13 @@ impl AutoRagWorker {
         })
     }
 
-    pub(super) fn encode_doc_meta_for_event(
-        event: &AutoRagObjectEvent,
-        sync_ms: u64,
-    ) -> Result<Vec<u8>> {
-        encode_doc_meta_inline(&AutoRagDocMeta {
-            etag: event.etag.clone(),
-            indexed_at_ms: sync_ms,
-        })
-    }
-
     /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, `\x82rag_doc/`, and `\x82rag_dlq/`
     /// metadata in bounded batches so large corpora release all KV keys and slab extents cleanly.
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
+        self.engine
+            .commit_auto_rag_tx(|tx| super::publication::require_idle(tx, policy_id))?;
         let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
         let prefixes = [
             (idx_policy_prefix(policy_id), true),
@@ -487,95 +515,65 @@ impl AutoRagWorker {
         Ok(())
     }
 
-    pub(super) fn commit_success_for_generation(
+    // A delete may predate table creation. Only a co-located catalog can
+    // prove absence in the same ordered commit as the DLQ acknowledgement.
+    pub(super) fn clear_absent_delete(
         &self,
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
-        outcome: &ExecutedOutcome,
-        clear_dlq: Option<(&[u8], &[u8])>,
-        generation: u64,
-        repaired_key: Option<&[u8]>,
+        key: &[u8],
+        raw: &[u8],
     ) -> Result<()> {
-        let idx_k = idx_key_for_generation(
-            &policy.policy_id,
-            generation,
-            &event.bucket,
-            &event.object_key,
-        );
-        let doc_k = doc_key(&policy.policy_id, generation, &event.object_key);
-        let encoded_rec = outcome
-            .new_record
-            .as_ref()
-            .map(encode_tagged_index)
-            .transpose()?;
-        let sync_ms = event.timestamp_ms.max(now_ms());
-        let encoded_doc = outcome
-            .new_record
-            .as_ref()
-            .map(|_| Self::encode_doc_meta_for_event(event, sync_ms))
-            .transpose()?;
-        let skey = stats_key(&policy.policy_id);
-
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
+        let id = &policy.policy_id;
+        let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
-            let old_idx = tx.get(&idx_k)?;
-            match encoded_rec {
-                Some(payload) => {
-                    let stored = payload.store_tx(tx, old_idx.as_deref())?;
-                    tx.put_auto_rag_kv(&idx_k, stored)?;
-                    if let Some(doc_bytes) = encoded_doc {
-                        tx.put_auto_rag_kv(&doc_k, doc_bytes)?;
-                    }
-                }
-                None => {
-                    release_slab_blob_tx(tx, old_idx.as_deref())?;
-                    if old_idx.is_some() {
-                        tx.delete_auto_rag_kv(&idx_k)?;
-                    }
-                    if tx.contains_key(&doc_k)? {
-                        tx.delete_auto_rag_kv(&doc_k)?;
-                    }
-                }
-            }
-            if let Some((dlq_k, expected)) = clear_dlq {
-                if !tx.value_equals(dlq_k, expected)? {
-                    return Err(Error::Conflict(
-                        "Auto-RAG DLQ changed during recovery".into(),
+            for absent in [
+                crate::engine::global_table_name_key(&policy.target_table)?,
+                super::store::idx_key_for_generation(id, 0, &event.bucket, &event.object_key),
+                doc_key(id, 0, &event.object_key),
+                job_key(&event.bucket),
+            ] {
+                if tx.contains_key(&absent)? {
+                    return Err(Error::conflict(
+                        "cannot prove Auto-RAG delete target absent",
                     ));
                 }
-                release_slab_blob_tx(tx, Some(expected))?;
-                tx.delete_auto_rag_kv(dlq_k)?;
+                tx.guard_key(&absent, None)?;
             }
-            // Clear the marker only with the repaired manifest. Serving dispatch
-            // already owns the event counters and DLQ.
-            if let Some(key) = repaired_key {
-                return tx.delete_auto_rag_kv(key);
+            super::publication::require_idle(tx, id)?;
+            let snap = tx.snapshot_ref().ok_or(Error::NotFound)?;
+            if super::store::load_policy_snap(snap, id)?.as_ref() != Some(policy) {
+                return Err(PolicyRevisionSuperseded.into_error());
             }
-            let snap = tx
-                .snapshot_ref()
-                .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
-            let mut stats = load_stats_snap(snap, &policy.policy_id)?;
-            match event.kind {
-                AutoRagEventKind::Put => {
-                    stats.indexed_objects = stats.indexed_objects.saturating_add(1);
-                    stats.indexed_chunks =
-                        stats.indexed_chunks.saturating_add(outcome.indexed_chunks);
-                    stats.skipped_unchanged_chunks = stats
-                        .skipped_unchanged_chunks
-                        .saturating_add(outcome.skipped_unchanged_chunks);
-                }
-                AutoRagEventKind::Delete => {
-                    stats.deleted_objects = stats.deleted_objects.saturating_add(1);
-                }
-            }
-            stats.last_sync_ms = sync_ms;
-            if clear_dlq.is_some() {
-                remove_dlq_entries(&mut stats, 1);
-            }
-            let encoded_stats = encode_stats_inline(&stats)?;
-            tx.put_auto_rag_kv(&skey, encoded_stats)
+            let mut stats = load_stats_snap(snap, id)?;
+            tx.guard_key(&policy_key(id), None)?;
+            let skey = stats_key(id);
+            tx.guard_key(&skey, None)?;
+            clear_replayed_entry(tx, &mut stats, key, blake3::hash(raw).as_bytes())?;
+            stats.deleted_objects = stats.deleted_objects.saturating_add(1);
+            stats.last_sync_ms = stats.last_sync_ms.max(event.timestamp_ms).max(now_ms());
+            tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)
         })
     }
+}
+
+pub(super) fn clear_replayed_entry(
+    tx: &mut crate::engine::write_tx::TableWriteTx,
+    stats: &mut contracts::auto_rag::AutoRagStats,
+    key: &[u8],
+    expected: &[u8; 32],
+) -> Result<()> {
+    let raw = tx
+        .get(key)?
+        .ok_or_else(|| Error::conflict("Auto-RAG DLQ entry missing"))?;
+    if blake3::hash(&raw).as_bytes() != expected {
+        return Err(Error::conflict("Auto-RAG DLQ changed during recovery"));
+    }
+    tx.guard_key(key, None)?;
+    release_slab_blob_tx(tx, Some(&raw))?;
+    tx.delete_auto_rag_kv(key)?;
+    remove_dlq_entries(stats, 1);
+    Ok(())
 }
 
 fn remove_dlq_entries(stats: &mut contracts::auto_rag::AutoRagStats, count: u64) {

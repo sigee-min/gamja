@@ -143,6 +143,34 @@ impl TablePort for WeakRouterTableTarget {
 }
 
 impl AutoRagTableTarget for WeakRouterTableTarget {
+    fn settle_publication(
+        &self,
+        table: TableId,
+        operation: table::auto_rag::TargetRevision,
+    ) -> Result<()> {
+        self.router()?
+            .engine_for_table(table)?
+            .engine()
+            .settle_publication(table, operation)
+    }
+
+    fn target_revision(
+        &self,
+        table: TableId,
+        object: &[u8; 32],
+    ) -> Result<table::auto_rag::TargetRevision> {
+        self.router()?
+            .engine_for_table(table)?
+            .engine()
+            .target_revision(table, object)
+    }
+    fn publish_object(&self, change: table::auto_rag::TargetChange<'_>) -> Result<()> {
+        self.router()?
+            .engine_for_table(change.table_id())?
+            .engine()
+            .publish_object(change)
+    }
+
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.router()?.get_table_schema_by_name(name)
     }

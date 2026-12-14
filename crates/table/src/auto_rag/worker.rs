@@ -8,6 +8,7 @@ use crate::{
             AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder,
             PolicyRevisionSuperseded,
         },
+        publication::Completion,
         store::{
             bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
             encode_job_inline, encode_policy_inline, encode_stats_inline, job_key, list_dlq_page,
@@ -167,6 +168,7 @@ impl AutoRagWorker {
             ..AutoRagStats::default()
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::require_idle(tx, &policy.policy_id)?;
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
             if reserve_target {
                 tx.put_auto_rag_kv(&disabled_reservation_key(&policy.policy_id), Vec::new())?;
@@ -400,7 +402,7 @@ impl AutoRagWorker {
     }
 
     fn replay_record(&self, key: &[u8], raw: &[u8], report: &mut ReplayDlqReport) -> Result<()> {
-        let (policy_id, _) = dlq_identity(key)?;
+        let (policy_id, entry_id) = dlq_identity(key)?;
         report.attempted += 1;
         let Some(policy) = self.get_policy(policy_id)? else {
             report.still_failing += 1;
@@ -413,9 +415,23 @@ impl AutoRagWorker {
         }
         let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
         validate_dlq_entry_key(key, &rec.entry)?;
-        match self.execute_policy_event(&policy, &rec.event) {
+        let completion = Completion::Replay {
+            entry_id: entry_id.to_owned(),
+            expected: *blake3::hash(raw).as_bytes(),
+        };
+        match self.execute_policy_event_for_generation(&policy, &rec.event, None, 0, completion) {
             Ok(success) => {
-                self.commit_success_and_clear_dlq(&policy, &rec.event, &success, Some((key, raw)))?;
+                success.intent.finish(&self.engine)?;
+                report.recovered += 1;
+            }
+            Err(Error::NotFound)
+                if rec.event.kind == contracts::auto_rag::AutoRagEventKind::Delete
+                    && self
+                        .table_target
+                        .publication_owner()
+                        .is_ok_and(|target| Arc::ptr_eq(target.store(), self.engine.store())) =>
+            {
+                self.clear_absent_delete(&policy, &rec.event, key, raw)?;
                 report.recovered += 1;
             }
             Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
@@ -435,9 +451,9 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
     ) -> Result<AutoRagProcessOutcome> {
-        match self.execute_policy_event(policy, event) {
+        match self.execute_policy_event_for_generation(policy, event, None, 0, Completion::Normal) {
             Ok(success) => {
-                self.commit_success_and_clear_dlq(policy, event, &success, None)?;
+                success.intent.finish(&self.engine)?;
                 Ok(AutoRagProcessOutcome {
                     policy_id: policy.policy_id.clone(),
                     succeeded: true,
@@ -484,28 +500,10 @@ impl AutoRagWorker {
             error: Some(dlq_rec.entry.error),
         })
     }
-
-    fn execute_policy_event(
-        &self,
-        policy: &AutoRagPolicy,
-        event: &AutoRagObjectEvent,
-    ) -> Result<ExecutedOutcome> {
-        self.execute_policy_event_for_generation(policy, event, None, 0)
-    }
-
-    fn commit_success_and_clear_dlq(
-        &self,
-        policy: &AutoRagPolicy,
-        event: &AutoRagObjectEvent,
-        outcome: &ExecutedOutcome,
-        clear_dlq: Option<(&[u8], &[u8])>,
-    ) -> Result<()> {
-        self.commit_success_for_generation(policy, event, outcome, clear_dlq, 0, None)
-    }
 }
 
 pub(super) struct ExecutedOutcome {
-    pub(super) new_record: Option<DocChunkIndexRecord>,
+    pub(super) intent: super::publication::ActiveIntent,
     pub(super) indexed_chunks: u64,
     pub(super) skipped_unchanged_chunks: u64,
     pub(super) deleted_chunks: u64,

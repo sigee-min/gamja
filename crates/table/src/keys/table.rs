@@ -163,6 +163,20 @@ pub fn cdc_prefix(table_id: TableId) -> Result<Vec<u8>> {
     table_header(table_id, &[CDC_TAG], 0)
 }
 
+/// Acquisition ownership for CDC spills, outside the ordered stream.
+pub fn cdc_pin_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    table_header(table_id, &[b"/cdc_pin/"], 0)
+}
+
+/// Replicated releases awaiting acknowledgement after CDC deletion.
+pub fn cdc_release_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    table_header(
+        table_id,
+        &[contracts::table::kv_retirement::CDC_RELEASE_TAG],
+        0,
+    )
+}
+
 /// Returns `\x82tbl/<table_id_be>/cdc/<seq_be>`.
 pub fn cdc_key(table_id: TableId, seq: u64) -> Result<Vec<u8>> {
     table_header(table_id, &[CDC_TAG, &seq.to_be_bytes()], 0)

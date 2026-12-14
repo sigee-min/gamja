@@ -3,6 +3,8 @@
 //! chunk diffing, 2-mode Table+Vector indexer, and async P2 outbox worker with `\x82rag_dlq/`.
 
 mod catchup;
+pub(crate) mod publication;
+pub use publication::{TargetChange, TargetRevision};
 pub mod chunker;
 pub mod diff;
 pub mod indexer;
