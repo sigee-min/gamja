@@ -37,6 +37,37 @@ pub(in crate::catalog) struct Receipt {
     descriptor: Option<Descriptor>,
 }
 
+// All durable work belongs to Table. There is no separate resource vote,
+// projection or recovery index. An absent action is valid only on replay.
+struct TableParticipant(Option<Vec<Action>>);
+
+impl PublicationParticipant for TableParticipant {
+    fn actions(&self, _: &Descriptor) -> model::Result<Vec<Action>> {
+        self.0
+            .clone()
+            .ok_or_else(|| model::Error::outcome_unknown("missing publication receipt"))
+    }
+    fn prepare(&self, _: &Preparation) -> model::Result<()> {
+        Ok(())
+    }
+    fn finalize(&self, _: &Preparation, _: Outcome) -> model::Result<()> {
+        Ok(())
+    }
+    fn pending(
+        &self,
+        _: Option<&[u8]>,
+        _: usize,
+    ) -> model::Result<stack::publication::PendingPage> {
+        Ok(stack::publication::PendingPage {
+            entries: vec![],
+            next: None,
+        })
+    }
+    fn released(&self, _: &Descriptor, _: DecisionId) -> model::Result<bool> {
+        Ok(true)
+    }
+}
+
 fn digest(value: &impl Serialize) -> Result<Digest> {
     canonical_json_digest(value).map_err(storage)
 }

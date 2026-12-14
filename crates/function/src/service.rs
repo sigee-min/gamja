@@ -140,7 +140,7 @@ where
         &self.async_queue
     }
 
-    pub(crate) async fn create_function(
+    async fn prepare_create(
         &self,
         ns: &str,
         name: String,
@@ -148,7 +148,7 @@ where
         code_source: CodeSource,
         request: CreateFunctionRequest,
         s3_fetcher: Option<&dyn S3CodeFetcher>,
-    ) -> FunctionResult<FunctionConfiguration> {
+    ) -> FunctionResult<FunctionRecord> {
         let PackageType::Zip = request.package_type;
         let settings = FunctionSettings {
             runtime: parse_runtime(
@@ -216,10 +216,26 @@ where
         };
         record.apply_tags(tags)?;
         record.code = self.store_bundle(record.code.blob_key, bundle).await?;
+        Ok(record)
+    }
+
+    pub(crate) async fn create_function(
+        &self,
+        ns: &str,
+        name: String,
+        role_arn: String,
+        code_source: CodeSource,
+        request: CreateFunctionRequest,
+        s3_fetcher: Option<&dyn S3CodeFetcher>,
+    ) -> FunctionResult<FunctionConfiguration> {
+        let publish = request.publish;
+        let record = self
+            .prepare_create(ns, name.clone(), role_arn, code_source, request, s3_fetcher)
+            .await?;
         let blob_key = record.code.blob_key.clone();
         let created = self.metadata.create_function(record.clone()).await;
         self.discard_if_rejected(created, blob_key).await?;
-        if request.publish {
+        if publish {
             return self.publish_committed(&record).await;
         }
         Ok(self.configuration(ns, &name, None, record.into()))
@@ -348,6 +364,36 @@ where
         Err(update_in_progress(name))
     }
 
+    fn configuration_update(
+        &self,
+        old: FunctionSettings,
+        request: &UpdateFunctionConfigurationRequest,
+        runtime: Option<crate::aws::types::SupportedRuntime>,
+    ) -> FunctionResult<(ConfigurationUpdate, bool)> {
+        let old_role_arn = old.role_arn.clone();
+        let settings = FunctionSettings {
+            runtime: runtime.unwrap_or(old.runtime),
+            role_arn: request.role.clone().unwrap_or(old.role_arn),
+            handler: request.handler.clone().unwrap_or(old.handler),
+            description: request.description.clone().unwrap_or(old.description),
+            memory_mb: request.memory_size.unwrap_or(old.memory_mb),
+            timeout_secs: request.timeout.unwrap_or(old.timeout_secs),
+            environment: request
+                .environment
+                .clone()
+                .map_or(old.environment, |env| env.variables),
+            architecture: old.architecture,
+        };
+        let role_changed = settings.role_arn != old_role_arn;
+        self.validate_settings(&settings)?;
+        let update = ConfigurationUpdate {
+            settings,
+            revision_id: crate::new_uuid_v4()?,
+            last_modified_ms: now_ms(),
+        };
+        Ok((update, role_changed))
+    }
+
     pub(crate) async fn update_function_configuration(
         &self,
         ns: &str,
@@ -358,28 +404,8 @@ where
         let expected = request.revision_id.as_deref();
         for _ in 0..COMMIT_ATTEMPTS {
             let current = self.load_at_revision(ns, name, expected).await?;
-            let old = current.settings;
-            let old_role_arn = old.role_arn.clone();
-            let settings = FunctionSettings {
-                runtime: runtime.unwrap_or(old.runtime),
-                role_arn: request.role.clone().unwrap_or(old.role_arn),
-                handler: request.handler.clone().unwrap_or(old.handler),
-                description: request.description.clone().unwrap_or(old.description),
-                memory_mb: request.memory_size.unwrap_or(old.memory_mb),
-                timeout_secs: request.timeout.unwrap_or(old.timeout_secs),
-                environment: request
-                    .environment
-                    .clone()
-                    .map_or(old.environment, |env| env.variables),
-                architecture: old.architecture,
-            };
-            let role_changed = settings.role_arn != old_role_arn;
-            self.validate_settings(&settings)?;
-            let update = ConfigurationUpdate {
-                settings,
-                revision_id: crate::new_uuid_v4()?,
-                last_modified_ms: now_ms(),
-            };
+            let (update, role_changed) =
+                self.configuration_update(current.settings, &request, runtime)?;
             match self
                 .metadata
                 .update_function_configuration(ns, name, update, &current.revision_id)
@@ -591,4 +617,144 @@ async fn fetch_s3_bundle(
     })?;
     let bytes = fetcher.fetch_zip(ns, bucket, key, MAX_ZIP_BYTES).await?;
     validate_zip_bytes(bytes)
+}
+
+impl<C: CodeBundleStore, R: FunctionRuntime>
+    FunctionService<crate::store::PlatformFunctionMetadataStore, C, R>
+{
+    /// Use the same request validators, bundle store and deletion inventory as
+    /// ordinary Lambda. Only the guarded publication can expose the parent.
+    pub async fn publish_stack<F, Fut>(
+        &self,
+        request: crate::aws::router::ClassifiedLambdaRequest,
+        context: &contracts::stack_rpc::mutation::MutationContext,
+        publish: F,
+    ) -> FunctionResult<String>
+    where
+        F: FnOnce(contracts::stack_rpc::function::Projection) -> Fut,
+        Fut: Future<Output = FunctionResult<String>>,
+    {
+        use crate::aws::router::LambdaRoute;
+        use contracts::stack_rpc::mutation::Action;
+        let ns = &context.target.account;
+        let name = &context.name;
+        let revision = context.dependencies.get("RevisionId").map(String::as_str);
+        let expected = match &context.action {
+            Action::Create => None,
+            Action::Update(id) | Action::Delete(id) => Some((
+                id.as_str(),
+                revision.ok_or_else(|| FunctionError::invalid("missing RevisionId"))?,
+            )),
+            _ => return Err(FunctionError::invalid("invalid stack operation")),
+        };
+        let mut before = None;
+        let mut code = false;
+        let mut delete_guard = None;
+        let next = match request.into_stack_route(self.policy())? {
+            LambdaRoute::CreateFunction {
+                name: n,
+                role,
+                code_source: src @ CodeSource::ZipFile(_),
+                request,
+            } if &n == name && !request.publish && context.action == Action::Create => Some(
+                self.prepare_create(ns, n, role, src, *request, None)
+                    .await?,
+            ),
+            LambdaRoute::UpdateFunctionCode {
+                name: n,
+                code_source: CodeSource::ZipFile(encoded),
+                request,
+            } if &n == name
+                && !request.publish
+                && request.revision_id.as_deref() == revision
+                && matches!(context.action, Action::Update(_)) =>
+            {
+                let mut record = self.load_at_revision(ns, name, revision).await?;
+                before = Some(record.clone());
+                let revision_id = crate::new_uuid_v4()?;
+                let bundle = self
+                    .store_bundle(
+                        code_blob_key(ns, name, &revision_id),
+                        decode_zip_file(encoded)?,
+                    )
+                    .await?;
+                record.apply_code(CodeUpdate {
+                    code: bundle,
+                    revision_id,
+                    last_modified_ms: now_ms(),
+                });
+                code = true;
+                Some(record)
+            }
+            LambdaRoute::UpdateFunctionConfiguration { name: n, request }
+                if &n == name
+                    && request.revision_id.as_deref() == revision
+                    && matches!(context.action, Action::Update(_)) =>
+            {
+                let mut record = self.load_at_revision(ns, name, revision).await?;
+                before = Some(record.clone());
+                let runtime = request.runtime.as_deref().map(parse_runtime).transpose()?;
+                let (update, _) =
+                    self.configuration_update(record.settings.clone(), &request, runtime)?;
+                record.apply_configuration(update);
+                Some(record)
+            }
+            LambdaRoute::DeleteFunction(target)
+                if &target.name == name
+                    && target.qualifier.is_none()
+                    && matches!(context.action, Action::Delete(_)) =>
+            {
+                delete_guard = Some(self.invocation_writer.begin_delete(ns, name).await);
+                None
+            }
+            _ => {
+                return Err(FunctionError::invalid(
+                    "unsupported signed Function operation",
+                ));
+            }
+        };
+        let staged = next
+            .as_ref()
+            .filter(|_| code || before.is_none())
+            .map(|r| r.code.blob_key.clone());
+        let image = self
+            .metadata
+            .stack_plan(ns, name, expected, before, next, code)
+            .await;
+        if image.is_err()
+            && let Some(blob) = &staged
+        {
+            // No publication was attempted, even if the planning read was ambiguous.
+            self.reclaim(std::slice::from_ref(blob)).await;
+        }
+        let image = image?;
+        // Mapping creation replaces the parent etag. Check after planning so a
+        // concurrent addition also invalidates the publication CAS.
+        if delete_guard.is_some() {
+            use crate::ports::{EsmListQuery, EventSourceMappingStore};
+            let mappings = self
+                .metadata
+                .list_event_source_mappings(EsmListQuery {
+                    namespace: ns,
+                    function_name: Some(name),
+                    function_arn: None,
+                    event_source_arn: None,
+                    marker: None,
+                    max_items: 1,
+                })
+                .await?;
+            if mappings.has_more || !mappings.items.is_empty() {
+                return Err(FunctionError::invalid(
+                    "stack deletion requires a function without event source mappings",
+                ));
+            }
+        }
+        let result = publish(image).await;
+        let id = match staged {
+            Some(blob) => self.discard_if_rejected(result, blob).await?,
+            None => result?,
+        };
+        self.runtime.invalidate_credentials(ns, name).await;
+        Ok(id)
+    }
 }

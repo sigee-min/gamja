@@ -123,6 +123,13 @@ impl FunctionGatewayApp {
             };
             let verified_peer = gateway_kit::http::verified_peer(&parts.extensions);
             let s3_event = parts.uri.path() == FUNCTION_S3_EVENT_INVOKE_PATH;
+            if parts
+                .headers
+                .contains_key(contracts::headers::STACK_MUTATION)
+                && (s3_event || self.verifier.has_service_invocation_headers(&parts.headers))
+            {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            }
             if s3_event {
                 if parts.method != Method::POST || parts.uri.query().is_some() {
                     return LambdaHttpResponse::empty(http::StatusCode::NOT_FOUND);
@@ -263,10 +270,47 @@ impl FunctionGatewayApp {
                 return LambdaHttpResponse::error(&auth_sigv4::map_error(error), &req.request_id);
             }
         };
+        let signed = req
+            .headers
+            .contains_key(contracts::headers::STACK_MUTATION)
+            .then(|| req.clone());
         let used = req.body.len().div_ceil(BODY_PERMIT_BYTES);
         let classified = match matched.classify(self.service.region(), session.namespace()) {
             Ok(classified) => classified,
             Err(error) => return LambdaHttpResponse::error(&error, &req_id.to_string()),
+        };
+        let stack = if let Some(raw) = signed {
+            let route = classified.authorization();
+            if route.s3_code_arn.is_some() || route.target_function_arn.is_some() {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            }
+            let request = SigV4Request {
+                method: raw.method.as_str(),
+                path: &raw.path,
+                query: &raw.query,
+                headers: &raw.headers,
+                body: &raw.body,
+            };
+            let mut check = auth::authz::AuthzRequest::new(route.action, &route.resource_arn);
+            check.source_ip = transport.source_ip;
+            check.secure_transport = transport.secure_transport;
+            let allow = match self
+                .verifier
+                .authorize_stack(request, check, |_, _| async { Ok(None) })
+                .await
+            {
+                Ok(allow)
+                    if session.session.authz_principal().is_some_and(|p| {
+                        p.arn() == allow.caller().arn() && p.userid() == allow.caller().userid()
+                    }) =>
+                {
+                    allow
+                }
+                _ => return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN),
+            };
+            Some(allow)
+        } else {
+            None
         };
         let resource_policy = match classified.route() {
             LambdaRoute::Invoke { target, .. } => match self
@@ -296,6 +340,16 @@ impl FunctionGatewayApp {
             Ok(permit) => permit,
             Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
         };
+        if let Some(allow) = stack {
+            return match self.stack_function(allow, classified).await {
+                Ok(body) => LambdaHttpResponse {
+                    status: http::StatusCode::OK,
+                    headers: Default::default(),
+                    body,
+                },
+                Err(err) => LambdaHttpResponse::error(&err, &req_id.to_string()),
+            };
+        }
         let s3_fetcher = classified.s3_fetcher(|| {
             // Keep charging the parsed S3 request while the download uses the same budget.
             let reserved = body_permit.num_permits();
@@ -305,6 +359,55 @@ impl FunctionGatewayApp {
             self.s3_client.for_session(&session)
         });
         execute(&self.service, classified, s3_fetcher).await
+    }
+
+    async fn stack_function(
+        &self,
+        allow: auth::sigv4::stack::StackAllow,
+        request: function::aws::router::ClassifiedLambdaRequest,
+    ) -> function::FunctionResult<Bytes> {
+        use contracts::stack_rpc::{
+            self,
+            mutation::{Action, Effect, ServiceCall, ServiceReply},
+        };
+        let pool = self
+            .verifier
+            .stack_pool
+            .as_ref()
+            .ok_or_else(|| FunctionError::Service("stack publication unavailable".into()))?;
+        let recover = allow.context().action == Action::Recover;
+        let call = ServiceCall {
+            evaluation: allow.into_evaluation(),
+            effect: if recover {
+                Effect::Recover
+            } else {
+                Effect::InspectReceipt
+            },
+        };
+        let mut reply = pool.publish_stack_resource(&call).await?;
+        if !recover && matches!(reply, ServiceReply::Missing) {
+            let c = call.evaluation.context.clone();
+            let id = self
+                .service
+                .publish_stack(request, &c, |image| async move {
+                    let evaluation = call.evaluation;
+                    let result = pool
+                        .publish_stack_resource(&ServiceCall {
+                            evaluation,
+                            effect: Effect::Function(Box::new(image)),
+                        })
+                        .await?;
+                    match result {
+                        ServiceReply::Published(id) => Ok(id),
+                        _ => Err(FunctionError::Service(
+                            "unconfirmed stack publication".into(),
+                        )),
+                    }
+                })
+                .await?;
+            reply = ServiceReply::Published(id);
+        }
+        Ok(Bytes::from(stack_rpc::encode(&reply)?))
     }
 
     async fn dispatch_service_invocation(

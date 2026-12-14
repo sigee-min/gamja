@@ -586,3 +586,113 @@ impl FunctionMetadataStore for PlatformFunctionMetadataStore {
         .await
     }
 }
+
+impl PlatformFunctionMetadataStore {
+    pub(crate) async fn stack_plan(
+        &self,
+        ns: &str,
+        name: &str,
+        expected: Option<(&str, &str)>,
+        before: Option<FunctionRecord>,
+        next: Option<FunctionRecord>,
+        replace_code: bool,
+    ) -> FunctionResult<contracts::stack_rpc::function::Projection> {
+        use contracts::stack_rpc::function::{Child, Projection, Row as Image};
+        let key = FunctionKey::new(ns, name);
+        let expected = expected.map(|(id, rev)| (id.to_owned(), rev.to_owned()));
+        self.blocking(move |store| {
+            let mut children = Vec::new();
+            let mut cleanup = None;
+            let mut previous_etag = None;
+            let instance = if let Some((id, revision)) = expected {
+                let previous = store.require_function(&key)?;
+                previous.record.check_revision(&revision)?;
+                if previous.record.instance_id != id
+                    || before.as_ref().is_some_and(|old| old != &previous.record)
+                {
+                    return Err(FunctionError::PreconditionFailed(
+                        "function replaced".into(),
+                    ));
+                }
+                if let Some(record) = &next {
+                    if record.instance_id != id {
+                        return Err(FunctionError::PreconditionFailed(
+                            "function replaced".into(),
+                        ));
+                    }
+                    if replace_code {
+                        cleanup = Some(CleanupIntent {
+                            id: record.revision_id.clone(),
+                            namespace: key.namespace.clone(),
+                            function_name: key.name.clone(),
+                            deleted_blob_keys: vec![previous.record.code.blob_key.clone()],
+                            versions: vec![],
+                            deleted_instance_id: None,
+                            deleted_invocation_partition: None,
+                        });
+                    }
+                } else {
+                    let (actions, intent) = store.delete_plan(&key, &previous)?;
+                    cleanup = Some(intent);
+                    for action in actions {
+                        let TransactWriteAction::Delete { table_id, key, .. } = action else {
+                            return Err(service_error("unexpected child write"));
+                        };
+                        let Some(contracts::table::KeyScalar::String(sort)) = key.sk else {
+                            return Err(service_error("invalid child key"));
+                        };
+                        children.push(if table_id == store.versions.id {
+                            Child::Version(sort)
+                        } else if table_id == store.aliases.id {
+                            Child::Alias(sort)
+                        } else if table_id == store.event_invoke_configs.id {
+                            Child::Config(sort)
+                        } else if table_id == store.policies.id {
+                            Child::Policy(sort)
+                        } else {
+                            return Err(service_error("unknown function child"));
+                        });
+                    }
+                }
+                previous_etag = Some(previous.etag);
+                id
+            } else {
+                next.as_ref()
+                    .ok_or_else(|| service_error("missing create record"))?
+                    .instance_id
+                    .clone()
+            };
+            let image = |mut item: Item| -> FunctionResult<Image> {
+                let mut take = |attr: &str| match item.remove(attr) {
+                    Some(AttributeValue::S(s)) => Ok(s),
+                    _ => Err(service_error("invalid function projection")),
+                };
+                Ok(Image {
+                    payload: take("record")?,
+                    revision: take("revision_id")?,
+                    etag: take("row_etag")?,
+                })
+            };
+            let next = next
+                .map(|r| image(store.function_item(key.parent(&store), &r)?))
+                .transpose()?;
+            let cleanup = cleanup
+                .map(|r| {
+                    image(store.versions.item(
+                        store.versions.key(super::cleanup::CLEANUP_PARTITION, &r.id),
+                        &r,
+                        &r.id,
+                    )?)
+                })
+                .transpose()?;
+            Ok(Projection {
+                instance,
+                previous_etag,
+                next,
+                cleanup,
+                children,
+            })
+        })
+        .await
+    }
+}

@@ -49,6 +49,10 @@ pub struct ConsoleConfig {
     pub s3_endpoint: Option<String>,
     #[serde(default = "default_function_region")]
     pub function_region: String,
+    /// Set GAMJA_ID_VAULT_REGION identically on Console and Id Vault. A
+    /// single-region stack client also needs its target services in this region.
+    #[serde(default = "default_id_vault_region")]
+    pub id_vault_region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -106,6 +110,7 @@ impl Default for ConsoleConfig {
             trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             s3_endpoint: endpoints.s3_endpoint,
             function_region: default_function_region(),
+            id_vault_region: default_id_vault_region(),
             table_endpoint: endpoints.table_endpoint,
             webdav_endpoint: endpoints.webdav_endpoint,
             nfs_public_host: endpoints.nfs_public_host,
@@ -279,6 +284,16 @@ impl ConsoleConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.id_vault_region.len() > 64
+            || self.id_vault_region.split('-').any(|s| {
+                s.is_empty()
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            })
+        {
+            return Err(Error::InvalidArgument("invalid Id Vault region".into()));
+        }
         if self.function_region.is_empty() || self.function_region.len() > 64 {
             return Err(Error::InvalidArgument("invalid Lambda region".into()));
         }
@@ -309,6 +324,10 @@ impl ConsoleConfig {
         self.base().validate(&BaseSpec::CONSOLE)?;
         validate_autopilot_settings(self.autopilot_url.as_deref())
     }
+}
+
+fn default_id_vault_region() -> String {
+    "us-east-1".to_owned()
 }
 
 pub(crate) fn default_function_region() -> String {

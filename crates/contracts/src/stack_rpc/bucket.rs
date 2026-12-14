@@ -37,13 +37,13 @@ enum Change {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Record {
-    previous: Option<[u8; 32]>,
-    value: Option<Vec<u8>>,
+pub(super) struct Record {
+    pub(super) previous: Option<[u8; 32]>,
+    pub(super) value: Option<Vec<u8>>,
 }
 
 impl Record {
-    fn capture(action: &Write) -> Result<Self> {
+    pub(super) fn capture(action: &Write) -> Result<Self> {
         let (condition, value) = match action {
             Write::Put {
                 item,
@@ -71,7 +71,7 @@ impl Record {
         self.previous.ok_or(Error::Unauthorized)
     }
 
-    fn action(
+    pub(super) fn action(
         &self,
         table_id: TableId,
         pk: &str,

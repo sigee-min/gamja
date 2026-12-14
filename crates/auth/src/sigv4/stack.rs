@@ -61,7 +61,45 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     {
         return Err(Error::Unauthorized);
     }
-    MutationContext::decode(raw, request.body)
+    let context = MutationContext::decode(raw, request.body)?;
+    let account = &context.target.account;
+    let name = &context.name;
+    // S8 supports only unqualified functions and individual IAM resources.
+    // In particular a signed collection GET must never authorize a list.
+    let collection = match context.kind {
+        Kind::IamRole => "/auth/v1/authz/roles",
+        Kind::IamPolicy => "/auth/v1/authz/policies",
+        Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
+        _ => return Ok(context),
+    };
+    let item = match context.kind {
+        Kind::IamRole | Kind::IamPolicy => format!("{collection}/{account}/{name}"),
+        _ => format!("{collection}/{name}"),
+    };
+    let (method, path) = match &context.action {
+        Action::Create => ("POST", collection.to_owned()),
+        Action::Update(_) => (
+            "PUT",
+            match context.kind {
+                Kind::FunctionCode => format!("{item}/code"),
+                Kind::Function => format!("{item}/configuration"),
+                _ => item,
+            },
+        ),
+        Action::Delete(_) => ("DELETE", item),
+        Action::Recover => ("GET", item),
+    };
+    if request.method != method
+        || request.path != path
+        || !request.query.is_empty()
+        || matches!(context.action, Action::Recover | Action::Delete(_)) && !request.body.is_empty()
+        || headers.contains_key(http::header::COOKIE)
+        || headers.contains_key("x-csrf-token")
+        || headers.contains_key(amz::TARGET)
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(context)
 }
 
 /// Service configuration supplied by the trusted gateway. This is never
@@ -165,6 +203,11 @@ impl Authority {
         }
         let arn = match context.kind {
             Kind::Bucket | Kind::BucketPolicy => Arn::s3_bucket(&context.name),
+            Kind::Function | Kind::FunctionCode => {
+                Arn::function(region, caller.namespace(), &context.name, None)
+            }
+            Kind::IamRole => Arn::iam_role(caller.namespace(), &context.name),
+            Kind::IamPolicy => Arn::iam_policy(caller.namespace(), &context.name),
             Kind::Table => Arn::table(region, caller.namespace(), &context.name),
             Kind::Queue => Arn::sqs_queue(region, caller.namespace(), &context.name),
         };
@@ -190,7 +233,8 @@ impl Authority {
                     _ => {}
                 }
             }
-            Kind::Table | Kind::Queue if check.bucket_instance.is_some() => {
+            Kind::Bucket => {}
+            _ if check.bucket_instance.is_some() => {
                 return Err(Error::Unauthorized);
             }
             _ => {}
@@ -201,9 +245,20 @@ impl Authority {
         check.inline_policy_json = session.inline_policy_json();
         check.session_policy_json = session.session_policy_json();
         check.email_verified = session.email_verified();
-        let deadline = self
+        let mut deadline = self
             .authorizer
             .authorize_stack_at(caller, &check, policy, resource, start)?;
+        if matches!(context.kind, Kind::IamRole | Kind::IamPolicy)
+            && context.action == Action::Create
+        {
+            // Collection POST requires both the ordinary wildcard route permission
+            // and the exact signed entity, using the same session and preimages.
+            check.resource = "*";
+            deadline = deadline.min(
+                self.authorizer
+                    .authorize_stack_at(caller, &check, policy, resource, start)?,
+            );
+        }
         let guards = EpochGuards::new(
             policy,
             resource,

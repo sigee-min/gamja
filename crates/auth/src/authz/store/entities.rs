@@ -41,6 +41,18 @@ impl AuthzStore {
         description: Option<String>,
         policy: PolicyInput,
     ) -> Result<(ManagedPolicyRecord, u64)> {
+        let plan = self.plan_upsert_policy(actor, namespace, name, description, policy)?;
+        self.commit_policy_cas_epoch("authz policy CAS contention", plan)
+    }
+
+    pub(in crate::authz) fn plan_upsert_policy<'a>(
+        &'a self,
+        actor: &ActorAuthority,
+        namespace: String,
+        name: String,
+        description: Option<String>,
+        policy: PolicyInput,
+    ) -> Result<impl Fn() -> Result<CasStep<(ManagedPolicyRecord, u64)>> + 'a> {
         validate_namespace(&namespace)?;
         validate_policy_name(&name)?;
         if !actor.can_mutate_namespace(&namespace) {
@@ -53,7 +65,7 @@ impl AuthzStore {
         let ckey = ns_counts_key(&namespace);
         let now = now_secs();
 
-        self.commit_policy_cas_epoch("authz policy CAS contention", || {
+        Ok(move || {
             let existing = self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?;
             let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
@@ -129,6 +141,16 @@ impl AuthzStore {
     }
 
     pub fn delete_policy(&self, actor: &ActorAuthority, ns: &str, name: &str) -> Result<u64> {
+        let plan = self.plan_delete_policy(actor, ns, name)?;
+        self.commit_policy_cas_epoch("authz policy delete contention", plan)
+    }
+
+    pub(in crate::authz) fn plan_delete_policy<'a>(
+        &'a self,
+        actor: &ActorAuthority,
+        ns: &str,
+        name: &str,
+    ) -> Result<impl Fn() -> Result<CasStep<u64>> + 'a> {
         validate_namespace(ns)?;
         validate_policy_name(name)?;
         if !actor.can_mutate_namespace(ns) {
@@ -137,7 +159,7 @@ impl AuthzStore {
         let pkey = policy_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        self.commit_policy_cas_epoch("authz policy delete contention", || {
+        Ok(move || {
             let Some((_, raw)) =
                 self.load_json_with_raw::<ManagedPolicyRecord>(&self.authz, &pkey)?
             else {
@@ -244,6 +266,15 @@ impl AuthzStore {
         actor: &ActorAuthority,
         input: RoleUpsertInput,
     ) -> Result<(RoleRecord, u64)> {
+        let plan = self.plan_upsert_role(actor, input)?;
+        self.commit_policy_cas_epoch("authz role CAS contention", plan)
+    }
+
+    pub(in crate::authz) fn plan_upsert_role<'a>(
+        &'a self,
+        actor: &ActorAuthority,
+        input: RoleUpsertInput,
+    ) -> Result<impl Fn() -> Result<CasStep<(RoleRecord, u64)>> + 'a> {
         validate_namespace(&input.namespace)?;
         validate_role_name(&input.name)?;
         if !actor.can_mutate_namespace(&input.namespace) {
@@ -273,7 +304,7 @@ impl AuthzStore {
         let ckey = ns_counts_key(&input.namespace);
         let now = now_secs();
 
-        self.commit_policy_cas_epoch("authz role CAS contention", || {
+        Ok(move || {
             let existing = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)?;
             let (next_epoch, epoch_mut) = self.bump_epoch_mutation()?;
 
@@ -362,6 +393,16 @@ impl AuthzStore {
     }
 
     pub fn delete_role(&self, actor: &ActorAuthority, ns: &str, name: &str) -> Result<u64> {
+        let plan = self.plan_delete_role(actor, ns, name)?;
+        self.commit_policy_cas_epoch("authz role delete contention", plan)
+    }
+
+    pub(in crate::authz) fn plan_delete_role<'a>(
+        &'a self,
+        actor: &ActorAuthority,
+        ns: &str,
+        name: &str,
+    ) -> Result<impl Fn() -> Result<CasStep<u64>> + 'a> {
         validate_namespace(ns)?;
         validate_role_name(name)?;
         if !actor.can_mutate_namespace(ns) {
@@ -370,7 +411,7 @@ impl AuthzStore {
         let rkey = role_key(ns, name);
         let ckey = ns_counts_key(ns);
 
-        self.commit_policy_cas_epoch("authz role delete contention", || {
+        Ok(move || {
             let Some((_, raw)) = self.load_json_with_raw::<RoleRecord>(&self.authz, &rkey)? else {
                 return Err(Error::NotFound);
             };
@@ -490,3 +531,52 @@ impl AuthzStore {
 #[cfg(test)]
 #[path = "entities_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn policy_plan_is_inert_and_a_lost_epoch_race_cannot_charge_quota() -> Result<()> {
+    use crate::authz::UpsertNamespaceInput;
+    use contracts::authz::AuthzQuotas;
+    let store = AuthzStore::new(
+        crate::test_support::mem_tables(),
+        AuthzQuotas {
+            max_policies_per_namespace: 1,
+            ..Default::default()
+        },
+    )?;
+    let root = ActorAuthority::root();
+    let namespace = |ns: &str| UpsertNamespaceInput {
+        namespace: ns.into(),
+        display_name: None,
+        description: None,
+        boundary_policy_json: None,
+    };
+    let (_, initial) = store.upsert_namespace(&root, namespace("alpha"))?;
+    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
+    let plan = store.plan_upsert_policy(
+        &root,
+        "alpha".into(),
+        "reader".into(),
+        None,
+        PolicyInput::Raw(policy.into()),
+    )?;
+    let CasStep::Apply { changes, .. } = plan()? else {
+        panic!("expected conditional create")
+    };
+    assert_eq!(changes.len(), 3);
+    assert!(store.get_policy("alpha", "reader")?.is_none());
+    assert_eq!(store.local_epochs_handle().load_pair().0, initial);
+    assert_eq!(store.epoch()?, initial);
+    let (_, winner) = store.upsert_namespace(&root, namespace("beta"))?;
+    assert!(matches!(
+        store.authz.apply(&changes),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store.get_policy("alpha", "reader")?.is_none());
+    assert_eq!(store.epoch()?, winner);
+    assert_eq!(store.local_epochs_handle().load_pair().0, winner);
+    let (_, next) = store.commit_policy_cas_epoch("test contention", plan)?;
+    assert_eq!(next, winner + 1);
+    assert_eq!(store.local_epochs_handle().load_pair().0, next);
+    Ok(())
+}

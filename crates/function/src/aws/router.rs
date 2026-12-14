@@ -163,6 +163,14 @@ pub struct ClassifiedLambdaRequest {
 }
 
 impl ClassifiedLambdaRequest {
+    pub(crate) fn into_stack_route(
+        self,
+        policy: &crate::ports::RuntimePolicyConfig,
+    ) -> FunctionResult<LambdaRoute> {
+        self.limit.check(policy, [self.body_len as u64])?;
+        Ok(self.route)
+    }
+
     pub fn authorization(&self) -> &RouteAuthorization {
         &self.authorization
     }

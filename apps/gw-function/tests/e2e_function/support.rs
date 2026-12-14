@@ -417,6 +417,35 @@ impl Fixture {
         &self.authority
     }
 
+    pub async fn connect_stack(&mut self) -> transport::ServerHandle {
+        let tables = PlatformTableClient::from_unified(self.table.clone());
+        let owner =
+            gateway_kit::http::test_support::stack::Boundary::new(self.authority.clone(), tables);
+        let (pool, server) = owner.serve(PeerRole::GatewayFunction).unwrap();
+        let mut verifier =
+            GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(self.authority.clone()));
+        verifier.stack_pool = Some(pool);
+        let app =
+            FunctionGatewayApp::new(self.service.clone(), verifier, &Self::default_test_config())
+                .unwrap();
+        let listener = listen().await;
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let task = tokio::spawn(serve_http(
+            listener,
+            None,
+            app.clone(),
+            8,
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            stopping,
+        ));
+        self.gateway = Server { addr, stop, task };
+        self.origin = addr.to_string();
+        self.app = app;
+        server
+    }
+
     pub fn table(&self) -> &Arc<MemTable> {
         &self.table
     }

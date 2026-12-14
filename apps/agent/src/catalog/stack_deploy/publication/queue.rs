@@ -6,35 +6,7 @@ use sqs::{
     SqsEngine,
     catalog::{QueueChange, QueueRecord, SqsCatalog},
 };
-use stack::{engine::ResourceKind, publication::PendingPage};
-
-// All durable work belongs to Table. There is no separate resource vote,
-// projection or recovery index. An absent action is valid only on replay.
-struct QueueParticipant(Option<Action>);
-
-impl PublicationParticipant for QueueParticipant {
-    fn actions(&self, _: &Descriptor) -> model::Result<Vec<Action>> {
-        self.0
-            .clone()
-            .map(|action| vec![action])
-            .ok_or_else(|| model::Error::outcome_unknown("missing queue receipt"))
-    }
-    fn prepare(&self, _: &Preparation) -> model::Result<()> {
-        Ok(())
-    }
-    fn finalize(&self, _: &Preparation, _: Outcome) -> model::Result<()> {
-        Ok(())
-    }
-    fn pending(&self, _: Option<&[u8]>, _: usize) -> model::Result<PendingPage> {
-        Ok(PendingPage {
-            entries: vec![],
-            next: None,
-        })
-    }
-    fn released(&self, _: &Descriptor, _: DecisionId) -> model::Result<bool> {
-        Ok(true)
-    }
-}
+use stack::engine::ResourceKind;
 
 fn queue_scope(engine: &SqsEngine, scope: &Scope<'_>, intent: &Intent) -> Result<String> {
     intent.validate(scope).map_err(storage)?;
@@ -100,7 +72,7 @@ impl Publications {
                 incarnation: id,
                 owner_digest,
             },
-            QueueParticipant(action),
+            TableParticipant(action.map(|a| vec![a])),
         ))
     }
 

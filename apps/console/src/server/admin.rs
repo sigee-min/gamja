@@ -232,6 +232,7 @@ impl ConsoleAdminNode {
         let _ = shield.status().await;
 
         let router = start_admin_router(AdminRouterParams {
+            id_vault_region: config.id_vault_region.clone(),
             listener,
             authority: Arc::clone(&core.authority),
             auth_ops: Arc::new(ConsoleAuthService::new(
