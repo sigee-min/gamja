@@ -174,7 +174,14 @@ fn authorize_platform_request(
     ) {
         return Err(Error::Unauthorized);
     }
-    for (table_id, is_write) in collect_request_targets(req) {
+    let mut targets = collect_request_targets(req);
+    if matches!(req, TableRpcRequest::TransactWriteBefore(..)) {
+        // An authorized schema may live on another group. Resolve each
+        // distinct permission once, keeping read and write checks separate.
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    for (table_id, is_write) in targets {
         let schema = dir.get_table_schema(table_id)?;
         let Some(service) = schema.platform_service() else {
             return Err(Error::Unauthorized);
