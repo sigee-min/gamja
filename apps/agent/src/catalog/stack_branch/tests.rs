@@ -71,7 +71,7 @@ pub(in crate::catalog) struct K4Parts {
     router: Arc<MicroStoreRouter>,
     catalog: Arc<Catalog>,
     table_router: Arc<MicroStoreTableRouter>,
-    branch_router: Arc<MicroStoreBranchRouter>,
+    pub(in crate::catalog) branch_router: Arc<MicroStoreBranchRouter>,
     objects: Arc<BranchObjectRouter>,
     slab: Arc<dyn SlabPort>,
     stack: Arc<StackBranchService>,

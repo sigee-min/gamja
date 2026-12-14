@@ -78,6 +78,17 @@ fn build_merge_registry(
     )
 }
 
+enum Operation<'a> {
+    Diff(&'a DiffBranchReq),
+    Merge(&'a MergeBranchReq),
+    Delete(&'a DeleteBranchReq),
+}
+
+enum Destination {
+    Database,
+    Shard(Arc<MicroStoreShard>),
+}
+
 /// Single source of truth for routing COW branch catalog and overlay operations across
 /// all mounted [`MicroStoreShard`]s so `base_generation` and `\x82br/` keys always match
 /// the shard owning the underlying dataset, table, or block volume.
@@ -187,30 +198,9 @@ impl MicroStoreBranchRouter {
 
     /// Resolve the healthy [`MicroStoreShard`] that owns an existing `branch_id`.
     pub fn shard_for_branch(&self, branch_id: &BranchId) -> Result<Arc<MicroStoreShard>> {
-        if let Some(cached_id) = self.branch_shards.get(branch_id.as_str())
-            && let Some(shard) = self.router.shard_by_id(cached_id)
-            && !shard.is_fenced()
-        {
-            match shard.branch_store().get_branch(branch_id) {
-                Ok(_) => return Ok(shard),
-                Err(Error::NotFound) => {
-                    self.branch_shards.remove(branch_id.as_str());
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        for shard in self.router.healthy_shards() {
-            match shard.branch_store().get_branch(branch_id) {
-                Ok(_) => {
-                    self.branch_shards
-                        .insert(branch_id.as_str().to_owned(), shard.shard_id);
-                    return Ok(shard);
-                }
-                Err(Error::NotFound) => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Err(Error::NotFound)
+        self.locate(branch_id)?
+            .map(|(shard, _)| shard)
+            .ok_or(Error::NotFound)
     }
 
     /// Pin a generation fork on the shard that owns the resolved table incarnation.
@@ -260,24 +250,39 @@ impl MicroStoreBranchRouter {
     }
 
     pub fn get_branch(&self, branch_id: &BranchId) -> Result<Option<BranchRef>> {
+        Ok(self.locate(branch_id)?.map(|(_, branch)| branch))
+    }
+
+    fn locate(&self, branch_id: &BranchId) -> Result<Option<(Arc<MicroStoreShard>, BranchRef)>> {
+        let read = |shard: &MicroStoreShard| {
+            let result = shard.branch_store().get_branch(branch_id);
+            #[cfg(test)]
+            let result = destination_tests::observe_lookup(result);
+            result
+        };
+        let mut stale = None;
         if let Some(cached_id) = self.branch_shards.get(branch_id.as_str())
             && let Some(shard) = self.router.shard_by_id(cached_id)
             && !shard.is_fenced()
         {
-            match shard.branch_store().get_branch(branch_id) {
-                Ok(branch) => return Ok(Some(branch)),
+            match read(&shard) {
+                Ok(branch) => return Ok(Some((shard, branch))),
                 Err(Error::NotFound) => {
                     self.branch_shards.remove(branch_id.as_str());
+                    stale = Some(cached_id);
                 }
                 Err(err) => return Err(err),
             }
         }
         for shard in self.router.healthy_shards() {
-            match shard.branch_store().get_branch(branch_id) {
+            if stale == Some(shard.shard_id) {
+                continue;
+            }
+            match read(&shard) {
                 Ok(branch) => {
                     self.branch_shards
                         .insert(branch.branch_id.as_str().to_owned(), shard.shard_id);
-                    return Ok(Some(branch));
+                    return Ok(Some((shard, branch)));
                 }
                 Err(Error::NotFound) => continue,
                 Err(err) => return Err(err),
@@ -405,21 +410,40 @@ impl MicroStoreBranchRouter {
         Ok(created)
     }
 
+    // Only diff can have a main source. Its target determines placement,
+    // but only a named source can select the database owner.
+    fn destination(&self, operation: Operation<'_>) -> Result<Destination> {
+        let source = match operation {
+            Operation::Diff(req) => {
+                req.validate()?;
+                if req.source_branch.is_main() {
+                    return Ok(Destination::Shard(if req.target_branch.is_main() {
+                        self.router.primary_shard()
+                    } else {
+                        self.shard_for_branch(&req.target_branch)?
+                    }));
+                }
+                &req.source_branch
+            }
+            Operation::Merge(req) => {
+                req.validate()?;
+                &req.source_branch
+            }
+            Operation::Delete(req) => {
+                req.validate()?;
+                &req.branch_id
+            }
+        };
+        let (shard, branch) = self.locate(source)?.ok_or(Error::NotFound)?;
+        Ok(match branch.scope {
+            BranchScope::Database(_) => Destination::Database,
+            _ => Destination::Shard(shard),
+        })
+    }
+
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
-        req.validate()?;
-        if !req.source_branch.is_main()
-            && self
-                .get_branch(&req.source_branch)?
-                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
-        {
+        let Destination::Shard(shard) = self.destination(Operation::Diff(req))? else {
             return self.database_port(&Default::default())?.diff_branches(req);
-        }
-        let shard = if !req.source_branch.is_main() {
-            self.shard_for_branch(&req.source_branch)?
-        } else if !req.target_branch.is_main() {
-            self.shard_for_branch(&req.target_branch)?
-        } else {
-            self.router.primary_shard()
         };
         shard
             .branch_store()
@@ -428,15 +452,9 @@ impl MicroStoreBranchRouter {
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
-        req.validate()?;
-        if !req.source_branch.is_main()
-            && self
-                .get_branch(&req.source_branch)?
-                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
-        {
+        let Destination::Shard(shard) = self.destination(Operation::Merge(req))? else {
             return self.database_port(&Default::default())?.merge_branch(req);
-        }
-        let shard = self.shard_for_branch(&req.source_branch)?;
+        };
         let (report, _) = shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))
@@ -456,15 +474,9 @@ impl MicroStoreBranchRouter {
     }
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        req.validate()?;
-        if !req.branch_id.is_main()
-            && self
-                .get_branch(&req.branch_id)?
-                .is_some_and(|meta| matches!(meta.scope, BranchScope::Database(_)))
-        {
+        let Destination::Shard(shard) = self.destination(Operation::Delete(req))? else {
             return self.database_port(&Default::default())?.delete_branch(req);
-        }
-        let shard = self.shard_for_branch(&req.branch_id)?;
+        };
         shard.branch_store().delete_branch(req)?;
         self.branch_shards.remove(req.branch_id.as_str());
         Ok(())
@@ -492,3 +504,6 @@ fn parse_dataset_name(name: &str) -> Option<DatasetId> {
     let rest = name.strip_prefix("dataset-")?;
     rest.parse::<u64>().ok().map(DatasetId)
 }
+
+#[cfg(test)]
+pub(super) mod destination_tests;

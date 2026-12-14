@@ -1,8 +1,10 @@
 //! Pool `BranchStore`/`BranchOverlayView` bridge and `BranchObjectRouter` for `apps/agent`.
 
+#[cfg(test)]
+use super::branch_router::destination_tests::{BACKEND, DECODE};
 use contracts::{
     ObjectService,
-    branch::{AsOfPoint, BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector},
+    branch::{AsOfPoint, BranchId, BranchSelector},
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
@@ -122,6 +124,8 @@ impl ShardedBranchBackend {
         dataset: DatasetId,
         shard: Arc<MicroStoreShard>,
     ) -> Result<Arc<BranchedObjectService>> {
+        #[cfg(test)]
+        BACKEND.set(BACKEND.get() + 1);
         shard.branch_store().check_dataset_history(dataset)?;
         let mut guard = self.shards.lock();
         if let Some(existing) = guard.get(&shard.shard_id) {
@@ -140,8 +144,40 @@ impl ShardedBranchBackend {
     }
 }
 
-/// Zero-overhead `ObjectService` router: `main` requests bypass at `0ns`; `\x1ebr\x1e`
-/// branch-qualified requests route through [`BranchedObjectService`] + [`PoolObjectBranchStore`].
+enum ObjectKey<'a> {
+    Plain(&'a str),
+    Branch(BranchKey<'a>),
+}
+
+struct BranchKey<'a> {
+    raw: &'a str,
+    selector: BranchSelector,
+    inner: &'a str,
+}
+
+impl<'a> ObjectKey<'a> {
+    fn parse(raw: &'a str) -> Result<Self> {
+        #[cfg(test)]
+        DECODE.set(DECODE.get() + 1);
+        Ok(match decode_branch_object_key(raw)? {
+            None => Self::Plain(raw),
+            Some((selector, inner)) => Self::Branch(BranchKey {
+                raw,
+                selector,
+                inner,
+            }),
+        })
+    }
+
+    fn inner(self) -> &'a str {
+        match self {
+            Self::Plain(key) => key,
+            Self::Branch(key) => key.inner,
+        }
+    }
+}
+
+/// Main keys bypass shard resolution. Qualified keys use the dataset's branch service.
 pub struct BranchObjectRouter {
     inner: Arc<dyn ObjectService>,
     backend: ShardedBranchBackend,
@@ -160,17 +196,34 @@ impl BranchObjectRouter {
         }
     }
 
-    fn split_key(key: &str) -> Result<Option<(BranchSelector, &str)>> {
-        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return Ok(None);
-        }
-        decode_branch_object_key(key)
+    fn put_branch(
+        &self,
+        dataset: DatasetId,
+        key: BranchKey<'_>,
+        input: &mut dyn Read,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<model::PutOutcome> {
+        self.backend
+            .resolve_for_write(dataset)?
+            .put_object_branch(
+                dataset,
+                key.inner,
+                input,
+                condition,
+                metadata,
+                Some(&key.selector),
+            )?
+            .map_info(|mut info| {
+                info.key = key.raw.to_owned();
+                Ok(info)
+            })
     }
 }
 
 impl ObjectService for BranchObjectRouter {
     fn merge_object(&self, request: contracts::branch_merge::ObjectMerge<'_>) -> Result<()> {
-        if Self::split_key(request.key)?.is_some() {
+        if matches!(ObjectKey::parse(request.key)?, ObjectKey::Branch(_)) {
             return Err(Error::InvalidArgument("merge target must be main".into()));
         }
         self.inner.merge_object(request)
@@ -178,47 +231,43 @@ impl ObjectService for BranchObjectRouter {
 
     contracts::delegate_object_service!(self => self.inner; cloning, publication);
     contracts::delegate_object_service!(
-        self, key => when !key.starts_with(BRANCH_ENVELOPE_PREFIX) => self.inner;
+        self, key => when matches!(ObjectKey::parse(key), Ok(ObjectKey::Plain(_))) => self.inner;
         verified_frames,
         prepare_put,
     );
 
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
-        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return self.inner.open_read(dataset, key);
-        }
-        match decode_branch_object_key(key) {
-            Ok(Some((sel, inner_key))) => {
-                let branched = match self.backend.resolve(dataset) {
-                    Ok(b) => b,
-                    Err(e) => return Some(Err(e)),
-                };
-                branched
-                    .open_read_branch(dataset, inner_key, Some(&sel))
-                    .map(|res| {
-                        res.map(|mut reply| {
-                            reply.object.key = key.to_owned();
-                            reply
-                        })
-                    })
-            }
-            Ok(None) => self.inner.open_read(dataset, key),
-            Err(e) => Some(Err(e)),
-        }
+        let key = match ObjectKey::parse(key) {
+            Ok(ObjectKey::Plain(key)) => return self.inner.open_read(dataset, key),
+            Ok(ObjectKey::Branch(key)) => key,
+            Err(err) => return Some(Err(err)),
+        };
+        let service = match self.backend.resolve(dataset) {
+            Ok(service) => service,
+            Err(err) => return Some(Err(err)),
+        };
+        service
+            .open_read_branch(dataset, key.inner, Some(&key.selector))
+            .map(|result| {
+                result.map(|mut reply| {
+                    reply.object.key = key.raw.to_owned();
+                    reply
+                })
+            })
     }
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        match Self::split_key(key)? {
-            Some((sel, inner_key)) => {
+        match ObjectKey::parse(key)? {
+            ObjectKey::Branch(key) => {
                 let mut info = self.backend.resolve(dataset)?.head_object_branch(
                     dataset,
-                    inner_key,
-                    Some(&sel),
+                    key.inner,
+                    Some(&key.selector),
                 )?;
-                info.key = key.to_owned();
+                info.key = key.raw.to_owned();
                 Ok(info)
             }
-            None => self.inner.head_object(dataset, key),
+            ObjectKey::Plain(key) => self.inner.head_object(dataset, key),
         }
     }
 
@@ -230,24 +279,11 @@ impl ObjectService for BranchObjectRouter {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        match Self::split_key(key)? {
-            Some((sel, inner_key)) => {
-                let outcome = self.backend.resolve_for_write(dataset)?.put_object_branch(
-                    dataset,
-                    inner_key,
-                    input,
-                    condition,
-                    metadata,
-                    Some(&sel),
-                )?;
-                outcome.map_info(|mut info| {
-                    info.key = key.to_owned();
-                    Ok(info)
-                })
-            }
-            None => self
+        match ObjectKey::parse(key)? {
+            ObjectKey::Plain(key) => self
                 .inner
                 .put_object(dataset, key, input, condition, metadata),
+            ObjectKey::Branch(key) => self.put_branch(dataset, key, input, condition, metadata),
         }
     }
 
@@ -255,17 +291,18 @@ impl ObjectService for BranchObjectRouter {
         &self,
         dataset: DatasetId,
         key: &str,
-        input: &[u8],
+        mut input: &[u8],
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return self
+        match ObjectKey::parse(key)? {
+            ObjectKey::Plain(key) => self
                 .inner
-                .put_object_bytes(dataset, key, input, condition, metadata);
+                .put_object_bytes(dataset, key, input, condition, metadata),
+            ObjectKey::Branch(key) => {
+                self.put_branch(dataset, key, &mut input, condition, metadata)
+            }
         }
-        let mut slice = input;
-        self.put_object(dataset, key, &mut slice, condition, metadata)
     }
 
     fn put_verified_buffered(
@@ -276,13 +313,14 @@ impl ObjectService for BranchObjectRouter {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<model::PutOutcome> {
-        if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return self
+        match ObjectKey::parse(key)? {
+            ObjectKey::Plain(key) => self
                 .inner
-                .put_verified_buffered(dataset, key, input, condition, metadata);
+                .put_verified_buffered(dataset, key, input, condition, metadata),
+            ObjectKey::Branch(key) => {
+                self.put_branch(dataset, key, &mut input.as_slice(), condition, metadata)
+            }
         }
-        let mut slice = input.as_slice();
-        self.put_object(dataset, key, &mut slice, condition, metadata)
     }
 
     fn get_range(
@@ -292,19 +330,19 @@ impl ObjectService for BranchObjectRouter {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        match Self::split_key(&object.key)? {
-            Some((sel, inner_key)) => {
+        match ObjectKey::parse(&object.key)? {
+            ObjectKey::Branch(key) => {
                 let mut clean = object.clone();
-                clean.key = inner_key.to_owned();
+                clean.key = key.inner.to_owned();
                 self.backend.resolve(object.dataset_id)?.get_range_branch(
                     &clean,
                     offset,
                     length,
                     output,
-                    Some(&sel),
+                    Some(&key.selector),
                 )
             }
-            None => self.inner.get_range(object, offset, length, output),
+            ObjectKey::Plain(_) => self.inner.get_range(object, offset, length, output),
         }
     }
 
@@ -314,14 +352,14 @@ impl ObjectService for BranchObjectRouter {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
-        match Self::split_key(key)? {
-            Some((sel, inner_key)) => self.backend.resolve(dataset)?.delete_object_branch(
+        match ObjectKey::parse(key)? {
+            ObjectKey::Branch(key) => self.backend.resolve(dataset)?.delete_object_branch(
                 dataset,
-                inner_key,
+                key.inner,
                 condition,
-                Some(&sel),
+                Some(&key.selector),
             ),
-            None => self.inner.delete_object(dataset, key, condition),
+            ObjectKey::Plain(key) => self.inner.delete_object(dataset, key, condition),
         }
     }
 
@@ -332,39 +370,39 @@ impl ObjectService for BranchObjectRouter {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let Some((sel, inner_prefix)) = Self::split_key(prefix)? else {
+        let ObjectKey::Branch(key) = ObjectKey::parse(prefix)? else {
             return self.inner.list_objects(dataset, prefix, after, limit);
         };
-        let inner_after = match after {
-            Some(a) => match Self::split_key(a)? {
-                Some((_, ia)) => Some(ia.to_owned()),
-                None => Some(a.to_owned()),
-            },
-            None => None,
-        };
+        let inner_after = after
+            .map(ObjectKey::parse)
+            .transpose()?
+            .map(ObjectKey::inner);
         let mut page = self.backend.resolve(dataset)?.list_objects_branch(
             dataset,
-            inner_prefix,
-            inner_after.as_deref(),
+            key.inner,
+            inner_after,
             limit,
-            Some(&sel),
+            Some(&key.selector),
         )?;
         for obj in &mut page.objects {
-            obj.key = encode_branch_object_key(&sel, &obj.key)?;
+            obj.key = encode_branch_object_key(&key.selector, &obj.key)?;
         }
         if let Some(cur) = page.next_cursor.as_mut() {
-            *cur = encode_branch_object_key(&sel, cur)?;
+            *cur = encode_branch_object_key(&key.selector, cur)?;
         }
         Ok(page)
     }
 
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        match (Self::split_key(source)?, Self::split_key(destination)?) {
-            (None, None) => self.inner.rename_object(dataset, source, destination),
-            (Some((src_sel, inner_src)), Some((dst_sel, inner_dst))) if src_sel == dst_sel => self
-                .backend
-                .resolve_for_write(dataset)?
-                .rename_object_branch(dataset, inner_src, inner_dst, Some(&src_sel)),
+        match (ObjectKey::parse(source)?, ObjectKey::parse(destination)?) {
+            (ObjectKey::Plain(source), ObjectKey::Plain(destination)) => {
+                self.inner.rename_object(dataset, source, destination)
+            }
+            (ObjectKey::Branch(src), ObjectKey::Branch(dst)) if src.selector == dst.selector => {
+                self.backend
+                    .resolve_for_write(dataset)?
+                    .rename_object_branch(dataset, src.inner, dst.inner, Some(&src.selector))
+            }
             _ => Err(Error::InvalidArgument(
                 "rename source and destination must use the same branch selector".into(),
             )),
