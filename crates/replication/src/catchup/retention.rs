@@ -270,7 +270,10 @@ pub(super) fn read_batch_at(log: &CatchupLog, order: u64) -> Result<Option<Repli
         Err(err) => return Err(Error::Io(err)),
     };
     Ok(Some(read_verified_frame_from_file(
-        &mut file, &frame_idx, &log.store,
+        u64::MAX,
+        &mut file,
+        &frame_idx,
+        &log.store,
     )?))
 }
 

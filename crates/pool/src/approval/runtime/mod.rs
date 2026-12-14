@@ -41,8 +41,8 @@ use types::{Control, QuorumMode, Reply, SLOTS};
 use volume::{
     Limits,
     journal::approval::{
-        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, PendingStatus, ProjectionOrigin,
-        ReplicatedRecord,
+        ApprovalJournal, BarrierGuard, LogRead, LogReadCursor, LogReadLimit, PendingStatus,
+        ProjectionOrigin, ReplicatedRecord,
     },
 };
 
@@ -282,7 +282,7 @@ impl Runtime {
         &self,
         after_order: u64,
         cursor: Option<LogReadCursor>,
-        max_entries: usize,
+        max_entries: impl Into<LogReadLimit>,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {

@@ -17,6 +17,7 @@ mod combiner;
 mod hardening_tests;
 mod log;
 mod matching;
+mod prefix;
 mod retention;
 
 pub use backfill::FetchSlice;
@@ -323,6 +324,7 @@ impl CatchupLog {
         let body = encoding.encode();
         let header = encode_frame_header(first_order, last_order, batch.entry_term, digest, &body)?;
         Ok(OwnedEncodedFrame {
+            prefixes: prefix::Prefixes::new(batch, &header, &body),
             first_order,
             last_order,
             entry_term: batch.entry_term,
@@ -342,7 +344,17 @@ impl CatchupLog {
         max_entries: usize,
         max_bytes: usize,
     ) -> Result<FetchSlice> {
-        backfill::fetch_slice(self, after_order, max_entries, max_bytes)
+        self.fetch_through(after_order, u64::MAX, max_entries, max_bytes)
+    }
+
+    pub(crate) fn fetch_through(
+        &self,
+        after_order: u64,
+        through: u64,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Result<FetchSlice> {
+        backfill::fetch_slice(self, after_order, through, max_entries, max_bytes)
     }
 }
 

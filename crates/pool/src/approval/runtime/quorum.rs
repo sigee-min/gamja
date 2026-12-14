@@ -488,7 +488,7 @@ impl replication::ApprovalApplyPort for Runtime {
     fn read_log(
         &self,
         after_order: u64,
-        cursor: Option<volume::journal::approval::LogReadCursor>,
+        through: u64,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
@@ -496,8 +496,11 @@ impl replication::ApprovalApplyPort for Runtime {
         Runtime::read_replicated_log(
             self,
             after_order,
-            cursor,
-            max_entries,
+            None,
+            volume::journal::approval::LogReadLimit {
+                entries: max_entries,
+                through,
+            },
             max_payload_bytes,
             with_payload,
         )

@@ -10,8 +10,9 @@ pub use barrier::BarrierGuard;
 pub use publication::{BatchOutcomes, BatchPublication, Work};
 
 use super::{
-    Access, ActiveSlot, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor, Payload,
-    PendingStatus, Receipt, ReplicatedRecord, Schedule, SlotReplacement, check_footprint,
+    Access, ActiveSlot, ApprovalJournal, Checkpoint, Decision, LogRead, LogReadCursor,
+    LogReadLimit, Payload, PendingStatus, Receipt, ReplicatedRecord, Schedule, SlotReplacement,
+    check_footprint,
 };
 #[cfg(test)]
 use super::{BatchRecord, MAX_BATCH};
@@ -189,7 +190,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         &self,
         after_order: u64,
         cursor: Option<LogReadCursor>,
-        max_entries: usize,
+        max_entries: impl Into<LogReadLimit>,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {

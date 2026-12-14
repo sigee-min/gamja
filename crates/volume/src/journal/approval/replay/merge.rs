@@ -1,14 +1,12 @@
 //! Dual-lane order-preserving merge stream, checkpoint cursor coding, and `GJA2` header helpers.
 
 use super::{
-    Decision, Payload, REPLICATED_HEADER, REPLICATED_MAGIC,
+    Decision, LogReadLimit, Payload, REPLICATED_HEADER, REPLICATED_MAGIC,
     supersede::verify_same_decision_envelope,
 };
 use crate::journal::{Record, Shard, format::Cursor};
 use crate::{Error, Result};
 use std::{borrow::Cow, sync::Arc};
-
-type ReplayHead = (Record, Option<Arc<[u8]>>);
 
 pub(super) struct Replay<'a> {
     shard: &'a Shard,
@@ -57,7 +55,7 @@ impl<'a> Replay<'a> {
         })
     }
 
-    fn read(&mut self) -> Result<Option<ReplayHead>> {
+    fn read(&mut self) -> Result<Option<Record>> {
         if self.cursor.sequence == self.end {
             return Ok(None);
         }
@@ -68,46 +66,57 @@ impl<'a> Replay<'a> {
         // Advance the physical segment cursor using the original on-disk extent.
         self.cursor = self.shard.advance(self.cursor, record.extent())?;
         record.cut = self.cursor;
-        let override_payload = if let Some(ov) = self.shard.read_slot_override(seq)? {
-            verify_same_decision_envelope(&record, &ov.mutation)?;
+        Ok(Some(record))
+    }
+
+    // Lane lookahead must not load or hash a speculative successor's override.
+    fn resolve(&self, record: &mut Record) -> Result<Option<Arc<[u8]>>> {
+        if let Some(ov) = self.shard.read_slot_override(record.sequence())? {
+            verify_same_decision_envelope(record, &ov.mutation)?;
             record.mutation = Cow::Owned(ov.mutation);
             record.bytes = ov.payload.len() as u64;
             record.payload_hash = *blake3::hash(&ov.payload).as_bytes();
-            Some(Arc::from(ov.payload))
+            Ok(Some(Arc::from(ov.payload)))
         } else {
-            None
-        };
-        Ok(Some((record, override_payload)))
+            Ok(None)
+        }
     }
 }
 
 pub(super) fn merge(
     streams: &mut [Replay<'_>; 2],
     maximum: usize,
-    apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
+    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
 ) -> Result<(usize, u64, u64, [Cursor; 2])> {
-    merge_from(streams, maximum, 0, 0, apply)
+    merge_from(streams, maximum.into(), 0, 0, 0, |p, r, d, _| {
+        apply(p, r, d)
+    })
 }
 
 pub(super) fn merge_from(
     streams: &mut [Replay<'_>; 2],
-    maximum: usize,
+    limit: LogReadLimit,
+    after_order: u64,
     start_order: u64,
     start_term: u64,
-    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>) -> Result<bool>,
+    mut apply: impl FnMut(Payload<'_>, &Record, Decision<'_>, [Cursor; 2]) -> Result<bool>,
 ) -> Result<(usize, u64, u64, [Cursor; 2])> {
     let mut ends = streams.each_ref().map(|stream| stream.cursor);
     let mut heads = [streams[0].read()?, streams[1].read()?];
     let mut count = 0;
     let mut last_order = start_order;
     let mut last_term = start_term;
-    while count < maximum {
+    while count < limit.entries && last_order < limit.through {
         let Some(lane) = next_lane(&heads)? else {
             break;
         };
-        let Some((record, override_payload)) = heads[lane].take() else {
+        let Some(mut record) = heads[lane].take() else {
             return Err(Error::Corruption("missing selected approval record".into()));
         };
+        if limit.through != u64::MAX && Decision::decode(&record)?.order > limit.through {
+            break;
+        }
+        let override_payload = streams[lane].resolve(&mut record)?;
         let decision = Decision::decode(&record)?;
         if decision.order <= last_order {
             return Err(Error::Corruption(
@@ -126,15 +135,17 @@ pub(super) fn merge_from(
             sequence: record.sequence(),
             override_payload,
         };
-        if !apply(payload, &record, decision)? {
+        let mut cuts = ends;
+        cuts[lane] = record.cut;
+        if !apply(payload, &record, decision, cuts)? {
             break;
         }
         last_order = order;
         last_term = term;
-        ends[lane] = record.cut;
+        ends = cuts;
         drop(record);
-        count += 1;
-        if count < maximum {
+        count += usize::from(order > after_order);
+        if count < limit.entries && order < limit.through {
             heads[lane] = streams[lane].read()?;
         }
     }
@@ -211,9 +222,9 @@ pub(super) fn decode_checkpoint_cursor(value: Option<&[u8]>) -> Result<(u64, u64
     }
 }
 
-fn next_lane(heads: &[Option<ReplayHead>; 2]) -> Result<Option<usize>> {
+fn next_lane(heads: &[Option<Record>; 2]) -> Result<Option<usize>> {
     match heads {
-        [Some((left, _)), Some((right, _))] => {
+        [Some(left), Some(right)] => {
             let left = Decision::decode(left)?.order;
             let right = Decision::decode(right)?.order;
             if left == right {

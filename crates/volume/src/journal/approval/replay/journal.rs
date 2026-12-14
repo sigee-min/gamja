@@ -158,7 +158,7 @@ impl ApprovalJournal {
             instance: NEXT_JOURNAL_INSTANCE.fetch_add(1, Ordering::Relaxed),
             truncation_generation: AtomicU64::new(0),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
-            checkpoint: Mutex::new(()),
+            checkpoint: Mutex::default(),
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
             replication_gate: Mutex::new(()),
         })

@@ -32,9 +32,7 @@ use volume::{
     device::Group,
     journal::{
         Record, Shard,
-        approval::{
-            ApprovalJournal, Decision, Executor, LogRead, LogReadCursor, Payload, ReplicatedRecord,
-        },
+        approval::{ApprovalJournal, Decision, Executor, LogRead, Payload, ReplicatedRecord},
     },
 };
 
@@ -194,15 +192,18 @@ impl ApprovalApplyPort for Tkv1JournalPort {
     fn read_log(
         &self,
         after_order: u64,
-        cursor: Option<LogReadCursor>,
+        through: u64,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {
         self.exec.read_log(
             after_order,
-            cursor,
-            max_entries,
+            None,
+            volume::journal::approval::LogReadLimit {
+                entries: max_entries,
+                through,
+            },
             max_payload_bytes,
             with_payload,
         )

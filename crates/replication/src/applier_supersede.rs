@@ -18,7 +18,7 @@ impl QuorumReplica for ReplicaApplier {
     }
 
     fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
-        self.apply_batch_rpc(batch, None)
+        self.apply_batch(batch, None)
     }
 
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
@@ -47,14 +47,16 @@ impl QuorumReplica for ReplicaApplier {
                 .into(),
             ));
         }
-        let slice = self.replicated_log().read(
+        // Only a leader push can ship speculative entries. The archive contains commits only.
+        let archive = self.replicated_log().archive();
+        let slice = archive.fetch(
             request.after_order,
             request.max_entries as usize,
             request.max_bytes as usize,
         )?;
         Ok(FetchLogReply {
             term: meta.current_term,
-            leader_commit: self.committed_order(),
+            leader_commit: archive.last_order(),
             earliest_retained_order: slice.earliest_retained_order,
             batches: slice.batches,
             has_more: slice.has_more,

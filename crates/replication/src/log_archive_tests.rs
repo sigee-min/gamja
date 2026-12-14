@@ -12,16 +12,17 @@ use volume::{
     device::Group,
     journal::{
         Shard,
-        approval::{ApprovalJournal, Executor, LogRead, LogReadCursor, ReplicatedRecord},
+        approval::{ApprovalJournal, Executor, LogRead, ReplicatedRecord},
     },
 };
 
-struct RealJournalPort {
+pub(super) struct RealJournalPort {
     exec: Executor<(), (), 16>,
+    pub(super) projected: parking_lot::Mutex<Vec<(u64, u64)>>,
 }
 
 impl RealJournalPort {
-    fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
+    pub(super) fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
         let container = store.block_container();
         let shards = if create {
             [
@@ -36,10 +37,13 @@ impl RealJournalPort {
         };
         let journal = ApprovalJournal::recover(shards, |_, _, _| Ok(()))?;
         let exec = Executor::new(journal)?;
-        Ok(Arc::new(Self { exec }))
+        Ok(Arc::new(Self {
+            exec,
+            projected: Default::default(),
+        }))
     }
 
-    fn proof_read_count(&self) -> u64 {
+    pub(super) fn proof_read_count(&self) -> u64 {
         self.exec.proof_read_count()
     }
 }
@@ -66,7 +70,10 @@ impl ApprovalApplyPort for RealJournalPort {
     }
 
     fn project_through(&self, order: u64) -> Result<u64> {
-        self.exec.project_through(order, |_, _, _| Ok(()))
+        self.exec.project_through(order, |_, _, d| {
+            self.projected.lock().push((d.order, d.term));
+            Ok(())
+        })
     }
 
     fn truncate_after(&self, order: u64) -> Result<()> {
@@ -76,15 +83,18 @@ impl ApprovalApplyPort for RealJournalPort {
     fn read_log(
         &self,
         after_order: u64,
-        cursor: Option<LogReadCursor>,
+        through: u64,
         max_entries: usize,
         max_payload_bytes: usize,
         with_payload: bool,
     ) -> Result<LogRead> {
         self.exec.read_log(
             after_order,
-            cursor,
-            max_entries,
+            None,
+            volume::journal::approval::LogReadLimit {
+                entries: max_entries,
+                through,
+            },
             max_payload_bytes,
             with_payload,
         )
@@ -108,7 +118,7 @@ impl ApprovalApplyPort for RealJournalPort {
     fn notify_checkpoint_if_needed(&self) {}
 }
 
-fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
+pub(super) fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
     let store_path = path.join("store.bin");
     let limits = Limits::default();
     let store = if create {
@@ -124,7 +134,7 @@ fn open_store(path: &Path, create: bool) -> Result<Arc<Store>> {
     Ok(Arc::new(store))
 }
 
-fn append_entries(
+pub(super) fn append_entries(
     port: &RealJournalPort,
     start_order: u64,
     count: u64,
@@ -160,7 +170,10 @@ fn append_entries(
     Ok(())
 }
 
-fn collect_archived_cursors(archive: &CatchupLog, total: u64) -> Result<Vec<(u64, u64)>> {
+pub(super) fn collect_archived_cursors(
+    archive: &CatchupLog,
+    total: u64,
+) -> Result<Vec<(u64, u64)>> {
     let mut after = 0u64;
     let mut out = Vec::new();
     while after < total {
@@ -213,7 +226,7 @@ fn archive_extension_same_term_tail_visits_bounded_proofs() -> Result<()> {
 
     let archived = collect_archived_cursors(&archive, total)?;
     let authoritative: Vec<(u64, u64)> = journal
-        .read_log(0, None, usize::MAX, usize::MAX, false)?
+        .read_log(0, u64::MAX, usize::MAX, usize::MAX, false)?
         .entries
         .into_iter()
         .map(|entry| (entry.order, entry.term))

@@ -243,7 +243,7 @@ fn catch_up_lane_from_peers(
 ) -> Result<()> {
     let mut pruned_conflict: Option<Error> = None;
     for _round in 0..quorum_peers.len() {
-        let before = lane.applier.applied_order();
+        let before = lane.applier.replicated_log().committed_floor()?;
         pruned_conflict = None;
         for peer in quorum_peers {
             match lane.applier.catch_up_from(peer.client.as_ref()) {
@@ -270,7 +270,7 @@ fn catch_up_lane_from_peers(
                 Err(_) => {}
             }
         }
-        if pruned_conflict.is_none() || lane.applier.applied_order() == before {
+        if pruned_conflict.is_none() || lane.applier.replicated_log().committed_floor()? == before {
             break;
         }
     }
