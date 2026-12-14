@@ -11,6 +11,7 @@ import {
   upsertUserWebhook,
 } from '@/lib/api';
 import type { HookConfig, HookPreset } from '@/lib/types';
+import { replayHookPages } from '@/lib/replayHookPages';
 import { t } from '@/lib/i18n';
 
 export interface CreateUserWebhookInput {
@@ -222,22 +223,21 @@ export function useUserWebhooks(csrfToken: string) {
     const entries = dlqResource.data?.entries ?? [];
     if (entries.length === 0 || replayingAll) return;
     setReplayingAll(true);
-    let okCount = 0;
-    let errCount = 0;
-    for (const entry of entries) {
-      try {
-        await replayUserWebhookDlq(entry.entry_id, csrfToken);
-        okCount += 1;
-      } catch {
-        errCount += 1;
-      }
+    try {
+      const { succeeded, failed } = await replayHookPages(
+        (cursor) => getUserWebhookDlq(undefined, cursor),
+        (id) => replayUserWebhookDlq(id, csrfToken),
+      );
+      toast(
+        t('webhooks.replay_finished', { ok: succeeded, failed }),
+        failed > 0 ? 'warning' : 'success',
+      );
+    } catch (err) {
+      toastFailure(toast, t('webhooks.replay_failed'), err);
+    } finally {
+      await loadAll();
+      setReplayingAll(false);
     }
-    toast(
-      t('webhooks.replay_finished', { ok: okCount, failed: errCount }),
-      errCount > 0 ? 'warning' : 'success',
-    );
-    await loadAll();
-    setReplayingAll(false);
   }, [csrfToken, dlqResource.data, loadAll, replayingAll, toast]);
 
   return {

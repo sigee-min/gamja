@@ -149,11 +149,15 @@ impl ControllerHooks {
         consensus: &Arc<ConsensusEngine>,
         entry_id: &str,
     ) -> Result<HookDeliveryRecord> {
-        self.sync_from_store(consensus.store())?;
-        let persisted = consensus
-            .store()
-            .get_hook_dlq(entry_id)?
+        let authority = consensus.require_leader()?;
+        let store = consensus.store().clone();
+        let id = entry_id.to_owned();
+        let persisted = tokio::task::spawn_blocking(move || store.get_hook_dlq(&id))
+            .await
+            .map_err(Error::backend)??
             .ok_or(Error::NotFound)?;
+        consensus.require_leader_term(authority)?;
+        self.sync_from_store(consensus.store())?;
 
         let report = match self.engine.replay_dlq_entry(&persisted).await {
             Ok(report) => report,
@@ -226,7 +230,7 @@ impl ControllerHooks {
                 let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
                 progress.admit(rec).await?;
                 self.engine
-                    .dispatch_with_progress(&rec.event, now_ms(), progress)
+                    .dispatch_outbox(&rec.event, now_ms(), progress)
                     .await?;
                 if consensus.store().raft_meta().domain_revisions.hooks != revision {
                     return Err(Error::OutcomeUnknown(

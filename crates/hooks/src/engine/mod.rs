@@ -229,36 +229,61 @@ impl HookEngine {
         now_ms: u64,
         progress: P,
     ) -> Result<Vec<HookDispatchReport>> {
+        let mut reports = Vec::new();
+        self.fanout(event, now_ms, progress, Some(&mut reports))
+            .await?;
+        Ok(reports.into_iter().flatten().collect())
+    }
+
+    /// The outbox owns durable progress, so it need not retain an O(hooks)
+    /// report list while waiting for the last target.
+    pub async fn dispatch_outbox<P: DeliveryProgress>(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+        progress: P,
+    ) -> Result<()> {
+        self.fanout(event, now_ms, progress, None).await
+    }
+
+    async fn fanout<P: DeliveryProgress>(
+        &self,
+        event: &CloudEvent,
+        now_ms: u64,
+        progress: P,
+        mut ordered: Option<&mut Vec<Option<HookDispatchReport>>>,
+    ) -> Result<()> {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         // Take one immutable registry image. Filter outside the lock and
         // reserve only matches; the live gate still rechecks before sending.
         let enabled = self.lock_state().enabled();
-        let mut pending = enabled.iter();
+        let mut pending = enabled.iter().enumerate();
         let mut failure = None;
-        let mut ordered = Vec::new();
         let mut cancelled = false;
         let mut join_set = tokio::task::JoinSet::new();
         let shared_event = std::cell::OnceCell::new();
 
         loop {
-            let available = if cancelled {
+            let mut available = if cancelled {
                 0
             } else {
                 MAX_CONCURRENT_FANOUT - join_set.len()
             };
-            let mut available = available;
             while available > 0
-                && let Some((cfg, incarnation)) = pending.next()
+                && let Some((idx, (cfg, incarnation))) = pending.next()
             {
                 if !Self::matches_hook(cfg, event) {
-                    ordered.push(Some(HookDispatchReport::skipped_filter(&cfg.id)));
+                    if let Some(reports) = &mut ordered {
+                        reports.push(Some(HookDispatchReport::skipped_filter(&cfg.id)));
+                    }
                     continue;
                 }
                 available -= 1;
-                let idx = ordered.len();
-                ordered.push(None);
+                if let Some(reports) = &mut ordered {
+                    reports.push(None);
+                }
                 let hook_id = cfg.id.clone();
                 let incarnation = *incarnation;
                 if let Err(err) = progress.check_active() {
@@ -283,7 +308,11 @@ impl HookEngine {
             match res.unwrap_or_else(|e| {
                 Err(HookError::Internal(format!("hook fanout task failed: {e}")))
             }) {
-                Ok((idx, report)) => ordered[idx] = Some(report),
+                Ok((idx, report)) => {
+                    if let Some(reports) = &mut ordered {
+                        reports[idx] = Some(report);
+                    }
+                }
                 Err(err) => {
                     failure.get_or_insert(err);
                 }
@@ -293,7 +322,7 @@ impl HookEngine {
         if let Some(err) = failure {
             return Err(err);
         }
-        Ok(ordered.into_iter().flatten().collect())
+        Ok(())
     }
 
     /// Deliver a test or targeted event to a specific hook, bypassing filter & dedup checks.

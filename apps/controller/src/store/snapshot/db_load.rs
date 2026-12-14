@@ -235,7 +235,10 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         if k.value() != entry.entry_id.as_bytes() {
             return Err(model::Error::Corruption("invalid dead letter key".into()));
         }
-        hook_dlq.insert(Arc::from(entry.entry_id.as_str()), Arc::new(entry));
+        hook_dlq.insert(
+            Arc::from(entry.entry_id.as_str()),
+            super::ops::summary(entry),
+        );
     }
 
     let quotas = TENANT_QUOTAS_TABLE.load_arc_map(tx, |q: &TenantQuota| q.tenant_id.as_str())?;

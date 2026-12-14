@@ -1250,3 +1250,271 @@ fn rejected_progress_preserves_the_exact_admitted_prefix_across_restart() {
     assert!(!store.hook_record_pinned(2));
     assert_eq!(store.hook_dispatch_batch(2, 10).unwrap()[0].seq, 3);
 }
+
+#[test]
+fn lagged_sequence_notifications_share_the_durable_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let mut rx = store.subscribe_outbox();
+    for i in 1..=513 {
+        let mut event = make_test_outbox_event(i).event;
+        if i == 1 || i == 513 {
+            event.data = serde_json::json!("z".repeat(64000));
+        }
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::RecordOutboxEvent {
+                event: Box::new(event),
+                created_at_ms: i,
+            },
+        );
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(1))
+    ));
+    for seq in 2..=513 {
+        assert_eq!(rx.try_recv().unwrap(), seq);
+    }
+    let tail = store.list_outbox_events(0, 513).unwrap();
+    assert_eq!(tail.len(), 513);
+    for index in [0, 512] {
+        let rec = &tail[index];
+        assert_eq!(rec.event.data.as_str().unwrap().len(), 64000);
+        assert!(Arc::ptr_eq(
+            rec,
+            &store.replay_outbox_events(rec.seq, None, 1).unwrap()[0]
+        ));
+    }
+    drop(store);
+    assert_eq!(open(&dir).list_outbox_events(0, 513).unwrap(), tail);
+}
+
+#[tokio::test]
+async fn filters_skip_preparation_and_refresh_does_not_change_the_admitted_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let rec = record(&store);
+    let (url, hits, server) = endpoint(200).await;
+    let hooks = HookEngine::new(HookDispatcherConfig {
+        allow_loopback: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let ControllerCommand::UpsertHook { hook, .. } = registration("b", &url) else {
+        unreachable!()
+    };
+    let mut catalog = vec![(*hook).clone()];
+    for i in 0..1000 {
+        let mut miss = (*hook).clone();
+        miss.id = format!("m-{i}");
+        miss.enabled = i % 2 == 0;
+        miss.filter.event_types = vec!["unrelated".into()];
+        catalog.push(miss);
+    }
+    hooks
+        .install_snapshot(catalog.iter().map(|h| (h, 1)))
+        .unwrap();
+    let mut p = progress(&store, &rec).await;
+    let refreshed = hooks.clone();
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let count = invoked.clone();
+    p.active = Arc::new(move || {
+        if count.fetch_add(1, Ordering::SeqCst) == 0 {
+            let mut extra = (*hook).clone();
+            extra.id = "a".into();
+            refreshed
+                .install_snapshot([(&extra, 2), (&hook, 1)])
+                .unwrap();
+        }
+        true
+    });
+    // The admitted incarnation must complete once, even across the catalog swap.
+    register(&store, "b", &url);
+    let results = hooks
+        .dispatch_with_progress(&rec.event, 1, p.clone())
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 501);
+    assert_eq!(results[0].hook_id, "b");
+    assert!(results[1..].iter().all(|r| r.skipped_filter));
+    assert!(results.windows(2).all(|w| w[0].hook_id < w[1].hook_id));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert!(p.completed("b", 1));
+    assert_eq!(hooks.list_hooks().len(), 2);
+    assert!(
+        invoked.load(Ordering::SeqCst) < 10,
+        "filter misses must not prepare delivery"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn hook_state_drains_after_leadership_transfer_and_restart_in_four_groups() {
+    use crate::store::PinnedEvent;
+    use ControllerCommand::*;
+    for shard in 1..=4 {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        let open_peer = |dir: &tempfile::TempDir, id| {
+            ControllerStore::open(dir.path(), ReplicaGroupId([shard; 16]), ReplicaId([id; 16]))
+                .unwrap()
+        };
+        let replicate = |sender: &ControllerStore, peer: &ControllerStore, term, commands| {
+            let batch = sender
+                .stage_leader_batch(AuthorityTerm(term), &Batch { commands })
+                .unwrap();
+            peer.handle_replicate_batch(&batch).unwrap();
+            for side in [sender, peer] {
+                let replies = side.apply_committed_up_to(batch.last_order()).unwrap();
+                let crate::store::ApplyOutcome::Batch(items) = &replies[0].1 else {
+                    panic!("expected batch")
+                };
+                assert!(
+                    items
+                        .iter()
+                        .all(|item| !matches!(item, crate::store::ApplyOutcome::Rejected { .. }))
+                );
+            }
+        };
+        let a = open_peer(&left, 1);
+        let b = open_peer(&right, 2);
+        let event = make_test_outbox_event(1).event;
+        let target = HookTarget {
+            seq: 1,
+            source: event.source.clone(),
+            hook_id: "orchard".into(),
+            incarnation: 1,
+        };
+        let entry = HookDlqEntry {
+            incarnation: Some(1),
+            entry_id: String::new(),
+            hook_id: target.hook_id.clone(),
+            event: PinnedEvent::of(&event).unwrap(),
+            attempts: 1,
+            last_error: "HTTP 503".into(),
+            last_http_status: Some(503),
+            failed_at_ms: 1,
+        };
+        replicate(
+            &a,
+            &b,
+            1,
+            vec![
+                registration("orchard", "https://example.org/events"),
+                RecordOutboxEvent {
+                    event: Box::new(event),
+                    created_at_ms: 1,
+                },
+                PinHookBatch { first: 1 },
+                CompleteHookTarget {
+                    target: Box::new(target.clone()),
+                    entry: Some(Box::new(entry)),
+                },
+            ],
+        );
+        drop(b);
+        let promoted = open_peer(&right, 2);
+        assert!(promoted.hook_target_complete(&target));
+        assert!(promoted.hook_record_pinned(1));
+        assert!(promoted.retained_hook_bytes() > 0);
+        assert_eq!(promoted.retained_hook_bytes(), a.retained_hook_bytes());
+        let id = promoted
+            .list_hook_dlq(Default::default())
+            .unwrap()
+            .entries
+            .remove(0)
+            .entry_id;
+        replicate(
+            &promoted,
+            &a,
+            2,
+            vec![
+                SetOutboxDispatchCursor { seq: 1 },
+                RemoveHookDlq { entry_id: id },
+            ],
+        );
+        drop(a);
+        drop(promoted);
+        for peer in [open_peer(&left, 1), open_peer(&right, 2)] {
+            assert_eq!(peer.outbox_dispatch_cursor(), 1);
+            peer.assert_hook_progress_drained();
+        }
+    }
+}
+
+#[test]
+fn scoped_dead_letters_split_on_encoded_bytes_and_survive_cursor_deletion() {
+    use contracts::events::HookDlqQuery;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(&dir);
+    let query = HookDlqQuery {
+        hook_prefix: "tenant-a.".into(),
+        limit: Some(100),
+        ..Default::default()
+    };
+    for i in 0..13 {
+        let entry = HookDlqEntry {
+            incarnation: Some(1),
+            entry_id: format!("failure-{i:02}"),
+            hook_id: if i == 12 {
+                "tenant-b.alert"
+            } else {
+                "tenant-a.alert"
+            }
+            .into(),
+            event: make_test_outbox_event(1).event,
+            attempts: 1,
+            last_error: "\0".repeat(4097),
+            last_http_status: Some(503),
+            failed_at_ms: 1,
+        };
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::UpsertHookDlq {
+                entry: Box::new(entry),
+            },
+        );
+    }
+    let page = store.list_hook_dlq(query.clone()).unwrap();
+    assert!((1..12).contains(&page.entries.len()));
+    assert!(serde_json::to_vec(&page).unwrap().len() <= 256 * 1024);
+    let last = page.entries.last().unwrap().entry_id.clone();
+    commit_store_cmd(&store, &ControllerCommand::RemoveHookDlq { entry_id: last });
+    let next = store
+        .list_hook_dlq(HookDlqQuery {
+            cursor: page.next_cursor,
+            ..query.clone()
+        })
+        .unwrap();
+    assert!(next.next_cursor.is_none());
+    assert_eq!(
+        page.entries
+            .iter()
+            .chain(&next.entries)
+            .map(|e| e.entry_id.clone())
+            .collect::<Vec<_>>(),
+        (0..12)
+            .map(|i| format!("failure-{i:02}"))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        store
+            .list_hook_dlq(HookDlqQuery {
+                cursor: Some("tenant-b.alert/failure-12".into()),
+                ..query.clone()
+            })
+            .is_err()
+    );
+    for limit in [0, 101] {
+        assert!(
+            store
+                .list_hook_dlq(HookDlqQuery {
+                    limit: Some(limit),
+                    ..query.clone()
+                })
+                .is_err()
+        );
+    }
+}

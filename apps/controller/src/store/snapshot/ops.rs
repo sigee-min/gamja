@@ -7,6 +7,16 @@ use contracts::{
 use std::sync::Arc;
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
+// Bound diagnostic previews in both delta and cold-load indexes. Raw replay
+// reads the complete error and event from the authoritative row.
+pub(super) fn summary(
+    mut entry: HookDlqEntry<HookEventSummary>,
+) -> Arc<HookDlqEntry<HookEventSummary>> {
+    model::text::truncate_utf8_in_place(&mut entry.last_error, 4096);
+    entry.last_error.shrink_to_fit();
+    Arc::new(entry)
+}
+
 /// Operational policies, event outbox/hooks, and runtime limits.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
@@ -111,7 +121,7 @@ impl OpsSnapshot {
                 let id: Arc<str> = id.into();
                 self.dlq_order
                     .insert(format!("{}/{id}", entry.hook_id).into(), id.clone());
-                self.hook_dlq.insert(id, Arc::new(entry));
+                self.hook_dlq.insert(id, summary(entry));
             }
         }
         apply_arc_map_delta(&mut self.quotas, delta.upsert_quotas, Vec::new(), |q| {

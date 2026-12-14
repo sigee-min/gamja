@@ -1,7 +1,8 @@
 import * as React from 'react';
 import { HookDlqTable } from '@/components/shared/HookDlqTable';
-import { useToast } from '@/components/shared/notifications';
-import { ApiError, replayHookDlq } from '@/lib/api';
+import { toastFailure, useToast } from '@/components/shared/notifications';
+import { replayHookPages } from '@/lib/replayHookPages';
+import { ApiError, getHookDlq, replayHookDlq } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { HookDlqEntry } from '@/lib/types';
 
@@ -37,22 +38,18 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
   async function handleReplayAll() {
     if (dlq.length === 0) return;
     setReplayingAll(true);
-    let succeeded = 0;
-    let failed = 0;
-    for (const entry of dlq) {
-      try {
-        await replayHookDlq(entry.entry_id, csrfToken);
-        succeeded++;
-      } catch {
-        failed++;
-      }
+    try {
+      const result = await replayHookPages(
+        (cursor) => getHookDlq(undefined, cursor),
+        (id) => replayHookDlq(id, csrfToken),
+      );
+      toast(t('dlq.toast_replay_all', result), result.failed > 0 ? 'warning' : 'success');
+    } catch (err) {
+      toastFailure(toast, t('dlq.toast_replay_failed'), err);
+    } finally {
+      await onReload();
+      setReplayingAll(false);
     }
-    toast(
-      t('dlq.toast_replay_all', { succeeded, failed }),
-      failed > 0 ? 'warning' : 'success',
-    );
-    await onReload();
-    setReplayingAll(false);
   }
 
   return (

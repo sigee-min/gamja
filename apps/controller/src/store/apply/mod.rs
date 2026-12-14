@@ -122,8 +122,8 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
 
 #[derive(Clone, Copy)]
 pub(super) struct ApplyContext<'a> {
-    // O(1) structural clone of the applied snapshot plus pins created by
-    // earlier commands in this transaction. The cursor excludes retired pins.
+    // Both projections start at the committed snapshot and track earlier
+    // commands in this transaction, including removals.
     dlq_bytes: &'a std::cell::Cell<usize>,
     hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
     pub(super) hook_identity_version: u8,

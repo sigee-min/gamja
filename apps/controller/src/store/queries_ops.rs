@@ -99,6 +99,29 @@ impl ControllerStore {
         self.snapshot.load().ops.dlq_bytes
     }
 
+    #[cfg(test)]
+    pub fn assert_hook_progress_drained(&self) {
+        let ops = &self.snapshot.load().ops;
+        assert!(ops.hook_batch.is_empty() && ops.hook_outcomes.is_empty());
+        assert!(ops.hook_dlq.is_empty() && ops.dlq_order.is_empty());
+        assert_eq!(ops.dlq_bytes, 0);
+        let tx = self.db.begin_read().unwrap();
+        for table in [
+            super::HOOK_BATCH.def(),
+            super::HOOK_OUTCOMES.def(),
+            super::HOOK_DLQ_TABLE.def(),
+        ] {
+            assert!(
+                tx.open_table(table)
+                    .unwrap()
+                    .iter()
+                    .unwrap()
+                    .next()
+                    .is_none()
+            );
+        }
+    }
+
     pub fn hook_dlq_count(&self) -> usize {
         self.snapshot.load().ops.hook_dlq.len()
     }
