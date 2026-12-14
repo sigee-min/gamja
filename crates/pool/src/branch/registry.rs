@@ -5,7 +5,7 @@ use contracts::{
     ObjectService,
     branch::{BranchMergeApplier, MemberService},
 };
-use model::Result;
+use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
 use volume::Snapshot;
 
@@ -75,5 +75,16 @@ impl MergeApplierRegistry {
 
     pub fn s3_objects(&self) -> Option<&Arc<dyn ObjectService>> {
         self.s3_objects.as_ref()
+    }
+
+    pub(super) fn s3_reader(&self, merging: bool) -> Result<&dyn ObjectService> {
+        if merging && self.applier(MemberService::S3).is_none() {
+            return Err(Error::InvalidArgument(
+                "no registered S3 merge applier".into(),
+            ));
+        }
+        self.s3_objects()
+            .map(Arc::as_ref)
+            .ok_or_else(|| Error::InvalidArgument("no registered S3 object reader".into()))
     }
 }

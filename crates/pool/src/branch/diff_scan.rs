@@ -69,6 +69,10 @@ pub(super) fn scan_typed_page(
         (_, Some(target)) if ctx.source_ref.branch_id.is_main() => target,
         (source, _) => source,
     };
+    // Even an empty bucket page can lead to a durable merge fence.
+    if ctx.merge_candidates && matches!(scope, BranchScope::Bucket(_)) {
+        ctx.registry.s3_reader(true)?;
+    }
     let scope_prefix = match scope {
         BranchScope::Bucket(_) if ctx.restore_cut.is_some() || !target_branch.is_main() => {
             use contracts::branch_cow::{branch_obj_prefix, pins};
@@ -351,10 +355,11 @@ fn classify_typed_change(
     emit: bool,
 ) -> Result<Option<(TypedChange, bool)>> {
     if let Some((dataset_id, obj_key)) = parse_dataset_obj_key(user_key) {
-        let main = match ctx.registry.s3_objects() {
-            Some(objs) => head_main_object(objs.as_ref(), dataset_id, obj_key)?,
-            None => None,
-        };
+        let main = head_main_object(
+            ctx.registry.s3_reader(ctx.merge_candidates)?,
+            dataset_id,
+            obj_key,
+        )?;
         // The overlay is fenced during apply. Revalidate history *after* HEAD so
         // a PUT since the page snapshot cannot become its own inferred base.
         // Later changes are guarded by this HEAD's version in merge_object.
