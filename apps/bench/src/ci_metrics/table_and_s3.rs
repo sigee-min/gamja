@@ -1,6 +1,6 @@
 //! Deterministic `table` (`table::engine::TableEngine`) and `s3` (`s3::Gateway`) scenarios.
 
-use super::{DeterministicRng, Result, build_current_thread_rt, open_temp_store};
+use super::{DeterministicRng, Result, StoreFixture, build_current_thread_rt};
 use bytes::Bytes;
 use contracts::{
     ObjectService,
@@ -79,7 +79,7 @@ pub(super) fn run_table(
     branch_frame_format: &contracts::branch::BranchFrameFormatSource,
 ) -> Result<u64> {
     let dir = tempfile::tempdir()?;
-    let store = open_temp_store(dir.path(), "table-metrics.img", 16 << 20)?;
+    let store = StoreFixture::Table.open(dir.path())?;
     let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
         store.block_container(),
         Some(Arc::clone(&store)),

@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Explicit pool IDs for isolated benchmark images only.
+bench-fixtures = []
 # Strictly non-production dev/test-only opt-in for GAMJA_TEST_FAST_SYNC=1.
 # Compile-time forbidden in release builds (`not(debug_assertions)`).
 test-fast-sync = ["test-diagnostics"]

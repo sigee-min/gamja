@@ -42,6 +42,9 @@ pub struct SqsConfig {
     pub endpoint_base: String,
     pub max_message_size_cap: usize,
     pub purge_cooldown_secs: u64,
+    /// Only isolated fixtures may substitute the queue generation entropy source.
+    #[cfg(feature = "test-support")]
+    pub generation_id: crate::catalog::GenerationIdSource,
 }
 
 impl Default for SqsConfig {
@@ -51,6 +54,8 @@ impl Default for SqsConfig {
             endpoint_base: "https://sqs.us-east-1.gamja.local".to_owned(),
             max_message_size_cap: EXTENDED_MAX_MESSAGE_SIZE,
             purge_cooldown_secs: 60,
+            #[cfg(feature = "test-support")]
+            generation_id: contracts::request_id::Ulid::try_new,
         }
     }
 }
@@ -134,13 +139,16 @@ impl SqsEngine {
         config: SqsConfig,
         clock: Arc<dyn Clock>,
     ) -> Arc<Self> {
-        let catalog = Arc::new(SqsCatalog::with_clock(
+        let catalog = SqsCatalog::with_clock(
             table,
             ensure,
             config.region.clone(),
             config.endpoint_base.clone(),
             Arc::clone(&clock),
-        ));
+        );
+        #[cfg(feature = "test-support")]
+        let catalog = catalog.with_generation_id(config.generation_id);
+        let catalog = Arc::new(catalog);
         let wheel = Arc::new(Mutex::new(TimingWheel::new(clock.now_ms())));
         let wheel_wake = Arc::new(Notify::new());
         let (stop_tx, stop_rx) = watch::channel(false);
