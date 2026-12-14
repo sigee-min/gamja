@@ -244,6 +244,41 @@ impl Authorizer {
         Ok(tracer.into_eval_trace(decision))
     }
 
+    /// Bind Console and simulation checks to the active owner. S3 data-plane
+    /// callers must instead carry the instance from their admission lease.
+    pub fn control_plane_request<'a>(
+        &self,
+        action: &'a str,
+        resource: &'a str,
+    ) -> Result<AuthzRequest<'a>> {
+        let mut req = AuthzRequest::new(action, resource);
+        req.bucket_instance = self.store.simulation_instance(resource)?;
+        Ok(req)
+    }
+
+    /// Bound the batch before resolving any owners.
+    pub fn control_plane_capabilities(
+        &self,
+        principal: &Principal,
+        checks: &[(String, String)],
+    ) -> Result<Vec<CapabilityResult>> {
+        Self::validate_batch_size(checks.len())?;
+        let reqs = checks
+            .iter()
+            .map(|(action, resource)| self.control_plane_request(action, resource))
+            .collect::<Result<Vec<_>>>()?;
+        self.capabilities(principal, &reqs)
+    }
+
+    fn validate_batch_size(count: usize) -> Result<()> {
+        if count > MAX_CAPABILITIES_BATCH {
+            return Err(Error::InvalidArgument(
+                "capabilities batch exceeds maximum of 256 checks".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Batch-evaluate up to 256 `(action, resource)` capability checks for `principal`.
     pub fn capabilities(
         &self,
@@ -261,11 +296,7 @@ impl Authorizer {
         reqs: &[AuthzRequest<'_>],
         freshness: VerificationFreshness,
     ) -> Result<Vec<CapabilityResult>> {
-        if reqs.len() > MAX_CAPABILITIES_BATCH {
-            return Err(Error::InvalidArgument(
-                "capabilities batch exceeds maximum of 256 checks".into(),
-            ));
-        }
+        Self::validate_batch_size(reqs.len())?;
         let snapshot = self.eval_snapshot(freshness)?;
         let mut out = Vec::with_capacity(reqs.len());
         for req in reqs {

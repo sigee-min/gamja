@@ -327,8 +327,7 @@ impl Authority {
         let viewer = caller.principal;
         let res = self
             .run_authz_blocking(move || {
-                let mut req = AuthzRequest::new(&body.action, &body.resource);
-                req.bucket_instance = authorizer.store().simulation_instance(&body.resource)?;
+                let mut req = authorizer.control_plane_request(&body.action, &body.resource)?;
                 req.source_ip = body.source_ip;
                 req.secure_transport = body.secure_transport;
                 req.s3_prefix = body.s3_prefix.as_deref();
@@ -401,11 +400,7 @@ impl Authority {
         let target_principal = self.resolve_capability_target(caller, role_arn).await?;
         let authorizer = self.authorizer().clone();
         self.run_authz_blocking(move || {
-            let reqs: Vec<AuthzRequest<'_>> = checks
-                .iter()
-                .map(|(action, resource)| AuthzRequest::new(action, resource))
-                .collect();
-            authorizer.capabilities(&target_principal, &reqs)
+            authorizer.control_plane_capabilities(&target_principal, &checks)
         })
         .await
     }

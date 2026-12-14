@@ -1,7 +1,7 @@
 //! Policy-read authorization filtering and viewer-scoped condition redaction for [`EvalTrace`].
 
 use super::{Authorizer, EvalSnapshot};
-use crate::{VerificationFreshness, authz::types::AuthzRequest};
+use crate::VerificationFreshness;
 use contracts::{
     authz::{EvalTrace, NoTrace, PolicySource, PolicySourceTrace, Principal, parse_arn},
     iam_actions::{iam, s3},
@@ -70,8 +70,7 @@ impl Authorizer {
         else {
             return Ok(true);
         };
-        let mut req = AuthzRequest::new(action, resource);
-        req.bucket_instance = self.store().simulation_instance(resource)?;
+        let req = self.control_plane_request(action, resource)?;
         let decision = self.evaluate_inner(
             viewer,
             &req,
