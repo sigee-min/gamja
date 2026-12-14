@@ -89,7 +89,7 @@ impl SharedObjects {
         if pin_cache.has_any_pins_snap(&snap)? {
             return Ok(true);
         }
-        Ok(branch::min_active_pin_generation(&snap)?.is_some())
+        branch::history_pins::has_active_dataset_pin(&snap, model::time::now_ms())
     }
 
     fn put_small(
