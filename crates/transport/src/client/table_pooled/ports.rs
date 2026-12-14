@@ -196,6 +196,30 @@ impl TablePort for PooledTableClient {
         self.execute_query(req)
     }
 
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        let req = BatchGetReq {
+            tables: vec![entry.clone()],
+            page_bytes: None,
+        };
+        req.validate()?;
+        let dir = self.directory_for(entry.table_id)?;
+        let first = entry.keys.first().ok_or(model::Error::NotFound)?;
+        let range = dir.locate(&first.encode_partition_key()?)?;
+        for key in &entry.keys[1..] {
+            if dir.locate(&key.encode_partition_key()?)?.id != range.id {
+                return Err(model::Error::resource_exhausted(
+                    "snapshot spans table partitions",
+                ));
+            }
+        }
+        // The engine checks the split fence on its snapshot. A move or
+        // partial response cannot be repaired from another peer.
+        self.client_for_range(range)?.batch_get(&req)
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
         self.execute_batch_get(req)

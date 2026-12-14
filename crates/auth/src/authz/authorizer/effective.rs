@@ -1,12 +1,13 @@
 //! `EffectiveSet` cache lookup and policy-document assembly for [`Authorizer`].
 
 use super::Authorizer;
-use crate::authz::{store::publication::Grant, types::ResourcePolicyRecord};
-type AdmittedSet = (Arc<EffectiveSet>, Option<Arc<Grant>>);
 use crate::authz::{
-    cache::{EffectiveCacheKey, session_digest},
+    cache::{CachedAuthorization, EffectiveCacheKey, session_digest},
     context::cache_identity_key,
-    types::{AuthzRequest, extract_s3_bucket_from_resource},
+    store::publication::Grant,
+    types::{
+        AuthzRequest, CapabilityResult, ResourcePolicyRecord, extract_s3_bucket_from_resource,
+    },
 };
 use contracts::authz::{
     Arn, AuthMethod, AuthzDoc, EffectiveSet, EffectiveSetInput, PolicyKind, Principal,
@@ -15,7 +16,35 @@ use contracts::authz::{
 use model::Result;
 use std::{collections::BTreeMap, sync::Arc};
 
+type AdmittedSet = (CachedAuthorization, Option<Arc<Grant>>);
+
 impl Authorizer {
+    /// Bind Console and simulation checks to the active owner. S3 data-plane
+    /// callers must instead carry the instance from their admission lease.
+    pub fn control_plane_request<'a>(
+        &self,
+        action: &'a str,
+        resource: &'a str,
+    ) -> Result<AuthzRequest<'a>> {
+        let mut req = AuthzRequest::new(action, resource);
+        req.bucket_instance = self.store.simulation_instance(resource)?;
+        Ok(req)
+    }
+
+    /// Bound the batch before resolving any owners.
+    pub fn control_plane_capabilities(
+        &self,
+        principal: &Principal,
+        checks: &[(String, String)],
+    ) -> Result<Vec<CapabilityResult>> {
+        Self::validate_batch_size(checks.len())?;
+        let reqs = checks
+            .iter()
+            .map(|(action, resource)| self.control_plane_request(action, resource))
+            .collect::<Result<Vec<_>>>()?;
+        self.capabilities(principal, &reqs)
+    }
+
     pub(super) fn load_or_build_effective_set(
         &self,
         principal: &Principal,
@@ -27,8 +56,16 @@ impl Authorizer {
         let admission = match (bucket.as_deref(), req.bucket_instance) {
             (Some(name), Some(instance)) => {
                 let Some(admission) = self.store.admit_policy(name, instance)? else {
-                    let input = self.build_effective_input(principal, req, Some(name))?;
-                    return Ok((Arc::new(EffectiveSet::build(input)?), None));
+                    // Without an active registration this decision is never reusable.
+                    let (row, owner) = self.store.publication_snapshot(name, Some(instance))?;
+                    let input = self.build_effective_input(principal, req, row)?;
+                    return Ok((
+                        CachedAuthorization {
+                            set: Arc::new(EffectiveSet::build(input)?),
+                            owner: Some(owner),
+                        },
+                        None,
+                    ));
                 };
                 Some(admission)
             }
@@ -52,48 +89,55 @@ impl Authorizer {
             bucket_instance: req.bucket_instance,
         };
 
-        if let Some(hit) = self.cache.get_effective(&cache_key) {
-            return Ok((hit.set, grant));
+        if let Some(hit) = self.cache.authorization(&cache_key) {
+            return Ok((hit, grant));
         }
-
-        let input = if let (Some(admission), Some(name)) = (admission, bucket.as_deref()) {
-            let row = match admission.initial {
-                Some(row) => row,
-                None => {
-                    self.store.validate_fill(name, &admission.grant)?;
-                    self.store.resource_policy_for(name, req.bucket_instance)?
+        let (resource_policy, owner) = match (bucket.as_deref(), admission) {
+            (Some(name), Some(admission)) => {
+                let (row, owner) = match admission.initial {
+                    Some(pair) => pair,
+                    None => {
+                        self.store.validate_fill(name, &admission.grant)?;
+                        self.store.publication_snapshot(name, req.bucket_instance)?
+                    }
+                };
+                if row.as_ref().map_or(0, |p| p.revision) != admission.grant.identity().1 {
+                    return Err(model::Error::Unauthorized);
                 }
-            };
-            if row.as_ref().map_or(0, |p| p.revision) != admission.grant.identity().1 {
-                return Err(model::Error::Unauthorized);
+                (row, Some(owner))
             }
-            self.assemble_effective_input(principal, req, row)?
-        } else {
-            self.build_effective_input(principal, req, bucket.as_deref())?
+            (Some(name), None) => (
+                self.store.resource_policy_for(name, req.bucket_instance)?,
+                None,
+            ),
+            (None, _) => (None, None),
         };
-        let built = Arc::new(EffectiveSet::build(input)?);
-        self.cache.insert_effective(cache_key, Arc::clone(&built));
-        Ok((built, grant))
+        let input = self.build_effective_input(principal, req, resource_policy)?;
+        let entry = CachedAuthorization {
+            set: Arc::new(EffectiveSet::build(input)?),
+            owner,
+        };
+        self.cache.insert_authorization(cache_key, entry.clone());
+        Ok((entry, grant))
     }
 
-    pub(super) fn build_effective_input(
+    pub(super) fn build_live_effective_input(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
-        bucket: Option<&str>,
     ) -> Result<EffectiveSetInput> {
-        let row = bucket
-            .map(|name| self.store.resource_policy_for(name, req.bucket_instance))
+        let policy = extract_s3_bucket_from_resource(req.resource)
+            .map(|bucket| self.store.resource_policy_for(&bucket, req.bucket_instance))
             .transpose()?
             .flatten();
-        self.assemble_effective_input(principal, req, row)
+        self.build_effective_input(principal, req, policy)
     }
 
-    fn assemble_effective_input(
+    fn build_effective_input(
         &self,
         principal: &Principal,
         req: &AuthzRequest<'_>,
-        row: Option<ResourcePolicyRecord>,
+        resource_policy: Option<ResourcePolicyRecord>,
     ) -> Result<EffectiveSetInput> {
         let mut input = EffectiveSetInput::default();
         let mut ns_boundaries = BTreeMap::new();
@@ -188,7 +232,7 @@ impl Authorizer {
             });
         }
 
-        if let Some(res_pol) = row {
+        if let Some(res_pol) = resource_policy {
             self.store
                 .load_ns_boundary_cached(&res_pol.authoring_namespace, &mut ns_boundaries)?;
             let doc_id = Arn::s3_bucket(&res_pol.bucket).to_gamja_arn();

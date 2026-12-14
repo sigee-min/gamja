@@ -13,6 +13,7 @@ use crate::{
     storage::check_condition,
 };
 use bytes::Bytes;
+use contracts::s3_events::{S3EventPublicationSource, S3EventSeqGuard};
 use model::{
     ChunkId, CommittedObject, DatasetId, Error, ObjectCommit, ObjectCondition, ObjectInfo,
     ObjectReference, OperationId, PreparedReceipt, Result,
@@ -35,6 +36,7 @@ pub struct Request {
     key: ObjectKey,
     condition: ObjectCondition,
     metadata: Vec<u8>,
+    source: Option<S3EventPublicationSource>,
     store: [u8; 16],
     _memory: MemoryLease,
 }
@@ -67,12 +69,22 @@ impl Request {
             return Err(Error::DatasetRetiring);
         }
         validate_meta(&metadata)?;
-        let memory = pool.store.reserve_memory(metadata.capacity())?;
+        let source = pool
+            .object_storage(dataset)
+            .metadata
+            .s3_event_publication_source(dataset, &key)?;
+        let source_bytes = source
+            .as_ref()
+            .map_or(0, |s| s.bucket.capacity() + s.principal.capacity());
+        let memory = pool
+            .store
+            .reserve_memory(metadata.capacity() + source_bytes)?;
         Ok(Self {
             dataset,
             key: ObjectKey::new(&pool.store, key)?,
             condition,
             metadata,
+            source,
             store: pool.store.id(),
             _memory: memory,
         })
@@ -238,8 +250,14 @@ impl Mutation {
             }),
             target.metadata.clone(),
         )?;
-        let descriptor = encode_descriptor(&object, self.staging.ptrs())?;
-        let cost = checkpoint_cost(pool, &object, &receipt, self.staging.ptrs().len())?;
+        let descriptor = encode_descriptor(&object, self.staging.ptrs(), target.source.as_ref())?;
+        let cost = checkpoint_cost(
+            pool,
+            &object,
+            &receipt,
+            self.staging.ptrs().len(),
+            target.source.as_ref(),
+        )?;
         if !cost.fits(pool.store.limits().write_limit()) {
             return Err(volume::journal::approval::ApprovalJournal::request_unfit(
                 "S3",
@@ -278,11 +296,12 @@ fn checkpoint_cost(
     object: &ObjectInfo,
     receipt: &PreparedReceipt,
     ptr_count: usize,
+    source: Option<&S3EventPublicationSource>,
 ) -> Result<WriteCost> {
     let (registry, object_cost) = pool
         .object_storage(object.dataset_id)
         .metadata
-        .checkpoint_object_cost(object)?;
+        .checkpoint_object_cost(object, source)?;
     Ok(registry
         + object_cost
         + journal::checkpoint_cost(receipt, ptr_count)
@@ -299,6 +318,7 @@ pub fn checkpoint<'store>(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
+    event_guards: &mut Vec<S3EventSeqGuard>,
 ) -> Result<(Transaction<'store>, bool)> {
     if !payload.belongs_to(&pool.store) {
         return Err(Error::corruption(
@@ -312,16 +332,28 @@ pub fn checkpoint<'store>(
     let ObjectReference::Blob(receipt) = &description.object.reference else {
         return Err(Error::corruption("S3 approval has no Blob receipt"));
     };
-    let cost = checkpoint_cost(pool, &description.object, receipt, description.ptrs.len())?;
+    let cost = checkpoint_cost(
+        pool,
+        &description.object,
+        receipt,
+        description.ptrs.len(),
+        description.source.as_ref(),
+    )?;
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
     pool.object_storage(description.object.dataset_id)
         .metadata
-        .stage_native_object(tx, &description.object, |raw| {
-            pool.blob
-                .checkpoint_extents_in(raw, receipt, &description.ptrs)
-        })
+        .stage_native_object(
+            tx,
+            &description.object,
+            description.source.as_ref(),
+            event_guards,
+            |raw| {
+                pool.blob
+                    .checkpoint_extents_in(raw, receipt, &description.ptrs)
+            },
+        )
         .map(|tx| (tx, true))
 }
 

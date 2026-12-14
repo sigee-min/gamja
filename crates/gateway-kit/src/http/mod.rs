@@ -11,6 +11,8 @@ mod deadline;
 /// Forwarded-header trust SSOT: honor `X-Forwarded-*` only from verified `PeerRole::Edge` peers.
 #[cfg(all(feature = "http-mtls", feature = "authority"))]
 pub mod forwarded;
+#[cfg(feature = "function-events")]
+pub mod function_events;
 mod h2;
 #[cfg(feature = "http-mtls")]
 mod id_vault_sts;

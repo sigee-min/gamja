@@ -1,6 +1,7 @@
 mod cow_history;
 mod native_publication;
 mod publication_rejection;
+mod s3_events;
 
 use crate::{MetadataStore, format::*};
 use contracts::*;

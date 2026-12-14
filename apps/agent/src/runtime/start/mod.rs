@@ -1,6 +1,7 @@
 //! Node startup orchestration: storage plane, data/replication services, RPC/metrics, and workers.
 
 mod legacy_guard;
+mod providers;
 mod runtime;
 mod services;
 #[cfg(test)]
@@ -87,6 +88,7 @@ impl AgentNode {
                 ilm: data.ilm,
                 snapshot_scheduler: data.snapshot_scheduler,
                 shield: repl_shield.shield,
+                s3_event_dispatcher: Some(repl_shield.s3_event_dispatcher),
                 replication: repl_shield.replication,
                 peer_pool: storage.peer_pool,
                 slab_plane: storage.slab_plane,

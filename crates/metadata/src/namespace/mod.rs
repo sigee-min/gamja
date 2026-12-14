@@ -346,7 +346,7 @@ impl MetadataStore {
         encoded: &[u8],
         condition: ObjectCondition,
         capture_cow: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let (removed_bytes, preimage) = {
             let mut objects = tx.open_table(OBJECTS)?;
             let (current, preimage) = match objects.get(encoded)? {
@@ -387,7 +387,7 @@ impl MetadataStore {
                 objects.remove(encoded)?;
                 existing.receipt.logical_bytes
             } else {
-                0
+                return Ok(false);
             };
             (removed, preimage)
         };
@@ -398,7 +398,7 @@ impl MetadataStore {
             let delta = contracts::ops::signed_usage_delta(0, removed_bytes);
             self.stage_dataset_bytes_delta(tx, dataset, delta)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn delete_object_checked(
@@ -410,7 +410,15 @@ impl MetadataStore {
         let encoded = object_key(dataset, key)?;
         for _ in 0..crate::database::COUNTER_CAS_RETRIES {
             let (tx, capture_cow) = self.begin_object_mutation_tx(dataset)?;
-            self.stage_delete(&tx, dataset, key, &encoded, condition, capture_cow)?;
+            if !self.stage_delete(&tx, dataset, key, &encoded, condition, capture_cow)? {
+                return Ok(());
+            }
+            let _s3_event_guard = self.stage_s3_removed_event_in(
+                &tx,
+                dataset,
+                key,
+                contracts::s3_events::ObjectRemovedKind::Delete,
+            )?;
             if tx.commit_checked()? {
                 return Ok(());
             }

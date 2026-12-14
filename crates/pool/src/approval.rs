@@ -13,7 +13,7 @@ pub use bytes::Bytes;
 pub use owner::Owner;
 pub use runtime::{
     Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, RoutedShardEntry,
-    Runtime, ShardProjectHook, TableKvProjectObserver,
+    Runtime, ShardProjectHook, ShardStampHook, ShardSupersedeHook, TableKvProjectObserver,
 };
 pub(crate) use table_kv::is_allowed_tkv1_kv_key;
 pub use volume::journal::approval::PendingStatus;
@@ -210,9 +210,9 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         files.push((dataset, pool.filesystem_for_checkpoint(dataset)?));
                     }
                 }
-                Ok((files, memory))
+                Ok((files, memory, std::cell::RefCell::new(Vec::new())))
             },
-            |(files, _memory), mut tx, payload, record, decision| {
+            |(files, _memory, event_guards), mut tx, payload, record, decision| {
                 if !payload.belongs_to(&pool.store) {
                     return Err(Error::Conflict(
                         "approval checkpoint belongs to another Pool".into(),
@@ -234,9 +234,23 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                         })?;
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
-                    object_approval::checkpoint(tx, pool, payload, record, decision)
+                    object_approval::checkpoint(
+                        tx,
+                        pool,
+                        payload,
+                        record,
+                        decision,
+                        &mut event_guards.borrow_mut(),
+                    )
                 } else if object_merge::matches(&decision) {
-                    self.merges.checkpoint(tx, pool, payload, record, decision)
+                    self.merges.checkpoint(
+                        tx,
+                        pool,
+                        payload,
+                        record,
+                        decision,
+                        &mut event_guards.borrow_mut(),
+                    )
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else if contracts::replication::is_shard_route(decision.mutation) {

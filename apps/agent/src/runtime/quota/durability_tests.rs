@@ -1699,7 +1699,7 @@ fn retirement_promotion(
         }],
     )?;
     f_applier.attach_coordinator(&next);
-    follower.router.replace_quorum_all(&next);
+    follower.router.replace_quorum_all(&next)?;
     assert!(
         primary
             .owner

@@ -479,7 +479,7 @@ fn routed_gsi_approved_page_survives_promotion_and_replay() -> Result<()> {
         QuorumConfig::new(GROUP, b.id, term),
         vec![a.peer(), c.peer()],
     )?;
-    b.router.replace_quorum_all(&promoted);
+    b.router.replace_quorum_all(&promoted)?;
     recovered(&b, &peer, &s, &rows)?;
     let order = promoted.committed_order();
     for follower in [&a, &c] {

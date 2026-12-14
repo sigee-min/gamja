@@ -384,6 +384,16 @@ impl TablePort for TableEngine {
         self.read_query(req, true)
     }
 
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        self.batch_get(&BatchGetReq {
+            tables: vec![entry.clone()],
+            page_bytes: None,
+        })
+    }
+
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         self.batch_get_impl(req)
     }

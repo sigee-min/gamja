@@ -283,6 +283,41 @@ impl AuthTable {
         resp.item.map(Self::take_value).transpose()
     }
 
+    pub(crate) fn load_snapshot_pair(
+        &self,
+        first: &str,
+        second: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
+        let Some(table_id) = self.resolve_ro()? else {
+            return Ok(BTreeMap::new());
+        };
+        let response = self
+            .client
+            .tables()
+            .batch_get_snapshot(&BatchGetTableKeys {
+                table_id,
+                keys: vec![self.table_key(first), self.table_key(second)],
+                consistent_read: true,
+                projection_expr: Some("full_key, val".to_owned()),
+                expr_attr_names: BTreeMap::new(),
+            })?;
+        let [table] = response
+            .tables
+            .try_into()
+            .map_err(|_| Error::corruption("invalid snapshot table count"))?;
+        if table.table_id != table_id || !table.unprocessed_keys.is_empty() {
+            return Err(Error::backend_message("incomplete auth snapshot"));
+        }
+        let mut rows = BTreeMap::new();
+        for item in table.items {
+            let (key, value) = Self::take_key_and_value(item)?;
+            if (key != first && key != second) || rows.insert(key, value).is_some() {
+                return Err(Error::corruption("invalid auth snapshot key"));
+            }
+        }
+        Ok(rows)
+    }
+
     /// Fetch deduplicated keys via bounded, strongly consistent `BatchGet` chunks.
     ///
     /// Retries `unprocessed_keys` up to [`MAX_BATCH_GET_RETRIES`] times and fails closed if any

@@ -11,6 +11,7 @@ mod node_bucket;
 mod projection_rpc;
 pub mod quota;
 pub mod rdb;
+pub mod s3_events;
 pub mod shield;
 mod shield_service;
 mod slab;
@@ -33,6 +34,10 @@ pub use node::AgentNode;
 pub(crate) use node::drain_shards;
 pub use projection_rpc::AgentProjectionRpc;
 pub use quota::{AgentQuotaRuntime, QuotaFilesPort, QuotaObjectService, parse_quota_scope};
+pub use s3_events::{
+    FunctionEventInvoker, FunctionInvocation, S3EventDispatcherMetrics, S3EventDispatcherRuntime,
+    S3EventMetricsSnapshot, S3EventSubscriberRegistry, ShardDispatchReport,
+};
 pub use shield::{AgentShieldRuntime, ShieldEventSink, with_principal as with_shield_principal};
 pub use shield_service::AgentShieldRpc;
 pub use slab::PeerTransport;

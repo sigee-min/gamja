@@ -31,13 +31,6 @@ struct Identity {
     is_anonymous: bool,
 }
 
-pub(crate) fn principal_id<T>(request: &S3Request<T>) -> Option<&str> {
-    request
-        .extensions
-        .get::<Identity>()
-        .map(|i| i.principal.as_str())
-}
-
 pub(crate) struct Access(pub Arc<State>);
 
 #[async_trait::async_trait]
@@ -137,20 +130,30 @@ impl S3Access for Access {
             request_id: req_id,
         };
 
-        let (access_key, session_token, principal, is_anonymous) =
+        let (access_key, session_token, principal, is_anonymous, owner) =
             if let Some((access_key, session_token, credential, policy, provider)) = signed {
-                let allowed = if let Some(policy) = policy {
+                let authorization = if let Some(policy) = policy {
                     run_blocking_sync(|| policy(&auth_ctx))
                 } else {
                     provider
-                        .authorize_context(&access_key, session_token.as_deref(), &auth_ctx)
+                        .authorize_context_with_owner(
+                            &access_key,
+                            session_token.as_deref(),
+                            &auth_ctx,
+                        )
                         .await
                 }
                 .map_err(provider_error)?;
-                if !allowed {
+                if !authorization.allowed {
                     return Err(s3s::s3_error!(AccessDenied));
                 }
-                (access_key, session_token, credential.principal, false)
+                (
+                    access_key,
+                    session_token,
+                    credential.principal,
+                    false,
+                    authorization.owner,
+                )
             } else {
                 let authorizer = self
                     .0
@@ -162,7 +165,13 @@ impl S3Access for Access {
                 if !check_anonymous_authorizer(authorizer, &auth_ctx).map_err(provider_error)? {
                     return Err(s3s::s3_error!(AccessDenied));
                 }
-                (String::new(), None, "anonymous".to_owned(), true)
+                (
+                    String::new(),
+                    None,
+                    "anonymous".to_owned(),
+                    true,
+                    contracts::s3_events::S3EventOwner::Unverified,
+                )
             };
         let (instance, lease) = admission?;
         let identity = Identity {
@@ -174,7 +183,17 @@ impl S3Access for Access {
             session_token,
             is_anonymous,
         };
-        crate::server::set_request_principal(&identity.principal);
+        if let contracts::s3_events::S3EventOwner::Verified {
+            bucket_generation, ..
+        } = &owner
+            && !instance.is_some_and(|i| {
+                i.owner_generation != 0
+                    && *bucket_generation == format!("{}:{}", i.id(), i.owner_generation)
+            })
+        {
+            return Err(s3s::s3_error!(AccessDenied));
+        }
+        crate::server::bind_request_identity(&identity.principal, owner);
         if let Some(live) = lifecycle {
             context.extensions_mut().insert(live);
         }

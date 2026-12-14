@@ -21,6 +21,8 @@ use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 mod legacy_lambda_guard;
 #[path = "integration/lifecycle_workers.rs"]
 mod lifecycle_workers;
+#[path = "integration/outbox_fixture.rs"]
+mod outbox_fixture;
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
 #[path = "integration/quota_copy_tree.rs"]
@@ -31,6 +33,8 @@ mod quota_enforcement;
 mod rdb_rpc;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
+#[path = "integration/s3_event_outbox.rs"]
+mod s3_event_outbox;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
 #[path = "integration/shield_sync.rs"]

@@ -8,10 +8,7 @@ use super::{
     context::build_request_context,
     denial::DenialEmitter,
     store::{AuthzEpochTracker, AuthzStore},
-    types::{
-        AuthzRequest, CapabilityResult, LazyResourceContext, MAX_CAPABILITIES_BATCH,
-        extract_s3_bucket_from_resource,
-    },
+    types::{AuthzRequest, CapabilityResult, LazyResourceContext, MAX_CAPABILITIES_BATCH},
 };
 use crate::VerificationFreshness;
 use contracts::{
@@ -22,6 +19,7 @@ use contracts::{
         needs,
     },
     iam_actions::is_read_only_action,
+    s3_events::S3EventOwner,
 };
 use model::{
     Error, Result,
@@ -57,6 +55,7 @@ enum PreparedEval {
         Arc<EffectiveSet>,
         Option<LazyResourceContext>,
         u64,
+        S3EventOwner,
         Option<Arc<super::store::publication::Grant>>,
     ),
 }
@@ -176,6 +175,25 @@ impl Authorizer {
         req: &AuthzRequest<'_>,
         freshness: VerificationFreshness,
     ) -> Result<Decision> {
+        self.authorize_with_owner(principal, req, freshness)
+            .map(|(decision, _)| decision)
+    }
+
+    /// Authorize an S3 publication and return the owner observed with the bucket policy.
+    pub fn authorize_s3_publication(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+    ) -> Result<(Decision, S3EventOwner)> {
+        self.authorize_with_owner(principal, req, VerificationFreshness::CachedDataPlane)
+    }
+
+    fn authorize_with_owner(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+    ) -> Result<(Decision, S3EventOwner)> {
         let snapshot = self.eval_snapshot(freshness)?;
         match self.prepare_stage4(principal, req, freshness, &snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
@@ -185,19 +203,22 @@ impl Authorizer {
                     tracer.record_stage(stage, StageOutcome::Denied, detail);
                     tracer.into_eval_trace(Decision::Deny(DenyReason::new(kind)))
                 };
-                Ok(self.finalize_deny(principal, req, reason, snapshot.now_ms, build_trace))
+                Ok((
+                    self.finalize_deny(principal, req, reason, snapshot.now_ms, build_trace),
+                    S3EventOwner::Unverified,
+                ))
             }
-            PreparedEval::Policy(effective, lazy, now_secs, _grant) => {
+            PreparedEval::Policy(effective, lazy, now_secs, owner, _grant) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 match evaluate(&effective, &ctx, &mut NoTrace) {
-                    Decision::Allow => Ok(Decision::Allow),
+                    Decision::Allow => Ok((Decision::Allow, owner)),
                     Decision::Deny(reason) => {
                         let build_trace = || {
                             let mut tracer = Recorder::new();
                             let traced = evaluate(&effective, &ctx, &mut tracer);
                             tracer.into_eval_trace(traced)
                         };
-                        Ok(
+                        Ok((
                             self.finalize_deny(
                                 principal,
                                 req,
@@ -205,7 +226,8 @@ impl Authorizer {
                                 snapshot.now_ms,
                                 build_trace,
                             ),
-                        )
+                            S3EventOwner::Unverified,
+                        ))
                     }
                 }
             }
@@ -247,32 +269,6 @@ impl Authorizer {
         let mut tracer = Recorder::new();
         let decision = self.evaluate_inner(principal, req, freshness, &snapshot, &mut tracer)?;
         Ok(tracer.into_eval_trace(decision))
-    }
-
-    /// Bind Console and simulation checks to the active owner. S3 data-plane
-    /// callers must instead carry the instance from their admission lease.
-    pub fn control_plane_request<'a>(
-        &self,
-        action: &'a str,
-        resource: &'a str,
-    ) -> Result<AuthzRequest<'a>> {
-        let mut req = AuthzRequest::new(action, resource);
-        req.bucket_instance = self.store.simulation_instance(resource)?;
-        Ok(req)
-    }
-
-    /// Bound the batch before resolving any owners.
-    pub fn control_plane_capabilities(
-        &self,
-        principal: &Principal,
-        checks: &[(String, String)],
-    ) -> Result<Vec<CapabilityResult>> {
-        Self::validate_batch_size(checks.len())?;
-        let reqs = checks
-            .iter()
-            .map(|(action, resource)| self.control_plane_request(action, resource))
-            .collect::<Result<Vec<_>>>()?;
-        self.capabilities(principal, &reqs)
     }
 
     fn validate_batch_size(count: usize) -> Result<()> {
@@ -390,17 +386,23 @@ impl Authorizer {
 
         // Stage 4: Policy evaluation (cached EffectiveSet on CachedDataPlane; live store read on
         // LiveControlPlane so cached-mode entries can never be mistaken for a live generation).
-        let (effective, grant) = match freshness {
-            VerificationFreshness::CachedDataPlane => self.load_or_build_effective_set(
-                principal,
-                req,
-                snapshot.policy_epoch,
-                snapshot.resource_epoch,
-            )?,
+        let (effective, owner, grant) = match freshness {
+            VerificationFreshness::CachedDataPlane => {
+                let (entry, grant) = self.load_or_build_effective_set(
+                    principal,
+                    req,
+                    snapshot.policy_epoch,
+                    snapshot.resource_epoch,
+                )?;
+                (entry.set, entry.owner.unwrap_or_default(), grant)
+            }
             VerificationFreshness::LiveControlPlane => {
-                let bucket = extract_s3_bucket_from_resource(req.resource);
-                let input = self.build_effective_input(principal, req, bucket.as_deref())?;
-                (Arc::new(EffectiveSet::build(input)?), None)
+                let input = self.build_live_effective_input(principal, req)?;
+                (
+                    Arc::new(EffectiveSet::build(input)?),
+                    S3EventOwner::Unverified,
+                    None,
+                )
             }
         };
         let ctx_needs = needs(&effective, req.action);
@@ -413,7 +415,9 @@ impl Authorizer {
         } else {
             None
         };
-        Ok(PreparedEval::Policy(effective, lazy, now_secs, grant))
+        Ok(PreparedEval::Policy(
+            effective, lazy, now_secs, owner, grant,
+        ))
     }
 
     pub(super) fn evaluate_inner<T: Tracer>(
@@ -429,7 +433,7 @@ impl Authorizer {
                 tracer.record_stage(stage, StageOutcome::Denied, detail);
                 Ok(Decision::Deny(reason))
             }
-            PreparedEval::Policy(effective, lazy, now_secs, _grant) => {
+            PreparedEval::Policy(effective, lazy, now_secs, _, _grant) => {
                 let ctx = build_request_context(principal, req, now_secs, lazy.as_ref());
                 Ok(evaluate(&effective, &ctx, tracer))
             }
@@ -457,8 +461,7 @@ impl Authorizer {
         {
             return Ok(false);
         }
-        let bucket = extract_s3_bucket_from_resource(wildcard_arn);
-        let input = self.build_effective_input(principal, &req, bucket.as_deref())?;
+        let input = self.build_live_effective_input(principal, &req)?;
         let action_lower = action.to_ascii_lowercase();
         let mut docs: Vec<&contracts::authz::CompiledPolicy> = input
             .identity_docs

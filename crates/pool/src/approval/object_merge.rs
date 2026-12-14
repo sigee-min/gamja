@@ -398,6 +398,7 @@ impl View {
         payload: Payload<'_>,
         record: &Record,
         decision: Decision<'_>,
+        event_guards: &mut Vec<contracts::s3_events::S3EventSeqGuard>,
     ) -> Result<(Transaction<'a>, bool)> {
         self.slots.check_payload(&payload)?;
         let row = self
@@ -442,10 +443,12 @@ impl View {
             if operation.0 != payload.operation_id_for(&decision, 0) {
                 return Err(Error::corruption("wrong approved merge identity"));
             }
-            pool.metadata.stage_native_object(tx, object, |raw| {
-                pool.blob
-                    .prepare_named_encoded_in(raw, &[encoded], Some(&[*operation]))
-            })?
+            // Branch merges have no S3 publication source.
+            pool.metadata
+                .stage_native_object(tx, object, None, event_guards, |raw| {
+                    pool.blob
+                        .prepare_named_encoded_in(raw, &[encoded], Some(&[*operation]))
+                })?
         } else {
             pool.metadata.stage_native_delete(tx, dataset, key)?
         };

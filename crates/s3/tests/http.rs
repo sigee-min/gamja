@@ -356,9 +356,22 @@ impl TablePort for PoolTables {
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.reads.fetch_add(1, Ordering::SeqCst);
-        let response = self.inner.get_item(req)?;
-        if let Some(AttributeValue::B(raw)) = response.item.as_ref().and_then(|row| row.get("val"))
-            && serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok()
+        self.inner.get_item(req)
+    }
+    fn batch_get_snapshot(
+        &self,
+        entry: &contracts::table::BatchGetTableKeys,
+    ) -> Result<BatchGetResp> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let response = self.inner.batch_get_snapshot(entry)?;
+        if response
+            .tables
+            .iter()
+            .flat_map(|table| &table.items)
+            .any(|row| {
+                matches!(row.get("val"), Some(AttributeValue::B(raw))
+                if serde_json::from_slice::<auth::authz::ResourcePolicyRecord>(raw).is_ok())
+            })
         {
             let pause = self.policy_pause.lock().unwrap().take();
             if let Some(pause) = pause {

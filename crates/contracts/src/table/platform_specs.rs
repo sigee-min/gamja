@@ -16,6 +16,7 @@ mod branch;
 mod function;
 mod kvstore;
 mod rdb;
+mod s3;
 mod sqs;
 mod stack;
 pub use stack::{STACK_REGISTRY_TABLE, stack_registry_spec};
@@ -52,6 +53,7 @@ pub use rdb::{
     rdb_clusters_spec, rdb_databases_spec, rdb_indexes_spec, rdb_platform_table_specs,
     rdb_roles_spec, rdb_schemas_spec, rdb_snapshots_spec, rdb_tables_spec,
 };
+pub use s3::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec};
 pub use sqs::{
     SQS_DLQ_TARGET_INDEX, SQS_MOVE_HANDLE_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX,
     SQS_QUEUES_TABLE, sqs_move_tasks_spec, sqs_platform_table_specs, sqs_queues_spec,

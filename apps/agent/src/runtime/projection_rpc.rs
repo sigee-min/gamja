@@ -1272,7 +1272,7 @@ mod tests {
                 vec![old_primary_peer],
             )?;
             follower.applier.attach_coordinator(&coord2);
-            let _ = follower.router.replace_quorum_all(&coord2);
+            follower.router.replace_quorum_all(&coord2)?;
             follower.start_all_shard_workers()?;
 
             // Live promotion: before promotion the Follower holds the replicated projection but

@@ -114,7 +114,7 @@ impl Pair {
                 client: self.leader.clone(),
             }],
         )?;
-        self.follower.router.replace_quorum_all(&self.quorum);
+        self.follower.router.replace_quorum_all(&self.quorum)?;
         Ok(())
     }
 }
