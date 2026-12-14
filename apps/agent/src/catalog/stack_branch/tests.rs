@@ -1833,6 +1833,58 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
     );
 }
 
+#[test]
+fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() -> Result<()> {
+    use contracts::branch_cow::{BRANCH_MAIN_LAST_GEN, branch_ts_key};
+    use std::time::Duration;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    let dataset = fx.create_bucket("scope-photos");
+    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
+    let store = shard.raw_store();
+    let ctx = alice_ctx();
+    let create = |ts| {
+        fx.stack.create(
+            &ctx,
+            CreateStackReq {
+                as_of: AsOfPoint::TimestampMs(ts),
+                ..scoped_req("at-cut")
+            },
+        )
+    };
+    let unavailable = |ts| {
+        StackBranchError::InvalidArgument(format!(
+            "stack history unavailable at timestamp {ts} on shard {}",
+            shard.shard_id
+        ))
+    };
+    let ts = 1234;
+    assert_eq!(create(ts).unwrap_err(), unavailable(ts));
+    let generation = store.snapshot()?.generation();
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&branch_ts_key(ts, generation), &[])],
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(create(ts - 1).unwrap_err(), unavailable(ts - 1));
+    let (_, cuts) = fx
+        .stack
+        .initial_shard_cuts(AsOfPoint::TimestampMs(ts), [shard.shard_id].into())?;
+    assert_eq!(cuts[0].base_generation, generation);
+    assert_eq!(cuts[0].base_timestamp_ms, ts);
+    assert!(!cuts[0].latest);
+    let stack = create(ts)?;
+    assert_eq!(stack.members[0].base_generation, generation);
+    fx.stack.delete(&ctx, "at-cut")?;
+    // Force the storage reader through the corrupt generation path.
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(BRANCH_MAIN_LAST_GEN, b"bad")],
+        Duration::from_secs(5),
+    )?;
+    assert!(
+        matches!(create(ts),Err(StackBranchError::Internal(msg)) if msg.contains("last_write_gen"))
+    );
+    Ok(())
+}
+
 fn scoped_req(name: &str) -> CreateStackReq {
     CreateStackReq {
         name: name.into(),

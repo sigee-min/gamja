@@ -92,7 +92,12 @@ impl StackBranchService {
                         .map_err(StackBranchError::Internal)?
                         .branch_store()
                         .resolve_as_of(point)
-                        .map_err(cut_error)?
+                        .map_err(|err| match err {
+                            Error::NotFound => StackBranchError::InvalidArgument(format!(
+                                "stack history unavailable at timestamp {timestamp_ms} on shard {shard_id}"
+                            )),
+                            other => cut_error(other),
+                        })?
                 };
                 Ok(StackShardCut {
                     latest: point == AsOfPoint::Latest,
