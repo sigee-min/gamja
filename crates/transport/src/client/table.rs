@@ -34,6 +34,13 @@ pub struct TableClient {
 }
 
 impl TableClient {
+    pub fn call_branch_table(
+        &self,
+        req: contracts::table::BranchTableRpcReqRef<'_>,
+    ) -> Result<contracts::table::BranchTableRpcResp> {
+        crate::BranchTableClient::from_connection(self.connection.clone()).call(req)
+    }
+
     pub fn with_config(config: ClientConfig) -> Result<Self> {
         Self::with_tls_config(config, None)
     }

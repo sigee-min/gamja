@@ -89,6 +89,10 @@ impl MicroStoreTableRouter {
         self.gsi_router.store(Some(Arc::new(router)));
     }
 
+    pub(crate) fn partition_router(&self) -> Option<Arc<dyn GsiPartitionRouter>> {
+        self.gsi_router.load_full().map(|r| Arc::clone(r.as_ref()))
+    }
+
     pub(super) fn resolve_shard_engine(
         &self,
         shard: &MicroStoreShard,

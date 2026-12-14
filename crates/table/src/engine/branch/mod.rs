@@ -1,6 +1,7 @@
 //! Zero-overhead `main` fast-path and branch-isolated CRUD/Query/Scan on `TableEngine`.
 
 mod decode;
+mod gsi;
 mod read;
 mod write;
 

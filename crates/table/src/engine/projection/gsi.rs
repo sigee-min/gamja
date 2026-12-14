@@ -1,11 +1,15 @@
 //! GSI ownership, query routing, and atomic secondary entry transitions.
 
-use contracts::table::{Item, KeyScalar, TableId, TableKey, TableSchema};
+use contracts::table::{
+    BranchGsiReply, BranchGsiRequest, Item, KeyScalar, PartitionDirectorySnapshot, ReplicaGroupId,
+    TableId, TableKey, TableSchema,
+};
 use model::Result;
 
-/// The first key selects the local owner. Branch overlays cannot span owners.
+/// The first key selects the local owner. Branch deltas follow base ownership.
 #[derive(Clone, Copy)]
 pub enum GsiOwner<'a> {
+    Group(ReplicaGroupId),
     Base(&'a TableKey),
     Index(&'a str, &'a KeyScalar),
 }
@@ -16,6 +20,11 @@ impl GsiOwner<'_> {
         directory: &contracts::table::PartitionDirectorySnapshot,
     ) -> Result<&contracts::table::PartitionRange> {
         match self {
+            Self::Group(group) => directory
+                .partitions
+                .iter()
+                .find(|p| p.group_id == group)
+                .ok_or(model::Error::NotFound),
             Self::Base(key) => directory.locate(&key.encode_partition_key()?),
             Self::Index(index, pk) => directory.locate_gsi(index, &pk.encode_order_key()?),
         }
@@ -33,8 +42,16 @@ pub struct GsiCandidate {
 }
 
 pub trait GsiPage {
-    /// Remote main batch reads cannot observe a branch snapshot.
-    fn require_branch_local(&self, owner: GsiOwner<'_>) -> Result<()>;
+    fn branch_directory(
+        &self,
+        engine: &crate::engine::TableEngine,
+        table: TableId,
+    ) -> Result<PartitionDirectorySnapshot>;
+    fn branch_call(
+        &self,
+        request: &BranchGsiRequest,
+        local: &dyn Fn() -> Result<BranchGsiReply>,
+    ) -> Result<BranchGsiReply>;
     /// Results are aligned to the original scanner ordinals. Only confirmed misses are None.
     fn resolve(
         &self,
@@ -54,8 +71,19 @@ impl GsiResolver for LocalGsiResolver {
 }
 
 impl GsiPage for LocalGsiResolver {
-    fn require_branch_local(&self, _: GsiOwner<'_>) -> Result<()> {
-        Ok(())
+    fn branch_directory(
+        &self,
+        engine: &crate::engine::TableEngine,
+        table: TableId,
+    ) -> Result<PartitionDirectorySnapshot> {
+        contracts::table::PartitionDirectoryPort::get_directory(engine, table)
+    }
+    fn branch_call(
+        &self,
+        _: &BranchGsiRequest,
+        local: &dyn Fn() -> Result<BranchGsiReply>,
+    ) -> Result<BranchGsiReply> {
+        local()
     }
 
     fn resolve(
@@ -91,29 +119,36 @@ impl crate::engine::TableEngine {
     }
 }
 
-/// One synchronous transition for platform and branch indexes. Validate both
-/// destinations before staging a move, and refresh projections even on key ties.
+/// One synchronous transition for platform and branch indexes. Refresh projections even on key ties.
 pub(in crate::engine) fn project_gsi_entries(
     schema: &TableSchema,
     key: &TableKey,
     old: Option<&Item>,
     new: Option<&Item>,
-    check: impl Fn(GsiOwner<'_>) -> Result<()>,
     mut stage: impl FnMut(Vec<u8>, Option<Vec<u8>>) -> Result<()>,
 ) -> Result<()> {
     use crate::{engine::codec::encode_lsi_value_with_limit, keys};
     for gsi in &schema.gsis {
         let id = keys::deterministic_index_id(&gsi.name);
-        let physical = |item: Option<&Item>| -> Result<Option<Vec<u8>>> {
-            let Some(item) = item else { return Ok(None) };
-            let Some((pk, sk)) = super::extract_gsi_keys(item, gsi)? else {
-                return Ok(None);
-            };
-            check(GsiOwner::Index(&gsi.name, &pk))?;
-            keys::gsi_key(schema.id, id, &pk, sk.as_ref(), key).map(Some)
+        let physical = |(pk, sk): (KeyScalar, Option<KeyScalar>)| {
+            keys::gsi_key(schema.id, id, &pk, sk.as_ref(), key)
         };
-        let old_key = physical(old)?;
-        let new_key = physical(new)?;
+        // Rows predating the index can have incompatible attributes. They
+        // never had a valid membership. Physical encoding errors still fail.
+        let old_keys = match old
+            .map(|item| super::extract_gsi_keys(item, gsi))
+            .transpose()
+        {
+            Err(model::Error::InvalidArgument(_)) => None,
+            result => result?.flatten(),
+        };
+        let old_key = old_keys.map(physical).transpose()?;
+        let new_key = new
+            .map(|item| super::extract_gsi_keys(item, gsi))
+            .transpose()?
+            .flatten()
+            .map(physical)
+            .transpose()?;
         if let Some(previous) = old_key
             && new_key.as_ref() != Some(&previous)
         {

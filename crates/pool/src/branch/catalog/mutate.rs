@@ -114,7 +114,7 @@ impl BranchStore {
 
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        self.create_branch_inner(req, None)
+        self.create_branch_inner(req, None, || self.now_ms())
     }
 
     pub fn create_branch_for_dataset(
@@ -122,7 +122,45 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: DatasetId,
     ) -> Result<BranchRef> {
-        self.create_branch_inner(req, Some(dataset))
+        self.create_branch_inner(req, Some(dataset), || self.now_ms())
+    }
+
+    /// One coordinator timestamp identifies the fork across local generations.
+    pub fn create_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<BranchRef> {
+        if !matches!(req.scope, BranchScope::Table(_)) {
+            return Err(Error::InvalidArgument("expected table scope".into()));
+        }
+        self.create_branch_inner(req, None, || created_ms)
+    }
+
+    /// A latest fork is publishable only if no owner advanced between its
+    /// snapshot and the last owner's capture. Historical cuts are immutable.
+    pub fn verify_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        let meta = get_branch_from_snapshot(&snap, &req.branch_id)?;
+        let state = read_internal_state_snap(&snap, &req.branch_id, meta.base_generation)?;
+        if meta.created_at_ms != created_ms
+            || meta.status != BranchStatus::Active
+            || meta.scope != req.scope
+            || meta.parent_branch != req.parent_branch
+            || meta.owner != req.owner
+        {
+            return Err(Error::conflict("table fork changed"));
+        }
+        if let Some(parent) = req.parent_branch.as_ref().filter(|p| !p.is_main()) {
+            let parent_meta = get_branch_from_snapshot(&snap, parent)?;
+            if read_internal_state_snap(&snap, parent, parent_meta.base_generation)?
+                .last_overlay_gen
+                != state.base_target_overlay_gen
+            {
+                return Err(Error::conflict("parent advanced during table fork"));
+            }
+        } else if matches!(req.as_of, None | Some(AsOfPoint::Latest))
+            && read_main_last_write_gen_snap(&snap)? != state.base_main_write_gen
+        {
+            return Err(Error::conflict("main advanced during table fork"));
+        }
+        Ok(())
     }
 
     pub(super) fn branch_create_format(&self) -> Result<BranchFrameFormat> {
@@ -136,6 +174,7 @@ impl BranchStore {
         &self,
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
+        timestamp: impl FnOnce() -> u64,
     ) -> Result<BranchRef> {
         req.validate()?;
         if matches!(req.scope, BranchScope::Database(_)) {
@@ -152,8 +191,7 @@ impl BranchStore {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
-        let now_ms = self.now_ms();
-
+        let now_ms = timestamp();
         let _catalog_guard = lock_catalog();
         let _parent_guard = req
             .parent_branch
@@ -296,6 +334,23 @@ impl BranchStore {
     ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
+        self.delete_catalog_branch(req, None)
+    }
+
+    pub fn release_table_fork(
+        &self,
+        req: &DeleteBranchReq,
+        table: &str,
+        created_ms: u64,
+    ) -> Result<()> {
+        self.delete_catalog_branch(req, Some((table, created_ms)))
+    }
+
+    fn delete_catalog_branch(
+        &self,
+        req: &DeleteBranchReq,
+        expected: Option<(&str, u64)>,
+    ) -> Result<()> {
         req.validate()?;
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(&req.branch_id);
@@ -305,6 +360,12 @@ impl BranchStore {
         }
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
+        if let Some((table, created)) = expected
+            && (branch_ref.created_at_ms != created
+                || !matches!(&branch_ref.scope, BranchScope::Table(name) if name==table))
+        {
+            return Err(Error::conflict("table fork replaced"));
+        }
         if matches!(branch_ref.scope, BranchScope::Database(_)) {
             return Err(Error::InvalidArgument(
                 "database branches require the RDB owner".into(),

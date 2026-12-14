@@ -32,7 +32,7 @@ pub const DEFAULT_LRU_CAP: usize = 4096;
 pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
-    pooled: PooledTableClient,
+    pub(crate) pooled: PooledTableClient,
     schema_refresh: SchemaRefreshCoalescer,
     pub(crate) branch_schemas: BranchSchemaCache,
     region: String,

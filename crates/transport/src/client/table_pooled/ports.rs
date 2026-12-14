@@ -98,6 +98,58 @@ impl Tx2pcResolver for PooledTableClient {
     }
 }
 
+impl PooledTableClient {
+    /// Branch point mutations and reads enter on the base owner. A branch
+    /// secondary query enters once on the inherited index owner.
+    pub fn call_branch_table(
+        &self,
+        request: contracts::table::BranchTableRpcReqRef<'_>,
+    ) -> Result<contracts::table::BranchTableRpcResp> {
+        use contracts::table::{BranchTableRpcReqRef as Req, BranchTableRpcResp as Resp};
+        let send = |client: &super::TableClient| match client.call_branch_table(request)? {
+            Resp::Err(error) => Err(error.into_model()),
+            reply => Ok(reply),
+        };
+        if self.controller.is_none() && self.directory_fetcher.is_none() {
+            return send(self.primary_client()?.as_ref());
+        }
+        let (id, key) = match request {
+            Req::PutItem { req, .. } => (
+                req.table_id,
+                self.partition_key_for_item(req.table_id, &req.item)?,
+            ),
+            Req::UpdateItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::DeleteItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::GetItem { req, .. } => (req.table_id, req.key.encode_partition_key()?),
+            Req::Query { req, .. } => {
+                let schema = self.schema_by_id(req.table_id)?;
+                if schema.gsis.is_empty() {
+                    return send(self.primary_client()?.as_ref());
+                }
+                if let Some((index, key)) = req.extract_gsi_partition_key_bytes(&schema) {
+                    return self.execute_with_dir_retry(req.table_id, |dir| {
+                        send(
+                            self.client_for_range(dir.locate_gsi(index, &key)?)?
+                                .as_ref(),
+                        )
+                    });
+                }
+                let key = req
+                    .extract_base_partition_key_bytes(&schema)
+                    .ok_or_else(|| {
+                        model::Error::InvalidArgument("missing query partition key".into())
+                    })?;
+                (req.table_id, key)
+            }
+            _ => return send(self.primary_client()?.as_ref()),
+        };
+        if self.schema_by_id(id)?.gsis.is_empty() {
+            return send(self.primary_client()?.as_ref());
+        }
+        self.execute_for_key(id, &key, send)
+    }
+}
+
 impl TablePort for PooledTableClient {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         req.validate_with_limit(self.max_item_bytes())?;

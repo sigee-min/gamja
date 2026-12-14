@@ -17,17 +17,10 @@ pub(crate) fn project_gsis_sync(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    project_gsi_entries(
-        schema,
-        key,
-        old_item,
-        new_item,
-        |_| Ok(()),
-        |key, value| match value {
-            Some(value) => tx.put_owned(key, value),
-            None => tx.delete_owned(key),
-        },
-    )
+    project_gsi_entries(schema, key, old_item, new_item, |key, value| match value {
+        Some(value) => tx.put_owned(key, value),
+        None => tx.delete_owned(key),
+    })
 }
 
 impl TableEngine {

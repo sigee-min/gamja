@@ -35,6 +35,12 @@ impl StreamConsumerPort for Peer {
 }
 
 impl GsiPeer for Peer {
+    fn branch_call(
+        &self,
+        _: contracts::table::BranchTableRpcReqRef<'_>,
+    ) -> Result<contracts::table::BranchTableRpcResp> {
+        panic!("unexpected branch call")
+    }
     fn fenced_batch_get(&self, fence: (TableId, u64), req: &BatchGetReq) -> Result<BatchGetResp> {
         self.calls.fetch_add(1, SeqCst);
         assert_eq!(req.tables.len(), 1);

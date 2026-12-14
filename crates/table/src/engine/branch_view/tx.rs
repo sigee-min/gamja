@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         codec::{encode_lsi_value, encode_row_for_write_tx},
-        projection::{GsiPage, project_gsi_entries, validate_gsi_key_types},
+        projection::{project_gsi_entries, validate_gsi_key_types},
         write_tx::TableWriteTx,
     },
     keys,
@@ -34,7 +34,6 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
 pub(crate) struct BranchTransition<'a> {
     pub branch_id: &'a BranchId,
     pub frame_format: BranchFrameFormat,
-    pub route: &'a dyn GsiPage,
 }
 
 pub(crate) fn apply_branch_transition(
@@ -48,7 +47,6 @@ pub(crate) fn apply_branch_transition(
     let BranchTransition {
         branch_id,
         frame_format,
-        route,
     } = transition;
     validate_gsi_key_types(schema, new_item)?;
     let encoded = if let Some(item) = new_item {
@@ -105,14 +103,9 @@ pub(crate) fn apply_branch_transition(
         }
     }
 
-    project_gsi_entries(
-        schema,
-        key,
-        old_item,
-        new_item,
-        |owner| route.require_branch_local(owner),
-        |key, value| write.stage(key, value.as_deref()),
-    )?;
+    project_gsi_entries(schema, key, old_item, new_item, |key, value| {
+        write.stage(key, value.as_deref())
+    })?;
 
     for (key, value) in write.finish()? {
         tx.put_branch_kv(&key, &value)?;
