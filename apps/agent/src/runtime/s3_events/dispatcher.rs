@@ -226,32 +226,43 @@ impl S3EventDispatcherRuntime {
         // CRITICAL: sample `safe_upper_bound()` BEFORE `snapshot()` so no in-flight commit with
         // `seq < safe_upper` can become visible after a cursor advances past it.
         let safe_upper = shard.s3_event_sequencer().safe_upper_bound();
-        let cursors = {
+        let (cursors, head) = {
             let snap = shard.read_snapshot().snapshot()?;
             if !snap.may_contain_prefix(S3_EVENT_KEY_PREFIX) {
                 return Ok(ShardDispatchReport::default());
             }
-            S3_EVENT_SUBSCRIBERS
+            let cursors = S3_EVENT_SUBSCRIBERS
                 .iter()
                 .map(|subscriber| {
                     read_cursor(&snap, subscriber).map(|cursor| (*subscriber, cursor))
                 })
-                .collect::<Result<Vec<_>>>()?
+                .collect::<Result<Vec<_>>>()?;
+            (cursors, scan_s3_events_bounded(&snap, None)?)
         };
 
+        let Some((first, _)) = head.first() else {
+            return Ok(ShardDispatchReport::default());
+        };
+        let first = decode_s3_event_key(first)
+            .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
         let now_ms = self.clock.load().now_ms();
         let mut advances = Vec::with_capacity(cursors.len());
         let mut updates = Vec::with_capacity(cursors.len());
         for (subscriber, cursor) in cursors {
-            // Subscriber I/O can outlive a Store generation. Keep only the bounded event batch
-            // so the old CoW root can be reclaimed while the subscriber is processing it.
-            let entries = {
+            // The oldest batch also covers every subscriber caught up with
+            // pruning. A subscriber ahead of a stalled peer seeks independently.
+            // Never retain a snapshot across subscriber I/O.
+            let separate;
+            let entries = if cursor != 0 && first <= cursor {
+                let after = encode_s3_event_key(cursor);
                 let snap = shard.read_snapshot().snapshot()?;
-                let after = (cursor > 0).then(|| encode_s3_event_key(cursor));
-                scan_s3_events_bounded(&snap, after.as_deref(), S3_EVENT_DISPATCH_BATCH_MAX)?
+                separate = scan_s3_events_bounded(&snap, Some(&after))?;
+                &separate
+            } else {
+                &head
             };
             let advance =
-                self.advance_subscriber(&entries, cursor, safe_upper, now_ms, subscriber)?;
+                self.advance_subscriber(entries, cursor, safe_upper, now_ms, subscriber)?;
             if advance.new_cursor > cursor {
                 updates.push((subscriber, advance.new_cursor));
             }
@@ -262,10 +273,7 @@ impl S3EventDispatcherRuntime {
             .map(|advance| advance.new_cursor)
             .min()
             .unwrap_or(0);
-        let (prune_keys, more_to_prune) = {
-            let snap = shard.read_snapshot().snapshot()?;
-            collect_prunable_keys(&snap, min_cursor)?
-        };
+        let (prune_keys, more_to_prune) = collect_prunable_keys(head, min_cursor)?;
         commit_cursors_and_prunes(shard, &updates, &prune_keys)?;
         let fn_adv = &advances[0];
         let rag_adv = &advances[1];
@@ -533,12 +541,11 @@ fn read_cursor(snap: &Snapshot, subscriber: &str) -> Result<u64> {
 fn scan_s3_events_bounded(
     snap: &Snapshot,
     after: Option<&[u8]>,
-    max_entries: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let mut entries = Vec::with_capacity(max_entries.min(volume::tree::MAX_SCAN));
+    let mut entries = Vec::with_capacity(S3_EVENT_DISPATCH_BATCH_MAX);
     let mut cursor: Option<Vec<u8>> = after.map(|k| k.to_vec());
-    while entries.len() < max_entries {
-        let remaining = max_entries - entries.len();
+    while entries.len() < S3_EVENT_DISPATCH_BATCH_MAX {
+        let remaining = S3_EVENT_DISPATCH_BATCH_MAX - entries.len();
         let page_limit = remaining.min(volume::tree::MAX_SCAN);
         let page = snap.scan_prefix(S3_EVENT_KEY_PREFIX, cursor.as_deref(), page_limit)?;
         let count = page.entries.len();
@@ -554,17 +561,19 @@ fn scan_s3_events_bounded(
     Ok(entries)
 }
 
-fn collect_prunable_keys(snap: &Snapshot, min_cursor: u64) -> Result<(Vec<Vec<u8>>, bool)> {
+fn collect_prunable_keys(
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    min_cursor: u64,
+) -> Result<(Vec<Vec<u8>>, bool)> {
     if min_cursor == 0 {
         return Ok((Vec::new(), false));
     }
-    let entries = scan_s3_events_bounded(snap, None, S3_EVENT_DISPATCH_BATCH_MAX)?;
     let mut keys = Vec::new();
-    for (key, _) in &entries {
-        let seq = decode_s3_event_key(key)
+    for (key, _) in entries {
+        let seq = decode_s3_event_key(&key)
             .ok_or_else(|| Error::corruption("invalid S3 object-event outbox key"))?;
         if seq <= min_cursor {
-            keys.push(key.clone());
+            keys.push(key);
         } else {
             break;
         }
