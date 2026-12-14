@@ -21,7 +21,7 @@ use crate::{
             validate_split_range, verified_split_key,
         },
         split_reconcile::{
-            SplitReconcileWindow, SplitWriteBudget, apply_split_seal_transition,
+            Phase, SplitReconcileWindow, SplitWriteBudget, Transition, apply_split_seal_transition,
             can_forward_slab_row_zero_copy, check_split_purge_fence, collect_split_purge_batch,
         },
         store_io::scan_snapshot_range,
@@ -32,10 +32,22 @@ use contracts::table::{
     SplitPurgePage, SplitPurgeReq, SplitSealReq, SplitSealRole, TableConflict, TableId, TableSchema,
 };
 use model::{Error, Result};
+use std::{num::NonZeroU64, ops::ControlFlow};
 
 const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
 /// Default page ceiling (`4 MiB`) for cursor-paginated partition split export (`SF-76`).
 pub const DEFAULT_SPLIT_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The row owns the acquisition until the importing transaction adopts it.
+struct ScopedSlabPin(Box<Staging>);
+
+impl ScopedSlabPin {
+    fn pin_batch(engine: &TableEngine, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Self> {
+        let mut staged = Box::new(engine.slab_staging());
+        staged.pin_batch(ptrs)?;
+        Ok(Self(staged))
+    }
+}
 
 impl TableEngine {
     /// Samples distinct encoded partition keys across the entire `[start_pk, end_pk)` range via
@@ -194,7 +206,7 @@ impl TableEngine {
 
     /// Imports a `GJSPL1` range snapshot page into this `TableEngine` (local/test-only entry point).
     pub fn import_range_snapshot(&self, bytes: &[u8]) -> Result<usize> {
-        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, 0, || Ok(()))
+        self.import_range_snapshot_inner(SplitSnapshotHeader::read(bytes)?, None, || Ok(()))
     }
 
     /// Imports a `GJSPL1` range snapshot page guarded by nonzero monotonic split `op_id`,
@@ -210,22 +222,20 @@ impl TableEngine {
         op_id: u64,
         pin_route: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
-        if op_id == 0 {
-            return Err(Error::InvalidArgument(
-                "split import requires a nonzero op_id".into(),
-            ));
-        }
-        self.import_range_snapshot_inner(header, op_id, pin_route)
+        let op = NonZeroU64::new(op_id).ok_or_else(|| {
+            Error::InvalidArgument("split import requires a nonzero op_id".into())
+        })?;
+        self.import_range_snapshot_inner(header, Some(op), pin_route)
     }
 
     fn import_range_snapshot_inner(
         &self,
         header: SplitSnapshotHeader<'_>,
-        op_id: u64,
+        op: Option<NonZeroU64>,
         pin_route: impl FnOnce() -> Result<()>,
     ) -> Result<usize> {
         let mut page = decode_split_snapshot(header)?;
-        let (window, rows) = SplitReconcileWindow::validate(&mut page, op_id)?;
+        let (window, rows) = SplitReconcileWindow::validate(&mut page, op)?;
         let parsed = window.page;
         let table_id = parsed.schema.id;
         let ctx = WriteContext {
@@ -235,11 +245,11 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let total = rows.len();
-        let Some(expected) = self.execute_write_tx(table_id, &ctx, |tx| {
-            window
-                .admit(tx)?
-                .map(|_| window.target_schema(tx))
-                .transpose()
+        let ControlFlow::Continue(expected) = self.execute_write_tx(table_id, &ctx, |tx| {
+            match window.transition(tx, Phase::Inspect)? {
+                Transition::Replay => Ok(ControlFlow::Break(())),
+                _ => window.target_schema(tx).map(ControlFlow::Continue),
+            }
         })?
         else {
             return Ok(total);
@@ -253,14 +263,15 @@ impl TableEngine {
             .collect::<Result<Vec<_>>>()?
             .into_iter();
         if self.with_table_io_class(&parsed.schema, || {
-            self.bind_split_schema(&ctx, &window, &parsed.schema, expected.as_ref())
-        })? {
+            self.bind_split_schema(&ctx, &window, expected.as_ref())
+        })? == Transition::Replay
+        {
             return Ok(total);
         }
         let budget = SplitWriteBudget::new(self.store.limits());
         while !rows.as_slice().is_empty() {
             self.execute_write_tx(table_id, &ctx, |tx| {
-                window.check(tx)?;
+                window.transition(tx, Phase::Write)?;
                 let schema = self.get_table_schema_for_write(tx, table_id)?;
                 let now_ms = (self.now_ms)();
                 for row in rows.by_ref().take(budget.max_rows) {
@@ -277,8 +288,8 @@ impl TableEngine {
         // B4: Reconcile any stale rows in this page's authoritative key window that were deleted
         // on the source between initial warm copy and final cutover, preventing row resurrection.
         self.reconcile_deleted_rows_in_window(&ctx, &window)?;
-        if op_id != 0 {
-            self.execute_write_tx(table_id, &ctx, |tx| window.finish(tx))?;
+        if op.is_some() {
+            self.execute_write_tx(table_id, &ctx, |tx| window.transition(tx, Phase::Finish))?;
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
         Ok(total)
@@ -290,9 +301,9 @@ impl TableEngine {
         &self,
         ctx: &WriteContext,
         window: &SplitReconcileWindow<'_>,
-        schema: &TableSchema,
         expected: Option<&TableSchema>,
-    ) -> Result<bool> {
+    ) -> Result<Transition> {
+        let schema = &window.page.schema;
         let id = schema.id;
         let changed = expected != Some(schema);
         let ddl = changed.then(|| self.schema_catalog.lock_ddl());
@@ -305,9 +316,10 @@ impl TableEngine {
                 _ => ctx.kind,
             },
         };
-        let (completed, pending) = self.run_write_tx_locked_deferred(id, &publication, |tx| {
-            if window.bind(tx)? {
-                return Ok(true);
+        let (decision, pending) = self.run_write_tx_locked_deferred(id, &publication, |tx| {
+            let decision = window.transition(tx, Phase::Bind)?;
+            if decision == Transition::Replay {
+                return Ok(decision);
             }
             if window.target_schema(tx)?.as_ref() != expected {
                 return Err(TableConflict::ImportSchemaMismatch.into());
@@ -321,9 +333,9 @@ impl TableEngine {
                 }
                 Some(_) => {}
             }
-            Ok(false)
+            Ok(decision)
         })?;
-        let generation = if changed && !completed {
+        let generation = if changed && decision != Transition::Replay {
             let generation = self.store.generation()?;
             self.schema_catalog.record_upserted(schema, generation);
             Some(generation)
@@ -339,14 +351,14 @@ impl TableEngine {
             }
             self.bridge.after_commit(ctx, generation)?;
         }
-        Ok(completed)
+        Ok(decision)
     }
 
     fn prepare_row(
         &self,
         schema: &TableSchema,
         row: SplitSnapshotRow,
-    ) -> Result<SplitSnapshotRow<Box<Staging>>> {
+    ) -> Result<SplitSnapshotRow<ScopedSlabPin>> {
         use SplitSnapshotRow::*;
         Ok(match row {
             InlineItem { key, item } => InlineItem { key, item },
@@ -355,8 +367,7 @@ impl TableEngine {
                 raw,
                 pin: ptrs,
             } => {
-                let mut pin = Box::new(self.slab_staging());
-                pin.pin_batch(&ptrs)?;
+                let pin = ScopedSlabPin::pin_batch(self, &ptrs)?;
                 let item = super::codec::decode_slab_item(
                     self.slab_port().as_ref(),
                     raw[0],
@@ -365,7 +376,7 @@ impl TableEngine {
                 )?;
                 PinnedSlabRaw {
                     key: verified_split_key(schema, &key, &item)?,
-                    raw: pin.rebind_import(raw, &ptrs)?,
+                    raw: pin.0.rebind_import(raw, &ptrs)?,
                     pin,
                 }
             }
@@ -376,7 +387,7 @@ impl TableEngine {
         &self,
         tx: &mut TableWriteTx,
         schema: &TableSchema,
-        row: SplitSnapshotRow<Box<Staging>>,
+        row: SplitSnapshotRow<ScopedSlabPin>,
         now_ms: u64,
     ) -> Result<()> {
         use SplitSnapshotRow::*;
@@ -433,7 +444,7 @@ impl TableEngine {
                         .saturating_add(new_bytes);
                     crate::engine::projection::save_counters_tx(tx, schema.id, &counters)?;
                 }
-                tx.adopt(*pin)
+                tx.adopt(*pin.0)
             }
         }
     }

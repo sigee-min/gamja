@@ -12,22 +12,30 @@ pub(super) fn receipt_prefix(id: TableId) -> Result<Vec<u8>> {
     keys::meta_key(id, b"split_page/")
 }
 
-impl SplitReconcileWindow<'_> {
-    // Only non-final pages need historical receipts. The fence retains the
-    // current page and its successor cursor, including across failover.
-    fn receipt_key(&self) -> Result<Vec<u8>> {
-        let mut key = receipt_prefix(self.table_id)?;
-        key.extend_from_slice(&self.op_id.to_be_bytes());
-        key.extend_from_slice(&self.page.source_owner.to_be_bytes());
-        key.extend_from_slice(blake3::hash(self.after_row_key.unwrap_or_default()).as_bytes());
-        Ok(key)
-    }
+#[derive(PartialEq, Eq)]
+pub(in crate::engine) enum Phase {
+    Inspect,
+    Bind,
+    Write,
+    Finish,
+}
 
-    fn same_target(&self, fence: &SplitFenceState) -> bool {
-        fence.role == SplitSealRole::TargetComplete
-            && fence.owner_token == self.op_id
-            && fence.start_pk == self.page.start_pk
-            && fence.end_pk == self.page.end_pk
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::engine) enum Transition {
+    Replay,
+    Resume,
+    Claim,
+}
+
+impl SplitReconcileWindow<'_> {
+    fn receipt_key(&self, op: u64) -> Result<Vec<u8>> {
+        let mut key = receipt_prefix(self.page.schema.id)?;
+        key.extend_from_slice(&op.to_be_bytes());
+        key.extend_from_slice(&self.page.source_owner.to_be_bytes());
+        key.extend_from_slice(
+            blake3::hash(self.page.after_row_key.as_deref().unwrap_or_default()).as_bytes(),
+        );
+        Ok(key)
     }
 
     pub(in crate::engine) fn target_schema(
@@ -42,9 +50,9 @@ impl SplitReconcileWindow<'_> {
         }
         check_visible(
             tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?,
-            self.table_id,
+            schema.id,
         )?;
-        match load_schema_tx(tx, self.table_id) {
+        match load_schema_tx(tx, schema.id) {
             Ok(current) => {
                 current.validate_schema_revision(schema)?;
                 Ok(Some(current))
@@ -54,52 +62,99 @@ impl SplitReconcileWindow<'_> {
         }
     }
 
-    /// True only for a completed retry. A partially applied page may resume
-    /// from its first batch, but cannot be replaced by different bytes.
-    pub(in crate::engine) fn bind(&self, tx: &mut TableWriteTx) -> Result<bool> {
-        let Some(fence) = self.admit(tx)? else {
-            return Ok(true);
-        };
-        let key = keys::meta_key(self.table_id, b"split_state")?;
-        if self.op_id != 0
-            || tx
-                .with_value(&key, SplitFenceState::decode)?
-                .is_none_or(|current| current.epoch < fence.epoch)
-        {
-            tx.put(&key, &fence.encode()?)?;
-        }
-        Ok(false)
-    }
-
-    /// Dry-run before pinning or schema synchronization, then repeat in the
-    /// binding transaction. A completed retry needs no live source extents.
-    pub(in crate::engine) fn admit(&self, tx: &TableWriteTx) -> Result<Option<SplitFenceState>> {
-        let mut fence = load_split_state_tx(tx, self.table_id)?;
-
+    // Never carry authority across transactions. In particular, a writer
+    // cannot use a historical receipt or claim the next cursor.
+    pub(in crate::engine) fn transition(
+        &self,
+        tx: &mut TableWriteTx,
+        phase: Phase,
+    ) -> Result<Transition> {
+        use Transition::*;
         let page = self.page;
-        if self.op_id == 0 {
+        let id = page.schema.id;
+        let key = keys::meta_key(id, b"split_state")?;
+        let stored = tx.with_value(&key, SplitFenceState::decode)?;
+        let missing = stored.is_none();
+        let mut fence = stored.unwrap_or_default();
+        let writing = matches!(phase, Phase::Write | Phase::Finish);
+        if writing && crate::engine::projection::load_schema_tx(tx, id)? != page.schema {
+            return Err(conflict());
+        }
+        let Some(op) = self.op else {
             if fence.owner_token != 0 {
                 return Err(conflict());
             }
-            if fence.epoch < page.epoch {
-                fence.epoch = page.epoch;
-                fence.start_pk.clone_from(&page.start_pk);
-                fence.end_pk.clone_from(&page.end_pk);
+            if phase == Phase::Bind && (missing || fence.epoch < page.epoch) {
+                if fence.epoch < page.epoch {
+                    fence.epoch = page.epoch;
+                    fence.start_pk.clone_from(&page.start_pk);
+                    fence.end_pk.clone_from(&page.end_pk);
+                }
+                tx.put(&key, &fence.encode()?)?;
             }
-            return Ok(Some(fence));
+            return Ok(Resume);
+        };
+        let op = op.get();
+        let decision = self.routed(tx, op, &fence, writing)?;
+        if phase == Phase::Bind && decision == Claim {
+            if op != fence.owner_token {
+                fence.retired_op_watermark = fence.retired_op_watermark.max(fence.owner_token);
+            }
+            fence.role = SplitSealRole::TargetComplete;
+            fence.source_end_pk = None;
+            fence.owner_token = op;
+            fence.start_pk.clone_from(&page.start_pk);
+            fence.end_pk.clone_from(&page.end_pk);
+            fence.import = Some(SplitImport {
+                source_owner: page.source_owner,
+                source_epoch: page.epoch,
+                digest: page.digest,
+                progress: ImportProgress::Applying,
+            });
+        } else if phase == Phase::Finish {
+            let current = fence.import.as_mut().ok_or_else(conflict)?;
+            current.progress = if page.is_final_page {
+                ImportProgress::Finished
+            } else {
+                let last = self.live_row_keys.last().ok_or_else(conflict)?;
+                tx.put(&self.receipt_key(op)?, &current.digest)?;
+                ImportProgress::Next(*blake3::hash(last).as_bytes())
+            };
         }
-        if self.op_id <= fence.retired_op_watermark || self.op_id < fence.owner_token {
-            return Err(split_fence_token_mismatch_error(
-                self.op_id,
-                fence.owner_token.max(fence.retired_op_watermark),
-            ));
+        if matches!(phase, Phase::Bind | Phase::Finish) && decision != Replay {
+            tx.put(&key, &fence.encode()?)?;
         }
-        if page.epoch == 0 || (page.source_owner != 0 && page.source_owner != self.op_id) {
+        Ok(decision)
+    }
+
+    fn routed(
+        &self,
+        tx: &TableWriteTx,
+        op: u64,
+        fence: &SplitFenceState,
+        writing: bool,
+    ) -> Result<Transition> {
+        use Transition::*;
+        let page = self.page;
+        if op <= fence.retired_op_watermark || op < fence.owner_token {
+            return Err(if writing {
+                conflict()
+            } else {
+                split_fence_token_mismatch_error(
+                    op,
+                    fence.owner_token.max(fence.retired_op_watermark),
+                )
+            });
+        }
+        if page.epoch == 0 || (page.source_owner != 0 && page.source_owner != op) {
             return Err(conflict());
         }
         let mut expected = None;
-        if fence.owner_token == self.op_id {
-            if !self.same_target(&fence) {
+        if fence.owner_token == op {
+            if fence.role != SplitSealRole::TargetComplete
+                || fence.start_pk != page.start_pk
+                || fence.end_pk != page.end_pk
+            {
                 return Err(conflict());
             }
             let current = fence.import.as_ref().ok_or_else(conflict)?;
@@ -108,11 +163,18 @@ impl SplitReconcileWindow<'_> {
                     return Err(conflict());
                 }
                 if current.digest == page.digest {
-                    return Ok((current.progress == ImportProgress::Applying).then_some(fence));
+                    return match current.progress {
+                        ImportProgress::Applying => Ok(Resume),
+                        _ if writing => Err(conflict()),
+                        _ => Ok(Replay),
+                    };
                 }
-                if let Some(previous) = tx.get(&self.receipt_key()?)? {
+                if writing {
+                    return Err(conflict());
+                }
+                if let Some(previous) = tx.get(&self.receipt_key(op)?)? {
                     return if previous.as_slice() == page.digest {
-                        Ok(None)
+                        Ok(Replay)
                     } else {
                         Err(conflict())
                     };
@@ -124,62 +186,12 @@ impl SplitReconcileWindow<'_> {
             } else if current.source_owner != 0 || page.epoch <= current.source_epoch {
                 return Err(conflict());
             }
-        } else {
-            fence.retired_op_watermark = fence.retired_op_watermark.max(fence.owner_token);
         }
-        if self.after_row_key.map(|raw| *blake3::hash(raw).as_bytes()) != expected {
+        let cursor = page.after_row_key.as_deref().map(blake3::hash);
+        if writing || cursor != expected.map(blake3::Hash::from_bytes) {
             return Err(conflict());
         }
-        fence.role = SplitSealRole::TargetComplete;
-        fence.source_end_pk = None;
-        fence.owner_token = self.op_id;
-        fence.start_pk.clone_from(&page.start_pk);
-        fence.end_pk.clone_from(&page.end_pk);
-        fence.import = Some(SplitImport {
-            source_owner: page.source_owner,
-            source_epoch: page.epoch,
-            digest: page.digest,
-            progress: ImportProgress::Applying,
-        });
-        Ok(Some(fence))
-    }
-
-    pub(in crate::engine) fn check(&self, tx: &TableWriteTx) -> Result<SplitFenceState> {
-        let fence = load_split_state_tx(tx, self.table_id)?;
-        if crate::engine::projection::load_schema_tx(tx, self.table_id)? != self.page.schema {
-            return Err(conflict());
-        }
-        if self.op_id == 0 && fence.owner_token == 0 {
-            return Ok(fence);
-        }
-        if self.op_id <= fence.retired_op_watermark
-            || !self.same_target(&fence)
-            || !fence.import.as_ref().is_some_and(|current| {
-                current.source_owner == self.page.source_owner
-                    && current.source_epoch == self.page.epoch
-                    && current.digest == self.page.digest
-                    && current.progress == ImportProgress::Applying
-            })
-        {
-            return Err(conflict());
-        }
-        Ok(fence)
-    }
-
-    pub(in crate::engine) fn finish(&self, tx: &mut TableWriteTx) -> Result<()> {
-        let mut fence = self.check(tx)?;
-        let current = fence.import.as_mut().ok_or_else(conflict)?;
-        current.progress = if self.is_final_page {
-            ImportProgress::Finished
-        } else {
-            let last = self.live_row_keys.last().ok_or_else(conflict)?;
-            tx.put(&self.receipt_key()?, &current.digest)?;
-            ImportProgress::Next(*blake3::hash(last).as_bytes())
-        };
-        tx.put(
-            &keys::meta_key(self.table_id, b"split_state")?,
-            &fence.encode()?,
-        )
+        Ok(Claim)
     }
 }
 

@@ -24,6 +24,8 @@ use contracts::{
 use model::{Error, Result};
 
 mod import;
+pub(super) use import::{Phase, Transition};
+use std::num::NonZeroU64;
 
 pub(super) struct SplitKeepRange<'a> {
     pub start: &'a [u8],
@@ -209,19 +211,16 @@ pub(super) fn apply_split_seal_transition(
 /// Only a fully checked page can supply the sorted keys and bounds for reconciliation.
 pub(super) struct SplitReconcileWindow<'a> {
     pub(super) page: &'a DecodedSplitSnapshot,
-    table_id: TableId,
-    op_id: u64,
+    op: Option<NonZeroU64>,
     range_start: Vec<u8>,
     range_end: Option<Vec<u8>>,
-    after_row_key: Option<&'a [u8]>,
-    is_final_page: bool,
     live_row_keys: Vec<Vec<u8>>,
 }
 
 impl<'a> SplitReconcileWindow<'a> {
     pub(super) fn validate(
         page: &'a mut DecodedSplitSnapshot,
-        op_id: u64,
+        op: Option<NonZeroU64>,
     ) -> Result<(Self, Vec<SplitSnapshotRow>)> {
         let table_id = page.schema.id;
         let schema = &page.schema.key_schema;
@@ -266,12 +265,9 @@ impl<'a> SplitReconcileWindow<'a> {
         Ok((
             Self {
                 page,
-                table_id,
-                op_id,
+                op,
                 range_start,
                 range_end,
-                after_row_key,
-                is_final_page: page.is_final_page,
                 live_row_keys,
             },
             rows,
@@ -361,7 +357,7 @@ impl TableEngine {
         ctx: &WriteContext,
         window: &SplitReconcileWindow<'_>,
     ) -> Result<()> {
-        let page_end_inclusive = if window.is_final_page {
+        let page_end_inclusive = if window.page.is_final_page {
             None
         } else {
             window.live_row_keys.last().map(Vec::as_slice)
@@ -369,7 +365,7 @@ impl TableEngine {
         self.delete_window(
             ctx,
             (&window.range_start, window.range_end.as_deref()),
-            window.after_row_key,
+            window.page.after_row_key.as_deref(),
             |k| page_end_inclusive.is_none_or(|end| k <= end),
             |k| {
                 window
@@ -377,7 +373,7 @@ impl TableEngine {
                     .binary_search_by(|rk| rk.as_slice().cmp(k))
                     .is_err()
             },
-            |tx| window.check(tx).map(|_| ()),
+            |tx| window.transition(tx, Phase::Write).map(drop),
         )
     }
 
@@ -415,7 +411,7 @@ impl TableEngine {
         after: Option<&[u8]>,
         in_window: impl Fn(&[u8]) -> bool,
         remove: impl Fn(&[u8]) -> bool,
-        check: impl Fn(&crate::engine::write_tx::TableWriteTx) -> Result<()>,
+        check: impl Fn(&mut crate::engine::write_tx::TableWriteTx) -> Result<()>,
     ) -> Result<()> {
         let table_id = ctx.table_id;
         let budget = SplitWriteBudget::new(self.store.limits());

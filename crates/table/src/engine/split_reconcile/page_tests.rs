@@ -78,16 +78,14 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
         page(&schema, "b", "b", None, true, &[])?,
         page(&schema, "b", "d", None, false, &[])?,
     ];
-    let seed = page(
-        &schema,
-        "b",
-        "d",
-        None,
-        true,
-        &[("b", 1), ("b", 2), ("c", 1)],
-    )?;
+    let rows = [("b", 1), ("b", 2), ("c", 1)];
+    let seed = page(&schema, "b", "d", None, true, &rows)?;
     let first = page(&schema, "b", "d", None, false, &[("b", 2)])?;
     let tail = page(&schema, "b", "d", Some(&mid), true, &[])?;
+    let wrong = [
+        page(&schema, "a", "d", Some(&mid), true, &[])?,
+        page(&schema, "b", "d", Some(&cursor("b", 1)?), true, &[])?,
+    ];
     assert!(cluster.shard_count() >= 4);
     for round in 0..2 {
         for s in 0..cluster.shard_count() {
@@ -156,6 +154,11 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
         }
     }
     for primary in &cluster.primary_engines {
+        for bytes in &wrong {
+            let header = crate::engine::split::SplitSnapshotHeader::read(bytes)?;
+            let rejected = primary.import_routed_snapshot(header, 2, || unreachable!());
+            assert!(matches!(rejected, Err(Error::Conflict(_))));
+        }
         for _ in 0..2 {
             assert_eq!(primary.import_range_snapshot_for_op(&tail, 2)?, 0);
         }
@@ -178,32 +181,10 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
     Ok(())
 }
 
-struct LostAck {
-    replica: std::sync::Arc<crate::test_support::ReplicatedTableKvBridge>,
-    events: parking_lot::Mutex<Vec<&'static str>>,
-}
-
-impl contracts::storage::KvDurabilityPort for LostAck {
-    fn before_write(&self, id: u64) -> Result<()> {
-        self.replica.before_write(id)?;
-        self.events.lock().push("approved");
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, id: u64, ops: &[u8]) -> Result<bool> {
-        self.replica.commit_kv_ops(id, ops)?;
-        self.events.lock().push("replicated");
-        Err(Error::OutcomeUnknown("lost binding acknowledgment".into()))
-    }
-}
-
 #[test]
 fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Result<()> {
-    use crate::engine::{
-        TableEngine, split::SplitSnapshotHeader, stream_gen::load_stored_stream_gens_snap,
-    };
+    use crate::engine::{split::SplitSnapshotHeader, stream_gen::load_stored_stream_gens_snap};
     use contracts::table::{SplitSealReq, StreamSpecification, StreamViewType};
-    use std::sync::Arc;
 
     let mut cluster = K4TableCluster::new("split-schema-retire")?;
     assert!(cluster.shard_count() >= 4);
@@ -232,12 +213,38 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
         let stores = [&cluster.primary_stores[s], &cluster.follower_stores[s]];
         let generations =
             || -> Result<_> { Ok((stores[0].generation()?, stores[1].generation()?)) };
+        // The inner request wins between inspection and the locked bind.
+        // Local creation changes only the schema preimage, not ownership.
+        let header = || SplitSnapshotHeader::read(&seed);
+        assert!(matches!(
+            primary.import_routed_snapshot(header()?, 0, || unreachable!()),
+            Err(Error::InvalidArgument(_))
+        ));
+        if s < 3 {
+            let mut committed = None;
+            let outcome = primary.import_routed_snapshot(header()?, 1, || {
+                match s {
+                    0 => primary.import_range_snapshot(&seed)?,
+                    1 => primary.import_range_snapshot_for_op(&seed, 1)?,
+                    _ => primary.import_range_snapshot_for_op(&seed, 2)?,
+                };
+                committed = Some(generations()?);
+                Ok(())
+            });
+            if s == 1 {
+                assert_eq!(outcome?, 1);
+                assert_eq!(
+                    primary.import_routed_snapshot(header()?, 1, || unreachable!())?,
+                    1
+                );
+            } else {
+                assert!(matches!(outcome, Err(Error::Conflict(_))));
+            }
+            assert_eq!(committed, Some(generations()?));
+        }
         let mut retired = None;
         // Pause the real import at route acquisition. Another request creates,
         // finishes and retires this target before the suspended page can bind.
-        if s % 2 == 0 {
-            primary.create_table(&base)?;
-        }
         let err = primary
             .import_routed_snapshot(SplitSnapshotHeader::read(&upgrade)?, 7, || {
                 primary.import_range_snapshot_for_op(&seed, 7)?;
@@ -294,19 +301,7 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
         if s % 2 != 0 {
             primary.delete_table(id)?;
         }
-        let trace = Arc::new(LostAck {
-            replica: crate::test_support::ReplicatedTableKvBridge::primary(
-                stores[0].clone(),
-                stores[1].clone(),
-            ),
-            events: Default::default(),
-        });
-        let uncertain = TableEngine::with_bridge(
-            stores[0].clone(),
-            trace.clone(),
-            cluster.slab.clone(),
-            primary.branch_frame_format.clone(),
-        );
+        let (uncertain, trace) = super::delete_tests::traced_engine(&cluster, s, true);
         assert!(matches!(
             uncertain.import_range_snapshot_for_op(&upgrade, 8),
             Err(Error::OutcomeUnknown(_))
@@ -316,12 +311,12 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
 
     cluster.restart();
     for round in 0..2 {
-        for s in 0..cluster.shard_count() {
-            let primary = &cluster.primary_engines[s];
-            for (engine, store) in [
+        for (s, primary) in cluster.primary_engines.iter().enumerate() {
+            let replicas = [
                 (primary, &cluster.primary_stores[s]),
                 (&cluster.follower_engines[s], &cluster.follower_stores[s]),
-            ] {
+            ];
+            for (engine, store) in replicas {
                 assert_eq!(*engine.get_table_schema(id)?, revised);
                 assert_eq!(engine.split_state(id)?.owner_token, 8);
                 assert_eq!(
