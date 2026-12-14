@@ -20,14 +20,15 @@ use contracts::{
 use model::{Error, Result};
 use std::ops::{Bound, ControlFlow};
 use vector::spfresh::{
-    CentroidDirectory, LireOutcome, PostingList, PostingListId, PostingStorage, SpfreshConfig,
-    VectorDelete, VectorRecordId, VectorUpsert, apply_mutations,
+    CentroidDirectory, DirEntry, LireOutcome, PostingList, PostingListId, PostingStorage,
+    SpfreshConfig, VectorDelete, VectorRecordId, VectorUpsert, apply_mutations,
 };
 use volume::{PageCursorIter, Snapshot};
 
 struct SnapshotPostingStorage<'a> {
     snap: &'a Snapshot,
-    directory: &'a CentroidDirectory,
+    config: &'a SpfreshConfig,
+    entries: model::IntHashMap<PostingListId, &'a DirEntry>,
     slab: &'a dyn SlabPort,
     table_id: TableId,
     vidx_id: u32,
@@ -56,10 +57,10 @@ impl PostingStorage for SnapshotPostingStorage<'_> {
             Err(err) => Err(err),
         }?;
         let entry = self
-            .directory
-            .entry(list_id)
+            .entries
+            .get(&list_id)
             .ok_or_else(|| Error::corruption("posting missing from directory"))?;
-        list.check_generation(entry, &self.directory.config)?;
+        list.check_generation(entry, self.config)?;
         Ok(list)
     }
 }
@@ -283,7 +284,10 @@ pub(super) fn apply_delta_mutations(
         slab,
         table_id: target.table_id,
         vidx_id: target.vidx_id,
-        directory: dir,
+        config: &dir.config,
+        // Validate loads against the original generation without rescanning
+        // the snapshot directory for every touched posting.
+        entries: dir.entries.iter().map(|e| (e.list_id, e)).collect(),
         cold_manifest: cold_manifest.as_ref(),
     };
     let outcome = apply_mutations(dir, &mut storage, &upsert_refs, &batch.deletes)?;
