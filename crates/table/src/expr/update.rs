@@ -133,7 +133,7 @@ fn compute_update_return(
     Ok((!projected.is_empty()).then_some(projected))
 }
 
-fn seed_item_from_key(key: &TableKey, schema: &KeySchema) -> Item {
+pub(crate) fn seed_item_from_key(key: &TableKey, schema: &KeySchema) -> Item {
     let mut item = Item::new();
     item.insert(
         schema.partition_key.name.clone(),

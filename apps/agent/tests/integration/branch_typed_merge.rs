@@ -11,6 +11,9 @@
 //!    hex keys (`key_hex` absent).
 //! 6. Diff and merge data-read cost scales with `|delta|`, independent of total table size.
 
+#[path = "branch_merge_keys.rs"]
+mod branch_merge_keys;
+
 use super::{j, test_pki, wave16a_multishard::k4_agent_cfg};
 use contracts::{
     ObjectService,

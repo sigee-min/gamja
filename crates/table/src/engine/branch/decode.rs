@@ -3,11 +3,12 @@
 use crate::{
     engine::{
         TableEngine, codec::decode_row_from_snapshot_with_limit,
-        schema_cache::global_table_name_key,
+        projection::validate_key_against_schema, schema_cache::global_table_name_key,
     },
+    expr::update::seed_item_from_key,
     keys,
 };
-use contracts::table::{AttributeValue, Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey};
+use contracts::table::{Item, TABLE_KEY_PREFIX, TableId, TableKey};
 use model::{Error, Result};
 use volume::Snapshot;
 
@@ -21,14 +22,6 @@ pub struct DecodedBranchRow {
     pub key: TableKey,
     pub pk: Item,
     pub item: Option<Item>,
-}
-
-fn key_scalar_to_attr(scalar: &KeyScalar) -> AttributeValue {
-    match scalar {
-        KeyScalar::String(s) => AttributeValue::S(s.clone()),
-        KeyScalar::Number(n) => AttributeValue::N(n.clone()),
-        KeyScalar::Binary(b) => AttributeValue::B(b.clone()),
-    }
 }
 
 /// Extract the [`TableId`] from a `\x82tbl/<table_id_be>/row/...` key, returning `None` for
@@ -64,14 +57,9 @@ impl TableEngine {
         };
         let key = keys::decode_row_key(table_id, raw_key)?;
         let schema = self.get_table_schema_from_snap(snap, table_id)?;
-        let mut pk = Item::new();
-        pk.insert(
-            schema.key_schema.partition_key.name.clone(),
-            key_scalar_to_attr(&key.pk),
-        );
-        if let (Some(sk_attr), Some(sk_val)) = (&schema.key_schema.sort_key, &key.sk) {
-            pk.insert(sk_attr.name.clone(), key_scalar_to_attr(sk_val));
-        }
+        // Merge admission decodes keys without payloads, including tombstones.
+        validate_key_against_schema(&key, &schema.key_schema)?;
+        let pk = seed_item_from_key(&key, &schema.key_schema);
         let item = match raw_value {
             Some(bytes) => Some(decode_row_from_snapshot_with_limit(
                 snap,
