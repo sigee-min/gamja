@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         TableEngine, codec::decode_row_from_snapshot_with_limit,
-        projection::validate_key_against_schema, schema_cache::global_table_name_key,
+        projection::validate_key_against_schema, schema_cache::bound_table_id,
     },
     expr::update::seed_item_from_key,
     keys,
@@ -12,15 +12,12 @@ use contracts::{
     branch_merge::DecodedTableRow,
     table::{TableId, TableKey},
 };
-use model::{Error, Result};
+use model::Result;
 use volume::Snapshot;
 
 /// Resolve the row range for a named table from the snapshot being diffed.
 pub fn branch_row_prefix(snap: &Snapshot, table: &str) -> Result<Vec<u8>> {
-    let id = snap
-        .get_with(&global_table_name_key(table)?, model::binary::read_u64_be)?
-        .ok_or(Error::NotFound)?;
-    keys::row_prefix(TableId(id))
+    keys::row_prefix(bound_table_id(snap, table)?)
 }
 
 impl TableEngine {

@@ -2522,3 +2522,133 @@ fn table_merge_bounds_wide_slab_decodes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotion() -> Result<()> {
+    use super::replicated_pair::K4ReplicatedAgentPair;
+    use contracts::branch::DeleteBranchReq;
+
+    let mut pair = K4ReplicatedAgentPair::start("table-scope", 98)?;
+    let scoped = BranchId::parse("scoped-source")?;
+    let namespace = BranchId::parse("namespace-source")?;
+    let (bound, other) = {
+        let tables = pair.primary().table_router().unwrap();
+        let stores = pair.primary().microstore_router();
+        assert_eq!(stores.shards().len(), 4);
+        let bound = tables.create_table(&table_spec_with_stream("scope_bound"))?;
+        let shard = stores.shard_for_key(&bound.id.0.to_be_bytes()).shard_id;
+        let mut other = None;
+        for i in 0..16 {
+            let candidate =
+                tables.create_table(&table_spec_with_stream(&format!("scope_other_{i}")))?;
+            if stores.shard_for_key(&candidate.id.0.to_be_bytes()).shard_id == shard {
+                other = Some(candidate);
+                break;
+            }
+        }
+        let other = other.expect("another table on the same shard");
+        let rt = tables.engine_for_table(bound.id)?;
+        create_table_branch(&rt, &scoped, &bound.name, None)?;
+        let engine = rt.engine();
+        let before = rt.get_branch(&scoped)?;
+        let generation = engine.store().generation()?;
+        let ctx = branch_context(&scoped);
+        let key = TableKey {
+            pk: KeyScalar::String("wrong".into()),
+            sk: Some(KeyScalar::Number("1".into())),
+        };
+        let update = contracts::table::UpdateItemReq {
+            table_id: other.id,
+            key: key.clone(),
+            update: contracts::table::UpdateExpr {
+                expression: "SET tag = :v".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S("new".into()))]),
+            },
+            condition: None,
+            return_values: ReturnValues::None,
+        };
+        let delete = contracts::table::DeleteItemReq {
+            table_id: other.id,
+            key,
+            condition: None,
+            return_values: ReturnValues::None,
+        };
+        for result in [
+            engine
+                .put_item_branch(&test_put(other.id, "wrong", "rejected"), Some(&ctx))
+                .map(drop),
+            engine.update_item_branch(&update, Some(&ctx)).map(drop),
+            engine.delete_item_branch(&delete, Some(&ctx)).map(drop),
+        ] {
+            assert!(matches!(result, Err(model::Error::InvalidArgument(message))
+                if message == "write target differs from branch table"));
+        }
+        assert_eq!(engine.store().generation()?, generation);
+        assert_eq!(rt.get_branch(&scoped)?, before);
+        assert_eq!(
+            pool::branch::overlay_entry_count(&engine.store().snapshot()?)?,
+            0
+        );
+        assert!(
+            engine
+                .changed_since(None, before.base_generation, None, 1)?
+                .keys
+                .is_empty()
+        );
+
+        assert!(
+            rt.diff_branches(&DiffBranchReq {
+                source_branch: scoped.clone(),
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: Some(1),
+            })?
+            .entries
+            .is_empty()
+        );
+
+        rt.create_branch(&CreateBranchReq {
+            branch_id: namespace.clone(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("scope".into()),
+            as_of: None,
+            owner: None,
+        })?;
+        for (id, tid) in [(&scoped, bound.id), (&namespace, other.id)] {
+            engine.put_item_branch(&test_put(tid, "valid", "branch"), Some(&branch_context(id)))?;
+        }
+        stores.shard_by_id(shard).unwrap().runtime().read_fence()?;
+        (bound, other)
+    };
+
+    pair.restart(true)?;
+    {
+        let tables = pair.primary().table_router().unwrap();
+        let rt = tables.engine_for_table(bound.id)?;
+        for (id, schema) in [(&scoped, &bound), (&namespace, &other)] {
+            let diff = rt.diff_branches(&DiffBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: Some(2),
+            })?;
+            assert_eq!(diff.entries.len(), 1);
+            assert!(matches!(&diff.entries[0].key, DiffKey::Table{table,pk}
+                if table == schema.name.as_str() && pk.get("pk")==Some(&AttributeValue::S("valid".into()))));
+            let req = test_merge_req(id, id.as_str());
+            let report = rt.merge_branch(&req)?;
+            assert_eq!(report.applied, 1);
+            assert!(report.conflicts.is_empty());
+            assert_eq!(rt.merge_branch(&req)?, report);
+            assert_eq!(cdc_count(&rt, schema.id)?, 1);
+            rt.delete_branch(&DeleteBranchReq {
+                branch_id: id.clone(),
+            })?;
+        }
+        let snap = rt.engine().store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    }
+    pair.shutdown()
+}

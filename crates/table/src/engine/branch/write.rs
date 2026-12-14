@@ -379,6 +379,15 @@ impl TableEngine {
                 if meta.status != contracts::branch::BranchStatus::Active {
                     return Err(contracts::table::branch_not_active(write.branch_id));
                 }
+                if let contracts::branch::BranchScope::Table(name) = &meta.scope
+                    && (name != write.schema.name.as_str()
+                        || crate::engine::schema_cache::bound_table_id(snap, name)?
+                            != write.schema.id)
+                {
+                    return Err(Error::InvalidArgument(
+                        "write target differs from branch table".into(),
+                    ));
+                }
                 let view = View::open(snap, write.sel)?;
                 enforce_split_range_snapshot(snap, write.schema.id, &write.key.pk)?;
                 let r_key = keys::row_key(write.schema.id, write.key)?;

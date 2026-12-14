@@ -401,6 +401,11 @@ pub(crate) fn global_table_name_key(name: &str) -> Result<Vec<u8>> {
     keys::global_meta_key(&suffix)
 }
 
+pub(super) fn bound_table_id(snap: &volume::Snapshot, name: &str) -> Result<TableId> {
+    snap.get_with(&global_table_name_key(name)?, decode_name_binding)?
+        .ok_or(Error::NotFound)
+}
+
 fn decode_name_binding(raw: &[u8]) -> Result<TableId> {
     if raw.len() != 8 {
         return Err(Error::corruption("invalid table_name id pointer"));
@@ -539,9 +544,7 @@ impl TableEngine {
 
     fn bound_schema(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
         super::ddl::publication::check_name(snap, name.as_str())?;
-        let id = snap
-            .get_with(&global_table_name_key(name.as_str())?, decode_name_binding)?
-            .ok_or(Error::NotFound)?;
+        let id = bound_table_id(snap, name.as_str())?;
         super::ddl::lifecycle::check_drop(snap, id)?;
         let schema = SchemaCatalog::read_schema(snap, id)?.ok_or(Error::NotFound)?;
         self.verify_schema_fence(&schema)?;
