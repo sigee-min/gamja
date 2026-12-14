@@ -245,6 +245,31 @@ pub fn make_hybrid_item(
     ])
 }
 
+pub(crate) fn split_hybrid_item(pk: &str, sk: i64, value: u8) -> Item {
+    let mut item = make_hybrid_item(
+        pk,
+        sk,
+        [1., (sk - 1) as f32 * 0.1, 0., 0.],
+        "gamja hybrid split document rust storage",
+        vec![(1, 1.)],
+        "docs",
+        42,
+        true,
+        &["split", pk],
+    );
+    item.extend(make_item(
+        pk,
+        sk,
+        42,
+        "tag",
+        "title",
+        Some(9_999_999_999),
+        None,
+    ));
+    item.insert("blob".into(), AttributeValue::B(vec![value; 24 * 1024]));
+    item
+}
+
 pub fn unit_vec(seed: u64, dim: usize) -> Vec<f32> {
     let mut s = seed ^ 0x9e37_79b9_7f4a_7c15;
     let mut v: Vec<f32> = (0..dim)

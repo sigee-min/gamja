@@ -1,20 +1,24 @@
+use super::super::codec::decode_slab_row_ptrs;
 use super::*;
 use crate::{
     engine::{KvDurabilityPort, store_io::scan_snapshot_prefix},
     test_support::{
         K4TableCluster, ReplicatedTableKvBridge, assert_primary_to_follower_failover_parity,
-        assert_zero_residual_storage, full_schema, get, hybrid_schema, make_hybrid_item, make_item,
-        put, tkey,
+        assert_zero_residual_storage, full_schema, get, hybrid_schema, make_item, put,
+        split_hybrid_item, tkey,
     },
 };
 use contracts::{
     slab::{CompactReport, ExtentPtr, SlabPort},
     table::{
         AttributeValue, GlobalSecondaryIndex, PlatformService, Projection, QuantizationKind,
-        TableOwnership, TablePort,
+        TableKey, TableOwnership, TablePort,
     },
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 fn platform_schema(mut schema: TableSchema) -> TableSchema {
     schema.incarnation = contracts::table::allocate_table_incarnation();
@@ -42,35 +46,15 @@ fn schemas() -> Vec<TableSchema> {
         },
         projection: Projection::KeysOnly,
     });
-    vec![
-        plain.clone(),
-        TableSchema {
-            lsis: all.lsis.clone(),
-            ..plain.clone()
-        },
-        TableSchema {
-            ttl: all.ttl.clone(),
-            ..plain.clone()
-        },
-        TableSchema {
-            vector_indexes: all.vector_indexes.clone(),
-            ..plain.clone()
-        },
-        TableSchema {
-            sparse_indexes: all.sparse_indexes.clone(),
-            ..plain.clone()
-        },
-        TableSchema {
-            payload_indexes: all.payload_indexes.clone(),
-            ..plain.clone()
-        },
-        TableSchema {
-            multi_vector_indexes: all.multi_vector_indexes.clone(),
-            ..plain
-        },
-        platform,
-        all,
-    ]
+    let mut cases = vec![plain; 7];
+    cases[1].lsis = all.lsis.clone();
+    cases[2].ttl = all.ttl.clone();
+    cases[3].vector_indexes = all.vector_indexes.clone();
+    cases[4].sparse_indexes = all.sparse_indexes.clone();
+    cases[5].payload_indexes = all.payload_indexes.clone();
+    cases[6].multi_vector_indexes = all.multi_vector_indexes.clone();
+    cases.extend([platform, all]);
+    cases
 }
 
 #[test]
@@ -166,27 +150,7 @@ fn import_pages(cluster: &K4TableCluster, inline: &[u8], pinned: &[u8]) -> Resul
 fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<()> {
     let mut cluster = K4TableCluster::new("projection")?;
     let key = tkey("row", Some(1));
-    let mut item = make_hybrid_item(
-        "row",
-        1,
-        [1., 0., 0., 0.],
-        "body text",
-        vec![(3, 1.)],
-        "cat",
-        1,
-        true,
-        &["tag"],
-    );
-    item.extend(make_item(
-        "row",
-        1,
-        42,
-        "tag",
-        "title",
-        Some(9_999_999_999),
-        None,
-    ));
-    item.insert("blob".into(), AttributeValue::B(vec![42; 24 * 1024]));
+    let item = split_hybrid_item("row", 1, 42);
     for (case, mut schema) in schemas().into_iter().enumerate() {
         let id = TableId(schema.id.0 + case as u64);
         schema.id = id;

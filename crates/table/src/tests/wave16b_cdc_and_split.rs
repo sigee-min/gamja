@@ -46,6 +46,7 @@ struct RefCountSpySlab {
     refs: Mutex<HashMap<(SlabId, u32, ContentId), usize>>,
     observed_releases: Mutex<HashSet<[u8; 32]>>,
     put_calls: AtomicU64,
+    reads: AtomicU64,
     pin_calls: AtomicU64,
     release_calls: AtomicU64,
 }
@@ -57,6 +58,7 @@ impl RefCountSpySlab {
             refs: Mutex::new(HashMap::new()),
             observed_releases: Mutex::default(),
             put_calls: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
             pin_calls: AtomicU64::new(0),
             release_calls: AtomicU64::new(0),
         })
@@ -91,6 +93,14 @@ impl RefCountSpySlab {
         self.refs.lock().get(&Self::key(ptr)).copied().unwrap_or(0)
     }
 
+    fn acquired(&self, ptrs: Vec<ExtentPtr>, calls: &AtomicU64) -> Result<Vec<ExtentPtr>> {
+        calls.fetch_add(ptrs.len() as u64, Ordering::Relaxed);
+        for ptr in &ptrs {
+            self.record_inc(ptr);
+        }
+        Ok(ptrs)
+    }
+
     fn put_calls(&self) -> u64 {
         self.put_calls.load(Ordering::Relaxed)
     }
@@ -109,33 +119,15 @@ impl SlabPort for RefCountSpySlab {
     }
 
     fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_batch(chunks)?;
-        self.put_calls
-            .fetch_add(ptrs.len() as u64, Ordering::Relaxed);
-        for p in &ptrs {
-            self.record_inc(p);
-        }
-        Ok(ptrs)
+        self.acquired(self.inner.put_batch(chunks)?, &self.put_calls)
     }
 
     fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_stream(input)?;
-        self.put_calls
-            .fetch_add(ptrs.len() as u64, Ordering::Relaxed);
-        for p in &ptrs {
-            self.record_inc(p);
-        }
-        Ok(ptrs)
+        self.acquired(self.inner.put_stream(input)?, &self.put_calls)
     }
 
     fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        let ptrs = self.inner.put_aligned(raw, frame_bytes)?;
-        self.put_calls
-            .fetch_add(ptrs.len() as u64, Ordering::Relaxed);
-        for p in &ptrs {
-            self.record_inc(p);
-        }
-        Ok(ptrs)
+        self.acquired(self.inner.put_aligned(raw, frame_bytes)?, &self.put_calls)
     }
 
     fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
@@ -146,20 +138,16 @@ impl SlabPort for RefCountSpySlab {
     }
 
     fn pin_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<ExtentPtr>> {
-        let pinned = self.inner.pin_batch(ptrs)?;
-        self.pin_calls
-            .fetch_add(pinned.len() as u64, Ordering::Relaxed);
-        for p in &pinned {
-            self.record_inc(p);
-        }
-        Ok(pinned)
+        self.acquired(self.inner.pin_batch(ptrs)?, &self.pin_calls)
     }
 
     fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.inner.get(ptr)
     }
 
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
+        self.reads.fetch_add(ptrs.len() as u64, Ordering::Relaxed);
         self.inner.get_batch(ptrs)
     }
 
@@ -220,23 +208,6 @@ fn open_cluster_slab_fabric(
     local_id: u8,
     shard_tx: &Arc<replication::slab::BlockTransport>,
 ) -> Result<Arc<replication::slab::SlabFabric>> {
-    let make_target = |id: u8| placement::replication::ReplicaTarget {
-        replica: contracts::replication::ReplicaId([id; 16]),
-        pool: format!("{id:032x}"),
-        node: format!("node-{id}"),
-        zone: Some(format!("z-{id}")),
-        rack: Some(format!("r-{id}")),
-        backing_devices: vec![format!("nvme-{id}")],
-        capacity_bytes: 10 << 30,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: 1,
-        draining: false,
-        unhealthy: false,
-    };
     let meta_container = volume::block_container::BlockContainer::format_file(
         root.join(format!("{meta_sub}.img")),
         volume::block_container::MIN_CONTAINER_CAPACITY,
@@ -247,8 +218,9 @@ fn open_cluster_slab_fabric(
             slab_slot_bytes: None,
         },
     )?;
-    let mut cfg =
-        replication::slab::SlabConfig::new(vec![make_target(1), make_target(2), make_target(3)]);
+    let mut cfg = replication::slab::SlabConfig::new(
+        (1..=3).map(crate::test_support::split_target).collect(),
+    );
     // Each independent MetaWal owns a distinct replica SlabId namespace. Startup
     // reconciliation must not classify another active fabric's shards as abandoned.
     cfg.primary_hint = Some(contracts::replication::ReplicaId([local_id; 16]));
@@ -572,6 +544,116 @@ fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
 }
 
 #[test]
+fn split_inline_budget() -> Result<()> {
+    ordered_page(false)
+}
+#[test]
+fn split_mixed_budget() -> Result<()> {
+    ordered_page(true)
+}
+
+fn ordered_page(mixed: bool) -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage, full_schema,
+        make_item,
+    };
+    use contracts::table::{QuantizationKind, SplitSealReq};
+    struct FailThird(Arc<ReplicatedTableKvBridge>, AtomicU64);
+    impl KvDurabilityPort for FailThird {
+        fn commit_kv_ops(&self, scope: u64, ops: &[u8]) -> Result<bool> {
+            if self.1.fetch_add(1, Ordering::SeqCst) == 2 {
+                return Err(Error::Io(std::io::Error::other("second row batch")));
+            }
+            self.0.commit_kv_ops(scope, ops)
+        }
+    }
+    let mut c = K4TableCluster::new("ordered")?;
+    let id = TableId(2395);
+    let mut schema = simple_schema(id, "ordered", "pk", true);
+    schema.incarnation = 2395;
+    schema.lsis = full_schema(id, "ordered", QuantizationKind::Float32, 4, 4).lsis;
+    let src = &c.primary_engines[0];
+    src.create_table(&schema)?;
+    let item = |i| {
+        let mut row = make_item("row", i, i, "tag", "value", None, None);
+        if mixed && i % 2 == 0 {
+            row.insert("blob".into(), AttributeValue::B(vec![i as u8; 8192]));
+        }
+        row
+    };
+    for i in 0..66 {
+        put(src, id, item(i))?;
+    }
+    src.seal_split_range(&SplitSealReq::unconditional(id, vec![], None))?;
+    let page = src.export_range_snapshot(id, &[], None)?;
+    // Frozen GJSPL1 frames from 28849efdf.
+    let digest = if mixed {
+        "642476f187edc99b004610c25b644f98cd73dedbcf7e3f0ef619fbee66c2a46d"
+    } else {
+        "ed2c5ffe9342e3318e2121f6511fe4624622fd0c0f7e79e32e67a4a27fd3bab8"
+    };
+    assert_eq!(blake3::hash(&page).to_hex().as_str(), digest);
+    let spy = RefCountSpySlab::wrap(c.slab.clone());
+    let primary = c.primary_stores[1].clone();
+    let bridge = ReplicatedTableKvBridge::primary(primary.clone(), c.follower_stores[1].clone());
+    let dst = TableEngine::with_bridge(
+        primary,
+        Arc::new(FailThird(bridge, 0.into())),
+        spy.clone(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let import = |op| dst.import_range_snapshot_for_op(&page, op);
+    assert!(matches!(import(7), Err(Error::Io(_))));
+    let batch = crate::engine::split_reconcile::purge_page_rows(dst.store().limits());
+    assert_eq!(dst.table_metrics(id)?.item_count, batch as u64);
+    assert_eq!(
+        spy.total_live_refs(),
+        if mixed { batch.div_ceil(2) } else { 0 }
+    );
+    assert_eq!(import(7)?, 66);
+    let stats = || {
+        (
+            spy.pin_calls(),
+            spy.reads.load(Ordering::Relaxed),
+            spy.total_live_refs(),
+        )
+    };
+    assert_eq!(stats(), if mixed { (66, 153, 33) } else { (0, 0, 0) });
+    let before = stats();
+    assert_eq!(import(7)?, 66);
+    assert!(import(6).is_err());
+    assert_eq!(stats(), before);
+    drop(dst);
+    std::mem::swap(&mut c.primary_paths, &mut c.follower_paths);
+    c.restart();
+    let dst = &c.primary_engines[1];
+    assert_eq!(dst.import_range_snapshot_for_op(&page, 7)?, 66);
+    let metrics = dst.table_metrics(id)?;
+    assert_eq!((metrics.item_count, metrics.cdc_events_pending), (66, 0));
+    assert_eq!(
+        metrics.total_bytes,
+        c.primary_engines[0].table_metrics(id)?.total_bytes
+    );
+    assert_eq!(
+        count_prefix(&dst.store().snapshot()?, &keys::lsi_table_prefix(id)?)?,
+        132
+    );
+    for i in 0..66 {
+        assert_eq!(get(dst, id, tkey("row", Some(i)), true)?, Some(item(i)));
+    }
+    dst.seal_split_range(&SplitSealReq::target_seal(id, vec![], None, 7))?;
+    for engine in &c.primary_engines[..2] {
+        engine.delete_table(id)?;
+    }
+    c.slab.seal_active_slab()?;
+    c.slab.compact()?;
+    for stores in [&c.primary_stores, &c.follower_stores] {
+        assert_zero_residual_storage(stores, &[id], &c.slab)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let shard_tx = open_cluster_block_transport(dir.path(), "split-sec-slabs")?;
@@ -580,16 +662,15 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     let src_spy = RefCountSpySlab::wrap(src_fabric);
     let dst_spy = RefCountSpySlab::wrap(dst_fabric);
 
-    let src = TableEngine::new(
-        open_store(&dir.path().join("split-sec-src.img")),
-        Arc::clone(&src_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-    let dst = TableEngine::new(
-        open_store(&dir.path().join("split-sec-dst.img")),
-        Arc::clone(&dst_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = |name: &str, slab: Arc<dyn SlabPort>| {
+        TableEngine::new(
+            open_store(&dir.path().join(name)),
+            slab,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+    };
+    let src = engine("split-sec-src.img", src_spy.clone());
+    let dst = engine("split-sec-dst.img", dst_spy.clone());
 
     // Schema with ALL secondary indexes: LSI + TTL + Dense Vector + Sparse BM25 + Payload + Multi-Vector!
     let tid = TableId(1604);
@@ -611,44 +692,9 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     let mut upper_ptrs = Vec::new();
     for i in 0..6usize {
         let pk_s = format!("p-{i:02}");
-        let mut item = BTreeMap::from([
-            ("pk".into(), AttributeValue::S(pk_s.clone())),
-            ("sk".into(), AttributeValue::N((i + 1).to_string())),
-            (
-                "score".into(),
-                AttributeValue::N(((i + 1) * 10).to_string()),
-            ),
-            ("expires_at".into(), AttributeValue::N("9000000".into())),
-            (
-                "emb".into(),
-                AttributeValue::V(vec![1.0, i as f32 * 0.1, 0.0, 0.0]),
-            ),
-            (
-                "body".into(),
-                AttributeValue::S(format!("gamja hybrid split document {i} rust storage")),
-            ),
-            ("category".into(), AttributeValue::S("docs".into())),
-            ("price".into(), AttributeValue::N("42".into())),
-            ("active".into(), AttributeValue::Bool(true)),
-            (
-                "tags".into(),
-                AttributeValue::Ss(vec!["split".into(), format!("doc-{i}")]),
-            ),
-            (
-                "mv".into(),
-                AttributeValue::MultiVector(vec![
-                    vec![1.0, 0.0, 0.0, 0.0],
-                    vec![0.0, 1.0, 0.0, 0.0],
-                ]),
-            ),
-            // Large > 4 KiB blob so the primary row spills to SlabPort!
-            (
-                "blob".into(),
-                AttributeValue::B(vec![0x40 + i as u8; 24 * 1024]),
-            ),
-        ]);
-        // Keep unique sparse vectors empty so BM25 handles `body`.
-        item.insert("sv".into(), AttributeValue::SparseVector(vec![(1, 1.0)]));
+        let sk = (i + 1) as i64;
+        let mut item = crate::test_support::split_hybrid_item(&pk_s, sk, 0x40 + i as u8);
+        item.insert("score".into(), AttributeValue::N((sk * 10).to_string()));
         put(&src, tid, item)?;
         if i >= 3 {
             let rk = keys::row_key(tid, &tkey(&pk_s, Some((i + 1) as i64)))?;
@@ -703,19 +749,11 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         exclusive_start_key: None,
     })?;
     assert_eq!(lsi.items.len(), 1);
-    let vres = dst.vector_query(&contracts::table::VectorQueryReq {
-        table_id: tid,
-        index_name: "dense_idx".into(),
-        partition_key: None,
-        vector: vec![1.0, 0.3, 0.0, 0.0],
-        top_k: 3,
-        nprobe: Some(4),
-        oversample: Some(2),
-        filter: None,
-        consistent_read: true,
-        include_vector: false,
-        include_item: true,
-    })?;
+    let mut query = crate::test_support::vec_req(tid, "dense_idx", vec![1.0, 0.3, 0.0, 0.0], 3);
+    query.nprobe = Some(4);
+    query.oversample = Some(2);
+    query.consistent_read = true;
+    let vres = dst.vector_query(&query)?;
     assert_eq!(vres.hits.len(), 3);
 
     // Idempotent re-import of the exact same snapshot page must keep exact refcount == 1 (NOT 2)!

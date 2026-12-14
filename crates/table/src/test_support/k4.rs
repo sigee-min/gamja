@@ -28,6 +28,26 @@ pub fn open_store(path: &Path) -> Arc<Store> {
 /// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
 pub const DEFAULT_TEST_SHARD_COUNT: usize = 4;
 
+pub(crate) fn split_target(id: u8) -> placement::replication::ReplicaTarget {
+    placement::replication::ReplicaTarget {
+        replica: contracts::replication::ReplicaId([id; 16]),
+        pool: format!("{id:032x}"),
+        node: format!("node-{id}"),
+        zone: Some(format!("z-{id}")),
+        rack: Some(format!("r-{id}")),
+        backing_devices: vec![format!("nvme-{id}")],
+        capacity_bytes: 10 << 30,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: placement::MediaClass::Nvme,
+        tier_role: placement::TierRole::Hot,
+        labels: Default::default(),
+        primary_affinity: 1,
+        draining: false,
+        unhealthy: false,
+    }
+}
+
 /// Open a real embedded `BlockTransport` + `SlabFabric` (zero sidecars) with inspectable `CasIndex`.
 fn open_test_slab_fabric(
     root: &Path,
@@ -57,27 +77,9 @@ fn open_test_slab_fabric(
             &container(format!("{tag}-disk-{i}"), i)?,
         );
     }
-    let make_target = |id: u8| placement::replication::ReplicaTarget {
-        replica: contracts::replication::ReplicaId([id; 16]),
-        pool: format!("{id:032x}"),
-        node: format!("node-{id}"),
-        zone: Some(format!("z-{id}")),
-        rack: Some(format!("r-{id}")),
-        backing_devices: vec![format!("nvme-{id}")],
-        capacity_bytes: 10 << 30,
-        unavailable_bytes: 0,
-        weight: 1,
-        media_class: placement::MediaClass::Nvme,
-        tier_role: placement::TierRole::Hot,
-        labels: Default::default(),
-        primary_affinity: 1,
-        draining: false,
-        unhealthy: false,
-    };
     // Reopen the existing metadata WAL so SlabFabric::new replays it into a fresh CasIndex.
     let meta_container = container(format!("{tag}-meta"), 1)?;
-    let mut cfg =
-        replication::slab::SlabConfig::new(vec![make_target(1), make_target(2), make_target(3)]);
+    let mut cfg = replication::slab::SlabConfig::new((1..=3).map(split_target).collect());
     cfg.meta_ring = Some(Arc::clone(meta_container.ring_wal(RingLane::MetaWal)));
     cfg.cache_budget_bytes = 0;
     Ok(Arc::new(replication::slab::SlabFabric::new(

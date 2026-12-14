@@ -450,26 +450,37 @@ pub(super) fn decode_row_with(
     let (&tag, body) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
-    let cap = frame_cap_for_item_limit(max_item_bytes);
     match row_payload_tag(tag) {
         ROW_TAG_INLINE => decode_item_bytes_with_limit(body, max_item_bytes),
-        ROW_TAG_SLAB => {
-            let ptr = ExtentPtr::decode(body)?;
-            check_frame_size(ptr.raw_len as usize, cap)?;
-            decode_item_bytes_with_limit(&read_single(slab, &ptr)?, max_item_bytes)
-        }
+        ROW_TAG_SLAB => decode_slab_item(slab, tag, &[ExtentPtr::decode(body)?], max_item_bytes),
         ROW_TAG_SLAB_MULTI | row::TAG => {
-            let ptrs = decode_slab_row_ptrs(raw)?;
-            check_frame_size(declared_bytes(&ptrs)?, cap)?;
-            let mut chunks = Vec::with_capacity(ptrs.len());
-            read_chunks(slab, &ptrs, |chunk| {
-                chunks.push(chunk);
-                Ok(())
-            })?;
-            as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
+            decode_slab_item(slab, tag, &decode_slab_row_ptrs(raw)?, max_item_bytes)
         }
         _ => Err(Error::corruption("unknown stored row tag")),
     }
+}
+
+pub(super) fn decode_slab_item(
+    slab: &dyn SlabPort,
+    tag: u8,
+    ptrs: &[ExtentPtr],
+    max_item_bytes: usize,
+) -> Result<Item> {
+    check_frame_size(
+        declared_bytes(ptrs)?,
+        frame_cap_for_item_limit(max_item_bytes),
+    )?;
+    if let [ptr] = ptrs
+        && row_payload_tag(tag) == ROW_TAG_SLAB
+    {
+        return decode_item_bytes_with_limit(&read_single(slab, ptr)?, max_item_bytes);
+    }
+    let mut chunks = Vec::with_capacity(ptrs.len());
+    read_chunks(slab, ptrs, |chunk| {
+        chunks.push(chunk);
+        Ok(())
+    })?;
+    as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
 }
 
 /// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.

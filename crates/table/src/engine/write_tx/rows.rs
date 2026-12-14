@@ -17,15 +17,18 @@ pub(super) struct Release {
 }
 
 impl Staging {
-    pub(in crate::engine) fn rebind_import(&self, raw: &[u8]) -> Result<Vec<u8>> {
+    pub(in crate::engine) fn rebind_import(
+        &self,
+        raw: Vec<u8>,
+        ptrs: &[contracts::slab::ExtentPtr],
+    ) -> Result<Vec<u8>> {
         if let Some(group) = self.groups.first() {
             return row::encode(group.references());
         }
-        if !row::owned(raw) {
-            return Ok(raw.to_vec());
+        if !row::owned(&raw) {
+            return Ok(raw);
         }
         // An unreplicated destination acquired ordinary local pins.
-        let ptrs = decode_slab_row_ptrs(raw)?;
         let mut value = vec![ROW_TAG_SLAB];
         if ptrs.len() > 1 {
             value[0] = ROW_TAG_SLAB_MULTI;

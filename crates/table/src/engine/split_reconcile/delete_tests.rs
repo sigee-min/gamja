@@ -244,8 +244,8 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
     plum.insert("payload".into(), AttributeValue::B(vec![73; 24 * 1024]));
     put(&source, TID, plum)?;
     let warm = source.export_range_snapshot(TID, &start, None)?;
-    let parsed = decode_split_snapshot(SplitSnapshotHeader::read(&warm)?)?;
-    let delayed = SplitReconcileWindow::validate(&parsed, 47)?;
+    let mut parsed = decode_split_snapshot(SplitSnapshotHeader::read(&warm)?)?;
+    let (delayed, _) = SplitReconcileWindow::validate(&mut parsed, 47)?;
     let ctx = WriteContext {
         table_id: TID,
         kind: WriteOpKind::SplitImport,
