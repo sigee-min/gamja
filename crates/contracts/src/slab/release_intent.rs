@@ -289,7 +289,7 @@ pub const DROP_RELEASE_TAG: &[u8] = b"drop_release/";
 /// token-bearing rows carry replicated acquisition pins.
 pub fn manifest_release_suffix(key: &[u8]) -> Option<&[u8]> {
     let meta = key
-        .strip_prefix(crate::table::TABLE_KEY_PREFIX)?
+        .strip_prefix(crate::storage::TABLE_KEY_PREFIX)?
         .get(8..)?
         .strip_prefix(b"/meta/")?;
     let suffix = meta
