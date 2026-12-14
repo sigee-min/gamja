@@ -1,5 +1,6 @@
 //! Lexer-safe SQL statement splitting, COPY direction detection, and session option helpers.
 
+use crate::sql_scan::{Marker, markers};
 use contracts::{branch::AsOfPoint, rdb::RdbSessionContext};
 use std::collections::BTreeMap;
 
@@ -13,49 +14,16 @@ pub enum CopyDirection {
 /// Split semicolon-separated SQL statements while respecting single/double quotes,
 /// dollar-quoted strings (`$$...$$` / `$tag$...$tag$`), `--` comments, and `/* ... */` comments.
 pub fn split_sql_statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
     let mut start = 0;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                i = skip_quoted(bytes, i, b'\'');
-            }
-            b'"' => {
-                i = skip_quoted(bytes, i, b'"');
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                i = skip_line_comment(bytes, i + 2);
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = skip_block_comment(bytes, i + 2);
-            }
-            b'$' => {
-                if let Some(after) = try_skip_dollar_quote(bytes, i) {
-                    i = after;
-                } else {
-                    i += 1;
-                }
-            }
-            b';' => {
-                let seg = sql[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                i += 1;
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-
-    let tail = sql[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
+    markers(sql)
+        .filter_map(|(offset, marker)| matches!(marker, Marker::Semicolon).then_some(offset))
+        .chain([sql.len()])
+        .filter_map(|end| {
+            let stmt = sql[start..end].trim();
+            start = end + 1;
+            (!stmt.is_empty()).then_some(stmt)
+        })
+        .collect()
 }
 
 /// Maximum positional `$N` placeholder ordinal allowed by the PostgreSQL wire protocol (`i16::MAX`).
@@ -67,43 +35,20 @@ pub const MAX_POSITIONAL_PARAMS: usize = i16::MAX as usize;
 /// [`MAX_POSITIONAL_PARAMS`], preventing attacker-controlled ordinals such as `$999999999`
 /// from triggering large allocations.
 pub fn count_positional_params(sql: &str) -> contracts::rdb::RdbResult<usize> {
-    let bytes = sql.as_bytes();
-    let mut max_idx = 0usize;
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => i = skip_quoted(bytes, i, b'\''),
-            b'"' => i = skip_quoted(bytes, i, b'"'),
-            b'-' if bytes.get(i + 1) == Some(&b'-') => i = skip_line_comment(bytes, i + 2),
-            b'/' if bytes.get(i + 1) == Some(&b'*') => i = skip_block_comment(bytes, i + 2),
-            b'$' => {
-                if let Some(after) = try_skip_dollar_quote(bytes, i) {
-                    i = after;
-                } else {
-                    let start = i + 1;
-                    let mut end = start;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end > start {
-                        let raw = &sql[start..end];
-                        let n = raw.parse::<usize>().map_err(|_| {
-                            contracts::rdb::RdbError::syntax(format!(
-                                "positional parameter ${raw} exceeds maximum allowed ordinal ({MAX_POSITIONAL_PARAMS})"
-                            ))
-                        })?;
-                        if n == 0 || n > MAX_POSITIONAL_PARAMS {
-                            return Err(contracts::rdb::RdbError::syntax(format!(
-                                "positional parameter ${n} out of range (1..={MAX_POSITIONAL_PARAMS})"
-                            )));
-                        }
-                        max_idx = max_idx.max(n);
-                    }
-                    i = end.max(i + 1);
-                }
+    let mut max_idx = 0;
+    for (_, marker) in markers(sql) {
+        if let Marker::Positional(raw) = marker {
+            let n = raw.parse::<usize>().map_err(|_| {
+                contracts::rdb::RdbError::syntax(format!(
+                    "positional parameter ${raw} exceeds maximum allowed ordinal ({MAX_POSITIONAL_PARAMS})"
+                ))
+            })?;
+            if n == 0 || n > MAX_POSITIONAL_PARAMS {
+                return Err(contracts::rdb::RdbError::syntax(format!(
+                    "positional parameter ${n} out of range (1..={MAX_POSITIONAL_PARAMS})"
+                )));
             }
-            _ => i += 1,
+            max_idx = max_idx.max(n);
         }
     }
     Ok(max_idx)
@@ -276,71 +221,6 @@ fn apply_session_kv(key: &str, val: &str, session: &mut RdbSessionContext) {
             session.params.insert(other.to_owned(), val.to_owned());
         }
     }
-}
-
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
-            if bytes.get(i + 1) == Some(&quote) {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    i
-}
-
-fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
-    let mut depth = 1usize;
-    while i + 1 < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    i.min(bytes.len())
-}
-
-fn try_skip_dollar_quote(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut end = start + 1;
-    while end < bytes.len() && bytes[end] != b'$' {
-        let b = bytes[end];
-        if !(b.is_ascii_alphanumeric() || b == b'_') {
-            return None;
-        }
-        end += 1;
-    }
-    if end >= bytes.len() {
-        return None;
-    }
-    // `$1` is a positional parameter, not a dollar quote (dollar quote tags cannot start with a digit).
-    if end > start + 1 && bytes[start + 1].is_ascii_digit() {
-        return None;
-    }
-    let tag = &bytes[start..=end];
-    let mut pos = end + 1;
-    while pos + tag.len() <= bytes.len() {
-        if &bytes[pos..pos + tag.len()] == tag {
-            return Some(pos + tag.len());
-        }
-        pos += 1;
-    }
-    Some(bytes.len())
 }
 
 #[cfg(test)]
