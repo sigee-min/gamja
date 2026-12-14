@@ -1148,3 +1148,34 @@ fn dlq_pressure_preserves_the_pin_and_paging_never_reads_event_data() {
     assert_eq!(store.retained_hook_bytes(), bytes);
     assert_eq!(store.hook_dlq_count(), ids.len());
 }
+
+#[test]
+fn committed_hook_admission_survives_restart_without_local_development_settings() {
+    let live = tempfile::tempdir().unwrap();
+    let cold = tempfile::tempdir().unwrap();
+    let leader = open(&live);
+    let cmd = registration("local", "http://127.0.0.1:1234/events");
+    let batch = leader.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
+    let follower = open(&cold);
+    follower.handle_replicate_batch(&batch).unwrap();
+    drop(follower);
+    leader.apply_committed_up_to(batch.last_order()).unwrap();
+    let follower =
+        ControllerStore::open(cold.path(), ReplicaGroupId([70; 16]), ReplicaId([71; 16])).unwrap();
+    assert!(!follower.allow_loopback_hooks());
+    follower.apply_committed_up_to(batch.last_order()).unwrap();
+    assert_eq!(leader.hook_registrations().1.len(), 1);
+    assert_eq!(leader.hook_registrations(), follower.hook_registrations());
+    assert!(
+        ControllerHooks::new()
+            .unwrap()
+            .sync_from_store(&follower)
+            .is_err()
+    );
+    let denied = follower.stage_leader_batch(AuthorityTerm(2), &cmd).unwrap();
+    assert!(matches!(
+        follower.apply_committed_up_to(denied.last_order()).unwrap()[0].1,
+        crate::store::ApplyOutcome::Rejected { .. }
+    ));
+    assert_eq!(leader.hook_registrations(), follower.hook_registrations());
+}

@@ -63,7 +63,7 @@ pub(super) fn apply_upsert_hook(
                 revision
             }
         };
-    hook.validate_with_loopback(ctx.allow_loopback_hooks)
+    hook.validate_with_loopback(ctx.loopback_admitted)
         .map_err(ApplyRejection::invalid)?;
     // A delete can remove the source of a patch, and rotation can make a
     // previously returned preview stale. Neither value is a replacement key.
