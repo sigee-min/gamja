@@ -23,6 +23,7 @@ pub(super) fn extract_action_key<'a>(
     action: &'a TransactWriteAction,
     schema: &TableSchema,
 ) -> Result<Cow<'a, TableKey>> {
+    action.validate_with_limit(schema.max_item_bytes())?;
     match action {
         TransactWriteAction::ConditionCheck { key, .. }
         | TransactWriteAction::Update { key, .. }

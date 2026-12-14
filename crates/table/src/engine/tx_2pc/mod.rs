@@ -30,9 +30,9 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
-    hash_transact_write_req,
+    AbortTransactReq, CommitTransactReq, MAX_PLATFORM_ITEM_BYTES, PartitionId, PrepareTransactReq,
+    PrepareTransactResp, TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
+    hash_transact_write_req_with_limit,
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
@@ -132,10 +132,17 @@ impl TableEngine {
         req: &TransactWriteReq,
         before: Option<u64>,
     ) -> Result<TransactWriteResp> {
-        req.validate()?;
+        // Bound the envelope before opening storage. Each action is checked
+        // against its own schema in the write transaction (including mixed batches).
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let binding = before
             .map(|before_ms| {
-                contracts::table::decision::guarded_identity(req, before_ms).map(|(id, digest)| {
+                contracts::table::decision::guarded_identity_with_limit(
+                    req,
+                    before_ms,
+                    MAX_PLATFORM_ITEM_BYTES,
+                )
+                .map(|(id, digest)| {
                     (
                         model::KvCommitDeadline {
                             operation: model::OperationId(u128::from_be_bytes(id.0)),
@@ -169,7 +176,11 @@ impl TableEngine {
                     )?;
                     return Ok((token, key, digest));
                 }
-                Ok((token, tx_token_key(token)?, hash_transact_write_req(req)?))
+                Ok((
+                    token,
+                    tx_token_key(token)?,
+                    hash_transact_write_req_with_limit(req, MAX_PLATFORM_ITEM_BYTES)?,
+                ))
             })
             .transpose()?;
         let primary_tid = req.items[0].table_id();
@@ -283,7 +294,7 @@ impl TableEngine {
         &self,
         req: &PrepareTransactReq,
     ) -> Result<PrepareTransactResp> {
-        req.validate()?;
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let table_id = req.action.table_id();
         if let Some(resp) = self.resolve_prepare(req)? {
             return Ok(resp);

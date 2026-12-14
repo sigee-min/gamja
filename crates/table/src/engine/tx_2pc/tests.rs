@@ -6,7 +6,7 @@ use crate::{
 use contracts::table::{
     AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, ConditionExpr, DeleteItemReq,
     Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort, TransactWriteAction, TtlSpec,
-    UpdateExpr, UpdateItemReq,
+    UpdateExpr, UpdateItemReq, hash_transact_write_req,
 };
 use std::{
     collections::BTreeMap,

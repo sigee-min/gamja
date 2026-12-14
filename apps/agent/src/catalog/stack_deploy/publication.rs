@@ -241,8 +241,14 @@ impl Publications {
         req.client_request_token = Some(token()?);
         // The close is itself a single-use publication. Its table votes
         // share the approval lane, with no external owner vote or receipt.
-        Table2pcCoordinator::publish_before(&PlatformTx(&self.0.router), &req, deadline, |_| Ok(()))
-            .map_err(storage)
+        Table2pcCoordinator::publish_before(
+            &PlatformTx(&self.0.router),
+            &req,
+            deadline,
+            contracts::table::MAX_PLATFORM_ITEM_BYTES,
+            |_| Ok(()),
+        )
+        .map_err(storage)
     }
 
     /// Replay checks current authorization and the complete immutable plan.
@@ -355,6 +361,7 @@ impl Publications {
             &PlatformTx(&self.0.router),
             &req,
             deadline,
+            contracts::table::MAX_PLATFORM_ITEM_BYTES,
             |reservation| {
                 let p = Preparation {
                     descriptor: descriptor.clone(),

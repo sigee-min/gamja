@@ -16,8 +16,8 @@ pub use phases::PrepareFailure;
 
 use contracts::table::{
     MAX_ITEM_BYTES, PartitionId, TableConflictReason, TableId, TableKey, TablePort, TableSchema,
-    TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp, hash_transact_write_req,
-    is_partition_moved_error,
+    TransactId, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+    hash_transact_write_req_with_limit, is_partition_moved_error,
 };
 use model::{Error, Result};
 
@@ -144,6 +144,7 @@ pub fn extract_transact_action_key(
     action: &TransactWriteAction,
     schema: &TableSchema,
 ) -> Result<TableKey> {
+    action.validate_with_limit(schema.max_item_bytes())?;
     match action {
         TransactWriteAction::ConditionCheck { key, .. }
         | TransactWriteAction::Update { key, .. }
@@ -189,7 +190,13 @@ impl Table2pcCoordinator {
         req.validate_with_limit(max_item_bytes)
             .map_err(|e| Tx2pcError::Validation(e.to_string()))?;
 
-        Self::execute_with_refresh(resolver, req, base_tx_for_request(req)?, None)
+        Self::execute_with_refresh(
+            resolver,
+            req,
+            base_tx_for_request(req)?,
+            max_item_bytes,
+            None,
+        )
     }
 
     /// Even a co-located guarded request uses the common reservation here.
@@ -201,8 +208,9 @@ impl Table2pcCoordinator {
         before_ms: u64,
     ) -> Result<()> {
         req.validate_with_limit(limit)?;
-        let (base, digest) = contracts::table::decision::guarded_identity(req, before_ms)?;
-        Self::execute_with_refresh(resolver, req, base, Some((digest, before_ms)))
+        let (base, digest) =
+            contracts::table::decision::guarded_identity_with_limit(req, before_ms, limit)?;
+        Self::execute_with_refresh(resolver, req, base, limit, Some((digest, before_ms)))
             .map(drop)
             .map_err(Tx2pcError::into_model_error)
     }
@@ -213,10 +221,12 @@ impl Table2pcCoordinator {
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
         before_ms: u64,
+        limit: usize,
         mut prepare: impl FnMut(&contracts::table::decision::Reservation) -> Result<()>,
     ) -> Result<()> {
-        req.validate()?;
-        let (base, digest) = contracts::table::decision::guarded_identity(req, before_ms)?;
+        req.validate_with_limit(limit)?;
+        let (base, digest) =
+            contracts::table::decision::guarded_identity_with_limit(req, before_ms, limit)?;
         let resolved = resolver
             .resolve_actions(req)
             .map_err(Tx2pcError::into_model_error)?;
@@ -240,13 +250,14 @@ impl Table2pcCoordinator {
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
         base: TransactId,
+        limit: usize,
         guarded: Option<([u8; 32], u64)>,
     ) -> std::result::Result<TransactWriteResp, Tx2pcError> {
         // Even a request without a client token has one identity across refreshes.
         let mut attempt = phases::Attempt::initial(base);
         let (mut digest, before_ms) = guarded.unzip();
         let mut execute =
-            || Self::execute_once(resolver, req, &mut attempt, &mut digest, before_ms);
+            || Self::execute_once(resolver, req, limit, &mut attempt, &mut digest, before_ms);
         match execute() {
             Err(Tx2pcError::PartitionMoved(tables)) => {
                 for tid in tables {
@@ -261,6 +272,7 @@ impl Table2pcCoordinator {
     fn execute_once(
         resolver: &dyn Tx2pcResolver,
         req: &TransactWriteReq,
+        limit: usize,
         attempt: &mut phases::Attempt,
         req_digest: &mut Option<[u8; 32]>,
         commit_before_ms: Option<u64>,
@@ -296,7 +308,7 @@ impl Table2pcCoordinator {
             None => {
                 #[cfg(test)]
                 tests::DIGEST_CALLS.set(tests::DIGEST_CALLS.get() + 1);
-                let digest = hash_transact_write_req(req).map_err(|e| {
+                let digest = hash_transact_write_req_with_limit(req, limit).map_err(|e| {
                     Tx2pcError::Validation(format!("invalid transaction payload: {e}"))
                 })?;
                 *req_digest = Some(digest);
