@@ -314,6 +314,7 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
                 | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => ha.handle(req),
                 _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
+                AutoRagRpcReq::Mutate { .. } if role == Some(PeerRole::Console) => ha.handle(req),
                 AutoRagRpcReq::UpsertPolicy(_)
                 | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
                 | AutoRagRpcReq::DeletePolicy { .. }

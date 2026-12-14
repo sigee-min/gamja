@@ -111,7 +111,7 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
         let retry = worker.replay_dlq_filtered(Some(pid), Some(&other_id), 1)?;
         assert_eq!(retry.still_failing, 1);
         assert!(matches!(
-            worker.replay_record(&retry_key, &stale, &mut ReplayDlqReport::default()),
+            worker.replay_record(&retry_key, &stale, &mut ReplayDlqReport::default(), None),
             Err(Error::Conflict(_))
         ));
         assert_eq!(admit(&worker, &policy, &other)?, other_id);
@@ -135,7 +135,7 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
             1
         );
         assert!(matches!(
-            worker.replay_record(&key, &raw, &mut ReplayDlqReport::default()),
+            worker.replay_record(&key, &raw, &mut ReplayDlqReport::default(), None),
             Err(Error::Conflict(_))
         ));
         check(&worker, pid, 2, 3)?;

@@ -195,6 +195,8 @@ impl DerivationFingerprint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoRagPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<super::PolicyBinding>,
     pub policy_id: String,
     pub source_bucket: String,
     #[serde(default)]
@@ -438,6 +440,7 @@ impl CreateAutoRagPolicyReq {
             self.vector_index_name
         };
         let policy = AutoRagPolicy {
+            binding: None,
             policy_id: self.policy_id,
             source_bucket: self.source_bucket,
             prefix_filter: self.prefix_filter,

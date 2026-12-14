@@ -66,14 +66,14 @@ impl AdminRouterState {
                 | "/console/api/admin/autorag/upsert",
             ) => {
                 let req = parse_upsert_autorag_payload(body_bytes)?;
-                to_val(self.catalogs.upsert_owned_autorag(&req, Some(principal))?)
+                to_val(autorag.upsert_policy(&req, principal, autorag.current(&req.policy_id)?)?)
             }
             (false, true, p)
                 if p.starts_with("/console/api/admin/autorag/") && p.ends_with("/delete") =>
             {
                 let policy_id =
                     parse_delete_policy_id(p, "/console/api/admin/autorag/", body_bytes)?;
-                self.catalogs.delete_owned_autorag(&policy_id)?;
+                autorag.delete_policy(autorag.get_status(&policy_id)?.policy)?;
                 Ok(serde_json::json!({
                     "deleted": true,
                     "policy_id": policy_id,
@@ -84,7 +84,10 @@ impl AdminRouterState {
             {
                 let policy_id = parse_dlq_replay_policy_id(p, "/console/api/admin/autorag/")?;
                 let body: ReplayAutoRagDlqBody = parse_optional_json(body_bytes)?;
-                to_val(autorag.replay_dlq(&policy_id, body.entry_id.as_deref())?)
+                to_val(autorag.replay_dlq(
+                    autorag.get_status(&policy_id)?.policy,
+                    body.entry_id.as_deref(),
+                )?)
             }
             _ => Err(Error::NotFound),
         }

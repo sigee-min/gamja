@@ -39,7 +39,7 @@ impl AutoRagWorker {
                 "invalid disabled bucket reservation".into(),
             ));
         }
-        self.write_policy(policy, None, true)
+        self.write_policy(policy, None, true, None)
     }
 
     /// Check whether this policy was created by disabling auto-index on an unused name.
@@ -460,10 +460,17 @@ impl AutoRagWorker {
     /// Delete a policy and its `\x82rag_stats/`, `\x82rag_idx/`, `\x82rag_doc/`, and `\x82rag_dlq/`
     /// metadata in bounded batches so large corpora release all KV keys and slab extents cleanly.
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
+        let observed = self.get_policy(policy_id)?;
+        self.delete_observed(policy_id, observed.as_ref())
+    }
+
+    pub fn delete_observed(&self, policy_id: &str, observed: Option<&AutoRagPolicy>) -> Result<()> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
-        self.engine
-            .commit_auto_rag_tx(|tx| super::publication::require_idle(tx, policy_id))?;
+        let guard = |tx: &mut crate::engine::write_tx::TableWriteTx| {
+            super::publication::require_idle(tx, policy_id)?;
+            super::worker::guard_policy(tx, policy_id, observed)
+        };
         let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
         let prefixes = [
             (idx_policy_prefix(policy_id), true),
@@ -471,39 +478,48 @@ impl AutoRagWorker {
             (dirty_policy_prefix(policy_id), false),
             (dlq_policy_prefix(policy_id), true),
         ];
-        for (prefix, has_slab) in &prefixes {
+        // Keep the tail in the same approval as the policy, owner and stats.
+        // Only spill full cleanup batches when a large manifest exceeds the
+        // existing transaction bound. Every batch compares the original policy.
+        let mut batch = Vec::new();
+        for (prefix, has_slab) in prefixes {
             loop {
-                let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
                 let snap = self.engine.store().snapshot()?;
-                scan_snapshot_prefix(&snap, prefix, None, true, |k, v| {
+                let mut more = false;
+                scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
                     if batch.len() >= batch_cap {
+                        more = true;
                         return Ok(false);
                     }
                     batch.push((k.to_vec(), has_slab.then(|| v.to_vec())));
                     Ok(true)
                 })?;
                 drop(snap);
-                if batch.is_empty() {
+                if !more {
                     break;
                 }
                 self.engine.commit_auto_rag_tx(|tx| {
-                    if prefix.starts_with(contracts::auto_rag::AUTO_RAG_DLQ_PREFIX) {
+                    guard(tx)?;
+                    let count = batch
+                        .iter()
+                        .filter(|(k, _)| k.starts_with(contracts::auto_rag::AUTO_RAG_DLQ_PREFIX))
+                        .count();
+                    if count > 0 {
                         let snap = tx.snapshot_ref().ok_or_else(|| {
                             Error::backend_message("auto-rag snapshot unavailable")
                         })?;
                         let mut stats = load_stats_snap(snap, policy_id)?;
-                        remove_dlq_entries(&mut stats, batch.len() as u64);
+                        remove_dlq_entries(&mut stats, count as u64);
                         tx.put_auto_rag_kv(&stats_key(policy_id), encode_stats_inline(&stats)?)?;
                     }
-                    for (k, raw_opt) in &batch {
-                        release_slab_blob_tx(tx, raw_opt.as_deref())?;
-                        tx.delete_auto_rag_kv(k)?;
-                    }
-                    Ok(())
+                    delete_policy_batch(tx, &batch)
                 })?;
+                batch.clear();
             }
         }
         self.engine.commit_auto_rag_tx(|tx| {
+            guard(tx)?;
+            delete_policy_batch(tx, &batch)?;
             tx.delete_auto_rag_kv(&policy_key(policy_id))?;
             tx.delete_auto_rag_kv(&stats_key(policy_id))?;
             let reservation_key = disabled_reservation_key(policy_id);
@@ -581,4 +597,15 @@ fn remove_dlq_entries(stats: &mut contracts::auto_rag::AutoRagStats, count: u64)
     if stats.dlq_count == 0 {
         stats.last_error = None;
     }
+}
+
+fn delete_policy_batch(
+    tx: &mut crate::engine::write_tx::TableWriteTx,
+    batch: &[(Vec<u8>, Option<Vec<u8>>)],
+) -> Result<()> {
+    for (key, raw) in batch {
+        release_slab_blob_tx(tx, raw.as_deref())?;
+        tx.delete_auto_rag_kv(key)?;
+    }
+    Ok(())
 }

@@ -6,7 +6,7 @@
 //! or fails closed via [`UnavailableProjectionBackend`] when no agent client is configured.
 
 use crate::shared::controller_unavailable;
-#[cfg(feature = "user")]
+#[cfg(any(test, feature = "user"))]
 use contracts::projection::ProjectionId;
 use contracts::{
     projection::{
@@ -72,7 +72,7 @@ pub(crate) fn parse_create_projection_payload(
 /// Persistence port for [`ProjectionCatalogService`].
 pub(crate) trait ProjectionBackend: Send + Sync {
     fn list_projections(&self) -> Result<Vec<ProjectionRef>>;
-    #[cfg(feature = "user")]
+    #[cfg(any(test, feature = "user"))]
     fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef>;
     fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef>;
     fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()>;
@@ -97,7 +97,7 @@ impl ProjectionBackend for RpcProjectionBackend {
         }
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(any(test, feature = "user"))]
     fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
         match self.client.call(&ProjectionRpcReq::Get(id.clone()))? {
             ProjectionRpcResp::Get(Some(p)) => Ok(p),
@@ -135,7 +135,7 @@ impl ProjectionBackend for UnavailableProjectionBackend {
         Err(controller_unavailable())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(any(test, feature = "user"))]
     fn get_projection(&self, _id: &ProjectionId) -> Result<ProjectionRef> {
         Err(controller_unavailable())
     }
@@ -162,7 +162,7 @@ impl ProjectionBackend for InMemoryProjectionBackend {
         Ok(self.projections.lock().values().cloned().collect())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(any(test, feature = "user"))]
     fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
         self.projections
             .lock()
@@ -249,7 +249,7 @@ impl ProjectionCatalogService {
             .collect())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(any(test, feature = "user"))]
     pub fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
         self.backend.get_projection(id)
     }

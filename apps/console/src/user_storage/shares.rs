@@ -1,8 +1,6 @@
 //! Console policy configuration and flat type alias over [`auth::user::remote_files::RemoteFilesStorage`].
 
 pub use auth::user::remote_files::FilesPortFactory;
-#[cfg(test)]
-pub(super) use auth::user::remote_files::SHARE_CACHE_TTL as CONTAINER_CACHE_TTL;
 
 use auth::user::remote_files::{RemoteFilesPolicy, RemoteFilesStorage};
 use contracts::containers::Directory as ContainerDirectory;

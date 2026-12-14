@@ -654,9 +654,6 @@ impl KvDurabilityPort for FaultBridge {
     }
 
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
-            return Err(std::io::Error::other("injected DLQ storage failure").into());
-        }
         self.inner.commit_kv_ops(scope_id, encoded_ops)
     }
 
@@ -674,6 +671,9 @@ impl KvDurabilityPort for FaultBridge {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<KvCommitStatus> {
+        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::other("injected DLQ storage failure").into());
+        }
         self.inner.commit_conditional_kv_ops(scope_id, encoded_ops)
     }
 }
@@ -1393,6 +1393,7 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
     let tid = TableId(9141);
     rag.ensure_table(tid, &pol)?;
     rag.upsert_policy(&pol, UpsertPrecondition::Any)?;
+    let pol = rag.get_policy(&pol.policy_id)?.ok_or(Error::NotFound)?;
 
     // Build a worker pinned to the pre-mutation epoch, then mutate the policy to zero-egress.
     let stale_epoch = rag.policy_epoch();
@@ -1467,6 +1468,7 @@ fn publication_recovery_cancels_dropped_initial_target_and_unblocks_queue() -> R
     let policy = mk_policy("pol-dropped", "docs/", "rag_dropped", None);
     rag.ensure_table(id, &policy)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+    let policy = rag.get_policy(&policy.policy_id)?.ok_or(Error::NotFound)?;
     let other = mk_policy("pol-other", "other/", "rag_other", None);
     let other_id = TableId(9118);
     rag.ensure_table(other_id, &other)?;
@@ -1532,6 +1534,7 @@ fn publication_recovery_acknowledges_committed_dlq_replay_once() -> Result<()> {
         let (rag, bridge) = publication_runtime(&tr);
         rag.ensure_table(id, &policy)?;
         rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+        let policy = rag.get_policy(pid)?.ok_or(Error::NotFound)?;
         let worker = rag.zero_egress_worker();
         worker.record_policy_failure(&policy, &publication_put(1), &Error::NotFound)?;
         assert_eq!(rag.stats(pid)?.dlq_count, 1);
@@ -1547,6 +1550,7 @@ fn publication_recovery_acknowledges_committed_dlq_replay_once() -> Result<()> {
     }
     let recovered = tr.auto_rag();
     let worker = recovered.zero_egress_worker();
+    let policy = recovered.get_policy(pid)?.ok_or(Error::NotFound)?;
     // Keep a second failure pending so a saturating decrement cannot hide
     // a duplicate acknowledgement, and verify the exact surviving key.
     let mut other = publication_put(1);
@@ -1573,5 +1577,71 @@ fn publication_recovery_acknowledges_committed_dlq_replay_once() -> Result<()> {
     assert!(recovered.list_dlq(Some(pid), 1, None)?.entries.is_empty());
     assert_eq!(recovered.stats(pid)?.dlq_count, 0);
     assert!(recovered.stats(pid)?.last_error.is_none());
+    Ok(())
+}
+
+#[test]
+fn policy_binding_rejects_stale_console_operations_on_the_authority() -> Result<()> {
+    use contracts::auto_rag::{PolicyOwner, rpc::PolicyMutation};
+    let fixture = TestFixture::open(4)?;
+    let rpc = AgentAutoRagRpc::new(fixture.table_router());
+    let policy = mk_policy("guarded", "docs/", "rag_guarded", None);
+    let call = |change| {
+        rpc.handle(AutoRagRpcReq::Mutate {
+            policy_id: policy.policy_id.clone(),
+            change,
+        })
+    };
+    let put = |principal: &str, expected| PolicyMutation::Upsert {
+        policy: Box::new(policy.clone()),
+        principal: principal.into(),
+        expected,
+    };
+    let create = |name: &str| -> Result<_> {
+        let AutoRagRpcResp::Status(Some(reply)) = call(put(name, None))? else {
+            panic!("expected status")
+        };
+        Ok(reply.policy.binding.unwrap())
+    };
+    let first = create("alice")?;
+    let AutoRagRpcResp::Status(Some(updated)) = call(put("alice", Some(first.clone())))? else {
+        panic!("expected status")
+    };
+    let next = updated.policy.binding.unwrap();
+    assert_eq!(next, first.next_revision()?);
+    assert!(
+        call(PolicyMutation::Delete {
+            expected: first.clone()
+        })
+        .is_err()
+    );
+    call(PolicyMutation::Delete { expected: next })?;
+    let current = create("bob")?;
+    assert_ne!(first.incarnation, current.incarnation);
+    assert_eq!(first.revision, current.revision);
+    assert_eq!(current.owner, PolicyOwner::User("bob".into()));
+    for change in [
+        put("alice", None),
+        put("alice", Some(first.clone())),
+        PolicyMutation::Delete {
+            expected: first.clone(),
+        },
+        PolicyMutation::Replay {
+            expected: first,
+            entry_id: None,
+            limit: 1,
+        },
+    ] {
+        assert!(matches!(call(change), Err(Error::Conflict(_))));
+        assert_eq!(
+            rpc.authority_engine()?
+                .auto_rag()
+                .status(&policy.policy_id)?
+                .policy
+                .binding
+                .as_ref(),
+            Some(&current)
+        );
+    }
     Ok(())
 }

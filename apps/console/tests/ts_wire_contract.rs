@@ -545,6 +545,7 @@ fn sample_cluster_telemetry() -> Result<ClusterTelemetrySummary> {
 
 fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplayReply)> {
     let raw_policy = AutoRagPolicy {
+        binding: None,
         policy_id: "kb-docs-sync".to_owned(),
         source_bucket: "knowledge-base".to_owned(),
         prefix_filter: "guides/".to_owned(),

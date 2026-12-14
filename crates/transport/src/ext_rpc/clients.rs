@@ -126,7 +126,19 @@ impl AutoRagClient {
                     match page {
                         AutoRagRpcResp::Policies(items) => {
                             for item in items {
-                                by_id.entry(item.policy_id.clone()).or_insert(item);
+                                match by_id.entry(item.policy_id.clone()) {
+                                    std::collections::btree_map::Entry::Vacant(slot) => {
+                                        slot.insert(item);
+                                    }
+                                    std::collections::btree_map::Entry::Occupied(slot)
+                                        if slot.get() != &item =>
+                                    {
+                                        return Err(model::Error::conflict(
+                                            "conflicting Auto-RAG policy authorities",
+                                        ));
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                         _ => return Err(unexpected_rpc_reply("Policies")),
@@ -335,7 +347,8 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
         AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
             (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))
         }
-        AutoRagRpcReq::DeletePolicy { policy_id }
+        AutoRagRpcReq::Mutate { policy_id, .. }
+        | AutoRagRpcReq::DeletePolicy { policy_id }
         | AutoRagRpcReq::ReplayDlq {
             policy_id: Some(policy_id),
             ..

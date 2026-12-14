@@ -10,14 +10,17 @@ use crate::shared::{controller_unavailable, now_ms};
 #[cfg(any(test, feature = "admin"))]
 use contracts::auto_rag::AutoRagDlqPage;
 use contracts::auto_rag::{
-    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq,
-    rpc::{AutoRagRpcReq, AutoRagRpcResp},
+    AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq, PolicyBinding,
+    rpc::{AutoRagRpcReq, AutoRagRpcResp, PolicyMutation},
     validate_policy_id,
 };
 use model::{Error, Result};
 use serde::Serialize;
 use std::sync::Arc;
 use transport::{AutoRagClient, unexpected_rpc_reply};
+
+#[cfg(feature = "user")]
+mod migration;
 
 const MAX_AUTORAG_POLICIES: usize = 1024;
 const DEFAULT_REPLAY_LIMIT: usize = 64;
@@ -52,9 +55,7 @@ pub(crate) trait AutoRagBackend: Send + Sync {
         limit: Option<usize>,
         after: Option<&str>,
     ) -> Result<AutoRagPolicyDlqPage>;
-    fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply>;
-    fn delete_policy(&self, policy_id: &str) -> Result<()>;
-    fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply>;
+    fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp>;
 }
 
 /// Typed `:7000` `/v1/autorag/*` RPC backend forwarding to `gamja-agent`.
@@ -83,7 +84,7 @@ impl AutoRagBackend for RpcAutoRagBackend {
         match self.client.call(&AutoRagRpcReq::GetStatus {
             policy_id: policy_id.to_owned(),
         })? {
-            AutoRagRpcResp::Status(Some(mut status)) => {
+            AutoRagRpcResp::Status(Some(mut status)) if status.policy.policy_id == policy_id => {
                 status.policy = status.policy.masked();
                 Ok(*status)
             }
@@ -139,48 +140,10 @@ impl AutoRagBackend for RpcAutoRagBackend {
         }
     }
 
-    fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply> {
-        policy.validate()?;
-        match self
-            .client
-            .call(&AutoRagRpcReq::UpsertPolicy(policy.clone()))?
-        {
-            AutoRagRpcResp::Unit => self.get_status(&policy.policy_id),
-            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
-        }
-    }
-
-    fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        validate_policy_id(policy_id)?;
-        match self.client.call(&AutoRagRpcReq::DeletePolicy {
-            policy_id: policy_id.to_owned(),
-        })? {
-            AutoRagRpcResp::Unit => Ok(()),
-            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
-        }
-    }
-
-    fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply> {
-        validate_policy_id(policy_id)?;
-        if let Some(eid) = entry_id {
-            validate_policy_id(eid)?;
-        }
-        let report = match self.client.call(&AutoRagRpcReq::ReplayDlq {
-            policy_id: Some(policy_id.to_owned()),
-            entry_id: entry_id.map(str::to_owned),
-            limit: DEFAULT_REPLAY_LIMIT,
-        })? {
-            AutoRagRpcResp::ReplayReport(report) => report,
-            _ => return Err(unexpected_rpc_reply("AutoRagRpcResp::ReplayReport")),
-        };
-        let status = self.get_status(policy_id)?;
-        Ok(AutoRagReplayReply {
-            policy_id: policy_id.to_owned(),
-            attempted: report.attempted,
-            recovered: report.recovered,
-            still_failing: report.still_failing,
-            replayed_ids: report.replayed_ids,
-            status,
+    fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
+        self.client.call(&AutoRagRpcReq::Mutate {
+            policy_id: policy_id.into(),
+            change,
         })
     }
 }
@@ -216,24 +179,21 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
         Err(controller_unavailable())
     }
 
-    fn upsert_policy(&self, _policy: &AutoRagPolicy) -> Result<AutoRagStatusReply> {
-        Err(controller_unavailable())
-    }
-
-    fn delete_policy(&self, _policy_id: &str) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    fn replay_dlq(&self, _policy_id: &str, _entry_id: Option<&str>) -> Result<AutoRagReplayReply> {
+    fn mutate(&self, _: &str, _: PolicyMutation) -> Result<AutoRagRpcResp> {
         Err(controller_unavailable())
     }
 }
+
+#[cfg(test)]
+mod fixture;
+#[cfg(test)]
+use fixture::mutate_fixture;
 
 /// Test-only in-memory Auto-RAG policy catalog backend.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct InMemoryAutoRagBackend {
-    records: parking_lot::Mutex<std::collections::BTreeMap<String, AutoRagStatusReply>>,
+    pub(crate) records: parking_lot::Mutex<std::collections::BTreeMap<String, AutoRagStatusReply>>,
 }
 
 #[cfg(test)]
@@ -320,88 +280,8 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
         })
     }
 
-    fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagStatusReply> {
-        let mut next = policy.clone();
-        let mut guard = self.records.lock();
-        let (stats, dlq_entries) = if let Some(prev) = guard.get(&next.policy_id) {
-            next.created_at_ms = prev.policy.created_at_ms;
-            next.preserve_secrets_from(&prev.policy);
-            (prev.stats.clone(), prev.dlq_entries.clone())
-        } else {
-            (
-                contracts::auto_rag::AutoRagStats {
-                    policy_id: next.policy_id.clone(),
-                    ..Default::default()
-                },
-                Vec::new(),
-            )
-        };
-        next.validate()?;
-        let stored = AutoRagStatusReply {
-            policy: next,
-            stats,
-            dlq_entries,
-            dlq_next_cursor: None,
-        };
-        let masked = AutoRagStatusReply {
-            policy: stored.policy.masked(),
-            stats: stored.stats.clone(),
-            dlq_entries: stored.dlq_entries.clone(),
-            dlq_next_cursor: None,
-        };
-        guard.insert(stored.policy.policy_id.clone(), stored);
-        Ok(masked)
-    }
-
-    fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        validate_policy_id(policy_id)?;
-        self.records
-            .lock()
-            .remove(policy_id)
-            .map(|_| ())
-            .ok_or(Error::NotFound)
-    }
-
-    fn replay_dlq(&self, policy_id: &str, entry_id: Option<&str>) -> Result<AutoRagReplayReply> {
-        validate_policy_id(policy_id)?;
-        let mut guard = self.records.lock();
-        let rec = guard.get_mut(policy_id).ok_or(Error::NotFound)?;
-        if let Some(eid) = entry_id {
-            validate_policy_id(eid)?;
-            if !rec.dlq_entries.iter().any(|e| e.entry_id == eid) {
-                return Err(Error::NotFound);
-            }
-        }
-        let mut replayed_ids = Vec::new();
-        rec.dlq_entries.retain(|entry| {
-            let matched = entry_id.is_none_or(|eid| entry.entry_id == eid);
-            if matched {
-                replayed_ids.push(entry.entry_id.clone());
-                false
-            } else {
-                true
-            }
-        });
-        let count = replayed_ids.len();
-        rec.stats.dlq_count = rec.dlq_entries.len() as u64;
-        rec.stats.last_sync_ms = now_ms();
-        if rec.dlq_entries.is_empty() {
-            rec.stats.last_error = None;
-        }
-        let status = AutoRagStatusReply {
-            policy: rec.policy.masked(),
-            stats: rec.stats.clone(),
-            dlq_entries: rec.dlq_entries.clone(),
-            dlq_next_cursor: None,
-        };
-        Ok(AutoRagReplayReply {
-            policy_id: policy_id.to_owned(),
-            attempted: count,
-            recovered: count,
-            still_failing: 0,
-            replayed_ids,
-            status,
-        })
+    fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
+        mutate_fixture(&mut self.records.lock(), policy_id, change)
     }
 }
 
@@ -477,30 +357,98 @@ impl AutoRagCatalogService {
         self.backend.list_policy_dlq(policy_id, limit, after)
     }
 
-    pub fn upsert_policy(&self, req: &CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
+    #[cfg(feature = "admin")]
+    pub(crate) fn current(&self, id: &str) -> Result<Option<PolicyBinding>> {
+        match self.get_status(id) {
+            Ok(status) => Ok(Some(status.policy.binding.ok_or(Error::Unauthorized)?)),
+            Err(Error::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn upsert_policy(
+        &self,
+        req: &CreateAutoRagPolicyReq,
+        principal: &str,
+        expected: Option<PolicyBinding>,
+    ) -> Result<AutoRagStatusReply> {
         let policy = req.clone().into_policy(now_ms())?;
-        let existing = self.backend.list_policies()?;
-        if !existing.iter().any(|p| p.policy_id == policy.policy_id)
-            && existing.len() >= MAX_AUTORAG_POLICIES
-        {
+        if expected.is_none() && self.backend.list_policies()?.len() >= MAX_AUTORAG_POLICIES {
             return Err(Error::ResourceExhausted(
                 "Auto-RAG policy catalog limit reached".into(),
             ));
         }
-        self.backend.upsert_policy(&policy)
+        let committed = expected
+            .as_ref()
+            .map(PolicyBinding::next_revision)
+            .transpose()?;
+        match self.backend.mutate(
+            &req.policy_id,
+            PolicyMutation::Upsert {
+                policy: Box::new(policy),
+                principal: principal.into(),
+                expected,
+            },
+        )? {
+            AutoRagRpcResp::Status(Some(status)) if status.policy.policy_id == req.policy_id => {
+                let b = status.policy.binding.as_ref().ok_or(Error::Unauthorized)?;
+                b.validate()?;
+                match committed {
+                    Some(binding) => binding.check(&status.policy)?,
+                    None if b.revision == 1
+                        && matches!(&b.owner,contracts::auto_rag::PolicyOwner::User(name) if name==principal) =>
+                        {}
+                    None => return Err(Error::Unauthorized),
+                }
+                Ok(*status)
+            }
+            _ => Err(unexpected_rpc_reply("committed Auto-RAG status")),
+        }
     }
 
-    pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
-        validate_policy_id(policy_id)?;
-        self.backend.delete_policy(policy_id)
+    pub fn delete_policy(&self, policy: AutoRagPolicy) -> Result<()> {
+        let expected = policy.binding.ok_or(Error::Unauthorized)?;
+        match self
+            .backend
+            .mutate(&policy.policy_id, PolicyMutation::Delete { expected })?
+        {
+            AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Unit")),
+        }
     }
 
     pub fn replay_dlq(
         &self,
-        policy_id: &str,
+        policy: AutoRagPolicy,
         entry_id: Option<&str>,
     ) -> Result<AutoRagReplayReply> {
-        self.backend.replay_dlq(policy_id, entry_id)
+        if let Some(id) = entry_id {
+            validate_policy_id(id)?;
+        }
+        let expected = policy.binding.ok_or(Error::Unauthorized)?;
+        match self.backend.mutate(
+            &policy.policy_id,
+            PolicyMutation::Replay {
+                expected: expected.clone(),
+                entry_id: entry_id.map(str::to_owned),
+                limit: DEFAULT_REPLAY_LIMIT,
+            },
+        )? {
+            AutoRagRpcResp::Replayed(report, status)
+                if status.policy.policy_id == policy.policy_id =>
+            {
+                expected.check(&status.policy)?;
+                Ok(AutoRagReplayReply {
+                    policy_id: policy.policy_id,
+                    attempted: report.attempted,
+                    recovered: report.recovered,
+                    still_failing: report.still_failing,
+                    replayed_ids: report.replayed_ids,
+                    status: *status,
+                })
+            }
+            _ => Err(unexpected_rpc_reply("Auto-RAG replay and committed status")),
+        }
     }
 }
 
@@ -642,7 +590,12 @@ mod tests {
         )?;
         let failing = AutoRagCatalogService::new(pool.autorag_client().ok());
         assert!(failing.list_statuses(None, None).is_err());
-        assert!(failing.delete_policy("rag-fail-1").is_err());
+        assert!(
+            failing
+                .get_status("rag-fail-1")
+                .and_then(|s| failing.delete_policy(s.policy))
+                .is_err()
+        );
 
         let create_req: CreateAutoRagPolicyReq = serde_json::from_str(
             r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"sk-secret-9988","dimensions":1536}}"#,
@@ -650,7 +603,7 @@ mod tests {
         .unwrap();
 
         let svc = AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
-        let created = svc.upsert_policy(&create_req)?;
+        let created = svc.upsert_policy(&create_req, "alice", None)?;
         assert_eq!(
             created
                 .policy
@@ -663,9 +616,9 @@ mod tests {
         let listed = svc.list_statuses(Some("bucket-a"), None)?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].policy, created.policy);
-        let replay = svc.replay_dlq("rag-1", None)?;
+        let replay = svc.replay_dlq(created.policy.clone(), None)?;
         assert_eq!(replay.attempted, 0);
-        svc.delete_policy("rag-1")?;
+        svc.delete_policy(created.policy.clone())?;
         assert!(svc.list_statuses(None, None)?.is_empty());
 
         let unavail = AutoRagCatalogService::new(None);
@@ -673,9 +626,17 @@ mod tests {
             ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
         };
         assert!(is_503(unavail.list_statuses(None, None).unwrap_err()));
-        assert!(is_503(unavail.upsert_policy(&create_req).unwrap_err()));
-        assert!(is_503(unavail.delete_policy("rag-1").unwrap_err()));
-        assert!(is_503(unavail.replay_dlq("rag-1", None).unwrap_err()));
+        assert!(is_503(
+            unavail
+                .upsert_policy(&create_req, "alice", None)
+                .unwrap_err()
+        ));
+        assert!(is_503(
+            unavail.delete_policy(created.policy.clone()).unwrap_err()
+        ));
+        assert!(is_503(
+            unavail.replay_dlq(created.policy, None).unwrap_err()
+        ));
         Ok(())
     }
 }

@@ -1,3 +1,4 @@
+mod ownership;
 use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
@@ -417,6 +418,7 @@ fn read_status_batch(
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
+            AutoRagRpcReq::Mutate { policy_id, change } => self.mutate(&policy_id, change),
             AutoRagRpcReq::ListPolicies => {
                 let authority = self.authority_engine()?;
                 let mut policies = authority.auto_rag().list_policies_masked()?;
@@ -475,28 +477,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             AutoRagRpcReq::UpsertPolicy(policy) => {
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                let precondition = if self.table_router.owns_local_ddl() {
-                    UpsertPrecondition::Any
-                } else {
-                    let is_existing = authority
-                        .auto_rag()
-                        .get_policy(&policy.policy_id)?
-                        .is_some();
-                    if !policy.enabled && is_existing {
-                        UpsertPrecondition::MustExist
-                    } else {
-                        self.validate_policy_target(&policy)?;
-                        UpsertPrecondition::Any
-                    }
-                };
-                #[cfg(test)]
-                {
-                    let hook = self.after_policy_read.lock().take();
-                    if let Some(hook) = hook {
-                        hook(self)?;
-                    }
-                }
-                authority.auto_rag().upsert_policy(&policy, precondition)?;
+                self.upsert(&authority, &policy, None)?;
                 self.refresh_matcher(&authority)?;
                 self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
@@ -510,6 +491,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
+                authority.auto_rag().require_migrated()?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
                 self.validate_policy_target(&policy)?;
@@ -523,9 +505,6 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
             AutoRagRpcReq::DeletePolicy { policy_id } => {
                 validate_free_form_policy_id(&policy_id)?;
                 let authority = self.authority_engine()?;
-                if authority.auto_rag().get_policy(&policy_id)?.is_none() {
-                    return Err(Error::NotFound);
-                }
                 authority.auto_rag().delete_policy(&policy_id)?;
                 self.refresh_matcher(&authority)?;
                 self.notify_policy_change();

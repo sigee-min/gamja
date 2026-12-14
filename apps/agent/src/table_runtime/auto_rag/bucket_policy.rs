@@ -102,6 +102,10 @@ pub(super) fn build_toggle_policy(
         None
     };
     let policy = AutoRagPolicy {
+        binding: prev
+            .and_then(|p| p.binding.as_ref())
+            .map(contracts::auto_rag::PolicyBinding::next_revision)
+            .transpose()?,
         policy_id: policy_id.to_owned(),
         source_bucket: req.bucket.clone(),
         prefix_filter: prev.map(|p| p.prefix_filter.clone()).unwrap_or_default(),

@@ -105,6 +105,8 @@ pub struct AutoRagDlqPage {
 /// Policy identity and resources used to authorize a policy-scoped DLQ page.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoRagPolicySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<super::PolicyBinding>,
     pub policy_id: String,
     pub source_bucket: String,
     pub prefix_filter: String,
@@ -114,6 +116,7 @@ pub struct AutoRagPolicySnapshot {
 impl From<&AutoRagPolicy> for AutoRagPolicySnapshot {
     fn from(policy: &AutoRagPolicy) -> Self {
         Self {
+            binding: policy.binding.clone(),
             policy_id: policy.policy_id.clone(),
             source_bucket: policy.source_bucket.clone(),
             prefix_filter: policy.prefix_filter.clone(),

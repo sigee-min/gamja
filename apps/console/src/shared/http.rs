@@ -52,7 +52,7 @@ pub(crate) fn parse_seq_limit_query(
     (since_seq, limit)
 }
 
-#[cfg(feature = "user")]
+#[cfg(any(test, feature = "user"))]
 pub(crate) fn parse_bounded_limit(
     requested: Option<usize>,
     default_limit: usize,
