@@ -603,14 +603,24 @@ type BeforeWrite = Box<dyn FnOnce() -> Result<()> + Send>;
 // port that declines conditional commits must fail closed.
 pub(super) struct FaultBridge {
     inner: Arc<crate::table_runtime::PoolDurabilityBridge>,
+    interrupt: Mutex<Option<(TableId, bool)>>,
     fail_next_commit: AtomicBool,
     pub(super) before_write: Mutex<Option<BeforeWrite>>,
 }
 
 impl FaultBridge {
+    fn interrupt_target(&self, scope: u64, committed: bool) {
+        let mut fault = self.interrupt.lock();
+        if *fault == Some((TableId(scope), committed)) {
+            *fault = None;
+            panic!("interrupted target publication");
+        }
+    }
+
     pub(super) fn new(runtime: &TableRuntime) -> Arc<Self> {
         Arc::new(Self {
             inner: Arc::clone(runtime.bridge()),
+            interrupt: Mutex::new(None),
             fail_next_commit: AtomicBool::new(false),
             before_write: Mutex::new(None),
         })
@@ -629,10 +639,13 @@ impl KvDurabilityPort for FaultBridge {
     }
 
     fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {
-        self.inner.after_commit(scope_id, generation)
+        self.inner.after_commit(scope_id, generation)?;
+        self.interrupt_target(scope_id, true);
+        Ok(())
     }
 
     fn before_write(&self, scope_id: u64) -> Result<()> {
+        self.interrupt_target(scope_id, false);
         let hook = self.before_write.lock().take();
         if let Some(hook) = hook {
             hook()?;
@@ -667,15 +680,8 @@ impl KvDurabilityPort for FaultBridge {
 
 #[test]
 fn batch_retains_head_until_dlq_commit_succeeds() -> Result<()> {
-    let (_dir, owner, tr) = open_test_runtime()?;
-    let bridge = FaultBridge::new(&tr);
-    let engine = TableEngine::with_bridge(
-        owner.raw_store(),
-        bridge.clone(),
-        Arc::clone(tr.engine().slab_port()),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
-    let rag = AutoRagRuntime::new(engine, 2);
+    let (_dir, _owner, tr) = open_test_runtime()?;
+    let (rag, bridge) = publication_runtime(&tr);
     let policy = mk_policy("pol-dlq-retry", "docs/", "rag_dlq_retry", None);
     let table_id = TableId(9115);
     rag.ensure_table(table_id, &policy)?;
@@ -1419,5 +1425,153 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
             .entries
             .is_empty()
     );
+    Ok(())
+}
+
+fn publication_runtime(tr: &TableRuntime) -> (AutoRagRuntime, Arc<FaultBridge>) {
+    let bridge = FaultBridge::new(tr);
+    let engine = TableEngine::with_bridge(
+        tr.engine().store().clone(),
+        bridge.clone(),
+        Arc::clone(tr.engine().slab_port()),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    (AutoRagRuntime::new(engine, 2), bridge)
+}
+
+fn publication_put(count: usize) -> contracts::auto_rag::AutoRagObjectEvent {
+    contracts::auto_rag::AutoRagObjectEvent {
+        event_id: "pending".into(),
+        kind: contracts::auto_rag::AutoRagEventKind::Put,
+        bucket: "kb".into(),
+        object_key: "docs/pending.md".into(),
+        etag: Some("pending".into()),
+        content_type: Some("text/plain".into()),
+        timestamp_ms: 123,
+        payload: None,
+        source_chunks: Some(
+            (0..count)
+                .map(|i| format!("chunk {i}").into_bytes())
+                .collect(),
+        ),
+    }
+}
+
+#[test]
+fn publication_recovery_cancels_dropped_initial_target_and_unblocks_queue() -> Result<()> {
+    use contracts::auto_rag::AUTO_RAG_PUBLICATION_PREFIX;
+    let fixture = TestFixture::open(4)?;
+    let id = TableId(9117);
+    let tr = fixture.table_router().engine_for_table(id)?;
+    let (rag, bridge) = publication_runtime(&tr);
+    let policy = mk_policy("pol-dropped", "docs/", "rag_dropped", None);
+    rag.ensure_table(id, &policy)?;
+    rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+    let other = mk_policy("pol-other", "other/", "rag_other", None);
+    let other_id = TableId(9118);
+    rag.ensure_table(other_id, &other)?;
+    rag.upsert_policy(&other, UpsertPrecondition::Any)?;
+    let worker = rag.zero_egress_worker();
+    let fabric = tr
+        .pool_runtime()
+        .pool()
+        .blob()
+        .fabric()
+        .expect("fixture fabric")
+        .clone();
+    let cas = fabric.cas_index();
+    assert_eq!(cas.live_bytes(), 0);
+    *bridge.interrupt.lock() = Some((id, false));
+    let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        worker.process_event_for_policy(&policy, &publication_put(256))
+    }));
+    assert!(interrupted.is_err());
+    assert!(bridge.interrupt.lock().is_none());
+    let pending = || {
+        tr.engine()
+            .store()
+            .snapshot()?
+            .scan_prefix(AUTO_RAG_PUBLICATION_PREFIX, None, 16)
+    };
+    assert!(pending()?.entries.len() >= 3);
+    assert!(cas.live_bytes() > 0);
+    // A missing dependency on a live table cannot certify cancellation.
+    *bridge.before_write.lock() = Some(Box::new(|| Err(Error::NotFound)));
+    assert!(matches!(
+        worker.recover_publications(1),
+        Err(Error::NotFound)
+    ));
+    assert!(cas.live_bytes() > 0);
+    tr.engine().delete_table(id)?;
+    let event = mk_event(
+        "other",
+        "io.gamja.storage.object.put",
+        1_700_000_010_000,
+        "other/good.md",
+    );
+    assert!(rag.enqueue_cloud_event(event, Some(b"still running".to_vec()))?);
+    assert_eq!(worker.recover_publications(1)?, 1);
+    assert_eq!(worker.recover_publications(1)?, 0);
+    assert!(pending()?.entries.is_empty());
+    assert_eq!(cas.live_bytes(), 0);
+    assert_eq!(rag.stats(&policy.policy_id)?.indexed_objects, 0);
+    assert_eq!(rag.step_once(1)?, 1);
+    assert_eq!(rag.stats(&other.policy_id)?.indexed_objects, 1);
+    assert!(!query_chunks(&tr, other_id, "kb", "other/good.md")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn publication_recovery_acknowledges_committed_dlq_replay_once() -> Result<()> {
+    let fixture = TestFixture::open(4)?;
+    let id = TableId(9119);
+    let tr = fixture.table_router().engine_for_table(id)?;
+    let policy = mk_policy("pol-replay", "docs/", "rag_replay", None);
+    let pid = &policy.policy_id;
+    {
+        let (rag, bridge) = publication_runtime(&tr);
+        rag.ensure_table(id, &policy)?;
+        rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
+        let worker = rag.zero_egress_worker();
+        worker.record_policy_failure(&policy, &publication_put(1), &Error::NotFound)?;
+        assert_eq!(rag.stats(pid)?.dlq_count, 1);
+        *bridge.interrupt.lock() = Some((id, true));
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rag.replay_dlq(Some(pid), 1)
+        }));
+        assert!(interrupted.is_err());
+        assert!(bridge.interrupt.lock().is_none());
+        assert_eq!(query_chunks(&tr, id, "kb", "docs/pending.md")?.len(), 1);
+        assert_eq!(rag.list_dlq(Some(pid), 1, None)?.entries.len(), 1);
+        assert_eq!(rag.stats(pid)?.indexed_objects, 0);
+    }
+    let recovered = tr.auto_rag();
+    let worker = recovered.zero_egress_worker();
+    // Keep a second failure pending so a saturating decrement cannot hide
+    // a duplicate acknowledgement, and verify the exact surviving key.
+    let mut other = publication_put(1);
+    other.event_id = "other".into();
+    other.object_key = "docs/other.md".into();
+    let remaining = worker
+        .record_policy_failure(&policy, &other, &Error::NotFound)?
+        .dlq_entry_id
+        .expect("second DLQ entry");
+    assert_eq!(recovered.stats(pid)?.dlq_count, 2);
+    for count in [1, 0] {
+        assert_eq!(worker.recover_publications(1)?, count);
+        let entries = recovered.list_dlq(Some(pid), 2, None)?.entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry_id, remaining);
+        let stats = recovered.stats(pid)?;
+        assert_eq!(
+            (stats.dlq_count, stats.indexed_objects, stats.failed_events),
+            (1, 1, 2)
+        );
+        assert!(stats.last_error.is_some());
+    }
+    assert_eq!(recovered.replay_dlq(Some(pid), 1)?.recovered, 1);
+    assert!(recovered.list_dlq(Some(pid), 1, None)?.entries.is_empty());
+    assert_eq!(recovered.stats(pid)?.dlq_count, 0);
+    assert!(recovered.stats(pid)?.last_error.is_none());
     Ok(())
 }

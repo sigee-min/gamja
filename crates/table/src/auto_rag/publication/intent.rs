@@ -4,12 +4,24 @@ use contracts::{auto_rag::MAX_AUTO_RAG_ID_BYTES, validation::MAX_OBJECT_KEY_BYTE
 use model::binary::{BinaryReader, BinaryWriter, Endian, seal_blake3_frame, verify_blake3_frame};
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum Completion {
+    Normal,
+    Repair,
+    // The policy and entry ID reconstruct the exact DLQ key. Bind its
+    // tagged value too, so a later retry cannot be acknowledged by mistake.
+    Replay {
+        entry_id: String,
+        expected: [u8; 32],
+    },
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) struct Intent {
     pub(crate) policy: String,
     pub(super) bucket: String,
     pub(super) key: String,
     pub(crate) generation: u64,
-    pub(super) repair: bool,
+    pub(super) completion: Completion,
     pub(super) table: TableId,
     pub(super) expected: TargetRevision,
     pub(super) next: TargetRevision,
@@ -63,7 +75,15 @@ impl Intent {
         ] {
             w.write_bytes(&bytes);
         }
-        w.write_u8(u8::from(self.repair));
+        match &self.completion {
+            Completion::Normal => w.write_u8(0),
+            Completion::Repair => w.write_u8(1),
+            Completion::Replay { entry_id, expected } => {
+                w.write_u8(2);
+                w.write_str_u16(entry_id, MAX_AUTO_RAG_ID_BYTES, "DLQ entry", Endian::Big)?;
+                w.write_bytes(expected);
+            }
+        }
         if let Some(hash) = self.index {
             w.write_bytes(&hash);
         }
@@ -92,9 +112,15 @@ impl Intent {
             prior: r.read_bytes()?,
             policy_revision: r.read_bytes()?,
             plan: r.read_bytes()?,
-            repair: match r.read_u8()? {
-                0 => false,
-                1 => true,
+            completion: match r.read_u8()? {
+                0 => Completion::Normal,
+                1 => Completion::Repair,
+                2 => Completion::Replay {
+                    entry_id: r
+                        .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "DLQ entry", Endian::Big)?
+                        .to_owned(),
+                    expected: r.read_bytes()?,
+                },
                 _ => return Err(Error::corruption("invalid publication mode")),
             },
             index: if r.is_empty() {

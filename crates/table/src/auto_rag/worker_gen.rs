@@ -5,6 +5,7 @@
 use super::{
     catchup::{dirty_generation_prefix, dirty_policy_prefix},
     indexer::{AutoRagIndexer, PolicyRevisionSuperseded},
+    publication::Completion,
     store::{
         bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
         doc_generation_prefix, doc_key, doc_policy_prefix, encode_doc_meta_inline,
@@ -88,10 +89,10 @@ impl AutoRagWorker {
                 event,
                 target_table_id,
                 generation,
-                false,
+                Completion::Normal,
             ) {
                 Ok(success) => {
-                    self.commit_success_for_generation(&success, None)?;
+                    success.intent.finish(&self.engine)?;
                     Ok(AutoRagProcessOutcome {
                         policy_id: policy.policy_id.clone(),
                         succeeded: true,
@@ -129,7 +130,7 @@ impl AutoRagWorker {
         event: &AutoRagObjectEvent,
         target_table_id: Option<TableId>,
         generation: u64,
-        repair: bool,
+        completion: Completion,
     ) -> Result<ExecutedOutcome> {
         use super::{
             IndexObjectRequest,
@@ -149,7 +150,7 @@ impl AutoRagWorker {
             bucket: &event.bucket,
             key: &event.object_key,
             admission: Admission::Worker(generation),
-            repair,
+            completion,
         };
         let seen = publication.observe()?;
         let prev = self.get_index_record_for_generation(
@@ -548,39 +549,28 @@ impl AutoRagWorker {
             tx.guard_key(&policy_key(id), None)?;
             let skey = stats_key(id);
             tx.guard_key(&skey, None)?;
-            clear_replayed_entry(tx, &mut stats, key, raw)?;
+            clear_replayed_entry(tx, &mut stats, key, blake3::hash(raw).as_bytes())?;
             stats.deleted_objects = stats.deleted_objects.saturating_add(1);
             stats.last_sync_ms = stats.last_sync_ms.max(event.timestamp_ms).max(now_ms());
             tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)
         })
     }
-
-    pub(super) fn commit_success_for_generation(
-        &self,
-        outcome: &ExecutedOutcome,
-        clear_dlq: Option<(&[u8], &[u8])>,
-    ) -> Result<()> {
-        outcome.intent.finish(&self.engine, |tx, stats| {
-            if let Some((key, expected)) = clear_dlq {
-                clear_replayed_entry(tx, stats, key, expected)?;
-            }
-
-            Ok(())
-        })
-    }
 }
 
-fn clear_replayed_entry(
+pub(super) fn clear_replayed_entry(
     tx: &mut crate::engine::write_tx::TableWriteTx,
     stats: &mut contracts::auto_rag::AutoRagStats,
     key: &[u8],
-    expected: &[u8],
+    expected: &[u8; 32],
 ) -> Result<()> {
-    if !tx.value_equals(key, expected)? {
+    let raw = tx
+        .get(key)?
+        .ok_or_else(|| Error::conflict("Auto-RAG DLQ entry missing"))?;
+    if blake3::hash(&raw).as_bytes() != expected {
         return Err(Error::conflict("Auto-RAG DLQ changed during recovery"));
     }
     tx.guard_key(key, None)?;
-    release_slab_blob_tx(tx, Some(expected))?;
+    release_slab_blob_tx(tx, Some(&raw))?;
     tx.delete_auto_rag_kv(key)?;
     remove_dlq_entries(stats, 1);
     Ok(())

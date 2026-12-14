@@ -25,7 +25,7 @@ impl AutoRagIndexer<'_> {
         object_key: &str,
         prev_record: Option<&DocChunkIndexRecord>,
     ) -> Result<u64> {
-        use crate::auto_rag::publication::{Admission, Plan, Publication};
+        use crate::auto_rag::publication::{Admission, Completion, Plan, Publication};
         let owner = self.target.publication_owner()?;
         let schema = self
             .target
@@ -38,7 +38,7 @@ impl AutoRagIndexer<'_> {
             bucket,
             key: object_key,
             admission: Admission::Standalone,
-            repair: false,
+            completion: Completion::Normal,
         };
         let seen = publication.observe()?;
         let ops = self.plan_delete(&schema, policy, bucket, object_key, prev_record)?;
@@ -53,7 +53,7 @@ impl AutoRagIndexer<'_> {
                 timestamp: model::time::now_ms(),
             },
         )?;
-        intent.finish(owner, |_, _| Ok(()))?;
+        intent.finish(owner)?;
         Ok(count)
     }
 

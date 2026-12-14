@@ -18,6 +18,7 @@ use contracts::{
     slab::release_intent::new_release_intent_op_id,
     table::{BatchWriteOp, TableId, TableSchema, codec::encode_item_into_with_limit},
 };
+pub(super) use intent::Completion;
 use intent::Intent;
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -85,7 +86,7 @@ pub(super) struct Publication<'a> {
     pub bucket: &'a str,
     pub key: &'a str,
     pub admission: Admission,
-    pub repair: bool,
+    pub completion: Completion,
 }
 
 pub(super) struct Observation {
@@ -216,7 +217,7 @@ impl Publication<'_> {
         })
     }
 
-    pub fn publish(&self, seen: Observation, plan: Plan) -> Result<ActiveIntent> {
+    pub fn publish(self, seen: Observation, plan: Plan) -> Result<ActiveIntent> {
         let mut hash = blake3::Hasher::new();
         let mut bytes = Vec::new();
         for op in &plan.ops {
@@ -239,7 +240,7 @@ impl Publication<'_> {
             bucket: self.bucket.into(),
             key: self.key.into(),
             generation: seen.generation,
-            repair: self.repair,
+            completion: self.completion,
             table: self.schema.id,
             expected: seen.expected,
             next: TargetRevision(digest(&new_release_intent_op_id()?)),
@@ -365,7 +366,7 @@ impl Intent {
         let mut revision = target.target_revision(self.table, &object)?;
         if revision == self.expected {
             let cancel = TargetRevision(digest(&new_release_intent_op_id()?));
-            target.publish_object(TargetChange {
+            match target.publish_object(TargetChange {
                 table: self.table,
                 object,
                 expected: self.expected,
@@ -373,8 +374,17 @@ impl Intent {
                 ops: Vec::new(),
                 schema: None,
                 binding: None,
-            })?;
-            revision = cancel;
+            }) {
+                Ok(()) => revision = cancel,
+                // A dropped physical table cannot accept a delayed write.
+                // Only the catalog can distinguish this from a missing dependency.
+                Err(Error::NotFound) => match target.get_table_schema_by_id(self.table) {
+                    Err(Error::NotFound) => {}
+                    Ok(_) => return Err(Error::NotFound),
+                    Err(err) => return Err(err),
+                },
+                Err(err) => return Err(err),
+            }
         }
         target.settle_publication(self.table, self.next)?;
 
@@ -424,11 +434,7 @@ impl Intent {
         })
     }
 
-    pub(super) fn finish(
-        &self,
-        owner: &TableEngine,
-        extra: impl FnOnce(&mut TableWriteTx, &mut contracts::auto_rag::AutoRagStats) -> Result<()>,
-    ) -> Result<()> {
+    pub(super) fn finish(&self, owner: &TableEngine) -> Result<()> {
         let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(&self.policy)].lock();
         let result = owner.commit_auto_rag_tx(|tx| {
             self.guard(tx, &self.encode()?)?;
@@ -469,8 +475,15 @@ impl Intent {
                 stats.deleted_objects = stats.deleted_objects.saturating_add(1);
             }
             stats.last_sync_ms = stats.last_sync_ms.max(self.timestamp);
-            extra(tx, &mut stats)?;
-            if self.repair {
+            if let Completion::Replay { entry_id, expected } = &self.completion {
+                super::worker_gen::clear_replayed_entry(
+                    tx,
+                    &mut stats,
+                    &dlq_key(&self.policy, entry_id),
+                    expected,
+                )?;
+            }
+            if self.completion == Completion::Repair {
                 tx.delete_auto_rag_kv(&super::catchup::dirty_key(
                     &self.policy,
                     self.generation,
@@ -532,7 +545,7 @@ impl AutoRagWorker {
                 continue;
             };
             if intent.resolve(&self.engine, self.table_target.as_ref())? {
-                intent.finish(&self.engine, |_, _| Ok(()))?;
+                intent.finish(&self.engine)?;
             }
             recovered += 1;
         }

@@ -91,7 +91,7 @@ impl AutoRagWorker {
                     &event,
                     Some(target_table_id),
                     generation,
-                    false,
+                    super::publication::Completion::Normal,
                 ) {
                     Ok(success) => result.committed.push(success),
                     Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
@@ -119,7 +119,7 @@ impl AutoRagWorker {
                     "Auto-RAG backfill generation changed",
                 ));
             }
-            self.commit_success_for_generation(&result, None)?;
+            result.intent.finish(&self.engine)?;
             committed += 1;
         }
         Ok(committed)

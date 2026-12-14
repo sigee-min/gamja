@@ -46,7 +46,7 @@ impl AutoRagIndexer<'_> {
         req: IndexObjectRequest<'_>,
         schema: &TableSchema,
     ) -> Result<IndexedObjectOutcome> {
-        use crate::auto_rag::publication::{Admission, Plan, Publication};
+        use crate::auto_rag::publication::{Admission, Completion, Plan, Publication};
         let owner = self.target.publication_owner()?;
         let publication = Publication {
             owner,
@@ -56,7 +56,7 @@ impl AutoRagIndexer<'_> {
             bucket: req.bucket,
             key: req.object_key,
             admission: Admission::Standalone,
-            repair: false,
+            completion: Completion::Normal,
         };
         let seen = publication.observe()?;
         let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
@@ -70,7 +70,7 @@ impl AutoRagIndexer<'_> {
                 timestamp: req.now_ms,
             },
         )?;
-        intent.finish(owner, |_, _| Ok(()))?;
+        intent.finish(owner)?;
         Ok(outcome)
     }
 

@@ -72,8 +72,8 @@ impl AutoRagWorker {
             object,
             Some(pending.table_id),
             pending.generation,
-            true,
+            super::publication::Completion::Repair,
         )?;
-        self.commit_success_for_generation(&outcome, None)
+        outcome.intent.finish(&self.engine)
     }
 }

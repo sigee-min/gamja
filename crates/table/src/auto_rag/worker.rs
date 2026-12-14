@@ -8,6 +8,7 @@ use crate::{
             AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder,
             PolicyRevisionSuperseded,
         },
+        publication::Completion,
         store::{
             bucket_creation_key, disabled_reservation_key, dlq_identity, dlq_key, dlq_prefix,
             encode_job_inline, encode_policy_inline, encode_stats_inline, job_key, list_dlq_page,
@@ -401,7 +402,7 @@ impl AutoRagWorker {
     }
 
     fn replay_record(&self, key: &[u8], raw: &[u8], report: &mut ReplayDlqReport) -> Result<()> {
-        let (policy_id, _) = dlq_identity(key)?;
+        let (policy_id, entry_id) = dlq_identity(key)?;
         report.attempted += 1;
         let Some(policy) = self.get_policy(policy_id)? else {
             report.still_failing += 1;
@@ -414,9 +415,13 @@ impl AutoRagWorker {
         }
         let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
         validate_dlq_entry_key(key, &rec.entry)?;
-        match self.execute_policy_event(&policy, &rec.event) {
+        let completion = Completion::Replay {
+            entry_id: entry_id.to_owned(),
+            expected: *blake3::hash(raw).as_bytes(),
+        };
+        match self.execute_policy_event_for_generation(&policy, &rec.event, None, 0, completion) {
             Ok(success) => {
-                self.commit_success_for_generation(&success, Some((key, raw)))?;
+                success.intent.finish(&self.engine)?;
                 report.recovered += 1;
             }
             Err(Error::NotFound)
@@ -446,9 +451,9 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
     ) -> Result<AutoRagProcessOutcome> {
-        match self.execute_policy_event(policy, event) {
+        match self.execute_policy_event_for_generation(policy, event, None, 0, Completion::Normal) {
             Ok(success) => {
-                self.commit_success_for_generation(&success, None)?;
+                success.intent.finish(&self.engine)?;
                 Ok(AutoRagProcessOutcome {
                     policy_id: policy.policy_id.clone(),
                     succeeded: true,
@@ -494,14 +499,6 @@ impl AutoRagWorker {
             dlq_entry_id: Some(entry_id),
             error: Some(dlq_rec.entry.error),
         })
-    }
-
-    fn execute_policy_event(
-        &self,
-        policy: &AutoRagPolicy,
-        event: &AutoRagObjectEvent,
-    ) -> Result<ExecutedOutcome> {
-        self.execute_policy_event_for_generation(policy, event, None, 0, false)
     }
 }
 
