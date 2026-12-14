@@ -221,9 +221,9 @@ pub(super) fn scan_typed_page(
         let dst_val = overlay_head(&dst_iter, &user_key)?;
         let classified = classify_typed_change(
             ctx,
+            scope,
             &user_key,
-            src_val,
-            dst_val,
+            (src_val, dst_val),
             &inherited,
             target_view.as_ref(),
             changes.len() < limit,
@@ -310,10 +310,10 @@ impl ExtraScanner<'_> {
 }
 
 fn classify_typed_change(
-    ctx: &mut ScanCtx<'_>,
+    ctx: &ScanCtx<'_>,
+    scope: &BranchScope,
     user_key: &[u8],
-    src_val: OverlayHead<'_>,
-    dst_val: OverlayHead<'_>,
+    (src_val, dst_val): (OverlayHead<'_>, OverlayHead<'_>),
     inherited: &View,
     target_view: Option<&View>,
     emit: bool,
@@ -338,9 +338,9 @@ fn classify_typed_change(
             None => None,
         };
         return classify_s3_change(
-            ctx,
-            dataset_id,
-            obj_key,
+            scope,
+            ctx.merge_candidates,
+            (dataset_id, obj_key),
             src_val,
             base.as_deref(),
             target.as_deref(),
@@ -367,15 +367,15 @@ fn classify_typed_change(
 }
 
 fn classify_s3_change(
-    ctx: &mut ScanCtx<'_>,
-    dataset_id: model::DatasetId,
-    obj_key: &str,
+    scope: &BranchScope,
+    merge_candidates: bool,
+    (dataset_id, obj_key): (model::DatasetId, &str),
     src_val: OverlayHead<'_>,
     base: Option<&[u8]>,
     target: Option<&[u8]>,
     main_info: Option<model::ObjectInfo>,
 ) -> Result<Option<TypedChange>> {
-    let bucket = match &ctx.source_ref.scope {
+    let bucket = match scope {
         BranchScope::Bucket(b) => b.clone(),
         _ => dataset_id.0.to_string(),
     };
@@ -432,7 +432,7 @@ fn classify_s3_change(
     let change = match diff_kind(branch_etag.as_deref(), target_etag.as_deref()) {
         Some(kind) => kind,
         None if branch_metadata != target_metadata => BranchDiffKind::Modified,
-        None if ctx.merge_candidates
+        None if merge_candidates
             && src_val.is_some()
             && (main_etag != base_etag || base.is_some()) =>
         {
@@ -481,7 +481,7 @@ fn table_decoder<'a>(ctx: &ScanCtx<'a>) -> Result<&'a dyn super::registry::Table
 }
 
 fn classify_table_change(
-    ctx: &mut ScanCtx<'_>,
+    ctx: &ScanCtx<'_>,
     user_key: &[u8],
     src_val: OverlayHead<'_>,
     dst_val: OverlayHead<'_>,
