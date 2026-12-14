@@ -68,84 +68,9 @@ pub struct TenantRecord {
     pub created_at_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UserStatus {
-    Active,
-    Suspended,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PasskeyCredential {
-    pub credential_id_b64: String,
-    pub alg: String,
-    pub pubkey_b64: String,
-    pub sign_count: u32,
-    pub rp_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserRecord {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) membership_id: Option<[u8; 16]>,
-    pub tenant: String,
-    pub user_id: String,
-    #[serde(default)]
-    pub email: String,
-    #[serde(default)]
-    pub email_verified: bool,
-    #[serde(default)]
-    pub email_verified_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pending_email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) email_challenge: Option<[u8; 16]>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub password_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub totp_sealed_b64: Option<String>,
-    #[serde(default)]
-    pub passkeys: Vec<PasskeyCredential>,
-    #[serde(default)]
-    pub principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
-    pub transitive_tag_keys: Vec<String>,
-    pub status: UserStatus,
-    #[serde(default)]
-    pub created_at_ms: u64,
-    #[serde(default)]
-    pub updated_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scim_groups: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub scim_roles: Vec<String>,
-    #[serde(default)]
-    pub revocation_gen: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupRecord {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) membership_id: Option<[u8; 16]>,
-    pub tenant: String,
-    pub group_name: String,
-    #[serde(default)]
-    pub principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
-    pub created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub external_id: Option<String>,
-    #[serde(default)]
-    pub updated_at_ms: u64,
-}
+pub use contracts::directory::{
+    GroupRow as GroupRecord, PasskeyCredential, UserRow as UserRecord, UserStatus,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupMembership {

@@ -17,7 +17,7 @@ use crate::{
 };
 use contracts::{ObjectService, files::FilesPort};
 use gateway_kit::{
-    capture_error,
+    CliSpec, GatewayRuntime, capture_error,
     http::{ClusterTlsReloader, ClusterTlsSlot},
     lifecycle::ExtraMetricsProvider,
     remaining_drain, shutdown_runtime_async, start_gateway_metrics_with_extra,
@@ -354,7 +354,7 @@ impl ConsoleRuntime {
 }
 
 /// Log the bound `:8080` / `:9090` addresses for a started console binary.
-pub(crate) fn log_listening(binary: &'static str, http: SocketAddr, metrics: Option<SocketAddr>) {
+pub fn log_listening(binary: &'static str, http: SocketAddr, metrics: Option<SocketAddr>) {
     model::log::info(
         binary,
         &format!("listening on http://{http}"),
@@ -367,4 +367,35 @@ pub(crate) fn log_listening(binary: &'static str, http: SocketAddr, metrics: Opt
             &[model::log::Field::display("metrics", &metrics)],
         );
     }
+}
+
+const RUNTIME: GatewayRuntime = GatewayRuntime::multi_thread_with_blocking(2, Some(16))
+    .with_thread_keep_alive(Duration::from_secs(10));
+
+/// Run the Console CLI with the node selected by the binary.
+pub fn launch<N, F: Future<Output = Result<()>>>(
+    binary: &'static str,
+    usage: &'static str,
+    start: impl AsyncFnOnce(ConsoleConfig) -> Result<N>,
+    shutdown: impl FnOnce(N) -> F,
+    addresses: fn(&N) -> (SocketAddr, Option<SocketAddr>),
+) -> std::process::ExitCode {
+    let spec = CliSpec::new(binary, usage).with_help_on_empty(true);
+    let serve = |config| {
+        let boot = async move || {
+            let node = start(config).await?;
+            let (http, metrics) = addresses(&node);
+            log_listening(binary, http, metrics);
+            Ok(node)
+        };
+        gateway_kit::run_async_gateway(RUNTIME, boot, shutdown)
+    };
+    gateway_kit::run_daemon(binary, |args| gateway_kit::run_cli(&spec, args, serve))
+}
+
+#[test]
+fn console_runtime_caps_blocking_pool_and_keep_alive() {
+    assert_eq!(RUNTIME.worker_threads(), 2);
+    assert_eq!(RUNTIME.max_blocking_workers(), Some(16));
+    assert_eq!(RUNTIME.thread_keep_alive(), Some(Duration::from_secs(10)));
 }

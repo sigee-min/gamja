@@ -52,6 +52,7 @@ pub(crate) enum SagaFaultPoint<'a> {
     Checked,
     RestoreCleanup,
     AnchorShard(u32),
+    AnchorCommitted,
     CreateMember(usize, &'a contracts::branch_stack::StackMember),
     CompensateDelete(usize, &'a contracts::branch_stack::StackMember),
     DeleteMember(usize, &'a contracts::branch_stack::StackMember),

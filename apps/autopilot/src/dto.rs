@@ -222,6 +222,10 @@ fn normalize_cloud_event(
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AskRequest {
+    /// Replay the exact result within the last 64 committed asks on this authority.
+    /// Scoped to the verified peer. Omit for a fresh operation on each call.
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub question: String,
     #[serde(default)]
     pub context: Option<String>,
@@ -286,7 +290,15 @@ pub struct SetModeReply {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct OutboxBlock {
+    pub reason: &'static str,
+    pub effect_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AutopilotStatusReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbox_block: Option<OutboxBlock>,
     pub configured: bool,
     pub enabled: bool,
     pub native_decision_enabled: bool,

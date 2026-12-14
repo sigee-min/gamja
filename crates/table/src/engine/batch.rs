@@ -550,7 +550,7 @@ impl TableEngine {
         }
         let r_key = keys::row_key(table_id, &key)?;
         enforce_split_range_tx(tx, table_id, &key.pk)?;
-        enforce_no_active_2pc_lock(tx, &r_key, None)?;
+        enforce_no_active_2pc_lock(tx, &r_key)?;
         self.with_table_io_class(schema, || {
             let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
             if let (None, None) = (&new_item, &old.item) {

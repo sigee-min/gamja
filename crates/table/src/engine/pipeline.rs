@@ -239,7 +239,7 @@ impl TableEngine {
         let schema = self.prepared_write_schema(tx, prepared)?;
         enforce_split_range_tx(tx, req.table_id, &key.pk)?;
         let r_key = keys::row_key(req.table_id, key)?;
-        enforce_no_active_2pc_lock(tx, &r_key, None)?;
+        enforce_no_active_2pc_lock(tx, &r_key)?;
         let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
         check_condition(cond, old.logical_item(), ConditionCheck::Put)?;
         apply_item_transition(
@@ -364,7 +364,7 @@ impl TableEngine {
         let max_item_bytes = schema.max_item_bytes();
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
-        enforce_no_active_2pc_lock(tx, &r_key, None)?;
+        enforce_no_active_2pc_lock(tx, &r_key)?;
         let old = load_row_preimage_tx(tx, &r_key, max_item_bytes)?;
         check_condition(cond, old.logical_item(), ConditionCheck::Update)?;
         let (new_item, returned) = compiled_update.apply_with_limit(
@@ -443,7 +443,7 @@ impl TableEngine {
         let schema = self.prepared_write_schema(tx, prepared)?;
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
-        enforce_no_active_2pc_lock(tx, &r_key, None)?;
+        enforce_no_active_2pc_lock(tx, &r_key)?;
         let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
         check_condition(cond, old.logical_item(), ConditionCheck::Delete)?;
         if old.item.is_some() {

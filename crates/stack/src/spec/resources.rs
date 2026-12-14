@@ -76,6 +76,29 @@ resource!(BucketSpec, "DeletionPolicy::default", {
 pub struct AutoIndexSpec {
     #[serde(default = "contracts::serde_defaults::default_true")]
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_prefixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_suffixes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_object_bytes: Option<u64>,
+}
+
+impl AutoIndexSpec {
+    pub fn request(&self, bucket: &str) -> contracts::auto_rag::PutBucketAutoIndexReq {
+        contracts::auto_rag::PutBucketAutoIndexReq {
+            bucket: bucket.to_owned(),
+            enabled: self.enabled,
+            provider_id: self.provider_id.clone(),
+            include_prefixes: self.include_prefixes.clone(),
+            include_suffixes: self.include_suffixes.clone(),
+            max_object_bytes: self.max_object_bytes,
+            target_table: None,
+            sparse_bm25: None,
+        }
+    }
 }
 
 resource!(#[serde(bound(deserialize = "S: Deserialize<'de>"))] RdbDatabaseSpec<S>, "DeletionPolicy::default", {
@@ -114,6 +137,8 @@ resource!(QueueSpec, "delete", {
     #[serde(default)]
     pub attributes: BTreeMap<String, String>,
 });
+
+pub(crate) const SECRET_ARN_SUFFIX: &str = "_SECRET_ARN";
 
 resource!(#[serde(bound(deserialize = "S: Deserialize<'de>"))] FunctionSpec<S>, "delete", {
     pub runtime: String,

@@ -3,10 +3,11 @@
 mod ask;
 mod cards;
 mod error;
+pub mod outbox;
 mod runner;
 mod tier2_review;
 
-pub use ask::{AskExecutionPlan, CompletedAskExecution, PreparedAsk};
+pub use ask::{AskExecutionPlan, AskOperation, AskReceipt, CompletedAskExecution, PreparedAsk};
 pub use error::AutopilotError;
 
 use crate::{
@@ -170,6 +171,8 @@ pub struct AutopilotEngine {
     pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
     policy_epoch: Option<u64>,
     revision: u64,
+    pub(crate) asks: std::collections::VecDeque<AskReceipt>,
+    pub(crate) outbox: Option<outbox::Event>,
     attempt: Option<crate::CommitFence>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
     pub(super) circuit_breaker: HourlyCircuitBreaker,
@@ -214,6 +217,8 @@ impl AutopilotEngine {
             durability,
             policy_epoch: None,
             revision: 0,
+            asks: Default::default(),
+            outbox: None,
             attempt: None,
             tier2_approval_mode,
             circuit_breaker: HourlyCircuitBreaker::new(hourly_cap),
@@ -338,12 +343,7 @@ impl AutopilotEngine {
         }
         let mut to_evict = self.cards.len() - max_retained;
         self.cards.retain(|card| {
-            if to_evict > 0
-                && !matches!(
-                    card.status,
-                    ApprovalCardStatus::Pending | ApprovalCardStatus::InFlight
-                )
-            {
+            if to_evict > 0 && card.is_resolved() {
                 to_evict -= 1;
                 false
             } else {
@@ -358,25 +358,66 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<PreparedTicket, AutopilotError> {
+        self.prepare_event(alert, None).await
+    }
+
+    pub async fn prepare_event(
+        &mut self,
+        alert: AlertEvent,
+        position: Option<(u64, u64)>,
+    ) -> Result<PreparedTicket, AutopilotError> {
         self.begin_mutation()?;
+        if let Some((previous, seq)) = position
+            && self.outbox_replay(previous, seq)?
+        {
+            return Err(AutopilotError::Unavailable(
+                "already committed outbox record".into(),
+            ));
+        }
+        let mut dispatch = position.and_then(|(_, seq)| {
+            Some(outbox::Dispatch {
+                store: self.durability.clone()?,
+                fence: self.attempt.clone()?,
+                event: outbox::Event {
+                    stream: "controller".into(),
+                    seq,
+                    outcome: outbox::Outcome::InFlight(Vec::new()),
+                },
+                blocked: false,
+            })
+        });
         let mut scrub_report = scrub_outbound(&alert.summary).report;
         let (_, details_report) = scrub_json_value(&alert.details);
         scrub_report.merge(&details_report);
 
         let outcome = self
             .decision
-            .process_with_coalescer(crate::decision::CoalescedDecisionContext {
-                alert: &alert,
-                coalescer: &mut self.coalescer,
-                maintenance: &self.maintenance,
-                backend: self.backend.as_ref(),
-                audit: &mut self.audit,
-                cards: &mut self.cards,
-                next_card_seq: &mut self.next_card_seq,
-            })
-            .await
-            .map_err(AutopilotError::Backend)?;
-
+            .process_event(
+                crate::decision::CoalescedDecisionContext {
+                    alert: &alert,
+                    coalescer: &mut self.coalescer,
+                    maintenance: &self.maintenance,
+                    backend: self.backend.as_ref(),
+                    audit: &mut self.audit,
+                    cards: &mut self.cards,
+                    next_card_seq: &mut self.next_card_seq,
+                },
+                dispatch.as_mut(),
+            )
+            .await;
+        if let Some(mut gate) = dispatch {
+            if gate.blocked || outcome.is_err() {
+                self.suspend_writes();
+                return Err(AutopilotError::Unavailable(
+                    "outcome_unknown: reload outbox reservation".into(),
+                ));
+            }
+            self.revision = gate.fence.revision;
+            self.attempt = Some(gate.fence);
+            gate.event.outcome = outbox::Outcome::Completed;
+            self.outbox = Some(gate.event);
+        }
+        let outcome = outcome.map_err(AutopilotError::Backend)?;
         if !matches!(outcome, CoalescedDecisionOutcome::Evaluated { .. }) {
             self.persist_engine_state()?;
         }

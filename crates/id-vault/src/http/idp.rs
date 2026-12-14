@@ -146,10 +146,16 @@ pub async fn handle_idp_route(
                     .dir
                     .create_group(&req.tenant, &req.group_name, req.principal_tags)
                 {
-                    Ok(mut g) => {
-                        g.membership_id = None;
-                        json_resp(StatusCode::OK, &g)
-                    }
+                    Ok(g) => json_resp(
+                        StatusCode::OK,
+                        &serde_json::json!({
+                            "tenant": g.tenant,
+                            "group_name": g.group_name,
+                            "principal_tags": g.principal_tags,
+                            "created_at_ms": g.created_at_ms,
+                            "updated_at_ms": g.updated_at_ms,
+                        }),
+                    ),
                     Err(e) => json_error_response(&e),
                 }
             }

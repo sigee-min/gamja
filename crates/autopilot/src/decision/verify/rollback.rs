@@ -43,11 +43,25 @@ pub(in crate::decision) async fn verify_and_maybe_rollback(
 
     let exec_ctx =
         crate::playbooks::ExecutionContext::new(ctx.actor, ctx.actor, failure_reason.as_str());
-    match ctx
-        .backend
-        .execute_rollback(action, rollback, &failure_reason, &exec_ctx)
-        .await
-    {
+    let result = match ctx.dispatch.as_deref_mut() {
+        Some(gate) => match gate.reserve(rollback.unwrap_or(action), true) {
+            Ok(()) => {
+                let result = ctx
+                    .backend
+                    .execute_rollback(action, rollback, &failure_reason, &exec_ctx)
+                    .await;
+                gate.blocked = result.is_err();
+                result
+            }
+            Err(e) => Err(e),
+        },
+        None => {
+            ctx.backend
+                .execute_rollback(action, rollback, &failure_reason, &exec_ctx)
+                .await
+        }
+    };
+    match result {
         Ok(_) => {
             let seq = ctx.append_audit(
                 ActionTier::Tier1SafeAutonomous,

@@ -20,6 +20,22 @@ fn service(node: &AgentNode, clock: &Arc<FakeClock>) -> StackBranchService {
 
 use contracts::slab::{ContentId, TracedExtentRoot};
 
+fn slow_service(node: &AgentNode, clock: &Arc<FakeClock>) -> StackBranchService {
+    let time = clock.clone();
+    service(node, clock).with_fault_hook(Arc::new(move |point| {
+        if matches!(
+            point,
+            SagaFaultPoint::AnchorCommitted
+                | SagaFaultPoint::AnchorShard(_)
+                | SagaFaultPoint::CompensateDelete(..)
+                | SagaFaultPoint::DeleteMember(..)
+        ) {
+            time.advance(4_000);
+        }
+        SagaFaultAction::Continue
+    }))
+}
+
 fn plan_extents(node: &AgentNode) -> Result<Vec<ContentId>> {
     let mut ids = Vec::new();
     for shard in node.microstore_router().shards().iter() {
@@ -157,13 +173,39 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     let id = svc.registry.existing_table_id().unwrap().unwrap();
     drop(svc);
     pair.restart(true)?;
-    let svc = service(pair.primary(), &clock);
+    let svc = slow_service(pair.primary(), &clock);
     let promoted = svc.registry.get(&ctx, name).unwrap().unwrap();
     assert_eq!(promoted.row_etag, published.row_etag);
     assert_eq!(promoted.lease_epoch, published.lease_epoch);
     assert_eq!(promoted.stack, published.stack);
     assert_eq!(promoted.shard_cuts, published.shard_cuts);
     clock.advance(STACK_SAGA_LEASE_MS + 1);
+    // Die with all anchors durable so the next owner must re-fence all
+    // four without any new anchor progress to checkpoint.
+    let interrupted =
+        service(pair.primary(), &clock).with_fault_hook(Arc::new(|point| match point {
+            SagaFaultPoint::CreateMember(0, _) => SagaFaultAction::SimulateCrash,
+            _ => SagaFaultAction::Continue,
+        }));
+    assert!(matches!(
+        interrupted.recover(promoted),
+        Err(StackBranchError::Internal(_))
+    ));
+    drop(interrupted);
+    let mut stale = svc.registry.get(&ctx, name).unwrap().unwrap();
+    assert_eq!(stale.anchored_count, 4);
+    let mut owner = stale.clone();
+    svc.registry.takeover(&mut owner, clock.now_ms()).unwrap();
+    clock.advance(8_000);
+    assert!(matches!(
+        svc.heartbeat(&mut stale),
+        Err(StackBranchError::StackBusy { .. })
+    ));
+    assert_eq!(
+        svc.registry.get(&ctx, name).unwrap().unwrap().row_etag,
+        owner.row_etag
+    );
+    clock.advance(STACK_SAGA_LEASE_MS);
     assert_eq!(svc.reconcile_once().unwrap().resumed_creating, 1);
     let ready = svc.get(&ctx, name).unwrap();
     assert_eq!(ready.state, StackState::Ready, "{ready:?}");
@@ -234,7 +276,7 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     drop(svc);
     pair.restart(true)?;
     clock.advance(STACK_SAGA_LEASE_MS + 1);
-    let svc = service(pair.primary(), &clock);
+    let svc = slow_service(pair.primary(), &clock);
     assert_eq!(svc.reconcile_once().unwrap().resumed_compensating, 1);
     let failed = svc.get(&ctx, name).unwrap();
     assert_eq!(failed.stack_id, pending.stack_id);
@@ -257,5 +299,149 @@ fn stack_publication_and_compensation_survive_promotion() -> Result<()> {
     }
     pair.failover_restart_follower()?;
     assert_clean(pair.follower(), prefixes, &ids, &stacks)?;
+    pair.shutdown()
+}
+
+use contracts::branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq};
+use pool::branch::AnchorPhase;
+
+fn fork_req(id: &str) -> Result<CreateBranchReq> {
+    Ok(CreateBranchReq {
+        branch_id: BranchId::parse(id)?,
+        parent_branch: None,
+        scope: BranchScope::Bucket("protected".into()),
+        as_of: None,
+        owner: None,
+    })
+}
+
+#[test]
+fn children_survive_member_cleanup_and_takeover() -> Result<()> {
+    let mut pair = k4::K4ReplicatedAgentPair::start("stack-child", 93)?;
+    let mut cases = Vec::new();
+    for (i, shard) in pair
+        .primary()
+        .microstore_router()
+        .shards()
+        .iter()
+        .enumerate()
+    {
+        let phase = if i % 2 == 0 {
+            AnchorPhase::Deleting
+        } else {
+            AnchorPhase::Compensating
+        };
+        let stack = format!("parent-{i}");
+        let store = shard.branch_store();
+        store.anchor_snapshot_cut(&stack, AsOfPoint::Latest, None, 1)?;
+        let parent = fork_req(&format!("stk/{stack}/s3/00"))?;
+        let id = parent.branch_id.clone();
+        let created = store.fenced_create_branch(&parent, &stack, 1)?;
+        assert_eq!(store.fenced_create_branch(&parent, &stack, 1)?, created);
+        assert!(matches!(
+            store.delete_branch(&DeleteBranchReq {
+                branch_id: id.clone()
+            }),
+            Err(Error::Conflict(_))
+        ));
+        let absent = fork_req(&format!("stk/{stack}/s3/01"))?;
+        assert!(matches!(
+            store.create_branch(&absent),
+            Err(Error::Conflict(_))
+        ));
+        let foreign = fork_req(&format!("foreign-{i}"))?;
+        store.create_branch(&foreign)?;
+        store
+            .open_view(&foreign.branch_id, None)?
+            .put(b"owned", b"foreign")?;
+        assert!(matches!(
+            store.fenced_create_branch(&foreign, &stack, 1),
+            Err(Error::Conflict(_))
+        ));
+        store.open_view(&id, None)?.put(b"owned", b"parent")?;
+        let delete = DeleteBranchReq {
+            branch_id: id.clone(),
+        };
+        let child = CreateBranchReq {
+            parent_branch: Some(id.clone()),
+            ..fork_req(&format!("child-{i}"))?
+        };
+        store.fence_snapshot_anchor(&stack, 2, phase)?;
+        store.fenced_delete_branch(
+            &DeleteBranchReq {
+                branch_id: absent.branch_id,
+            },
+            &stack,
+            2,
+            phase,
+        )?;
+        store.create_branch(&child)?;
+        let sibling = CreateBranchReq {
+            parent_branch: Some(id.clone()),
+            ..fork_req(&format!("sibling-{i}"))?
+        };
+        let start = Barrier::new(2);
+        thread::scope(|threads| -> Result<()> {
+            let cleanup = threads.spawn(|| {
+                start.wait();
+                store.fenced_delete_branch(&delete, &stack, 2, phase)
+            });
+            start.wait();
+            store.create_branch(&sibling)?;
+            assert!(matches!(cleanup.join().unwrap(), Err(Error::Conflict(_))));
+            Ok(())
+        })?;
+        shard.runtime().read_fence()?;
+        cases.push((
+            stack,
+            phase,
+            delete,
+            [child.branch_id, sibling.branch_id],
+            foreign.branch_id,
+        ));
+    }
+    assert_eq!(cases.len(), 4);
+    pair.restart(true)?;
+    for (shard, (stack, phase, delete, children, foreign)) in pair
+        .primary()
+        .microstore_router()
+        .shards()
+        .iter()
+        .zip(cases)
+    {
+        let store = shard.branch_store();
+        store.fence_snapshot_anchor(&stack, 3, phase)?;
+        let other = DeleteBranchReq { branch_id: foreign };
+        assert!(matches!(
+            store.fenced_delete_branch(&other, &stack, 3, phase),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            store.open_view(&other.branch_id, None)?.get(b"owned")?,
+            Some(b"foreign".to_vec())
+        );
+        store.delete_branch(&other)?;
+        for child in children {
+            assert!(matches!(
+                store.fenced_delete_branch(&delete, &stack, 3, phase),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(
+                store.open_view(&child, None)?.get(b"owned")?,
+                Some(b"parent".to_vec())
+            );
+            store.delete_branch(&DeleteBranchReq { branch_id: child })?;
+        }
+        store.fenced_delete_branch(&delete, &stack, 3, phase)?;
+        store.release_snapshot_anchor(&stack, 3)?;
+        shard.runtime().read_fence()?;
+    }
+    for node in [pair.primary(), pair.follower()] {
+        k4::assert_zero_residual_storage(
+            node,
+            &[BRANCH_PIN_PREFIX, BRANCH_META_PREFIX, BRANCH_OVERLAY_PREFIX],
+        )?;
+        assert_no_member_state(node)?;
+    }
     pair.shutdown()
 }

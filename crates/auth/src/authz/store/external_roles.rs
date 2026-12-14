@@ -131,7 +131,7 @@ fn visit_pages<T>(
         for item in batch.items {
             visit(item)?;
             seen += 1;
-            if seen == limit {
+            if contracts::authz::quota::reached(limit, seen) {
                 return Ok(());
             }
         }
@@ -271,6 +271,42 @@ impl CandidateCache {
         }
         Err(Error::Unauthorized)
     }
+}
+
+#[test]
+fn role_limit_counts_disabled_rows_and_resets_per_namespace() -> Result<()> {
+    for (limit, expected) in [(1, vec![]), (2, vec![1, 2]), (0, vec![1, 1, 2, 2])] {
+        let mut enabled = Vec::new();
+        for ns in [0, 1, 2] {
+            visit_pages(
+                limit,
+                |cursor| {
+                    Ok(match (ns, cursor) {
+                        (0, _) => PageResult {
+                            items: vec![],
+                            next_cursor: None,
+                        },
+                        (_, None) => PageResult {
+                            items: vec![false, true],
+                            next_cursor: Some("next".into()),
+                        },
+                        (_, Some(_)) => PageResult {
+                            items: vec![true],
+                            next_cursor: None,
+                        },
+                    })
+                },
+                |active| {
+                    if active {
+                        enabled.push(ns);
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+        assert_eq!(enabled, expected);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

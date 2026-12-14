@@ -16,6 +16,7 @@ use branch::{
 use contracts::{branch::*, rdb::RdbSessionContext};
 
 pub struct RdbBranchAdapter<'a> {
+    stack: Option<&'a str>,
     pub(super) engine: &'a RdbEngine,
     pub(super) session: &'a RdbSessionContext,
 }
@@ -46,7 +47,17 @@ fn resolve(snap: &Snapshot, point: AsOfPoint) -> Result<u64> {
 
 impl<'a> RdbBranchAdapter<'a> {
     pub fn new(engine: &'a RdbEngine, session: &'a RdbSessionContext) -> Self {
-        Self { engine, session }
+        Self {
+            engine,
+            session,
+            stack: None,
+        }
+    }
+
+    /// Bind SQL clone reservation and cleanup to the saga incarnation.
+    pub fn for_stack(mut self, stack: &'a str) -> Self {
+        self.stack = Some(stack);
+        self
     }
 
     /// The agent uses the SQL owner's routing and sequence domain, never a volume generation.
@@ -128,6 +139,9 @@ impl<'a> RdbBranchAdapter<'a> {
         let snap = store.snapshot()?;
         let key = bkeys::branch_meta_key(id);
         if let Some(meta) = snap.get_with(&key, decode_ref)? {
+            if let Some(stack) = self.stack {
+                bkeys::verify_member(&snap, stack, &meta)?;
+            }
             if meta.scope == req.scope
                 && meta.owner == req.owner
                 && meta.parent_branch == req.parent_branch
@@ -197,6 +211,12 @@ impl<'a> RdbBranchAdapter<'a> {
             KvOp::Put(&pin, &state),
             KvOp::Put(intent, &record),
         ];
+        let member_key = bkeys::member_key(&meta);
+        let identity;
+        if let Some(stack) = self.stack {
+            identity = bkeys::member_identity(stack, &meta, &[])?;
+            ops.push(KvOp::Put(&member_key, &identity));
+        }
         let edge = view::child_edge(&meta);
         if let Some(edge) = &edge {
             ops.push(KvOp::Put(edge, &[]));
@@ -228,6 +248,9 @@ impl<'a> RdbBranchAdapter<'a> {
 impl BranchPort for RdbBranchAdapter<'_> {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
+        if self.stack.is_none() {
+            bkeys::require_unmanaged(&req.branch_id)?;
+        }
         if self.session.read_only {
             return Err(Error::Unauthorized);
         }
@@ -302,7 +325,10 @@ impl BranchPort for RdbBranchAdapter<'_> {
     }
 
     fn get_branch(&self, id: &BranchId) -> Result<BranchRef> {
-        let (_, meta) = self.locate(id)?;
+        let (store, meta) = self.locate(id)?;
+        if let Some(stack) = self.stack {
+            bkeys::verify_member(&store.snapshot()?, stack, &meta)?;
+        }
         if meta.status == BranchStatus::Deleted {
             return Err(Error::NotFound);
         }
@@ -323,12 +349,18 @@ impl BranchPort for RdbBranchAdapter<'_> {
 
     fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
+        if self.stack.is_none() {
+            bkeys::require_unmanaged(&req.branch_id)?;
+        }
         if self.session.read_only {
             return Err(Error::Unauthorized);
         }
         let _schema = self.engine.schema_guard.lock();
         let id = &req.branch_id;
         let (store, mut meta) = self.locate(id)?;
+        if let Some(stack) = self.stack {
+            bkeys::verify_member(&store.snapshot()?, stack, &meta)?;
+        }
         if matches!(meta.scope, BranchScope::Namespace(_)) {
             self.upgrade_template(&store, id.as_str())?;
             meta = view::get_branch_from_snapshot(&store.snapshot()?, id)?;
@@ -430,7 +462,8 @@ impl BranchPort for RdbBranchAdapter<'_> {
         let _catalog = bkeys::lock_catalog();
         let _overlay = bkeys::lock_overlay(id);
         let edge = view::child_edge(&meta);
-        let mut ops = vec![KvOp::Delete(&key)];
+        let member_key = bkeys::member_key(&meta);
+        let mut ops = vec![KvOp::Delete(&key), KvOp::Delete(&member_key)];
         if let Some(edge) = &edge {
             ops.push(KvOp::Delete(edge));
         }

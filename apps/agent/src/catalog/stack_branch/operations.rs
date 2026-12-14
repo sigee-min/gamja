@@ -7,6 +7,7 @@ use contracts::{
         MergeBranchReq, MergePass, MergeStrategy,
     },
     branch_stack::*,
+    containers::Directory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -401,7 +402,9 @@ impl StackBranchService {
                         self.crash_at(super::SagaFaultPoint::SqlPage)
                             .map_err(model::Error::from)?;
                     }
-                    self.ensure_lease_active(row).map_err(model::Error::from)
+                    self.ensure_lease_active(row)
+                        .map(|_| ())
+                        .map_err(model::Error::from)
                 },
             )
             .map_err(internal)?;
@@ -428,7 +431,16 @@ impl StackBranchService {
             member.branch_id = op.restore_pin(i)?;
             let (req, present) = self.restore_pin_request(row, &member)?;
             if !present {
-                self.branch_router.create_branch(&req).map_err(internal)?;
+                let dataset = row.index.identities[i].dataset();
+                let _admission = dataset
+                    .map(|id| self.catalog.enter(id))
+                    .transpose()
+                    .map_err(internal)?;
+                self.healthy_shard_by_id(member.shard_id)
+                    .map_err(internal)?
+                    .branch_store()
+                    .create_restore_pin(&req, dataset, &row.stack.stack_id)
+                    .map_err(internal)?;
             }
         }
         Ok(member)
@@ -458,10 +470,17 @@ impl StackBranchService {
         {
             return Err(internal("restore pin changed"));
         }
+        if let Some(meta) = &pin {
+            self.healthy_shard_by_id(member.shard_id)
+                .map_err(internal)?
+                .branch_store()
+                .verify_restore_pin(&row.stack.stack_id, meta)
+                .map_err(internal)?;
+        }
         Ok((req, pin.is_some()))
     }
 
-    pub(super) fn delete_restore_pins(&self, row: &StackRow) -> StackBranchResult<()> {
+    pub(super) fn delete_restore_pins(&self, row: &mut StackRow) -> StackBranchResult<()> {
         let Some(raw) = &row.operation else {
             return Ok(());
         };
@@ -469,18 +488,12 @@ impl StackBranchService {
         if !op.restore {
             return Ok(());
         }
-        for (i, member) in row
-            .stack
-            .members
-            .iter()
-            .enumerate()
-            .take(row.stack.step as usize + 1)
-        {
-            if member.service == MemberService::Rdb {
+        for i in 0..row.stack.members.len().min(row.stack.step as usize + 1) {
+            if row.stack.members[i].service == MemberService::Rdb {
                 continue;
             }
-            self.ensure_lease_active(row)?;
-            let mut pin = member.clone();
+            self.heartbeat(row)?;
+            let mut pin = row.stack.members[i].clone();
             pin.branch_id = op.restore_pin(i)?;
             if !self.restore_pin_request(row, &pin)?.1 {
                 continue;
@@ -493,9 +506,16 @@ impl StackBranchService {
                     pool::branch::AnchorPhase::Deleting,
                 )?;
             } else {
-                match self.branch_router.delete_branch(&DeleteBranchReq {
-                    branch_id: pin.branch_id,
-                }) {
+                match self
+                    .healthy_shard_by_id(pin.shard_id)
+                    .map_err(internal)?
+                    .branch_store()
+                    .release_restore_pin(
+                        &DeleteBranchReq {
+                            branch_id: pin.branch_id,
+                        },
+                        &row.stack.stack_id,
+                    ) {
                     Ok(()) | Err(model::Error::NotFound) => {}
                     Err(e) => return Err(internal(e)),
                 }
@@ -569,7 +589,7 @@ impl StackBranchService {
             self.advance(&mut row, i)?;
         }
         if op.restore {
-            self.delete_restore_pins(&row)?;
+            self.delete_restore_pins(&mut row)?;
             row.operation = None;
         }
         self.ensure_lease_active(&row)?;

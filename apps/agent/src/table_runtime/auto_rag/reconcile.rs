@@ -206,7 +206,8 @@ impl AutoRagRuntime {
                             deleted_orphans = deleted_orphans.saturating_add(1);
                         }
                         Ordering::Equal => {
-                            let stale = i_etag.as_deref() != Some(b_obj.etag.as_str());
+                            let stale = worker.has_source()
+                                || i_etag.as_deref() != Some(b_obj.etag.as_str());
                             let Some(obj) = bucket_buf.pop_front() else {
                                 continue;
                             };
@@ -253,42 +254,27 @@ fn reconcile_put_object(
     table_id: contracts::table::TableId,
     generation: u64,
 ) -> Result<()> {
-    let ts = now_ms();
-    let payload = match reader.read_object(
-        &policy.source_bucket,
-        &obj.key,
-        None,
-        policy.max_object_bytes,
-    ) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) | Err(Error::NotFound) => return Ok(()),
-        Err(err) => {
-            let evt = AutoRagObjectEvent {
-                event_id: super::runtime::synthetic_event_id()?,
-                kind: AutoRagEventKind::Put,
-                bucket: policy.source_bucket.clone(),
-                object_key: obj.key.clone(),
-                etag: Some(obj.etag.clone()),
-                content_type: obj.content_type.clone(),
-                timestamp_ms: ts,
-                payload: None,
-                source_chunks: None,
-            };
-            let _ = worker.record_policy_failure(policy, &evt, &err);
-            return Ok(());
-        }
-    };
-    let evt = AutoRagObjectEvent {
+    let mut evt = AutoRagObjectEvent {
         event_id: super::runtime::synthetic_event_id()?,
         kind: AutoRagEventKind::Put,
         bucket: policy.source_bucket.clone(),
         object_key: obj.key.clone(),
         etag: Some(obj.etag.clone()),
         content_type: obj.content_type.clone(),
-        timestamp_ms: ts,
-        payload: Some(payload),
+        timestamp_ms: now_ms(),
+        payload: None,
         source_chunks: None,
     };
+    if !worker.has_source() {
+        match reader.read_object(&evt.bucket, &evt.object_key, None, policy.max_object_bytes) {
+            Ok(Some(bytes)) => evt.payload = Some(bytes),
+            Ok(None) | Err(Error::NotFound) => return Ok(()),
+            Err(err) => {
+                worker.record_policy_failure(policy, &evt, &err)?;
+                return Ok(());
+            }
+        }
+    }
     let _ = worker.process_event_for_generation(policy, &evt, Some(table_id), generation, true)?;
     Ok(())
 }

@@ -3,11 +3,10 @@
 
 use crate::engine::{
     codec::{
-        ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, decode_raw_or_slab, decode_slab_row_ptrs, row_is_expired,
+        ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, cold_manifest::visit_nested, decode_slab_row_ptrs,
+        row_is_expired,
     },
-    hybrid::codec::ColdSparseManifest,
     store_io::scan_snapshot_prefix,
-    vector_tiering::ColdVectorManifest,
 };
 use crate::keys::{ColdManifestKind, is_row_key};
 use branch::keys as bkeys;
@@ -143,36 +142,14 @@ fn emit_table_value_extents(
         }
         return Ok(());
     }
-    emit_tagged_slab_ptrs(raw, sink)?;
-
-    // Only cold manifests own nested extents. Ordinary spills are opaque leaves.
     let Some(kind) = ColdManifestKind::from_key(user_key) else {
-        return Ok(());
+        return emit_tagged_slab_ptrs(raw, sink);
     };
-    let manifest = decode_raw_or_slab(slab, raw)?;
-    match kind {
-        ColdManifestKind::Dense => emit_cold_vector_manifest(&manifest, sink),
-        ColdManifestKind::Sparse => emit_cold_sparse_manifest(&manifest, sink),
-    }
-}
-
-fn emit_cold_vector_manifest(bytes: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()> {
-    let manifest = ColdVectorManifest::decode(bytes)?;
-    for entry in manifest.lists.values() {
-        emit_table_ptr(sink, entry.posting_ptr)?;
-        for &raw_ptr in &entry.raw_ptrs {
-            emit_table_ptr(sink, raw_ptr)?;
-        }
-    }
-    Ok(())
-}
-
-fn emit_cold_sparse_manifest(bytes: &[u8], sink: &mut dyn ExtentRootSink) -> Result<()> {
-    let manifest = ColdSparseManifest::decode(bytes)?;
-    for &ptr in manifest.buckets.values().flatten() {
+    let source = decode_slab_row_ptrs(raw)?;
+    for &ptr in &source {
         emit_table_ptr(sink, ptr)?;
     }
-    Ok(())
+    visit_nested(kind, raw, &source, slab, |ptr| emit_table_ptr(sink, ptr))
 }
 
 fn emit_table_ptr(sink: &mut dyn ExtentRootSink, ptr: ExtentPtr) -> Result<()> {
@@ -185,7 +162,10 @@ fn emit_table_ptr(sink: &mut dyn ExtentRootSink, ptr: ExtentPtr) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{TableEngine, codec::SLAB_SPILL_THRESHOLD_BYTES};
+    use crate::engine::{
+        TableEngine, codec::SLAB_SPILL_THRESHOLD_BYTES, hybrid::codec::ColdSparseManifest,
+        vector_tiering::ColdVectorManifest,
+    };
     use crate::{
         keys,
         test_support::{
@@ -344,6 +324,82 @@ mod tests {
         slab.release(&outer[1])?;
         slab.release(&child)?;
         assert_eq!(slab.live_refs(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_manifest_preserves_owner_until_promoted_retry() -> Result<()> {
+        let mut cluster = K4TableCluster::new("missing-manifest")?;
+        let tid = TableId(84);
+        let key = keys::sparse_cold_meta_key(tid, 1)?;
+        let mut fixtures = Vec::new();
+        for (s, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&crate::test_support::simple_schema(
+                tid, "manifest", "id", false,
+            ))?;
+            let children = vec![
+                cluster.slab.put(&[s as u8, 1])?,
+                cluster.slab.put(&[s as u8, 2])?,
+            ];
+            let manifest = ColdSparseManifest {
+                manifest_epoch: 1,
+                buckets: BTreeMap::from([(1, vec![children[0]]), (2, vec![children[1]])]),
+            }
+            .encode()?;
+            let outer = cluster.slab.put(&manifest)?;
+            let raw = spill(&[outer])?;
+            let bridge = ReplicatedTableKvBridge::primary(
+                cluster.primary_stores[s].clone(),
+                cluster.follower_stores[s].clone(),
+            );
+            bridge.before_write(tid.0)?;
+            assert!(bridge.commit_kv_ops(
+                tid.0,
+                &encode_tkv1_ops([KvBatchOp::Put(&key, &raw)].into_iter(), 0)?
+            )?);
+            fixtures.push(RootFixture {
+                entries: vec![(key.clone(), raw)],
+                roots: std::iter::once(outer).chain(children).collect(),
+            });
+        }
+        for promote in [false, true] {
+            if promote {
+                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+                cluster.restart();
+            }
+            for (s, fixture) in fixtures.iter().enumerate() {
+                let p = &cluster.primary_stores[s];
+                let f = &cluster.follower_stores[s];
+                let missing = Arc::new(CountingSlab::default());
+                let bad = TableEngine::with_bridge(
+                    p.clone(),
+                    ReplicatedTableKvBridge::primary(p.clone(), f.clone()),
+                    missing.clone(),
+                    cluster.primary_engines[s].branch_frame_format.clone(),
+                );
+                assert!(matches!(
+                    visit_table_snapshot_extents(
+                        &p.snapshot()?,
+                        missing.as_ref(),
+                        &mut |_: TracedExtentRoot| Ok(())
+                    ),
+                    Err(model::Error::NotFound)
+                ));
+                missing.reads.lock().clear();
+                assert!(matches!(bad.delete_table(tid), Err(model::Error::NotFound)));
+                assert!(missing.reads.lock().contains(&fixture.roots[0]));
+                for store in [p, f] {
+                    fixture.check(store, cluster.slab.as_ref())?;
+                }
+                if promote {
+                    cluster.primary_engines[s].delete_table(tid)?;
+                }
+            }
+        }
+        cluster.restart();
+        for stores in [&cluster.primary_stores, &cluster.follower_stores] {
+            assert_zero_residual_storage(stores, &[tid], &cluster.slab)?;
+        }
         Ok(())
     }
 

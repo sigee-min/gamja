@@ -71,14 +71,7 @@ pub use server::admin::ConsoleAdminNode;
 #[cfg(feature = "user")]
 pub use server::user::ConsoleUserNode;
 
-/// Log the bound `:8080` / `:9090` addresses for a started console binary.
-pub fn log_listening(
-    binary: &'static str,
-    http: std::net::SocketAddr,
-    metrics: Option<std::net::SocketAddr>,
-) {
-    server::log_listening(binary, http, metrics);
-}
+pub use server::{launch, log_listening};
 
 /// Public Admin Console HTTP wire DTOs and standalone proxies exposed for contract parity tests.
 #[cfg(feature = "admin")]

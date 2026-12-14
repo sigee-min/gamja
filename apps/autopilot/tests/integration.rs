@@ -1181,16 +1181,26 @@ POST /v1/autopilot/mode | 200 | {"mode":"manual_only"} | {"tier2_approval_mode":
 "#).await;
     n2.shutdown().await?;
 
-    st.reset_active();
     let n3 = start_ctrl_node(&ctrl_origin, &st, or_ai("sk-or-3", 2)).await?;
     run_cases(&st.console_http, n3.http_addr(), r#"
-GET /v1/autopilot/status | 200 | - | {"tier2_approval_mode":"manual_only"}
+GET /v1/autopilot/status | 200 | - | {"tier2_approval_mode":"manual_only","circuit_breaker":{"count":3,"limit":2,"tripped":true}}
 POST /v1/autopilot/mode | 200 | {"mode":"auto_approve"} | {"tier2_approval_mode":"auto_approve"}
+GET /v1/autopilot/status | 200 | - | {"circuit_breaker":{"count":3,"remaining":0,"tripped":true}}
+"#).await;
+    n3.shutdown().await?;
+    ctrl_srv.shutdown()?;
+
+    // Restart and mode changes retain all three reservations. Exercise the
+    // two-approval boundary against an independently persisted empty window.
+    let (origin, _, _, ctrl_srv, st) = start_mock_controller(false);
+    let fresh = start_ctrl_node(&origin, &st, or_ai("sk-or-3", 2)).await?;
+    run_cases(&st.console_http, fresh.http_addr(), r#"
+GET /v1/autopilot/status | 200 | - | {"circuit_breaker":{"count":0,"remaining":2,"tripped":false}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-01","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb1"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-02","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb2"} | {"prescription":{"status":"approved"}}
 POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_degraded","severity":"critical","summary":"cb3"} | {"circuit_breaker":{"tripped":true},"blocked_cards":[{"ai_review":{"fallback_reason":"circuit_breaker_tripped:2/2"}}]}
 "#).await;
-    n3.shutdown().await?;
+    fresh.shutdown().await?;
     ctrl_srv.shutdown()?;
 
     // The first decision promoted node-02. Start the RPC cases with both targets as followers.
@@ -1682,6 +1692,7 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     let ask_task = tokio::spawn(async move {
         ask_svc
             .ask(AskRequest {
+                request_id: None,
                 question: "Why are node-01 and node-02 degraded?".to_owned(),
                 context: Some("cluster healthy except node-01".to_owned()),
             })

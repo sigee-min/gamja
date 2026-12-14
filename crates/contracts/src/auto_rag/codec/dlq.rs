@@ -25,12 +25,25 @@ pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = &Magic::AutoRagDlqEntry.as_8();
 pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = &Magic::AutoRagDlqRecord.as_8();
 const RECORD_LABEL: &str = "auto_rag dlq record";
 
+/// Only an explicitly offline producer can replay a payload without an authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DlqSource {
+    Unbound,
+    Offline,
+    Catalog {
+        dataset: model::DatasetId,
+        revision: u64,
+    },
+}
+
 /// Combined dead-letter queue record persisted under `\x82rag_dlq/`, pairing the
 /// operator-visible [`AutoRagDlqEntry`] with the replayable [`AutoRagObjectEvent`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutoRagDlqRecord {
     pub entry: AutoRagDlqEntry,
     pub event: AutoRagObjectEvent,
+    /// Catalog dataset and last observed source revision. Legacy records lack this proof.
+    pub source: DlqSource,
 }
 
 impl AutoRagDlqRecord {
@@ -51,7 +64,11 @@ impl AutoRagDlqRecord {
             model::text::truncate_utf8_in_place(etag, MAX_ETAG_BYTES);
         }
         entry.error = super::bound_dlq_error(&entry.error);
-        Ok(Self { entry, event })
+        Ok(Self {
+            entry,
+            event,
+            source: DlqSource::Unbound,
+        })
     }
 }
 
@@ -292,7 +309,17 @@ pub fn encode_dlq_record_with_prefix(record: &AutoRagDlqRecord, prefix: &[u8]) -
         512usize.saturating_add(payload_hint),
         |w| {
             write_dlq_entry_body(w, &record.entry)?;
-            write_object_event_body(w, &record.event)
+            write_object_event_body(w, &record.event)?;
+            match record.source {
+                DlqSource::Unbound => {}
+                DlqSource::Offline => w.write_u8(1),
+                DlqSource::Catalog { dataset, revision } => {
+                    w.write_u8(2);
+                    w.write_u64_be(dataset.0);
+                    w.write_u64_be(revision);
+                }
+            }
+            Ok(())
         },
     )
 }
@@ -327,6 +354,22 @@ pub fn decode_dlq_record(bytes: &[u8]) -> Result<AutoRagDlqRecord> {
     let mut r = open_dlq_record(bytes)?;
     let entry = read_dlq_entry_body(&mut r)?;
     let event = read_object_event_body(&mut r)?;
+    let source = if r.is_empty() {
+        DlqSource::Unbound
+    } else {
+        match r.read_u8()? {
+            1 => DlqSource::Offline,
+            2 => DlqSource::Catalog {
+                dataset: model::DatasetId(r.read_u64_be()?),
+                revision: r.read_u64_be()?,
+            },
+            _ => return Err(Error::corruption("invalid Auto-RAG DLQ source")),
+        }
+    };
     r.finish()?;
-    Ok(AutoRagDlqRecord { entry, event })
+    Ok(AutoRagDlqRecord {
+        entry,
+        event,
+        source,
+    })
 }

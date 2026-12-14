@@ -275,6 +275,14 @@ impl AutoRagRuntime {
     }
 
     fn attach_target_to_worker(&self, worker: AutoRagWorker) -> AutoRagWorker {
+        let worker = match self
+            .reader
+            .load_full()
+            .and_then(|reader| Arc::clone(reader.as_ref()).authority())
+        {
+            Some(source) => worker.with_source(source),
+            None => worker,
+        };
         match self.table_target.load_full() {
             Some(target) => worker.with_table_target(Arc::clone(target.as_ref())),
             None => worker,
@@ -363,9 +371,10 @@ impl AutoRagRuntime {
                     None => Arc::new(table::auto_rag::NoopEmbedder),
                 }
             };
-        Ok(self.attach_target_to_worker(
+        self.attach_target_to_worker(
             AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc),
-        ))
+        )
+        .bind_bucket(&policy.source_bucket)
     }
 
     pub(super) fn worker_for_policy_event(

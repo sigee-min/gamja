@@ -34,6 +34,7 @@ pub enum SpecErrorKind {
     InputTooLarge,
     InvalidName,
     InvalidTable,
+    InvalidAutoIndex,
     InvalidPolicy,
     InvalidSecretRef,
     UnresolvedReference,
@@ -285,8 +286,18 @@ impl Validator<'_> {
                 self.reference(Some(&policy_path), "/buckets", name, &policy_path);
                 self.policy(policy, &policy_path, &policy_path);
             }
-            if bucket.auto_index.is_some() {
+            if let Some(index) = &bucket.auto_index {
                 let index_path = self.resource(&path, "autoIndex");
+                if let Err(err) = index
+                    .request(bucket.name.as_deref().unwrap_or(name))
+                    .validate()
+                {
+                    self.error(
+                        &index_path,
+                        SpecErrorKind::InvalidAutoIndex,
+                        err.to_string(),
+                    );
+                }
                 self.reference(Some(&index_path), "/buckets", name, &index_path);
             }
         }
@@ -355,7 +366,21 @@ impl Validator<'_> {
                 simple_name(v, 64)
             });
             if let Some(role) = &function.role {
-                self.reference(Some(&path), "/iam/roles", role, &pointer(&path, "role"));
+                let field = pointer(&path, "role");
+                if role.starts_with("arn:") {
+                    if contracts::authz::arn::canonical_role_key(role)
+                        .and_then(|(_, name)| validate_role_name(&name))
+                        .is_err()
+                    {
+                        self.error(
+                            &field,
+                            SpecErrorKind::InvalidName,
+                            "invalid execution role ARN",
+                        );
+                    }
+                } else {
+                    self.reference(Some(&path), "/iam/roles", role, &field);
+                }
             }
             self.function_secrets(function, &path);
         }
@@ -418,11 +443,15 @@ impl Validator<'_> {
     fn function_secrets(&mut self, function: &FunctionSpec, path: &str) {
         for (key, value) in &function.env {
             let env_path = pointer(&pointer(path, "env"), key);
-            if function.secrets.contains_key(key) {
+            if function.secrets.contains_key(key)
+                || key
+                    .strip_suffix(super::SECRET_ARN_SUFFIX)
+                    .is_some_and(|name| function.secrets.contains_key(name))
+            {
                 self.error(
                     &env_path,
                     SpecErrorKind::EnvSecretConflict,
-                    "env and secrets must have disjoint keys",
+                    "env keys must not collide with secrets or their generated ARN variables",
                 );
             }
             if SECRET_KEY.is_match(key) || SECRET_VALUE.is_match(value) {
@@ -450,6 +479,15 @@ impl Validator<'_> {
             self.name(name, role.name.as_deref(), &path, |v| {
                 validate_role_name(v).is_ok()
             });
+            if let Trust::KubernetesServiceAccount { namespace, name } = &role.trust
+                && (!dns_label(namespace) || name.len() > 253 || !name.split('.').all(dns_label))
+            {
+                self.error(
+                    &pointer(&path, "trust"),
+                    SpecErrorKind::InvalidName,
+                    "invalid Kubernetes service account",
+                );
+            }
             if let Trust::Document(policy) = &role.trust {
                 self.policy(
                     policy,
@@ -537,6 +575,15 @@ fn trigger_source_identity<'a>(
             expression: expression.as_str(),
         },
     }
+}
+
+fn dns_label(label: &str) -> bool {
+    (1..=63).contains(&label.len())
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn simple_name(name: &str, max: usize) -> bool {

@@ -1,4 +1,6 @@
-//! Email identity shared by SCIM and the IdP directory.
+//! Shared storage contract for SCIM and the IdP directory.
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 
 use model::{Error, Result};
 
@@ -118,4 +120,158 @@ impl DirectoryEmail<'_> {
         *self.challenge = None;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserStatus {
+    Active,
+    Suspended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCredential {
+    pub credential_id_b64: String,
+    pub alg: String,
+    pub pubkey_b64: String,
+    pub sign_count: u32,
+    pub rp_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRow<S = UserStatus> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_id: Option<[u8; 16]>,
+    pub tenant: String,
+    pub user_id: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub email_verified: bool,
+    #[serde(default)]
+    pub email_verified_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_challenge: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_sealed_b64: Option<String>,
+    #[serde(default)]
+    pub passkeys: Vec<PasskeyCredential>,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub transitive_tag_keys: Vec<String>,
+    pub status: S,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scim_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scim_roles: Vec<String>,
+    #[serde(default)]
+    pub revocation_gen: u64,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub membership_id: Option<[u8; 16]>,
+    pub tenant: String,
+    pub group_name: String,
+    #[serde(default)]
+    pub principal_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scim_members: Vec<GroupMember>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupMember {
+    pub value: String,
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+impl<S> UserRow<S> {
+    pub fn directory_email(&mut self) -> DirectoryEmail<'_> {
+        DirectoryEmail {
+            address: &mut self.email,
+            verified: &mut self.email_verified,
+            verified_at_ms: &mut self.email_verified_at_ms,
+            pending: &mut self.pending_email,
+            challenge: &mut self.email_challenge,
+        }
+    }
+}
+
+pub fn primary_key(kind: &str, tenant: &str, id: &str) -> String {
+    format!("{kind}#{tenant}#{id}")
+}
+
+pub fn index_key(tenant: &str, value: &str) -> String {
+    format!("{tenant}#{value}")
+}
+
+pub fn lookup_external(value: &str) -> String {
+    format!("SCIM_LOOKUP#EXT#{value}")
+}
+pub fn lookup_name(value: &str) -> String {
+    format!("SCIM_LOOKUP#UNAME#{value}")
+}
+pub fn lookup_email(value: &str) -> String {
+    format!("SCIM_LOOKUP#EMAIL#{value}")
+}
+
+/// Canonical `SCIM_LOOKUP#*` partition keys for a `_gamja.idp.directory` user row.
+///
+/// Shared by both `crates/auth` (`IdpDirectoryStore`) and `crates/id-vault` (`DirectoryService`)
+/// so every writer maintains the exact same strongly consistent base-table lookup index.
+pub fn scim_lookup_pks_for(
+    tenant: &str,
+    user_id: &str,
+    external_id: Option<&str>,
+    user_name: Option<&str>,
+    email: &str,
+) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    if tenant != "root" {
+        return keys;
+    }
+    if let Some(ext) = external_id.filter(|s| !s.is_empty()) {
+        keys.insert(lookup_external(ext));
+    }
+    let effective_user_name = user_name
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!email.is_empty()).then_some(email))
+        .unwrap_or(user_id);
+    if !effective_user_name.is_empty() {
+        keys.insert(lookup_name(effective_user_name));
+    }
+    if !email.is_empty() {
+        keys.insert(lookup_email(email));
+    }
+    keys
 }

@@ -3320,6 +3320,60 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
 }
 
 #[test]
+fn registry_writes_guard_revision_epoch_and_reused_name() {
+    let fx = K4Fixture::open_new(1_700_000_200_000);
+    let ctx = alice_ctx();
+    fx.create_bucket("scope-photos");
+    let name = "registry-reuse";
+    let old = fx.stack.create(&ctx, scoped_req(name)).unwrap();
+    fx.stack.delete(&ctx, name).unwrap();
+    assert!(
+        crash_service(&fx, |p| matches!(p, SagaFaultPoint::Claimed))
+            .create(&ctx, scoped_req(name))
+            .is_err()
+    );
+    let reg = &fx.stack.registry;
+    let mut row = reg.get(&ctx, name).unwrap().unwrap();
+    assert_ne!(row.stack.stack_id, old.stack_id);
+    fx.stack.capture_latest_cut(&mut row).unwrap();
+    row.cuts_published = true;
+    let mut revision = row.clone();
+    revision.row_etag += 1;
+    let mut incarnation = row.clone();
+    incarnation.stack.stack_id = old.stack_id;
+    let mut epoch = row.clone();
+    epoch.lease_epoch += 1;
+    for mut rejected in [revision, incarnation, epoch] {
+        assert!(matches!(
+            reg.publish_cuts(&rejected),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+        assert!(matches!(
+            reg.cas_update(&rejected, rejected.row_etag),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+        assert!(matches!(
+            reg.cas_delete(&rejected),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+        assert!(matches!(
+            reg.takeover(&mut rejected, fx.clock.now_ms()),
+            Err(StackBranchError::StackBusy { .. })
+        ));
+        let intact = reg.get(&ctx, name).unwrap().unwrap();
+        assert_eq!(intact.row_etag, row.row_etag);
+        assert!(!intact.cuts_published);
+    }
+    row.row_etag = reg.publish_cuts(&row).unwrap();
+    row.row_etag = reg.cas_update(&row, row.row_etag).unwrap();
+    reg.takeover(&mut row, fx.clock.now_ms()).unwrap();
+    fx.clock.advance(STACK_SAGA_LEASE_MS);
+    assert_eq!(fx.stack.reconcile_once().unwrap().resumed_creating, 1);
+    fx.stack.delete(&ctx, name).unwrap();
+    assert!(reg.get(&ctx, name).unwrap().is_none());
+}
+
+#[test]
 fn delete_between_checkpoint_and_plan_reads_skips_only_stale_incarnations() {
     use contracts::table::{DeleteItemReq, platform_specs::StackPlanPart};
     let fx = K4Fixture::open_new(1_700_000_100_000);

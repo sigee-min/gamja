@@ -9,12 +9,14 @@ pub mod tx_cdc;
 use crate::engine::write_tx::TableWriteTx;
 use bytes::Bytes;
 use contracts::slab::acquisition::row;
+#[cfg(test)]
+use contracts::table::AttributeValue;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{
-        AttributeValue, Item, MAX_ITEM_BYTES,
-        codec::{decode_attribute_chunks_with_limit, frame_cap_for_item_limit},
-        decode_attribute_value_with_limit, encode_item_into_with_limit,
+        Item, MAX_ITEM_BYTES,
+        codec::{decode_item_chunks_with_limit, decode_item_with_limit, frame_cap_for_item_limit},
+        encode_item_into_with_limit,
     },
 };
 pub(crate) use meta::{ImportProgress, SplitImport};
@@ -133,16 +135,7 @@ pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
 
 /// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
 pub fn decode_item_bytes_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<Item> {
-    as_item(decode_attribute_value_with_limit(bytes, max_item_bytes)?)
-}
-
-fn as_item(value: AttributeValue) -> Result<Item> {
-    match value {
-        AttributeValue::M(map) => Ok(map),
-        _ => Err(Error::corruption(
-            "expected map attribute for encoded table item",
-        )),
-    }
+    decode_item_with_limit(bytes, max_item_bytes)
 }
 
 /// Decodes a `ROW_TAG_SLAB` or `ROW_TAG_SLAB_MULTI` value into its [`ExtentPtr`] list.
@@ -480,7 +473,7 @@ pub(super) fn decode_slab_item(
         chunks.push(chunk);
         Ok(())
     })?;
-    as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
+    decode_item_chunks_with_limit(&chunks, max_item_bytes)
 }
 
 /// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.

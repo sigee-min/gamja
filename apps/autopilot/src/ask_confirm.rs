@@ -528,6 +528,7 @@ mod tests {
                 let result = if conversational {
                     svc.ask_with_actor(
                         crate::AskRequest {
+                            request_id: None,
                             question: format!("confirm {id}"),
                             context: None,
                         },

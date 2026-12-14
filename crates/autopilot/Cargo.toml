@@ -17,5 +17,13 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
 url.workspace = true
 
+[dev-dependencies]
+allocation-counter.workspace = true
+gamja-agent = { path = "../../apps/agent" }
+pki = { path = "../pki" }
+tempfile.workspace = true
+toml.workspace = true
+volume = { path = "../volume", features = ["test-fast-sync"] }
+
 [lints]
 workspace = true

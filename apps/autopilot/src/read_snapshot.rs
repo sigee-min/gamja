@@ -16,7 +16,6 @@ pub const MAX_STATUS_AUDIT_ENTRIES: usize = 64;
 pub(crate) struct AutopilotReadSnapshot {
     status: AutopilotStatusReply,
     circuit_breaker: HourlyCircuitBreaker,
-    audit_head_seq: Option<u64>,
 }
 
 impl AutopilotReadSnapshot {
@@ -35,12 +34,20 @@ impl AutopilotReadSnapshot {
         let audit = engine.audit_log();
         let audit_summary = audit.summary();
         let audit_entries: Arc<[AuditEntry]> = audit.recent_tail(MAX_STATUS_AUDIT_ENTRIES).into();
-        let audit_head_seq = audit_summary.head_seq;
         let audit_head_hash = audit_summary.head_hash.clone();
         let chain_valid = audit_summary.verified;
         let circuit_breaker = engine.circuit_breaker().clone();
 
         let status = AutopilotStatusReply {
+            outbox_block: engine.outbox_event().and_then(|event| {
+                let autopilot::engine::outbox::Outcome::InFlight(effects) = &event.outcome else {
+                    return None;
+                };
+                Some(crate::dto::OutboxBlock {
+                    reason: "outcome_unknown: authoritative receipts required",
+                    effect_ids: effects.iter().map(|effect| effect.id.clone()).collect(),
+                })
+            }),
             configured: true,
             enabled: true,
             native_decision_enabled: true,
@@ -70,7 +77,6 @@ impl AutopilotReadSnapshot {
         Self {
             status,
             circuit_breaker,
-            audit_head_seq,
         }
     }
 
@@ -93,10 +99,6 @@ impl AutopilotReadSnapshot {
 
     pub(crate) fn chain_valid(&self) -> bool {
         self.status.chain_valid
-    }
-
-    pub(crate) fn audit_head_seq(&self) -> Option<u64> {
-        self.audit_head_seq
     }
 }
 

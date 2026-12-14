@@ -14,9 +14,12 @@ use std::sync::{
 const TABLE: TableId = TableId(61);
 const BLOCKED: TransactId = TransactId([1; 16]);
 
+type LookupHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
 #[derive(Default)]
 struct Authority {
     records: TestDecisions,
+    on_lookup: parking_lot::Mutex<Option<LookupHook>>,
     offline: AtomicBool,
     lose_ack: AtomicBool,
 }
@@ -27,6 +30,12 @@ impl DecisionPort for Authority {
             && self.offline.load(Ordering::SeqCst)
         {
             return Err(Error::outcome_unknown("injected authority outage"));
+        }
+        if matches!(req, DecisionRequest::Lookup(_)) {
+            let hook = self.on_lookup.lock().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
         }
         let reply = self.records.decision(req)?;
         if matches!(req, DecisionRequest::Ack { .. }) && self.lose_ack.swap(false, Ordering::SeqCst)
@@ -205,6 +214,10 @@ fn blocked_writes_and_gc_survive_outage_promotion_and_lost_ack() -> Result<()> {
         assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 1);
         engine.delete_table(TABLE)?;
     }
+    check_clean(&mut cluster)
+}
+
+fn check_clean(cluster: &mut K4TableCluster) -> Result<()> {
     cluster.restart();
     for stores in [&cluster.primary_stores, &cluster.follower_stores] {
         for store in stores {
@@ -234,6 +247,192 @@ fn blocked_writes_and_gc_survive_outage_promotion_and_lost_ack() -> Result<()> {
 }
 
 #[test]
+fn direct_commit_checks_the_lock_and_can_drain_a_legacy_prepare() -> Result<()> {
+    let (_dir, store, engine) = crate::test_support::temp_engine("direct-prepare.img")?;
+    let clock = Arc::new(AtomicU64::new(1_000));
+    let authority = Arc::new(Authority::default());
+    let engine = attach(&engine, &authority, &clock)?;
+    let schema = simple_schema(TABLE, "direct", "pk", false);
+    engine.create_table(&schema)?;
+    let partition_id = PartitionId(1);
+    let req = request(4, partition_id);
+    authority.records.reserve(req.tx_id, TABLE, partition_id);
+    engine.prepare_transact_item(&req)?;
+    assert_eq!(
+        TableConflict::of(&engine.delete_table(TABLE).unwrap_err()),
+        Some(TableConflict::ItemLocked)
+    );
+    let lock_key = PreparedTxRecord::global_lock_key(&keys::row_key(TABLE, &tkey("4", None))?)?;
+    let mut lock = store
+        .snapshot()?
+        .get_with(&lock_key, RowLock::decode)?
+        .unwrap();
+    let id = engine.get_table_schema(TABLE)?.incarnation_fingerprint();
+    assert_eq!(lock.incarnation, Some(id));
+    let mut replace = |incarnation| {
+        lock.incarnation = incarnation;
+        engine.execute_write_tx(
+            TABLE,
+            &WriteContext {
+                table_id: TABLE,
+                kind: WriteOpKind::PrepareTransact,
+            },
+            |tx| tx.put(&lock_key, &lock.encode()?),
+        )
+    };
+    replace(Some(id ^ 1))?;
+    authority.records.finish(req.tx_id, Outcome::Commit);
+    let commit = CommitTransactReq {
+        decision_id: req.decision_id,
+        tx_id: req.tx_id,
+        table_id: TABLE,
+        partition_id,
+    };
+    assert_eq!(
+        TableConflict::of(&engine.commit_transact(&commit).unwrap_err()),
+        Some(TableConflict::PreparedItemChanged)
+    );
+    assert!(store.snapshot()?.get(&lock_key)?.is_some());
+    replace(None)?;
+    engine.commit_transact(&commit)?;
+    assert_eq!(get(&engine, TABLE, tkey("4", None), true)?, Some(row("4")));
+    engine.delete_table(TABLE)?;
+    engine.create_table(&schema)?;
+    let generation = store.generation()?;
+    engine.commit_transact(&commit)?;
+    assert_eq!(store.generation()?, generation);
+    assert!(get(&engine, TABLE, tkey("4", None), true)?.is_none());
+    engine.delete_table(TABLE)?;
+    clock.store(u64::MAX, Ordering::SeqCst);
+    assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 1);
+    Ok(())
+}
+
+#[test]
+fn drop_and_recreate_fence_prepare_and_terminal_replay() -> Result<()> {
+    let mut cluster = K4TableCluster::new("incarnation")?;
+    let clock = Arc::new(AtomicU64::new(1000));
+    let mut authorities = Vec::new();
+    let schema = simple_schema(TABLE, "locks", "pk", false);
+    for (i, engine) in cluster.primary_engines.iter().enumerate() {
+        let authority = Arc::new(Authority::default());
+        let engine = attach(engine, &authority, &clock)?;
+        engine.create_table(&schema)?;
+        let pid = PartitionId(i as u64 + 1);
+        // Deterministically let DDL win between admission and the write lock.
+        let racing = request(3, pid);
+        authority.records.reserve(racing.tx_id, TABLE, pid);
+        let ddl = engine.clone();
+        let replacement = schema.clone();
+        *authority.on_lookup.lock() = Some(Box::new(move || {
+            ddl.delete_table(TABLE)?;
+            ddl.create_table(&replacement)?;
+            Ok(())
+        }));
+        let error = engine.prepare_transact_item(&racing).unwrap_err();
+        assert_eq!(
+            TableConflict::of(&error),
+            Some(TableConflict::PreparedItemChanged)
+        );
+        authority.records.finish(racing.tx_id, Outcome::Abort);
+        let old = request(4, pid);
+        authority.records.reserve(old.tx_id, TABLE, pid);
+        engine.prepare_transact_item(&old)?;
+        assert_eq!(
+            TableConflict::of(&engine.delete_table(TABLE).unwrap_err()),
+            Some(TableConflict::ItemLocked)
+        );
+        authorities.push(authority);
+    }
+    for phase in 0..2 {
+        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+        cluster.restart();
+        for (i, (engine, authority)) in cluster.primary_engines.iter().zip(&authorities).enumerate()
+        {
+            clock.store(1000, Ordering::SeqCst);
+            let engine = attach(engine, authority, &clock)?;
+            let pid = PartitionId(i as u64 + 1);
+            let old = request(4, pid);
+            let deliver = |req: &PrepareTransactReq, commit: bool| {
+                if commit {
+                    engine.commit_transact(&CommitTransactReq {
+                        decision_id: req.decision_id,
+                        tx_id: req.tx_id,
+                        partition_id: pid,
+                        table_id: TABLE,
+                    })
+                } else {
+                    engine.abort_transact(&AbortTransactReq {
+                        decision_id: req.decision_id,
+                        tx_id: req.tx_id,
+                        partition_id: pid,
+                        table_id: TABLE,
+                    })
+                }
+            };
+            let commit = i % 2 == 0;
+            let mut new = request(5, pid);
+            new.action = old.action.clone();
+            if phase == 0 {
+                let id = engine.get_table_schema(TABLE)?.incarnation_fingerprint();
+                assert_eq!(
+                    TableConflict::of(&engine.delete_table(TABLE).unwrap_err()),
+                    Some(TableConflict::ItemLocked)
+                );
+                authority.records.finish(
+                    old.tx_id,
+                    if commit {
+                        Outcome::Commit
+                    } else {
+                        Outcome::Abort
+                    },
+                );
+                deliver(&old, commit)?;
+                assert_eq!(
+                    get(&engine, TABLE, tkey("4", None), true)?.is_some(),
+                    commit
+                );
+                engine.delete_table(TABLE)?;
+                engine.create_table(&schema)?;
+                let replacement = engine.get_table_schema(TABLE)?.incarnation_fingerprint();
+                assert_ne!(id, replacement);
+                let marker = engine
+                    .store
+                    .snapshot()?
+                    .get(&tx_done_key(old.tx_id, pid)?)?
+                    .unwrap();
+                assert_eq!(
+                    gc::replay(&marker, TABLE, old.decision_id, Some(id))?.0,
+                    commit
+                );
+                assert!(gc::replay(&marker, TABLE, old.decision_id, Some(replacement)).is_err());
+                authority.records.reserve(new.tx_id, TABLE, pid);
+                engine.prepare_transact_item(&new)?;
+            }
+            let generation = engine.store.generation()?;
+            assert!(engine.prepare_transact_item(&old).is_err());
+            deliver(&old, commit)?;
+            assert!(deliver(&old, !commit).is_err());
+            assert_eq!(engine.store.generation()?, generation);
+            assert!(get(&engine, TABLE, tkey("4", None), true)?.is_none());
+            assert_eq!(
+                TableConflict::of(&put(&engine, TABLE, row("4")).unwrap_err()),
+                Some(TableConflict::ItemLocked)
+            );
+            if phase == 1 {
+                authority.records.finish(new.tx_id, Outcome::Commit);
+                deliver(&new, true)?;
+                assert_eq!(get(&engine, TABLE, tkey("4", None), true)?, Some(row("4")));
+                engine.delete_table(TABLE)?;
+                clock.store(u64::MAX, Ordering::SeqCst);
+                assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 2);
+            }
+        }
+    }
+    check_clean(&mut cluster)
+}
+
+#[test]
 fn row_lock_is_a_sealed_bounded_header() {
     let lock = RowLock {
         participant: Participant {
@@ -243,6 +442,7 @@ fn row_lock_is_a_sealed_bounded_header() {
         },
         decision: DecisionId::table(BLOCKED),
         expiry: 1234,
+        incarnation: Some(78),
     };
     model::binary::assert_sealed_codec_contract(
         &lock,
@@ -250,4 +450,54 @@ fn row_lock_is_a_sealed_bounded_header() {
         RowLock::encode,
         RowLock::decode,
     );
+}
+
+#[test]
+fn compact_terminal_evidence_preserves_scope_authority_and_incarnation() -> Result<()> {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId};
+    let (_dir, store, engine) = crate::test_support::temp_engine("decision-owner")?;
+    let local = DecisionId::table(BLOCKED);
+    let routed = DecisionId {
+        authority: Some(DecisionAuthority {
+            group: ReplicaGroupId([7; 16]),
+            term: AuthorityTerm(2),
+        }),
+        ..local
+    };
+    let ids = [local, DecisionId::publication(BLOCKED), routed];
+    for (i, id) in ids.into_iter().enumerate() {
+        let p = Participant {
+            table: TABLE,
+            partition: PartitionId(i as u64 + 1),
+            action: BLOCKED,
+        };
+        let ctx = WriteContext {
+            table_id: TABLE,
+            kind: WriteOpKind::CommitTransact,
+        };
+        engine.execute_write_tx(TABLE, &ctx, |tx| {
+            write_done_marker_tx(tx, id, p, 42, true, 100)
+        })?;
+        let snap = store.snapshot()?;
+        let marker = snap.get(&tx_done_key(p.action, p.partition)?)?.unwrap();
+        let owner = snap
+            .get(&gc::gc_done_key(
+                100 + TX_DONE_TTL_MS,
+                p.action,
+                p.partition,
+            )?)?
+            .unwrap();
+        if id == local {
+            // The lock gains eight bytes. Together these values must still
+            // fit the original nine-byte marker and 80-byte expiry evidence.
+            assert_eq!(marker.len() + owner.len() + 8, 9 + 80);
+        }
+        assert_eq!(gc::terminal_result(&snap, id, p)?, Some(true));
+        assert!(gc::replay(&marker, TABLE, id, Some(43)).is_err());
+        for other in ids.into_iter().filter(|other| *other != id) {
+            assert!(gc::terminal_result(&snap, other, p).is_err());
+            assert!(gc::replay(&marker, TABLE, other, Some(42)).is_err());
+        }
+    }
+    Ok(())
 }

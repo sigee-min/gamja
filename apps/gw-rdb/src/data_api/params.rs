@@ -1,6 +1,7 @@
 //! Named `:param` -> positional `$N` SQL rewriter for AWS RDS Data API.
 
 use super::{error::DataApiError, types::SqlParameter};
+use crate::sql_scan::{Marker, markers};
 use contracts::rdb::RdbValue;
 use std::collections::HashMap;
 
@@ -9,76 +10,23 @@ use std::collections::HashMap;
 ///
 /// Returns `(rewritten_sql, ordered_param_names)`.
 pub fn rewrite_named_sql(sql: &str) -> (String, Vec<String>) {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut ordered_names: Vec<String> = Vec::new();
-    let mut i = 0;
-
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' => {
-                let end = skip_quoted(bytes, i, b'\'');
-                out.push_str(&sql[i..end]);
-                i = end;
-            }
-            b'"' => {
-                let end = skip_quoted(bytes, i, b'"');
-                out.push_str(&sql[i..end]);
-                i = end;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                let end = skip_line_comment(bytes, i + 2);
-                out.push_str(&sql[i..end]);
-                i = end;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let end = skip_block_comment(bytes, i + 2);
-                out.push_str(&sql[i..end]);
-                i = end;
-            }
-            b':' => {
-                // Skip PostgreSQL `::type` casts and `:=` assignments.
-                if bytes.get(i + 1) == Some(&b':') || bytes.get(i + 1) == Some(&b'=') {
-                    out.push_str(&sql[i..i + 2]);
-                    i += 2;
-                    continue;
-                }
-                let start = i + 1;
-                if start < bytes.len()
-                    && (bytes[start].is_ascii_alphabetic() || bytes[start] == b'_')
-                {
-                    let mut end = start + 1;
-                    while end < bytes.len()
-                        && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                    {
-                        end += 1;
-                    }
-                    let name = &sql[start..end];
-                    let idx = if let Some(&existing) = name_to_idx.get(name) {
-                        existing
-                    } else {
-                        let next_idx = ordered_names.len() + 1;
-                        name_to_idx.insert(name.to_owned(), next_idx);
-                        ordered_names.push(name.to_owned());
-                        next_idx
-                    };
-                    out.push('$');
-                    out.push_str(&idx.to_string());
-                    i = end;
-                } else {
-                    out.push(':');
-                    i += 1;
-                }
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap_or('\0');
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+    let mut out = String::with_capacity(sql.len());
+    let mut name_to_idx = HashMap::new();
+    let mut ordered_names = Vec::new();
+    let mut copied = 0;
+    for (offset, marker) in markers(sql) {
+        if let Marker::Named(name) = marker {
+            let idx = name_to_idx.entry(name).or_insert_with(|| {
+                ordered_names.push(name.to_owned());
+                ordered_names.len()
+            });
+            out.push_str(&sql[copied..offset]);
+            out.push('$');
+            out.push_str(&idx.to_string());
+            copied = offset + 1 + name.len();
         }
     }
-
+    out.push_str(&sql[copied..]);
     (out, ordered_names)
 }
 
@@ -105,42 +53,4 @@ pub fn bind_parameters(
         out.push(param.value.to_rdb(param.type_hint.as_deref())?);
     }
     Ok(out)
-}
-
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
-    let mut i = start + 1;
-    while i < bytes.len() {
-        if bytes[i] == quote {
-            if bytes.get(i + 1) == Some(&quote) {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() && bytes[i] != b'\n' {
-        i += 1;
-    }
-    i
-}
-
-fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
-    let mut depth = 1usize;
-    while i + 1 < bytes.len() && depth > 0 {
-        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            depth += 1;
-            i += 2;
-        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-            depth -= 1;
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    i.min(bytes.len())
 }

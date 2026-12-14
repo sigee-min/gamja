@@ -338,16 +338,22 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "autopilot"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "blake3",
  "contracts",
+ "gamja-agent",
  "getrandom 0.4.4",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
+ "toml",
  "transport",
  "url",
+ "volume",
 ]
 
 [[package]]
@@ -1520,9 +1526,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der",
  "digest 0.11.3",
@@ -5949,6 +5955,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "toml",
 ]

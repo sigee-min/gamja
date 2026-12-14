@@ -12,6 +12,11 @@ pub const DEFAULT_MAX_ROLES_PER_NAMESPACE: u64 = 4_096;
 /// Default and maximum cursor-paginated list page size.
 pub const MAX_AUTHZ_LIST_PAGE_SIZE: usize = 1_000;
 
+/// Zero leaves entity counts unlimited, including during paged discovery.
+pub const fn reached(limit: u64, count: u64) -> bool {
+    limit != 0 && count >= limit
+}
+
 /// Configurable storage quotas for cluster/tenant authz entities.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

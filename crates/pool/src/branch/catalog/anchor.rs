@@ -145,7 +145,8 @@ impl BranchStore {
                 HistoryPinKind::PitSaga,
                 &[],
                 None,
-            );
+                None,
+            )?;
         }
         commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
         Ok(Some(updated))
@@ -215,6 +216,7 @@ impl BranchStore {
 
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if let Some(existing) = snap.get_with(&meta_key, decode_ref)? {
+            keys::verify_member(&snap, stack_id, &existing)?;
             drop(snap);
             if existing.status == BranchStatus::Active
                 && existing.scope == req.scope
@@ -264,7 +266,8 @@ impl BranchStore {
             HistoryPinKind::Branch,
             dataset.as_slice(),
             dataset.is_none().then(|| encoded_state.clone()),
-        );
+            Some((stack_id, &branch_ref)),
+        )?;
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
@@ -358,20 +361,23 @@ impl BranchStore {
             }
             AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => unreachable!(),
         }
-        if crate::backup::is_branch_worm_locked(&snap, req.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
         let meta_key = keys::branch_meta_key(&req.branch_id);
         let Some((branch_ref, stored)) =
             snap.get_with(&meta_key, branch::codec::decode_ref_with_format)?
         else {
             return Ok(());
         };
+        keys::verify_member(&snap, stack_id, &branch_ref)?;
         if branch::view::has_live_child(&snap, &req.branch_id)? {
             return Err(Error::conflict("branch has children"));
         }
         drop(snap);
 
+        crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            req.branch_id.as_str(),
+        )?;
         if branch_ref.status != BranchStatus::Deleted {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;

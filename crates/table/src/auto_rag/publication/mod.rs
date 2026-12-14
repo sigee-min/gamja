@@ -3,6 +3,7 @@
 //! Recovery can therefore finish either decision without replaying the embedder.
 pub(crate) mod intent;
 pub(crate) mod pins;
+pub(super) mod source;
 mod target;
 use super::{
     AutoRagTableTarget, AutoRagWorker, PolicyRevisionSuperseded, object_partition_key,
@@ -68,7 +69,7 @@ fn pending_prefix() -> Vec<u8> {
 fn digest(raw: &[u8]) -> [u8; 32] {
     *blake3::hash(raw).as_bytes()
 }
-fn object_id(bucket: &str, key: &str) -> [u8; 32] {
+pub(super) fn object_id(bucket: &str, key: &str) -> [u8; 32] {
     digest(object_partition_key(bucket, key).as_bytes())
 }
 
@@ -92,6 +93,7 @@ pub(super) struct Publication<'a> {
 pub(super) struct Observation {
     generation: u64,
     binding: Option<target::Binding>,
+    pub(super) source: Option<(source::Stamp, Arc<dyn source::SourceAuthority>)>,
     expected: TargetRevision,
     prior: [u8; 32],
     policy: Option<Vec<u8>>,
@@ -208,6 +210,7 @@ impl Publication<'_> {
         let idx = idx_key_for_generation(&self.policy.policy_id, generation, self.bucket, self.key);
         let prior = digest(snap.get(&idx)?.as_deref().unwrap_or_default());
         Ok(Observation {
+            source: None,
             generation,
             binding,
             expected,
@@ -240,6 +243,7 @@ impl Publication<'_> {
             bucket: self.bucket.into(),
             key: self.key.into(),
             generation: seen.generation,
+            source: seen.source.as_ref().map(|(stamp, _)| stamp.clone()),
             completion: self.completion,
             table: self.schema.id,
             expected: seen.expected,
@@ -281,6 +285,14 @@ impl Publication<'_> {
             }
             tx.guard_key(&key, None)?;
             intent.check_prior(tx)?;
+            intent.reserve_source(tx)?;
+            if let Completion::Replay { entry_id, expected } = &intent.completion {
+                let dlq = dlq_key(&intent.policy, entry_id);
+                if tx.get(&dlq)?.is_none_or(|raw| digest(&raw) != *expected) {
+                    return Err(Error::conflict("Auto-RAG replay superseded"));
+                }
+                tx.guard_key(&dlq, None)?;
+            }
             tx.put_auto_rag_kv(&intent.policy_reservation(), intent.next.0.to_vec())?;
             tx.put_auto_rag_kv(&key, encoded.clone())
         })?;
@@ -299,6 +311,9 @@ impl Publication<'_> {
                     let stored = payload.store_tx(tx, None)?;
                     tx.put_auto_rag_kv(&intent.candidate(), stored)
                 })?;
+            }
+            if let Some((stamp, authority)) = &seen.source {
+                stamp.verify(authority.as_ref(), self.bucket, self.key)?;
             }
             self.target.publish_object(TargetChange {
                 table: intent.table,
@@ -410,6 +425,7 @@ impl Intent {
         // Fence all pending candidate reservations before classifying pins.
         // Transfer the cleanup obligation atomically with the metadata decision.
         pins::retire(tx, TableId(0), self.next)?;
+        self.release_source(tx)?;
         tx.delete_auto_rag_kv(&self.policy_reservation())?;
         tx.delete_auto_rag_kv(&self.intent_key())?;
         tx.put_auto_rag_kv(&self.cleanup_key(), self.encode()?)
@@ -435,10 +451,15 @@ impl Intent {
     }
 
     pub(super) fn finish(&self, owner: &TableEngine) -> Result<()> {
+        self.finish_checked(owner, true)
+    }
+
+    fn finish_checked(&self, owner: &TableEngine, converged: bool) -> Result<()> {
         let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(&self.policy)].lock();
         let result = owner.commit_auto_rag_tx(|tx| {
             self.guard(tx, &self.encode()?)?;
             self.check_prior(tx)?;
+            self.apply_source(tx)?;
             let idx = self.index_key();
             let doc = doc_key(&self.policy, self.generation, &self.key);
             release_slab_blob_tx(tx, tx.get(&idx)?.as_deref())?;
@@ -475,7 +496,7 @@ impl Intent {
                 stats.deleted_objects = stats.deleted_objects.saturating_add(1);
             }
             stats.last_sync_ms = stats.last_sync_ms.max(self.timestamp);
-            if let Completion::Replay { entry_id, expected } = &self.completion {
+            if converged && let Completion::Replay { entry_id, expected } = &self.completion {
                 super::worker_gen::clear_replayed_entry(
                     tx,
                     &mut stats,
@@ -483,14 +504,14 @@ impl Intent {
                     expected,
                 )?;
             }
-            if self.completion == Completion::Repair {
+            if self.completion != Completion::Repair {
+                tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)?;
+            } else if converged {
                 tx.delete_auto_rag_kv(&super::catchup::dirty_key(
                     &self.policy,
                     self.generation,
                     &self.key,
                 ))?;
-            } else {
-                tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)?;
             }
 
             self.complete(tx)
@@ -545,7 +566,7 @@ impl AutoRagWorker {
                 continue;
             };
             if intent.resolve(&self.engine, self.table_target.as_ref())? {
-                intent.finish(&self.engine)?;
+                self.finish_publication(&intent)?;
             }
             recovered += 1;
         }

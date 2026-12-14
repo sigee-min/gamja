@@ -12,7 +12,8 @@ use contracts::table::decision::{DecisionId, Participant};
 use contracts::table::{
     AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, MAX_PLATFORM_ITEM_BYTES,
     PartitionId, TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction,
-    decode_transact_action, encode_item_into_with_limit, encode_transact_action_into,
+    decode_transact_action_with_limit, encode_item_into_with_limit,
+    encode_transact_action_into_with_limit,
 };
 use model::{
     Error, Result,
@@ -53,6 +54,7 @@ pub(crate) struct RowLock {
     pub participant: Participant,
     pub decision: DecisionId,
     pub expiry: u64,
+    pub incarnation: Option<u64>,
 }
 
 impl RowLock {
@@ -71,7 +73,11 @@ impl RowLock {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         seal_blake3_frame_with(LOCK_REC_MAGIC, Self::HEADER_LEN, |out| {
-            self.write_header(out)
+            self.write_header(out)?;
+            if let Some(id) = self.incarnation {
+                out.extend_from_slice(&id.to_be_bytes());
+            }
+            Ok(())
         })
     }
 
@@ -81,7 +87,11 @@ impl RowLock {
             LOCK_REC_MAGIC,
             Self::HEADER_LEN,
         )?);
-        let lock = Self::read_header(&mut cur)?;
+        let mut lock = Self::read_header(&mut cur)?;
+        // Older standalone locks have only the shared prepare header.
+        if !cur.is_empty() {
+            lock.incarnation = Some(cur.read_u64_be()?);
+        }
         cur.finish()?;
         Ok(lock)
     }
@@ -101,6 +111,7 @@ impl RowLock {
             },
             decision,
             expiry,
+            incarnation: None,
         })
     }
 }
@@ -132,6 +143,7 @@ impl PreparedTxRecord {
             },
             decision: self.decision_id,
             expiry: self.expires_at_ms,
+            incarnation: Some(self.incarnation),
         }
     }
 
@@ -211,7 +223,7 @@ impl PreparedTxRecord {
             let act_len_pos = out.len();
             out.extend_from_slice(&[0u8; 4]);
             let act_start = out.len();
-            encode_transact_action_into(&self.action, out)?;
+            encode_transact_action_into_with_limit(&self.action, self.max_item_bytes, out)?;
             let act_len = u32::try_from(out.len() - act_start)
                 .map_err(|_| Error::InvalidArgument("2pc action exceeds u32".into()))?;
             out[act_len_pos..act_len_pos + 4].copy_from_slice(&act_len.to_be_bytes());
@@ -227,6 +239,7 @@ impl PreparedTxRecord {
         let RowLock {
             decision: decision_id,
             expiry: expires_at_ms,
+            incarnation: _,
             participant:
                 Participant {
                     action: tx_id,
@@ -254,10 +267,10 @@ impl PreparedTxRecord {
         let update_image = read_opt_item(&mut cur, max_item_bytes)?;
         let act_slice = read_bounded_slice(
             &mut cur,
-            contracts::table::MAX_WIRE_FRAME_BYTES,
+            contracts::table::codec::frame_cap_for_item_limit(max_item_bytes),
             "2pc action",
         )?;
-        let action = decode_transact_action(act_slice)?;
+        let action = decode_transact_action_with_limit(act_slice, max_item_bytes)?;
         if matches!(action, TransactWriteAction::Update { .. }) != update_image.is_some() {
             return Err(Error::corruption("2pc update image mismatch"));
         }

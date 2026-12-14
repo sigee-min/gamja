@@ -322,9 +322,16 @@ async fn process_outbox_batch(
         else {
             return false;
         };
-        let consumed = match ingest_outbox_record(rec, service).await {
+        let consumed = match ingest_outbox_record(rec, service, expected).await {
             Ok(()) => true,
             Err(OutboxIngestError::InvalidRecord(reason)) => {
+                if service
+                    .record_skip(expected, rec.seq, reason)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
                 eprintln!(
                     "gamja-autopilot: skipping permanently invalid outbox event seq={} type={}: {reason}",
                     rec.seq, rec.event.event_type
@@ -362,12 +369,22 @@ enum OutboxIngestError {
 async fn ingest_outbox_record(
     rec: &OutboxEventRecord,
     service: &AutopilotService,
+    previous: u64,
 ) -> Result<(), OutboxIngestError> {
-    if is_anomaly_event(&rec.event) {
+    let replay = service
+        .replayed(previous, rec.seq)
+        .await
+        .map_err(|_| OutboxIngestError::Downstream)?;
+    if !replay && is_anomaly_event(&rec.event) {
         let alert = alert_from_cloud_event(&rec.event);
         crate::service::validate_alert_record(&alert).map_err(OutboxIngestError::InvalidRecord)?;
         service
-            .ingest_alert(alert)
+            .ingest_position(alert, Some((previous, rec.seq)))
+            .await
+            .map_err(|_| OutboxIngestError::Downstream)?;
+    } else if !replay {
+        service
+            .record_skip(previous, rec.seq, "filtered")
             .await
             .map_err(|_| OutboxIngestError::Downstream)?;
     }

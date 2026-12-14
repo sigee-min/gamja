@@ -141,7 +141,20 @@ impl Tier1Run {
         rollback: impl FnOnce() -> Option<Tier1Action>,
     ) -> (PrescriptionStatus, VerificationOutcome, u64) {
         let tier = ActionTier::Tier1SafeAutonomous;
-        let Ok(value) = gated.dispatch_backend(ctx.backend, &self.exec_ctx).await else {
+        let result = if let Some(gate) = ctx.dispatch.as_deref_mut() {
+            if !ctx.backend.is_configured() {
+                Err("unconfigured controller".to_owned())
+            } else if let Err(e) = gate.reserve(gated, false) {
+                Err(e)
+            } else {
+                let result = gated.dispatch_backend(ctx.backend, &self.exec_ctx).await;
+                gate.blocked = result.is_err();
+                result
+            }
+        } else {
+            gated.dispatch_backend(ctx.backend, &self.exec_ctx).await
+        };
+        let Ok(value) = result else {
             let seq = ctx.append_audit(tier, gated.name(), "backend_error");
             return (
                 PrescriptionStatus::Failed,

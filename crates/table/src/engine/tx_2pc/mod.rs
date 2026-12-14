@@ -16,9 +16,8 @@ pub use self::gc::{TX_DONE_TTL_MS, TX_TOKEN_TTL_MS};
 
 use self::actions::{PlannedAction, extract_action_key, plan_action};
 use self::gc::{
-    abort_prepared_record_tx, decode_done_marker, decode_token_record, encode_token_record,
-    gc_prepare_key, gc_token_key, sweep_expired_2pc_state_impl, tx_done_key, tx_token_key,
-    write_done_marker_tx,
+    decode_token_record, encode_token_record, gc_prepare_key, gc_token_key,
+    sweep_expired_2pc_state_impl, tx_done_key, tx_token_key, write_done_marker_tx,
 };
 use crate::{
     engine::{
@@ -30,9 +29,9 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
-    hash_transact_write_req,
+    AbortTransactReq, CommitTransactReq, MAX_PLATFORM_ITEM_BYTES, PartitionId, PrepareTransactReq,
+    PrepareTransactResp, TableConflict, TableId, TransactId, TransactWriteReq, TransactWriteResp,
+    hash_transact_write_req_with_limit,
 };
 use model::{Error, Result};
 use std::collections::BTreeSet;
@@ -60,15 +59,26 @@ impl LockWitness<'_> {
     }
 }
 
-enum CommitOutcome {
-    AlreadyCommitted,
-    Committed(TableId),
+fn verify_prepared_lock(tx: &TableWriteTx, rec: &PreparedTxRecord, incarnation: u64) -> Result<()> {
+    let mut expected = rec.row_lock();
+    let actual = tx
+        .with_value(&rec.lock_key, RowLock::decode)?
+        .ok_or(TableConflict::PreparedItemChanged)?;
+    // A legacy lock can only be released alongside its exact, incarnation-checked prepare.
+    if actual.incarnation.is_none() {
+        expected.incarnation = None;
+    }
+    if actual != expected || rec.incarnation != incarnation {
+        return Err(TableConflict::PreparedItemChanged.into());
+    }
+    Ok(())
 }
 
-fn stage_commit_decision(
+fn stage_decision(
     tx: &mut TableWriteTx,
     rec: &PreparedTxRecord,
     rec_key: &[u8],
+    committed: bool,
     now_ms: u64,
 ) -> Result<()> {
     tx.delete(&rec.lock_key)?;
@@ -81,25 +91,18 @@ fn stage_commit_decision(
     write_done_marker_tx(
         tx,
         rec.decision_id,
-        rec.tx_id,
-        rec.partition_id,
-        rec.table_id,
-        true,
+        rec.row_lock().participant,
+        rec.incarnation,
+        committed,
         now_ms,
     )
 }
 
 /// A conflicting writer never decides another transaction under a shard lock.
 /// The recovery worker releases the fence after consulting the authority.
-pub(crate) fn enforce_no_active_2pc_lock(
-    tx: &mut TableWriteTx,
-    r_key: &[u8],
-    current_holder: Option<(TransactId, PartitionId)>,
-) -> Result<()> {
+pub(crate) fn enforce_no_active_2pc_lock(tx: &mut TableWriteTx, r_key: &[u8]) -> Result<()> {
     let lock_key = PreparedTxRecord::global_lock_key(r_key)?;
-    if let Some(holder) = tx.with_value(&lock_key, RowLock::decode)?
-        && current_holder != Some((holder.participant.action, holder.participant.partition))
-    {
+    if tx.with_value(&lock_key, RowLock::decode)?.is_some() {
         return Err(TableConflict::ItemLocked.into());
     }
     Ok(())
@@ -132,10 +135,17 @@ impl TableEngine {
         req: &TransactWriteReq,
         before: Option<u64>,
     ) -> Result<TransactWriteResp> {
-        req.validate()?;
+        // Bound the envelope before opening storage. Each action is checked
+        // against its own schema in the write transaction (including mixed batches).
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let binding = before
             .map(|before_ms| {
-                contracts::table::decision::guarded_identity(req, before_ms).map(|(id, digest)| {
+                contracts::table::decision::guarded_identity_with_limit(
+                    req,
+                    before_ms,
+                    MAX_PLATFORM_ITEM_BYTES,
+                )
+                .map(|(id, digest)| {
                     (
                         model::KvCommitDeadline {
                             operation: model::OperationId(u128::from_be_bytes(id.0)),
@@ -169,7 +179,11 @@ impl TableEngine {
                     )?;
                     return Ok((token, key, digest));
                 }
-                Ok((token, tx_token_key(token)?, hash_transact_write_req(req)?))
+                Ok((
+                    token,
+                    tx_token_key(token)?,
+                    hash_transact_write_req_with_limit(req, MAX_PLATFORM_ITEM_BYTES)?,
+                ))
             })
             .transpose()?;
         let primary_tid = req.items[0].table_id();
@@ -207,7 +221,7 @@ impl TableEngine {
                         ));
                     }
                     enforce_split_range_tx(tx, table_id, &key.pk)?;
-                    enforce_no_active_2pc_lock(tx, &r_key, None)?;
+                    enforce_no_active_2pc_lock(tx, &r_key)?;
                     let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
                     if let Some((deadline, _)) = binding {
                         tx.guard_before(deadline, &r_key)?;
@@ -283,9 +297,16 @@ impl TableEngine {
         &self,
         req: &PrepareTransactReq,
     ) -> Result<PrepareTransactResp> {
-        req.validate()?;
+        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
         let table_id = req.action.table_id();
+        let incarnation = self.get_table_schema(table_id)?.incarnation_fingerprint();
+        let done_key = tx_done_key(req.tx_id, req.partition_id)?;
+        let check_marker =
+            |raw: &[u8]| gc::replay(raw, table_id, req.decision_id, Some(incarnation));
         if let Some(resp) = self.resolve_prepare(req)? {
+            // A terminal decision may outlive its table. A retained local
+            // marker must belong to this incarnation before replaying a vote.
+            self.store.snapshot()?.get_with(&done_key, check_marker)?;
             return Ok(resp);
         }
         let ctx = WriteContext {
@@ -295,11 +316,13 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
-        let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-
         let outcome = self.execute_write_tx(table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
+            let schema = self.get_table_schema_for_write(tx, table_id)?;
+            if schema.incarnation_fingerprint() != incarnation {
+                return Err(TableConflict::PreparedItemChanged.into());
+            }
+            if let Some((committed, _)) = tx.with_value(&done_key, check_marker)? {
                 return if committed {
                     Ok(PrepareTransactResp { prepared: true })
                 } else {
@@ -308,6 +331,7 @@ impl TableEngine {
             }
             if let Some(existing) = PreparedTxRecord::load_tx(tx, &rec_key)? {
                 if existing.decision_id == req.decision_id && existing.action == req.action {
+                    verify_prepared_lock(tx, &existing, incarnation)?;
                     return Ok(PrepareTransactResp { prepared: true });
                 }
                 return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
@@ -320,11 +344,10 @@ impl TableEngine {
                 return Ok(resp);
             }
 
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
             let key = extract_action_key(&req.action, &schema)?;
             enforce_split_range_tx(tx, table_id, &key.pk)?;
             let r_key = keys::row_key(table_id, &key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, Some((req.tx_id, req.partition_id)))?;
+            enforce_no_active_2pc_lock(tx, &r_key)?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
 
             let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
@@ -364,7 +387,7 @@ impl TableEngine {
             tx.probe_empty_overlay(|probe| {
                 self.limit_table_write_ops(probe)?;
                 plan.project(probe, &schema, req.partition_id, now_ms)?;
-                stage_commit_decision(probe, &record, &rec_key, now_ms)?;
+                stage_decision(probe, &record, &rec_key, true, now_ms)?;
                 self.validate_batch_write_bytes(probe, &mut sizes, false)
             })?;
 
@@ -385,96 +408,6 @@ impl TableEngine {
         )
     }
 
-    fn apply_commit(
-        &self,
-        req: &CommitTransactReq,
-        witness: Option<LockWitness<'_>>,
-    ) -> Result<()> {
-        let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
-        let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-
-        let snap = self.store.snapshot()?;
-        if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
-            return if committed {
-                Ok(())
-            } else {
-                Err(TableConflict::TransactionAborted.into())
-            };
-        }
-        // Read the prepared image once under the write transaction. The snapshot
-        // fast path only needs the decision marker for idempotent retries.
-        drop(snap);
-
-        let write_ctx = WriteContext {
-            table_id: req.table_id,
-            kind: WriteOpKind::CommitTransact,
-        };
-        self.bridge.before_write(&write_ctx)?;
-
-        let outcome = self.execute_write_tx(req.table_id, &write_ctx, |tx| {
-            let now_ms = (self.now_ms)();
-            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
-                return if committed {
-                    Ok(CommitOutcome::AlreadyCommitted)
-                } else {
-                    Err(TableConflict::TransactionAborted.into())
-                };
-            }
-            if let Some(witness) = witness {
-                witness.check(tx)?;
-            }
-            let rec = PreparedTxRecord::load_tx(tx, &rec_key)?.ok_or(Error::NotFound)?;
-            if rec.tx_id != req.tx_id
-                || rec.partition_id != req.partition_id
-                || rec.decision_id != req.decision_id
-                || rec.table_id != req.table_id
-            {
-                return Err(Error::InvalidArgument(
-                    "commit_transact table_id mismatches prepared record".into(),
-                ));
-            }
-
-            let schema = self.get_table_schema_for_write(tx, rec.table_id)?;
-            if schema.schema_version != rec.schema_version
-                || schema.max_item_bytes() != rec.max_item_bytes
-                || schema.incarnation_fingerprint() != rec.incarnation
-                || !tx.value_equals(&rec.lock_key, &rec.row_lock().encode()?)?
-            {
-                return Err(TableConflict::PreparedItemChanged.into());
-            }
-            let key = extract_action_key(&rec.action, &schema)?;
-            enforce_split_range_tx(tx, rec.table_id, &key.pk)?;
-            let old = load_row_preimage_tx(tx, &rec.row_key, schema.max_item_bytes())?;
-            if hash_opt_item(old.item.as_ref(), schema.max_item_bytes())? != rec.expected_old_hash {
-                return Err(TableConflict::PreparedItemChanged.into());
-            }
-            PlannedAction {
-                action: &rec.action,
-                update_image: rec.update_image.as_ref(),
-                key: &key,
-                old: &old,
-            }
-            .project(tx, &schema, req.partition_id, now_ms)?;
-            stage_commit_decision(tx, &rec, &rec_key, now_ms)?;
-            Ok(CommitOutcome::Committed(rec.table_id))
-        })?;
-
-        match outcome {
-            CommitOutcome::AlreadyCommitted => Ok(()),
-            CommitOutcome::Committed(tid) => {
-                self.record_write(tid);
-                self.bridge.after_commit(
-                    &WriteContext {
-                        table_id: tid,
-                        kind: WriteOpKind::CommitTransact,
-                    },
-                    self.store.generation()?,
-                )?;
-                Ok(())
-            }
-        }
-    }
-
     pub(crate) fn abort_transact_impl(&self, req: &AbortTransactReq) -> Result<()> {
         req.validate()?;
         self.resolve_delivery(
@@ -486,61 +419,98 @@ impl TableEngine {
         )
     }
 
-    fn apply_abort(&self, req: &AbortTransactReq, witness: Option<LockWitness<'_>>) -> Result<()> {
-        let rec_key = PreparedTxRecord::global_record_key(req.tx_id, req.partition_id)?;
-        let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-
-        let snap = self.store.snapshot()?;
-        if let Some((committed, _)) = snap.get_with(&done_key, decode_done_marker)? {
-            return if committed {
-                Err(TableConflict::TransactionCommitted.into())
-            } else {
-                Ok(())
-            };
+    fn apply_outcome(
+        &self,
+        decision_id: contracts::table::decision::DecisionId,
+        p: contracts::table::decision::Participant,
+        outcome: contracts::table::decision::Outcome,
+        witness: Option<LockWitness<'_>>,
+    ) -> Result<()> {
+        let commit = outcome == contracts::table::decision::Outcome::Commit;
+        let replay = |snap: &volume::Snapshot| -> Result<bool> {
+            match gc::terminal_result(snap, decision_id, p)? {
+                None => Ok(false),
+                Some(true) if !commit => Err(TableConflict::TransactionCommitted.into()),
+                Some(false) if commit => Err(TableConflict::TransactionAborted.into()),
+                Some(_) => Ok(true),
+            }
+        };
+        if replay(&self.store.snapshot()?)? {
+            return Ok(());
         }
-        drop(snap);
-
         let ctx = WriteContext {
-            table_id: req.table_id,
-            kind: WriteOpKind::AbortTransact,
+            table_id: p.table,
+            kind: if commit {
+                WriteOpKind::CommitTransact
+            } else {
+                WriteOpKind::AbortTransact
+            },
         };
         self.bridge.before_write(&ctx)?;
-
-        let aborted = self.execute_write_tx(req.table_id, &ctx, |tx| {
-            let now_ms = (self.now_ms)();
-            if let Some((committed, _)) = tx.with_value(&done_key, decode_done_marker)? {
-                return if committed {
-                    Err(TableConflict::TransactionCommitted.into())
-                } else {
-                    Ok(false)
-                };
+        let rec_key = PreparedTxRecord::global_record_key(p.action, p.partition)?;
+        let applied = self.execute_write_tx(p.table, &ctx, |tx| {
+            if replay(tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?)? {
+                return Ok(false);
             }
             if let Some(witness) = witness {
                 witness.check(tx)?;
             }
-            if let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? {
-                if rec.tx_id != req.tx_id
-                    || rec.partition_id != req.partition_id
-                    || rec.decision_id != req.decision_id
-                    || rec.table_id != req.table_id
-                {
-                    return Err(Error::corruption("abort identity mismatch"));
+            let now_ms = (self.now_ms)();
+            let Some(rec) = PreparedTxRecord::load_tx(tx, &rec_key)? else {
+                if commit {
+                    return Err(Error::NotFound);
                 }
-                abort_prepared_record_tx(tx, &rec, &rec_key, now_ms)?;
-            } else {
+                // An authority can abort before this participant prepares.
+                // There is no local state to retire if the table is gone.
+                let schema = match self.get_table_schema_for_write(tx, p.table) {
+                    Err(Error::NotFound) => return Ok(false),
+                    other => other?,
+                };
                 write_done_marker_tx(
                     tx,
-                    req.decision_id,
-                    req.tx_id,
-                    req.partition_id,
-                    req.table_id,
+                    decision_id,
+                    p,
+                    schema.incarnation_fingerprint(),
                     false,
                     now_ms,
                 )?;
+                return Ok(true);
+            };
+            if rec.row_lock().participant != p || rec.decision_id != decision_id {
+                return Err(Error::corruption("2PC decision identity mismatch"));
             }
+            let schema = self.get_table_schema_for_write(tx, p.table)?;
+            verify_prepared_lock(tx, &rec, schema.incarnation_fingerprint())?;
+            if commit {
+                if schema.schema_version != rec.schema_version
+                    || schema.max_item_bytes() != rec.max_item_bytes
+                {
+                    return Err(TableConflict::PreparedItemChanged.into());
+                }
+
+                let key = extract_action_key(&rec.action, &schema)?;
+                enforce_split_range_tx(tx, rec.table_id, &key.pk)?;
+                let old = load_row_preimage_tx(tx, &rec.row_key, schema.max_item_bytes())?;
+                if hash_opt_item(old.item.as_ref(), schema.max_item_bytes())?
+                    != rec.expected_old_hash
+                {
+                    return Err(TableConflict::PreparedItemChanged.into());
+                }
+                PlannedAction {
+                    action: &rec.action,
+                    update_image: rec.update_image.as_ref(),
+                    key: &key,
+                    old: &old,
+                }
+                .project(tx, &schema, p.partition, now_ms)?;
+            }
+            stage_decision(tx, &rec, &rec_key, commit, now_ms)?;
             Ok(true)
         })?;
-        if aborted {
+        if applied {
+            if commit {
+                self.record_write(p.table);
+            }
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
         Ok(())

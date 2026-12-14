@@ -336,6 +336,18 @@ async fn cursor_save_failure_leaves_in_memory_cursor_uncommitted() {
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(30));
     assert!(!state.was_leader);
 
+    let committed = store.load_engine_state().unwrap();
+    assert!(matches!(
+        committed
+            .as_ref()
+            .unwrap()
+            .1
+            .outbox
+            .as_ref()
+            .unwrap()
+            .outcome,
+        autopilot::engine::outbox::Outcome::Completed
+    ));
     table.fail_cursor_write.store(false, Ordering::Release);
     poll_subscriber_once(
         &mut state,
@@ -344,6 +356,8 @@ async fn cursor_save_failure_leaves_in_memory_cursor_uncommitted() {
         fetch_from_vec(Arc::clone(&outbox)),
     )
     .await;
+    assert_eq!(store.load_engine_state().unwrap(), committed);
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
     assert_eq!(state.last_seq, 31);
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(31));
 }
@@ -417,4 +431,42 @@ fn poll_jitter_respects_minimum_interval_and_bounds() {
             "jitter must spread samples"
         );
     }
+}
+
+#[tokio::test]
+async fn concurrent_keyed_asks_replay_only_for_the_same_authenticated_input() {
+    let service = AutopilotService::new_in_memory_for_test(
+        autopilot::AutopilotConfig::default(),
+        Arc::new(crate::backend::MockDisconnectedBackend),
+    )
+    .unwrap();
+    let request = |question: &str, id: &str| crate::AskRequest {
+        question: question.into(),
+        request_id: Some(id.into()),
+        context: Some("context".into()),
+    };
+    let ask = || service.ask_with_actor(request("status?", "key"), Some("console:a"));
+    let (one, two) = tokio::join!(ask(), ask());
+    let answer = one.unwrap();
+    assert_eq!(answer, two.unwrap());
+    for (q, id) in [
+        ("status? ", "key"),
+        ("status?", " "),
+        ("status?", &"x".repeat(129)),
+        ("confirm card-000001", "directive"),
+    ] {
+        assert!(
+            service
+                .ask_with_actor(request(q, id), Some("console:a"))
+                .await
+                .is_err()
+        );
+    }
+    assert!(service.ask(request("status?", "key")).await.is_err());
+    let other = service
+        .ask_with_actor(request("status?", "key"), Some("console:b"))
+        .await
+        .unwrap();
+    assert_ne!(other["audit_seq"], answer["audit_seq"]);
+    assert_eq!(ask().await.unwrap(), answer);
 }

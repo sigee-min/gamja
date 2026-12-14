@@ -369,12 +369,13 @@ pub(super) fn stage_pins(
     kind: HistoryPinKind,
     datasets: &[DatasetId],
     legacy: Option<Vec<u8>>,
-) {
+    member: Option<(&str, &contracts::branch::BranchRef)>,
+) -> Result<()> {
     if let Some(state) = legacy {
         ops.push(OwnedKvOp::Put(keys::branch_pin_key(generation, id), state));
     }
-    if datasets.is_empty() && kind == HistoryPinKind::Branch {
-        return;
+    if datasets.is_empty() && kind == HistoryPinKind::Branch && member.is_none() {
+        return Ok(());
     }
     let mut owned = Vec::with_capacity(datasets.len() * 8);
     for &dataset in datasets {
@@ -384,7 +385,11 @@ pub(super) fn stage_pins(
             kind.value(),
         ));
     }
+    if let Some((stack, meta)) = member {
+        owned = keys::member_identity(stack, meta, &owned)?;
+    }
     ops.push(OwnedKvOp::Put(pins::owner_key(generation, kind, id), owned));
+    Ok(())
 }
 
 pub(super) fn release_pins(
@@ -403,8 +408,8 @@ pub(super) fn release_pins(
                 .into_iter()
                 .map(OwnedKvOp::Delete),
         );
-        ops.push(OwnedKvOp::Delete(pins::owner_key(generation, kind, id)));
     }
+    ops.push(OwnedKvOp::Delete(pins::owner_key(generation, kind, id)));
     Ok(())
 }
 
@@ -416,8 +421,13 @@ pub(in crate::branch) fn matching_history_pin_keys(
 ) -> Result<Vec<Vec<u8>>> {
     let mut matches = Vec::new();
     if let Some(owned) = snap.get(&pins::owner_key(generation, kind, branch))? {
-        let (datasets, rest) = owned.as_chunks::<8>();
-        if !rest.is_empty() || (kind == HistoryPinKind::Branch && datasets.len() != 1) {
+        let raw = if kind == HistoryPinKind::Branch {
+            keys::branch_pin_datasets(&owned)?
+        } else {
+            &owned
+        };
+        let (datasets, rest) = raw.as_chunks::<8>();
+        if !rest.is_empty() {
             return Err(Error::corruption("invalid dataset pin ownership"));
         }
         for raw in datasets {

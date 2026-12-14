@@ -22,7 +22,7 @@ use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord,
     DLQ_PAGE_SIZE, DocChunkIndexRecord,
-    codec::{AutoRagDlqRecord, bound_dlq_error, decode_policy},
+    codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_policy},
     is_bucket_auto_index_policy_id,
 };
 #[cfg(test)]
@@ -74,6 +74,8 @@ pub struct ReplayDlqReport {
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
 pub struct AutoRagWorker {
+    pub(super) source: Option<Arc<dyn super::SourceAuthority>>,
+    pub(super) dataset: Option<model::DatasetId>,
     pub(super) engine: TableEngine,
     pub(super) table_target: Arc<dyn AutoRagTableTarget>,
     pub(super) embedder: Arc<dyn ChunkEmbedder>,
@@ -87,6 +89,8 @@ impl AutoRagWorker {
     pub fn new(engine: TableEngine, embedder: Arc<dyn ChunkEmbedder>) -> Self {
         let table_target: Arc<dyn AutoRagTableTarget> = Arc::new(engine.clone());
         Self {
+            source: None,
+            dataset: None,
             engine,
             table_target,
             embedder,
@@ -456,40 +460,86 @@ impl AutoRagWorker {
         if let Some(binding) = expected {
             binding.check(&policy)?;
         }
-        // Existing bucket DLQ records carry no generation or policy-revision binding.
-        if !policy.enabled || is_bucket_auto_index_policy_id(&policy.policy_id) {
+        let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
+        validate_dlq_entry_key(key, &rec.entry)?;
+        let bucket = is_bucket_auto_index_policy_id(policy_id);
+        let dataset = match rec.source {
+            DlqSource::Catalog { dataset, revision }
+                if self.has_source()
+                    && dataset.0 != 0
+                    && self.source_revision(&rec.event)? >= revision =>
+            {
+                Some(dataset)
+            }
+            DlqSource::Offline if !self.has_source() && !bucket => None,
+            _ => {
+                report.still_failing += 1;
+                return Ok(());
+            }
+        };
+        if !policy.matches_object(&rec.event.bucket, &rec.event.object_key)
+            || (bucket && dlq::entry_id(&policy, &rec.event.event_id)? != entry_id)
+        {
             report.still_failing += 1;
             return Ok(());
         }
-        let mut rec = read_tagged_dlq_snap(self.engine.slab_port().as_ref(), raw)?;
-        validate_dlq_entry_key(key, &rec.entry)?;
-        let completion = Completion::Replay {
-            entry_id: entry_id.to_owned(),
-            expected: *blake3::hash(raw).as_bytes(),
-        };
-        match self.execute_policy_event_for_generation(&policy, &rec.event, None, 0, completion) {
-            Ok(success) => {
-                success.intent.finish(&self.engine)?;
-                report.recovered += 1;
-            }
-            Err(Error::NotFound)
-                if rec.event.kind == contracts::auto_rag::AutoRagEventKind::Delete
-                    && self
-                        .table_target
-                        .publication_owner()
-                        .is_ok_and(|target| Arc::ptr_eq(target.store(), self.engine.store())) =>
-            {
-                self.clear_absent_delete(&policy, &rec.event, key, raw)?;
-                report.recovered += 1;
-            }
-            Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
-            Err(err) => {
-                rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
-                rec.entry.error = bound_dlq_error(&err.to_string());
-                rec.entry.failed_at_ms = now_ms();
-                self.commit_dlq_failure(&policy, &rec, Some(raw))?;
+        let (target, generation) = if bucket {
+            let Some(job) = self.get_bucket_job(&policy.source_bucket)?.filter(|j| {
+                j.policy_id == policy_id
+                    && j.active_provider_fingerprint == policy.provider_fingerprint()
+            }) else {
                 report.still_failing += 1;
+                return Ok(());
+            };
+            (Some(job.active_table_id), job.active_generation)
+        } else {
+            (None, 0)
+        };
+        let worker = self.clone().with_dataset(dataset);
+        for pass in 0..2 {
+            let completion = Completion::Replay {
+                entry_id: entry_id.to_owned(),
+                expected: *blake3::hash(raw).as_bytes(),
+            };
+            // Reobserve once if the source moved on either side of the CAS.
+            // Propagate finish errors without rewriting the reserved DLQ row.
+            match worker.execute_policy_event_for_generation(
+                &policy, &rec.event, target, generation, completion,
+            ) {
+                Ok(success) => {
+                    if worker.finish_publication(&success.intent)? {
+                        report.recovered += 1;
+                    } else if pass == 0 {
+                        continue;
+                    } else {
+                        report.still_failing += 1;
+                    }
+                }
+                Err(Error::Conflict(ref reason))
+                    if pass == 0 && reason == super::publication::source::SOURCE_CHANGED =>
+                {
+                    continue;
+                }
+                Err(Error::NotFound)
+                    if !self.has_source()
+                        && rec.event.kind == contracts::auto_rag::AutoRagEventKind::Delete
+                        && self.table_target.publication_owner().is_ok_and(|target| {
+                            Arc::ptr_eq(target.store(), self.engine.store())
+                        }) =>
+                {
+                    self.clear_absent_delete(&policy, &rec.event, key, raw)?;
+                    report.recovered += 1;
+                }
+                Err(err) if PolicyRevisionSuperseded::is_err(&err) => return Err(err),
+                Err(err) => {
+                    rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
+                    rec.entry.error = bound_dlq_error(&err.to_string());
+                    rec.entry.failed_at_ms = now_ms();
+                    self.commit_dlq_failure(&policy, &rec, Some(raw))?;
+                    report.still_failing += 1;
+                }
             }
+            break;
         }
         Ok(())
     }
@@ -501,7 +551,11 @@ impl AutoRagWorker {
     ) -> Result<AutoRagProcessOutcome> {
         match self.execute_policy_event_for_generation(policy, event, None, 0, Completion::Normal) {
             Ok(success) => {
-                success.intent.finish(&self.engine)?;
+                if !self.finish_publication(&success.intent)? {
+                    return Err(Error::conflict(
+                        "Auto-RAG source changed during publication",
+                    ));
+                }
                 Ok(AutoRagProcessOutcome {
                     policy_id: policy.policy_id.clone(),
                     succeeded: true,
@@ -524,7 +578,7 @@ impl AutoRagWorker {
         err: &Error,
     ) -> Result<AutoRagProcessOutcome> {
         let entry_id = dlq::entry_id(policy, &event.event_id)?;
-        let dlq_rec = AutoRagDlqRecord::bounded(
+        let mut dlq_rec = AutoRagDlqRecord::bounded(
             AutoRagDlqEntry {
                 entry_id: entry_id.clone(),
                 policy_id: policy.policy_id.clone(),
@@ -537,6 +591,18 @@ impl AutoRagWorker {
             },
             event.clone(),
         )?;
+        if self.source.is_some() {
+            if let Some(dataset) = self.dataset {
+                dlq_rec.source = DlqSource::Catalog {
+                    dataset,
+                    revision: self.source_revision(event)?,
+                };
+            }
+            dlq_rec.event.payload = None;
+            dlq_rec.event.source_chunks = None;
+        } else {
+            dlq_rec.source = DlqSource::Offline;
+        }
         self.commit_dlq_failure(policy, &dlq_rec, None)?;
         Ok(AutoRagProcessOutcome {
             policy_id: policy.policy_id.clone(),
