@@ -28,6 +28,28 @@ thread_local! {
     static DATABASE: Cell<bool> = const { Cell::new(false) };
 }
 
+#[must_use]
+struct LookupGuard;
+
+impl LookupGuard {
+    fn database(enabled: bool) -> Self {
+        DATABASE.set(enabled);
+        Self
+    }
+
+    fn failing() -> Self {
+        FAIL.set(true);
+        Self
+    }
+}
+
+impl Drop for LookupGuard {
+    fn drop(&mut self) {
+        FAIL.set(false);
+        DATABASE.set(false);
+    }
+}
+
 // Pool creation rejects database scopes. Inject the owner response at the
 // metadata boundary without manufacturing a persistent database catalog.
 pub(super) fn observe_lookup(result: Result<BranchRef>) -> Result<BranchRef> {
@@ -84,7 +106,7 @@ fn destination_matrix() -> Result<()> {
         ("main", "b", true, Some(shards[3].shard_id), 4, 1),
         ("b", "a", true, None, 4, 1),
     ] {
-        DATABASE.set(db);
+        let _lookup = LookupGuard::database(db);
         r.branch_shards.remove("a");
         r.branch_shards.remove("b");
         for count in [cold, warm] {
@@ -103,6 +125,7 @@ fn destination_matrix() -> Result<()> {
     let del = DeleteBranchReq {
         branch_id: BranchId::parse("b")?,
     };
+    let database = LookupGuard::database(true);
     for result in [
         r.diff_branches(&diff("b", "main")?).map(drop),
         r.merge_branch(&merge("b", "main")?).map(drop),
@@ -110,7 +133,7 @@ fn destination_matrix() -> Result<()> {
     ] {
         assert!(matches!(result, Err(Error::Conflict(msg)) if &*msg == "RDB engine unavailable"));
     }
-    DATABASE.set(false);
+    drop(database);
     for (source, target) in [("missing", "a"), ("main", "missing")] {
         READS.set(0);
         assert!(matches!(
@@ -147,7 +170,8 @@ fn validation_precedes_lookup_and_errors_stop_search() -> Result<()> {
     let fx = K4Fixture::open_new(1000);
     let r = &fx.branch_router;
     let id = create(&r.router.shards()[2], "source", None)?;
-    FAIL.set(true);
+    READS.set(0);
+    let failure = LookupGuard::failing();
     for (source, target, reason) in [
         ("main", "main", "source_branch"),
         ("main", "other", "source_branch"),
@@ -178,12 +202,12 @@ fn validation_precedes_lookup_and_errors_stop_search() -> Result<()> {
         );
     }
     assert_eq!(READS.get(), 0);
+    drop(failure);
     for warm in [false, true] {
         if warm {
-            FAIL.set(false);
             r.shard_for_branch(&id)?;
-            FAIL.set(true);
         }
+        let _failure = LookupGuard::failing();
         READS.set(0);
         assert!(matches!(
             r.diff_branches(&diff("source", "main")?),
@@ -206,6 +230,9 @@ fn validation_precedes_lookup_and_errors_stop_search() -> Result<()> {
         assert_eq!(READS.get(), 4);
         assert_eq!(r.branch_shards.get("source").is_some(), warm);
     }
+    // The same thread must see the real branch after fault injection.
+    let (_, branch) = r.locate(&id)?.ok_or(Error::NotFound)?;
+    assert_eq!(branch.scope, BranchScope::Bucket("bucket".into()));
     Ok(())
 }
 
