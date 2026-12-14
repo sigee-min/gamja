@@ -1,9 +1,6 @@
 //! Wire-compatible `_gamja.idp.directory` row projections and key/condition helpers.
 
-use super::{
-    GSI_KIND, KIND_USER, PK_SCIM_LOOKUP_EMAIL, PK_SCIM_LOOKUP_EXT, PK_SCIM_LOOKUP_UNAME,
-    SCIM_TENANT, SK_META,
-};
+use super::{GSI_KIND, KIND_USER, SCIM_TENANT, SK_META};
 use crate::scim::types::{ScimEnrichment, ScimUserRecord};
 #[cfg(any(feature = "scim-admin", test))]
 use crate::scim::types::{ScimGroupMember, ScimGroupRecord};
@@ -21,51 +18,62 @@ pub(super) const SCIM_LOOKUP_META_PK: &str = "SCIM_LOOKUP#META";
 pub(super) const SCIM_LOOKUP_META_SK: &str = "INDEX_V1";
 const MAX_BACKFILL_CAS_RETRIES: usize = 4;
 
-fn default_tenant() -> String {
-    SCIM_TENANT.to_owned()
+use contracts::directory::UserRow;
+#[cfg(any(feature = "scim-admin", test))]
+use contracts::directory::{GroupMember, GroupRow};
+
+// Only SCIM historically defaulted absent tenant and status fields. Preserve
+// duplicate keys for the canonical decoder to reject, and never default nulls.
+fn scim_row<'de, D, T, const USER: bool>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    struct Fields<const USER: bool>;
+    impl<'de, const USER: bool> serde::de::Visitor<'de> for Fields<USER> {
+        type Value = Vec<(String, serde_json::Value)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a directory row")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut fields = Vec::new();
+            while let Some(field) = map.next_entry()? {
+                fields.push(field);
+            }
+            if !fields.iter().any(|(k, _)| k == "tenant") {
+                fields.push(("tenant".into(), SCIM_TENANT.into()));
+            }
+            if USER && !fields.iter().any(|(k, _)| k == "status") {
+                fields.push(("status".into(), "active".into()));
+            }
+            Ok(fields)
+        }
+    }
+    let fields = deserializer.deserialize_map(Fields::<USER>)?;
+    T::deserialize(
+        serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields.into_iter()),
+    )
+    .map_err(serde::de::Error::custom)
 }
 
-fn default_status() -> String {
-    "active".to_owned()
-}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct IdpUserRow(#[serde(deserialize_with = "scim_row::<_, _, true>")] UserRow<String>);
 
-/// Wire-compatible projection of `id_vault::idp::types::UserRecord` that preserves IdP-only
-/// fields (password hash, TOTP, passkeys, principal tags) across SCIM mutations.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct IdpUserRow {
-    #[serde(default = "default_tenant")]
-    pub(super) tenant: String,
-    pub(super) user_id: String,
-    #[serde(default)]
-    pub(super) email: String,
-    #[serde(default)]
-    pub(super) email_verified: bool,
-    #[serde(default)]
-    pub(super) email_verified_at_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_email: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    email_challenge: Option<[u8; 16]>,
-    #[serde(default = "default_status")]
-    pub(super) status: String,
-    #[serde(default)]
-    pub(super) created_at_ms: u64,
-    #[serde(default)]
-    pub(super) updated_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) user_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) display_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) scim_groups: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) scim_roles: Vec<String>,
-    #[serde(default)]
-    pub(super) revocation_gen: u64,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, serde_json::Value>,
+impl std::ops::Deref for IdpUserRow {
+    type Target = UserRow<String>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for IdpUserRow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl IdpUserRow {
@@ -73,7 +81,7 @@ impl IdpUserRow {
         let updated_at_ms = user.updated_at.saturating_mul(1_000);
         let status = if user.active { "active" } else { "suspended" }.to_owned();
         let mut row = match existing {
-            Some(mut prev) => {
+            Some(Self(mut prev)) => {
                 prev.revocation_gen = next_user_revocation_gen(
                     prev.revocation_gen,
                     prev.status == "active",
@@ -93,10 +101,16 @@ impl IdpUserRow {
                 prev.scim_roles = user.roles.clone();
                 prev
             }
-            None => Self {
+            None => UserRow {
                 tenant: SCIM_TENANT.to_owned(),
                 user_id: user.id.clone(),
                 email: String::new(),
+                membership_id: None,
+                passkeys: Vec::new(),
+                password_hash: None,
+                totp_sealed_b64: None,
+                principal_tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
                 pending_email: None,
                 email_challenge: None,
                 email_verified: false,
@@ -113,94 +127,99 @@ impl IdpUserRow {
                 extra: BTreeMap::new(),
             },
         };
-        contracts::directory::DirectoryEmail {
-            address: &mut row.email,
-            verified: &mut row.email_verified,
-            verified_at_ms: &mut row.email_verified_at_ms,
-            pending: &mut row.pending_email,
-            challenge: &mut row.email_challenge,
-        }
-        .replace(user.email.as_deref().unwrap_or_default())?;
-        Ok(row)
+        row.directory_email()
+            .replace(user.email.as_deref().unwrap_or_default())?;
+        Ok(Self(row))
     }
 
     pub(super) fn into_scim(self) -> ScimUserRecord {
-        let email = (!self.email.is_empty()).then_some(self.email);
-        let user_name = self
+        let row = self.0;
+        let email = (!row.email.is_empty()).then_some(row.email);
+        let user_name = row
             .user_name
             .filter(|s| !s.is_empty())
             .or_else(|| email.clone())
-            .unwrap_or_else(|| self.user_id.clone());
+            .unwrap_or_else(|| row.user_id.clone());
         ScimUserRecord {
-            id: self.user_id,
-            external_id: self.external_id,
+            id: row.user_id,
+            external_id: row.external_id,
             user_name,
-            display_name: self.display_name,
+            display_name: row.display_name,
             email,
-            active: self.status == "active",
-            groups: self.scim_groups,
-            roles: self.scim_roles,
-            revocation_gen: self.revocation_gen,
-            updated_at: self.updated_at_ms / 1_000,
+            active: row.status == "active",
+            groups: row.scim_groups,
+            roles: row.scim_roles,
+            revocation_gen: row.revocation_gen,
+            updated_at: row.updated_at_ms / 1_000,
         }
     }
 }
 
-/// Wire-compatible projection of `id_vault::idp::types::GroupRecord` preserving IdP `principal_tags`.
 #[cfg(any(feature = "scim-admin", test))]
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(super) struct IdpGroupRow {
-    #[serde(default = "default_tenant")]
-    pub(super) tenant: String,
-    pub(super) group_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) group_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) external_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) scim_members: Vec<ScimGroupMember>,
-    #[serde(default)]
-    pub(super) created_at_ms: u64,
-    #[serde(default)]
-    pub(super) updated_at_ms: u64,
-    #[serde(flatten)]
-    pub(super) extra: BTreeMap<String, serde_json::Value>,
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct IdpGroupRow(#[serde(deserialize_with = "scim_row::<_, _, false>")] GroupRow);
+
+#[cfg(any(feature = "scim-admin", test))]
+impl std::ops::Deref for IdpGroupRow {
+    type Target = GroupRow;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 #[cfg(any(feature = "scim-admin", test))]
 impl IdpGroupRow {
     pub(super) fn from_scim(group: &ScimGroupRecord, existing: Option<Self>) -> Self {
         let updated_at_ms = group.updated_at.saturating_mul(1_000);
-        match existing {
-            Some(mut prev) => {
+        let members = group
+            .members
+            .iter()
+            .map(|m| GroupMember {
+                value: m.value.clone(),
+                display: m.display.clone(),
+            })
+            .collect();
+        Self(match existing {
+            Some(Self(mut prev)) => {
                 prev.group_name = group.display_name.clone();
                 prev.group_id = Some(group.id.clone());
                 prev.external_id = group.external_id.clone();
-                prev.scim_members = group.members.clone();
+                prev.scim_members = members;
                 prev.updated_at_ms = updated_at_ms;
                 prev
             }
-            None => Self {
+            None => GroupRow {
+                membership_id: None,
+                principal_tags: BTreeMap::new(),
                 tenant: SCIM_TENANT.to_owned(),
                 group_name: group.display_name.clone(),
                 group_id: Some(group.id.clone()),
                 external_id: group.external_id.clone(),
-                scim_members: group.members.clone(),
+                scim_members: members,
                 created_at_ms: updated_at_ms,
                 updated_at_ms,
                 extra: BTreeMap::new(),
             },
-        }
+        })
     }
 
     pub(super) fn into_scim(self) -> ScimGroupRecord {
-        let id = self.group_id.unwrap_or_else(|| self.group_name.clone());
+        let row = self.0;
+        let id = row.group_id.unwrap_or_else(|| row.group_name.clone());
         ScimGroupRecord {
             id,
-            external_id: self.external_id,
-            display_name: self.group_name,
-            members: self.scim_members,
-            updated_at: self.updated_at_ms.max(self.created_at_ms) / 1_000,
+            external_id: row.external_id,
+            display_name: row.group_name,
+            members: row
+                .scim_members
+                .into_iter()
+                .map(|m| ScimGroupMember {
+                    value: m.value,
+                    display: m.display,
+                })
+                .collect(),
+            updated_at: row.updated_at_ms.max(row.created_at_ms) / 1_000,
         }
     }
 }
@@ -217,36 +236,7 @@ pub(super) fn scim_enrichment_from_user(user: &ScimUserRecord) -> ScimEnrichment
     }
 }
 
-/// Canonical `SCIM_LOOKUP#*` partition keys for a `_gamja.idp.directory` user row.
-///
-/// Shared by both `crates/auth` (`IdpDirectoryStore`) and `crates/id-vault` (`DirectoryService`)
-/// so every writer maintains the exact same strongly consistent base-table lookup index.
-pub fn scim_lookup_pks_for(
-    tenant: &str,
-    user_id: &str,
-    external_id: Option<&str>,
-    user_name: Option<&str>,
-    email: &str,
-) -> BTreeSet<String> {
-    let mut keys = BTreeSet::new();
-    if tenant != SCIM_TENANT {
-        return keys;
-    }
-    if let Some(ext) = external_id.filter(|s| !s.is_empty()) {
-        keys.insert(format!("{PK_SCIM_LOOKUP_EXT}{ext}"));
-    }
-    let effective_user_name = user_name
-        .filter(|s| !s.is_empty())
-        .or_else(|| (!email.is_empty()).then_some(email))
-        .unwrap_or(user_id);
-    if !effective_user_name.is_empty() {
-        keys.insert(format!("{PK_SCIM_LOOKUP_UNAME}{effective_user_name}"));
-    }
-    if !email.is_empty() {
-        keys.insert(format!("{PK_SCIM_LOOKUP_EMAIL}{email}"));
-    }
-    keys
-}
+pub use contracts::directory::scim_lookup_pks_for;
 
 pub(super) fn scim_lookup_pks(row: &IdpUserRow) -> BTreeSet<String> {
     scim_lookup_pks_for(
@@ -334,7 +324,7 @@ pub fn ensure_scim_lookup_index_ready(table: &dyn TablePort, table_id: TableId) 
         for item in resp.items {
             let row: IdpUserRow = decode_payload(&item)?;
             if row.tenant == SCIM_TENANT && !row.user_id.is_empty() {
-                root_user_ids.insert(row.user_id);
+                root_user_ids.insert(row.0.user_id);
             }
         }
         if resp.last_evaluated_key.is_none() {
@@ -371,7 +361,7 @@ fn backfill_single_root_user(
     table_id: TableId,
     user_id: &str,
 ) -> Result<()> {
-    let pk = format!("USER#{SCIM_TENANT}#{user_id}");
+    let pk = contracts::directory::primary_key("USER", SCIM_TENANT, user_id);
     for _ in 0..MAX_BACKFILL_CAS_RETRIES {
         let Some(item) = table
             .get_item(&GetItemReq {

@@ -1,6 +1,6 @@
 //! Directory groups, expiring memberships, and effective principal tags.
 
-use super::{DirectoryService, PK_USER_PREFIX, SK_META, UserRecord, UserStatus, check_row};
+use super::{DirectoryService, SK_META, UserRecord, UserStatus, check_row};
 use crate::{
     idp::types::{GroupMembership, GroupRecord, validate_principal_tags},
     tables::{decode_payload, encode_json_item, set_ttl},
@@ -12,7 +12,6 @@ use model::{
 };
 use std::collections::BTreeMap;
 
-const PK_GROUP_PREFIX: &str = "GROUP#";
 const PK_MEMBER_PREFIX: &str = "MEMBER#";
 
 pub(super) fn new_membership_id() -> Result<[u8; 16]> {
@@ -28,31 +27,36 @@ fn matches_incarnation(value: Option<&AttributeValue>, expected: Option<[u8; 16]
 impl DirectoryService {
     // Bind an entity to a stable random incarnation on first use. SCIM
     // preserves extra payload fields. Keep its other fields and indexes intact.
-    fn bind_entity<T: serde::de::DeserializeOwned>(
+    fn bind_entity<T: serde::de::DeserializeOwned + serde::Serialize>(
         &self,
         pk: String,
-        validate: impl FnOnce(T) -> Result<Option<[u8; 16]>>,
+        validate: impl FnOnce(&mut T) -> Result<&mut Option<[u8; 16]>>,
     ) -> Result<([u8; 16], TransactWriteAction)> {
         let table_id = self.store.ids.idp_directory;
         let mut item = self
             .store
             .get_item(table_id, &pk, SK_META)?
             .ok_or(Error::NotFound)?;
-        let id = validate(decode_payload(&item)?)?;
+        let mut payload = decode_payload(&item)?;
+        let slot = validate(&mut payload)?;
         let Some(AttributeValue::S(raw)) = item.get("payload") else {
             return Err(Error::corruption("missing directory payload"));
         };
-        if let Some(id) = id {
+        if let Some(id) = *slot {
             return Ok((id, check_row(table_id, pk, raw)));
         }
         let condition = Some(auth::scim::user_row_condition(Some(raw)));
-        let mut payload: serde_json::Value = decode_payload(&item)?;
         let id = new_membership_id()?;
-        payload["membership_id"] = serde_json::json!(id);
-        item.insert(
-            "payload".into(),
-            AttributeValue::S(serde_json::to_string(&payload).map_err(Error::backend)?),
-        );
+        *slot = Some(id);
+        let raw = serde_json::to_string(&payload).map_err(Error::backend)?;
+        // A SCIM group edit based on the old revision must not erase the binding.
+        if item.contains_key("rev") {
+            item.insert(
+                "rev".into(),
+                AttributeValue::B(model::ChunkId::from_bytes(raw.as_bytes()).0.to_vec()),
+            );
+        }
+        item.insert("payload".into(), AttributeValue::S(raw));
         Ok((
             id,
             TransactWriteAction::Put {
@@ -78,22 +82,28 @@ impl DirectoryService {
             principal_tags,
             created_at_ms: now,
             group_id: None,
+            scim_members: Vec::new(),
+            extra: BTreeMap::new(),
             external_id: None,
             updated_at_ms: now,
         };
-        let pk = format!("{PK_GROUP_PREFIX}{tenant}#{group_name}");
-        let entity_sk = format!("{tenant}#{group_name}");
+        let pk = contracts::directory::primary_key("GROUP", tenant, group_name);
+        let entity_sk = contracts::directory::index_key(tenant, group_name);
         self.store.put_json_if_absent(
             self.store.ids.idp_directory,
             &pk,
             SK_META,
             &rec,
             |item| {
+                if let Some(AttributeValue::S(raw)) = item.get("payload") {
+                    let rev = model::ChunkId::from_bytes(raw.as_bytes());
+                    item.insert("rev".into(), AttributeValue::B(rev.0.to_vec()));
+                }
                 item.insert("entity_kind".to_owned(), AttributeValue::S("GROUP".into()));
                 item.insert("entity_sk".to_owned(), AttributeValue::S(entity_sk));
                 item.insert(
                     "gsi_tenant_group_pk".to_owned(),
-                    AttributeValue::S(format!("{tenant}#{group_name}")),
+                    AttributeValue::S(contracts::directory::index_key(tenant, group_name)),
                 );
             },
         )?;
@@ -128,21 +138,21 @@ impl DirectoryService {
         };
         let pk = format!("{PK_MEMBER_PREFIX}{tenant}#{user_id}");
         let (uid, user) = self.bind_entity(
-            format!("{PK_USER_PREFIX}{tenant}#{user_id}"),
-            |u: UserRecord| {
+            contracts::directory::primary_key("USER", tenant, user_id),
+            |u: &mut UserRecord| {
                 if u.tenant != tenant || u.user_id != user_id || u.status != UserStatus::Active {
                     return Err(Error::Unauthorized);
                 }
-                Ok(u.membership_id)
+                Ok(&mut u.membership_id)
             },
         )?;
         let (gid, group) = self.bind_entity(
-            format!("{PK_GROUP_PREFIX}{tenant}#{group_name}"),
-            |g: GroupRecord| {
+            contracts::directory::primary_key("GROUP", tenant, group_name),
+            |g: &mut GroupRecord| {
                 if g.tenant != tenant || g.group_name != group_name {
                     return Err(Error::Unauthorized);
                 }
-                Ok(g.membership_id)
+                Ok(&mut g.membership_id)
             },
         )?;
         let item = encode_json_item(&pk, group_name, &mem, |item| {
@@ -151,7 +161,7 @@ impl DirectoryService {
             item.insert("group_incarnation".into(), AttributeValue::B(gid.to_vec()));
             item.insert(
                 "gsi_tenant_group_pk".into(),
-                AttributeValue::S(format!("{tenant}#{group_name}")),
+                AttributeValue::S(contracts::directory::index_key(tenant, group_name)),
             );
         })?;
         self.store.table.transact_write(&TransactWriteReq {
@@ -211,7 +221,7 @@ impl DirectoryService {
             {
                 return Err(Error::InvalidArgument("invalid group claim value".into()));
             }
-            let gpk = format!("{PK_GROUP_PREFIX}{tenant}#{}", mem.group_name);
+            let gpk = contracts::directory::primary_key("GROUP", tenant, &mem.group_name);
             if user.status != UserStatus::Active
                 || mem.tenant != tenant
                 || mem.user_id != user_id

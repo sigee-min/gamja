@@ -1,8 +1,7 @@
 //! SCIM user CRUD, transactional lookup-index maintenance, and strongly consistent live lookup.
 
 use super::{
-    IdpDirectoryStore, KIND_USER, PK_SCIM_LOOKUP_EMAIL, PK_SCIM_LOOKUP_EXT, PK_SCIM_LOOKUP_UNAME,
-    SCIM_TENANT, SK_META,
+    IdpDirectoryStore, KIND_USER, SCIM_TENANT, SK_META,
     rows::{
         IdpUserRow, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK, append_scim_lookup_actions,
         decode_payload, scim_enrichment_from_user, scim_lookup_pks, user_row_condition,
@@ -30,7 +29,7 @@ impl IdpDirectoryStore {
         let Some(tid) = self.resolve_table_id_for_read()? else {
             return Ok(None);
         };
-        let pk = format!("USER#{SCIM_TENANT}#{id}");
+        let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
         let Some(item) = self.get_item(tid, &pk, SK_META)? else {
             return Ok(None);
         };
@@ -84,7 +83,7 @@ impl IdpDirectoryStore {
         };
 
         if let Some(tenant) = identity.tenant.as_deref() {
-            let pk = format!("USER#{tenant}#{}", identity.subject);
+            let pk = contracts::directory::primary_key("USER", tenant, &identity.subject);
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
                 return Ok(Some(ScimEnrichment {
                     user_id: identity.subject.clone(),
@@ -114,11 +113,11 @@ impl IdpDirectoryStore {
 
         let mut candidate_ids = BTreeSet::new();
         let mut lookup_pks = vec![
-            format!("{PK_SCIM_LOOKUP_EXT}{}", identity.subject),
-            format!("{PK_SCIM_LOOKUP_UNAME}{}", identity.subject),
+            contracts::directory::lookup_external(&identity.subject),
+            contracts::directory::lookup_name(&identity.subject),
         ];
         if let Some(email) = identity.email.as_deref().filter(|e| !e.is_empty()) {
-            lookup_pks.push(format!("{PK_SCIM_LOOKUP_EMAIL}{email}"));
+            lookup_pks.push(contracts::directory::lookup_email(email));
         }
         for pk in &lookup_pks {
             self.collect_lookup_user_ids(tid, pk, &mut candidate_ids)?;
@@ -128,7 +127,7 @@ impl IdpDirectoryStore {
 
         let mut active_match: Option<ScimEnrichment> = None;
         for user_id in candidate_ids {
-            let pk = format!("USER#{SCIM_TENANT}#{user_id}");
+            let pk = contracts::directory::primary_key("USER", SCIM_TENANT, &user_id);
             let Some(item) = self.get_item(tid, &pk, SK_META)? else {
                 continue;
             };
@@ -214,7 +213,7 @@ impl IdpDirectoryStore {
         if raw != expected_payload {
             return Err(Error::Conflict("concurrent user delete conflict".into()));
         }
-        let pk = format!("USER#{SCIM_TENANT}#{id}");
+        let pk = contracts::directory::primary_key("USER", SCIM_TENANT, id);
         let mut actions = vec![Arc::new(TransactWriteAction::Delete {
             table_id: tid,
             key: TableKey {
@@ -248,7 +247,7 @@ impl IdpDirectoryStore {
         let tid = self.table_id()?;
         let condition = Some(user_row_condition(prev.map(|(_, raw)| raw)));
         let payload = serde_json::to_string(row).map_err(Error::backend)?;
-        let pk = format!("USER#{}#{}", row.tenant, row.user_id);
+        let pk = contracts::directory::primary_key("USER", &row.tenant, &row.user_id);
         let mut item = BTreeMap::from([
             ("pk".to_owned(), AttributeValue::S(pk)),
             ("sk".to_owned(), AttributeValue::S(SK_META.to_owned())),
@@ -258,14 +257,14 @@ impl IdpDirectoryStore {
             ),
             (
                 "entity_sk".to_owned(),
-                AttributeValue::S(format!("{}#{}", row.tenant, row.user_id)),
+                AttributeValue::S(contracts::directory::index_key(&row.tenant, &row.user_id)),
             ),
             ("payload".to_owned(), AttributeValue::S(payload)),
         ]);
         if !row.email.is_empty() {
             item.insert(
                 "gsi_email_pk".to_owned(),
-                AttributeValue::S(format!("{}#{}", row.tenant, row.email)),
+                AttributeValue::S(contracts::directory::index_key(&row.tenant, &row.email)),
             );
         }
         let check_req = PutItemReq {
