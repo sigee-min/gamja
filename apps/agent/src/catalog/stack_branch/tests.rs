@@ -744,6 +744,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         .unwrap();
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].name, "snap-2");
+    assert!(page2.next_cursor.is_none());
 
     // Verify AgentBranchRpc::handle_stack_branch delegates cleanly.
     let rpc = AgentBranchRpc::new(
@@ -1832,6 +1833,58 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
     );
 }
 
+#[test]
+fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() -> Result<()> {
+    use contracts::branch_cow::{BRANCH_MAIN_LAST_GEN, branch_ts_key};
+    use std::time::Duration;
+    let fx = K4Fixture::open_new(1_700_000_100_000);
+    let dataset = fx.create_bucket("scope-photos");
+    let shard = fx.router.shard_for_dataset_healthy(dataset)?;
+    let store = shard.raw_store();
+    let ctx = alice_ctx();
+    let create = |ts| {
+        fx.stack.create(
+            &ctx,
+            CreateStackReq {
+                as_of: AsOfPoint::TimestampMs(ts),
+                ..scoped_req("at-cut")
+            },
+        )
+    };
+    let unavailable = |ts| {
+        StackBranchError::InvalidArgument(format!(
+            "stack history unavailable at timestamp {ts} on shard {}",
+            shard.shard_id
+        ))
+    };
+    let ts = 1234;
+    assert_eq!(create(ts).unwrap_err(), unavailable(ts));
+    let generation = store.snapshot()?.generation();
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&branch_ts_key(ts, generation), &[])],
+        Duration::from_secs(5),
+    )?;
+    assert_eq!(create(ts - 1).unwrap_err(), unavailable(ts - 1));
+    let (_, cuts) = fx
+        .stack
+        .initial_shard_cuts(AsOfPoint::TimestampMs(ts), [shard.shard_id].into())?;
+    assert_eq!(cuts[0].base_generation, generation);
+    assert_eq!(cuts[0].base_timestamp_ms, ts);
+    assert!(!cuts[0].latest);
+    let stack = create(ts)?;
+    assert_eq!(stack.members[0].base_generation, generation);
+    fx.stack.delete(&ctx, "at-cut")?;
+    // Force the storage reader through the corrupt generation path.
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(BRANCH_MAIN_LAST_GEN, b"bad")],
+        Duration::from_secs(5),
+    )?;
+    assert!(
+        matches!(create(ts),Err(StackBranchError::Internal(msg)) if msg.contains("last_write_gen"))
+    );
+    Ok(())
+}
+
 fn scoped_req(name: &str) -> CreateStackReq {
     CreateStackReq {
         name: name.into(),
@@ -1864,8 +1917,87 @@ pub(super) fn measure_write(item: &Item) {
 }
 
 #[test]
+fn typed_pin_targets_round_trip_each_service_and_reject_invalid_plans() {
+    use super::cut::{PlanIndex, ResolvedMember, ResourceId};
+    use MemberService::*;
+    use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
+    let cuts = [StackShardCut {
+        latest: false,
+        proof: None,
+        shard_id: 7,
+        anchored: false,
+        base_generation: 1,
+        base_timestamp_ms: 42,
+    }];
+    let rows = [
+        (
+            S3,
+            ResourceId::Dataset(DatasetId(u64::MAX)),
+            "dataset:18446744073709551615",
+        ),
+        (
+            Table,
+            ResourceId::Table(contracts::table::TableId(42)),
+            "table:42",
+        ),
+        (
+            Vector,
+            ResourceId::Table(contracts::table::TableId(8)),
+            "table:8",
+        ),
+        (Rdb, ResourceId::Database(u32::MAX), "database:4294967295"),
+        (S3, ResourceId::Dataset(DatasetId(1)), "dataset:1"),
+    ];
+    let initial = PlanIndex::placements(
+        rows.iter().map(|&(_, resource_id, _)| {
+            Ok(ResolvedMember {
+                shard_id: 7,
+                resource_id,
+            })
+        }),
+        &cuts,
+    )
+    .unwrap();
+    let mut members: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, &(service, id, text))| {
+            assert_eq!(id.to_string(), text);
+            StackMember {
+                service,
+                resource: "r".into(),
+                resource_id: text.into(),
+                shard_id: 7,
+                branch_id: stack_member_branch_id("test", service, i).unwrap(),
+                base_generation: 0,
+                base_timestamp_ms: 42,
+            }
+        })
+        .collect();
+    let recovered = PlanIndex::build(&members, &cuts).unwrap();
+    assert_eq!(initial.identities, recovered.identities);
+    assert_eq!(initial.targets, recovered.targets);
+    assert_eq!(
+        initial.targets[0].datasets,
+        [DatasetId(1), DatasetId(u64::MAX)]
+    );
+    assert!(initial.targets[0].non_dataset);
+    for (kind, id) in [
+        (S3, "dataset:01"),
+        (Table, "dataset:42"),
+        (Vector, "table:x"),
+        (Rdb, "database:4294967296"),
+        (Kv, "table:1"),
+    ] {
+        members[0].service = kind;
+        members[0].resource_id = id.into();
+        assert!(PlanIndex::build(&members, &cuts).is_err());
+    }
+}
+
+#[test]
 fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
-    use super::cut::{PlanIndex, member_dataset};
+    use super::cut::PlanIndex;
     use contracts::branch_stack::{StackMember, StackShardCut, stack_member_branch_id};
     for size in [1, 8, 64] {
         for shards in [1, size] {
@@ -1909,7 +2041,11 @@ fn indexed_targets_match_ordered_traversal_for_shared_and_distinct_shards() {
                     let ids: BTreeSet<_> = members
                         .iter()
                         .filter(|m| m.shard_id == cut.shard_id)
-                        .map(|m| member_dataset(m).unwrap())
+                        .map(|m| {
+                            m.resource_id
+                                .strip_prefix("dataset:")
+                                .map(|raw| DatasetId(raw.parse().unwrap()))
+                        })
                         .collect();
                     assert_eq!(targets.non_dataset, ids.contains(&None));
                     assert_eq!(
@@ -1995,6 +2131,8 @@ fn compact_checkpoints_survive_reopen_and_replay_without_plan_writes() {
         let reg = &fx.stack.registry;
         let ready = reg.get(&ctx, name).unwrap().unwrap();
         assert_eq!(ready.stack.state, StackState::Ready);
+        assert_eq!(ready.index.targets, stale.index.targets);
+        assert_eq!(ready.index.identities, stale.index.identities);
         assert_eq!(ready.stack.members.len(), size);
         assert_eq!(ready.shard_cuts, stale.shard_cuts);
         for (i, m) in ready.stack.members.iter().enumerate() {
@@ -2447,6 +2585,12 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
             },
         )
     };
+    for bad in ["", "??", "00000000000000000000000000", &"x".repeat(4096)] {
+        assert!(matches!(
+            list(&east, "snap-", Some(bad.into())),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
     let leading = list(&east, "snap-", None).unwrap();
     assert!(leading.items.is_empty());
     assert!(leading.next_cursor.is_some());

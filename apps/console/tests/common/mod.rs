@@ -318,7 +318,16 @@ pub struct MockBranchState {
     table_state: Arc<Mutex<TableState>>,
 }
 
+type StackList = dyn Fn(
+        contracts::branch_stack::StackAuthContext,
+        contracts::branch_stack::ListStackReq,
+    ) -> contracts::branch_stack::StackBranchResult<
+        contracts::branch_stack::Page<contracts::branch_stack::StackRef>,
+    > + Send
+    + Sync;
+
 pub struct MockBranchStateHandler {
+    pub stack_list: Mutex<Option<Box<StackList>>>,
     inner: Mutex<MockBranchState>,
     pub stack_calls: AtomicU64,
 }
@@ -329,6 +338,7 @@ impl MockBranchStateHandler {
         timestamps.insert(1_700_000_000_000, 1);
         Self {
             stack_calls: AtomicU64::new(0),
+            stack_list: Mutex::new(None),
             inner: Mutex::new(MockBranchState {
                 next_gen: 1,
                 branches: BTreeMap::new(),
@@ -1021,6 +1031,14 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
         };
 
         self.branch.stack_calls.fetch_add(1, Ordering::SeqCst);
+        if let StackBranchRpcReq::List { ctx, req } = req {
+            let handler = self.branch.stack_list.lock().unwrap();
+            return Ok(StackBranchRpcResp::Page(handler
+                .as_ref()
+                .ok_or(Error::NotFound)?(
+                ctx, req
+            )));
+        }
         let StackBranchRpcReq::Create { ctx, req } = req else {
             return Err(Error::NotFound);
         };
