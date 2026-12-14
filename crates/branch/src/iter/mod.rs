@@ -21,14 +21,6 @@ enum MergeLayer<'a> {
 }
 
 impl MergeLayer<'_> {
-    fn ensure_buffered(&mut self) -> Result<()> {
-        match self {
-            Self::Overlay(s) => s.ensure_buffered(),
-            Self::History(s) => s.ensure_buffered(),
-            Self::Base(s) => s.ensure_buffered(),
-        }
-    }
-
     fn head_key(&self) -> Option<&[u8]> {
         match self {
             Self::Overlay(s) => s.head_key(),
@@ -106,37 +98,57 @@ pub fn scan_delta(
     merge_layers(layers, range.forward, visit)
 }
 
+fn choose_head<'a>(
+    best: Option<(usize, &'a [u8])>,
+    candidate: (usize, &'a [u8]),
+    forward: bool,
+) -> Option<(usize, &'a [u8])> {
+    let Some((idx, key)) = best else {
+        return Some(candidate);
+    };
+    let (next_idx, next) = candidate;
+    let order = if forward {
+        next.cmp(key)
+    } else {
+        key.cmp(next)
+    };
+    if order.then(next_idx.cmp(&idx)).is_lt() {
+        Some(candidate)
+    } else {
+        best
+    }
+}
+
 fn merge_layers(
     mut layers: Vec<MergeLayer<'_>>,
     forward: bool,
     mut visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<bool>,
 ) -> Result<()> {
     loop {
-        for layer in &mut layers {
-            layer.ensure_buffered()?;
-        }
-        let mut best_idx: Option<usize> = None;
-        let mut best_key: Option<&[u8]> = None;
-        for (idx, layer) in layers.iter().enumerate() {
-            let Some(k) = layer.head_key() else {
-                continue;
-            };
-            let is_better = match best_key {
-                None => true,
-                Some(bk) => {
-                    if forward {
-                        k < bk
-                    } else {
-                        k > bk
-                    }
+        // Defer history until the closest overlay/base key is known. Keep the
+        // original layer index as the tie-breaker even though history runs last.
+        let mut history = None;
+        let mut best = None;
+        for (idx, layer) in layers.iter_mut().enumerate() {
+            match layer {
+                MergeLayer::History(iter) => {
+                    history = Some((idx, iter));
+                    continue;
                 }
-            };
-            if is_better {
-                best_idx = Some(idx);
-                best_key = Some(k);
+                MergeLayer::Overlay(iter) => iter.ensure_buffered()?,
+                MergeLayer::Base(iter) => iter.ensure_buffered()?,
+            }
+            if let Some(key) = layer.head_key() {
+                best = choose_head(best, (idx, key), forward);
             }
         }
-        let Some(chosen_idx) = best_idx else {
+        if let Some((idx, iter)) = history {
+            iter.ensure_through(best.map(|(_, key)| key))?;
+            if let Some(key) = iter.head_key() {
+                best = choose_head(best, (idx, key), forward);
+            }
+        }
+        let Some((chosen_idx, _)) = best else {
             break;
         };
         let (left, right) = layers.split_at_mut(chosen_idx + 1);
@@ -177,4 +189,108 @@ fn overlay_layers<'a>(
     }
 
     Ok(layers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{View, keys, view::OverlaySnapshot};
+    use contracts::branch::AsOfPoint;
+    use std::time::Duration;
+    use volume::{Limits, Store, device::Group};
+
+    type Row = (Vec<u8>, Vec<u8>);
+
+    fn scan(
+        view: &View,
+        snap: &Snapshot,
+        forward: bool,
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> Vec<Row> {
+        let mut rows = Vec::new();
+        view.scan_merged_range(snap, b"k/", Some(b"k0"), after, forward, |k, v| {
+            rows.push((k.to_vec(), v.to_vec()));
+            Ok(rows.len() < limit)
+        })
+        .unwrap();
+        rows
+    }
+
+    fn check_pages(store: &Store, cut: AsOfPoint, forward: bool, expected: &[Row]) -> usize {
+        let pinned = OverlaySnapshot::open(store, &BranchId::main(), Some(cut)).unwrap();
+        let snap = pinned.store_snapshot();
+        let view = View::open_branch(snap, &BranchId::main(), Some(cut)).unwrap();
+        let all = scan(&view, snap, forward, None, usize::MAX);
+        assert_eq!(all, expected);
+        history::VERSION_VISITS.set(0);
+        let mut after = None;
+        for row in &all {
+            let page = if forward {
+                pinned.scan_merged(b"k/", after, 1).unwrap()
+            } else {
+                scan(&view, snap, forward, after, 1)
+            };
+            assert_eq!(page, std::slice::from_ref(row));
+            after = Some(row.0.as_slice());
+        }
+        assert!(scan(&view, snap, forward, after, 1).is_empty());
+        history::VERSION_VISITS.get()
+    }
+
+    #[test]
+    fn one_row_pages_bound_history_visits_at_latest_and_older_cuts() {
+        for n in [64, 128] {
+            let dir = tempfile::tempdir().unwrap();
+            let group = Group::create_image(dir.path().join("paging.img"), 32 << 20).unwrap();
+            let store = Store::new(group, Limits::default()).unwrap();
+            let mut latest = Vec::new();
+            let mut older = Vec::new();
+            store
+                .transaction_wait(Duration::from_secs(5), |tx| {
+                    tx.put(keys::MAIN_LAST_GEN, &3_u64.to_be_bytes())?;
+                    for i in 0..n {
+                        let key = format!("k/{i:03}").into_bytes();
+                        tx.put(
+                            &keys::branch_hist_key(&key, 1)?,
+                            &keys::encode_live_value(b"stale")?,
+                        )?;
+                        // Include history-only keys, suppressed base keys and multiple
+                        // post-cut versions spanning the first reverse refill.
+                        if i % 8 != 0 {
+                            tx.put(&key, b"base")?;
+                            latest.push((key.clone(), b"base".to_vec()));
+                        }
+                        match i % 8 {
+                            0 | 2 => {
+                                for (generation, value) in [(2, b"old"), (3, b"new")] {
+                                    tx.put(
+                                        &keys::branch_hist_key(&key, generation)?,
+                                        &keys::encode_live_value(value)?,
+                                    )?;
+                                }
+                                older.push((key, b"old".to_vec()));
+                            }
+                            1 => {
+                                tx.put(&keys::branch_hist_key(&key, 2)?, &keys::encode_tombstone())?
+                            }
+                            _ => older.push((key, b"base".to_vec())),
+                        }
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            for forward in [true, false] {
+                let old_visits = check_pages(&store, AsOfPoint::Latest, forward, &latest);
+                let mixed_visits = check_pages(&store, AsOfPoint::Generation(1), forward, &older);
+                eprintln!("n={n} forward={forward} all_old={old_visits} mixed={mixed_visits}");
+                // One initial row and two growing refills (1 + 2 + 4)
+                // cover the lookahead for this repeating eight-key fixture.
+                assert!(old_visits <= 7 * n);
+                assert!(mixed_visits <= 7 * n);
+                latest.reverse();
+                older.reverse();
+            }
+        }
+    }
 }
