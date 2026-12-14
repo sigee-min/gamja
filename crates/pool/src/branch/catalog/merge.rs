@@ -31,14 +31,9 @@ impl BranchStore {
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
-        let (page, history_index_visits) = diff_merge::diff_branches(self, req)?;
-        Ok((
-            page,
-            DiffReadStats {
-                history_index_visits,
-                logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
-            },
-        ))
+        let (page, mut stats) = diff_merge::diff_branches(self, req)?;
+        stats.logical_key_reads = self.store.logical_key_reads().saturating_sub(before);
+        Ok((page, stats))
     }
 
     /// Merge `source_branch` into `target_branch` through registered per-service write-path appliers.
@@ -86,6 +81,7 @@ impl BranchStore {
             report,
             DiffReadStats {
                 history_index_visits: 0,
+                peak_history_keys: 0,
                 logical_key_reads: self.store.logical_key_reads().saturating_sub(before),
             },
         ))

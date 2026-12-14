@@ -10,6 +10,7 @@ use contracts::{
     },
     table::{Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey},
 };
+use model::Error;
 use volume::{
     Limits, Store,
     budget::{Class, MemoryBudget},
@@ -37,13 +38,13 @@ fn expired_window_releases_full_budget_before_cold_collection() -> Result<()> {
     let cache = CandidateCache(ShardedTtlClockCache::new(64, Duration::ZERO));
     cache.0.insert(old, Arc::new(full()?));
     assert_eq!(budget.stats().used_bytes, bytes);
-    let reader = cache.get_or_collect(new, full)?;
+    let reader = cache.get_or_collect(new, || full().map(Some))?.unwrap();
     assert!(cache.0.is_empty());
     assert_eq!(budget.stats().used_bytes, bytes);
 
     cache.0.insert(new, reader.clone());
     assert!(matches!(
-        cache.get_or_collect(old, full),
+        cache.get_or_collect(old, || full().map(Some)),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(cache.0.is_empty());
@@ -54,8 +55,10 @@ fn expired_window_releases_full_budget_before_cold_collection() -> Result<()> {
 
     let cache = CandidateCache::default();
     cache.0.insert(old, Arc::new(full()?));
-    let first = cache.get_or_collect(old, || panic!("live first page recollected"))?;
-    let second = cache.get_or_collect(old, full)?;
+    let first = cache
+        .get_or_collect(old, || panic!("live first page recollected"))?
+        .unwrap();
+    let second = cache.get_or_collect(old, || full().map(Some))?.unwrap();
     assert!(Arc::ptr_eq(&first, &second));
     cache.0.remove(&old);
     drop(first);
@@ -155,6 +158,7 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
         scan_typed_page(
             &mut ScanCtx {
                 history_index_visits: 0,
+                peak_history_keys: 0,
                 catalog: &branches,
                 snap: &snap,
                 registry: &registry,

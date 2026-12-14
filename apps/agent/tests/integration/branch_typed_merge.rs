@@ -399,6 +399,15 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     Ok(())
 }
 
+fn object_merge_store(shard: &pool::MicroStoreShard) -> pool::branch::BranchStore {
+    let objects = shard.user_objects();
+    shard.branch_store().with_merge_registry(Arc::new(
+        pool::branch::MergeApplierRegistry::new()
+            .with_s3_objects(objects.clone())
+            .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objects))),
+    ))
+}
+
 #[test]
 fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
     use contracts::{
@@ -432,11 +441,7 @@ fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
         let shard = stores.shard_for_dataset_healthy(ds)?;
         let rt = shard.runtime();
         let objs = shard.user_objects();
-        let store = shard.branch_store().with_merge_registry(Arc::new(
-            pool::branch::MergeApplierRegistry::new()
-                .with_s3_objects(objs.clone())
-                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
-        ));
+        let store = object_merge_store(&shard);
         for strategy in [MergeStrategy::FailOnConflict, MergeStrategy::PreferMain] {
             for (body, meta) in [(b"B", b"".as_slice()), (b"A", b""), (b"A", b"new")] {
                 let key = format!("pending-{}", cases.len());
@@ -504,11 +509,7 @@ fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
     let stores = open()?;
     let shard = stores.shard_for_dataset_healthy(ds)?;
     let objs = shard.user_objects();
-    let store = shard.branch_store().with_merge_registry(Arc::new(
-        pool::branch::MergeApplierRegistry::new()
-            .with_s3_objects(objs.clone())
-            .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
-    ));
+    let store = object_merge_store(&shard);
     for (req, b, report) in cases {
         let replay = store.merge_branch(&req)?;
         if req.strategy == MergeStrategy::PreferMain {
@@ -542,11 +543,7 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
     {
         let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
         let objs = shard.user_objects();
-        let store = shard.branch_store().with_merge_registry(Arc::new(
-            pool::branch::MergeApplierRegistry::new()
-                .with_s3_objects(objs.clone())
-                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
-        ));
+        let store = object_merge_store(&shard);
         for (key, strategy) in [
             ("same", MergeStrategy::FailOnConflict),
             ("meta", MergeStrategy::PreferMain),
@@ -600,11 +597,7 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
     {
         let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
         let objs = shard.user_objects();
-        let store = shard.branch_store().with_merge_registry(Arc::new(
-            pool::branch::MergeApplierRegistry::new()
-                .with_s3_objects(objs.clone())
-                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
-        ));
+        let store = object_merge_store(&shard);
         for (req, b, report) in cases {
             let replay = store.merge_branch(&req)?;
             assert_eq!(replay.conflicts, report.conflicts);
@@ -618,6 +611,9 @@ fn settled_merge_preserves_main_across_promotion() -> Result<()> {
                 branch_id: req.source_branch,
             })?;
         }
+        let snap = store.store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
     }
     pair.shutdown()
 }
@@ -1871,6 +1867,51 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             owner: None,
         })?;
         assert!(older_ref.base_generation < newer_ref.base_generation);
+        if delta_rows > 64 {
+            let mut req = DiffBranchReq {
+                source_branch: older.clone(),
+                target_branch: newer.clone(),
+                cursor: None,
+                limit: Some(1),
+            };
+            let (page, stats) = rt.branch_store().diff_branches_with_stats(&req)?;
+            let first_reads = stats.total_data_reads();
+            let mut total_reads = first_reads;
+            let mut cold = stats.history_index_visits;
+            assert!(stats.peak_history_keys <= 1);
+            let mut ordered = page.entries;
+            req.cursor = page.next_cursor;
+            drop((rt, store, shard, stores));
+            let (_stores, _shard, store, rt) = open()?;
+            while req.cursor.is_some() {
+                let unrelated = format!("unrelated-{}", ordered.len());
+                write_batch_rows(&rt, tid, &unrelated, "outside", 1)?;
+                let (page, stats) = rt.branch_store().diff_branches_with_stats(&req)?;
+                assert!(stats.peak_history_keys <= 1);
+                assert_eq!(page.entries.len(), 1);
+                cold += stats.history_index_visits;
+                total_reads += stats.total_data_reads();
+                ordered.extend(page.entries);
+                assert!(ordered.len() <= delta_rows as usize);
+                req.cursor = page.next_cursor;
+            }
+            assert_eq!(ordered.len(), delta_rows as usize);
+            let expected = (0..delta_rows - 1)
+                .map(|i| format!("row-{i:06}"))
+                .chain(std::iter::once("row-added-delta".into()));
+            for (entry, key) in ordered.iter().zip(expected) {
+                assert!(
+                    matches!(&entry.key,DiffKey::Table{pk,..} if pk.get("pk")==Some(&AttributeValue::S(key)))
+                );
+            }
+            for branch_id in [anchor, older, newer] {
+                rt.delete_branch(&DeleteBranchReq { branch_id })?;
+            }
+            let snap = store.snapshot()?;
+            assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+            assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+            return Ok((first_reads, total_reads - first_reads, cold, total_reads));
+        }
 
         let bs = rt.branch_store();
         let (page, diff_stats) = bs.diff_branches_with_stats(&DiffBranchReq {
@@ -1977,6 +2018,13 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
         ))
     }
 
+    let (_, _, cold, _) = measure_for_pre_base_history(80, 80)?;
+    let (_, _, double, _) = measure_for_pre_base_history(160, 160)?;
+    eprintln!("cold history visits {cold} -> {double}");
+    assert!(
+        double <= 2 * cold + 4 && double <= 6 * 160,
+        "cold history visits {cold} -> {double}"
+    );
     let (diff_small, _, _, _) = measure_for_pre_base_history(25, 5)?;
     let (diff_large, diff_after_post, _, _) = measure_for_pre_base_history(2_000, 5)?;
 

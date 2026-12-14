@@ -34,6 +34,8 @@ use volume::Store;
 pub struct DiffReadStats {
     pub logical_key_reads: u64,
     pub history_index_visits: u64,
+    /// Largest history candidate batch retained by the diff scanner.
+    pub peak_history_keys: usize,
 }
 
 impl DiffReadStats {
@@ -46,12 +48,12 @@ impl DiffReadStats {
 pub(super) fn diff_branches(
     catalog: &super::BranchStore,
     req: &DiffBranchReq,
-) -> Result<(DiffPage, u64)> {
+) -> Result<(DiffPage, DiffReadStats)> {
     let registry = catalog.merge_registry();
     let snap = catalog.store().snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
     if req.source_branch == req.target_branch {
-        return Ok((DiffPage::default(), 0));
+        return Ok((DiffPage::default(), DiffReadStats::default()));
     }
     let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
     let limit = req
@@ -60,6 +62,7 @@ pub(super) fn diff_branches(
         .min(MAX_BRANCH_DIFF_LIMIT);
     let mut scan_ctx = ScanCtx {
         history_index_visits: 0,
+        peak_history_keys: 0,
         catalog,
         snap: &snap,
         registry,
@@ -88,7 +91,11 @@ pub(super) fn diff_branches(
             entries,
             next_cursor,
         },
-        scan_ctx.history_index_visits,
+        DiffReadStats {
+            history_index_visits: scan_ctx.history_index_visits,
+            peak_history_keys: scan_ctx.peak_history_keys,
+            ..Default::default()
+        },
     ))
 }
 
@@ -189,6 +196,7 @@ pub(super) fn merge_branch_with_page_size(
             let overflow = 'pages: loop {
                 let mut scan_ctx = ScanCtx {
                     history_index_visits: 0,
+                    peak_history_keys: 0,
                     catalog,
                     snap: &snap,
                     registry,
@@ -249,7 +257,6 @@ pub(super) fn merge_branch_with_page_size(
         if pass == MergePass::Check {
             return Ok(report(&progress, vec![]));
         }
-        check_lease()?;
         // Do not serialize unrelated catalog operations behind the scan. Recheck
         // the incarnation and overlay generation under the lifecycle lock order.
         let _catalog = keys::lock_catalog();
@@ -264,6 +271,7 @@ pub(super) fn merge_branch_with_page_size(
             return Err(Error::conflict("merge source changed during admission"));
         }
         drop((live, snap));
+        check_lease()?;
         if recovering {
             // Persist the recovery policy before the writer consumes the existing cursor.
             progress.strategy = req.strategy;
@@ -309,6 +317,7 @@ pub(super) fn merge_branch_with_page_size(
         let snap = store.snapshot()?;
         let mut scan_ctx = ScanCtx {
             history_index_visits: 0,
+            peak_history_keys: 0,
             catalog,
             snap: &snap,
             registry,

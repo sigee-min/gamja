@@ -37,6 +37,7 @@ pub(super) struct ScannedChange {
 
 pub(super) struct ScanCtx<'a> {
     pub(super) history_index_visits: u64,
+    pub(super) peak_history_keys: usize,
     pub(super) catalog: &'a super::BranchStore,
     pub(super) snap: &'a Snapshot,
     pub(super) registry: &'a MergeApplierRegistry,
@@ -224,7 +225,7 @@ pub(super) fn scan_typed_page(
         src_iter.ensure_buffered()?;
         dst_iter.ensure_buffered()?;
         for iter in &mut extra {
-            iter.ensure_buffered()?;
+            iter.ensure_buffered(ctx)?;
         }
         let Some(user_key) = src_iter
             .head_key()
@@ -348,10 +349,10 @@ impl ExtraScanner<'_> {
             }
         }
     }
-    fn ensure_buffered(&mut self) -> Result<()> {
+    fn ensure_buffered(&mut self, ctx: &mut ScanCtx<'_>) -> Result<()> {
         match self {
             Self::Overlay(i) => i.ensure_buffered(),
-            Self::Changed(_) => Ok(()),
+            Self::Changed(keys) => keys.ensure_buffered(ctx),
         }
     }
 }
