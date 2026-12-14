@@ -8,34 +8,19 @@ use crate::{
     vector::data::{Rng, nanos},
 };
 use bytes::Bytes;
-use contracts::{
-    ObjectService,
-    shard::{ReadBody, ReadReply},
-    table::PlatformTableClient,
-    test_support::MemTable,
-};
-use futures_util::StreamExt;
-use model::{
-    ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
-    OperationId, PreparedReceipt,
-};
-use parking_lot::RwLock;
-use s3s::{
-    S3, S3Request,
-    auth::Credentials,
-    dto::{GetObjectInput, PutObjectInput, StreamingBlob},
-};
+use model::{DatasetId, Error};
 use std::{
-    collections::HashMap,
+    collections::HashMap as ObjectMap,
     fs,
-    io::{Read, Write},
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
 };
-
+#[path = "../s3_fixture.rs"]
+mod fixture;
+const DIRECTORY_ERROR: &str = "bench static directory";
 const BUCKET: &str = "bench-bucket";
 const DATASET: DatasetId = DatasetId(7);
 const ACCESS_KEY: &str = "AKBENCH0001";
@@ -43,186 +28,6 @@ const SECRET_KEY: &str = "SKBENCH0001SECRET";
 const SMALL_BYTES: usize = 4 * 1024;
 const MEDIUM_BYTES: usize = 64 * 1024;
 const CONCURRENT_TASKS: usize = 8;
-
-#[derive(Clone)]
-struct StoredObj {
-    info: ObjectInfo,
-    data: Bytes,
-}
-
-struct MemReadBody(Bytes);
-
-impl ReadBody for MemReadBody {
-    fn copy(self: Box<Self>, offset: u64, length: u64, out: &mut dyn Write) -> model::Result<()> {
-        let start = usize::try_from(offset).map_err(|_| Error::InvalidArgument("offset".into()))?;
-        let len = usize::try_from(length).map_err(|_| Error::InvalidArgument("length".into()))?;
-        let end = start
-            .checked_add(len)
-            .filter(|&e| e <= self.0.len())
-            .ok_or(Error::InvalidArgument("range".into()))?;
-        out.write_all(&self.0[start..end])?;
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct BenchMemObjects {
-    map: RwLock<HashMap<(DatasetId, String), StoredObj>>,
-    next_op: AtomicU64,
-}
-
-impl BenchMemObjects {
-    fn store_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        data: Bytes,
-        metadata: &[u8],
-    ) -> model::Result<ObjectInfo> {
-        let op = self.next_op.fetch_add(1, Ordering::Relaxed) + 1;
-        let receipt = PreparedReceipt {
-            dataset_id: dataset,
-            operation_id: OperationId(op as u128),
-            logical_bytes: data.len() as u64,
-            content_hash: ChunkId::from_bytes(&data),
-        };
-        let committed = CommittedObject {
-            dataset_id: dataset,
-            key: key.to_owned(),
-            generation: op,
-            receipt,
-        };
-        let info = ObjectInfo::from_blob(committed, metadata.to_vec())?;
-        self.map.write().insert(
-            (dataset, key.to_owned()),
-            StoredObj {
-                info: info.clone(),
-                data,
-            },
-        );
-        Ok(info)
-    }
-}
-
-impl ObjectService for BenchMemObjects {
-    fn open_read(&self, dataset: DatasetId, key: &str) -> Option<model::Result<ReadReply>> {
-        let guard = self.map.read();
-        let entry = match guard.get(&(dataset, key.to_owned())) {
-            Some(e) => e.clone(),
-            None => return Some(Err(Error::NotFound)),
-        };
-        Some(Ok(ReadReply {
-            object: entry.info,
-            body: Box::new(MemReadBody(entry.data)),
-        }))
-    }
-
-    fn head_object(&self, dataset: DatasetId, key: &str) -> model::Result<ObjectInfo> {
-        self.map
-            .read()
-            .get(&(dataset, key.to_owned()))
-            .map(|e| e.info.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        _condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> model::Result<model::PutOutcome> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        self.store_bytes(dataset, key, Bytes::from(buf), metadata)
-            .map(|info| model::PutOutcome::Committed {
-                stored_bytes: info.size,
-                info,
-            })
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        _condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> model::Result<model::PutOutcome> {
-        self.store_bytes(dataset, key, Bytes::copy_from_slice(input), metadata)
-            .map(|info| model::PutOutcome::Committed {
-                stored_bytes: info.size,
-                info,
-            })
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> model::Result<()> {
-        let guard = self.map.read();
-        let entry = guard
-            .get(&(object.dataset_id, object.key.clone()))
-            .ok_or(Error::NotFound)?;
-        let start = usize::try_from(offset).map_err(|_| Error::InvalidArgument("offset".into()))?;
-        let len = usize::try_from(length).map_err(|_| Error::InvalidArgument("length".into()))?;
-        let end = start
-            .checked_add(len)
-            .filter(|&e| e <= entry.data.len())
-            .ok_or(Error::InvalidArgument("range".into()))?;
-        output.write_all(&entry.data[start..end])?;
-        Ok(())
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        _condition: ObjectCondition,
-    ) -> model::Result<()> {
-        self.map.write().remove(&(dataset, key.to_owned()));
-        Ok(())
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        _after: Option<&str>,
-        limit: usize,
-    ) -> model::Result<ObjectPage> {
-        let guard = self.map.read();
-        let objects: Vec<ObjectInfo> = guard
-            .iter()
-            .filter(|((ds, k), _)| *ds == dataset && k.starts_with(prefix))
-            .take(limit)
-            .map(|(_, v)| v.info.clone())
-            .collect();
-        Ok(ObjectPage {
-            objects,
-            next_cursor: None,
-        })
-    }
-
-    fn rename_object(
-        &self,
-        dataset: DatasetId,
-        source: &str,
-        destination: &str,
-    ) -> model::Result<()> {
-        let mut guard = self.map.write();
-        let mut entry = guard
-            .remove(&(dataset, source.to_owned()))
-            .ok_or(Error::NotFound)?;
-        entry.info.key = destination.to_owned();
-        guard.insert((dataset, destination.to_owned()), entry);
-        Ok(())
-    }
-}
 
 fn fill_payload(seed: u64, len: usize) -> Bytes {
     let mut rng = Rng::new(seed);
@@ -233,136 +38,6 @@ fn fill_payload(seed: u64, len: usize) -> Bytes {
         chunk.copy_from_slice(&b[..n]);
     }
     Bytes::from(buf)
-}
-
-fn make_request<T>(input: T, method: http::Method, path: &str) -> S3Request<T> {
-    let uri = path
-        .parse::<http::Uri>()
-        .unwrap_or_else(|_| http::Uri::from_static("/"));
-    S3Request {
-        input,
-        method,
-        uri,
-        headers: http::HeaderMap::new(),
-        extensions: http::Extensions::new(),
-        credentials: Some(Credentials {
-            access_key: ACCESS_KEY.into(),
-            secret_key: SECRET_KEY.into(),
-        }),
-        region: None,
-        service: Some("s3".into()),
-        trailing_headers: None,
-    }
-}
-
-async fn drain_get(gateway: &s3::Gateway, key: &str, expected_len: usize) -> bool {
-    let input = GetObjectInput::builder()
-        .bucket(BUCKET.to_owned())
-        .key(key.to_owned())
-        .build()
-        .ok();
-    let Some(input) = input else {
-        return false;
-    };
-    let mut req = make_request(input, http::Method::GET, &format!("/{BUCKET}/{key}"));
-    if s3::authenticate_in_process(
-        gateway,
-        &mut req,
-        BUCKET,
-        contracts::iam_actions::s3::GET_OBJECT,
-    )
-    .await
-    .is_err()
-    {
-        return false;
-    }
-    let Ok(resp) = gateway.get_object(req).await else {
-        return false;
-    };
-    let Some(mut body) = resp.output.body else {
-        return expected_len == 0;
-    };
-    let mut total = 0usize;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(bytes) => total += bytes.len(),
-            Err(_) => return false,
-        }
-    }
-    total == expected_len
-}
-
-async fn do_put(gateway: &s3::Gateway, key: &str, payload: Bytes) -> bool {
-    let len = payload.len() as i64;
-    let input = PutObjectInput::builder()
-        .bucket(BUCKET.to_owned())
-        .key(key.to_owned())
-        .content_length(Some(len))
-        .body(Some(StreamingBlob::from(payload)))
-        .build()
-        .ok();
-    let Some(input) = input else {
-        return false;
-    };
-    let mut req = make_request(input, http::Method::PUT, &format!("/{BUCKET}/{key}"));
-    if s3::authenticate_in_process(gateway, &mut req, BUCKET, "s3:PutObject")
-        .await
-        .is_err()
-    {
-        return false;
-    }
-    gateway.put_object(req).await.is_ok()
-}
-
-struct BenchAllowAllProvider;
-
-impl s3::CredentialProvider for BenchAllowAllProvider {
-    fn lookup<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        access_key: &'life1 str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = model::Result<Option<s3::SigningCredential>>>
-                + Send
-                + 'async_trait,
-        >,
-    >
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        let matched = access_key == ACCESS_KEY;
-        Box::pin(std::future::ready(Ok(matched.then(|| {
-            s3::SigningCredential {
-                secret_key: SECRET_KEY.into(),
-                session_token: None,
-                expires_at: None,
-                principal: format!("user:{ACCESS_KEY}"),
-            }
-        }))))
-    }
-
-    fn authorize<'life0, 'life1, 'life2, 'life3, 'life4, 'async_trait>(
-        &'life0 self,
-        access_key: &'life1 str,
-        _: Option<&'life2 str>,
-        _: &'life3 str,
-        _: &'life4 str,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = model::Result<bool>> + Send + 'async_trait>,
-    >
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        'life3: 'async_trait,
-        'life4: 'async_trait,
-        Self: 'async_trait,
-    {
-        let matched = access_key == ACCESS_KEY;
-        Box::pin(std::future::ready(Ok(matched)))
-    }
 }
 
 struct BudgetCharge {
@@ -402,64 +77,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("s3");
     fs::create_dir(&dir)?;
 
-    let objects = Arc::new(BenchMemObjects::default());
-    let parts = Arc::new(BenchMemObjects::default());
-    let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-
-    struct BenchBucketDirectory;
-    impl contracts::containers::Directory for BenchBucketDirectory {
-        fn containers(
-            &self,
-            kind: contracts::containers::Kind,
-        ) -> model::Result<Vec<contracts::containers::Container>> {
-            if kind != contracts::containers::Kind::Bucket {
-                return Ok(Vec::new());
-            }
-            Ok(vec![contracts::containers::Container {
-                kind: contracts::containers::Kind::Bucket,
-                id: BUCKET.to_owned(),
-                name: BUCKET.to_owned(),
-                dataset: DATASET.0,
-                revision: 1,
-                slot: 0,
-                read_only: false,
-                creation_token: None,
-            }])
-        }
-        fn create(
-            &self,
-            _: contracts::containers::Create,
-        ) -> model::Result<contracts::containers::Container> {
-            Err(model::Error::InvalidArgument(
-                "bench static directory".into(),
-            ))
-        }
-        fn delete(&self, _: contracts::containers::Kind, _: &str, _: u64) -> model::Result<()> {
-            Err(model::Error::InvalidArgument(
-                "bench static directory".into(),
-            ))
-        }
-        fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-            Ok(Box::new(()))
-        }
-        fn bucket(&self, name: &str) -> model::Result<DatasetId> {
-            (name == BUCKET)
-                .then_some(DATASET)
-                .ok_or(model::Error::NotFound)
-        }
-    }
-
-    let mut cfg = s3::Config::new(
-        s3::PersistentState { tables, parts },
-        Arc::new(BenchBucketDirectory),
-    );
-    cfg.security.credential_provider = Some(Arc::new(BenchAllowAllProvider));
-    cfg.limits.storage_workers = 16;
-    cfg.limits.read_workers = 16;
-    cfg.limits.max_active_requests = 64;
-    cfg.admission.memory_reserve = Some(bounded_memory_reserve(64 * 1024 * 1024));
-    let gateway = s3::Gateway::new(objects, cfg)?;
-
+    let gateway = fixture::gateway(16, 64, Some(bounded_memory_reserve(64 * 1024 * 1024)))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -473,8 +91,8 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         // Warmup
         for i in 0..8 {
             let k = format!("warm/{i}");
-            let _ = do_put(&gateway, &k, payload_4k.clone()).await;
-            let _ = drain_get(&gateway, &k, SMALL_BYTES).await;
+            let _ = fixture::put(&gateway, &k, payload_4k.clone()).await;
+            let _ = fixture::drain(&gateway, &k, SMALL_BYTES).await;
         }
 
         // 1) In-process PutObject 4 KiB
@@ -483,7 +101,9 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..iters {
             let key = format!("obj4k/{i:06}");
             let t0 = Instant::now();
-            let ok = do_put(&gateway, &key, payload_4k.clone()).await;
+            let ok = fixture::put(&gateway, &key, payload_4k.clone())
+                .await
+                .is_ok();
             put4k.push(nanos(t0), if ok { SMALL_BYTES as u64 } else { 0 }, ok);
         }
         let put4k_elapsed = nanos(wall);
@@ -494,7 +114,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..iters {
             let key = format!("obj4k/{:06}", i % iters);
             let t0 = Instant::now();
-            let ok = drain_get(&gateway, &key, SMALL_BYTES).await;
+            let ok = fixture::drain(&gateway, &key, SMALL_BYTES).await.is_ok();
             get4k.push(nanos(t0), if ok { SMALL_BYTES as u64 } else { 0 }, ok);
         }
         let get4k_elapsed = nanos(wall);
@@ -510,7 +130,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
                 for op in 0..per_task {
                     let key = format!("obj4k/{:06}", (tid * per_task + op) % iters);
                     let t0 = Instant::now();
-                    let ok = drain_get(&gw, &key, SMALL_BYTES).await;
+                    let ok = fixture::drain(&gw, &key, SMALL_BYTES).await.is_ok();
                     local.push((nanos(t0), ok));
                 }
                 local
@@ -532,7 +152,9 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..med_iters {
             let key = format!("obj64k/{i:06}");
             let t0 = Instant::now();
-            let ok = do_put(&gateway, &key, payload_64k.clone()).await;
+            let ok = fixture::put(&gateway, &key, payload_64k.clone())
+                .await
+                .is_ok();
             put64k.push(nanos(t0), if ok { MEDIUM_BYTES as u64 } else { 0 }, ok);
         }
         let put64k_elapsed = nanos(wall);
@@ -543,7 +165,7 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
         for i in 0..med_iters {
             let key = format!("obj64k/{:06}", i % med_iters);
             let t0 = Instant::now();
-            let ok = drain_get(&gateway, &key, MEDIUM_BYTES).await;
+            let ok = fixture::drain(&gateway, &key, MEDIUM_BYTES).await.is_ok();
             get64k.push(nanos(t0), if ok { MEDIUM_BYTES as u64 } else { 0 }, ok);
         }
         let get64k_elapsed = nanos(wall);
@@ -591,4 +213,28 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
             ),
         ])
     })
+}
+
+#[test]
+fn partial_read_releases_budget_on_drop() -> Result<()> {
+    use futures_util::StreamExt;
+    let limit = 64 * 1024 * 1024;
+    let reserve = bounded_memory_reserve(limit);
+    let gw = fixture::gateway(1, 8, Some(reserve.clone()))?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let len = 32 * MEDIUM_BYTES;
+            fixture::put(&gw, "partial", fill_payload(1, len)).await?;
+            let mut body = fixture::get(&gw, "partial").await?;
+            let first = body.next().await.ok_or("empty body")??;
+            assert!(first.len() < len);
+            assert!(matches!(reserve(limit), Err(Error::ResourceExhausted(_))));
+            drop(first);
+            drop(body);
+            gw.quiesce(std::time::Duration::from_secs(2)).await?;
+            drop(reserve(limit)?);
+            Ok(())
+        })
 }
