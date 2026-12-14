@@ -4,8 +4,11 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
-        codec::{decode_lsi_value, parse_pk_ord_from_row_key, row_is_expired},
-        projection::{enforce_split_range_snapshot, project_gsi_item, resolve_lsi_value},
+        codec::{parse_pk_ord_from_row_key, row_is_expired},
+        projection::{
+            GsiCandidate, GsiOwner, check_split_range, current_gsi_projection,
+            enforce_split_range_snapshot, load_split_state_snapshot, resolve_lsi_value,
+        },
         scanner::{
             PageCollector, PreparedQuery, ResolvedIndex, gsi_sk_bounds, lsi_sk_bounds, pk_segment,
             primary_query_start_after, primary_sk_bounds, secondary_start_after,
@@ -102,7 +105,7 @@ impl TableEngine {
         match prepared.index() {
             ResolvedIndex::Primary => scan_branch_primary(&ctx, &mut page)?,
             ResolvedIndex::Lsi(lsi) => scan_branch_lsi(&ctx, lsi, &mut page)?,
-            ResolvedIndex::Gsi(gsi) => scan_branch_gsi(&ctx, gsi, &mut page)?,
+            ResolvedIndex::Gsi(gsi) => scan_branch_gsi(self, &ctx, gsi, &mut page)?,
         }
         self.record_read(req.table_id);
         Ok(page.into_query_resp())
@@ -254,6 +257,7 @@ fn visible_index_base_row(
 }
 
 fn scan_branch_gsi(
+    engine: &TableEngine,
     ctx: &BranchQueryCtx<'_>,
     gsi: &GlobalSecondaryIndex,
     page: &mut PageCollector<'_>,
@@ -262,29 +266,36 @@ fn scan_branch_gsi(
     let prefix = keys::gsi_pk_prefix(ctx.req.table_id, gsi_id, &ctx.prepared.parsed.pk)?;
     let (range_start, range_end) = gsi_sk_bounds(&prefix, ctx.prepared.parsed.sk.as_ref())?;
     let start_after = secondary_start_after(ctx.req, ctx.prepared, gsi_id)?;
+    let schema = &ctx.prepared.schema;
+    let route = engine.gsi_route(schema, GsiOwner::Index(&gsi.name, &ctx.prepared.parsed.pk))?;
+    let split = load_split_state_snapshot(ctx.snap, schema.id)?;
+    let now_secs = (engine.now_ms)() / 1000;
     ctx.view.scan_merged_range(
         ctx.snap,
         &range_start,
         range_end.as_deref(),
         start_after,
         ctx.req.scan_index_forward,
-        |k, v| {
+        |k, _| {
             if !page.has_budget() {
                 return Ok(false);
             }
-            let (gsi_pk, _, base_key) = keys::decode_gsi_key(ctx.req.table_id, gsi_id, k)?;
-            let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
+            let (pk, sk, base) = keys::decode_gsi_key(schema.id, gsi_id, k)?;
+            route.require_branch_local(GsiOwner::Base(&base))?;
+            check_split_range(&split, schema.id, &base.pk)?;
+            let Some(raw) = visible_index_base_row(ctx, &base)? else {
                 return Ok(true);
             };
-            let item = match decode_lsi_value(v)? {
-                Some(it) => it,
-                None => {
-                    let full = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
-                    project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
-                }
+            let candidate = GsiCandidate {
+                index: TableKey { pk, sk },
+                base,
             };
-            page.accept_secondary(gsi_pk, item, |_| Ok(k.to_vec()))?;
+            let row = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
+            if let Some(item) = current_gsi_projection(schema, gsi, &candidate, row, now_secs)? {
+                page.accept_secondary(candidate.index.pk, item, |_| Ok(k.to_vec()))?;
+            }
             Ok(true)
         },
-    )
+    )?;
+    route.revalidate()
 }

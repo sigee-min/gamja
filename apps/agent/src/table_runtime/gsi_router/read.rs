@@ -1,16 +1,16 @@
-//! Resolve bounded GSI batches against the owners in a single directory snapshot.
+//! Pin one directory for GSI batch resolution and branch co-location checks.
 use super::{GsiPartitionRouter, GsiPartitionTarget};
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        BatchGetReq, BatchGetResp, BatchGetTableKeys, Item, KeyScalar, PartitionDirectorySnapshot,
+        BatchGetReq, BatchGetResp, BatchGetTableKeys, Item, PartitionDirectorySnapshot,
         PartitionRange, StreamConsumerPort, TableId, TableKey, TablePort, TableSchema,
         partition_out_of_split_range,
     },
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-use table::engine::projection::{GsiCandidate, GsiPage, GsiResolver};
+use table::engine::projection::{GsiCandidate, GsiOwner, GsiPage, GsiResolver};
 
 pub trait GsiPeer: StreamConsumerPort {
     fn fenced_batch_get(
@@ -37,13 +37,14 @@ pub(super) struct RoutedResolver(pub Arc<dyn GsiPartitionRouter>);
 struct Page<'a> {
     router: &'a dyn GsiPartitionRouter,
     directory: PartitionDirectorySnapshot,
+    local_group: ReplicaGroupId,
 }
 
 impl GsiResolver for RoutedResolver {
-    fn begin(&self, table: TableId, index: &str, pk: &KeyScalar) -> Result<Box<dyn GsiPage + '_>> {
+    fn begin(&self, table: TableId, owner: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
         let directory = self.0.current_directory(table)?;
         directory.validate()?;
-        let owner = directory.locate_gsi(index, &pk.encode_order_key()?)?;
+        let owner = owner.locate(&directory)?;
         if directory.table_id != table
             || !matches!(self.0.target_for_range(owner)?, GsiPartitionTarget::Local(id) if id == owner.id)
         {
@@ -51,12 +52,22 @@ impl GsiResolver for RoutedResolver {
         }
         Ok(Box::new(Page {
             router: self.0.as_ref(),
+            local_group: owner.group_id,
             directory,
         }))
     }
 }
 
 impl GsiPage for Page<'_> {
+    fn require_branch_local(&self, owner: GsiOwner<'_>) -> Result<()> {
+        if owner.locate(&self.directory)?.group_id != self.local_group {
+            return Err(Error::InvalidArgument(
+                "branch GSI and base row must share a replica group".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn resolve(
         &self,
         schema: &TableSchema,
@@ -65,9 +76,7 @@ impl GsiPage for Page<'_> {
     ) -> Result<Vec<Option<Item>>> {
         let mut groups: BTreeMap<ReplicaGroupId, (&PartitionRange, Vec<usize>)> = BTreeMap::new();
         for (ordinal, candidate) in candidates.iter().enumerate() {
-            let range = self
-                .directory
-                .locate(&candidate.base.encode_partition_key()?)?;
+            let range = GsiOwner::Base(&candidate.base).locate(&self.directory)?;
             groups
                 .entry(range.group_id)
                 .or_insert_with(|| (range, Vec::new()))
