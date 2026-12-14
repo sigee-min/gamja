@@ -440,7 +440,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         },
         "stack-v2",
         1,
-        None,
+        Some(ds),
     )?;
     assert_eq!(stk_created.owner.as_ref(), Some(&alice));
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_stk)?, &b_stk, Some(&alice));
@@ -471,6 +471,22 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     );
     assert_eq!(crate::branch::active_pin_count(&store.snapshot()?)?, pins);
     store.put_kv(&key, &original)?;
+    // The reverse pin entry binds the dataset as well as the branch incarnation.
+    let owner = branch::keys::member_key(&stk_created);
+    let binding = store.get(&owner)?.unwrap();
+    assert_eq!(
+        branch::keys::branch_pin_datasets(&binding)?,
+        ds.0.to_be_bytes()
+    );
+    let mut swapped = binding.to_vec();
+    *swapped.last_mut().unwrap() ^= 1;
+    store.put_kv(&owner, &swapped)?;
+    assert!(matches!(
+        branches.fenced_delete_branch(&req, "stack-v2", 2, crate::branch::AnchorPhase::Deleting),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(crate::branch::active_pin_count(&store.snapshot()?)?, pins);
+    store.put_kv(&owner, &binding)?;
     branches.fenced_delete_branch(
         &DeleteBranchReq {
             branch_id: b_stk.clone(),
@@ -480,7 +496,11 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         crate::branch::AnchorPhase::Deleting,
     )?;
 
-    assert!(store.get(&branch::keys::member_key(&b_stk))?.is_none());
+    assert!(store.get(&owner)?.is_none());
+    assert_eq!(
+        crate::branch::active_pin_count(&store.snapshot()?)?,
+        pins - 1
+    );
     // 4. Merge preserves BOTH source (Merged) and target adopted owners as GJBR02.
     branches.merge_branch(&MergeBranchReq {
         source_branch: b_src.clone(),
@@ -577,9 +597,10 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
             },
         )?;
     }
+    let meta = branches.get_branch(&member)?;
     store.put_kv(
-        &branch::keys::member_key(&member),
-        &branch::keys::member_identity("pending", &branches.get_branch(&member)?)?,
+        &branch::keys::member_key(&meta),
+        &branch::keys::member_identity("pending", &meta, &[])?,
     )?;
     source.latch_gjbr02();
     branches.open_view(&target, None)?.put(b"key", b"v")?;

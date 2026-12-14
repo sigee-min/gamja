@@ -318,12 +318,6 @@ impl BranchStore {
         if let Some(edge) = branch::view::child_edge(&branch_ref) {
             ops.push(OwnedKvOp::Put(edge, Vec::new()));
         }
-        if let Some(stack) = stack {
-            ops.push(OwnedKvOp::Put(
-                keys::member_key(&req.branch_id),
-                keys::member_identity(stack, &branch_ref)?,
-            ));
-        }
         ops.push(OwnedKvOp::Put(meta_key, encoded_ref));
         stage_pins(
             &mut ops,
@@ -332,7 +326,8 @@ impl BranchStore {
             HistoryPinKind::Branch,
             dataset.as_slice(),
             dataset.is_none().then(|| encoded_state.clone()),
-        );
+            stack.map(|stack| (stack, &branch_ref)),
+        )?;
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
@@ -404,8 +399,10 @@ impl BranchStore {
         if let Some(stack) = stack {
             keys::verify_member(&snap_check, stack, &branch_ref)?;
         } else if snap_check
-            .get_with(&keys::member_key(&req.branch_id), |_| Ok(()))?
-            .is_some()
+            .get_with(&keys::member_key(&branch_ref), |raw| {
+                Ok(keys::branch_pin_datasets(raw)?.len() != raw.len())
+            })?
+            .unwrap_or(false)
         {
             return Err(Error::conflict("managed branch"));
         }
@@ -529,7 +526,6 @@ impl BranchStore {
         let mut final_ops = vec![
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
-            OwnedKvOp::Delete(keys::member_key(&branch_ref.branch_id)),
             OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
         release_pins(

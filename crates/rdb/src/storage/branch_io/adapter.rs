@@ -211,10 +211,10 @@ impl<'a> RdbBranchAdapter<'a> {
             KvOp::Put(&pin, &state),
             KvOp::Put(intent, &record),
         ];
-        let member_key = bkeys::member_key(id);
+        let member_key = bkeys::member_key(&meta);
         let identity;
         if let Some(stack) = self.stack {
-            identity = bkeys::member_identity(stack, &meta)?;
+            identity = bkeys::member_identity(stack, &meta, &[])?;
             ops.push(KvOp::Put(&member_key, &identity));
         }
         let edge = view::child_edge(&meta);
@@ -462,7 +462,7 @@ impl BranchPort for RdbBranchAdapter<'_> {
         let _catalog = bkeys::lock_catalog();
         let _overlay = bkeys::lock_overlay(id);
         let edge = view::child_edge(&meta);
-        let member_key = bkeys::member_key(id);
+        let member_key = bkeys::member_key(&meta);
         let mut ops = vec![KvOp::Delete(&key), KvOp::Delete(&member_key)];
         if let Some(edge) = &edge {
             ops.push(KvOp::Delete(edge));

@@ -145,7 +145,8 @@ impl BranchStore {
                 HistoryPinKind::PitSaga,
                 &[],
                 None,
-            );
+                None,
+            )?;
         }
         commit_branch_ops(&self.store, self.bridge(), &ops, true)?;
         Ok(Some(updated))
@@ -257,13 +258,7 @@ impl BranchStore {
             last_overlay_gen: 0,
         };
         let encoded_state = state.encode().to_vec();
-        let mut ops = vec![
-            OwnedKvOp::Put(meta_key, encoded_ref),
-            OwnedKvOp::Put(
-                keys::member_key(&req.branch_id),
-                keys::member_identity(stack_id, &branch_ref)?,
-            ),
-        ];
+        let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
         stage_pins(
             &mut ops,
             base_generation,
@@ -271,7 +266,8 @@ impl BranchStore {
             HistoryPinKind::Branch,
             dataset.as_slice(),
             dataset.is_none().then(|| encoded_state.clone()),
-        );
+            Some((stack_id, &branch_ref)),
+        )?;
         ops.push(OwnedKvOp::Put(
             keys::branch_state_key(&req.branch_id),
             encoded_state,
