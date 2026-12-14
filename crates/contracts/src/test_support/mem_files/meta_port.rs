@@ -1,12 +1,13 @@
-//! [`FilesMetaPort`] implementation for [`MemFiles`].
+//! Namespace and handle implementation for [`MemFiles`].
 
 use super::{MemFiles, State};
 use crate::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-    FilesExportInfo, FilesMetaPort, FilesResult, NameDirPage,
+    FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesResult,
+    NameDirPage,
 };
 
-impl FilesMetaPort for MemFiles {
+impl FilesNamespaceReadPort for MemFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(self.info)
     }
@@ -137,6 +138,17 @@ impl FilesMetaPort for MemFiles {
         })
     }
 
+    fn readlink(&self, inode: u64) -> FilesResult<String> {
+        let state = self.lock();
+        let entry = state.inodes.get(&inode).ok_or(FilesError::NotFound)?;
+        entry
+            .symlink_target
+            .clone()
+            .ok_or_else(|| FilesError::invalid("inode is not a symlink"))
+    }
+}
+
+impl FilesNamespaceWritePort for MemFiles {
     fn create(
         &self,
         directory: u64,
@@ -287,15 +299,6 @@ impl FilesMetaPort for MemFiles {
         Ok(())
     }
 
-    fn readlink(&self, inode: u64) -> FilesResult<String> {
-        let state = self.lock();
-        let entry = state.inodes.get(&inode).ok_or(FilesError::NotFound)?;
-        entry
-            .symlink_target
-            .clone()
-            .ok_or_else(|| FilesError::invalid("inode is not a symlink"))
-    }
-
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         State::validate_name(name)?;
         let mut state = self.lock();
@@ -313,7 +316,9 @@ impl FilesMetaPort for MemFiles {
         state.bump_parent_change(directory);
         Ok(())
     }
+}
 
+impl FilesHandlePort for MemFiles {
     fn open(&self, inode: u64) -> FilesResult<()> {
         self.getattr(inode).map(|_| ())
     }

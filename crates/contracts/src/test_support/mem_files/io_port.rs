@@ -1,24 +1,17 @@
-//! [`FilesIoPort`] implementation for [`MemFiles`].
+//! Read and write I/O implementation for [`MemFiles`].
 
 use super::{MemFiles, State};
 use crate::{
     FileProperty,
     files::{
-        EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesIoPort,
-        FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
+        EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
+        FilesNamespaceReadPort, FilesReadIoPort, FilesResult, FilesWriteIoPort,
+        MAX_WRITE_GROUP_OPS, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use std::io::Read;
 
-impl FilesIoPort for MemFiles {
-    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        let attrs = self.getattr(inode)?;
-        if attrs.kind == FileKind::Directory {
-            return Err(FilesError::IsDirectory);
-        }
-        Ok(())
-    }
-
+impl FilesReadIoPort for MemFiles {
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
         let state = self.lock();
         let entry = state.inodes.get(&inode).ok_or(FilesError::NotFound)?;
@@ -55,6 +48,16 @@ impl FilesIoPort for MemFiles {
         let count = (entry.data.len() - start).min(output.len());
         output[..count].copy_from_slice(&entry.data[start..start + count]);
         Ok(count)
+    }
+}
+
+impl FilesWriteIoPort for MemFiles {
+    fn commit(&self, inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+        let attrs = self.getattr(inode)?;
+        if attrs.kind == FileKind::Directory {
+            return Err(FilesError::IsDirectory);
+        }
+        Ok(())
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {

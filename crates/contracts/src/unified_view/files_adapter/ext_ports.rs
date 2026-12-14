@@ -6,8 +6,8 @@ use crate::files::ROOT_INODE;
 use crate::{
     FileProperty,
     files::{
-        EntryCondition, FileAttributes, FilesError, FilesMetaPort, FilesPropertyPort, FilesResult,
-        FilesTreePort, PropertyChange, TreeEditRequest,
+        EntryCondition, FileAttributes, FilesError, FilesNamespaceReadPort, FilesPropertyPort,
+        FilesResult, FilesTreePort, PropertyChange, TreeEditRequest,
     },
 };
 use std::sync::atomic::AtomicBool;

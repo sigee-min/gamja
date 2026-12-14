@@ -6,7 +6,10 @@ use contracts::{
     ObjectService,
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     containers::{Create, Directory, Kind as ContainerKind},
-    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
+    files::{
+        FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
+        FilesReadIoPort, FilesWriteIoPort,
+    },
     routing::{OwnerEpoch, ShardId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,

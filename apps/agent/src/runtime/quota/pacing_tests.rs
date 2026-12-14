@@ -6,7 +6,7 @@ use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{EntryCondition, FilesIoPort},
+    files::{EntryCondition, FilesReadIoPort, FilesWriteIoPort},
     ops::{QuotaRule, TenantQuota},
     puts::{PreparingPut, PutFuture, PutPreparation, PutWork, PutWorker, VerifiedPut},
     upload::UploadControl,

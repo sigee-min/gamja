@@ -8,8 +8,9 @@ use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::{
-        FilesError, FilesIoPort, FilesMetaPort, FilesPort, FilesPropertyPort, FilesTreePort,
-        WriteGroupError, WriteOp, WriteSlice,
+        FilesError, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort,
+        FilesPropertyPort, FilesReadIoPort, FilesTreePort, FilesWriteIoPort, WriteGroupError,
+        WriteOp, WriteSlice,
     },
     test_support::MemFiles,
 };
@@ -49,14 +50,26 @@ impl MemFilesPort {
         }
     }
 }
-impl FilesMetaPort for MemFilesPort {
-    contracts::delegate_files_meta_port!(self => self.inner; all);
+impl FilesNamespaceReadPort for MemFilesPort {
+    contracts::delegate_files_namespace_read_port!(self => self.inner; all);
 }
-impl FilesIoPort for MemFilesPort {
-    contracts::delegate_files_io_port!(
-        self => self.inner;
-        commit, read, read_version, read_stream, write, write_checked, replace_file
-    );
+
+impl FilesNamespaceWritePort for MemFilesPort {
+    contracts::delegate_files_namespace_write_port!(self => self.inner; all);
+}
+
+impl FilesHandlePort for MemFilesPort {
+    contracts::delegate_files_handle_port!(self => self.inner; all);
+}
+
+impl FilesReadIoPort for MemFilesPort {
+    contracts::delegate_files_read_io_port!(
+        self => self.inner; read, read_version, read_stream);
+}
+
+impl FilesWriteIoPort for MemFilesPort {
+    contracts::delegate_files_write_io_port!(
+        self => self.inner; commit, write, write_checked, replace_file);
     fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         self.wg_calls.fetch_add(1, Ordering::Relaxed);
         Err(WriteGroupError::Failed {
@@ -81,6 +94,7 @@ impl FilesIoPort for MemFilesPort {
         self.inner.write_group_slices(ops)
     }
 }
+
 impl FilesPropertyPort for MemFilesPort {
     contracts::delegate_files_property_port!(self => self.inner; all);
 }

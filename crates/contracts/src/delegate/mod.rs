@@ -1,9 +1,7 @@
 //! Declarative delegation macros for [`crate::ObjectService`], [`crate::ObjectCloning`],
 //! [`crate::ObjectPublication`], and [`crate::frames::VerifiedFrameSource`] decorators.
 //!
-//! Filesystem port decorators similarly invoke `delegate_files_meta_port!`,
-//! `delegate_files_io_port!`, `delegate_files_property_port!`, and
-//! `delegate_files_tree_port!` (enabled with the `files` feature).
+//! Filesystem decorators use the capability macros in [`crate::files`].
 //!
 //! Decorators invoke these macros inside their trait `impl` blocks to generate pass-through,
 //! condition-gated, dataset-routed, guarded, or lease-scoped forwarding methods while keeping

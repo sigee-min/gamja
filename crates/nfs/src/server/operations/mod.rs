@@ -369,8 +369,9 @@ mod tests {
     use contracts::{
         containers::{Container, Create, Directory, Kind as ContainerKind},
         files::{
-            DirPage, FileAttributes, FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort,
-            FilesPort, FilesPropertyPort, FilesResult, FilesTreePort,
+            DirPage, FileAttributes, FileKind, FileSetAttributes, FilesHandlePort,
+            FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort, FilesPropertyPort,
+            FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort,
         },
         routing::ShardId,
         test_support::MemFiles,
@@ -415,13 +416,9 @@ mod tests {
         }
     }
 
-    impl FilesMetaPort for CountingFilesPort {
-        contracts::delegate_files_meta_port!(
-            self => self.inner;
-            export_info, lookup, parent, readdir_names, readlink,
-            namespace_write, handle
-        );
-
+    impl FilesNamespaceReadPort for CountingFilesPort {
+        contracts::delegate_files_namespace_read_port!(
+            self => self.inner; export_info, lookup, parent, readdir_names, readlink);
         fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
             self.getattr_calls.fetch_add(1, Ordering::Relaxed);
             if inode != self.dir_inode {
@@ -450,8 +447,22 @@ mod tests {
         }
     }
 
-    impl FilesIoPort for CountingFilesPort {
-        contracts::delegate_files_io_port!(self => self.inner; all);
+    impl FilesNamespaceWritePort for CountingFilesPort {
+        contracts::delegate_files_namespace_write_port!(
+            self => self.inner; all);
+    }
+
+    impl FilesHandlePort for CountingFilesPort {
+        contracts::delegate_files_handle_port!(
+            self => self.inner; all);
+    }
+
+    impl FilesReadIoPort for CountingFilesPort {
+        contracts::delegate_files_read_io_port!(self => self.inner; all);
+    }
+
+    impl FilesWriteIoPort for CountingFilesPort {
+        contracts::delegate_files_write_io_port!(self => self.inner; all);
     }
 
     impl FilesPropertyPort for CountingFilesPort {

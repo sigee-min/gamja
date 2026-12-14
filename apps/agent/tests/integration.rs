@@ -60,7 +60,10 @@ use contracts::{
     ObjectService,
     agent::{AgentAdmin, DeviceOpRequest, NodeState, NodeStateRequest, OnlineGcRequest},
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort},
+    files::{
+        FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
+        FilesReadIoPort, FilesWriteIoPort,
+    },
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
         TableKey, platform_specs::s3_buckets_spec,

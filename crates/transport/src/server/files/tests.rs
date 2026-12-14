@@ -2,9 +2,9 @@ use super::meta::dispatch;
 use crate::wire::{Decoder, files as files_wire};
 use contracts::files::{
     DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-    FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-    FilesResult, FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError,
-    WriteOp,
+    FileTime, FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
+    FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
+    FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
 };
 use parking_lot::Mutex;
 use std::{
@@ -41,7 +41,7 @@ struct CountingReaddirPort {
     patched: Mutex<Option<RecordedPatch>>,
 }
 
-impl FilesMetaPort for CountingReaddirPort {
+impl FilesNamespaceReadPort for CountingReaddirPort {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
             export_id: [1; 16],
@@ -107,6 +107,12 @@ impl FilesMetaPort for CountingReaddirPort {
             eof: true,
         })
     }
+    fn readlink(&self, _: u64) -> FilesResult<String> {
+        Err(FilesError::NotFound)
+    }
+}
+
+impl FilesNamespaceWritePort for CountingReaddirPort {
     fn create(
         &self,
         _: u64,
@@ -140,12 +146,12 @@ impl FilesMetaPort for CountingReaddirPort {
     fn setattr(&self, _: u64, _: &FileSetAttributes) -> FilesResult<()> {
         Err(FilesError::ReadOnly)
     }
-    fn readlink(&self, _: u64) -> FilesResult<String> {
-        Err(FilesError::NotFound)
-    }
     fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
         Err(FilesError::ReadOnly)
     }
+}
+
+impl FilesHandlePort for CountingReaddirPort {
     fn open(&self, _: u64) -> FilesResult<()> {
         Ok(())
     }
@@ -154,15 +160,18 @@ impl FilesMetaPort for CountingReaddirPort {
     }
 }
 
-impl FilesIoPort for CountingReaddirPort {
-    fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
-        Ok(())
-    }
+impl FilesReadIoPort for CountingReaddirPort {
     fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
         Ok(0)
     }
     fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
         Ok(0)
+    }
+}
+
+impl FilesWriteIoPort for CountingReaddirPort {
+    fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
+        Ok(())
     }
     fn write(&self, _: u64, _: u64, _: &[u8]) -> FilesResult<usize> {
         Err(FilesError::ReadOnly)

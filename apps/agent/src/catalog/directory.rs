@@ -8,7 +8,7 @@ use super::{
 };
 use contracts::{
     containers::{BucketLifecycle, Container, Create, Directory, Kind, RetireKind},
-    files::{FilesError, FilesMetaPort},
+    files::{FilesError, FilesNamespaceReadPort},
 };
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;

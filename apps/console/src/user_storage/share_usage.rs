@@ -167,8 +167,9 @@ mod tests {
         containers::Create,
         files::{
             DirEntry, DirPage, EntryCondition, FileAttributes, FileSetAttributes, FilesError,
-            FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
-            FilesTreePort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+            FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
+            FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort,
+            NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
         },
     };
     use model::Error;
@@ -252,7 +253,7 @@ mod tests {
         .unwrap()
     }
 
-    impl FilesMetaPort for StubFiles {
+    impl FilesNamespaceReadPort for StubFiles {
         fn export_info(&self) -> FilesResult<FilesExportInfo> {
             if let Some(b) = &self.barrier {
                 b.arrive_and_wait();
@@ -311,6 +312,9 @@ mod tests {
         fn readlink(&self, _: u64) -> FilesResult<String> {
             Err(FilesError::NotFound)
         }
+    }
+
+    impl FilesNamespaceWritePort for StubFiles {
         fn create(
             &self,
             _: u64,
@@ -347,6 +351,9 @@ mod tests {
         fn link(&self, _: u64, _: u64, _: &str) -> FilesResult<()> {
             Err(FilesError::ReadOnly)
         }
+    }
+
+    impl FilesHandlePort for StubFiles {
         fn open(&self, _: u64) -> FilesResult<()> {
             Ok(())
         }
@@ -355,13 +362,16 @@ mod tests {
         }
     }
 
-    impl FilesIoPort for StubFiles {
+    impl FilesReadIoPort for StubFiles {
         fn read(&self, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
             Err(FilesError::NotFound)
         }
         fn read_version(&self, _: u64, _: u64, _: u64, _: u64, _: &mut [u8]) -> FilesResult<usize> {
             Err(FilesError::NotFound)
         }
+    }
+
+    impl FilesWriteIoPort for StubFiles {
         fn commit(&self, _: u64, _: u64, _: u32) -> FilesResult<()> {
             Err(FilesError::ReadOnly)
         }

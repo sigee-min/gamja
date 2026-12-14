@@ -409,7 +409,7 @@ fn unclassified_filesystem_error_defaults_to_failed_write_group() {
 
 #[test]
 fn readdir_plus_populates_attributes_in_single_snapshot_and_paginates() {
-    use contracts::files::FilesMetaPort;
+    use contracts::files::FilesNamespaceReadPort;
 
     let dir = tempfile::tempdir().unwrap();
     let fs = setup(dir.path());
@@ -439,7 +439,7 @@ fn readdir_plus_populates_attributes_in_single_snapshot_and_paginates() {
     assert!(plain.entries.iter().all(|e| e.attrs.is_none()));
 
     // Single-snapshot readdir_plus populates exact attrs for every entry.
-    let plus = FilesMetaPort::readdir_plus(&fs, parent, 0, 128).unwrap();
+    let plus = FilesNamespaceReadPort::readdir_plus(&fs, parent, 0, 128).unwrap();
     assert!(plus.eof && plus.entries.len() == 12);
     for entry in &plus.entries {
         let expected = fs.getattr(entry.inode).unwrap();

@@ -19,140 +19,11 @@ pub use types::{
     WritePrecondition, WriteSlice,
 };
 
-use std::{
-    io::{Read, Write},
-    sync::{Arc, atomic::AtomicBool},
+pub use ports::{
+    FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesReadIoPort,
+    FilesWriteIoPort,
 };
-
-/// POSIX namespace, directory traversal, attribute, and handle-lifecycle sub-port.
-///
-/// For finer-grained ISP capability bounds, see [`ports::FilesNamespaceReadPort`],
-/// [`ports::FilesNamespaceWritePort`], and [`ports::FilesHandlePort`], all of which are
-/// automatically implemented for every `FilesMetaPort`.
-pub trait FilesMetaPort: Send + Sync {
-    fn export_info(&self) -> FilesResult<FilesExportInfo>;
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes>;
-    fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64>;
-    fn parent(&self, inode: u64) -> FilesResult<u64>;
-    /// Cookies are nonzero and stable for an unchanged directory; bounded by `limit`.
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage>;
-    /// Single-snapshot directory listing that populates `DirEntry::attrs` when available.
-    fn readdir_plus(
-        &self,
-        directory: u64,
-        after_cookie: u64,
-        limit: usize,
-    ) -> FilesResult<DirPage> {
-        self.readdir(directory, after_cookie, limit)
-    }
-    /// Bounded lexicographic directory listing for WebDAV / Console pagination.
-    /// Directory version and all entry attributes are read from the same admitted snapshot.
-    fn readdir_names(
-        &self,
-        directory: u64,
-        after_name: Option<&str>,
-        limit: usize,
-    ) -> FilesResult<NameDirPage>;
-    fn create(
-        &self,
-        directory: u64,
-        name: &str,
-        kind: FileKind,
-        attributes: &FileSetAttributes,
-        exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64>;
-    fn remove(&self, directory: u64, name: &str) -> FilesResult<()>;
-    fn remove_checked(
-        &self,
-        directory: u64,
-        name: &str,
-        condition: EntryCondition,
-    ) -> FilesResult<()>;
-    fn rename(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-    ) -> FilesResult<()>;
-    fn rename_checked(
-        &self,
-        source_directory: u64,
-        source: &str,
-        target_directory: u64,
-        target: &str,
-        source_condition: EntryCondition,
-        target_condition: EntryCondition,
-    ) -> FilesResult<()>;
-    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()>;
-    fn readlink(&self, inode: u64) -> FilesResult<String>;
-    fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()>;
-    fn open(&self, inode: u64) -> FilesResult<()>;
-    fn close(&self, inode: u64) -> FilesResult<()>;
-}
-
-/// Byte-stream, range, conditional replacement, commit, and batched write sub-port.
-///
-/// For finer-grained read/write ISP capability bounds, see [`ports::FilesReadIoPort`] and
-/// [`ports::FilesWriteIoPort`], both of which are automatically implemented for every `FilesIoPort`.
-pub trait FilesIoPort: Send + Sync {
-    fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()>;
-    fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize>;
-    fn read_version(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        output: &mut [u8],
-    ) -> FilesResult<usize>;
-    /// Stream up to `length` bytes starting at `offset` into `output` in bounded 64 KiB chunks.
-    fn read_stream(
-        &self,
-        inode: u64,
-        version: Option<(u64, u64)>,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> FilesResult<u64> {
-        ports::stream_read_chunks(offset, length, output, |pos, chunk| match version {
-            Some((generation, change)) => {
-                Self::read_version(self, inode, generation, change, pos, chunk)
-            }
-            None => Self::read(self, inode, pos, chunk),
-        })
-    }
-    /// FILE_SYNC4 semantics: data and metadata are durable on success.
-    fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize>;
-    fn write_checked(
-        &self,
-        inode: u64,
-        generation: u64,
-        change: u64,
-        offset: u64,
-        input: &[u8],
-    ) -> FilesResult<usize>;
-    /// Atomic streaming file creation or conditional replacement (Console / WebDAV).
-    fn replace_file(
-        &self,
-        parent: u64,
-        name: &str,
-        condition: EntryCondition,
-        application_metadata: &[u8],
-        properties: Option<&[FileProperty]>,
-        input: &mut dyn Read,
-    ) -> FilesResult<FileAttributes>;
-    /// Atomic FILE_SYNC4 multi-write batch with per-inode precondition verification.
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError>;
-    /// Borrowed zero-copy variant of [`FilesIoPort::write_group`].
-    fn write_group_slices(
-        &self,
-        ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        let owned = ports::write_slices_to_owned(ops);
-        Self::write_group(self, &owned)
-    }
-}
+use std::sync::{Arc, atomic::AtomicBool};
 
 /// Extended properties and versioned application-metadata sub-port.
 pub trait FilesPropertyPort: Send + Sync {
@@ -184,19 +55,49 @@ pub trait FilesTreePort: Send + Sync {
 
 /// Synchronous filesystem port shared across local `pool::Files` and remote `/v1/files*` RPC.
 ///
-/// Composes [`FilesMetaPort`], [`FilesIoPort`], [`FilesPropertyPort`], and [`FilesTreePort`] via a
-/// blanket implementation. All mutating calls must be durable before returning `Ok`. No DB
-/// transactions or host filesystem paths cross this boundary.
-pub trait FilesPort: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTreePort {}
-
-impl<T: FilesMetaPort + FilesIoPort + FilesPropertyPort + FilesTreePort + ?Sized> FilesPort for T {}
-
-impl<T: FilesMetaPort + ?Sized> FilesMetaPort for Arc<T> {
-    crate::delegate_files_meta_port!(self => **self; all);
+/// Mutations are durable on success. No DB transactions or host paths cross this boundary.
+pub trait FilesPort:
+    FilesNamespaceReadPort
+    + FilesNamespaceWritePort
+    + FilesHandlePort
+    + FilesReadIoPort
+    + FilesWriteIoPort
+    + FilesPropertyPort
+    + FilesTreePort
+{
 }
 
-impl<T: FilesIoPort + ?Sized> FilesIoPort for Arc<T> {
-    crate::delegate_files_io_port!(self => **self; all);
+impl<
+    T: FilesNamespaceReadPort
+        + FilesNamespaceWritePort
+        + FilesHandlePort
+        + FilesReadIoPort
+        + FilesWriteIoPort
+        + FilesPropertyPort
+        + FilesTreePort
+        + ?Sized,
+> FilesPort for T
+{
+}
+
+impl<T: FilesNamespaceReadPort + ?Sized> FilesNamespaceReadPort for Arc<T> {
+    crate::delegate_files_namespace_read_port!(self => **self; all);
+}
+
+impl<T: FilesNamespaceWritePort + ?Sized> FilesNamespaceWritePort for Arc<T> {
+    crate::delegate_files_namespace_write_port!(self => **self; all);
+}
+
+impl<T: FilesHandlePort + ?Sized> FilesHandlePort for Arc<T> {
+    crate::delegate_files_handle_port!(self => **self; all);
+}
+
+impl<T: FilesReadIoPort + ?Sized> FilesReadIoPort for Arc<T> {
+    crate::delegate_files_read_io_port!(self => **self; all);
+}
+
+impl<T: FilesWriteIoPort + ?Sized> FilesWriteIoPort for Arc<T> {
+    crate::delegate_files_write_io_port!(self => **self; all);
 }
 
 impl<T: FilesPropertyPort + ?Sized> FilesPropertyPort for Arc<T> {

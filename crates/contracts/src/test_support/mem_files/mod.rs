@@ -9,7 +9,8 @@ use crate::{
     FileProperty,
     files::{
         EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime, FilesError,
-        FilesExportInfo, FilesIoPort, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS,
+        FilesExportInfo, FilesNamespaceWritePort, FilesResult, FilesWriteIoPort,
+        MAX_WRITE_GROUP_OPS,
     },
 };
 use std::{
@@ -311,9 +312,7 @@ impl State {
     }
 }
 
-/// Complete in-memory [`FilesPort`](crate::files::FilesPort) fake implementing
-/// [`FilesMetaPort`], [`FilesIoPort`], [`FilesPropertyPort`](crate::files::FilesPropertyPort),
-/// and [`FilesTreePort`](crate::files::FilesTreePort).
+/// Complete in-memory [`FilesPort`](crate::files::FilesPort) fake.
 ///
 /// Designed as a single reusable test double for `gw-nfs`, `gw-webdav`, `console`, and `nfs`
 /// tests without needing per-test stub macros.

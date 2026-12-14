@@ -1384,8 +1384,9 @@ mod tests {
             FileProperty,
             containers::{Container, Create, Directory, Kind},
             files::{
-                EntryCondition, FilesError, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-                FilesResult, FilesTreePort, PropertyChange, ROOT_INODE,
+                EntryCondition, FilesError, FilesHandlePort, FilesNamespaceReadPort,
+                FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult,
+                FilesTreePort, FilesWriteIoPort, PropertyChange, ROOT_INODE,
             },
             test_support::MemFiles,
         };
@@ -1432,12 +1433,24 @@ mod tests {
             fail_next: AtomicBool,
         }
 
-        impl FilesMetaPort for CountingFiles {
-            contracts::delegate_files_meta_port!(self => self.inner; all);
+        impl FilesNamespaceReadPort for CountingFiles {
+            contracts::delegate_files_namespace_read_port!(self => self.inner; all);
         }
 
-        impl FilesIoPort for CountingFiles {
-            contracts::delegate_files_io_port!(self => self.inner; all);
+        impl FilesNamespaceWritePort for CountingFiles {
+            contracts::delegate_files_namespace_write_port!(self => self.inner; all);
+        }
+
+        impl FilesHandlePort for CountingFiles {
+            contracts::delegate_files_handle_port!(self => self.inner; all);
+        }
+
+        impl FilesReadIoPort for CountingFiles {
+            contracts::delegate_files_read_io_port!(self => self.inner; all);
+        }
+
+        impl FilesWriteIoPort for CountingFiles {
+            contracts::delegate_files_write_io_port!(self => self.inner; all);
         }
 
         impl FilesTreePort for CountingFiles {

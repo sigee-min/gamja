@@ -3,9 +3,10 @@ use contracts::{
     FileProperty,
     containers::{Container, Create, Kind as ContainerKind},
     files::{
-        DirEntry, DirPage, FileAttributes, FileTime, FilesExportInfo, FilesIoPort, FilesMetaPort,
-        FilesPropertyPort, FilesResult, FilesTreePort, NameDirPage, PropertyChange,
-        TreeEditRequest, WriteGroupError, WriteOp,
+        DirEntry, DirPage, FileAttributes, FileTime, FilesExportInfo, FilesHandlePort,
+        FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort,
+        FilesResult, FilesTreePort, FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest,
+        WriteGroupError, WriteOp,
     },
 };
 use parking_lot::RwLock;
@@ -156,7 +157,7 @@ fn dir_attrs(inode: u64) -> FileAttributes {
     }
 }
 
-impl FilesMetaPort for CountingFiles {
+impl FilesNamespaceReadPort for CountingFiles {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         self.exports.fetch_add(1, Ordering::AcqRel);
         self.pause.checkpoint();
@@ -205,7 +206,15 @@ impl FilesMetaPort for CountingFiles {
             eof: entries.next().is_none(),
         })
     }
+    stubs! {
+        fn lookup(u64, &str) -> FilesResult<u64> = Err(FilesError::NotFound);
+        fn parent(u64) -> FilesResult<u64> = Err(FilesError::NotFound);
+        fn readdir(u64, u64, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
+        fn readlink(u64) -> FilesResult<String> = Err(FilesError::NotFound);
+    }
+}
 
+impl FilesNamespaceWritePort for CountingFiles {
     fn create(
         &self,
         _: u64,
@@ -217,24 +226,31 @@ impl FilesMetaPort for CountingFiles {
         self.mkdirs.fetch_add(1, Ordering::AcqRel);
         Ok(self.root + 1)
     }
-
     stubs! {
-        fn lookup(u64, &str) -> FilesResult<u64> = Err(FilesError::NotFound);
-        fn parent(u64) -> FilesResult<u64> = Err(FilesError::NotFound);
-        fn readdir(u64, u64, usize) -> FilesResult<DirPage> = Ok(DirPage { entries: vec![], eof: true });
         fn remove(u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
         fn remove_checked(u64, &str, EntryCondition) -> FilesResult<()> = Err(FilesError::NotFound);
         fn rename(u64, &str, u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
         fn rename_checked(u64, &str, u64, &str, EntryCondition, EntryCondition) -> FilesResult<()> = Err(FilesError::NotFound);
         fn setattr(u64, &FileSetAttributes) -> FilesResult<()> = Ok(());
-        fn readlink(u64) -> FilesResult<String> = Err(FilesError::NotFound);
         fn link(u64, u64, &str) -> FilesResult<()> = Err(FilesError::NotFound);
+    }
+}
+
+impl FilesHandlePort for CountingFiles {
+    stubs! {
         fn open(u64) -> FilesResult<()> = Ok(());
         fn close(u64) -> FilesResult<()> = Ok(());
     }
 }
 
-impl FilesIoPort for CountingFiles {
+impl FilesReadIoPort for CountingFiles {
+    stubs! {
+        fn read(u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
+        fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
+    }
+}
+
+impl FilesWriteIoPort for CountingFiles {
     fn replace_file(
         &self,
         _: u64,
@@ -266,11 +282,8 @@ impl FilesIoPort for CountingFiles {
             exclusive_verifier: None,
         })
     }
-
     stubs! {
         fn commit(u64, u64, u32) -> FilesResult<()> = Ok(());
-        fn read(u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
-        fn read_version(u64, u64, u64, u64, &mut [u8]) -> FilesResult<usize> = Ok(0);
         fn write(u64, u64, &[u8]) -> FilesResult<usize> = Ok(0);
         fn write_checked(u64, u64, u64, u64, &[u8]) -> FilesResult<usize> = Ok(0);
         fn write_group(&[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> = Ok(vec![]);

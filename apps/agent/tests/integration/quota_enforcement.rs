@@ -10,8 +10,8 @@ use contracts::{
     containers::{Create, Directory, Kind as ContainerKind},
     controller::ControlDomainRevisions,
     files::{
-        EntryCondition, FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort,
-        WriteGroupError, WriteOp,
+        EntryCondition, FileKind, FileSetAttributes, FilesError, FilesNamespaceReadPort,
+        FilesNamespaceWritePort, FilesWriteIoPort, WriteGroupError, WriteOp,
     },
     ops::{QuotaRule, TenantQuota},
 };

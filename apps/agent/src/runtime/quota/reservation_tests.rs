@@ -6,7 +6,7 @@ use crate::catalog::Catalog;
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
-    files::{FileKind, FileSetAttributes, FilesIoPort, FilesPort},
+    files::{FileKind, FileSetAttributes, FilesPort, FilesWriteIoPort},
     ops::{QuotaRule, TenantQuota},
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
