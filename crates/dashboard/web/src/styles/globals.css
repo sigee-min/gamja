@@ -1,12 +1,12 @@
 @import "tailwindcss";
-/* Tests contain synthetic class strings (e.g. hygiene-guard fixtures); keep them out of the bundle. */
+/* Tests contain synthetic class strings; keep them out of the bundle. */
 @source not "../__tests__";
 
 /*
  * Design tokens: the single source of truth for Console colors and type scale.
  * Tailwind v4 generates utilities from @theme (`bg-surface`, `text-ink`,
  * `border-line`, `bg-rail`, `text-2xs`, ...). Production TS/TSX must not use raw
- * hex colors or `text-[Npx]` sizes (enforced by architectureHygiene.test.ts).
+ * hex colors or `text-[Npx]` sizes.
  */
 @theme {
   /* Light workspace surfaces */

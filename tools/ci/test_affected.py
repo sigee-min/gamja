@@ -170,8 +170,8 @@ class CiScopeTest(unittest.TestCase):
 
     def test_declared_runtime_and_package_owners(self):
         for path, owners in (
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
-            ("tools/deploy/docker/compose.yaml", ["contracts"]),
+            ("tools/deploy/helm/templates/ingress.yaml", ["id-vault"]),
+            ("tools/deploy/docker/compose.yaml", []),
             ("apps/csi/drivers/block/Makefile", ["gamja-csi"]),
             ("crates/dashboard/web/src/App.tsx", ["dashboard"]),
         ):
@@ -183,12 +183,13 @@ class CiScopeTest(unittest.TestCase):
 
     def test_missing_runtime_test_owner_fails_closed(self) -> None:
         for missing_pkg, path in (
-            ("contracts", "tools/deploy/docker/compose.yaml"),
+            ("dashboard", "crates/dashboard/web/src/App.tsx"),
             ("id-vault", "tools/deploy/helm/templates/ingress.yaml"),
-            ("contracts", "tools/ci/deploy.py"),
-            ("contracts", "tools/ci/smoke_edge.sh"),
+            ("gamja", "apps/website/content/docs/tables-vector-rag.mdx"),
+            ("gamja-gw-table", "apps/website/tests/rag-guide.json"),
         ):
-            metadata = _metadata()
+            metadata = affected.load_workspace_metadata()
+            self.assertFalse(affected.ci_scope([path], metadata)["fallback"])
             metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
             metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
             scope = affected.ci_scope([path], metadata)
@@ -196,9 +197,9 @@ class CiScopeTest(unittest.TestCase):
 
     def test_local_non_ci_deploy_and_smoke_select_runtime_tests_without_reverse_closure(self) -> None:
         for path, expected in (
-            ("tools/deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
-            ("tools/ci/deploy.py", ["contracts"]),
-            ("tools/ci/smoke_edge.sh", ["contracts"]),
+            ("tools/deploy/helm/templates/ingress.yaml", ["id-vault"]),
+            ("tools/ci/deploy.py", []),
+            ("tools/ci/smoke_edge.sh", []),
             ("tools/ci/seccomp_profile.py", []),
         ):
             fallback, direct, affected_pkgs, _all_names = affected.compute_affected(
@@ -259,6 +260,29 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                 self.assertNotIn("--bin", flags)
             else:
                 self.assertEqual(packages, ["volume"])
+
+    def test_deployment_and_website_owners(self):
+        for path, units, packages in (
+            ("tools/deploy/helm/templates/ingress.yaml", ("helm",), ("id-vault",)),
+            ("tools/deploy/helm/values.yaml", ("helm",), ()),
+            ("tools/ci/deploy_helm.py", ("helm", "pipeline_tests"), ()),
+            ("tools/ci/deploy_compose.py", ("docker", "pipeline_tests"), ()),
+            ("tools/deploy/seccomp/profile.json", ("deploy",), ()),
+            ("tools/deploy/docker/compose.yaml", ("docker",), ()),
+            ("tools/deploy/observability/metrics.yaml", (), ()),
+            ("tools/deploy/components.json", ("deploy", "workflow", "affected_tests"), ()),
+            ("tools/ci/deploy_edge.py", ("deploy", "pipeline_tests"), ()),
+            ("tools/ci/deploy_release.py", ("deploy", "pipeline_tests"), ()),
+            ("tools/ci/smoke_edge.sh", ("docker", "workflow", "affected_tests"), ()),
+            ("apps/website/content/docs/guide.mdx", (), ()),
+            ("apps/website/content/docs/tables-vector-rag.mdx", (), ("gamja", "gamja-gw-table", "table")),
+        ):
+            with self.subTest(path=path):
+                owner = affected.input_owner(path)
+                self.assertEqual(owner.units, units)
+                scope = affected.ci_scope([path], self.metadata)
+                self.assertFalse(scope["fallback"])
+                self.assertEqual(scope["test_packages"], list(packages))
 
     def test_tool_owners_and_shard_outputs(self):
         for path, tools in (
@@ -784,8 +808,8 @@ class PlanGoldenTest(unittest.TestCase):
             (["docs/howto.md"], set()),
             (["apps/leaf/src/old.rs", "crates/tool/src/new.rs"], {"leaf", "tool"}),
             (["crates/dashboard/web/src/index.ts", "apps/leaf/src/main.rs"], {"leaf", "dashboard"}),
-            (["tools/deploy/helm/values.yaml"], {"contracts", "deploy"}),
-            (["tools/deploy/docker/compose.yaml"], {"contracts", "deploy"}),
+            (["tools/deploy/helm/values.yaml"], {"deploy"}),
+            (["tools/deploy/docker/compose.yaml"], {"deploy"}),
         ]
         for paths, expected in cases:
             with self.subTest(paths=paths):
