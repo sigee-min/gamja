@@ -2,7 +2,7 @@ use super::{
     AsyncInvocationDelivery, AsyncWorkerConfig, COMPONENT, CodeBundleStore, DeadLetterFailure,
     EffectiveEventInvokeConfig, FailureSource, FunctionMetadataStore, FunctionService,
     TerminalAttempt, TerminalFailure, TraceFailure, V8FunctionRuntime, build_destination_record,
-    dispatch_sqs_destination, resolve_instance_id, route_terminal_failure,
+    dispatch_sqs_destination, route_terminal_failure,
 };
 use contracts::sqs::ExecutionAdmission;
 use model::time::now_ms;
@@ -12,21 +12,35 @@ use std::time::{Duration, Instant};
 pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
     service: &FunctionService<M, C, V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
-    delivery: &AsyncInvocationDelivery,
-) -> Option<(EffectiveEventInvokeConfig, ExecutionAdmission)> {
-    let envelope = &delivery.envelope;
+    delivery: &mut AsyncInvocationDelivery,
+) -> Option<(EffectiveEventInvokeConfig, ExecutionAdmission, bool)> {
+    let envelope = &mut delivery.envelope;
     let receipt_handle = &delivery.receipt_handle;
     let queue = service.async_queue();
 
-    let effective = match service
-        .effective_event_invoke_config(
-            &envelope.namespace,
-            &envelope.function_name,
-            envelope.qualifier.as_deref(),
-        )
-        .await
-    {
-        Ok(effective) => effective,
+    // A redrive selects the current instance once for this delivery. Config rows
+    // are name-keyed, so check the incarnation again after reading the policy.
+    let config = async {
+        let ns = &envelope.namespace;
+        let name = &envelope.function_name;
+        if envelope.function_instance_id.is_none() {
+            envelope.function_instance_id = service.get_function_instance_id(ns, name).await?;
+        }
+        let effective = service
+            .effective_event_invoke_config(ns, name, envelope.qualifier.as_deref())
+            .await;
+        let current = service.get_function_instance_id(ns, name).await?;
+        if current.is_some() && current == envelope.function_instance_id {
+            effective.map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    .await;
+    let envelope = &delivery.envelope;
+    let (effective, missing) = match config {
+        Ok(Some(effective)) => (effective, false),
+        Ok(None) => (EffectiveEventInvokeConfig::default(), true),
         Err(err) => {
             model::log::warn(
                 COMPONENT,
@@ -49,7 +63,9 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
     let max_attempts = effective.maximum_retry_attempts.saturating_add(1);
     let expired = now_ms() >= expires_at;
     if expired || envelope.attempt >= max_attempts {
-        let (reason, trace_failure) = if expired {
+        let (reason, trace_failure) = if missing {
+            ("ResourceNotFoundException", TraceFailure::ResourceNotFound)
+        } else if expired {
             ("EventAgeExceeded", TraceFailure::EventAgeExceeded)
         } else {
             ("RetriesExhausted", TraceFailure::RetriesExhausted)
@@ -85,7 +101,7 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
                 }
             });
         let instance_id = if envelope.attempt > 0 && delivery.last_attempt_ms.is_some() {
-            resolve_instance_id(service, envelope, None).await
+            envelope.function_instance_id.as_deref()
         } else {
             None
         };
@@ -93,7 +109,7 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
             service,
             receipt_handle,
             envelope,
-            instance_id.as_deref(),
+            instance_id,
             TerminalFailure {
                 trace_failure,
                 failure,
@@ -137,5 +153,5 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
     if sent.elapsed() >= Duration::from_secs(u64::from(reply_budget)) {
         return None;
     }
-    Some((effective, admission))
+    Some((effective, admission, missing))
 }

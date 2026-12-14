@@ -170,12 +170,13 @@ async fn worker_loop<M, C>(
 async fn process_delivery<M, C>(
     service: &FunctionService<M, C, V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
-    delivery: AsyncInvocationDelivery,
+    mut delivery: AsyncInvocationDelivery,
 ) where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
 {
-    let Some((effective, admission)) = admission::admit(service, cfg, &delivery).await else {
+    let Some((effective, admission, missing)) = admission::admit(service, cfg, &mut delivery).await
+    else {
         return;
     };
     let queue = service.async_queue();
@@ -189,7 +190,14 @@ async fn process_delivery<M, C>(
     let started_ms = admission.last_ms;
     let started_at = Instant::now();
     service.publish_async_started(&envelope, started_ms);
-    let result = service.execute_async_envelope(&envelope).await;
+    let result = if missing {
+        Err(FunctionError::ResourceNotFound(format!(
+            "Function not found: {}",
+            envelope.function_name
+        )))
+    } else {
+        service.execute_async_envelope(&envelope).await
+    };
     let duration_ms = started_at.elapsed().as_millis() as u64;
     match result {
         Ok(exec) if exec.outcome.function_error.is_none() => {
@@ -267,12 +275,11 @@ async fn process_delivery<M, C>(
                 last_attempt_ms: started_ms,
                 source: FailureSource::Async,
             };
-            let instance_id = resolve_instance_id(service, &envelope, None).await;
             route_terminal_failure(
                 service,
                 &receipt_handle,
                 &envelope,
-                instance_id.as_deref(),
+                envelope.function_instance_id.as_deref(),
                 TerminalFailure {
                     trace_failure: TraceFailure::ResourceNotFound,
                     failure,
@@ -326,28 +333,6 @@ struct TerminalFailure {
 enum TerminalAttempt {
     Executed { duration_ms: u64 },
     Recover,
-}
-
-async fn resolve_instance_id<M, C>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
-    envelope: &AsyncInvocationEnvelope,
-    target: Option<&ResolvedAsyncTarget>,
-) -> Option<String>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
-    if let Some(target) = target {
-        return Some(target.function_instance_id.clone());
-    }
-    if let Some(id) = &envelope.function_instance_id {
-        return Some(id.clone());
-    }
-    service
-        .get_function_instance_id(&envelope.namespace, &envelope.function_name)
-        .await
-        .ok()
-        .flatten()
 }
 
 fn error_type_and_message(payload: &Value, fallback_type: &str) -> (String, String) {
@@ -495,7 +480,7 @@ async fn handle_failure<M, C>(
     let queue = service.async_queue();
     let (error_type, error_message) =
         error_type_and_message(&failure.response_payload, failure.function_error);
-    let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
+    let instance_id = envelope.function_instance_id.as_deref();
     if envelope.attempt <= effective.maximum_retry_attempts {
         service.publish_async_retrying(
             envelope,
@@ -503,7 +488,7 @@ async fn handle_failure<M, C>(
             failure.duration_ms,
             failure.trace_failure,
         );
-        if let Some(instance_id) = instance_id.as_deref() {
+        if let Some(instance_id) = instance_id {
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
                 function_name: &envelope.function_name,
@@ -572,7 +557,7 @@ async fn handle_failure<M, C>(
         service,
         receipt_handle,
         envelope,
-        instance_id.as_deref(),
+        instance_id,
         TerminalFailure {
             trace_failure: failure.trace_failure,
             failure: dlq_failure,

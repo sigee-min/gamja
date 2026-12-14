@@ -1243,3 +1243,101 @@ async fn scheduled_invocation_links_fired_and_sandbox_traces_to_signed_history()
     assert_eq!(detail["status"], "Succeeded");
     assert_eq!(json_body(&list)["invocations"], json!([detail]));
 }
+
+#[tokio::test]
+async fn paused_events_cannot_cross_a_function_recreation() {
+    use gamja_gw_function::gateway::{AsyncWorkerConfig, AsyncWorkerPool};
+    let mut fixture = admission_fixture(2, "exports.handler = () => 1;").await;
+    fixture
+        .take_workers()
+        .unwrap()
+        .shutdown(Duration::from_secs(2))
+        .await;
+    let queue = &fixture.async_queue;
+    let original = fixture
+        .service
+        .get_function_instance_id("root", "admission")
+        .await
+        .unwrap()
+        .unwrap();
+    let now = model::time::now_ms();
+    for (id, age) in [("retry", 0), ("paused", 0), ("expired", 86_400_000)] {
+        queue
+            .enqueue(AsyncInvocationEnvelope {
+                request_id: id.into(),
+                namespace: "root".into(),
+                function_name: "admission".into(),
+                qualifier: None,
+                function_instance_id: Some(original.clone()),
+                payload: "{}".into(),
+                enqueued_at_ms: now - age,
+                attempt: 0,
+                first_attempt_ms: None,
+                failure: None,
+            })
+            .await
+            .unwrap();
+    }
+    let retry = queue.poll(1, 0, 30).await.unwrap().pop().unwrap();
+    assert_eq!(retry.envelope.request_id, "retry");
+    queue
+        .claim_execution(&retry, now + 60_000, 3, 30)
+        .await
+        .unwrap();
+    queue
+        .nack_with_delay(&retry.receipt_handle, 0)
+        .await
+        .unwrap();
+    assert_status(
+        &fixture
+            .request(Method::DELETE, &format!("{FUNCTIONS}/admission"), None, &[])
+            .await,
+        StatusCode::NO_CONTENT,
+    );
+    assert_status(
+        &fixture
+            .create(
+                "admission",
+                ROLE,
+                5,
+                &[("index.js", "exports.handler = () => 2;")],
+            )
+            .await,
+        StatusCode::CREATED,
+    );
+    assert_status(&fixture.request(Method::PUT,&format!("{EVENT_INVOKE_FUNCTIONS}/admission/event-invoke-config"),Some(json!({
+        "MaximumRetryAttempts":0,
+        "DestinationConfig":{"OnSuccess":{"Destination":ALLOWED_DEST_ARN},"OnFailure":{"Destination":ALLOWED_DEST_ARN}}
+    })),&[]).await,StatusCode::OK);
+    let workers = AsyncWorkerPool::spawn(
+        fixture.service.clone(),
+        AsyncWorkerConfig::from_gateway(1, 5),
+    );
+    wait_for(Duration::from_secs(5), || {
+        fixture.queue_stub.acknowledged.lock().len() == 3
+    })
+    .await;
+    workers.shutdown(Duration::from_secs(2)).await;
+    assert!(fixture.sqs_deliveries.lock().is_empty());
+    assert!(acknowledged_history(&fixture, "admission").await.is_empty());
+    let resp = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({"function":"admission"})),
+            &[(
+                contracts::headers::amz::TARGET,
+                "GamjaFunction_20260101.ListDeadLetters",
+            )],
+        )
+        .await;
+    assert_status(&resp, StatusCode::OK);
+    let body = json_body(&resp);
+    let letters = body["dead_letters"].as_array().unwrap();
+    assert_eq!(letters.len(), 3);
+    assert!(
+        letters
+            .iter()
+            .all(|l| l["failure"]["last_error_type"] == "ResourceNotFoundException")
+    );
+}
