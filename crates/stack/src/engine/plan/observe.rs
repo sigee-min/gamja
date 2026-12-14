@@ -3,7 +3,7 @@
 use crate::engine::driver::DriverRegistry;
 use crate::engine::error::{DriverError, EngineError, PlanError};
 use crate::engine::graph::ResourceGraph;
-use crate::engine::state::{DeploymentRecord, InventoryItem};
+use crate::engine::state::{DeploymentRecord, InventoryItem, binding_names};
 use crate::engine::types::{DeletionPolicy, Digest, Live, ResourceAddr, ResourceNode};
 use futures_util::stream::{self, StreamExt};
 use std::borrow::Cow;
@@ -41,11 +41,11 @@ pub(super) async fn observe_initial(
     let mut described = probes(graph, record, drivers, concurrency, DeletionPolicy::Delete);
 
     while let Some(result) = described.next().await {
-        let (node, item, mut live, desired) = result?;
-        live.normalize_bindings();
-        if let Live::Present { id, bindings, .. } = &mut live {
+        let (node, item, live, desired) = result?;
+        if let Live::Present { id, .. } = &live {
             let owned = item.filter(|i| i.id == *id);
-            let mut metadata = owned.cloned().unwrap_or_else(|| InventoryItem {
+            let metadata = owned.cloned().unwrap_or_else(|| InventoryItem {
+                adopted: true,
                 id: id.clone(),
                 digest: Digest::default(),
                 physical: node.physical.clone(),
@@ -55,15 +55,19 @@ pub(super) async fn observe_initial(
                 deps: Vec::new(),
                 bindings: Vec::new(),
             });
-            metadata.bindings = bindings.clone();
-            existing.insert(node.addr.clone(), metadata);
             if desired && owned.is_none() && !node.adopt {
                 errors.push(PlanError::NotOwned {
                     addr: node.addr.clone(),
                     physical: node.physical.clone(),
                     existing_id: id.clone(),
                 });
+            } else if desired
+                && metadata.adopted
+                && let Err(error) = drivers.get(node.addr.kind)?.validate_adoption(&node)
+            {
+                errors.push(error);
             }
+            existing.insert(node.addr.clone(), metadata);
             // A rename must not overwrite a separately existing resource at the incoming name.
             if desired
                 && let Some(old) = owned
@@ -91,10 +95,32 @@ pub(super) async fn observe_initial(
         observations.insert(node.addr.clone(), live);
     }
 
-    Ok(ObservedState {
+    let mut observed = ObservedState {
         existing,
         observations,
-    })
+    };
+    observed.resolve_bindings();
+    Ok(observed)
+}
+
+impl ObservedState {
+    fn resolve_bindings(&mut self) {
+        let names = binding_names(&self.existing);
+        for live in self.observations.values_mut() {
+            live.normalize_bindings(&names);
+        }
+        for (addr, live) in &self.observations {
+            if let Some(item) = self.existing.get_mut(addr) {
+                match live {
+                    Live::Present { bindings, .. } => item.bindings.clone_from(bindings),
+                    Live::Absent if item.deletion == DeletionPolicy::Retain => {
+                        item.bindings.clear()
+                    }
+                    Live::Absent => {}
+                }
+            }
+        }
+    }
 }
 
 /// Probes removed `Retain`-policy inventory items live before detach/cleanup safety checks.
@@ -112,23 +138,10 @@ pub(super) async fn verify_retained_bindings(
     let mut retained_described =
         probes(graph, record, drivers, concurrency, DeletionPolicy::Retain);
     while let Some(result) = retained_described.next().await {
-        let (node, _, mut live, _) = result?;
-        let addr = node.into_owned().addr;
-        live.normalize_bindings();
-        match &live {
-            Live::Present { bindings, .. } => {
-                if let Some(entry) = observed.existing.get_mut(&addr) {
-                    entry.bindings = bindings.clone();
-                }
-            }
-            Live::Absent => {
-                if let Some(entry) = observed.existing.get_mut(&addr) {
-                    entry.bindings.clear();
-                }
-            }
-        }
-        observed.observations.insert(addr, live);
+        let (node, _, live, _) = result?;
+        observed.observations.insert(node.into_owned().addr, live);
     }
+    observed.resolve_bindings();
     Ok(())
 }
 
@@ -177,7 +190,8 @@ async fn observe(
     drivers: &DriverRegistry,
 ) -> Result<Live, EngineError> {
     let driver = drivers.get(node.addr.kind)?;
-    let describe = |id| async move {
+    // Exact probes address the stored physical name even across a rename.
+    let describe = async |node: &ResourceNode, id: Option<&crate::engine::PhysicalId>| {
         driver
             .describe(node, id)
             .await
@@ -187,7 +201,14 @@ async fn observe(
             })
     };
     if let Some(item) = item {
-        match describe(Some(&item.id)).await? {
+        let previous;
+        let exact = if node.physical == item.physical {
+            node
+        } else {
+            previous = item.probe(node.addr.clone());
+            &previous
+        };
+        match describe(exact, Some(&item.id)).await? {
             Live::Present { id, .. } if id != item.id => {
                 return Err(EngineError::Driver {
                     addr: node.addr.clone(),
@@ -199,5 +220,5 @@ async fn observe(
             Live::Absent => {}
         }
     }
-    describe(None).await
+    describe(node, None).await
 }

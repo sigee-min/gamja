@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 pub(crate) struct StackS3 {
     pub pool: transport::AgentPool,
+    pub catalog: Arc<transport::PooledCatalogClient>,
     pub authority: Arc<Authority>,
     pub verifier: GatewaySigV4Authorizer,
     pub quarantine: Arc<contracts::QuarantineSet>,
@@ -28,7 +29,7 @@ impl s3::bucket::StackPort for StackS3 {
         request: SigV4Request<'_>,
         check: AuthzRequest<'_>,
         resolve: s3::bucket::ResolveBucket,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<ServiceReply> {
         let allow = self
             .verifier
             .authorize_stack(request, check, |principal, key| {
@@ -76,6 +77,7 @@ impl s3::bucket::StackPort for StackS3 {
                     None
                 };
                 let tables = self.pool.platform_tables();
+                let catalog = self.catalog.clone();
                 call = tokio::task::spawn_blocking(move || -> Result<ServiceCall> {
                     let port = tables.tables().clone();
                     let source = OwnerSource {
@@ -127,6 +129,12 @@ impl s3::bucket::StackPort for StackS3 {
                         }
                         _ => return Err(Error::Unauthorized),
                     };
+                    if instance.is_some() {
+                        catalog.release_cached_admission(
+                            contracts::containers::Kind::Bucket,
+                            &bucket.name,
+                        )?;
+                    }
                     call.effect = Effect::Bucket(Box::new(image));
                     Ok(call)
                 })
@@ -175,6 +183,12 @@ impl s3::bucket::StackPort for StackS3 {
                     .check_deadline(self.authority.authorizer().clock())?;
                 reply
             }
+            ServiceReply::BucketNotEmpty
+                if matches!(call.evaluation.context.action, Action::Delete(_))
+                    && call.evaluation.context.kind == Kind::Bucket =>
+            {
+                reply
+            }
             ServiceReply::Missing if recover => reply,
             ServiceReply::Published(_) if !recover => reply,
             _ => {
@@ -183,6 +197,6 @@ impl s3::bucket::StackPort for StackS3 {
                 ));
             }
         };
-        contracts::stack_rpc::encode(&reply)
+        Ok(reply)
     }
 }

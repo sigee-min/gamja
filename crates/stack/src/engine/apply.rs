@@ -35,7 +35,7 @@ pub async fn apply<S: StackStatePort + ?Sized>(
         drivers,
         lease_slot: &lease_slot,
     };
-    let body = apply_under_lease(ctx, graph, opts);
+    let body = apply_under_lease(ctx, graph, opts, None);
     let renew = async {
         loop {
             tokio::time::sleep(opts.lease_renew_interval).await;
@@ -63,6 +63,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     ctx: ExecContext<'_, S>,
     graph: &ResourceGraph,
     opts: &ApplyOptions,
+    conflict: Option<&super::ResourceAddr>,
 ) -> Result<ApplyReport, EngineError> {
     let concurrency = opts.concurrency.max(1);
     let original = ctx.state.load(ctx.target).await?;
@@ -73,7 +74,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         existing,
         detach,
         cleanup,
-    } = plan_with_record(graph, &original, ctx.drivers, concurrency).await?;
+    } = plan_with_record(graph, &original, ctx.drivers, concurrency, Some(&ctx)).await?;
 
     if let Some(expected) = &opts.expected_plan_digest
         && *expected != plan.plan_digest
@@ -87,6 +88,27 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         return Err(EngineError::PlanErrors(plan.errors));
     }
 
+    if let Some(addr) = conflict
+        && !plan.changes.iter().any(|c| {
+            &c.addr == addr
+                && matches!(
+                    c.action,
+                    super::ChangeAction::Adopt | super::ChangeAction::NoOp
+                )
+        })
+    {
+        return Err(EngineError::Driver {
+            addr: addr.clone(),
+            source: super::DriverError::Conflict,
+        });
+    }
+    // A registry with a single publication lane already serializes writes.
+    // Keep its waiters in the wave queue so failure stops them before journaling.
+    let concurrency = if ctx.state.publication_lock().is_some() {
+        1
+    } else {
+        concurrency
+    };
     let mut report = ApplyReport {
         generation: record.generation,
         plan_digest: plan.plan_digest,
@@ -162,13 +184,28 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
                 detached: detached.contains(addr),
             });
         }
-        let (completed, failed) = run_wave(inputs, concurrency, |input| async move {
+        let wave = run_wave(inputs, concurrency, |input| async move {
             let addr = input.node.addr.clone();
             Ok(execute_node_change(input)
                 .await?
                 .map(|result| (addr, result)))
         })
-        .await?;
+        .await;
+        // Only a conflicting publication gets one fresh plan. A failed read,
+        // including a receipt lookup, must never trigger a second attempt.
+        if conflict.is_none()
+            && let Err(EngineError::Driver {
+                addr,
+                source: super::DriverError::Conflict,
+            }) = &wave
+        {
+            let mut fresh = Box::pin(apply_under_lease(ctx, graph, opts, Some(addr))).await?;
+            report.applied.append(&mut fresh.applied);
+            fresh.applied = report.applied;
+            fresh.resumed_pending += report.resumed_pending;
+            return Ok(fresh);
+        }
+        let (completed, failed) = wave?;
         for (addr, success) in completed {
             bound.insert(addr, success.item.id);
             if let Some(change) = success.applied {
@@ -229,7 +266,7 @@ async fn execute_cleanup<S: StackStatePort + ?Sized>(
 ) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
     match task.prune {
         Some(action) => execute_prune_item(ctx, task.addr, action, task.item).await,
-        None => execute_retirement(ctx, task.addr, task.item.id).await,
+        None => execute_retirement(ctx, task.addr, task.item).await,
     }
 }
 
@@ -249,8 +286,10 @@ where
     let mut completed = Vec::new();
     let mut first_failure = None;
     let mut first_fatal = None;
+    let mut conflict = None;
     loop {
         while first_failure.is_none()
+            && conflict.is_none()
             && first_fatal.is_none()
             && active.len() < concurrency
             && let Some(item) = queue.next()
@@ -265,10 +304,24 @@ where
             Ok(Err(failed)) => {
                 first_failure.get_or_insert(failed);
             }
+            Err(
+                err @ EngineError::Driver {
+                    source: super::DriverError::Conflict,
+                    ..
+                },
+            ) => {
+                conflict.get_or_insert(err);
+            }
             Err(fatal) => {
                 first_fatal.get_or_insert(fatal);
             }
         }
+    }
+    if first_fatal.is_none()
+        && first_failure.is_none()
+        && let Some(error) = conflict
+    {
+        return Err(error);
     }
     if let Some(error) = first_fatal {
         return Err(error);

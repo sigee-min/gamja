@@ -353,8 +353,12 @@ pub fn encode_json_response(out: &mut impl io::Write, resp: &SqsRpcResponse) -> 
         SqsRpcResponse::GetQueueUrl(GetQueueUrlResp { queue_url }) => {
             json!({ "QueueUrl": queue_url })
         }
-        SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp { attributes }) => {
-            json!({ "Attributes": attributes })
+        SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp {
+            attributes,
+            generation,
+            revision,
+        }) => {
+            json!({ "Attributes": attributes, "GamjaGeneration":generation,"GamjaRevision":revision })
         }
         SqsRpcResponse::ListQueues(ListQueuesResp {
             queue_urls,

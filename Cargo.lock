@@ -5958,13 +5958,27 @@ name = "stack-client"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "auth",
  "contracts",
+ "flate2",
+ "gamja-agent",
+ "gamja-controller",
+ "gamja-edge",
+ "gamja-gw-s3",
+ "gamja-gw-sqs",
+ "gamja-gw-table",
+ "gateway-kit",
+ "http",
  "model",
  "parking_lot 0.13.0",
+ "pki",
  "serde_json",
  "stack",
+ "tempfile",
  "tokio",
+ "toml",
  "transport",
+ "volume",
 ]
 
 [[package]]

@@ -21,7 +21,7 @@ mod tests_plane_isolation;
 mod tests_receive_budget;
 
 pub use config::SqsGatewayConfig;
-use gateway::SqsGatewayNode;
+pub use gateway::SqsGatewayNode;
 
 use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;

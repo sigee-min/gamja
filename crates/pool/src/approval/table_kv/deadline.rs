@@ -98,7 +98,7 @@ pub(in crate::approval) fn decide_batch(
                 mutation[STAMP..].copy_from_slice(&previous[previous.len() - 9..]);
                 continue;
             }
-            let applied = receipt.decide(guards_hold(&snapshot, &prefix, &guards)?);
+            let applied = receipt.decide(store, guards_hold(&snapshot, &prefix, &guards)?);
             mutation[STAMP..].copy_from_slice(receipt.stamp());
             applied
         } else {

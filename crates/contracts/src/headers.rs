@@ -1,6 +1,8 @@
 //! Canonical lowercase HTTP header names shared across gateways, transport, auth, and CLI.
 
 pub const LEADER: &str = "x-gamja-leader";
+pub const RESOURCE_INCARNATION: &str = "x-gamja-resource-incarnation";
+pub const RESOURCE_REVISION: &str = "x-gamja-resource-revision";
 pub const STACK_MUTATION: &str = "x-gamja-stack-mutation";
 pub const BRANCH: &str = "x-gamja-branch";
 pub const AS_OF: &str = "x-gamja-as-of";

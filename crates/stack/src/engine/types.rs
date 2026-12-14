@@ -307,8 +307,17 @@ pub enum Live {
 }
 
 impl Live {
-    pub(crate) fn normalize_bindings(&mut self) {
+    pub(super) fn normalize_bindings(&mut self, names: &super::state::BindingNames<'_>) {
         if let Self::Present { bindings, .. } = self {
+            for binding in bindings.iter_mut() {
+                if let Some(addr) = names.get(&(
+                    binding.addr.kind,
+                    binding.addr.logical.as_str(),
+                    &binding.id,
+                )) {
+                    binding.addr.clone_from(addr);
+                }
+            }
             bindings.sort();
             bindings.dedup();
         }

@@ -75,6 +75,7 @@ async fn overlapping_replacement_plans_expand_linear_edges() {
 
 fn commit(addr: ResourceAddr, id: String, physical: String) -> JournalEntry {
     JournalEntry::Committed {
+        adopted: false,
         addr,
         id: id.into(),
         digest: Default::default(),

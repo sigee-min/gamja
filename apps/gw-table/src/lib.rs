@@ -30,8 +30,8 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-use config::TableGatewayConfig;
-use gateway::TableGatewayNode;
+pub use config::TableGatewayConfig;
+pub use gateway::TableGatewayNode;
 
 use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;

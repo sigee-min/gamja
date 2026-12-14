@@ -189,6 +189,10 @@ pub struct TableSchema {
 }
 
 impl TableSchema {
+    pub fn physical_identity(&self) -> String {
+        format!("{}/{}", self.id, self.incarnation_fingerprint())
+    }
+
     pub fn table_name(&self) -> Result<TableName> {
         TableName::parse(&self.name)
     }

@@ -80,7 +80,9 @@ impl contracts::containers::ownership::BucketPolicy for PolicyPublisher<'_> {
         let condition = write
             .expected_revision
             .map_or(PolicyCondition::Create, PolicyCondition::Revision);
-        store.plan_bucket_policy(
+        // Only the gateway's live store can fence its own admitted readers.
+        // The isolated owner preimage above cannot acknowledge those grants.
+        self.authorizer.store().plan_bucket_policy(
             &auth::authz::ActorAuthority::from_principal(principal),
             &bucket.name,
             bucket.bucket_instance(),

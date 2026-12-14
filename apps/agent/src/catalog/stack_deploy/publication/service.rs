@@ -52,7 +52,9 @@ impl ServiceOwner for Owners {
             region: &e.region,
             guards: e.guards,
         };
-        scope.guards.check_deadline(&model::time::SystemClock)?;
+        scope
+            .guards
+            .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
         let kind = match c.kind {
             Kind::Table if !is_platform_table_name(&c.name) => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
@@ -74,7 +76,9 @@ impl ServiceOwner for Owners {
         };
         let svc = &self.registry;
         let prior = svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
-        scope.guards.check_deadline(&model::time::SystemClock)?;
+        scope
+            .guards
+            .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
         if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
             return self.bucket(&scope, &c, &intent, request.effect, prior);
         }
@@ -114,7 +118,9 @@ impl ServiceOwner for Owners {
                     }
                     _ => return Err(Error::Unauthorized),
                 };
-                scope.guards.check_deadline(&model::time::SystemClock)?;
+                scope
+                    .guards
+                    .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
                 return Ok(ServiceReply::Recovered {
                     incarnation: id.0,
                     binding,
@@ -256,7 +262,9 @@ impl Owners {
             } else {
                 bucket.revision
             };
-            scope.guards.check_deadline(&model::time::SystemClock)?;
+            scope
+                .guards
+                .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
             return Ok(ServiceReply::Recovered {
                 incarnation: id.0,
                 revision,
@@ -272,7 +280,15 @@ impl Owners {
             let bucket = if policy {
                 parent()?.1.container
             } else {
-                self.catalog.candidate(intent)?.1
+                // Reject unbound deletes before revealing even the emptiness
+                // of the candidate. Commit independently checks the binding.
+                if let Action::Delete(id) = &c.action {
+                    self.catalog.bound_parent(scope, intent, id)?;
+                }
+                let Some((_, bucket)) = self.catalog.candidate(intent)? else {
+                    return Ok(ServiceReply::BucketNotEmpty);
+                };
+                bucket
             };
             return Ok(ServiceReply::Candidate(bucket));
         }

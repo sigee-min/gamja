@@ -275,6 +275,7 @@ pub use k4_storage::{
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub struct K4ReplicatedAgentPair {
     _dir: Option<tempfile::TempDir>,
+    clock: std::sync::Arc<dyn model::time::Clock>,
     pub(crate) primary_cfg: AgentConfig,
     pub(crate) follower_cfg: AgentConfig,
     pub(crate) primary: Option<AgentNode>,
@@ -311,7 +312,30 @@ impl K4ReplicatedAgentPair {
         group_id: u8,
         term: u64,
         promote_follower: bool,
+        members: [u8; 2],
+    ) -> Result<Self> {
+        Self::start_with_runtime(
+            root,
+            tag,
+            group_id,
+            term,
+            promote_follower,
+            members,
+            (
+                test_pki().tls_dir(),
+                std::sync::Arc::new(model::time::SystemClock),
+            ),
+        )
+    }
+
+    pub fn start_with_runtime(
+        root: &Path,
+        tag: &str,
+        group_id: u8,
+        term: u64,
+        promote_follower: bool,
         [first, second]: [u8; 2],
+        (tls, clock): (&Path, std::sync::Arc<dyn model::time::Clock>),
     ) -> Result<Self> {
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let p_listener = listeners.next().unwrap();
@@ -351,7 +375,11 @@ impl K4ReplicatedAgentPair {
                 root: &f_root,
             },
         );
+        for cfg in [&mut p_cfg, &mut f_cfg] {
+            cfg.security.tls_dir = Some(tls.to_owned());
+        }
         let mut pair = Self {
+            clock,
             _dir: None,
             primary_cfg: p_cfg,
             follower_cfg: f_cfg,
@@ -423,13 +451,15 @@ impl K4ReplicatedAgentPair {
             repl.term = term;
             repl.peers[0].address = peer;
         }
-        self.primary = Some(AgentNode::start_with_listener(
+        self.primary = Some(AgentNode::start_with_listener_and_clock(
             self.primary_cfg.clone(),
             primary,
+            self.clock.clone(),
         )?);
-        self.follower = Some(AgentNode::start_with_listener(
+        self.follower = Some(AgentNode::start_with_listener_and_clock(
             self.follower_cfg.clone(),
             follower,
+            self.clock.clone(),
         )?);
         assert_eq!(
             self.primary().microstore_router().shards().len(),

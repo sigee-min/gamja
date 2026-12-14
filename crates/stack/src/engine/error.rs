@@ -8,6 +8,9 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "code", rename_all = "camelCase")]
 pub enum PlanError {
+    AdoptionRequiresRetainedBucket {
+        addr: ResourceAddr,
+    },
     ImmutableChange {
         addr: ResourceAddr,
         fields: Vec<String>,
@@ -34,7 +37,8 @@ pub enum PlanError {
 impl PlanError {
     pub fn addr(&self) -> &ResourceAddr {
         match self {
-            Self::ImmutableChange { addr, .. }
+            Self::AdoptionRequiresRetainedBucket { addr }
+            | Self::ImmutableChange { addr, .. }
             | Self::NotOwned { addr, .. }
             | Self::DataDependentDetach { addr, .. }
             | Self::RetainedDependentDetach { addr, .. }
@@ -46,10 +50,14 @@ impl PlanError {
 impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AdoptionRequiresRetainedBucket { addr } => write!(
+                f,
+                "cannot adopt `{addr}`: only S3 buckets with deletionPolicy = retain may be adopted"
+            ),
             Self::ImmutableChange { addr, fields } => {
                 write!(
                     f,
-                    "immutable field change on data resource `{addr}`: {}",
+                    "immutable field change on data resource `{addr}`: {}. Please rename the resource or delete it explicitly",
                     fields.join(", ")
                 )
             }
@@ -113,6 +121,9 @@ impl std::error::Error for GraphError {}
 pub enum DriverError {
     Failed { message: String, retryable: bool },
     NotFound(String),
+    NotEmpty,
+    Conflict,
+    AccessDenied { action: String, arn: String },
 }
 
 impl DriverError {
@@ -135,6 +146,9 @@ impl fmt::Display for DriverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Failed { message, .. } => f.write_str(message),
+            Self::NotEmpty => f.write_str("bucket is not empty"),
+            Self::Conflict => f.write_str("resource conflict, re-plan before applying"),
+            Self::AccessDenied { action, arn } => write!(f, "AccessDenied for {action} on {arn}"),
             Self::NotFound(msg) => write!(f, "not found: {msg}"),
         }
     }
@@ -150,6 +164,7 @@ pub type StateError = contracts::stack_rpc::StackError<ResourceAddr, PhysicalId>
 pub enum EngineError {
     Graph(GraphError),
     MissingDriver(ResourceKind),
+    ApplyRequired(ResourceAddr),
     Driver {
         addr: ResourceAddr,
         source: DriverError,
@@ -192,6 +207,10 @@ impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Graph(e) => write!(f, "graph error: {e}"),
+            Self::ApplyRequired(addr) => write!(
+                f,
+                "apply required to recover creation of {addr} under lease"
+            ),
             Self::MissingDriver(kind) => write!(f, "no driver registered for kind `{kind}`"),
             Self::Driver { addr, source } => write!(f, "driver error for `{addr}`: {source}"),
             Self::StackBusy {

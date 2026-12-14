@@ -160,10 +160,10 @@ impl Publications {
     ) -> Result<Option<Receipt>> {
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
-        h.check(lease, SystemClock.now_ms())?;
+        h.check(lease, self.0.router.decision_clock.now_ms())?;
         let receipt = self.receipt(&db, &h, scope.region, intent)?;
         let current = self.header(&db)?;
-        current.check(lease, SystemClock.now_ms())?;
+        current.check(lease, self.0.router.decision_clock.now_ms())?;
         if current.etag != h.etag {
             return Err(storage("deployment changed during replay"));
         }
@@ -206,7 +206,7 @@ impl Publications {
         use contracts::table::{TransactWriteReq, platform_specs::auth_resource_policies_spec};
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
-        h.check(lease, SystemClock.now_ms())?;
+        h.check(lease, self.0.router.decision_clock.now_ms())?;
         if intent.address.kind != stack::engine::ResourceKind::BucketPolicy
             || bucket.name != intent.name.as_str()
             || self.receipt(&db, &h, scope.region, intent)?.is_some()
@@ -277,7 +277,7 @@ impl Publications {
             return Err(storage("invalid publication scope or incarnation").into());
         }
         let mut h = self.header(&db)?;
-        h.check(lease, SystemClock.now_ms())?;
+        h.check(lease, self.0.router.decision_clock.now_ms())?;
         let deadline = h
             .lease
             .as_ref()
@@ -289,7 +289,7 @@ impl Publications {
                 return Err(storage("publication descriptor conflict").into());
             }
             let current = self.header(&db)?;
-            current.check(lease, SystemClock.now_ms())?;
+            current.check(lease, self.0.router.decision_clock.now_ms())?;
             if current.deployment != h.deployment {
                 return Err(storage("deployment replaced").into());
             }

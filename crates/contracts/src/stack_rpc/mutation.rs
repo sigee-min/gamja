@@ -339,6 +339,7 @@ pub enum ServiceReply {
         revision: u64,
         binding: LiveBinding,
     },
+    BucketNotEmpty,
 }
 
 #[derive(Serialize, Deserialize)]

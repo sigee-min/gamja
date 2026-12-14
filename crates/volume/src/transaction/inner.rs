@@ -104,6 +104,7 @@ pub(crate) struct ReclaimState {
 }
 
 pub(crate) struct Inner {
+    pub(super) decision_clock: std::sync::Arc<dyn model::time::Clock>,
     pub(crate) journal: JournalBackings,
     pub metrics: crate::telemetry::Metrics,
     pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,

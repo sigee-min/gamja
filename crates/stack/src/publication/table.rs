@@ -11,11 +11,7 @@ pub struct PreparedTable<P> {
 }
 
 pub fn physical_id(schema: &contracts::table::TableSchema) -> PhysicalId {
-    PhysicalId(format!(
-        "{}/{}",
-        schema.id,
-        schema.incarnation_fingerprint()
-    ))
+    PhysicalId(schema.physical_identity())
 }
 
 pub fn descriptor<P: Serialize>(

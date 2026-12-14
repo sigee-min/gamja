@@ -6,10 +6,9 @@ use super::{
     writer::{EpochBatch, evaluate_guards_snapshot, evaluate_guards_tx},
 };
 use crate::{Error, Result, Store, budget::WriteCost, transaction::fenced};
-use model::{
-    KvCommitDeadline,
-    time::{Clock, SystemClock},
-};
+use model::KvCommitDeadline;
+#[cfg(feature = "test-fast-sync")]
+use model::time::Clock;
 use std::{sync::atomic::Ordering, time::Duration};
 
 const PREFIX: &[u8] = b"\x80volume/kv-decision/v1/";
@@ -110,8 +109,8 @@ impl DeadlineReceipt {
 
     /// Called under batch order after intent quorum, or under the local writer.
     /// Zero is the canonical clock's unavailable/pre-epoch sentinel.
-    pub fn decide(&mut self, predicates: bool) -> bool {
-        let now = decision_time();
+    pub fn decide(&mut self, store: &Store, predicates: bool) -> bool {
+        let now = decision_time(store);
         let applied = predicates && now != 0 && now < self.before_ms;
         self.value[BINDING] = if applied { ACCEPT } else { REJECT };
         self.value[BINDING + 1..].copy_from_slice(&now.to_be_bytes());
@@ -137,12 +136,12 @@ impl DeadlineReceipt {
         TEST_TIME.replace(Some(clock));
     }
 }
-fn decision_time() -> u64 {
+fn decision_time(store: &Store) -> u64 {
     #[cfg(feature = "test-fast-sync")]
     if let Some(time) = TEST_TIME.with_borrow(|clock| clock.as_ref().map(|c| c.now_ms())) {
         return time;
     }
-    SystemClock.now_ms()
+    store.inner.decision_clock.now_ms()
 }
 
 impl Store {
@@ -186,7 +185,7 @@ impl Store {
                         .retained(&old)?
                         .ok_or_else(|| Error::outcome_unknown("unfinished replicated intent"));
                 }
-                let applied = receipt.decide(evaluate_guards_tx(tx, guards)?);
+                let applied = receipt.decide(self, evaluate_guards_tx(tx, guards)?);
                 if applied {
                     apply_kv_ops_to_transaction(tx, ops)?;
                 }
@@ -225,7 +224,7 @@ impl Store {
             }
         };
         edits.pop();
-        let applied = receipt.decide(predicates);
+        let applied = receipt.decide(self, predicates);
         if !applied {
             edits.clear();
         }

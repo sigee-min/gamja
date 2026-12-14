@@ -2115,6 +2115,87 @@ async fn failed_wide_detach_wave_stops_before_replacing_parent() {
 }
 
 #[tokio::test]
+async fn create_conflict_observes_the_winner_and_requires_explicit_adoption() {
+    for adopt in [false, true] {
+        let f = RecoveryFixture::new();
+        let mut bucket = node(
+            ResourceKind::Bucket,
+            "race",
+            json!({}),
+            vec![],
+            DeletionPolicy::Retain,
+        );
+        bucket.adopt = adopt;
+        let graph = graph_from(vec![bucket.clone()]);
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        f.cluster.set_remote_gate(support::fake::RemoteGate {
+            op: FakeOp::Create,
+            started: started.clone(),
+            resume: resume.clone(),
+            finished: Arc::new(Notify::new()),
+        });
+        let task = f.start(&graph, ApplyOptions::default());
+        started.notified().await;
+        let id = PhysicalId::from("bucket:phys-race");
+        f.cluster.seed_live(
+            ResourceKind::Bucket,
+            bucket.physical,
+            id.clone(),
+            bucket.desired,
+        );
+        resume.notify_one();
+        let outcome = task.await.unwrap();
+        if adopt {
+            assert!(outcome.unwrap().is_success());
+            assert_eq!(f.record().await.inventory()[&bucket.addr].id, id);
+            assert!(f.apply(&graph).await.applied.is_empty());
+        } else {
+            assert!(
+                matches!(outcome,Err(EngineError::PlanErrors(errors)) if matches!(errors.as_slice(),[PlanError::NotOwned{..}]))
+            );
+            assert!(f.record().await.inventory().is_empty());
+        }
+        assert_eq!(f.cluster.total_mutations(), 0);
+    }
+}
+
+#[tokio::test]
+async fn leased_receipt_recovery_validates_before_journaling() {
+    for replace in [false, true] {
+        let mut f = RecoveryFixture::new();
+        let (old, new, child) = replacement_pair();
+        let mut driver = support::fake::FakeDriver::new(f.cluster.clone(), new.addr.kind, &f.state);
+        driver.leased_recovery = true;
+        Arc::make_mut(&mut f.drivers).register(Arc::new(driver));
+        if replace {
+            assert!(f.apply(&graph_from(vec![old])).await.is_success());
+        }
+        let graph = graph_from(vec![new.clone()]);
+        f.crash(&graph, 1).await;
+        let created = f.cluster.create_count(&new.addr);
+        let before = f.record().await;
+        assert!(
+            matches!(plan(&target(),&graph,f.state.as_ref(),&f.drivers,&PlanOptions::default()).await, Err(EngineError::ApplyRequired(a)) if a==new.addr)
+        );
+        assert_eq!(before, f.record().await);
+        f.cluster.seed_live(
+            child.addr.kind,
+            child.physical.clone(),
+            "unowned",
+            child.desired.clone(),
+        );
+        f.assert_rejected_without_mutations(&graph, &graph_from(vec![new.clone(), child]))
+            .await;
+        let report = f.apply(&graph).await;
+        assert!(report.is_success(), "{:?}", report.failed);
+        assert_eq!(report.resumed_pending, 1);
+        assert_eq!(created, f.cluster.create_count(&new.addr));
+        assert!(f.record().await.pending().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn pending_replacement_and_prune_are_read_only_until_plan_validation() {
     let f = RecoveryFixture::new();
     f.cluster.enforce_dependencies();
@@ -2834,6 +2915,7 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
             &target(),
             &lease,
             JournalEntry::Committed {
+                adopted: false,
                 addr: b.clone(),
                 id: id.clone(),
                 physical: "distinct-name".into(),
@@ -3562,6 +3644,7 @@ async fn drift_shares_nested_fields_and_apply_moves_driver_diff() {
 
 fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
     let item = |id: &str| stack::engine::InventoryItem {
+        adopted: false,
         id: id.into(),
         digest: Default::default(),
         physical: id.into(),

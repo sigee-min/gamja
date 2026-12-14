@@ -49,6 +49,17 @@ struct CatalogClientShared {
 }
 
 impl CatalogClient {
+    /// Retire the cached grant before an exclusive catalog mutation. In-flight
+    /// requests keep their leases until their last guard drops.
+    pub(super) fn release_cached_admission(&self, kind: Kind, name: &str) -> Result<()> {
+        if let Some(dataset) = self.shared.resolution.invalidate(kind, name) {
+            self.shared.leases.invalidate_and_release(dataset);
+        } else {
+            self.shared.leases.release_all_idle();
+        }
+        Ok(())
+    }
+
     pub fn with_config(config: ClientConfig) -> Result<Self> {
         Self::with_tls_config(config, None)
     }
@@ -254,11 +265,7 @@ impl Directory for CatalogClient {
     }
 
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
-        if let Some(dataset) = self.shared.resolution.invalidate(kind, name) {
-            self.shared.leases.invalidate_and_release(dataset);
-        } else {
-            self.shared.leases.release_all_idle();
-        }
+        self.release_cached_admission(kind, name)?;
         let mut enc = Encoder::request(cat_wire::CMD_DELETE);
         cat_wire::encode_kind(&mut enc, kind);
         enc.string(name)?;

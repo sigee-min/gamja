@@ -335,7 +335,7 @@ impl PublicApiError {
         }
     }
 
-    pub(crate) fn retryable(&self) -> bool {
+    pub fn retryable(&self) -> bool {
         match self {
             Self::Transport(
                 TransportFailure::Connect | TransportFailure::Timeout | TransportFailure::Exchange,

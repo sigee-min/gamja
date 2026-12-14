@@ -422,7 +422,10 @@ fn recover(t: &MicroStoreTableRouter, state: (Preparation, Lease)) -> Result<()>
         bucket: prep.decision.bucket(),
         after: None,
     };
-    t.recover_decisions(&mut cursor)?;
+    // Advance only the orphan sweep. Lease operations still use the live router.
+    let mut recovery = t.clone();
+    recovery.decision_clock = Arc::new(Fixed(u64::MAX));
+    recovery.recover_decisions(&mut cursor)?;
     let r = record(MicroStoreTx2pcResolver(t).decision(&DecisionRequest::Lookup(prep.decision))?);
     assert!(r.settled());
     for participant in &r.reservation.participants {
@@ -483,11 +486,10 @@ fn queue_crash_restart_unknown_and_committed() -> Result<()> {
             .unwrap()
         };
         let node = Node::open(dir.path())?;
-        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
         if !commit {
             assert!(catalog(&t).get_queue_by_pk_uncached_active(PK).is_err());
             assert!(!release(&t, &state.1));
-            t.decision_clock = Arc::new(Fixed(u64::MAX));
         }
         recover(&t, state)?;
     }

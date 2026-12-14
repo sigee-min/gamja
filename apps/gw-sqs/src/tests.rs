@@ -145,7 +145,11 @@ impl SqsPort for StubSqsBackend {
                 "ApproximateNumberOfMessages".into(),
                 q.msgs.len().to_string(),
             );
-            Ok(GetQueueAttributesResp { attributes: attrs })
+            Ok(GetQueueAttributesResp {
+                generation: 1,
+                revision: 1,
+                attributes: attrs,
+            })
         })
     }
 

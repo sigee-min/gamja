@@ -60,6 +60,8 @@ pub struct GetQueueAttributesReq {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GetQueueAttributesResp {
+    pub generation: u64,
+    pub revision: u64,
     pub attributes: BTreeMap<String, String>,
 }
 
