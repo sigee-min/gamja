@@ -5,7 +5,7 @@ use contracts::{
     ObjectService,
     branch::{
         ApplyOutcome, ApplyReport, BranchMergeApplier, MemberService, MergeCtx, MergeStrategy,
-        TableMergePort, TypedChange, TypedChangePayload,
+        TableMergePort, TypedChangePayload,
     },
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
@@ -28,24 +28,24 @@ impl BranchMergeApplier for TableMergeApplier {
         MemberService::Table
     }
 
-    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
+    fn apply(
+        &self,
+        entry: &contracts::branch::BranchDiffEntry,
+        payload: TypedChangePayload,
+        ctx: &MergeCtx,
+    ) -> Result<ApplyOutcome> {
         let TypedChangePayload::TableItem {
             table_id,
             key,
             item,
-        } = &change.payload
+        } = payload
         else {
             return Err(Error::InvalidArgument(
                 "TableMergeApplier received non-table payload".into(),
             ));
         };
-        self.table.apply_merge_item(
-            *table_id,
-            key,
-            item.as_ref(),
-            change.entry.base_etag.as_deref(),
-            ctx,
-        )
+        self.table
+            .apply_merge_item(table_id, &key, item, entry.base_etag.as_deref(), ctx)
     }
 }
 
@@ -64,7 +64,12 @@ impl BranchMergeApplier for S3MergeApplier {
         MemberService::S3
     }
 
-    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
+    fn apply(
+        &self,
+        _entry: &contracts::branch::BranchDiffEntry,
+        payload: TypedChangePayload,
+        ctx: &MergeCtx,
+    ) -> Result<ApplyOutcome> {
         let TypedChangePayload::S3Object {
             dataset_id,
             key,
@@ -72,7 +77,7 @@ impl BranchMergeApplier for S3MergeApplier {
             application_metadata,
             main_version,
             ..
-        } = &change.payload
+        } = &payload
         else {
             return Err(Error::InvalidArgument(
                 "S3MergeApplier received non-S3 TypedChangePayload".into(),

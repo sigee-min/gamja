@@ -358,7 +358,7 @@ pub(super) fn merge_branch_with_page_size(
                         format!("no BranchMergeApplier registered for service '{service}'").into(),
                     )
                 })?;
-                applier.apply(&change.typed, &ctx)?
+                applier.apply(&change.typed.entry, change.typed.payload, &ctx)?
             };
             let result = match outcome {
                 ApplyOutcome::Advanced(result) => result,

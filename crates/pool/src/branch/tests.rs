@@ -1016,7 +1016,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
     use contracts::{
         branch::{
             ApplyOutcome, ApplyReport, BranchMergeApplier, DiffKey, MemberService, MergeCtx,
-            TypedChange, TypedChangePayload,
+            TypedChangePayload,
         },
         table::{AttributeValue, Item},
     };
@@ -1074,14 +1074,19 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
         fn service(&self) -> MemberService {
             MemberService::Table
         }
-        fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> model::Result<ApplyOutcome> {
+        fn apply(
+            &self,
+            entry: &contracts::branch::BranchDiffEntry,
+            payload: TypedChangePayload,
+            ctx: &MergeCtx,
+        ) -> model::Result<ApplyOutcome> {
             let call_no = self.calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
             if *self.fail_on_call.lock() == Some(call_no) {
                 return Err(model::Error::OutcomeUnknown(
                     "injected service interruption".into(),
                 ));
             }
-            let TypedChangePayload::TableItem { key, item, .. } = &change.payload else {
+            let TypedChangePayload::TableItem { key, item, .. } = &payload else {
                 panic!("table test received another service");
             };
             let contracts::table::KeyScalar::String(id) = &key.pk else {
@@ -1096,7 +1101,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
             let progress_key = branch::keys::branch_merge_key(&ctx.merge_id)?;
             let report = self.store.transaction(|tx| {
                 let curr = tx.get(&raw_key)?.as_deref().map(branch::codec::row_etag);
-                let conflict = curr != change.entry.base_etag;
+                let conflict = curr != entry.base_etag;
                 let outcome = if conflict && ctx.strategy == MergeStrategy::FailOnConflict {
                     return Ok(ApplyOutcome::Conflict {
                         main_etag: curr,

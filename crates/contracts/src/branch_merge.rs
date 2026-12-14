@@ -110,7 +110,7 @@ pub trait TableMergePort: Send + Sync {
         &self,
         table_id: TableId,
         key: &TableKey,
-        item: Option<&Item>,
+        item: Option<Item>,
         base_etag: Option<&str>,
         ctx: &MergeCtx,
     ) -> Result<ApplyOutcome>;
@@ -125,8 +125,13 @@ pub trait BranchMergeApplier: Send + Sync {
     /// ```compile_fail
     /// use contracts::branch::{BranchMergeApplier, MergeCtx, TypedChange};
     /// fn batch(port: &dyn BranchMergeApplier, changes: &[TypedChange], ctx: &MergeCtx) {
-    ///     port.apply(changes, ctx).unwrap();
+    ///     port.apply(&changes[0].entry, changes, ctx).unwrap();
     /// }
     /// ```
-    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome>;
+    fn apply(
+        &self,
+        entry: &BranchDiffEntry,
+        payload: TypedChangePayload,
+        ctx: &MergeCtx,
+    ) -> Result<ApplyOutcome>;
 }

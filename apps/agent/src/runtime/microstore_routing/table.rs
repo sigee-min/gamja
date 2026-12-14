@@ -551,7 +551,7 @@ impl contracts::branch::TableMergePort for MicroStoreTableRouter {
         &self,
         table_id: TableId,
         key: &TableKey,
-        item: Option<&Item>,
+        item: Option<Item>,
         base_etag: Option<&str>,
         ctx: &contracts::branch::MergeCtx,
     ) -> Result<contracts::branch::ApplyOutcome> {
