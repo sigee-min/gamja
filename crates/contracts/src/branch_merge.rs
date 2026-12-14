@@ -58,11 +58,11 @@ pub struct MergeCtx {
     pub cursor: Vec<u8>,
 }
 
-/// Per-batch application counts returned by [`BranchMergeApplier::apply`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ApplyReport {
-    pub applied: u64,
-    pub skipped: u64,
+/// Exactly one checkpoint step for a non-conflicting change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApplyReport {
+    Applied,
+    Skipped,
 }
 
 /// Service outcome for an ordered merge effect.
@@ -91,5 +91,14 @@ pub trait TableMergePort: Send + Sync {
 /// Service-owned write-path applier invoked during typed branch merge.
 pub trait BranchMergeApplier: Send + Sync {
     fn service(&self) -> MemberService;
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome>;
+    /// One call advances at most one cursor position. Empty and multi-change
+    /// slices cannot cross this boundary.
+    ///
+    /// ```compile_fail
+    /// use contracts::branch::{BranchMergeApplier, MergeCtx, TypedChange};
+    /// fn batch(port: &dyn BranchMergeApplier, changes: &[TypedChange], ctx: &MergeCtx) {
+    ///     port.apply(changes, ctx).unwrap();
+    /// }
+    /// ```
+    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome>;
 }

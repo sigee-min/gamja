@@ -1670,7 +1670,7 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
     }
     fn apply(
         &self,
-        batch: &[contracts::branch::TypedChange],
+        change: &contracts::branch::TypedChange,
         ctx: &contracts::branch::MergeCtx,
     ) -> Result<contracts::branch::ApplyOutcome> {
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -1679,7 +1679,7 @@ impl contracts::branch::BranchMergeApplier for InterruptMerge {
         {
             before()?;
         }
-        let report = self.inner.apply(batch, ctx)?;
+        let report = self.inner.apply(change, ctx)?;
         if call == self.fail_after {
             return Err(model::Error::OutcomeUnknown(
                 "injected loss after committed service effect".into(),

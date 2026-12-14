@@ -58,12 +58,12 @@ impl BranchMergeApplier for RaceOnApply {
         MemberService::S3
     }
 
-    fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> Result<ApplyOutcome> {
+    fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> Result<ApplyOutcome> {
         // a and b must skip in the scan. Only c reaches the conditional writer.
         assert_eq!(ctx.cursor, branch_obj_key(DATASET, "c")?);
         self.0
             .put_object_bytes(DATASET, "c", b"winner", ObjectCondition::Any, &[])?;
-        S3MergeApplier::new(self.0.clone()).apply(batch, ctx)
+        S3MergeApplier::new(self.0.clone()).apply(change, ctx)
     }
 }
 

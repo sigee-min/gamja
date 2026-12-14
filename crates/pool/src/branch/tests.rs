@@ -791,16 +791,13 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
         fn service(&self) -> MemberService {
             MemberService::Table
         }
-        fn apply(&self, batch: &[TypedChange], ctx: &MergeCtx) -> model::Result<ApplyOutcome> {
+        fn apply(&self, change: &TypedChange, ctx: &MergeCtx) -> model::Result<ApplyOutcome> {
             let call_no = self.calls.fetch_add(1, Ordering::SeqCst) as usize + 1;
             if *self.fail_on_call.lock() == Some(call_no) {
                 return Err(model::Error::OutcomeUnknown(
                     "injected service interruption".into(),
                 ));
             }
-            let [change] = batch else {
-                panic!("ordered merge must invoke one effect")
-            };
             let TypedChangePayload::TableItem { key, item, .. } = &change.payload else {
                 panic!("table test received another service");
             };
@@ -823,10 +820,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
                         main_version: None,
                     });
                 } else if conflict && ctx.strategy == MergeStrategy::PreferMain {
-                    ApplyReport {
-                        applied: 0,
-                        skipped: 1,
-                    }
+                    ApplyReport::Skipped
                 } else {
                     let change = if item.is_some() {
                         branch::keys::HistoryChangeKind::Put
@@ -843,10 +837,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
                         }
                         None => tx.delete(&raw_key)?,
                     }
-                    ApplyReport {
-                        applied: 1,
-                        skipped: 0,
-                    }
+                    ApplyReport::Applied
                 };
                 let raw = tx.get(&progress_key)?.expect("merge progress");
                 let mut progress = branch::codec::decode_merge_progress(&raw)?;
@@ -857,10 +848,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
                 )?;
                 Ok(ApplyOutcome::Advanced(outcome))
             })?;
-            if matches!(
-                report,
-                ApplyOutcome::Advanced(ApplyReport { applied: 1, .. })
-            ) {
+            if matches!(report, ApplyOutcome::Advanced(ApplyReport::Applied)) {
                 self.applied_ids.lock().push(id.clone());
             }
             Ok(report)

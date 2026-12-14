@@ -157,13 +157,7 @@ impl Runtime {
         {
             return Err(Error::conflict("merge source binding changed"));
         }
-        progress.advance(
-            ctx,
-            ApplyReport {
-                applied: 1,
-                skipped: 0,
-            },
-        )?;
+        progress.advance(ctx, ApplyReport::Applied)?;
         drop(snap);
         let generation = current
             .as_ref()
