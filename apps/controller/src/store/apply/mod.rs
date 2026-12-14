@@ -124,6 +124,7 @@ fn finish_apply(res: ApplyResult) -> Result<(ApplyOutcome, SnapshotDelta)> {
 pub(super) struct ApplyContext<'a> {
     // O(1) structural clone of the applied snapshot plus pins created by
     // earlier commands in this transaction. The cursor excludes retired pins.
+    dlq_bytes: &'a std::cell::Cell<usize>,
     hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
     pub(super) hook_identity_version: u8,
     pub(super) allow_loopback_hooks: bool,
@@ -164,7 +165,9 @@ pub(super) fn apply_locked(
             return Err(Error::Corruption("unknown hook identity version".into()));
         }
         let hook_batch = std::cell::RefCell::new(snapshot.load().ops.hook_batch.clone());
+        let dlq_bytes = std::cell::Cell::new(snapshot.load().ops.dlq_bytes);
         let ctx = ApplyContext {
+            dlq_bytes: &dlq_bytes,
             hook_batch: &hook_batch,
             hook_identity_version,
             allow_loopback_hooks: guard.allow_loopback_hooks,

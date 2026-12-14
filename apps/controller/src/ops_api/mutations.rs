@@ -66,7 +66,10 @@ pub(super) async fn handle_events_sse(
         if let Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) =
             tokio::time::timeout(wait, rx.recv()).await
         {
-            records = consensus.store().list_outbox_events(params.since_seq, 256).unwrap_or_default();
+            records = consensus
+                .store()
+                .list_outbox_events(params.since_seq, 256)
+                .unwrap_or_default();
         }
     }
 

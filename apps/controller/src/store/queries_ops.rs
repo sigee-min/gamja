@@ -94,19 +94,23 @@ impl ControllerStore {
             .collect())
     }
 
+    pub fn hook_dlq_count(&self) -> usize {
+        self.snapshot.load().ops.hook_dlq.len()
+    }
     pub fn list_hook_dlq(&self) -> Result<Vec<Arc<HookDlqEntry>>> {
-        Ok(self
-            .snapshot
+        self.snapshot
             .load()
             .ops
             .hook_dlq
             .values()
-            .cloned()
-            .collect())
+            .map(|e| self.get_hook_dlq(&e.entry_id)?.ok_or(Error::NotFound))
+            .collect()
     }
 
     pub fn get_hook_dlq(&self, entry_id: &str) -> Result<Option<Arc<HookDlqEntry>>> {
-        Ok(self.snapshot.load().ops.hook_dlq.get(entry_id).cloned())
+        Ok(super::HOOK_DLQ_TABLE
+            .get_read(&self.db.begin_read()?, entry_id.as_bytes())?
+            .map(Arc::new))
     }
 
     pub fn list_tenant_quotas(&self) -> Result<Vec<Arc<TenantQuota>>> {

@@ -184,8 +184,7 @@ pub struct ControllerStore {
     // Deliberate fail-closed panic fence for controller durable store.
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
-    pub(in crate::store) outbox_tx:
-        tokio::sync::broadcast::Sender<u64>,
+    pub(in crate::store) outbox_tx: tokio::sync::broadcast::Sender<u64>,
     #[cfg(test)]
     pub(in crate::store) fail_persist_term: std::sync::atomic::AtomicBool,
 }

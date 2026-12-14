@@ -108,7 +108,7 @@ pub(super) fn complete(
             "outbox-{}-{}-{}",
             target.seq, target.incarnation, target.hook_id
         );
-        super::catalog::apply_upsert_hook_dlq(tx, meta, entry)?
+        super::catalog::apply_upsert_hook_dlq(ctx, tx, meta, entry)?
     } else {
         unchanged(meta)?
     };

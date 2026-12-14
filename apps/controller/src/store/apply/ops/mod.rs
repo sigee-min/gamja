@@ -113,10 +113,10 @@ pub(super) fn apply_ops_command(
             progress::complete(tx, meta, *target, entry, ctx)
         }
         ControllerCommand::UpsertHookDlq { entry } => {
-            catalog::apply_upsert_hook_dlq(tx, meta, *entry)
+            catalog::apply_upsert_hook_dlq(ctx, tx, meta, *entry)
         }
         ControllerCommand::RemoveHookDlq { entry_id } => {
-            catalog::apply_remove_hook_dlq(tx, meta, entry_id)
+            catalog::apply_remove_hook_dlq(ctx, tx, meta, entry_id)
         }
         ControllerCommand::UpsertTenantQuota { quota, audit } => {
             catalog::apply_upsert_tenant_quota(tx, meta, *quota, *audit)

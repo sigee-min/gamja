@@ -15,7 +15,8 @@ pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) enabled_hooks: usize,
     pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookRegistration>>,
     pub(in crate::store) hook_outcomes: PersistentMap<HookTarget, ()>,
-    pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry>>,
+    pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry<()>>>,
+    pub(in crate::store) dlq_bytes: usize,
     pub(in crate::store) quotas: PersistentMap<Arc<str>, Arc<TenantQuota>>,
     pub(in crate::store) ilm_policies: PersistentMap<Arc<str>, Arc<IlmPolicy>>,
     pub(in crate::store) snapshot_schedules: PersistentMap<Arc<str>, Arc<SnapshotSchedule>>,
@@ -31,7 +32,8 @@ pub(in crate::store) struct OpsSnapshotDelta {
     pub(in crate::store) hook_changes: Vec<(String, Option<HookRegistration>)>,
     pub(in crate::store) hook_outcomes: Vec<HookTarget>,
     pub(in crate::store) completed_through: u64,
-    pub(in crate::store) dlq_changes: Vec<(String, Option<HookDlqEntry>)>,
+    pub(in crate::store) dlq_changes: Vec<(String, Option<HookDlqEntry<()>>)>,
+    pub(in crate::store) dlq_bytes: Option<usize>,
     pub(in crate::store) upsert_quotas: Vec<TenantQuota>,
     pub(in crate::store) upsert_ilm_policies: Vec<IlmPolicy>,
     pub(in crate::store) upsert_snapshot_schedules: Vec<SnapshotSchedule>,
@@ -46,6 +48,7 @@ impl OpsSnapshotDelta {
         self.hook_changes.extend(other.hook_changes);
         self.hook_outcomes.extend(other.hook_outcomes);
         self.completed_through = self.completed_through.max(other.completed_through);
+        self.dlq_bytes = other.dlq_bytes.or(self.dlq_bytes);
         self.dlq_changes.extend(other.dlq_changes);
         self.upsert_quotas.extend(other.upsert_quotas);
         self.upsert_ilm_policies.extend(other.upsert_ilm_policies);
@@ -94,6 +97,9 @@ impl OpsSnapshot {
             .is_some_and(|(t, _)| t.seq <= delta.completed_through)
         {
             self.hook_outcomes.pop_first();
+        }
+        if let Some(bytes) = delta.dlq_bytes {
+            self.dlq_bytes = bytes;
         }
         apply_changes(&mut self.hook_dlq, delta.dlq_changes);
         apply_arc_map_delta(&mut self.quotas, delta.upsert_quotas, Vec::new(), |q| {
