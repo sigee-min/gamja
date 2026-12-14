@@ -5,6 +5,7 @@
 //! dependencies cross this boundary.
 
 pub mod batch_read;
+#[cfg(feature = "object")]
 pub mod branch_rpc;
 pub mod codec;
 pub mod conflict;
@@ -49,6 +50,7 @@ pub fn is_stored_row(key: &[u8]) -> bool {
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "object")]
 pub use branch_rpc::{
     BranchGsiData, BranchGsiOp, BranchGsiPin, BranchGsiReply, BranchGsiRequest, BranchRpcError,
     BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
