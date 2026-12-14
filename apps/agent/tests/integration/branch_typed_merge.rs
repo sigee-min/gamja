@@ -399,6 +399,229 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
     Ok(())
 }
 
+#[test]
+fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
+    use contracts::{
+        admission::Credits, branch::BranchFrameFormatSource, branch_cow::branch_obj_key,
+    };
+    use model::io::Class;
+    let dir = tempfile::tempdir()?;
+    let open = || {
+        pool::MicroStoreRouter::open_with_image_capacity(
+            pool::MicroStoreConfig {
+                nvme_shards_per_disk: 4,
+                ..Default::default()
+            },
+            vec![pool::DiskSpec {
+                disk_id: "project".into(),
+                control_path: dir.path().join("project"),
+                devices: vec![],
+                media_class: placement::MediaClass::Nvme,
+                shards_override: Some(4),
+            }],
+            1 << 30,
+            BranchFrameFormatSource::new_gjbr02(),
+        )
+    };
+    let ds = DatasetId(88);
+    let credits = Credits::new(2, 1024 * 1024, 32 * 1024, [false, true, false])?;
+    let mut cases = Vec::new();
+    {
+        let stores = open()?;
+        assert_eq!(stores.shards().len(), 4);
+        let shard = stores.shard_for_dataset_healthy(ds)?;
+        let rt = shard.runtime();
+        let objs = shard.user_objects();
+        let store = shard.branch_store().with_merge_registry(Arc::new(
+            pool::branch::MergeApplierRegistry::new()
+                .with_s3_objects(objs.clone())
+                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
+        ));
+        for strategy in [MergeStrategy::FailOnConflict, MergeStrategy::PreferMain] {
+            for (body, meta) in [(b"B", b"".as_slice()), (b"A", b""), (b"A", b"new")] {
+                let key = format!("pending-{}", cases.len());
+                // Drive only dispatch. No checkpoint worker can close the projection window.
+                let project = |body: &'static [u8], meta: &[u8]| -> Result<_> {
+                    let _completion = rt
+                        .admit_put(
+                            ds,
+                            key.clone(),
+                            ObjectCondition::Any,
+                            meta.to_vec(),
+                            credits.acquire(Class::S3, 1, body.len())?,
+                        )?
+                        .submit(&bytes::Bytes::from_static(body), || Ok(1))?;
+                    assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+                    objs.head_object(ds, &key)
+                };
+                let a = project(b"A", b"")?;
+                let id = BranchId::parse(&key)?;
+                let source = store.create_branch_for_dataset(
+                    &CreateBranchReq {
+                        branch_id: id.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Bucket("photos".into()),
+                        as_of: None,
+                        owner: None,
+                    },
+                    ds,
+                )?;
+                let raw = branch_obj_key(ds, &key)?;
+                store.open_view(&id, None)?.delete(&raw)?;
+                let b = project(body, meta)?;
+                assert_ne!(b.version, a.version);
+                assert_eq!(b.application_metadata, meta);
+                assert!(
+                    store
+                        .changed_since(Some(&raw), source.base_generation, None, 1)?
+                        .keys
+                        .is_empty()
+                );
+                let req = MergeBranchReq {
+                    strategy,
+                    ..test_merge_req(&id, &key)
+                };
+                let report = store.merge_branch(&req)?;
+                assert_eq!(report.applied, 0);
+                if strategy == MergeStrategy::PreferMain {
+                    assert_eq!(report.skipped, 1);
+                    assert!(report.committed_generation.is_some());
+                } else {
+                    assert_eq!(report.conflicts.len(), 1);
+                    assert!(matches!(&report.conflicts[0].key,DiffKey::S3{key:k,..} if k==&key));
+                }
+                assert_eq!(
+                    store
+                        .changed_since(Some(&raw), source.base_generation, None, 1)?
+                        .keys
+                        .len(),
+                    1
+                );
+                cases.push((req, b, report));
+            }
+        }
+    }
+    let stores = open()?;
+    let shard = stores.shard_for_dataset_healthy(ds)?;
+    let objs = shard.user_objects();
+    let store = shard.branch_store().with_merge_registry(Arc::new(
+        pool::branch::MergeApplierRegistry::new()
+            .with_s3_objects(objs.clone())
+            .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
+    ));
+    for (req, b, report) in cases {
+        let replay = store.merge_branch(&req)?;
+        if req.strategy == MergeStrategy::PreferMain {
+            assert_eq!(replay, report);
+        } else {
+            assert_eq!(replay.conflicts, report.conflicts);
+            assert_eq!(
+                (replay.applied, replay.skipped, replay.committed_generation),
+                (0, 0, None)
+            );
+        }
+        let current = objs.head_object(ds, &b.key)?;
+        assert_eq!(current.version, b.version);
+        assert_eq!(current.application_metadata, b.application_metadata);
+        store.delete_branch(&contracts::branch::DeleteBranchReq {
+            branch_id: req.source_branch,
+        })?;
+    }
+    let snap = store.store().snapshot()?;
+    assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+    assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    Ok(())
+}
+
+#[test]
+fn settled_merge_preserves_main_across_promotion() -> Result<()> {
+    use super::replicated_pair::K4ReplicatedAgentPair;
+    let mut pair = K4ReplicatedAgentPair::start("main-history", 97)?;
+    let ds = DatasetId(98);
+    let mut cases = Vec::new();
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = shard.branch_store().with_merge_registry(Arc::new(
+            pool::branch::MergeApplierRegistry::new()
+                .with_s3_objects(objs.clone())
+                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
+        ));
+        for (key, strategy) in [
+            ("same", MergeStrategy::FailOnConflict),
+            ("meta", MergeStrategy::PreferMain),
+        ] {
+            let a = objs
+                .put_object_bytes(ds, key, b"A", ObjectCondition::Any, b"")?
+                .into_info();
+            let id = BranchId::parse(key)?;
+            store.create_branch_for_dataset(
+                &CreateBranchReq {
+                    branch_id: id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("photos".into()),
+                    as_of: None,
+                    owner: None,
+                },
+                ds,
+            )?;
+            store
+                .open_view(&id, None)?
+                .delete(&contracts::branch_cow::branch_obj_key(ds, key)?)?;
+            let b = objs
+                .put_object_bytes(
+                    ds,
+                    key,
+                    b"A",
+                    ObjectCondition::Any,
+                    if key == "same" { b"" } else { b"new" },
+                )?
+                .into_info();
+            assert_ne!(a.version, b.version);
+            let req = MergeBranchReq {
+                strategy,
+                ..test_merge_req(&id, key)
+            };
+            let report = store.merge_branch(&req)?;
+            assert_eq!(report.applied, 0);
+            assert_eq!(
+                report.skipped,
+                u64::from(strategy == MergeStrategy::PreferMain)
+            );
+            assert_eq!(
+                report.conflicts.len(),
+                usize::from(strategy == MergeStrategy::FailOnConflict)
+            );
+            cases.push((req, b, report));
+        }
+        shard.runtime().read_fence()?;
+    }
+    pair.restart(true)?;
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = shard.branch_store().with_merge_registry(Arc::new(
+            pool::branch::MergeApplierRegistry::new()
+                .with_s3_objects(objs.clone())
+                .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objs.clone()))),
+        ));
+        for (req, b, report) in cases {
+            let replay = store.merge_branch(&req)?;
+            assert_eq!(replay.conflicts, report.conflicts);
+            if req.strategy == MergeStrategy::PreferMain {
+                assert_eq!(replay, report);
+            }
+            let current = objs.head_object(ds, &b.key)?;
+            assert_eq!(current.version, b.version);
+            assert_eq!(current.application_metadata, b.application_metadata);
+            store.delete_branch(&contracts::branch::DeleteBranchReq {
+                branch_id: req.source_branch,
+            })?;
+        }
+    }
+    pair.shutdown()
+}
+
 // The preflight and apply scans each issue one HEAD for this single-key branch.
 struct PutOnApplyHead {
     objects: Arc<dyn ObjectService>,

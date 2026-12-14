@@ -113,6 +113,21 @@ impl Runtime {
         self.submit_namespace_change(dataset, stage)
     }
 
+    pub(crate) fn settled_object_snapshot(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+    ) -> Result<volume::Snapshot> {
+        let _barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
+        self.settle_object(dataset, key)?;
+        self.bound.pool.store.snapshot()
+    }
+
+    fn settle_object(&self, dataset: model::DatasetId, key: &str) -> Result<()> {
+        self.settle_merges()?;
+        self.settle_pending(|| self.bound.shared.objects.has_pending_key(dataset, key))
+    }
+
     pub(super) fn merge_object(&self, req: ObjectMerge<'_>) -> Result<()> {
         self.require_writable()?;
         let ObjectMerge {
@@ -135,8 +150,7 @@ impl Runtime {
         // The inline barrier owns the exact object through checkpoint. Its journal
         // submission only takes the merge resource, never a second object lock.
         let barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
-        self.settle_merges()?;
-        self.settle_pending(|| self.bound.shared.objects.has_pending_key(dataset, key))?;
+        self.settle_object(dataset, key)?;
         let current = match self.head_object(dataset, key) {
             Ok(info) => Some(info),
             Err(Error::NotFound) => None,

@@ -8,6 +8,17 @@ use contracts::branch::{
 use model::Result;
 
 impl BranchStore {
+    pub(in crate::branch) fn merge_snapshot(
+        &self,
+        dataset: model::DatasetId,
+        key: &str,
+    ) -> Result<volume::Snapshot> {
+        if let Some(runtime) = &self.runtime {
+            return runtime.settled_object_snapshot(dataset, key);
+        }
+        self.store.snapshot()
+    }
+
     /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
         Ok(self.diff_branches_with_stats(req)?.0)
@@ -20,8 +31,7 @@ impl BranchStore {
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
-        let (page, history_index_visits) =
-            diff_merge::diff_branches(&self.store, &self.registry, req)?;
+        let (page, history_index_visits) = diff_merge::diff_branches(self, req)?;
         Ok((
             page,
             DiffReadStats {
@@ -66,9 +76,7 @@ impl BranchStore {
         req.validate()?;
         let before = self.store.logical_key_reads();
         let report = diff_merge::merge_branch_with_page_size(
-            &self.store,
-            self.bridge(),
-            &self.registry,
+            self,
             req,
             self.now_ms(),
             (page_size, pass, check_lease),

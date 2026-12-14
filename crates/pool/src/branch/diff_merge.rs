@@ -5,10 +5,11 @@ mod conflicts;
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+use super::registry::MergeApplierRegistry;
 use super::{
     commit::{OwnedKvOp, commit_branch_ops},
     diff_scan::{ScanCtx, scan_typed_page},
-    registry::MergeApplierRegistry,
 };
 use branch::{
     codec::{MergeProgress, decode_merge_progress, encode_branch_rewrite, encode_merge_progress},
@@ -43,11 +44,11 @@ impl DiffReadStats {
 /// Scan the source overlay for main-target diffs, and effective historical table candidates
 /// for branch-to-branch diffs; return one bounded typed page.
 pub(super) fn diff_branches(
-    store: &Arc<Store>,
-    registry: &MergeApplierRegistry,
+    catalog: &super::BranchStore,
     req: &DiffBranchReq,
 ) -> Result<(DiffPage, u64)> {
-    let snap = store.snapshot()?;
+    let registry = catalog.merge_registry();
+    let snap = catalog.store().snapshot()?;
     let source_ref = get_branch_from_snapshot(&snap, &req.source_branch)?;
     if req.source_branch == req.target_branch {
         return Ok((DiffPage::default(), 0));
@@ -59,7 +60,7 @@ pub(super) fn diff_branches(
         .min(MAX_BRANCH_DIFF_LIMIT);
     let mut scan_ctx = ScanCtx {
         history_index_visits: 0,
-        store,
+        catalog,
         snap: &snap,
         registry,
         source_ref: &source_ref,
@@ -93,15 +94,16 @@ pub(super) fn diff_branches(
 
 /// Resumable, three-way, per-service write-path branch merge.
 pub(super) fn merge_branch_with_page_size(
-    store: &Arc<Store>,
-    bridge: &dyn KvDurabilityPort,
-    registry: &MergeApplierRegistry,
+    catalog: &super::BranchStore,
     req: &MergeBranchReq,
     now_ms: u64,
     (page_size, pass, check_lease): (usize, contracts::branch::MergePass, impl Fn() -> Result<()>),
     check_identity: impl FnOnce(&str) -> Result<()>,
 ) -> Result<MergeReport> {
     use contracts::branch::MergePass;
+    let store = catalog.store();
+    let bridge = catalog.bridge();
+    let registry = catalog.merge_registry();
     bridge.before_write(0)?;
     let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
     let binding_key = keys::branch_merge_binding_key(&req.source_branch);
@@ -190,7 +192,7 @@ pub(super) fn merge_branch_with_page_size(
             let overflow = 'pages: loop {
                 let mut scan_ctx = ScanCtx {
                     history_index_visits: 0,
-                    store,
+                    catalog,
                     snap: &snap,
                     registry,
                     source_ref: &source,
@@ -305,7 +307,7 @@ pub(super) fn merge_branch_with_page_size(
         let snap = store.snapshot()?;
         let mut scan_ctx = ScanCtx {
             history_index_visits: 0,
-            store,
+            catalog,
             snap: &snap,
             registry,
             source_ref: &source_ref,

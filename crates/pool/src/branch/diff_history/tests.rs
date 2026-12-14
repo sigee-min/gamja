@@ -155,7 +155,7 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
         scan_typed_page(
             &mut ScanCtx {
                 history_index_visits: 0,
-                store: &store,
+                catalog: &branches,
                 snap: &snap,
                 registry: &registry,
                 source_ref: &source,
