@@ -17,7 +17,7 @@ use function::{
     },
 };
 mod admission;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     future::Future,
     sync::Arc,
@@ -216,15 +216,13 @@ async fn process_delivery<M, C>(
                 payload: envelope.payload.as_bytes(),
             });
             if let Some(dest) = &effective.destination_config.on_success {
-                let response_payload =
-                    serde_json::from_slice(&exec.outcome.payload).unwrap_or(Value::Null);
                 let record = build_destination_record(
                     &envelope,
                     &exec.target,
                     "Success",
                     envelope.attempt,
                     None,
-                    response_payload,
+                    &exec.outcome.payload,
                 );
                 let _ = dispatch_sqs_destination(
                     service,
@@ -243,8 +241,7 @@ async fn process_delivery<M, C>(
                 .function_error
                 .map(|k| k.as_str())
                 .unwrap_or("Unhandled");
-            let response_payload =
-                serde_json::from_slice(&exec.outcome.payload).unwrap_or(Value::Null);
+            let response_payload = exec.outcome.payload;
             handle_failure(
                 service,
                 cfg,
@@ -293,7 +290,9 @@ async fn process_delivery<M, C>(
             let response_payload = json!({
                 "errorType": err.code(),
                 "errorMessage": err.public_message(),
-            });
+            })
+            .to_string()
+            .into();
             let target = service.resolve_async_target(&envelope).await.ok();
             handle_failure(
                 service,
@@ -319,7 +318,7 @@ struct FailureContext<'a> {
     target: Option<ResolvedAsyncTarget>,
     function_error: &'a str,
     trace_failure: TraceFailure,
-    response_payload: Value,
+    response_payload: bytes::Bytes,
     started_ms: u64,
     duration_ms: u64,
 }
@@ -335,18 +334,26 @@ enum TerminalAttempt {
     Recover,
 }
 
-fn error_type_and_message(payload: &Value, fallback_type: &str) -> (String, String) {
-    let error_type = payload
-        .get("errorType")
-        .and_then(|v| v.as_str())
+fn error_type_and_message(payload: &[u8], fallback_type: &str) -> (String, String) {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct Fields<'a> {
+        #[serde(borrow)]
+        error_type: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow)]
+        error_message: Option<&'a serde_json::value::RawValue>,
+    }
+    let fields: Fields<'_> = serde_json::from_slice(payload).unwrap_or_default();
+    let string = |v: &serde_json::value::RawValue| serde_json::from_str::<String>(v.get()).ok();
+    let error_type = fields
+        .error_type
+        .and_then(string)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_type)
-        .to_owned();
-    let error_message = payload
-        .get("errorMessage")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| payload.to_string());
+        .unwrap_or_else(|| fallback_type.to_owned());
+    let error_message = fields
+        .error_message
+        .and_then(string)
+        .unwrap_or_else(|| String::from_utf8_lossy(payload).into_owned());
     (error_type, error_message)
 }
 
@@ -548,7 +555,7 @@ async fn handle_failure<M, C>(
                     "RetriesExhausted",
                     envelope.attempt,
                     Some(function_error),
-                    response_payload,
+                    &response_payload,
                 );
                 dispatch_sqs_destination(service, envelope, &target, &dest_arn, record).await
             }

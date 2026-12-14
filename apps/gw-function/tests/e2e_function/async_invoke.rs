@@ -162,7 +162,7 @@ async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
 
 #[tokio::test]
 async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
-    let fixture = expired_fixture(Some(ALLOWED_DEST_ARN)).await;
+    let fixture = expired_fixture(Some(ALLOWED_DEST_ARN), r#"{"stale":true}"#).await;
     let (arn, record) = fixture.sqs_deliveries.lock()[0].clone();
     assert_eq!(
         arn.as_str(),
@@ -177,7 +177,7 @@ async fn async_event_age_exceeded_skips_invocation_and_dispatches_on_failure() {
 
 #[tokio::test]
 async fn expiry_before_admission_leaves_default_dlq_attempt_times_unset() {
-    let fixture = expired_fixture(None).await;
+    let fixture = expired_fixture(None, "{}").await;
     let response = fixture
         .request(
             Method::POST,
@@ -193,7 +193,26 @@ async fn expiry_before_admission_leaves_default_dlq_attempt_times_unset() {
     assert_eq!(failure["last_attempt_ms"], 0);
 }
 
-async fn expired_fixture(destination: Option<&str>) -> Fixture {
+#[tokio::test]
+async fn invalid_destination_fragment_falls_back_to_default_dlq() {
+    let fixture = expired_fixture(Some(ALLOWED_DEST_ARN), "{").await;
+    assert!(fixture.sqs_deliveries.lock().is_empty());
+    let response = fixture
+        .request(
+            Method::POST,
+            "/",
+            Some(json!({"function":"async-expired"})),
+            &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+        )
+        .await;
+    assert_status(&response, StatusCode::OK);
+    assert_eq!(
+        json_body(&response)["dead_letters"][0]["failure"]["last_error_type"],
+        "EventAgeExceeded"
+    );
+}
+
+async fn expired_fixture(destination: Option<&str>, payload: &str) -> Fixture {
     let fixture = Fixture::start(PassRole::Lambda).await;
     assert_status(
         &fixture
@@ -234,7 +253,7 @@ async fn expired_fixture(destination: Option<&str>) -> Fixture {
             function_name: "async-expired".into(),
             qualifier: None,
             function_instance_id: None,
-            payload: r#"{"stale":true}"#.into(),
+            payload: payload.into(),
             enqueued_at_ms: model::time::now_ms().saturating_sub(120_000),
             attempt: 0,
             first_attempt_ms: None,

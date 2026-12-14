@@ -6,7 +6,6 @@ use super::{
 };
 use contracts::sqs::ExecutionAdmission;
 use model::time::now_ms;
-use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
@@ -95,7 +94,7 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
                         reason,
                         env_ref.attempt,
                         None,
-                        Value::Null,
+                        b"null",
                     );
                     dispatch_sqs_destination(service, env_ref, &target, &dest_arn, record).await
                 }
