@@ -83,7 +83,11 @@ impl BranchStore {
             stack_id,
             Capture {
                 published: Some(cut),
-                as_of: AsOfPoint::Generation(cut.base_generation),
+                as_of: if cut.latest {
+                    AsOfPoint::Generation(cut.base_generation)
+                } else {
+                    AsOfPoint::TimestampMs(cut.base_timestamp_ms)
+                },
                 timestamp_ms: Some(cut.base_timestamp_ms),
                 lease_epoch,
                 phase: AnchorPhase::Active,
@@ -214,6 +218,11 @@ impl BranchStore {
                 ts,
             ),
         };
+        // A timestamp may have been released or rebound since planning. Only
+        // first activation needs the lookup: an active anchor owns its pin.
+        if published.is_some_and(|cut| cut.base_generation != base_generation) {
+            return Err(Error::NotFound);
+        }
         let base_main_write_gen = read_main_last_write_gen_snap(&snap)?.min(base_generation);
         let stamp_marker = branch::should_stamp_ready_marker(&snap)?;
 

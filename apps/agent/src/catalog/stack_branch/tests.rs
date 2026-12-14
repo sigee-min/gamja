@@ -1297,6 +1297,126 @@ fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
 }
 
 #[test]
+fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
+    let ctx = alice_ctx();
+    for anchored in [false, true] {
+        let mut fx = K4Fixture::open_new(1_700_000_060_000);
+        let mut members = BTreeMap::new();
+        for i in 0..64 {
+            let name = format!("history-{i}");
+            let id = fx.create_bucket(&name);
+            let shard = fx.router.shard_for_dataset_healthy(id)?;
+            members.insert(shard.shard_id, MemberSpec::new(MemberService::S3, &name));
+            if members.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(members.len(), 4);
+        let point = AsOfPoint::TimestampMs(1234);
+        let stamp = |shard: &pool::MicroStoreShard, generation| -> Result<()> {
+            shard.raw_store().commit_kv_ops(
+                &[volume::KvOp::Put(
+                    &contracts::branch_cow::branch_ts_key(1234, generation),
+                    &[],
+                )],
+                std::time::Duration::from_secs(5),
+            )?;
+            Ok(())
+        };
+        for shard in fx.router.shards().iter() {
+            stamp(
+                shard,
+                shard.branch_store().put_main(b"cut-key", b"original")?,
+            )?;
+        }
+        let svc = if anchored {
+            crash_service(&fx, |p| matches!(p, SagaFaultPoint::CreateMember(0, _)))
+        } else {
+            crash_service(&fx, |p| matches!(p, SagaFaultPoint::Claimed))
+        };
+        let name = "historical";
+        let result = svc.create(
+            &ctx,
+            CreateStackReq {
+                name: name.into(),
+                members: members.into_values().collect(),
+                as_of: point,
+            },
+        );
+        assert!(
+            matches!(result, Err(StackBranchError::Internal(_))),
+            "{result:?}"
+        );
+        drop(svc);
+        let row = fx.stack.registry.get(&ctx, name)?.unwrap();
+        assert_eq!(row.anchored_count, if anchored { 4 } else { 0 });
+        for cut in &row.shard_cuts {
+            let store = fx.router.shard_by_id(cut.shard_id).unwrap().branch_store();
+            let overwrite = store.put_main(b"cut-key", b"later")?;
+            if !anchored {
+                stamp(&fx.router.shard_by_id(cut.shard_id).unwrap(), overwrite)?;
+                // The same timestamp now points to another generation, even
+                // before pruning has raised the history floor.
+                assert!(matches!(
+                    store.activate_stack_cut(&row.stack.stack_id, cut, row.lease_epoch, &[], true),
+                    Err(Error::NotFound)
+                ));
+            }
+            store.prune_history_through(Some(overwrite))?;
+            assert_ne!(store.resolve_as_of(point).ok(), Some(cut.base_generation));
+        }
+        fx.reopen_clean();
+        fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+        fx.stack.reconcile_once()?;
+        let stack = fx.stack.get(&ctx, name)?;
+        assert_eq!(
+            stack.state,
+            if anchored {
+                StackState::Ready
+            } else {
+                StackState::Failed
+            }
+        );
+        if anchored {
+            for m in stack.members {
+                let store = fx.router.shard_by_id(m.shard_id).unwrap().branch_store();
+                assert_eq!(
+                    store
+                        .open_view(&m.branch_id, None)?
+                        .get(b"cut-key")?
+                        .as_deref(),
+                    Some(b"original".as_slice())
+                );
+            }
+        }
+        fx.stack.delete(&ctx, name)?;
+        for shard in fx.router.shards().iter() {
+            assert!(
+                shard
+                    .branch_store()
+                    .get_snapshot_anchor(&row.stack.stack_id)?
+                    .is_none()
+            );
+            for prefix in [
+                BRANCH_PIN_PREFIX,
+                contracts::branch_cow::pins::PREFIX,
+                BRANCH_META_PREFIX,
+            ] {
+                assert!(
+                    shard
+                        .raw_store()
+                        .snapshot()?
+                        .scan_prefix(prefix, None, 1)?
+                        .entries
+                        .is_empty()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_cut() {
     let mut fx = K4Fixture::open_new(1_700_000_060_000);
     let b_ds = fx.create_bucket("cut-bucket");
