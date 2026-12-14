@@ -1366,6 +1366,39 @@ fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
 }
 
 #[test]
+fn stack_selector_authority_rejects_external_generations_before_placement() {
+    let fx = K4Fixture::open_new(1_700_000_060_000);
+    for point in [
+        AsOfPoint::Latest,
+        AsOfPoint::TimestampMs(0),
+        AsOfPoint::TimestampMs(u64::MAX),
+        AsOfPoint::Generation(1),
+    ] {
+        let req = CreateStackReq {
+            as_of: point,
+            ..scoped_req("selector")
+        };
+        let plan = fx.stack.initial_shard_cuts(point, BTreeSet::new());
+        if let AsOfPoint::Generation(_) = point {
+            let error = req.validate().unwrap_err();
+            assert!(matches!(error, StackBranchError::InvalidArgument(_)));
+            assert_eq!(plan.unwrap_err(), error);
+            assert_eq!(fx.stack.create(&alice_ctx(), req).unwrap_err(), error);
+        } else {
+            req.validate().unwrap();
+            assert_eq!(
+                plan.unwrap().0,
+                if let AsOfPoint::TimestampMs(ts) = point {
+                    ts
+                } else {
+                    0
+                }
+            );
+        }
+    }
+}
+
+#[test]
 fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
     let ctx = alice_ctx();
     for anchored in [false, true] {

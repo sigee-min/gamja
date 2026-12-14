@@ -73,19 +73,12 @@ impl StackBranchService {
         point: AsOfPoint,
         ids: BTreeSet<u32>,
     ) -> StackBranchResult<(u64, Vec<StackShardCut>)> {
-        let timestamp_ms = match point {
-            AsOfPoint::Latest => 0,
-            AsOfPoint::TimestampMs(timestamp_ms) => timestamp_ms,
-            AsOfPoint::Generation(_) => {
-                return Err(StackBranchError::InvalidArgument(
-                    "stack branch requires AsOfPoint::Latest or AsOfPoint::TimestampMs".into(),
-                ));
-            }
-        };
+        let timestamp = contracts::branch_stack::stack_timestamp(point)?;
+        let timestamp_ms = timestamp.unwrap_or_default();
         let cuts = ids
             .into_iter()
             .map(|shard_id| {
-                let base_generation = if point == AsOfPoint::Latest {
+                let base_generation = if timestamp.is_none() {
                     0
                 } else {
                     self.healthy_shard_by_id(shard_id)
@@ -100,7 +93,7 @@ impl StackBranchService {
                         })?
                 };
                 Ok(StackShardCut {
-                    latest: point == AsOfPoint::Latest,
+                    latest: timestamp.is_none(),
                     proof: None,
                     shard_id,
                     anchored: false,
