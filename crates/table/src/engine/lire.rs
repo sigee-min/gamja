@@ -36,6 +36,26 @@ thread_local! {
 }
 
 impl TableEngine {
+    /// Bound both publication and replay before Pool assigns a journal position.
+    /// History may become active between staging and commit, so reserve its
+    /// worst-case expansion even when the current snapshot has no branch.
+    pub(crate) fn lire_op_limit(&self, requested: usize) -> usize {
+        use volume::{
+            PAGE_BYTES,
+            budget::MAX_WRITE_BYTES,
+            journal::approval::ProjectionOrigin,
+            tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
+        };
+        if !self.bridge.configured() {
+            return requested;
+        }
+        let pages = MAX_WRITE_BYTES / PAGE_BYTES - ProjectionOrigin::max_pages();
+        let per_edit = max_appended_pages([(MAX_KEY_BYTES, Some(MAX_VALUE_BYTES))]);
+        // Leave room for a publication marker, manifest reconciliation or
+        // a retirement intent in addition to the staged edits.
+        requested.min(Self::history_key_limit(pages / per_edit, true).saturating_sub(2))
+    }
+
     #[cfg(test)]
     pub(crate) fn take_lire_visits() -> usize {
         VISITED.replace(0)
@@ -102,7 +122,9 @@ impl TableEngine {
         let keys = LireKeys::new(table, index)?;
         let releases = keys::spfresh_dir_release_prefix(table, index)?;
         let limits = self.store.limits();
-        let limit = (limits.write_limit().operations / 4).clamp(1, volume::tree::MAX_SCAN);
+        // Each replay entry installs a live value and deletes its redo key.
+        let limit = (self.lire_op_limit(limits.write_limit().operations / 2) / 2)
+            .clamp(1, volume::tree::MAX_SCAN);
         let bytes = limits.max_transfer_bytes.min(limits.write_limit().bytes) / 2;
         self.invalidate_spfresh_index(table, index);
         // Exclusive posting access keeps the log immutable except for our

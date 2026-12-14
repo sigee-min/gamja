@@ -301,7 +301,7 @@ pub(super) fn build_kv_ops(
 
 pub(super) fn tx_batch_limits(engine: &TableEngine) -> (usize, usize) {
     let limits = engine.store.limits();
-    let max_ops = (limits.write_limit().operations / 2).max(16);
+    let max_ops = engine.lire_op_limit((limits.write_limit().operations / 2).max(16));
     let max_bytes = (limits.max_transfer_bytes / 2)
         .min(limits.write_limit().bytes / 2)
         .max(64 * 1024);
@@ -372,7 +372,7 @@ pub(super) fn clear_delta_keys(
     delta_keys: &[Delta],
     mut manifest_reconcile: Option<ManifestReconcile<'_>>,
 ) -> Result<()> {
-    let max_ops = (engine.store.limits().write_limit().operations / 2).max(16);
+    let (max_ops, _) = tx_batch_limits(engine);
     for chunk in delta_keys.chunks(max_ops) {
         let reconcile_now = manifest_reconcile.take();
         engine.execute_write_tx(table_id, ctx, |tx| {
