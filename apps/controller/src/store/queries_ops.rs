@@ -15,7 +15,7 @@ use transport::control::RuntimeLimitsReply;
 use transport::control::ScrubIopsLimitRecord;
 
 impl ControllerStore {
-    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<OutboxEventRecord> {
+    pub fn subscribe_outbox(&self) -> tokio::sync::broadcast::Receiver<u64> {
         self.outbox_tx.subscribe()
     }
 

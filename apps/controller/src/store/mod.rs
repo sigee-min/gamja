@@ -185,7 +185,7 @@ pub struct ControllerStore {
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
     pub(in crate::store) outbox_tx:
-        tokio::sync::broadcast::Sender<contracts::events::OutboxEventRecord>,
+        tokio::sync::broadcast::Sender<u64>,
     #[cfg(test)]
     pub(in crate::store) fail_persist_term: std::sync::atomic::AtomicBool,
 }

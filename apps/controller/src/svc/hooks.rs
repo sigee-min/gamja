@@ -412,7 +412,7 @@ async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &Shut
 }
 
 async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
-    rx: &mut tokio::sync::broadcast::Receiver<OutboxEventRecord>,
+    rx: &mut tokio::sync::broadcast::Receiver<u64>,
     signal: &ShutdownSignal,
     catchup_interval: Duration,
     driver: &D,
@@ -428,8 +428,8 @@ async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
             biased;
             _ = signal.wait_shutdown_async() => break,
             recv = rx.recv() => match recv {
-                Ok(record) => {
-                    if record.seq > driver.current_cursor() {
+                Ok(seq) => {
+                    if seq > driver.current_cursor() {
                         drain_outbox_catchup(driver, signal).await;
                     }
                 }
@@ -688,7 +688,7 @@ mod tests {
     #[tokio::test]
     async fn outbox_dispatch_loop_exits_immediately_on_shutdown_and_cancels_inflight() {
         // 1. Idle receiver exits immediately on ShutdownSignal without timeout polling.
-        let (_tx, mut rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<u64>(4);
         let signal = ShutdownSignal::new();
         let signal_task = signal.clone();
         let idle_driver = HangingDriver {
@@ -706,7 +706,7 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(100));
 
         // 2. Slow in-flight webhook dispatch is cancelled promptly when shutdown arrives.
-        let (tx2, mut rx2) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let (tx2, mut rx2) = tokio::sync::broadcast::channel::<u64>(4);
         let signal2 = ShutdownSignal::new();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
         let rec = make_test_outbox_event(1);
@@ -724,7 +724,7 @@ mod tests {
             )
             .await;
         });
-        let _ = tx2.send(rec);
+        let _ = tx2.send(rec.seq);
         entered_rx.await.unwrap();
         let t1 = std::time::Instant::now();
         signal2.notify_shutdown();
@@ -738,8 +738,9 @@ mod tests {
         let gid = contracts::replication::ReplicaGroupId([1; 16]);
         let rid = contracts::replication::ReplicaId([2; 16]);
         let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
-        let (lag_tx, mut lag_rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(2);
+        let (lag_tx, mut lag_rx) = tokio::sync::broadcast::channel::<u64>(2);
 
+        let mut published = store.subscribe_outbox();
         // Commit 8 outbox events and overflow the capacity-2 broadcast channel so `lag_rx` sees `Lagged`.
         for i in 1..=8u64 {
             let rec = make_test_outbox_event(i);
@@ -750,7 +751,8 @@ mod tests {
                     created_at_ms: i,
                 },
             );
-            let _ = lag_tx.send(rec);
+            assert_eq!(published.try_recv().unwrap(), i);
+            let _ = lag_tx.send(rec.seq);
         }
 
         // Start as non-leader so initial catch-up does not run yet; force `RecvError::Lagged` path.
@@ -778,7 +780,7 @@ mod tests {
                 created_at_ms: 9,
             },
         );
-        let _ = lag_tx.send(rec9);
+        let _ = lag_tx.send(rec9.seq);
 
         tokio::time::timeout(Duration::from_secs(2), async {
             while store.outbox_dispatch_cursor() < 9 {

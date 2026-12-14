@@ -21,9 +21,9 @@ pub(super) fn append_outbox_event_in_tx(
     delta: &mut SnapshotDelta,
     event: CloudEvent,
     created_at_ms: u64,
-) -> Result<Option<OutboxEventRecord>> {
+) -> Result<()> {
     if event.validate().is_err() {
-        return Ok(None);
+        return Ok(());
     }
     meta.outbox_head_seq = meta.outbox_head_seq.saturating_add(1).max(1);
     let record = OutboxEventRecord {
@@ -53,8 +53,8 @@ pub(super) fn append_outbox_event_in_tx(
             let _ = tbl.remove(key.as_slice())?;
         }
     }
-    delta.ops.outbox_events.push(record.clone());
-    Ok(Some(record))
+    delta.ops.outbox_events.push(record);
+    Ok(())
 }
 
 /// Append an audit log entry, advance `meta.revision`, and package an [`ApplyResult`].

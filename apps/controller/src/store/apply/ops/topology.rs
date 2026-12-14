@@ -107,7 +107,7 @@ pub(super) fn apply_update_feature_gate(
             active_features: &gate.active_features,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
     finish_audited_op(tx, meta, audit, delta)
 }

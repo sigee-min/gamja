@@ -44,7 +44,7 @@ fn finalize_shield_tx(
     audit: AuditInput,
 ) -> ApplyResult {
     let next_rev = meta.revision.saturating_add(1);
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, evt_time_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, evt_time_ms)?;
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
         &mut audit_tbl,

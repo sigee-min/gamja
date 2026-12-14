@@ -133,7 +133,7 @@ pub(super) struct ApplyContext<'a> {
 pub(super) fn apply_locked(
     db: &Database,
     snapshot: &ArcSwap<ControllerReadSnapshot>,
-    outbox_tx: &tokio::sync::broadcast::Sender<OutboxEventRecord>,
+    outbox_tx: &tokio::sync::broadcast::Sender<u64>,
     guard: &mut StoreInner,
     target_commit: u64,
 ) -> Result<Vec<(u64, ApplyOutcome)>> {
@@ -183,7 +183,7 @@ pub(super) fn apply_locked(
             ControllerCommand::Batch { .. } | ControllerCommand::Deduplicated(_)
         );
         let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd, ctx)?;
-        let outbox_events = delta.ops.outbox_events.clone();
+        let prior_head = pre_apply_meta.outbox_head_seq;
         if is_top_level_leaf && matches!(outcome, ApplyOutcome::Rejected { .. }) {
             // Structural rollback guarantee: discard any staged writes in `tx` and commit only
             // the advanced Raft applied cursor with unmodified state-machine metadata.
@@ -210,8 +210,8 @@ pub(super) fn apply_locked(
         guard.meta = next_meta;
         let next_snap = snapshot.load().apply_delta(&guard.meta, &guard.log, delta);
         snapshot.store(Arc::new(next_snap));
-        for evt in outbox_events {
-            let _ = outbox_tx.send(evt);
+        for prev in prior_head..guard.meta.outbox_head_seq {
+            let _ = outbox_tx.send(prev + 1);
         }
         results.push((next_order, outcome));
     }

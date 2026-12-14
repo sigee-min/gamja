@@ -63,10 +63,10 @@ pub(super) async fn handle_events_sse(
 
     if records.is_empty() && params.wait_ms > 0 {
         let wait = Duration::from_millis(params.wait_ms.min(15_000));
-        if let Ok(Ok(evt)) = tokio::time::timeout(wait, rx.recv()).await
-            && evt.seq > params.since_seq
+        if let Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) =
+            tokio::time::timeout(wait, rx.recv()).await
         {
-            records.push(Arc::new(evt));
+            records = consensus.store().list_outbox_events(params.since_seq, 256).unwrap_or_default();
         }
     }
 

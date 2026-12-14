@@ -203,7 +203,7 @@ pub(super) fn apply_upsert_tenant_quota(
             warn_at_pct: quota.limits.warn_at_pct,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
     meta.domain_revisions.quota = meta.domain_revisions.quota.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)

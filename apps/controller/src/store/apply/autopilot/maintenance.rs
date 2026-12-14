@@ -152,7 +152,7 @@ pub(in crate::store::apply) fn apply_set_agents_state(
                 state: rec.node_state.as_str(),
             })?,
         );
-        let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, ts)?;
+        append_outbox_event_in_tx(tx, meta, &mut delta, evt, ts)?;
     }
 
     let entry = if let Some(audit_input) = audit {
@@ -261,7 +261,7 @@ pub(in crate::store::apply) fn apply_admin_audit_and_state(
                     action: &audit.action,
                 })?,
             );
-            let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
+            append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
         }
     }
     if let Some(group) = group_update {

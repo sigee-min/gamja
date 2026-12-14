@@ -165,7 +165,7 @@ pub(in crate::store::apply) fn apply_advance_cluster_epoch(
             reason: &reason,
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, epoch_evt, now_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, epoch_evt, now_ms)?;
 
     if audit.target.is_empty() {
         audit.target = format!("epoch:{prev_epoch}->{next_epoch}");
@@ -291,7 +291,7 @@ pub(in crate::store::apply) fn apply_record_promotion_audit(
             promoted_groups: delta.topology.replica_groups.len(),
         })?,
     );
-    let _ = append_outbox_event_in_tx(tx, meta, &mut delta, promo_evt, reported_at_ms)?;
+    append_outbox_event_in_tx(tx, meta, &mut delta, promo_evt, reported_at_ms)?;
 
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
