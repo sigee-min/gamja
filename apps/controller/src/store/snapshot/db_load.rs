@@ -176,7 +176,17 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
         platform_table_ids.insert(record);
     }
 
+    let mut pending_ddl = PersistentMap::new();
+    let mut ddl_names = PersistentMap::new();
+    for work in crate::store::publication::PENDING.scan_read(tx)? {
+        work.image.validate()?;
+        let s = &work.image.plan.schema;
+        ddl_names.insert(Arc::from(s.name.as_str()), s.id);
+        pending_ddl.insert(s.id, Arc::new(work));
+    }
     Ok(CatalogSnapshot {
+        pending_ddl,
+        ddl_names,
         table_catalog: Arc::new(table_catalog),
         partition_directory: Arc::new(partition_directory),
         split_ops,

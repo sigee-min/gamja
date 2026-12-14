@@ -12,6 +12,10 @@ pub(in crate::server) async fn split(
     request: RpcRequest,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
+    let controller = request
+        .peer
+        .as_ref()
+        .is_some_and(|p| p.principal.role == contracts::controller::PeerRole::Controller);
     let max_bytes =
         (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
     let (prepared, bytes) = match work::prepare_message_bounded(
@@ -31,6 +35,7 @@ pub(in crate::server) async fn split(
             return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
         dispatch_split(
+            controller,
             services,
             &bytes,
             &state_c.rpc_metrics,
@@ -41,6 +46,7 @@ pub(in crate::server) async fn split(
 }
 
 fn dispatch_split(
+    controller: bool,
     services: &TableServices,
     bytes: &[u8],
     metrics: &RpcMetrics,
@@ -77,6 +83,16 @@ fn dispatch_split(
     }
     let start = Instant::now();
     let (is_seal, res) = match req {
+        table_wire::TableSplitRequest::Publication(bytes) => {
+            if !controller {
+                return Err(Error::Unauthorized);
+            }
+            (
+                false,
+                model::io::with_class(Class::Control, || split.table_publication(&bytes))
+                    .map(table_wire::TableSplitResponse::Publication),
+            )
+        }
         table_wire::TableSplitRequest::FindMedianSplitKey {
             table_id,
             start_pk,

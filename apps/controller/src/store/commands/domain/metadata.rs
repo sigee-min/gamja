@@ -245,6 +245,7 @@ register_controller_commands! {
         SetAgentsState => ("set_agents_state", optional),
     },
     Tables => {
+        TablePublication => ("table_publication", none),
         CreateTable => ("create_table", optional),
         UpdateTableSchema => ("update_table_schema", none),
         CompleteTableSchemaPublication => ("complete_table_schema_publication", none),

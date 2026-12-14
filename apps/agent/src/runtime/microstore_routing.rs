@@ -10,6 +10,7 @@ mod table;
 mod table_batch;
 mod table_data_ports;
 mod table_ops;
+mod table_publication;
 mod table_split;
 
 #[cfg(test)]

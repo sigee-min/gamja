@@ -66,6 +66,10 @@ impl BridgeSlot {
         Self(Some(bridge))
     }
 
+    pub(super) fn is_standalone(&self) -> bool {
+        self.0.is_none()
+    }
+
     #[inline]
     pub(crate) fn read_fence(&self, table_id: TableId, pk_bytes: Option<&[u8]>) -> Result<()> {
         match &self.0 {

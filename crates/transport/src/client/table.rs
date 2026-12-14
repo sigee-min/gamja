@@ -388,6 +388,15 @@ impl PartitionDirectoryPort for TableClient {
 }
 
 impl TableSplitPort for TableClient {
+    fn table_publication(&self, request: &[u8]) -> Result<Vec<u8>> {
+        match self.call_split(&table_wire::TableSplitRequest::Publication(
+            request.to_vec(),
+        ))? {
+            table_wire::TableSplitResponse::Publication(reply) => Ok(reply),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
     fn find_median_split_key(
         &self,
         table_id: TableId,

@@ -1,12 +1,13 @@
 //! HTTP/1.1 JSON-over-mTLS `:7443` handlers for `/v1/ctrl/tables/{create,describe,list,delete,directory,split,compact}`
 //! and the platform-table `TableId` catalog routes `/v1/ctrl/tables/platform/{ensure,adopt}`.
 
-mod crud;
+pub(crate) mod crud;
 mod generations;
 #[cfg(test)]
 mod peer_scope_tests;
 mod platform;
 mod platform_ids;
+pub(crate) mod publication;
 mod rpc;
 
 pub(crate) use platform::authorize_table_schema_peer;
@@ -70,6 +71,16 @@ pub(crate) async fn handle_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
+        transport::control::TABLE_PUBLICATION_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                &[PeerRole::Agent],
+                "publication worker failed",
+                publication::dispatch,
+            )
+            .await
+        }
         "/v1/ctrl/tables/create" => {
             dispatch_write(
                 consensus,

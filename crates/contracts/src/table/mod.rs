@@ -9,6 +9,7 @@ pub mod batch_read;
 pub mod branch_rpc;
 pub mod codec;
 pub mod conflict;
+pub mod ddl_publication;
 pub mod decision;
 pub mod denial;
 mod dto;

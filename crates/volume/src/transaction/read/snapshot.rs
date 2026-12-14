@@ -156,6 +156,13 @@ impl Snapshot {
         self.reader.id()
     }
 
+    /// Whether the tree generation alone describes this key in this snapshot.
+    /// An overlay tombstone overrides the tree just like a replacement value.
+    pub fn key_uses_tree(&self, key: &[u8]) -> Result<bool> {
+        self.check_pin()?;
+        Ok(!self.overlay.contains_key(key))
+    }
+
     /// Zero-false-negatives membership check for an exact key in this snapshot.
     pub fn may_contain_key(&self, key: &[u8]) -> bool {
         if self.pin.is_revoked() {

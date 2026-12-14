@@ -8,6 +8,7 @@ mod apply;
 mod commands;
 pub(crate) mod feature_gate;
 mod hook_progress;
+pub mod publication;
 pub use hook_progress::{HookRegistration, HookTarget, PinnedEvent};
 mod platform_ownership;
 mod queries;
@@ -240,6 +241,8 @@ impl ControllerStore {
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
         tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
         tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
+        tx.open_table(publication::PENDING.def())?;
+        tx.open_table(publication::CLOSED.def())?;
         tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;

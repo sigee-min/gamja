@@ -503,10 +503,12 @@ mod tests {
             BTreeMap::from([("pk_v1".into(), AttributeValue::S("k1".into()))]),
         )?;
         let snap_put = store.snapshot()?;
+        let reads = store.logical_key_reads();
         assert!(
             Arc::ptr_eq(&s1, &engine.get_table_schema_from_snap(&snap_put, tid)?)
                 && engine.schema_catalog.snap_lookups() == 0
         );
+        assert_eq!(store.logical_key_reads(), reads);
         assert!(matches!(
             engine.get_table_schema_from_snap(&snap_before, tid),
             Err(Error::NotFound)

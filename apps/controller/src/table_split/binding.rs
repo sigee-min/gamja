@@ -172,7 +172,7 @@ pub(crate) fn live_quorum(
     Ok(())
 }
 
-pub(super) fn client(
+pub(crate) fn client(
     consensus: &ConsensusEngine,
     group: &ReplicaGroupRecord,
     agent: &AgentRecord,

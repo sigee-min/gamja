@@ -2,7 +2,7 @@
 //! as its receipts. These references never enter the transaction rollback list.
 use super::TableWriteTx;
 use crate::{
-    engine::{TableEngine, WriteContext},
+    engine::{TableEngine, ddl::lifecycle::Retirement},
     keys,
 };
 use contracts::slab::release_intent::{
@@ -251,19 +251,22 @@ impl TableWriteTx {
 impl TableEngine {
     /// The owner releases before acknowledging. Pool replays that same
     /// token on each follower before deleting the durable intent.
-    pub(in crate::engine) fn drain_manifest_releases(&self, ctx: &WriteContext) -> Result<()> {
+    pub(in crate::engine) fn drain_manifest_releases(
+        &self,
+        retirement: Retirement<'_>,
+    ) -> Result<()> {
+        let ctx = retirement.context();
         let prefix = keys::meta_key(ctx.table_id, MANIFEST_RELEASE_TAG)?;
         loop {
-            let page = self
-                .store
-                .snapshot()?
-                .scan_prefix(&prefix, None, volume::tree::MAX_SCAN)?;
+            let snap = self.store.snapshot()?;
+            let page = snap.scan_prefix(&prefix, None, volume::tree::MAX_SCAN)?;
             if page.entries.is_empty() {
                 return Ok(());
             }
             self.bridge.before_write(ctx)?;
             let mut items = Vec::with_capacity(page.entries.len());
-            let mut tx = self.begin_write_tx()?;
+            retirement.verify(&snap)?;
+            let mut tx = self.write_tx_from_snapshot(snap);
             for (key, raw) in &page.entries {
                 items.extend(directory_release_items(
                     self.slab_port().as_ref(),

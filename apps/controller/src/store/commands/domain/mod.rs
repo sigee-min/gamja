@@ -242,6 +242,9 @@ pub enum ControllerCommand {
     /// persisted `(term, leader_replica, members)` still match the observed snapshot and it
     /// is currently fail-closed; rejects with `Conflict` otherwise so the caller recomputes.
     RestoreGroupQuorum(Box<RestoreGroupQuorumCmd>),
+    TablePublication {
+        step: crate::store::publication::Step,
+    },
     /// Atomically create a table schema and its initial single-partition directory snapshot.
     CreateTable {
         schema: Box<TableSchema>,

@@ -2076,6 +2076,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "stack",
  "streaming",
  "tempfile",
  "tokio",

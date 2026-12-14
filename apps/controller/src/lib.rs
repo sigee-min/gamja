@@ -57,6 +57,7 @@ pub struct ControllerNode {
     ephemeral: Arc<EphemeralRuntime>,
     consensus: Arc<ConsensusEngine>,
     failover: Option<FailoverReconciler>,
+    ddl_worker: Option<SupervisedWorker>,
     hooks_worker: Option<SupervisedWorker>,
     server: Option<ServerHandle>,
     metrics: Option<MetricsServerHandle>,
@@ -148,6 +149,7 @@ impl ControllerNode {
             .background_failover_reconciler_enabled()
             .then(|| FailoverReconciler::start(consensus.clone()))
             .transpose()?;
+        let ddl_worker = Some(table_api::publication::start(consensus.clone())?);
         let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(
             consensus.clone(),
             server.runtime_handle().clone(),
@@ -159,6 +161,7 @@ impl ControllerNode {
             ephemeral,
             consensus,
             failover,
+            ddl_worker,
             hooks_worker,
             server: Some(server),
             metrics,
@@ -223,6 +226,9 @@ impl ControllerNode {
         let mut stop_all = || -> Result<()> {
             if let Some(failover) = self.failover.take() {
                 failover.shutdown();
+            }
+            if let Some(worker) = self.ddl_worker.take() {
+                let _ = worker.shutdown();
             }
             if let Some(hooks_worker) = self.hooks_worker.take() {
                 let _ = hooks_worker.shutdown();

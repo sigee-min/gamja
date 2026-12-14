@@ -36,10 +36,12 @@ const CMD_SYNC_SCHEMA: u8 = 5;
 const CMD_DROP_SCHEMA: u8 = 6;
 const CMD_EXPORT_SNAPSHOT_PAGE: u8 = 7;
 const CMD_PURGE_SPLIT_RANGE: u8 = 8;
+const CMD_PUBLICATION: u8 = 9;
 const CMD_ACK: u8 = 5;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TableSplitRequest {
+    Publication(Vec<u8>),
     FindMedianSplitKey {
         table_id: TableId,
         start_pk: Vec<u8>,
@@ -73,6 +75,7 @@ pub(crate) enum TableSplitRequest {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TableSplitResponse {
+    Publication(Vec<u8>),
     MedianSplitKey(Option<Vec<u8>>),
     RangeSnapshot(Vec<u8>),
     RangeSnapshotPage {
@@ -99,6 +102,10 @@ pub(crate) fn encode_split_request(
         out.extend_from_slice(&p.term.get().to_be_bytes());
     }
     match req {
+        TableSplitRequest::Publication(bytes) => {
+            out.push(CMD_PUBLICATION);
+            write_bytes_u32(&mut out, bytes)?;
+        }
         TableSplitRequest::FindMedianSplitKey {
             table_id,
             start_pk,
@@ -209,6 +216,9 @@ pub(crate) fn decode_split_request(
     let mut cur = reader.remaining();
     let cmd = take_u8(&mut cur)?;
     let req = match cmd {
+        CMD_PUBLICATION => {
+            TableSplitRequest::Publication(read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?)
+        }
         CMD_FIND_MEDIAN => {
             let (table_id, start_pk, end_pk) = read_range(&mut cur)?;
             TableSplitRequest::FindMedianSplitKey {
@@ -321,6 +331,10 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
     out.extend_from_slice(SPLIT_WIRE_MAGIC);
     out.push(KIND_RESP);
     match resp {
+        TableSplitResponse::Publication(bytes) => {
+            out.push(CMD_PUBLICATION);
+            write_bytes_u32(&mut out, bytes)?;
+        }
         TableSplitResponse::MedianSplitKey(key) => {
             out.push(CMD_FIND_MEDIAN);
             match key {
@@ -391,6 +405,9 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
     let mut cur = parse_header(bytes, KIND_RESP, MAX_SPLIT_FRAME_BYTES)?;
     let cmd = take_u8(&mut cur)?;
     let resp = match cmd {
+        CMD_PUBLICATION => {
+            TableSplitResponse::Publication(read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?)
+        }
         CMD_FIND_MEDIAN => {
             let present = take_u8(&mut cur)?;
             let key = match present {

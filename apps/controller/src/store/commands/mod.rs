@@ -165,7 +165,8 @@ mod tests {
                 r#"{{"cmd":"update_erasure_policy","update":{{"policy_id":"default","erasure_policy":"auto"}},"audit":{audit}}}"#
             ),
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
-            // Tables (14)
+            // Tables (15)
+            format!(r#"{{"cmd":"table_publication","step":{{"Activate":{{"id":42,"digest":{arr32}}}}}}}"#),
             format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir}}}"#),
             r#"{"cmd":"update_table_schema","table_id":42,"expected_schema_version":0,"update":{"SetStreamSpecification":{"enabled":true,"view_type":"NEW_IMAGE","label_ms":1700000000000}}}"#.into(),
             r#"{"cmd":"complete_table_schema_publication","table_id":42,"schema_version":1,"expected_directory_epoch":1}"#.into(),
@@ -240,7 +241,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 56);
+        assert_eq!(ControllerCommand::METADATA.len(), 57);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

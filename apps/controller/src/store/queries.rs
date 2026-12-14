@@ -230,9 +230,12 @@ impl ControllerStore {
     }
 
     pub fn get_table_by_name(&self, name: &str) -> Result<Option<TableSchema>> {
-        Ok(self
-            .snapshot
-            .load()
+        let snap = self.snapshot.load();
+        if snap.catalog.ddl_names.contains_key(name) {
+            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
+        }
+
+        Ok(snap
             .catalog
             .table_catalog
             .tables
@@ -242,6 +245,10 @@ impl ControllerStore {
 
     pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
         let snap = self.snapshot.load();
+        if snap.catalog.pending_ddl.contains_key(&table_id) {
+            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
+        }
+
         if let Some(schema) = snap
             .catalog
             .table_catalog
@@ -260,9 +267,12 @@ impl ControllerStore {
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        Ok(self
-            .snapshot
-            .load()
+        let snap = self.snapshot.load();
+        if !snap.catalog.pending_ddl.is_empty() {
+            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
+        }
+
+        Ok(snap
             .catalog
             .table_catalog
             .tables
@@ -279,6 +289,10 @@ impl ControllerStore {
         visible: impl Fn(&TableSchema) -> bool,
     ) -> Result<(Vec<TableSchema>, bool)> {
         let snap = self.snapshot.load();
+        if !snap.catalog.pending_ddl.is_empty() {
+            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
+        }
+
         Ok(list_catalog_tables_page(
             &snap.catalog.table_catalog,
             exclusive_start,
@@ -298,9 +312,12 @@ impl ControllerStore {
         &self,
         table_id: TableId,
     ) -> Result<Option<PartitionDirectorySnapshot>> {
-        Ok(self
-            .snapshot
-            .load()
+        let snap = self.snapshot.load();
+        if snap.catalog.pending_ddl.contains_key(&table_id) {
+            return Err(Error::OutcomeUnknown("unresolved table publication".into()));
+        }
+
+        Ok(snap
             .catalog
             .partition_directory
             .partitions

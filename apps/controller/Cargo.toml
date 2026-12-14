@@ -9,6 +9,7 @@ publish.workspace = true
 test-support = []
 
 [dependencies]
+stack = { path = "../../crates/stack" }
 arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "table", "control"] }
 gateway-kit = { path = "../../crates/gateway-kit" }

@@ -11,6 +11,10 @@ use table::engine::split::SplitSnapshotHeader;
 use transport::TableSplitPort;
 
 impl TableSplitPort for MicroStoreTableRouter {
+    fn table_publication(&self, bytes: &[u8]) -> Result<Vec<u8>> {
+        let request = serde_json::from_slice(bytes).map_err(Error::backend)?;
+        serde_json::to_vec(&self.apply_partition_request(request)?).map_err(Error::backend)
+    }
     fn find_median_split_key(
         &self,
         table_id: TableId,

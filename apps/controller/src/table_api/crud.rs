@@ -432,7 +432,7 @@ pub(super) fn handle_compact_vectors(
     })
 }
 
-pub(super) fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+pub(crate) fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     if count <= 1 {
         return vec![(Vec::new(), None)];
     }

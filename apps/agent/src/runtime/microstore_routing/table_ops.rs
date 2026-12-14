@@ -330,15 +330,29 @@ impl MicroStoreTableRouter {
         })?;
 
         let ttl_interval = self.config.ttl_reap_interval;
-        if !ttl_interval.is_zero() {
+        {
+            // Decision delivery and partition release must run with TTL disabled.
+            let interval = if ttl_interval.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                ttl_interval
+            };
             let lease = lease_shard.reserve_memory(TABLE_WORKER_STATE_BYTES)?;
             let router = Arc::clone(self);
             let worker = SupervisedWorker::spawn("gamja-tbl-ttl", move |signal| {
                 let mut cursor = Default::default();
-                run_sharded_loop(signal, ttl_interval, lease, || {
+                let mut ddl_cursor = (0, None);
+                run_sharded_loop(signal, interval, lease, || {
                     let recovered = router.recover_decisions(&mut cursor);
-                    let swept = router.step_all_shards(|rt| rt.ttl_reap_step())?;
-                    Ok(swept.saturating_add(recovered?))
+                    // Visit one shard page per tick even if ordinary decision
+                    // delivery stalls. A promotion starts with the same durable index.
+                    let projected = router.recover_table_publications(&mut ddl_cursor);
+                    let swept = if ttl_interval.is_zero() {
+                        0usize
+                    } else {
+                        router.step_all_shards(|rt| rt.ttl_reap_step())?
+                    };
+                    Ok(swept.saturating_add(recovered?).saturating_add(projected?))
                 })
             })?;
             supervisor.register(worker);
@@ -403,6 +417,60 @@ impl MicroStoreTableRouter {
             Err(model::Error::Conflict(_) | model::Error::ResourceExhausted(_)) => Ok(0),
             Err(err) => Err(err),
         }
+    }
+
+    pub(super) fn recover_table_publications(
+        self: &Arc<Self>,
+        cursor: &mut (usize, Option<Vec<u8>>),
+    ) -> Result<usize> {
+        use contracts::table::{ddl_publication::DirectDdlStore, decision::MAX_DECISION_PAGE};
+        use stack::publication::{
+            PublicationParticipant,
+            table::{DirectTables, decode_direct},
+        };
+        let shards = self.router.shards();
+        let Some(shard) = shards.get(cursor.0) else {
+            *cursor = (0, None);
+            return Ok(0);
+        };
+        let after = cursor.1.take();
+        let index = cursor.0;
+        cursor.0 = (index + 1) % shards.len();
+        if shard.is_fenced() {
+            return Ok(0);
+        }
+        let runtime = self.resolve_shard_engine(shard)?;
+        let store = runtime.engine();
+        let page = store.pending_ddl(after.as_deref(), MAX_DECISION_PAGE)?;
+        if page.next.is_some() {
+            *cursor = (index, page.next);
+        }
+        let service = crate::StackPublicationService::new(Arc::clone(self));
+        let mut count = 0;
+        let mut failure = None;
+        for raw in page.images {
+            let result = (|| {
+                if !self.owns_local_ddl() {
+                    count += self.recover_partition(&raw)?;
+                    return Ok(());
+                }
+                let image = decode_direct(&raw)?;
+                if let Ok(outcome) = service.projection(&image.reference) {
+                    let owner = self.embedded_publication(image.plan.schema.id)?;
+                    DirectTables {
+                        store: &owner,
+                        plan: &image.plan,
+                    }
+                    .finalize(&image.reference, outcome)?;
+                    count += 1;
+                }
+                Ok(())
+            })();
+            if let Err(err) = result {
+                failure = Some(err);
+            }
+        }
+        failure.map_or(Ok(count), Err)
     }
 
     fn step_all_shards(&self, mut f: impl FnMut(&TableRuntime) -> Result<usize>) -> Result<usize> {

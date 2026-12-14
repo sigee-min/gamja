@@ -1,6 +1,7 @@
 //! Owner-only publication. The receipt is an ordinary prepared table action,
 //! never a vote. Only the guarded DecisionStore CAS can make it visible.
 mod queue;
+mod tables;
 use super::*;
 use crate::runtime::microstore_routing::MicroStoreTx2pcResolver;
 use contracts::table::{
@@ -259,35 +260,16 @@ impl Publications {
     /// Missing, unavailable, unmatched and undecided evidence all keep the
     /// reservation fenced. Projection receives only an authoritative outcome.
     pub fn resolve(&self, p: &Preparation) -> Result<Outcome> {
-        self.decision(p).map(|(outcome, _)| outcome)
+        p.evidence(&MicroStoreTx2pcResolver(&self.0.router))
+            .map_err(storage)?
+            .decision
+            .ok_or_else(|| storage("publication decision unknown"))
     }
 
-    // The decision can be durable before the ownership and receipt rows
-    // are visible. Never expose an active directory entry in this window.
-    pub(in crate::catalog) fn projection(&self, p: &Preparation) -> Result<Outcome> {
-        let (outcome, settled) = self.decision(p)?;
-        if outcome == Outcome::Commit && !settled {
-            return Err(storage("publication delivery incomplete"));
-        }
-        Ok(outcome)
-    }
-
-    fn decision(&self, p: &Preparation) -> Result<(Outcome, bool)> {
-        let authority = MicroStoreTx2pcResolver(&self.0.router);
-        let attempt = digest(&(&p.revision_digest, digest(&p.descriptor)?))?;
-        let expected = DecisionId::publication(guarded_transaction(attempt.as_str()));
-        if p.decision.logical_key() == expected.logical_key()
-            && let DecisionReply::Record(r) = authority
-                .decision(&DecisionRequest::Lookup(p.decision))
-                .map_err(storage)?
-            && r.reservation.id == p.decision
-            && r.reservation.digest == p.transaction_digest
-            && r.reservation.commit_before_ms.is_some()
-            && let Some(outcome) = r.decision
-        {
-            return Ok((outcome, r.settled()));
-        }
-        Err(storage("publication decision unknown"))
+    pub(crate) fn projection(&self, p: &Preparation) -> Result<Outcome> {
+        p.projection_evidence(&MicroStoreTx2pcResolver(&self.0.router))
+            .map_err(storage)?
+            .ok_or_else(|| storage("publication decision unknown"))
     }
 
     /// One bounded owner page per restart/promotion or maintenance tick. The

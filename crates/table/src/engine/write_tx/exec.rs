@@ -318,7 +318,9 @@ impl TableEngine {
         }
         drop(_branch_preimage_guard);
         if retire {
-            self.drain_manifest_releases(ctx)?;
+            self.drain_manifest_releases(crate::engine::ddl::lifecycle::Retirement::Maintenance(
+                ctx,
+            ))?;
         }
         Ok(PendingSlabRelease {
             slab,

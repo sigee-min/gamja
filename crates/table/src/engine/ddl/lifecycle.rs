@@ -14,6 +14,7 @@ pub(in crate::engine) fn check_visible(snap: &Snapshot, id: TableId) -> Result<(
 }
 
 pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> {
+    publication::check_id(snap, id)?;
     let key = dropping_key(id)?;
     if snap.may_contain_key(&key) && snap.get_with(&key, |_| Ok(()))?.is_some() {
         return Err(Error::NotFound);
@@ -21,13 +22,30 @@ pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> 
     Ok(())
 }
 
-pub(in crate::engine) fn check_cached(snap: &Snapshot, id: TableId) -> Result<()> {
-    // A peer can finalize via the overlay without changing the local cache epoch.
-    snap.get_with(&keys::meta_key(id, b"schema")?, |_| Ok(()))?
-        .ok_or(Error::NotFound)
+/// A drop may retire pins under its own reservation. Ordinary maintenance
+/// must pass the normal visibility fence before touching the slab.
+#[derive(Clone, Copy)]
+pub(in crate::engine) enum Retirement<'a> {
+    Maintenance(&'a WriteContext),
+    Drop(&'a WriteContext, &'a DeleteTablePlan),
 }
 
-pub(super) struct DeleteTablePlan {
+impl<'a> Retirement<'a> {
+    pub(in crate::engine) fn context(self) -> &'a WriteContext {
+        match self {
+            Self::Maintenance(ctx) | Self::Drop(ctx, _) => ctx,
+        }
+    }
+
+    pub(in crate::engine) fn verify(self, snap: &Snapshot) -> Result<()> {
+        match self {
+            Self::Maintenance(ctx) => check_drop(snap, ctx.table_id),
+            Self::Drop(_, plan) => plan.verify_current(snap),
+        }
+    }
+}
+
+pub(in crate::engine) struct DeleteTablePlan {
     scope: DeleteScope,
     marker: Vec<u8>,
     incarnation: [u8; 8],
@@ -55,6 +73,10 @@ impl DeleteTablePlan {
     }
 
     pub(super) fn check_scope(&self, snap: &Snapshot, schema: &TableSchema) -> Result<()> {
+        match &self.scope {
+            DeleteScope::Publication(attempt) => attempt.verify(snap, schema)?,
+            _ => publication::check_id(snap, schema.id)?,
+        }
         if matches!(self.scope, DeleteScope::HiddenOnly)
             && snap.get(&self.global_name_key)?.as_deref()
                 == Some(&schema.id.get().to_be_bytes()[..])
@@ -85,6 +107,14 @@ impl DeleteTablePlan {
             }
             tx.delete(&self.marker)?;
         }
+        if let DeleteScope::Publication(attempt) = &self.scope {
+            let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
+            let schema = snap
+                .get_with(&self.local_schema_key, decode_table_schema)?
+                .ok_or(Error::NotFound)?;
+            attempt.verify(snap, &schema)?;
+            attempt.release(tx, &schema, contracts::table::decision::Outcome::Commit)?;
+        }
         tx.delete(&self.local_schema_key)?;
         tx.delete(&self.global_id_key)?;
         if tx.get(&self.global_generation_key)?.is_some() {
@@ -103,15 +133,19 @@ impl DeleteTablePlan {
         )
     }
 
+    fn verify_current(&self, snap: &Snapshot) -> Result<()> {
+        let current = snap
+            .get_with(&self.local_schema_key, decode_table_schema)?
+            .ok_or(Error::NotFound)?;
+        if current.incarnation.to_be_bytes() != self.incarnation {
+            return Err(Error::Conflict("table replaced before drop".into()));
+        }
+        self.check_scope(snap, &current)
+    }
+
     pub(super) fn resume(&self, snap: &Snapshot, prefix: &[u8]) -> Result<Option<Vec<u8>>> {
         let Some(raw) = snap.get(&self.marker)? else {
-            let current = snap
-                .get_with(&self.local_schema_key, decode_table_schema)?
-                .ok_or(Error::NotFound)?;
-            if current.incarnation.to_be_bytes() != self.incarnation {
-                return Err(Error::Conflict("table replaced before drop".into()));
-            }
-            self.check_scope(snap, &current)?;
+            self.verify_current(snap)?;
             return Ok(None);
         };
         let cursor = raw
@@ -187,6 +221,7 @@ impl TableEngine {
             crate::engine::platform_migration::check_migration(&now, ctx.table_id, true)?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
+            unchanged(before, &now, &publication::id_key(ctx.table_id)?)?;
             let key = keys::meta_key(ctx.table_id, b"schema")?;
             unchanged(before, &now, &key)?;
             let finalizing = tx.staged_table_ops().any(|(k, put)| !put && k == key);
@@ -232,6 +267,7 @@ impl TableEngine {
             tx.drop_snapshot();
             return Ok(now);
         }
+        let settling = publication::validate_catalog_write(self, ctx, tx, before)?;
         // Overlay commits can change schemas without advancing the tree generation.
         // Keep only fixed-size fingerprints so publication needs one read permit
         // even when every other permit is occupied by concurrent callers.
@@ -286,8 +322,14 @@ impl TableEngine {
                 check_drop(&now, id)?;
                 permit.validate(self, &now, id)?;
             } else {
-                check_drop(&now, id)?;
-                crate::engine::platform_migration::check_migration(&now, id, true)?;
+                if !settling || id != ctx.table_id {
+                    check_drop(&now, id)?;
+                }
+                // The digest comparison below also fences the ownership decision.
+                // A missing or stale cache entry must still check the checkpoint.
+                if !self.schema_catalog.verified_user_schema(id, expected) {
+                    crate::engine::platform_migration::check_migration(&now, id, true)?;
+                }
             }
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
                 return Err(Error::Conflict(
@@ -299,7 +341,7 @@ impl TableEngine {
     }
 }
 
-fn unchanged(before: &Snapshot, now: &Snapshot, key: &[u8]) -> Result<()> {
+pub(super) fn unchanged(before: &Snapshot, now: &Snapshot, key: &[u8]) -> Result<()> {
     let same = before.get_with(key, |old| {
         Ok(now.get_with(key, |new| Ok(old == new))? == Some(true))
     })?;

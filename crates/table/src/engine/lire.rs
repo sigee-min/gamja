@@ -135,7 +135,10 @@ impl TableEngine {
         let mut offset = 0;
         loop {
             let _shard = self.lock_write_shard(table);
-            self.drain_vector_directory_release_locked(ctx, &releases)?;
+            self.drain_vector_directory_release_locked(
+                super::ddl::lifecycle::Retirement::Maintenance(ctx),
+                &releases,
+            )?;
             let current = if let Some(current) = &page {
                 current
             } else {

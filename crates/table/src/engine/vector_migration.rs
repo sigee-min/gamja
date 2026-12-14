@@ -6,6 +6,7 @@ use super::{
         decode_raw_or_slab, decode_slab_row_ptrs, encode_raw_or_slab_owned_tx,
         stored_raw_or_slab_bytes,
     },
+    ddl::lifecycle::Retirement,
     vector_tiering::{ColdVectorManifest, load_cold_manifest_snap},
     write_tx::TableWriteTx,
 };
@@ -34,10 +35,10 @@ impl TableEngine {
         self.visit_tables_including_hidden(|schema| {
             if !schema.vector_indexes.is_empty() || !schema.sparse_indexes.is_empty() {
                 let _guard = self.lock_write_shard(schema.id);
-                self.drain_manifest_releases(&WriteContext {
+                self.drain_manifest_releases(Retirement::Maintenance(&WriteContext {
                     table_id: schema.id,
                     kind: WriteOpKind::VectorDirectoryMigration,
-                })?;
+                }))?;
             }
             if !schema.vector_indexes.is_empty() {
                 self.recover_lire_owner(schema.id)?;
@@ -135,7 +136,10 @@ impl TableEngine {
         })?;
         generations.extend(pending.generation);
         pending.flush();
-        generations.extend(self.drain_vector_directory_release_locked(ctx, &release_prefix)?);
+        generations.extend(self.drain_vector_directory_release_locked(
+            Retirement::Maintenance(ctx),
+            &release_prefix,
+        )?);
 
         self.upgrade_postings(ctx, index_id, key, &release_prefix, generations)?;
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, ctx, |tx| {
@@ -243,7 +247,9 @@ impl TableEngine {
             })?;
             generations.extend(pending.generation);
             pending.flush();
-            generations.extend(self.drain_vector_directory_release_locked(ctx, prefix)?);
+            generations.extend(
+                self.drain_vector_directory_release_locked(Retirement::Maintenance(ctx), prefix)?,
+            );
         }
         self.invalidate_spfresh_index(table_id, index_id);
         Ok(())
@@ -251,11 +257,12 @@ impl TableEngine {
 
     pub(super) fn drain_vector_directory_release_locked(
         &self,
-        ctx: &WriteContext,
+        retirement: Retirement<'_>,
         prefix: &[u8],
     ) -> Result<Option<u64>> {
-        // Keep the canonical intent key as a suffix in the replicated table keyspace.
-        let page = self.store.snapshot()?.scan_prefix(prefix, None, 1)?;
+        let ctx = retirement.context();
+        let snap = self.store.snapshot()?;
+        let page = snap.scan_prefix(prefix, None, 1)?;
         if page.next_cursor.is_some() {
             return Err(Error::corruption(
                 "multiple SPFresh directory release intents",
@@ -263,10 +270,11 @@ impl TableEngine {
         }
         if let Some((intent_key, value)) = page.entries.first() {
             let items = decode_release_intent_items(&intent_key[prefix.len()..], value)?;
-            let (_, pending) = self.run_write_tx_locked_deferred(ctx.table_id, ctx, |tx| {
-                tx.slab_port().release_idempotent_batch(&items)?;
-                tx.delete(intent_key)
-            })?;
+            retirement.verify(&snap)?;
+            let mut tx = self.write_tx_from_snapshot(snap);
+            tx.slab_port().release_idempotent_batch(&items)?;
+            tx.delete(intent_key)?;
+            let pending = self.commit_write_tx_locked_deferred(ctx.table_id, ctx, tx)?;
             let generation = pending.generation;
             pending.flush();
             return Ok(generation);
