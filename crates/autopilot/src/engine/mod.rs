@@ -169,6 +169,8 @@ pub struct AutopilotEngine {
     pub(super) backend: Arc<dyn ClusterBackend>,
     pub(super) durability: Option<Arc<dyn AutopilotDurabilityPort>>,
     policy_epoch: Option<u64>,
+    revision: u64,
+    attempt: Option<crate::CommitFence>,
     pub(super) tier2_approval_mode: Tier2ApprovalMode,
     pub(super) circuit_breaker: HourlyCircuitBreaker,
 }
@@ -211,6 +213,8 @@ impl AutopilotEngine {
             backend,
             durability,
             policy_epoch: None,
+            revision: 0,
+            attempt: None,
             tier2_approval_mode,
             circuit_breaker: HourlyCircuitBreaker::new(hourly_cap),
         };
@@ -224,6 +228,12 @@ impl AutopilotEngine {
 
     pub fn is_llm_enabled(&self) -> bool {
         self.client.is_enabled()
+    }
+
+    /// Close the write gate until a complete state and cursor refresh succeeds.
+    pub fn suspend_writes(&mut self) {
+        self.policy_epoch = None;
+        self.attempt = None;
     }
 
     pub fn policy_epoch(&self) -> Option<u64> {
@@ -247,8 +257,12 @@ impl AutopilotEngine {
             // authoritative selection, including on a lost acknowledgment.
             self.policy_epoch = None;
             self.tier2_approval_mode = Tier2ApprovalMode::ManualOnly;
-            store.save_mode(mode).map_err(AutopilotError::Backend)?;
-            if store.held_epoch() != Some(epoch) {
+            store.save_mode(mode).map_err(AutopilotError::Unavailable)?;
+            if store
+                .verify_replica_fence()
+                .map_err(AutopilotError::Unavailable)?
+                != epoch
+            {
                 return Err(AutopilotError::Backend(
                     "autopilot policy epoch changed".into(),
                 ));
@@ -344,7 +358,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<PreparedTicket, AutopilotError> {
-        self.require_loaded_policy()?;
+        self.begin_mutation()?;
         let mut scrub_report = scrub_outbound(&alert.summary).report;
         let (_, details_report) = scrub_json_value(&alert.details);
         scrub_report.merge(&details_report);
@@ -363,6 +377,9 @@ impl AutopilotEngine {
             .await
             .map_err(AutopilotError::Backend)?;
 
+        if !matches!(outcome, CoalescedDecisionOutcome::Evaluated { .. }) {
+            self.persist_engine_state()?;
+        }
         match outcome {
             CoalescedDecisionOutcome::CoalescedDuplicate {
                 incident_id,
@@ -390,11 +407,12 @@ impl AutopilotEngine {
                 mut eval,
             } => {
                 let review_now_ms = eval.prescription.created_at_ms;
-                if let Some(review_plan) =
+                if let Some(mut review_plan) =
                     self.prepare_tier2_reviews(&mut eval, review_now_ms).await
                 {
                     self.prune_cards();
-                    let _ = self.persist_engine_state();
+                    self.persist_engine_state()?;
+                    review_plan.ctx.attempt = self.attempt.clone();
                     return Ok(PreparedTicket::NeedsTier2Review(Box::new(
                         PendingTicketReview {
                             incident_id,
@@ -405,7 +423,7 @@ impl AutopilotEngine {
                     )));
                 }
                 self.prune_cards();
-                let _ = self.persist_engine_state();
+                self.persist_engine_state()?;
                 Ok(PreparedTicket::Done(Box::new(
                     build_completed_ticket_outcome(incident_id, eval, scrub_report),
                 )))
@@ -414,7 +432,10 @@ impl AutopilotEngine {
     }
 
     /// Phase 3 (Short Lock) for `handle_ticket`: re-validate mode/card/circuit-breaker and commit.
-    pub async fn commit_ticket(&mut self, completed: CompletedTicketReview) -> TicketOutcome {
+    pub async fn commit_ticket(
+        &mut self,
+        completed: CompletedTicketReview,
+    ) -> Result<TicketOutcome, AutopilotError> {
         let CompletedTicketReview {
             incident_id,
             mut eval,
@@ -422,9 +443,13 @@ impl AutopilotEngine {
             completed_reviews,
         } = completed;
         self.commit_tier2_reviews(&mut eval, completed_reviews)
-            .await;
-        let _ = self.persist_engine_state();
-        build_completed_ticket_outcome(incident_id, eval, scrub_report)
+            .await?;
+        self.persist_engine_state()?;
+        Ok(build_completed_ticket_outcome(
+            incident_id,
+            eval,
+            scrub_report,
+        ))
     }
 
     /// Process an incoming operational alert deterministically through Plane 1 Decision AI
@@ -439,7 +464,7 @@ impl AutopilotEngine {
             PreparedTicket::Done(outcome) => Ok(*outcome),
             PreparedTicket::NeedsTier2Review(pending) => {
                 let completed = (*pending).execute_review().await;
-                Ok(self.commit_ticket(completed).await)
+                self.commit_ticket(completed).await
             }
         }
     }
@@ -458,7 +483,7 @@ impl AutopilotEngine {
         &mut self,
         alert: AlertEvent,
     ) -> Result<PreparedDecide, AutopilotError> {
-        self.require_loaded_policy()?;
+        self.begin_mutation()?;
         let incident_id = if alert.event_id.trim().is_empty() {
             format!("decide-{}", alert.timestamp_ms)
         } else {
@@ -479,28 +504,32 @@ impl AutopilotEngine {
             })
             .await
             .map_err(AutopilotError::Backend)?;
-        if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms).await {
+        if let Some(mut review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms).await {
             self.prune_cards();
-            let _ = self.persist_engine_state();
+            self.persist_engine_state()?;
+            review_plan.ctx.attempt = self.attempt.clone();
             return Ok(PreparedDecide::NeedsTier2Review(Box::new(
                 PendingDecideReview { eval, review_plan },
             )));
         }
         self.prune_cards();
-        let _ = self.persist_engine_state();
+        self.persist_engine_state()?;
         Ok(PreparedDecide::Done(Box::new(eval)))
     }
 
     /// Phase 3 (Short Lock) for `decide_now`: re-validate mode/card/circuit-breaker and commit.
-    pub async fn commit_decide(&mut self, completed: CompletedDecideReview) -> DecisionEvalResult {
+    pub async fn commit_decide(
+        &mut self,
+        completed: CompletedDecideReview,
+    ) -> Result<DecisionEvalResult, AutopilotError> {
         let CompletedDecideReview {
             mut eval,
             completed_reviews,
         } = completed;
         self.commit_tier2_reviews(&mut eval, completed_reviews)
-            .await;
-        let _ = self.persist_engine_state();
-        eval
+            .await?;
+        self.persist_engine_state()?;
+        Ok(eval)
     }
 
     /// Immediately evaluate an alert via Plane 1 [`DecisionEngine`] (bypasses 60s coalescer dedup
@@ -515,7 +544,7 @@ impl AutopilotEngine {
             PreparedDecide::Done(eval) => Ok(*eval),
             PreparedDecide::NeedsTier2Review(pending) => {
                 let completed = (*pending).execute_review().await;
-                Ok(self.commit_decide(completed).await)
+                self.commit_decide(completed).await
             }
         }
     }

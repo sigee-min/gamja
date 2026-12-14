@@ -26,13 +26,17 @@ impl PlatformTableAutopilotStore {
                 "autopilot policy epoch does not match lease",
             ));
         }
+        Self::revision(&item).map_err(Error::corruption)?;
         decode_mode(&item).map(Some)
     }
 
     pub(super) fn save_policy(&self, mode: Tier2ApprovalMode) -> std::result::Result<(), String> {
-        let epoch = self.verify_lease_at(now_ms())?;
+        let lease = self.active_lease(now_ms())?;
+        let epoch = lease.fence_epoch;
+        let previous = self.read_state(MODE_STATE_KEY)?.ok_or("missing policy")?;
+        let revision = Self::revision(&previous)?;
         self.put_policy(
-            epoch,
+            CommitFence::new(lease, revision)?,
             AttributeValue::S(mode.to_string()),
             ConditionExpr {
                 expression: "fence_epoch = :epoch".into(),
@@ -55,7 +59,7 @@ impl PlatformTableAutopilotStore {
     // If the old writer wins first, fail acquisition and retry from a fresh read.
     pub(super) fn advance_policy_epoch(&self, lease: &ReplicaLeaseRecord) -> Result<()> {
         let epoch = lease.fence_epoch;
-        let (value, condition) = match self
+        let (value, condition, revision) = match self
             .read_state(MODE_STATE_KEY)
             .map_err(Error::backend_message)?
         {
@@ -69,6 +73,7 @@ impl PlatformTableAutopilotStore {
                     expr_attr_names: BTreeMap::new(),
                     expr_attr_values: BTreeMap::new(),
                 },
+                0,
             ),
             Some(item) => {
                 let previous = parse_u64_attr(&item, "fence_epoch").map_err(Error::corruption)?;
@@ -85,20 +90,41 @@ impl PlatformTableAutopilotStore {
                         (":previous".into(), value.clone()),
                     ]),
                 };
-                (value, condition)
+                (
+                    value,
+                    condition,
+                    Self::revision(&item).map_err(Error::corruption)?,
+                )
             }
         };
-        self.put_policy(epoch, value, condition)
-            .map_err(Error::backend_message)
+        self.put_policy(
+            CommitFence::new(lease.clone(), revision).map_err(Error::corruption)?,
+            value,
+            condition,
+        )
+        .map_err(Error::backend_message)
     }
 
     fn put_policy(
         &self,
-        epoch: u64,
+        fence: CommitFence,
         value: AttributeValue,
-        condition: ConditionExpr,
+        mut condition: ConditionExpr,
     ) -> std::result::Result<(), String> {
+        let epoch = fence.epoch;
+        let revision = fence
+            .revision
+            .checked_add(1)
+            .ok_or("policy revision exhausted")?;
+        if fence.revision != 0 {
+            condition.expression.push_str(" AND revision = :revision");
+            condition.expr_attr_values.insert(
+                ":revision".into(),
+                AttributeValue::N(fence.revision.to_string()),
+            );
+        }
         let mut item = BTreeMap::from([
+            ("revision".into(), AttributeValue::N(revision.to_string())),
             (
                 STATE_PK_ATTR.into(),
                 AttributeValue::S(MODE_STATE_KEY.into()),
@@ -110,15 +136,7 @@ impl PlatformTableAutopilotStore {
             ),
         ]);
         item.insert("mode".into(), value);
-        self.client
-            .tables()
-            .put_item(&PutItemReq {
-                table_id: self.state_table,
-                item,
-                condition: Some(condition),
-                return_values: ReturnValues::None,
-            })
-            .map(drop)
+        self.fenced_put(&fence, item, condition)
             .map_err(|e| format!("failed to persist autopilot policy: {e}"))
     }
 }

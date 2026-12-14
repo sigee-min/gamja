@@ -10,6 +10,7 @@ pub enum AutopilotError {
     CardNotFound(String),
     CardAlreadyDecided(String),
     Backend(String),
+    Unavailable(String),
 }
 
 impl fmt::Display for AutopilotError {
@@ -20,6 +21,7 @@ impl fmt::Display for AutopilotError {
             Self::Provider(m) => write!(f, "autopilot provider error: {m}"),
             Self::CardNotFound(id) => write!(f, "approval card '{id}' not found"),
             Self::CardAlreadyDecided(id) => write!(f, "approval card '{id}' already decided"),
+            Self::Unavailable(m) => write!(f, "autopilot unavailable: {m}"),
             Self::Backend(m) => write!(f, "autopilot backend error: {m}"),
         }
     }
@@ -47,6 +49,7 @@ impl From<ProviderError> for AutopilotError {
 impl From<AutopilotError> for model::Error {
     fn from(err: AutopilotError) -> Self {
         match err {
+            AutopilotError::Unavailable(msg) => Self::ResourceExhausted(msg.into()),
             AutopilotError::InvalidConfig(_) => Self::InvalidArgument(err.to_string().into()),
             AutopilotError::LlmDisabled => {
                 Self::InvalidArgument("autopilot LLM execution is disabled".into())

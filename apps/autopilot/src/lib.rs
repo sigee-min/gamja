@@ -138,7 +138,7 @@ impl AutopilotNode {
         .await
         .map_err(|_| Error::ResourceExhausted("autopilot store init failed".into()))??;
 
-        subscriber::wait_for_policy(
+        let role = subscriber::wait_for_policy(
             &state_store,
             poll_interval,
             Arc::new(model::time::SystemClock),
@@ -154,6 +154,11 @@ impl AutopilotNode {
         .await
         .map_err(|_| Error::ResourceExhausted("autopilot service init failed".into()))??;
 
+        // A standby serves committed reads only. The subscriber opens the write
+        // gate under the engine lock after acquiring and restoring both rows.
+        if matches!(role, autopilot::LeaseAcquireOutcome::Standby { .. }) {
+            service.engine_lock().await.suspend_writes();
+        }
         let api_server = start_api_server(
             config.base.bind,
             Arc::clone(&service),

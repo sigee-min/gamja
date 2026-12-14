@@ -35,10 +35,11 @@ pub(crate) fn validate_alert_record(alert: &AlertEvent) -> std::result::Result<(
 
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine`, wait-free read
 /// snapshots (`ArcSwap`), and metrics without holding the engine lock across external LLM I/O.
+#[derive(Clone)]
 pub struct AutopilotService {
     backend: Arc<dyn AutopilotRuntimeBackend>,
     engine: Arc<Mutex<AutopilotEngine>>,
-    read_snapshot: ArcSwap<AutopilotReadSnapshot>,
+    read_snapshot: Arc<ArcSwap<AutopilotReadSnapshot>>,
     metrics: Arc<AutopilotMetrics>,
 }
 
@@ -51,17 +52,18 @@ impl AutopilotService {
         store: Arc<PlatformTableAutopilotStore>,
     ) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
-        let engine = AutopilotEngine::with_durability(
+        let mut engine = AutopilotEngine::with_durability(
             config,
             backend.clone(),
             store as Arc<dyn AutopilotDurabilityPort>,
         )
         .map_err(Error::backend)?;
+        engine.suspend_writes();
         let initial_snapshot = Arc::new(AutopilotReadSnapshot::from_engine(&engine));
         Ok(Self {
             backend,
             engine: Arc::new(Mutex::new(engine)),
-            read_snapshot: ArcSwap::new(initial_snapshot),
+            read_snapshot: Arc::new(ArcSwap::new(initial_snapshot)),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
@@ -77,7 +79,7 @@ impl AutopilotService {
         Ok(Self {
             backend,
             engine: Arc::new(Mutex::new(engine)),
-            read_snapshot: ArcSwap::new(initial_snapshot),
+            read_snapshot: Arc::new(ArcSwap::new(initial_snapshot)),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
@@ -99,21 +101,39 @@ impl AutopilotService {
         Ok(Self {
             backend,
             engine: Arc::new(Mutex::new(engine)),
-            read_snapshot: ArcSwap::new(initial_snapshot),
+            read_snapshot: Arc::new(ArcSwap::new(initial_snapshot)),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
 
-    pub(crate) async fn reload_state_snapshot(&self) -> Result<()> {
+    // TablePort is synchronous. Acquire the engine asynchronously, then keep
+    // the guard through publication without blocking a Tokio reactor thread.
+    async fn engine_phase<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut AutopilotEngine) -> std::result::Result<T, autopilot::AutopilotError>
+        + Send
+        + 'static,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<AutopilotEngine>, T)> {
         let mut engine = self.engine.clone().lock_owned().await;
-        let engine = tokio::task::spawn_blocking(move || {
-            engine.reload_from_durability().map_err(Error::backend)?;
-            Ok::<_, Error>(engine)
+        gateway_kit::runtime::spawn_blocking_mutation("autopilot engine phase", move || {
+            let result = op(&mut engine)?;
+            Ok((engine, result))
         })
         .await
-        .map_err(Error::backend)??;
-        self.sync_after_card_decision(&engine);
-        Ok(())
+    }
+
+    pub(crate) async fn reload_state_snapshot(
+        &self,
+    ) -> Result<tokio::sync::OwnedMutexGuard<AutopilotEngine>> {
+        self.engine_phase(AutopilotEngine::reload_from_durability)
+            .await
+            .map(|(engine, ())| engine)
+    }
+
+    async fn require_leader(&self) -> Result<()> {
+        self.engine_phase(|engine| engine.require_leader())
+            .await
+            .map(drop)
     }
 
     pub fn metrics(&self) -> &Arc<AutopilotMetrics> {
@@ -136,18 +156,14 @@ impl AutopilotService {
         let mode = Tier2ApprovalMode::parse(&req.mode).ok_or(Error::InvalidArgument(
             "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only".into(),
         ))?;
-        let service = Arc::clone(self);
-        let mut engine = self.engine.clone().lock_owned().await;
-        tokio::task::spawn_blocking(move || {
-            engine.set_tier2_approval_mode(mode)?;
-            service.sync_after_card_decision(&engine);
-            Ok(SetModeReply {
-                tier2_approval_mode: engine.tier2_approval_mode(),
-                circuit_breaker: engine.circuit_breaker_status(),
-            })
+        let (engine, ()) = self
+            .engine_phase(move |engine| engine.set_tier2_approval_mode(mode))
+            .await?;
+        self.sync_after_card_decision(&engine);
+        Ok(SetModeReply {
+            tier2_approval_mode: engine.tier2_approval_mode(),
+            circuit_breaker: engine.circuit_breaker_status(),
         })
-        .await
-        .map_err(Error::backend)?
     }
 
     pub async fn ingest_ticket(&self, payload: TicketIngestPayload) -> Result<serde_json::Value> {
@@ -166,6 +182,7 @@ impl AutopilotService {
     }
 
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {
+        self.require_leader().await?;
         validate_alert_record(&alert).map_err(|msg| Error::InvalidArgument(msg.into()))?;
 
         // Sync live controller `in_flight_maintenance` markers without holding the engine mutex across RPCs.
@@ -174,12 +191,15 @@ impl AutopilotService {
         // Phase 1 (Short Lock): register maintenance markers, run Plane 1 evaluation, publish
         // snapshot so newly queued pending cards are immediately visible, then release lock.
         let pending_review = {
-            let mut engine = self.engine.lock().await;
-            engine
-                .maintenance_guard_mut()
-                .replace_controller(maintenance);
-
-            match engine.prepare_ticket(alert).await? {
+            let (engine, prepared) = self
+                .engine_phase(move |engine| {
+                    engine
+                        .maintenance_guard_mut()
+                        .replace_controller(maintenance);
+                    tokio::runtime::Handle::current().block_on(engine.prepare_ticket(alert))
+                })
+                .await?;
+            match prepared {
                 PreparedTicket::Done(outcome) => {
                     return Ok(self.finish_ticket_response(&engine, *outcome));
                 }
@@ -194,8 +214,11 @@ impl AutopilotService {
         let completed = (*pending_review).execute_review().await;
 
         // Phase 3 (Short Lock): re-validate mode/card/circuit-breaker, commit & publish snapshot.
-        let mut engine = self.engine.lock().await;
-        let outcome = engine.commit_ticket(completed).await;
+        let (engine, outcome) = self
+            .engine_phase(move |engine| {
+                tokio::runtime::Handle::current().block_on(engine.commit_ticket(completed))
+            })
+            .await?;
         Ok(self.finish_ticket_response(&engine, outcome))
     }
 
@@ -229,17 +252,21 @@ impl AutopilotService {
 
     /// Run Plane 1 on-demand native decision evaluation (`POST /v1/autopilot/decide`).
     pub async fn decide(&self, req: DecideRequest) -> Result<serde_json::Value> {
+        self.require_leader().await?;
         let alert = self.build_decide_alert(req).await?;
         let maintenance = self.sync_maintenance_for(&alert.cluster).await?;
 
         // Phase 1 (Short Lock): evaluate Plane 1 rules, publish pending snapshot, release lock.
         let pending_review = {
-            let mut engine = self.engine.lock().await;
-            engine
-                .maintenance_guard_mut()
-                .replace_controller(maintenance);
-
-            match engine.prepare_decide(alert).await? {
+            let (engine, prepared) = self
+                .engine_phase(move |engine| {
+                    engine
+                        .maintenance_guard_mut()
+                        .replace_controller(maintenance);
+                    tokio::runtime::Handle::current().block_on(engine.prepare_decide(alert))
+                })
+                .await?;
+            match prepared {
                 PreparedDecide::Done(eval) => {
                     return self.finish_decide_response(&engine, *eval);
                 }
@@ -254,8 +281,11 @@ impl AutopilotService {
         let completed = (*pending_review).execute_review().await;
 
         // Phase 3 (Short Lock): re-validate mode/card/circuit-breaker, commit & publish snapshot.
-        let mut engine = self.engine.lock().await;
-        let eval = engine.commit_decide(completed).await;
+        let (engine, eval) = self
+            .engine_phase(move |engine| {
+                tokio::runtime::Handle::current().block_on(engine.commit_decide(completed))
+            })
+            .await?;
         self.finish_decide_response(&engine, eval)
     }
 
@@ -361,6 +391,7 @@ impl AutopilotService {
         req: AskRequest,
         actor: Option<&str>,
     ) -> Result<serde_json::Value> {
+        self.require_leader().await?;
         let question = req.question.trim();
         if question.is_empty() || question.len() > 8192 {
             return Err(Error::InvalidArgument(
@@ -369,7 +400,19 @@ impl AutopilotService {
         }
 
         if let Some(directive) = parse_conversational_directive(question) {
-            return execute_conversational_directive(self, directive, actor).await;
+            let service = self.clone();
+            let actor = actor.map(str::to_owned);
+            return gateway_kit::runtime::spawn_blocking_mutation(
+                "autopilot directive",
+                move || {
+                    tokio::runtime::Handle::current().block_on(execute_conversational_directive(
+                        &service,
+                        directive,
+                        actor.as_deref(),
+                    ))
+                },
+            )
+            .await;
         }
 
         let context = match req.context {
@@ -390,9 +433,12 @@ impl AutopilotService {
 
         // Phase 1 (Short Lock): scrub inputs & grounded native context, prepare LLM plan, release lock.
         let plan = {
-            let mut engine = self.engine.lock().await;
             self.metrics.ask_total.fetch_add(1, Ordering::Relaxed);
-            match engine.prepare_ask(question, &context, now_ms()) {
+            let prompt = question.to_owned();
+            let (engine, prepared) = self
+                .engine_phase(move |engine| engine.prepare_ask(&prompt, &context, now_ms()))
+                .await?;
+            match prepared {
                 PreparedAsk::Immediate(ans) => {
                     return self.finish_ask_response(&engine, question, ans);
                 }
@@ -404,8 +450,9 @@ impl AutopilotService {
         let completed = plan.execute().await?;
 
         // Phase 3 (Short Lock): commit audit entries/cards and publish snapshot.
-        let mut engine = self.engine.lock().await;
-        let ans = engine.commit_ask(completed);
+        let (engine, ans) = self
+            .engine_phase(move |engine| engine.commit_ask(completed))
+            .await?;
         self.finish_ask_response(&engine, question, ans)
     }
 
@@ -473,11 +520,24 @@ impl AutopilotService {
     }
 
     pub async fn approve_card(&self, card_id: &str, actor: &str) -> Result<serde_json::Value> {
-        let mut engine = self.engine.lock().await;
-        let exec = match engine.approve_card(card_id, actor, now_ms()).await {
+        let (card_id, actor) = (card_id.to_owned(), actor.to_owned());
+        let (engine, result) = self
+            .engine_phase(move |engine| {
+                Ok(
+                    tokio::runtime::Handle::current().block_on(engine.approve_card(
+                        &card_id,
+                        &actor,
+                        now_ms(),
+                    )),
+                )
+            })
+            .await?;
+        let exec = match result {
             Ok(exec) => exec,
             Err(err) => {
-                self.sync_after_card_decision(&engine);
+                if !matches!(err, autopilot::AutopilotError::Unavailable(_)) {
+                    self.sync_after_card_decision(&engine);
+                }
                 return Err(err.into());
             }
         };
@@ -495,8 +555,10 @@ impl AutopilotService {
         actor: &str,
         reason: &str,
     ) -> Result<serde_json::Value> {
-        let mut engine = self.engine.lock().await;
-        let card = engine.reject_card(card_id, actor, reason, now_ms())?;
+        let (card_id, actor, reason) = (card_id.to_owned(), actor.to_owned(), reason.to_owned());
+        let (engine, card) = self
+            .engine_phase(move |engine| engine.reject_card(&card_id, &actor, &reason, now_ms()))
+            .await?;
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
             "card": card,

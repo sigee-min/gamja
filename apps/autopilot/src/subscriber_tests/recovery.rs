@@ -48,20 +48,21 @@ async fn startup_retries_pending_policy_until_takeover_and_reloads_it() {
     }
 
     let table = FaultInjectingPlatformTable::new();
+    let start = now_ms();
     let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
     *table.mode_fault.lock() = Some(ModeWriteFault::Reject);
-    assert!(a.try_become_leader(100).is_err());
+    assert!(a.try_become_leader(start).is_err());
 
     let b = Arc::new(
         PlatformTableAutopilotStore::open(table.client(), "b", 1000)
             .unwrap()
             .with_bootstrap_mode(ManualOnly),
     );
-    let clock = Arc::new(RetryClock(AtomicU64::new(1090)));
+    let clock = Arc::new(RetryClock(AtomicU64::new(start + 990)));
     wait_for_policy(&b, MIN_POLL_INTERVAL, clock.clone())
         .await
         .unwrap();
-    assert_eq!(clock.0.load(Ordering::Relaxed), 1130);
+    assert_eq!(clock.0.load(Ordering::Relaxed), start + 1030);
     assert_eq!(b.held_epoch(), Some(2));
     let service = AutopilotService::new_with_durability_for_test(
         autopilot::AutopilotConfig {
@@ -89,7 +90,9 @@ async fn permanently_invalid_record_is_skipped_without_stalling_later_anomalies(
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(10, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(10))
+        .unwrap();
 
     // Controller accepts empty and whitespace-only subjects, but AutopilotService::ingest_alert
     // permanently rejects them with InvalidArgument. They must not block seq=13.
@@ -141,7 +144,9 @@ async fn downstream_invalid_argument_does_not_advance_cursor_while_invalid_recor
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(20, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(20))
+        .unwrap();
 
     let invalid = mk_invalid_subject_anomaly(21, "   ");
     assert!(invalid.event.validate().is_ok());
@@ -284,7 +289,12 @@ async fn failed_initial_cursor_save_respects_durable_cursor_from_another_leader(
 
     // Before Replica A retries, cursor storage recovers and another leader establishes cursor=9.
     table.fail_cursor_write.store(false, Ordering::Release);
-    store_a.save_outbox_cursor(9, now_ms()).unwrap();
+    store_a
+        .commit(
+            &store_a.capture_cursor(None).unwrap(),
+            StateWrite::Cursor(9),
+        )
+        .unwrap();
 
     let updated_outbox = Arc::new(vec![
         mk_ransomware_record(9),
@@ -391,7 +401,9 @@ async fn controller_backend_snapshot_failure_preserves_cursor_until_retry_succee
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(50, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(50))
+        .unwrap();
 
     let outbox = Arc::new(vec![mk_ransomware_record(51)]);
     let service = AutopilotService::new_with_durability_for_test(
@@ -573,7 +585,7 @@ async fn same_leader_fences_delayed_mode_write_before_acknowledging_new_selectio
     let reply = leader.set_mode(select(Advisory)).await.unwrap();
     assert_eq!(reply.tier2_approval_mode, Advisory);
     assert!(matches!(
-        table.put_item(&delayed),
+        table.transact_write_before(&delayed.0, delayed.1),
         Err(model::Error::Conflict(_))
     ));
     assert_eq!(store.load_mode().unwrap(), Some(Advisory));
@@ -651,7 +663,7 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
     assert!(!state.was_leader);
     assert_eq!(b.held_epoch(), Some(2));
     let rejected = decide().await;
-    assert!(rejected.status().is_server_error(), "{rejected:?}");
+    assert_eq!(rejected.status(), http::StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         standby
             .ingest_alert(alert.clone())
@@ -691,5 +703,64 @@ async fn selected_mode_survives_failed_write_restart_and_standby_takeover() {
     assert_eq!(
         standby.status().await.unwrap().tier2_approval_mode,
         AutoApprove
+    );
+}
+
+#[tokio::test]
+async fn standby_skips_fetch_and_mutation_until_state_and_cursor_are_restored() {
+    use autopilot::Tier2ApprovalMode::ManualOnly;
+    let table = FaultInjectingPlatformTable::new();
+    let (active, leader, _) = polling_leader(&table).await;
+    leader.set_mode(select(ManualOnly)).await.unwrap();
+    leader
+        .ingest_alert(degraded_alert("committed"))
+        .await
+        .unwrap();
+    let store =
+        Arc::new(PlatformTableAutopilotStore::open(table.client(), "standby", 15_000).unwrap());
+    let service = mode_service(store.clone());
+    let mut state = SubscriberState::default();
+    let before = table.items.lock().clone();
+    poll_subscriber_once(&mut state, &service, &store, |_| {
+        panic!("standby fetched events")
+    })
+    .await;
+    let card = service.status().await.unwrap().cards[0].card_id.clone();
+    assert!(matches!(
+        service.reject_card(&card, "sre", "no").await,
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert!(matches!(
+        service.ingest_alert(degraded_alert("ignored")).await,
+        Err(model::Error::ResourceExhausted(_))
+    ));
+    assert_eq!(*table.items.lock(), before);
+    assert_eq!(
+        service
+            .metrics()
+            .subscriber_events_total
+            .load(Ordering::Relaxed),
+        0
+    );
+    leader.reject_card(&card, "sre", "committed").await.unwrap();
+    active.release_lease().unwrap();
+    table.fail_cursor_read.store(true, Ordering::Release);
+    poll_subscriber_once(&mut state, &service, &store, |_| panic!("read failed")).await;
+    assert!(service.set_mode(select(ManualOnly)).await.is_err());
+    table.fail_cursor_read.store(false, Ordering::Release);
+    poll_subscriber_once(&mut state, &service, &store, |query| {
+        assert!(matches!(query, OutboxQuery::After(0)));
+        Ok(vec![])
+    })
+    .await;
+    assert_eq!(store.held_epoch(), Some(2));
+    let restored = service.status().await.unwrap();
+    assert_eq!(
+        restored.cards[0].status,
+        autopilot::ApprovalCardStatus::Rejected
+    );
+    assert_eq!(
+        restored.audit_head_hash,
+        leader.status().await.unwrap().audit_head_hash
     );
 }

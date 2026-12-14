@@ -33,6 +33,7 @@ pub enum PreparedAsk {
 pub struct AskExecutionPlan {
     loop_plan: LlmLoopPlan,
     phase1_scrub: ScrubReport,
+    attempt: Option<crate::CommitFence>,
 }
 
 impl AskExecutionPlan {
@@ -42,6 +43,7 @@ impl AskExecutionPlan {
         Ok(CompletedAskExecution {
             outcome,
             phase1_scrub: self.phase1_scrub,
+            attempt: self.attempt,
         })
     }
 }
@@ -50,12 +52,19 @@ impl AskExecutionPlan {
 pub struct CompletedAskExecution {
     outcome: UnlockedLoopOutcome,
     phase1_scrub: ScrubReport,
+    attempt: Option<crate::CommitFence>,
 }
 
 impl AutopilotEngine {
     /// Phase 1 (Short Lock): scrub inputs & grounded native context, returning either an immediate
     /// offline fallback answer or an owned [`AskExecutionPlan`] for unlocked Phase 2 LLM I/O.
-    pub fn prepare_ask(&mut self, question: &str, context: &str, now_ms: u64) -> PreparedAsk {
+    pub fn prepare_ask(
+        &mut self,
+        question: &str,
+        context: &str,
+        now_ms: u64,
+    ) -> Result<PreparedAsk, AutopilotError> {
+        self.begin_mutation()?;
         let q_out = scrub_outbound(question);
         let c_out = scrub_outbound(context);
         let mut scrub_report = q_out.report;
@@ -81,7 +90,8 @@ impl AutopilotEngine {
                 &pending,
                 &self.audit,
             );
-            return PreparedAsk::Immediate(OperatorAnswer {
+            self.persist_engine_state()?;
+            return Ok(PreparedAsk::Immediate(OperatorAnswer {
                 model_used: "native-decision-fallback".to_owned(),
                 escalated_to_deep: false,
                 steps_taken: 0,
@@ -90,7 +100,7 @@ impl AutopilotEngine {
                 rejected_forbidden_tools: Vec::new(),
                 blocked_cards: Vec::new(),
                 scrub_report,
-            });
+            }));
         }
 
         let user_prompt = format!(
@@ -98,7 +108,8 @@ impl AutopilotEngine {
             q_out.sanitized, c_out.sanitized, brief_out.sanitized
         );
         let tools = ToolRegistry::tier0_only_definitions();
-        PreparedAsk::Execute(AskExecutionPlan {
+        Ok(PreparedAsk::Execute(AskExecutionPlan {
+            attempt: self.attempt.clone(),
             loop_plan: LlmLoopPlan {
                 client: Arc::clone(&self.client),
                 backend: Arc::clone(&self.backend),
@@ -112,15 +123,21 @@ impl AutopilotEngine {
                 now_ms,
             },
             phase1_scrub: scrub_report,
-        })
+        }))
     }
 
     /// Phase 3 (Short Lock): commit deferred audit entries and approval cards from unlocked Phase 2.
-    pub fn commit_ask(&mut self, completed: CompletedAskExecution) -> OperatorAnswer {
+    pub fn commit_ask(
+        &mut self,
+        completed: CompletedAskExecution,
+    ) -> Result<OperatorAnswer, AutopilotError> {
+        self.validate_attempt(&completed.attempt)?;
         let CompletedAskExecution {
             outcome,
             mut phase1_scrub,
+            attempt,
         } = completed;
+        self.attempt = attempt;
         phase1_scrub.merge(&outcome.scrub_report);
 
         for ev in outcome.pending_audits {
@@ -132,7 +149,8 @@ impl AutopilotEngine {
             blocked_cards.push(self.push_approval_card_draft(draft));
         }
 
-        OperatorAnswer {
+        self.persist_engine_state()?;
+        Ok(OperatorAnswer {
             model_used: outcome.model_used,
             escalated_to_deep: outcome.escalated_to_deep,
             steps_taken: outcome.steps_taken,
@@ -141,7 +159,7 @@ impl AutopilotEngine {
             rejected_forbidden_tools: outcome.rejected_forbidden_tools,
             blocked_cards,
             scrub_report: phase1_scrub,
-        }
+        })
     }
 
     /// Plane 2: On-demand Admin Pilot Q&A grounded with active [`DecisionPrescription`]s,
@@ -155,11 +173,11 @@ impl AutopilotEngine {
         context: &str,
         now_ms: u64,
     ) -> Result<OperatorAnswer, AutopilotError> {
-        match self.prepare_ask(question, context, now_ms) {
+        match self.prepare_ask(question, context, now_ms)? {
             PreparedAsk::Immediate(ans) => Ok(ans),
             PreparedAsk::Execute(plan) => {
                 let completed = plan.execute().await?;
-                Ok(self.commit_ask(completed))
+                self.commit_ask(completed)
             }
         }
     }

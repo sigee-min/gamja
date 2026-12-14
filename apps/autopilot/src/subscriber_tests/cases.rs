@@ -129,7 +129,9 @@ async fn cursor_read_failure_at_startup_does_not_tail_init_or_skip_pending_event
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(10, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(10))
+        .unwrap();
 
     let outbox = Arc::new(vec![mk_ransomware_record(10), mk_ransomware_record(11)]);
     let service = AutopilotService::new_with_durability_for_test(
@@ -186,7 +188,9 @@ async fn cursor_read_failure_on_leadership_recovery_preserves_pending_events() {
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(20, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(20))
+        .unwrap();
 
     let outbox = Arc::new(vec![mk_ransomware_record(20), mk_ransomware_record(21)]);
     let service = AutopilotService::new_with_durability_for_test(
@@ -238,7 +242,9 @@ async fn ingest_alert_failure_leaves_sequence_uncommitted_and_retries_until_succ
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(5, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(5))
+        .unwrap();
 
     let outbox = Arc::new(vec![mk_ransomware_record(6), mk_ransomware_record(7)]);
     let backend = Arc::new(FaultInjectingBackend {
@@ -304,7 +310,9 @@ async fn cursor_save_failure_leaves_in_memory_cursor_uncommitted() {
         store.try_become_leader(now_ms()).unwrap(),
         LeaseAcquireOutcome::Leader { .. }
     ));
-    store.save_outbox_cursor(30, now_ms()).unwrap();
+    store
+        .commit(&store.capture_cursor(None).unwrap(), StateWrite::Cursor(30))
+        .unwrap();
 
     let outbox = Arc::new(vec![mk_ransomware_record(31)]);
     let service = AutopilotService::new_with_durability_for_test(

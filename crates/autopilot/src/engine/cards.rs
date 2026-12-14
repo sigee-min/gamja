@@ -35,11 +35,14 @@ impl AutopilotEngine {
             .load_mode()
             .map_err(AutopilotError::Backend)?
             .unwrap_or(self.config().tier2_approval_mode);
-        let Some(state) = store.load_engine_state().map_err(AutopilotError::Backend)? else {
-            self.tier2_approval_mode = mode;
-            self.policy_epoch = epoch;
-            return Ok(());
-        };
+        let (revision, state) = store
+            .load_engine_state()
+            .map_err(AutopilotError::Backend)?
+            .unwrap_or_default();
+        self.attempt = None;
+        self.revision = revision;
+        self.coalescer =
+            crate::coalescer::IncidentCoalescer::new(self.config().coalesce_window_secs);
         let (restored, status) = AuditLog::from_persisted_with_status(
             state.audit_entries,
             state.audit_checkpoint,
@@ -62,14 +65,61 @@ impl AutopilotEngine {
         Ok(())
     }
 
-    pub(super) fn persist_engine_state(&self) -> Result<(), String> {
+    pub fn require_leader(&self) -> Result<(), AutopilotError> {
+        self.require_loaded_policy()?;
+        if let Some(store) = &self.durability {
+            let epoch = store
+                .verify_replica_fence()
+                .map_err(AutopilotError::Unavailable)?;
+            if Some(epoch) != self.policy_epoch {
+                return Err(AutopilotError::Unavailable("policy reload pending".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn begin_mutation(&mut self) -> Result<(), AutopilotError> {
+        self.require_loaded_policy()?;
+        if let Some(store) = &self.durability {
+            let fence = store
+                .capture(self.revision)
+                .map_err(AutopilotError::Unavailable)?;
+            if Some(fence.epoch.get()) != self.policy_epoch {
+                return Err(AutopilotError::Unavailable("policy reload pending".into()));
+            }
+            self.attempt = Some(fence);
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_attempt(
+        &self,
+        attempt: &Option<crate::CommitFence>,
+    ) -> Result<(), AutopilotError> {
+        self.require_loaded_policy()?;
+        if let Some(store) = &self.durability {
+            let current = store
+                .capture(self.revision)
+                .map_err(AutopilotError::Unavailable)?;
+            if Some(&current) != attempt.as_ref() || Some(current.epoch.get()) != self.policy_epoch
+            {
+                return Err(AutopilotError::Unavailable(
+                    "stale autopilot callback".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn persist_engine_state(&mut self) -> Result<(), AutopilotError> {
         let Some(store) = &self.durability else {
             return Ok(());
         };
-        if self.policy_epoch.is_none() || self.policy_epoch != store.held_epoch() {
-            return Err("autopilot snapshot lacks a matching policy epoch".into());
-        }
-        store.save_engine_state(&PersistedEngineState {
+        let fence = self
+            .attempt
+            .as_mut()
+            .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
+        let state = PersistedEngineState {
             cards: self
                 .cards
                 .iter()
@@ -79,7 +129,25 @@ impl AutopilotEngine {
             prescriptions: self.decision.list_prescriptions(),
             audit_entries: self.audit.entries().iter().cloned().collect(),
             audit_checkpoint: self.audit.checkpoint(),
-        })
+        };
+        match store.commit(fence, crate::StateWrite::Snapshot(&state)) {
+            Ok(revision) => {
+                self.revision = revision;
+                fence.revision = revision;
+                // A successful decision can outlive its caller, including
+                // while the idempotent audit mirror is catching up.
+                if let Err(err) = self.validate_attempt(&self.attempt) {
+                    self.suspend_writes();
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // The decision may have committed. Block further mutations until reload.
+                self.policy_epoch = None;
+                Err(AutopilotError::Unavailable(err))
+            }
+        }
     }
 
     /// Approve a pending Tier-2 [`HumanApprovalCard`], execute it on the backend, and record human audit.
@@ -89,6 +157,7 @@ impl AutopilotEngine {
         human_user: &str,
         now_ms: u64,
     ) -> Result<ApprovedCardExecution, AutopilotError> {
+        self.begin_mutation()?;
         let audit_actor = AuditLog::human_actor(human_user);
         self.execute_card_approval(CardDecisionParams {
             card_id,
@@ -104,7 +173,7 @@ impl AutopilotEngine {
 
     /// Approve a pending Tier-2 [`HumanApprovalCard`] under an explicit actor identity
     /// (e.g., `decision-ai:openrouter:<model>`), execute it on the backend, and record BLAKE3 audit.
-    pub async fn approve_card_with_actor(
+    pub(super) async fn approve_card_with_actor(
         &mut self,
         card_id: &str,
         actor: &str,
@@ -155,7 +224,7 @@ impl AutopilotEngine {
                 "suppressed_maintenance",
                 Some(reason.clone()),
             );
-            let _ = self.persist_engine_state();
+            self.persist_engine_state()?;
             return Err(AutopilotError::Backend(reason));
         }
         if !self.backend.is_configured() {
@@ -163,7 +232,6 @@ impl AutopilotEngine {
                 "controller endpoint not configured: cannot execute {action_name}"
             )));
         }
-        self.verify_policy_fence().await?;
 
         let prev_card = self.cards[idx].clone();
         let prev_rx_status = self.decision.card_prescription_status(params.card_id);
@@ -198,7 +266,7 @@ impl AutopilotEngine {
                     .set_card_prescription_status(params.card_id, status);
             }
             self.audit.rollback(audit_ckpt);
-            return Err(AutopilotError::Backend(err));
+            return Err(err);
         }
 
         let exec_ctx = ExecutionContext::new(params.audit_actor, params.audit_actor, params.reason);
@@ -206,6 +274,10 @@ impl AutopilotEngine {
             .dispatch_backend(self.backend.as_ref(), &exec_ctx)
             .await;
 
+        if let Err(err) = self.validate_attempt(&self.attempt) {
+            self.suspend_writes();
+            return Err(err);
+        }
         let result = match rpc_res {
             Ok(val) => val,
             Err(err) => {
@@ -221,7 +293,7 @@ impl AutopilotEngine {
                     "execution_outcome_unknown",
                     Some(failure_detail),
                 );
-                let _ = self.persist_engine_state();
+                self.persist_engine_state()?;
                 return Err(AutopilotError::Backend(err));
             }
         };
@@ -240,7 +312,7 @@ impl AutopilotEngine {
 
         let decided_card = self.cards[idx].as_ref().clone();
         self.prune_cards();
-        let _ = self.persist_engine_state();
+        self.persist_engine_state()?;
 
         Ok(ApprovedCardExecution {
             card: decided_card,
@@ -256,6 +328,7 @@ impl AutopilotEngine {
         reason: &str,
         now_ms: u64,
     ) -> Result<HumanApprovalCard, AutopilotError> {
+        self.begin_mutation()?;
         let audit_actor = AuditLog::human_actor(human_user);
         self.execute_card_rejection(CardDecisionParams {
             card_id,
@@ -270,7 +343,7 @@ impl AutopilotEngine {
 
     /// Reject a pending Tier-2 [`HumanApprovalCard`] under an explicit actor identity
     /// (e.g., `decision-ai:openrouter:<model>`) and record BLAKE3 audit metadata.
-    pub fn reject_card_with_actor(
+    pub(super) fn reject_card_with_actor(
         &mut self,
         card_id: &str,
         actor: &str,
@@ -299,6 +372,9 @@ impl AutopilotEngine {
         params: CardDecisionParams<'_>,
     ) -> Result<HumanApprovalCard, AutopilotError> {
         let idx = self.find_pending_card(params.card_id)?;
+        let previous = self.cards.clone();
+        let status = self.decision.card_prescription_status(params.card_id);
+        let checkpoint = self.audit.rollback_checkpoint();
         let card = Arc::make_mut(&mut self.cards[idx]);
         card.status = ApprovalCardStatus::Rejected;
         card.decided_at_ms = Some(params.now_ms);
@@ -318,8 +394,15 @@ impl AutopilotEngine {
 
         let decided_card = self.cards[idx].as_ref().clone();
         self.prune_cards();
-        let _ = self.persist_engine_state();
-
+        if let Err(err) = self.persist_engine_state() {
+            self.cards = previous;
+            self.audit.rollback(checkpoint);
+            if let Some(status) = status {
+                self.decision
+                    .set_card_prescription_status(params.card_id, status);
+            }
+            return Err(err);
+        }
         Ok(decided_card)
     }
 
@@ -471,14 +554,29 @@ mod tests {
         fn save_mode(&self, _: crate::Tier2ApprovalMode) -> std::result::Result<(), String> {
             Err("injected mode failure".into())
         }
-        fn load_engine_state(&self) -> Result<Option<PersistedEngineState>, String> {
-            Ok(self.state.clone())
+        fn load_engine_state(&self) -> Result<Option<(u64, PersistedEngineState)>, String> {
+            Ok(self.state.clone().map(|s| (1, s)))
         }
-        fn save_engine_state(&self, _state: &PersistedEngineState) -> Result<(), String> {
+        fn capture(&self, revision: u64) -> std::result::Result<crate::CommitFence, String> {
+            Ok(crate::CommitFence {
+                holder_id: "stub".into(),
+                epoch: 1.try_into().unwrap(),
+                expires_at_ms: u64::MAX,
+                revision,
+            })
+        }
+        fn commit(
+            &self,
+            fence: &crate::CommitFence,
+            write: crate::StateWrite<'_>,
+        ) -> std::result::Result<u64, String> {
+            let crate::StateWrite::Snapshot(_state) = write else {
+                panic!()
+            };
             if self.fail_save {
                 return Err("injected persistence failure".into());
             }
-            Ok(())
+            Ok(fence.revision + 1)
         }
         fn verify_replica_fence(&self) -> Result<u64, String> {
             Ok(1)

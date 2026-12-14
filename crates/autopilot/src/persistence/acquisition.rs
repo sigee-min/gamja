@@ -23,11 +23,20 @@ impl PlatformTableAutopilotStore {
             && rec.holder_id != self.holder_id
             && rec.expires_at_ms > at_ms
         {
-            self.held_epoch.store(0, Ordering::Release);
+            *self.held_epoch.lock() = None;
             return Ok(rec.standby_outcome());
         }
 
         let my_epoch = self.usable_epoch();
+        // Leave the expiry stable for work already dispatched. Renewals
+        // intentionally invalidate outstanding attempts at the old deadline.
+        if let Some(rec) = &existing
+            && rec.holder_id == self.holder_id
+            && my_epoch == Some(rec.fence_epoch)
+            && rec.expires_at_ms.saturating_sub(at_ms) > self.lease_ttl_ms / 2
+        {
+            return self.confirm_renewal(rec.fence_epoch);
+        }
         let (next_epoch, acquired_at_ms, condition) = match &existing {
             None => (
                 1,
@@ -91,12 +100,31 @@ impl PlatformTableAutopilotStore {
         };
         // Takeover compares the marker too, so a pending read cannot undo
         // completion even if the holder and expiry have not changed.
-        if self
-            .put_lease_cas(&next, condition)
-            .map_err(Error::backend_message)?
+        let won = if let Some(old) = &existing
+            && my_epoch == Some(next_epoch)
         {
+            match self.decide_before(
+                vec![contracts::table::TransactWriteAction::Put {
+                    table_id: self.leases_table,
+                    item: encode_lease_item(&next),
+                    condition: Some(condition),
+                }],
+                old.expires_at_ms,
+            ) {
+                Ok(()) => true,
+                Err(Error::Conflict(_)) => false,
+                Err(err) => {
+                    *self.held_epoch.lock() = None;
+                    return Err(err);
+                }
+            }
+        } else {
+            self.put_lease_cas(&next, condition)
+                .map_err(Error::backend_message)?
+        };
+        if won {
             if my_epoch != Some(next_epoch) {
-                self.held_epoch.store(0, Ordering::Release);
+                *self.held_epoch.lock() = None;
                 self.advance_policy_epoch(&next)?;
                 if next.policy_init_epoch == 0 {
                     next.policy_init_epoch = next_epoch;
@@ -108,7 +136,7 @@ impl PlatformTableAutopilotStore {
                         return Err(Error::Conflict("autopilot bootstrap superseded".into()));
                     }
                 }
-                self.held_epoch.store(next_epoch, Ordering::Release);
+                *self.held_epoch.lock() = std::num::NonZeroU64::new(next_epoch);
             } else {
                 return self.confirm_renewal(next_epoch);
             }
@@ -117,21 +145,10 @@ impl PlatformTableAutopilotStore {
             });
         }
 
-        // An approval can renew our lease between the subscriber's read and CAS.
-        // Keep its newer expiry without briefly fencing in-flight approvals.
+        // A refused renewal must never reopen the old epoch, even when
+        // the server rejected only the deadline and no successor exists.
         let winner = self.read_lease().map_err(Error::backend_message);
-        if let Ok(Some(rec)) = &winner
-            && my_epoch == Some(next_epoch)
-            && self.held_epoch() == my_epoch
-            && rec.holder_id == self.holder_id
-            && rec.fence_epoch == next_epoch
-            && rec.policy_init_epoch != 0
-            && rec.policy_init_epoch == next.policy_init_epoch
-            && rec.expires_at_ms > at_ms
-        {
-            return self.confirm_renewal(next_epoch);
-        }
-        self.held_epoch.store(0, Ordering::Release);
+        *self.held_epoch.lock() = None;
         match winner? {
             Some(winner) => Ok(winner.standby_outcome()),
             None => Err(Error::Conflict(
@@ -142,7 +159,7 @@ impl PlatformTableAutopilotStore {
 
     fn confirm_renewal(&self, fence_epoch: u64) -> Result<LeaseAcquireOutcome> {
         if let Err(err) = self.read_policy() {
-            self.held_epoch.store(0, Ordering::Release);
+            *self.held_epoch.lock() = None;
             return Err(err);
         }
         Ok(LeaseAcquireOutcome::Leader { fence_epoch })

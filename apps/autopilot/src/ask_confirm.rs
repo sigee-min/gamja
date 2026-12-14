@@ -165,6 +165,7 @@ pub(crate) async fn execute_conversational_directive(
     actor: Option<&str>,
 ) -> Result<serde_json::Value> {
     let mut engine = service.engine_lock().await;
+    engine.require_leader()?;
     service.record_ask_metric();
     let actor_name = actor
         .map(str::trim)
@@ -224,7 +225,9 @@ async fn execute_confirm_directive(
     let exec = match engine.approve_card(&card.card_id, actor_name, now_ms).await {
         Ok(exec) => exec,
         Err(err) => {
-            service.sync_after_card_decision(engine);
+            if !matches!(err, autopilot::AutopilotError::Unavailable(_)) {
+                service.sync_after_card_decision(engine);
+            }
             return Err(err.into());
         }
     };
@@ -573,14 +576,28 @@ mod tests {
         fn save_mode(&self, _: autopilot::Tier2ApprovalMode) -> std::result::Result<(), String> {
             Err("injected mode failure".into())
         }
-        fn load_engine_state(&self) -> std::result::Result<Option<PersistedEngineState>, String> {
-            Ok(Some(self.0.clone()))
+        fn load_engine_state(
+            &self,
+        ) -> std::result::Result<Option<(u64, PersistedEngineState)>, String> {
+            Ok(Some((1, self.0.clone())))
         }
 
-        fn save_engine_state(
+        fn capture(&self, revision: u64) -> std::result::Result<autopilot::CommitFence, String> {
+            Ok(autopilot::CommitFence {
+                holder_id: "stub".into(),
+                epoch: 1.try_into().unwrap(),
+                expires_at_ms: u64::MAX,
+                revision,
+            })
+        }
+        fn commit(
             &self,
-            state: &PersistedEngineState,
-        ) -> std::result::Result<(), String> {
+            fence: &autopilot::CommitFence,
+            write: autopilot::StateWrite<'_>,
+        ) -> std::result::Result<u64, String> {
+            let autopilot::StateWrite::Snapshot(state) = write else {
+                panic!()
+            };
             assert_eq!(state.prescriptions.len(), 512);
             assert_eq!(
                 state.prescriptions.first().unwrap().prescription_id,
@@ -590,7 +607,7 @@ mod tests {
                 state.prescriptions.last().unwrap().prescription_id,
                 "rx-000901"
             );
-            Ok(())
+            Ok(fence.revision + 1)
         }
 
         fn verify_replica_fence(&self) -> std::result::Result<u64, String> {
