@@ -42,8 +42,9 @@ impl AutoRagRuntime {
             let _process_guard = self.process_lock.lock();
             let mut epoch_guard = self.policy_gate.write();
             let worker = self.zero_egress_worker();
-            let mut existing_policy = worker.get_policy(&policy_id)?;
-            if let Some(prev) = &existing_policy
+            let observed = worker.get_policy(&policy_id)?;
+            let mut existing_policy = observed.as_ref();
+            if let Some(prev) = existing_policy
                 && prev.source_bucket != req.bucket
             {
                 return Err(auto_index_id_conflict(format!(
@@ -56,7 +57,6 @@ impl AutoRagRuntime {
 
             let creation = worker.get_bucket_creation_intent(&req.bucket)?;
             let reserved_name = existing_policy
-                .as_ref()
                 .map(|p| p.target_table.as_str())
                 .or_else(|| creation.as_ref().map(|intent| intent.target_table.as_str()));
             let target_table = match (reserved_name, req.target_table.as_deref()) {
@@ -82,17 +82,10 @@ impl AutoRagRuntime {
                 && (existing_job.as_ref().is_some_and(|job| !job.owned)
                     || (existing_job.is_none()
                         && creation.is_none()
-                        && existing_policy
-                            .as_ref()
-                            .is_some_and(|policy| policy.enabled)
+                        && existing_policy.is_some_and(|policy| policy.enabled)
                         && existing_table.is_some()))
             {
-                self.disable_borrowed_bucket(
-                    req,
-                    existing_policy,
-                    &target_table,
-                    &mut epoch_guard,
-                )?;
+                self.disable_borrowed_bucket(req, observed, &target_table, &mut epoch_guard)?;
                 return self.get_bucket_auto_index(&req.bucket);
             }
 
@@ -102,6 +95,7 @@ impl AutoRagRuntime {
                 ));
             }
             self.check_unshared_bucket_table(&policy_id, &target_table)?;
+            let trusted;
             match &existing_job {
                 Some(job)
                     if existing_table
@@ -116,18 +110,16 @@ impl AutoRagRuntime {
                     })
                 }) => {}
                 None if creation.is_none() => {
-                    let prev = existing_policy
-                        .as_ref()
-                        .ok_or_else(|| unowned_table(&target_table))?;
+                    let prev = existing_policy.ok_or_else(|| unowned_table(&target_table))?;
                     if worker.has_disabled_bucket_reservation(&policy_id)? {
                         return Err(unowned_table(&target_table));
                     }
                     let schema = existing_table
                         .as_ref()
                         .ok_or_else(|| unowned_table(&target_table))?;
-                    let trusted = self.trusted_legacy_policy(prev, req.provider_id.as_deref())?;
+                    trusted = self.trusted_legacy_policy(prev, req.provider_id.as_deref())?;
                     existing_job = Some(self.adopt_legacy_bucket_job(&trusted, schema)?);
-                    existing_policy = Some(trusted);
+                    existing_policy = Some(&trusted);
                 }
                 _ => return Err(unowned_table(&target_table)),
             }
@@ -135,10 +127,7 @@ impl AutoRagRuntime {
             if let Some(job) = &existing_job
                 && !job.owned
                 && req.provider_id.as_ref().is_some_and(|id| {
-                    existing_policy
-                        .as_ref()
-                        .and_then(|policy| policy.provider_id.as_ref())
-                        != Some(id)
+                    existing_policy.and_then(|policy| policy.provider_id.as_ref()) != Some(id)
                 })
             {
                 return Err(auto_index_legacy_table_not_owned(&target_table));
@@ -147,7 +136,7 @@ impl AutoRagRuntime {
                 &policy_id,
                 &target_table,
                 req,
-                existing_policy.as_ref(),
+                existing_policy,
                 &self.bucket_providers,
                 now,
             )?;
@@ -163,11 +152,11 @@ impl AutoRagRuntime {
                 // Disabling stops ingest & backfill while keeping the index and table intact.
                 if let Some(job) = existing_job.as_mut() {
                     job.updated_at_ms = now;
-                    worker.put_bucket_policy_and_job(&next_policy, job)?;
+                    worker.put_bucket_policy_and_job(&next_policy, job, observed.as_ref())?;
                 } else if existing_policy.is_none() && creation.is_none() {
                     worker.put_disabled_bucket_reservation(&next_policy)?;
                 } else {
-                    worker.upsert_policy(&next_policy)?;
+                    worker.replace_policy(&next_policy, observed.as_ref())?;
                 }
                 *epoch_guard = epoch_guard.saturating_add(1);
                 self.policy_epoch.store(*epoch_guard, Ordering::Release);
@@ -296,7 +285,7 @@ impl AutoRagRuntime {
                         job
                     }
                 };
-                worker.put_bucket_policy_and_job(&next_policy, &job)?;
+                worker.put_bucket_policy_and_job(&next_policy, &job, observed.as_ref())?;
                 *epoch_guard = epoch_guard.saturating_add(1);
                 self.policy_epoch.store(*epoch_guard, Ordering::Release);
                 self.wake_signal.wake();
@@ -486,21 +475,11 @@ impl AutoRagRuntime {
                 ));
             }
         }
-        if let Some(mut policy) = existing {
+        if let Some(policy) = &existing {
             if job.is_none() && creation.is_none() && policy.enabled {
                 return Err(auto_index_legacy_table_not_owned(&policy.target_table));
             }
-            if policy.enabled {
-                policy.enabled = false;
-                policy.updated_at_ms = now_ms();
-                worker.upsert_policy(&policy)?;
-                *epoch_guard = epoch_guard.saturating_add(1);
-                self.policy_epoch.store(*epoch_guard, Ordering::Release);
-            }
-            // A remaining job with no policy records a deletion whose table drops can be retried.
-            worker.delete_policy(&policy_id)?;
-            *epoch_guard = epoch_guard.saturating_add(1);
-            self.policy_epoch.store(*epoch_guard, Ordering::Release);
+            self.remove_bucket_policy(&policy_id, existing, &mut epoch_guard)?;
         }
         if let Some(job) = job {
             if let Some(pending) = &job.pending_generation {

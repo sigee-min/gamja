@@ -23,16 +23,38 @@ impl AutoRagRuntime {
         if req.provider_id.is_some() {
             return Err(auto_index_legacy_table_not_owned(target_table));
         }
+        self.remove_bucket_policy(
+            &bucket_auto_index_policy_id(&req.bucket)?,
+            existing_policy,
+            epoch,
+        )?;
+        self.zero_egress_worker().delete_bucket_job(&req.bucket)
+    }
+
+    pub(super) fn remove_bucket_policy(
+        &self,
+        id: &str,
+        mut observed: Option<AutoRagPolicy>,
+        epoch: &mut u64,
+    ) -> Result<()> {
         let worker = self.zero_egress_worker();
-        if let Some(mut policy) = existing_policy {
-            policy.enabled = false;
-            policy.updated_at_ms = now_ms();
-            worker.upsert_policy(&policy)?;
+        // Disable ingest before bounded cleanup, then delete only that revision.
+        if let Some(policy) = observed.as_ref().filter(|p| p.enabled) {
+            let mut disabled = policy.clone();
+            disabled.enabled = false;
+            disabled.updated_at_ms = now_ms();
+            if let Some(binding) = &policy.binding {
+                disabled.binding = Some(binding.next_revision()?);
+            }
+            worker.replace_policy(&disabled, Some(policy))?;
+            observed = Some(disabled);
             *epoch = epoch.saturating_add(1);
             self.policy_epoch.store(*epoch, Ordering::Release);
         }
-        worker.delete_policy(&bucket_auto_index_policy_id(&req.bucket)?)?;
-        worker.delete_bucket_job(&req.bucket)
+        worker.delete_observed(id, observed.as_ref())?;
+        *epoch = epoch.saturating_add(1);
+        self.policy_epoch.store(*epoch, Ordering::Release);
+        Ok(())
     }
 
     pub(super) fn trusted_legacy_policy(

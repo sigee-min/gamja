@@ -60,9 +60,13 @@ impl AutoRagRuntime {
                     self.check_unshared_bucket_table(&policy_id, &policy.target_table)?;
                     let name = TableName::parse(&policy.target_table)?;
                     let schema = self.catalog_port().get_table_by_name(&name)?;
-                    policy = self.trusted_legacy_policy(&policy, None)?;
+                    let observed = policy;
+                    policy = self.trusted_legacy_policy(&observed, None)?;
+                    if let Some(binding) = &observed.binding {
+                        policy.binding = Some(binding.next_revision()?);
+                    }
                     let job = self.adopt_legacy_bucket_job(&policy, &schema)?;
-                    worker.put_bucket_policy_and_job(&policy, &job)?;
+                    worker.put_bucket_policy_and_job(&policy, &job, Some(&observed))?;
                     *epoch = epoch.saturating_add(1);
                     self.policy_epoch.store(*epoch, AtomicOrdering::Release);
                     job

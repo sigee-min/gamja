@@ -1368,12 +1368,17 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
                 .is_empty()
         );
 
+        let prior = rt.get_policy(&policy.policy_id)?.unwrap().binding.unwrap();
         if via_put {
             let status = rt.put_bucket_auto_index(&put_req(bucket, true))?;
             assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
         }
         let report = rt.reconcile_bucket_auto_index(bucket)?;
         assert_eq!(report.deleted_orphans, 1);
+        assert_eq!(
+            rt.get_policy(&policy.policy_id)?.unwrap().binding,
+            Some(prior.next_revision()?)
+        );
         assert_eq!(
             rt.zero_egress_worker()
                 .get_bucket_job(bucket)?

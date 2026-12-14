@@ -654,9 +654,6 @@ impl KvDurabilityPort for FaultBridge {
     }
 
     fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
-            return Err(std::io::Error::other("injected DLQ storage failure").into());
-        }
         self.inner.commit_kv_ops(scope_id, encoded_ops)
     }
 
@@ -674,6 +671,9 @@ impl KvDurabilityPort for FaultBridge {
         scope_id: u64,
         encoded_ops: &[u8],
     ) -> Result<KvCommitStatus> {
+        if self.fail_next_commit.swap(false, Ordering::AcqRel) {
+            return Err(std::io::Error::other("injected DLQ storage failure").into());
+        }
         self.inner.commit_conditional_kv_ops(scope_id, encoded_ops)
     }
 }

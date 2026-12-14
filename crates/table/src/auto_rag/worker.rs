@@ -139,6 +139,7 @@ impl AutoRagWorker {
         &self,
         policy: &AutoRagPolicy,
         job: &BucketAutoIndexJobRecord,
+        observed: Option<&AutoRagPolicy>,
     ) -> Result<()> {
         if job.policy_id != policy.policy_id
             || job.bucket != policy.source_bucket
@@ -148,7 +149,7 @@ impl AutoRagWorker {
                 "bucket job does not match policy".into(),
             ));
         }
-        self.write_policy(policy, Some(job), false, None)
+        self.write_policy(policy, Some(job), false, observed)
     }
 
     pub(super) fn write_policy(
