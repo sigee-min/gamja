@@ -258,6 +258,18 @@ async fn handle_http_request_inner(
     let timeout = runtime.timeout;
     let state_for_ai = Arc::clone(&runtime.state);
     let work = middleware::with_request_scope_async(scope, async move {
+        if request
+            .headers()
+            .contains_key(contracts::headers::STACK_MUTATION)
+        {
+            return Ok(crate::bucket::stack::dispatch(
+                request,
+                &state_for_ai,
+                transport_meta,
+                req_id,
+            )
+            .await);
+        }
         if is_auto_index {
             Ok(crate::auto_index::handle_http_request(
                 request,
@@ -411,7 +423,7 @@ fn report_cleanup(result: std::result::Result<S3Result<usize>, tokio::task::Join
     }
 }
 
-fn static_xml_error(
+pub(crate) fn static_xml_error(
     status: http::StatusCode,
     code: &'static str,
     message: Option<&'static str>,

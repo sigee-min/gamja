@@ -174,8 +174,10 @@ fn recover(t: &MicroStoreTableRouter, stopped: Stopped) -> Result<()> {
         );
     }
     let other_region = Scope {
-        principal: &principal,
+        principal: (&principal).into(),
         region: "west",
+        guards: contracts::stack_rpc::mutation::EpochGuards::new(None, None, None, None, u64::MAX)
+            .unwrap(),
     };
     assert!(
         cat.publish_policy(tables.clone(), &other_region, None, &i, &write, &Fixture)
@@ -362,84 +364,162 @@ impl BucketPolicy for HeldPolicy {
     }
 }
 
+// No writer remains in this fixture. Deliver the authoritative decisions
+// (including an abandoned reservation's expiry CAS) before inspecting rows.
+fn settle_aborts(t: &MicroStoreTableRouter, cat: &Catalog) -> Result<()> {
+    let mut recovery = t.clone();
+    recovery.decision_clock = Arc::new(Fixed(u64::MAX));
+    let mut cursor = DecisionCursor::default();
+    loop {
+        recovery.recover_decisions(&mut cursor)?;
+        if cursor == DecisionCursor::default() {
+            break;
+        }
+    }
+    let owner = Buckets::recovery(cat);
+    StackPublicationService::new(Arc::new(t.clone()))
+        .reconcile(&owner, &mut None)
+        .unwrap();
+    assert!(owner.pending(None, 1)?.entries.is_empty());
+    Ok(())
+}
+
 #[test]
 fn policy_close_survives_promotion_and_replans_only_after_ack() -> Result<()> {
     use AttributeValue::B;
     let principal = principal();
     let scope = scope(&principal);
-    with_promotion(
-        |t| {
-            let cat = catalog(t)?;
-            let tables = Arc::new(t.clone());
-            let stale = acquire(t, "old");
-            let id = cat
-                .publish_bucket(tables.clone(), &scope, &stale, &intent(), &Fixture)
-                .unwrap();
-            let (i, write) = request(&id);
-            let table = t
-                .get_table_schema_by_name(&TableName::parse(
-                    &platform_specs::auth_resource_policies_spec().name,
-                )?)?
-                .id;
-            t.transact_write(&TransactWriteReq::untokenized(vec![owner_image(
-                table, None, b"held",
-            )]))?;
-            let publish =
-                |lease| cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy);
-            assert!(release(t, &stale));
-            let lease = acquire(t, "next");
-            assert!(publish(Some(&stale)).is_err());
-            assert!(publish(None).unwrap().is_none());
-            assert_eq!(read_image(t, table)?, B(b"held".to_vec()));
-            let start = std::time::Instant::now();
-            let err = publish(Some(&lease)).unwrap_err();
-            println!("quorum close {:?}", start.elapsed());
-            assert!(
-                err.to_string()
-                    .contains("bucket policy publication pending"),
-                "{err}"
-            );
-            assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
-            assert!(publish(None).unwrap().is_none());
-            assert!(Buckets::recovery(&cat).pending(None, 1)?.entries.is_empty());
-            check(t, false)?;
-            Ok((id, table, lease))
-        },
-        |t, state| {
-            assert!(read_image(t, state.1).is_err());
-            Ok(state)
-        },
-        |t, (id, table, lease)| {
-            let cat = catalog(t)?;
-            let (i, write) = request(&id);
-            let tables = Arc::new(t.clone());
-            let publish =
-                |lease| cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy);
-            assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
-            assert!(
-                publish(Some(&lease))
-                    .unwrap_err()
-                    .to_string()
-                    .contains("bucket policy publication pending")
-            );
-            assert!(publish(None).unwrap().is_none());
-            check(t, false)?;
-            let ack =
-                TransactWriteReq::untokenized(vec![owner_image(table, Some(b"closed"), b"acked")]);
-            t.transact_write(&ack)?;
-            assert!(t.transact_write(&ack).is_err());
-            let start = std::time::Instant::now();
-            assert_eq!(publish(Some(&lease)).unwrap().as_ref(), Some(&id));
-            println!("quorum publish {:?}", start.elapsed());
-            assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
-            check(t, true)?;
-            for l in [None, Some(&lease)] {
-                assert_eq!(publish(l).unwrap().as_ref(), Some(&id));
-            }
-            assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
-            check(t, true)
-        },
-    )
+    // Each revocation ordering gets a fresh four-shard journal, including
+    // the aborted votes before promotion and after acknowledgement.
+    for revoked in stale_scopes(&principal) {
+        with_promotion(
+            |t| {
+                let cat = catalog(t)?;
+                let tables = Arc::new(t.clone());
+                let stale = acquire(t, "old");
+                {
+                    assert!(
+                        cat.publish_bucket(tables.clone(), &revoked, &stale, &intent(), &Fixture)
+                            .is_err()
+                    );
+                    settle_aborts(t, &cat)?;
+                    assert!(visible_owner(t)?.is_none());
+                    assert!(
+                        StackPublicationService::new(tables.clone())
+                            .lookup(&scope, &intent())
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                let id = cat
+                    .publish_bucket(tables.clone(), &scope, &stale, &intent(), &Fixture)
+                    .unwrap();
+                let (i, write) = request(&id);
+                let table = t
+                    .get_table_schema_by_name(&TableName::parse(
+                        &platform_specs::auth_resource_policies_spec().name,
+                    )?)?
+                    .id;
+                t.transact_write(&TransactWriteReq::untokenized(vec![owner_image(
+                    table, None, b"held",
+                )]))?;
+                let publish = |lease| {
+                    cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy)
+                };
+                assert!(release(t, &stale));
+                let lease = acquire(t, "next");
+                assert!(publish(Some(&stale)).is_err());
+                assert!(publish(None).unwrap().is_none());
+                assert_eq!(read_image(t, table)?, B(b"held".to_vec()));
+                {
+                    assert!(
+                        cat.publish_policy(
+                            tables.clone(),
+                            &revoked,
+                            Some(&lease),
+                            &i,
+                            &write,
+                            &HeldPolicy
+                        )
+                        .is_err()
+                    );
+                    settle_aborts(t, &cat)?;
+                    assert_eq!(read_image(t, table)?, B(b"held".to_vec()));
+                    assert!(publish(None).unwrap().is_none());
+                    check(t, false)?;
+                }
+                let start = std::time::Instant::now();
+                let err = publish(Some(&lease)).unwrap_err();
+                println!("quorum close {:?}", start.elapsed());
+                assert!(
+                    err.to_string()
+                        .contains("bucket policy publication pending"),
+                    "{err}"
+                );
+                assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
+                assert!(publish(None).unwrap().is_none());
+                assert!(Buckets::recovery(&cat).pending(None, 1)?.entries.is_empty());
+                check(t, false)?;
+                Ok((id, table, lease))
+            },
+            |t, state| {
+                assert!(read_image(t, state.1).is_err());
+                Ok(state)
+            },
+            |t, (id, table, lease)| {
+                let cat = catalog(t)?;
+                let (i, write) = request(&id);
+                let tables = Arc::new(t.clone());
+                let publish = |lease| {
+                    cat.publish_policy(tables.clone(), &scope, lease, &i, &write, &HeldPolicy)
+                };
+                assert_eq!(read_image(t, table)?, B(b"closed".to_vec()));
+                assert!(
+                    publish(Some(&lease))
+                        .unwrap_err()
+                        .to_string()
+                        .contains("bucket policy publication pending")
+                );
+                assert!(publish(None).unwrap().is_none());
+                check(t, false)?;
+                let ack = TransactWriteReq::untokenized(vec![owner_image(
+                    table,
+                    Some(b"closed"),
+                    b"acked",
+                )]);
+                t.transact_write(&ack)?;
+                assert!(t.transact_write(&ack).is_err());
+                {
+                    assert!(
+                        cat.publish_policy(
+                            tables.clone(),
+                            &revoked,
+                            Some(&lease),
+                            &i,
+                            &write,
+                            &HeldPolicy
+                        )
+                        .is_err()
+                    );
+                    settle_aborts(t, &cat)?;
+                    assert_eq!(read_image(t, table)?, B(b"acked".to_vec()));
+                    assert!(publish(None).unwrap().is_none());
+                    check(t, false)?;
+                }
+                let start = std::time::Instant::now();
+                assert_eq!(publish(Some(&lease)).unwrap().as_ref(), Some(&id));
+                println!("quorum publish {:?}", start.elapsed());
+                assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
+                check(t, true)?;
+                for l in [None, Some(&lease)] {
+                    assert_eq!(publish(l).unwrap().as_ref(), Some(&id));
+                }
+                assert_eq!(read_image(t, table)?, B(b"published".to_vec()));
+                check(t, true)
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[test]
@@ -473,4 +553,119 @@ fn close_requires_exact_owner_key_instance_and_revision() -> Result<()> {
     c.revision += 1;
     assert!(close.into_action(&c).is_err());
     Ok(())
+}
+
+// Cross the same narrow wire as the gateway. The agent only knows the CAS
+// preimages and opaque document bytes, never the auth store's document codec.
+#[test]
+fn forwarded_policy_receipt_survives_lost_reply_and_promotion() -> Result<()> {
+    use AttributeValue::{B, N, S};
+    use contracts::stack_rpc::bucket::Projection;
+    use wire::{Effect, Kind as Resource, ServiceReply};
+    let policy = |lease: &Lease, id: &str| {
+        let mut e = evaluation(lease, Resource::BucketPolicy);
+        e.context.operation_id = "12".repeat(32);
+        e.context.dependencies.insert("bucket".into(), id.into());
+        e.context.payload = ChunkId::from_bytes(b"grant").0;
+        e
+    };
+    with_promotion(
+        |t| {
+            let lease = acquire(t, "first");
+            let table = t
+                .get_table_schema_by_name(&TableName::parse(
+                    &platform_specs::auth_resource_policies_spec().name,
+                )?)?
+                .id;
+            let create = || evaluation(&lease, Resource::Bucket);
+            let ServiceReply::Candidate(bucket) = forward(t, create(), Effect::InspectBucket)?
+            else {
+                panic!("missing bucket plan")
+            };
+            let token = contracts::containers::bucket_creation_token("orders", 1, 1);
+            let image = Projection::activation(
+                &bucket,
+                token,
+                owner_image(table, None, b"active"),
+                &create().guards,
+            )?;
+            let ServiceReply::Published(id) =
+                forward(t, create(), Effect::Bucket(Box::new(image)))?
+            else {
+                panic!("unpublished bucket")
+            };
+            let request = || policy(&lease, &id);
+            let ServiceReply::Candidate(parent) = forward(t, request(), Effect::InspectBucket)?
+            else {
+                panic!("missing parent")
+            };
+            assert_eq!(parent.bucket_instance_id(), id);
+            let put = |pk: &str, sk: &str, value: &[u8]| {
+                let TransactWriteAction::Put {
+                    mut item,
+                    condition,
+                    ..
+                } = owner_image(table, None, value)
+                else {
+                    unreachable!()
+                };
+                item.extend([
+                    ("pk".into(), S(pk.into())),
+                    ("sk".into(), S(sk.into())),
+                    (
+                        "full_key".into(),
+                        S(format!(
+                            "authz-resource/v1/{}{sk}",
+                            if pk == "s3" { "s3/" } else { "" }
+                        )),
+                    ),
+                    ("epoch_bucket".into(), S("all".into())),
+                    ("epoch".into(), N("1".into())),
+                ]);
+                TransactWriteAction::Put {
+                    table_id: table,
+                    item,
+                    condition,
+                }
+            };
+            let plan = PolicyPlan::Publish(vec![
+                owner_image(table, Some(b"active"), b"bound"),
+                put("s3", "orders", b"grant"),
+                put("meta", "epoch", &1u64.to_be_bytes()),
+            ]);
+            let image = Projection::policy(&parent, plan, &request().guards)?;
+            assert!(
+                matches!(forward(t,request(),Effect::Bucket(Box::new(image)))?,ServiceReply::Published(actual) if actual==id)
+            );
+            Ok((lease, id, table))
+        },
+        |t, state| {
+            assert!(recover_create(t, policy(&state.0, &state.1)).is_err());
+            Ok(state)
+        },
+        |t, (old, id, table)| {
+            assert!(release(t, &old));
+            let lease = acquire(t, "takeover");
+            let read = || {
+                let mut e = policy(&lease, &id);
+                e.guards = wire::EpochGuards::new(None, Some(1), None, None, u64::MAX)?;
+                Ok::<_, Error>(e)
+            };
+            assert!(recover_create(t, policy(&old, &id)).is_err());
+            assert!(
+                matches!(recover_create(t,read()?)?,ServiceReply::Recovered{incarnation,revision:1,binding:wire::LiveBinding::Bucket{generation:1}} if incarnation==id)
+            );
+            assert!(
+                matches!(forward(t,read()?,Effect::InspectBucket)?,ServiceReply::Published(found) if found==id)
+            );
+            let mut other = read()?;
+            other
+                .context
+                .dependencies
+                .insert("bucket".into(), "999:1".into());
+            assert!(recover_create(t, other).is_err());
+            assert_eq!(read_image(t, table)?, B(b"bound".to_vec()));
+            Ok(())
+        },
+    )
 }

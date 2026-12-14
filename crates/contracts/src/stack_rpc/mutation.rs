@@ -1,0 +1,370 @@
+//! Public service requests carry intent only. A lease authenticates an attempt,
+//! never the identity of a create. No policy conditions travel in this header.
+use super::{Lease, StackTarget};
+use crate::{
+    iam_actions::{dynamodb, s3, sqs},
+    public_api::ServiceId,
+    validation::validate_segment_id,
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use model::{ChunkId, Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Kind {
+    Bucket,
+    BucketPolicy,
+    Table,
+    Queue,
+}
+
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    Create,
+    Update(String),
+    Delete(String),
+    Recover,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct MutationContext {
+    pub target: StackTarget,
+    pub lease: Lease,
+    pub kind: Kind,
+    pub logical: String,
+    pub name: String,
+    pub action: Action,
+    pub expected_revision: Option<u64>,
+    pub operation_id: String,
+    pub dependencies: BTreeMap<String, String>,
+    /// During recovery this is the original create payload digest.
+    pub payload: [u8; 32],
+}
+
+impl MutationContext {
+    pub fn service(&self) -> ServiceId {
+        match self.kind {
+            Kind::Bucket | Kind::BucketPolicy => ServiceId::S3,
+            Kind::Table => ServiceId::DynamoDb,
+            Kind::Queue => ServiceId::Sqs,
+        }
+    }
+
+    pub fn permission(&self) -> Result<&'static str> {
+        use Action::*;
+        Ok(match (self.kind, &self.action) {
+            (Kind::Bucket, Create) => s3::CREATE_BUCKET,
+            (Kind::Bucket, Delete(_)) => s3::DELETE_BUCKET,
+            (Kind::Bucket, Recover) => s3::GET_BUCKET_LOCATION,
+            (Kind::Bucket, Update(_)) => return Err(Error::FeatureNotActive),
+            (Kind::BucketPolicy, Create | Update(_)) => s3::PUT_BUCKET_POLICY,
+            (Kind::BucketPolicy, Delete(_)) => s3::DELETE_BUCKET_POLICY,
+            (Kind::BucketPolicy, Recover) => s3::GET_BUCKET_POLICY,
+            (Kind::Table, Create) => dynamodb::CREATE_TABLE,
+            (Kind::Table, Update(_)) => dynamodb::UPDATE_TABLE,
+            (Kind::Table, Delete(_)) => dynamodb::DELETE_TABLE,
+            (Kind::Table, Recover) => dynamodb::DESCRIBE_TABLE,
+            (Kind::Queue, Create) => sqs::CREATE_QUEUE,
+            (Kind::Queue, Update(_)) => sqs::SET_QUEUE_ATTRIBUTES,
+            (Kind::Queue, Delete(_)) => sqs::DELETE_QUEUE,
+            (Kind::Queue, Recover) => sqs::GET_QUEUE_ATTRIBUTES,
+        })
+    }
+
+    pub fn validate_shape(&self) -> Result<()> {
+        self.permission()?;
+        self.target.validate_target()?;
+        for part in [&self.target.account, &self.logical, &self.name] {
+            validate_segment_id(part)?;
+        }
+        model::hex::decode_array_lower::<32>(&self.operation_id, "invalid operation id")?;
+        let needs_revision = self.kind != Kind::Bucket
+            && matches!(self.action, Action::Update(_) | Action::Delete(_));
+        if needs_revision != self.expected_revision.is_some()
+            || (self.kind != Kind::Table && self.expected_revision == Some(0))
+            || self.lease.token.trim().is_empty()
+            || self.lease.holder.trim().is_empty()
+            || self.lease.expires_at_ms == 0
+            || self
+                .dependencies
+                .iter()
+                .any(|(k, v)| k.trim().is_empty() || v.trim().is_empty())
+            || matches!(&self.action, Action::Update(id) | Action::Delete(id) if id.trim().is_empty())
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, body: &[u8]) -> Result<String> {
+        self.validate_shape()?;
+        if self.action != Action::Recover && self.payload != ChunkId::from_bytes(body).0 {
+            return Err(Error::Unauthorized);
+        }
+        Ok(URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).map_err(Error::backend)?))
+    }
+
+    pub fn decode(raw: &str, body: &[u8]) -> Result<Self> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw)
+            .map_err(|_| Error::Unauthorized)?;
+        let context: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
+        // Reject ignored nested fields and duplicate dependency bindings.
+        if context.encode(body)? != raw {
+            return Err(Error::Unauthorized);
+        }
+        Ok(context)
+    }
+
+    /// Stable across reauthorization, lease changes, and read-only recovery.
+    pub fn intent_digest(&self) -> Result<[u8; 32]> {
+        let action = if self.action == Action::Recover {
+            &Action::Create
+        } else {
+            &self.action
+        };
+        let bytes = serde_json::to_vec(&(
+            &self.target,
+            self.kind,
+            &self.logical,
+            &self.name,
+            action,
+            self.expected_revision,
+            &self.dependencies,
+            self.payload,
+        ))
+        .map_err(Error::backend)?;
+        Ok(ChunkId::from_bytes(&bytes).0)
+    }
+}
+
+use crate::{
+    shield::{SHIELD_QUARANTINE_REVISION_ATTR, quarantine_revision_key},
+    table::{
+        AttributeValue, ConditionExpr, EnsurePlatformTableSpec, KeyScalar, TableId, TableKey,
+        TransactWriteAction as Write,
+        platform_specs::{
+            auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec,
+            shield_quarantine_spec,
+        },
+    },
+};
+
+/// Captured before credential resolution. Never part of stable intent or decoded
+/// from a public request. The storage owner resolves every physical table.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EpochGuards {
+    policy: Option<u64>,
+    resource: Option<u64>,
+    credentials: Option<u64>,
+    quarantine: Option<u64>,
+    deadline: u64,
+}
+
+impl EpochGuards {
+    pub(super) fn resource_revision(&self) -> Option<[u8; 32]> {
+        self.resource
+            .map(|n| ChunkId::from_bytes(&n.to_be_bytes()).0)
+    }
+
+    pub fn resource_advance(&self) -> Result<(u64, u64)> {
+        let revision = self
+            .resource
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(Error::Unauthorized)?;
+        Ok((
+            revision,
+            self.policy.unwrap_or_default().saturating_add(revision),
+        ))
+    }
+
+    pub fn new(
+        policy: Option<u64>,
+        resource: Option<u64>,
+        credentials: Option<u64>,
+        quarantine: Option<u64>,
+        deadline: u64,
+    ) -> Result<Self> {
+        if [policy, resource, credentials, quarantine].contains(&Some(u64::MAX)) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Self {
+            policy,
+            resource,
+            credentials,
+            quarantine,
+            deadline,
+        })
+    }
+
+    /// Return the original plan with exactly one predicate per key. Never
+    /// replace a participant condition or send a second action on its epoch.
+    pub fn guard(
+        &self,
+        mut plan: Vec<Write>,
+        lease_deadline: u64,
+        mut resolve: impl FnMut(EnsurePlatformTableSpec) -> Result<TableId>,
+    ) -> Result<(Vec<Write>, u64)> {
+        for (spec, sort, value) in [
+            (auth_policies_spec(), "epoch", self.policy),
+            (auth_resource_policies_spec(), "epoch", self.resource),
+            (auth_sessions_spec(), "revocation_epoch", self.credentials),
+        ] {
+            let table_id = resolve(spec)?;
+            let key = TableKey {
+                pk: KeyScalar::String("meta".into()),
+                sk: Some(KeyScalar::String(sort.into())),
+            };
+            let condition = match value {
+                Some(n) => crate::containers::ownership::revision_condition(ChunkId::from_bytes(
+                    &n.to_be_bytes(),
+                )),
+                None => ConditionExpr {
+                    expression: "attribute_not_exists(pk)".into(),
+                    expr_attr_names: Default::default(),
+                    expr_attr_values: Default::default(),
+                },
+            };
+            let mut covered = false;
+            for action in plan.iter().filter(|op| op.table_id() == table_id) {
+                match action {
+                    Write::Put {
+                        item,
+                        condition: existing,
+                        ..
+                    } if item.get("pk") == Some(&key.pk.to_attribute_value())
+                        && item.get("sk")
+                            == key.sk.as_ref().map(KeyScalar::to_attribute_value).as_ref() =>
+                    {
+                        if covered || existing.as_ref() != Some(&condition) {
+                            return Err(Error::Unauthorized);
+                        }
+                        covered = true;
+                    }
+                    Write::ConditionCheck { key: other, .. }
+                    | Write::Delete { key: other, .. }
+                    | Write::Update { key: other, .. }
+                        if other == &key =>
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    _ => {}
+                }
+            }
+            if !covered {
+                plan.push(Write::ConditionCheck {
+                    table_id,
+                    key,
+                    condition,
+                });
+            }
+        }
+        let table_id = resolve(shield_quarantine_spec())?;
+        if plan.iter().any(|op| op.table_id() == table_id) {
+            return Err(Error::Unauthorized);
+        }
+        let condition = match self.quarantine {
+            None => ConditionExpr {
+                expression: "attribute_not_exists(#scope)".into(),
+                expr_attr_names: [("#scope".into(), "scope".into())].into(),
+                expr_attr_values: Default::default(),
+            },
+            Some(n) => ConditionExpr {
+                expression: "#revision = :revision".into(),
+                expr_attr_names: [("#revision".into(), SHIELD_QUARANTINE_REVISION_ATTR.into())]
+                    .into(),
+                expr_attr_values: [(":revision".into(), AttributeValue::N(n.to_string()))].into(),
+            },
+        };
+        plan.push(Write::ConditionCheck {
+            table_id,
+            key: quarantine_revision_key(),
+            condition,
+        });
+        Ok((plan, lease_deadline.min(self.deadline)))
+    }
+}
+
+// Private service RPC envelope. The mTLS route determines which service can
+// forward an evaluation. No IAM principal or arbitrary write is decoded.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Evaluated {
+    pub account: String,
+    pub arn: String,
+    pub userid: String,
+    pub region: String,
+    pub context: MutationContext,
+    pub guards: EpochGuards,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Effect {
+    InspectBucket,
+    Bucket(Box<super::bucket::Projection>),
+    CreateQueue {
+        attributes: BTreeMap<String, String>,
+        tags: BTreeMap<String, String>,
+    },
+    SetQueueAttributes(BTreeMap<String, String>),
+    CreateTable {
+        spec: Box<crate::table::TableSpec>,
+        partitions: usize,
+    },
+    Stream(crate::table::TableSchemaUpdate),
+    Delete,
+    Recover,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceCall {
+    pub evaluation: Evaluated,
+    pub effect: Effect,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum ServiceReply {
+    Candidate(crate::containers::Container),
+    Missing,
+    Published(String),
+    Recovered {
+        incarnation: String,
+        revision: u64,
+        binding: LiveBinding,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum LiveBinding {
+    Bucket { generation: u64 },
+    Queue { url: String, arn: String },
+    Table(Box<crate::table::TableSchema>),
+}
+
+pub trait ServiceOwner: Send + Sync {
+    fn execute(&self, request: ServiceCall) -> Result<ServiceReply>;
+}
+
+impl EpochGuards {
+    pub fn check_deadline(&self) -> Result<()> {
+        if model::time::now_ms() >= self.deadline
+            || [
+                self.policy,
+                self.resource,
+                self.credentials,
+                self.quarantine,
+            ]
+            .contains(&Some(u64::MAX))
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+}

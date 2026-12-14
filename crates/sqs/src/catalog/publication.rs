@@ -97,6 +97,9 @@ impl SqsEngine {
                 if row.revision != *revision || row.queue_arn != arn || row.pk != pk {
                     return Err(SqsError::non_existent_queue());
                 }
+                if row.policy.is_some() {
+                    return Err(SqsError::access_denied("queue policy cannot be fenced"));
+                }
                 let guard = row.advance(self.clock.now_secs())?;
                 if let QueueChange::Attributes { attributes, .. } = change {
                     authorize(SqsRpcRequest::SetQueueAttributes(SetQueueAttributesReq {
@@ -111,6 +114,9 @@ impl SqsEngine {
                 (row, guard)
             }
         };
+        if row.policy.is_some() {
+            return Err(SqsError::access_denied("queue policy cannot be fenced"));
+        }
         let action = TransactWriteAction::Put {
             table_id: self.catalog.ensure_tables()?.queues_id,
             item: row.to_item(),

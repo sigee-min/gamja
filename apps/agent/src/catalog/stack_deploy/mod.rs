@@ -2,7 +2,7 @@
 mod db;
 mod journal;
 mod publication;
-pub use publication::Publications;
+pub use publication::{Owners, Publications};
 mod spec;
 #[cfg(test)]
 mod tests;
@@ -195,19 +195,6 @@ fn manager_valid(m: &str) -> bool {
             .is_some_and(|s| s.split('/').count() == 3 && s.split('/').all(|p| segment(p).is_ok()))
 }
 
-fn validate_target(target: &StackTarget) -> Result<()> {
-    segment(&target.stack)?;
-    if target.target != "main" {
-        segment(
-            target
-                .target
-                .strip_prefix("branch/")
-                .ok_or_else(|| storage("invalid target"))?,
-        )?;
-    }
-    Ok(())
-}
-
 impl Db<'_> {
     fn execute(
         &self,
@@ -229,7 +216,7 @@ impl Db<'_> {
                 .collect::<Result<_>>()?;
             return Ok(Response::Page { items, next });
         }
-        validate_target(self.t)?;
+        self.t.validate_target().map_err(storage)?;
         let initial = self.header()?;
         let previous = initial.as_ref().map(|h| h.etag.clone());
         let mut h = initial.unwrap_or_default();

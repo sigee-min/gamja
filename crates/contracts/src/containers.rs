@@ -235,6 +235,45 @@ pub mod ownership {
         pub read: Arc<OwnerRead>,
     }
 
+    // Auth table resolution normally allows provisioning or migration. A stack
+    // policy plan may only inspect the existing tables, even on its first read.
+    pub struct ExistingPolicyTables(pub Arc<dyn crate::table::PartitionDirectoryPort>);
+
+    impl crate::table::PlatformTableEnsurePort for ExistingPolicyTables {
+        fn ensure_platform_tables(
+            &self,
+            req: &crate::table::EnsurePlatformTablesRequest,
+        ) -> Result<crate::table::EnsurePlatformTablesReply> {
+            use crate::table::{
+                EnsurePlatformTablesReply, EnsuredPlatformTable, TableName,
+                platform_specs::{auth_policies_spec, auth_resource_policies_spec},
+            };
+            use model::Error;
+            let changed = || Error::Conflict("bucket publication preimage changed".into());
+            req.validate()?;
+            let [spec] = req.tables.as_slice() else {
+                return Err(changed());
+            };
+            if spec != &auth_resource_policies_spec() && spec != &auth_policies_spec() {
+                return Err(Error::Unauthorized);
+            }
+            let schema = self
+                .0
+                .get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
+            if !spec.matches_existing(&schema) {
+                return Err(changed());
+            }
+            Ok(EnsurePlatformTablesReply {
+                tables: vec![EnsuredPlatformTable {
+                    table_id: schema.id,
+                    name: schema.name,
+                    service: spec.service,
+                    created: false,
+                }],
+            })
+        }
+    }
+
     /// Internal planning only. The caller co-commits the returned conditional
     /// action with the deployment receipt. No action is accepted over RPC.
     pub trait BucketOwnership: Send + Sync {

@@ -1,4 +1,6 @@
 //! GJRPC contracts. Generic payloads keep the engine above contracts.
+pub mod bucket;
+pub mod mutation;
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
 use model::binary::Magic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -18,6 +20,19 @@ pub struct StackTarget {
 }
 
 impl StackTarget {
+    pub fn validate_target(&self) -> model::Result<()> {
+        use crate::validation::validate_segment_id;
+        validate_segment_id(&self.stack)?;
+        if self.target != "main" {
+            validate_segment_id(
+                self.target
+                    .strip_prefix("branch/")
+                    .ok_or_else(|| model::Error::InvalidArgument("invalid target".into()))?,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn new(
         account: impl Into<String>,
         stack: impl Into<String>,

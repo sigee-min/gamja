@@ -37,7 +37,7 @@ use model::{
 use s3s::S3Result;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
-pub(crate) use http::ClientTransportMeta;
+pub(crate) use http::{ClientTransportMeta, static_xml_error};
 pub(crate) use middleware::{
     bind_request_identity, capture_request_principal, capture_request_scope,
     with_request_principal_sync,

@@ -1,6 +1,7 @@
 //! Single 4-stage `Authorizer` pipeline (`Credential` -> `Quarantine` -> `Staleness` -> `Policy`).
 
 mod effective;
+mod evidence;
 mod trace_filter;
 
 use super::{
@@ -195,7 +196,17 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<(Decision, S3EventOwner)> {
         let snapshot = self.eval_snapshot(freshness)?;
-        match self.prepare_stage4(principal, req, freshness, &snapshot)? {
+        self.authorize_at(principal, req, freshness, &snapshot)
+    }
+
+    fn authorize_at(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+        snapshot: &EvalSnapshot,
+    ) -> Result<(Decision, S3EventOwner)> {
+        match self.prepare_stage4(principal, req, freshness, snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let kind = reason.kind;
                 let build_trace = || {

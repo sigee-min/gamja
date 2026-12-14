@@ -743,3 +743,30 @@ pub async fn http_post_json(
         .unwrap();
     (st, serde_json::from_str(bp).unwrap_or(Value::Null))
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stack_create_and_stream_reauthorize_at_each_attempt() -> ModelResult<()> {
+    use contracts::stack_rpc::mutation::Action;
+    gateway_kit::http::test_support::stack::exercise_json_gateway(pki::PeerRole::GatewayTable, [
+    (Action::Create,"DynamoDB_20120810.CreateTable",br#"{"TableName":"orders","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"BillingMode":"PAY_PER_REQUEST"}"#),
+    (Action::Update("orders-1".into()),"DynamoDB_20120810.UpdateTable",br#"{"TableName":"orders","StreamSpecification":{"StreamEnabled":true,"StreamViewType":"NEW_IMAGE"}}"#),
+    ],|authority,pool| {
+    let backend=MapCluster::<StubPort>::empty();
+    let verifier=Arc::new(SigV4Verifier::new("us-east-1",300,Some(authority)).unwrap().with_stack_pool(pool));
+    let adm = Arc::new(TableAdmissionController::new(4 << 20, 0, 0, 5).unwrap());
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
+    let app = GatewayApp::new(
+        backend.clone(),
+        backend.clone(),
+        backend,
+        adm,
+        plane,
+        verifier,
+        GatewayLimits::new(4 << 20, Duration::from_secs(10)),
+    );
+    move |request|app.clone().handle_http_body(request)
+    }).await
+}

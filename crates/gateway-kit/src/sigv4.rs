@@ -2,6 +2,7 @@
 //! quarantine SSOT (`gw-table`, `gw-sqs`, `gw-rdb` `:8086`, `gw-s3`).
 
 mod helpers;
+mod stack;
 pub use helpers::{eval_authorizer_in_place, is_session_quarantined, verify_session_token};
 
 use crate::security::SecuritySyncTracker;
@@ -14,9 +15,8 @@ use auth::{
 };
 use contracts::authz::{ContextNeeds, Principal};
 use helpers::{check_session_quarantine, map_session_err, run_authorizer_blocking};
-use http::HeaderMap;
 use model::time::now_ms;
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 
 /// Typed failure returned by [`GatewaySigV4Authorizer`] so each protocol gateway maps exact
 /// AWS wire errors (`DynamoError`, `SqsError`, `DataApiError`, `S3Error`) without duplicating
@@ -113,6 +113,7 @@ pub enum QuarantineMode {
 /// Single canonical SigV4 + IAM Authorizer verifier shared across gateways.
 #[derive(Clone)]
 pub struct GatewaySigV4Authorizer {
+    pub stack_pool: Option<transport::AgentPool>,
     region: String,
     allowed_services: &'static [&'static str],
     max_clock_skew_secs: u64,
@@ -133,6 +134,7 @@ impl GatewaySigV4Authorizer {
             max_clock_skew_secs,
             authority,
             sync_tracker: None,
+            stack_pool: None,
         }
     }
 
@@ -151,9 +153,9 @@ impl GatewaySigV4Authorizer {
     #[cfg(feature = "http-mtls")]
     pub fn resolve_edge_transport(
         &self,
-        peer: Option<IpAddr>,
+        peer: Option<std::net::IpAddr>,
         principal: Option<&pki::PeerPrincipal>,
-        headers: &HeaderMap,
+        headers: &http::HeaderMap,
     ) -> FrontDoorTransport {
         crate::http::forwarded::resolve_edge_transport(peer, principal, headers)
     }

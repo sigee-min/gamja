@@ -100,7 +100,7 @@ impl Catalog {
 
     // Optimistic planning only. The prepare batch compares the epoch and
     // advances the allocator together with the name and work index.
-    fn candidate(&self, intent: &Intent) -> Result<(u64, Container)> {
+    pub(super) fn candidate(&self, intent: &Intent) -> Result<(u64, Container)> {
         let _guard = self.mutation.lock();
         self.refresh_from_store_locked()?;
         let mut control: ControlRecord =
@@ -160,7 +160,7 @@ impl Catalog {
         {
             return Err(StateError::Storage("invalid bucket operation".into()));
         }
-        if let Some(id) = svc.replay(scope, lease, intent)? {
+        if let Some(id) = svc.replay(scope, lease, intent)?.map(|r| r.incarnation) {
             let owner = Buckets::recovery(self);
             if let Some(p) = owner
                 .load(intent.name.as_str())

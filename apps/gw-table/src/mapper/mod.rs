@@ -286,6 +286,16 @@ pub(super) fn handle_update_table(
     body: &Value,
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
+    let (name, update) = decode_update_table(body)?;
+    let reply = control.update_table_schema(name, &update)?;
+    Ok(
+        serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region()) }),
+    )
+}
+
+pub(crate) fn decode_update_table(
+    body: &Value,
+) -> Result<(&str, contracts::table::TableSchemaUpdate), DynamoError> {
     let name = require_table_name(body)?;
     let obj = body
         .as_object()
@@ -307,13 +317,10 @@ pub(super) fn handle_update_table(
         model::time::now_ms(),
     )
     .map_err(DynamoErrorMapper::from_model_error)?;
-    let reply = control.update_table_schema(
+    Ok((
         name,
-        &contracts::table::TableSchemaUpdate::SetStreamSpecification(stream),
-    )?;
-    Ok(
-        serde_json::json!({ "TableDescription": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region()) }),
-    )
+        contracts::table::TableSchemaUpdate::SetStreamSpecification(stream),
+    ))
 }
 
 pub(super) fn handle_describe_table(

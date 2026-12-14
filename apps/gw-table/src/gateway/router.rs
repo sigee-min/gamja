@@ -251,6 +251,53 @@ impl GatewayApp {
             request_id: Some(request_id),
             freshness,
         };
+        if request
+            .headers
+            .contains_key(contracts::headers::STACK_MUTATION)
+        {
+            let _permit = match preauth.handoff(plane_class) {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, req_id),
+            };
+            let result = async {
+                use contracts::stack_rpc::mutation::Effect;
+                let name = crate::mapper::require_table_name(&json_body)?;
+                if contracts::table::is_platform_table_name(name) {
+                    return Err(DynamoError::access_denied("platform-managed table"));
+                }
+                let effect = match auth_meta.op {
+                    TargetOp::CreateTable => {
+                        let (spec, partitions) =
+                            crate::dynamo::decode_create_table(&json_body, self.clock.now_ms())?;
+                        Effect::CreateTable {
+                            spec: Box::new(spec),
+                            partitions,
+                        }
+                    }
+                    TargetOp::UpdateTable => {
+                        Effect::Stream(crate::mapper::decode_update_table(&json_body)?.1)
+                    }
+                    TargetOp::DeleteTable => Effect::Delete,
+                    TargetOp::DescribeTable => Effect::Recover,
+                    _ => return Err(DynamoError::access_denied("unsupported stack operation")),
+                };
+                let arn = self.verifier.resource_arn(Some(name));
+                let mut check = auth::authz::AuthzRequest::new(auth_meta.iam_action, &arn);
+                check.request_id = Some(request_id);
+                check.source_ip = transport.source_ip;
+                check.secure_transport = transport.secure_transport;
+                self.verifier
+                    .inner
+                    .publish_stack(request, check, effect)
+                    .await
+                    .map_err(DynamoErrorMapper::from_model_error)
+            }
+            .await;
+            return match result {
+                Ok(reply) => Response::new(Full::new(Bytes::from(reply))),
+                Err(err) => DynamoErrorMapper::to_http_response(&err, req_id),
+            };
+        }
         let stream_caller_ns = if is_stream_op(auth_meta.op) {
             match authorize_stream_op(
                 &self.verifier,

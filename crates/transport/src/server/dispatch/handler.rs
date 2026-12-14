@@ -99,6 +99,15 @@ async fn dispatch_extension_route(
             Err(error) => return reply_error(error),
         };
     let (peer, fingerprint) = extract_peer_identity(peer);
+    if path.starts_with("/v1/sqs/")
+        && payload.starts_with(model::binary::Magic::StackRegistryRpcWire.as_bytes())
+    {
+        let services = state.services.clone();
+        return work::run_message(prepared, move || {
+            services.publication(peer.map(|p| p.role), &path, &payload)
+        })
+        .await;
+    }
     let trace = prepared.trace().cloned();
     prepared.observe_worker_start();
     let ctx = ExtensionContext {

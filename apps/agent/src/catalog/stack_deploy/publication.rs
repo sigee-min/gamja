@@ -1,9 +1,11 @@
 //! Owner-only publication. The receipt is an ordinary prepared table action,
 //! never a vote. Only the guarded DecisionStore CAS can make it visible.
 mod queue;
+mod service;
+pub use service::Owners;
 mod tables;
 use super::*;
-use crate::runtime::microstore_routing::MicroStoreTx2pcResolver;
+use crate::runtime::microstore_routing::{MicroStoreTx2pcResolver, PlatformTx};
 use contracts::table::{
     AttributeValue, GetItemReq, TableName, TransactWriteAction as Action,
     decision::{
@@ -23,12 +25,13 @@ use transport::table_2pc::Table2pcCoordinator;
 pub struct Publications(Service);
 
 #[derive(Serialize, Deserialize)]
-struct Receipt {
+pub(in crate::catalog) struct Receipt {
     deployment: String,
     decision: DecisionId,
     binding: Digest,
+    policy_revision: Option<u64>,
     intent: Digest,
-    incarnation: PhysicalId,
+    pub(in crate::catalog) incarnation: PhysicalId,
     // Reclaim the full descriptor once the journal and participants let go.
     // The bounded identity and result remain a permanent replay fence.
     descriptor: Option<Descriptor>,
@@ -50,7 +53,7 @@ impl Publications {
     fn db<'a>(&'a self, scope: &Scope<'_>, intent: &'a Intent) -> Result<Db<'a>> {
         intent.validate(scope).map_err(storage)?;
         segment(&intent.target.account)?;
-        validate_target(&intent.target)?;
+        intent.target.validate_target().map_err(storage)?;
         // Neither lookup nor recovery may provision a replacement table.
         let name = TableName::parse(STACK_REGISTRY_TABLE).map_err(storage)?;
         let schema = self
@@ -70,6 +73,12 @@ impl Publications {
 
     fn settled(&self, db: &Db<'_>, key: &str) -> Result<Option<Vec<u8>>> {
         let table = self.0.router.engine_for_table(db.id).map_err(storage)?;
+        // A settled local snapshot alone cannot prove absence on a demoted replica.
+        let runtime = table.pool_runtime();
+        runtime.read_fence().map_err(storage)?;
+        if runtime.is_follower() {
+            return Err(storage("registry replica is not primary"));
+        }
         let item = table
             .engine()
             .get_settled_item(&GetItemReq {
@@ -134,7 +143,7 @@ impl Publications {
         scope: &Scope<'_>,
         lease: &Lease,
         intent: &Intent,
-    ) -> Result<Option<PhysicalId>> {
+    ) -> Result<Option<Receipt>> {
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
         h.check(lease, SystemClock.now_ms())?;
@@ -144,7 +153,30 @@ impl Publications {
         if current.etag != h.etag {
             return Err(storage("deployment changed during replay"));
         }
-        Ok(receipt.map(|r| r.incarnation))
+        Ok(receipt)
+    }
+
+    // Resolve against the existing catalog only. Publication must never
+    // provision a table to manufacture a matching absent preimage.
+    fn guarded(
+        &self,
+        scope: &Scope<'_>,
+        actions: Vec<Action>,
+        deadline: u64,
+    ) -> Result<(Vec<Action>, u64)> {
+        scope
+            .guards
+            .guard(actions, deadline, |spec| {
+                let schema = self
+                    .0
+                    .router
+                    .get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
+                if !spec.matches_existing(&schema) {
+                    return Err(model::Error::Unauthorized);
+                }
+                Ok(schema.id)
+            })
+            .map_err(storage)
     }
 
     /// The owner close is the only mutation. The deployment header participates
@@ -179,17 +211,23 @@ impl Publications {
             .as_ref()
             .ok_or_else(|| storage("missing lease"))?
             .expires_at_ms;
-        let mut req = TransactWriteReq::untokenized(vec![
-            Action::ConditionCheck {
-                table_id: db.id,
-                key: db.key(&db.dep()),
-                condition: db::condition("row_etag", Some(AttributeValue::S(h.etag))),
-            },
-            close.into_action(bucket).map_err(storage)?,
-        ]);
+        let (actions, deadline) = self.guarded(
+            scope,
+            vec![
+                Action::ConditionCheck {
+                    table_id: db.id,
+                    key: db.key(&db.dep()),
+                    condition: db::condition("row_etag", Some(AttributeValue::S(h.etag))),
+                },
+                close.into_action(bucket).map_err(storage)?,
+            ],
+            deadline,
+        )?;
+        let mut req = TransactWriteReq::untokenized(actions);
         req.client_request_token = Some(token()?);
-        db.table
-            .transact_write_before(&req, deadline)
+        // The close is itself a single-use publication. Its table votes
+        // share the approval lane, with no external owner vote or receipt.
+        Table2pcCoordinator::publish_before(&PlatformTx(&self.0.router), &req, deadline, |_| Ok(()))
             .map_err(storage)
     }
 
@@ -237,11 +275,16 @@ impl Publications {
             deployment: h.deployment.clone(),
             decision,
             binding,
+            policy_revision: if intent.address.kind == stack::engine::ResourceKind::BucketPolicy {
+                Some(scope.guards.resource_advance().map_err(storage)?.0)
+            } else {
+                None
+            },
             intent: digest(&(scope.region, intent))?,
             incarnation: descriptor.incarnation.clone(),
             descriptor: Some(descriptor.clone()),
         };
-        let mut actions = owner.actions(descriptor).map_err(storage)?;
+        let actions = owner.actions(descriptor).map_err(storage)?;
         for action in &actions {
             if action.table_id() == db.id
                 || self
@@ -268,6 +311,7 @@ impl Publications {
                 return Err(storage("invalid participant action"));
             }
         }
+        let (mut actions, deadline) = self.guarded(scope, actions, deadline)?;
         actions.push(db.write(
             receipt_key(intent, scope.region),
             Some(pack(&receipt)?),
@@ -279,7 +323,7 @@ impl Publications {
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
         let result = Table2pcCoordinator::publish_before(
-            &MicroStoreTx2pcResolver(&self.0.router),
+            &PlatformTx(&self.0.router),
             &req,
             deadline,
             |reservation| {
