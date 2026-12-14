@@ -123,6 +123,8 @@ enum Fault {
     None,
     Transfer(Lease),
     Equality(Lease),
+    VoteTime(Arc<std::sync::atomic::AtomicU64>, u64),
+    CompetingCreate(Lease),
     Crash(bool),
 }
 
@@ -287,6 +289,7 @@ impl PublicationParticipant for Owner<'_> {
             assert!(self.read(id, "effect").is_err());
         }
         match &self.fault {
+            Fault::VoteTime(clock, now) => clock.store(*now, std::sync::atomic::Ordering::SeqCst),
             Fault::Equality(lease) => {
                 assert!(!release(self.tables, lease));
                 volume::transaction::DeadlineReceipt::set_test_clock(Arc::new(Fixed(
@@ -325,7 +328,22 @@ impl PublicationParticipant for Owner<'_> {
                     return_values: ReturnValues::None,
                 })
                 .map(drop),
+        }?;
+        if let Fault::CompetingCreate(lease) = &self.fault {
+            assert_eq!(outcome, Outcome::Abort);
+            // The old vote has been discarded but its caller has not yet
+            // checked the receipt. A separately authorized call wins the race.
+            let other = Owner {
+                tables: self.tables,
+                ids: self.ids.clone(),
+                fault: Fault::None,
+            };
+            other
+                .service()
+                .publish(&scope(&principal()), lease, &p.descriptor, &other)
+                .unwrap();
         }
+        Ok(())
     }
     fn pending(&self, _: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
         assert!((1..=MAX_DECISION_PAGE).contains(&limit));
@@ -353,6 +371,97 @@ impl model::time::Clock for Fixed {
 struct Crash;
 
 #[test]
+fn only_an_explicit_expired_vote_and_settled_abort_prove_denial() -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    struct VoteClock(Arc<AtomicU64>);
+    impl model::time::Clock for VoteClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    for (short_lease, offset) in [
+        (false, Some(-1)),
+        (false, Some(0)),
+        (false, Some(1)),
+        (true, Some(0)),
+        (false, None),
+    ] {
+        let dir = TempDir::new()?;
+        let node = Node::open(dir.path())?;
+        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let lease = acquire(&t, "writer");
+        let authorization = if short_lease {
+            u64::MAX
+        } else {
+            lease.expires_at_ms - 1000
+        };
+        let deadline = authorization.min(lease.expires_at_ms);
+        let clock = Arc::new(AtomicU64::new(model::time::now_ms()));
+        t.decision_clock = Arc::new(VoteClock(clock.clone()));
+        let now = offset.map_or(0, |delta| deadline.saturating_add_signed(delta));
+        let owner = Owner::install(&t, Fault::VoteTime(clock, now))?;
+        let svc = owner.service();
+        let d = descriptor();
+        let user = principal();
+        let mut current = scope(&user);
+        for (policy, credentials) in [(Some(1), None), (None, Some(1))] {
+            current.guards =
+                wire::EpochGuards::new(policy, None, credentials, None, authorization)?;
+            let err = svc.attempt(&current, &lease, &d, &owner).unwrap_err();
+            assert!(matches!(Error::from(err), Error::OutcomeUnknown(_)));
+            owner.check(false)?;
+        }
+        current.guards = wire::EpochGuards::new(None, None, None, None, authorization)?;
+        let result = svc.attempt(&current, &lease, &d, &owner);
+        if offset == Some(-1) {
+            assert_eq!(result.unwrap(), d.incarnation);
+            // Discard the response and recover from the original receipt.
+            assert_eq!(
+                svc.lookup(&current, &d.intent).unwrap(),
+                Some(d.incarnation.clone())
+            );
+            assert_eq!(
+                svc.attempt(&current, &lease, &d, &owner).unwrap(),
+                d.incarnation
+            );
+            owner.check(true)?;
+        } else {
+            let err = Error::from(result.unwrap_err());
+            if now == 0 {
+                assert!(matches!(err, Error::OutcomeUnknown(_)));
+            } else {
+                assert!(matches!(err, Error::Unauthorized), "{err:?}");
+            }
+            assert_eq!(svc.lookup(&current, &d.intent).unwrap(), None);
+            owner.check(false)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn competing_receipt_precludes_a_definite_expiry() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = acquire(&t, "writer");
+    let owner = Owner::install(&t, Fault::CompetingCreate(lease.clone()))?;
+    let svc = owner.service();
+    let d = descriptor();
+    let user = principal();
+    let mut expired = scope(&user);
+    expired.guards = wire::EpochGuards::new(None, None, None, None, 1)?;
+    let err = svc.attempt(&expired, &lease, &d, &owner).unwrap_err();
+    assert!(matches!(Error::from(err), Error::OutcomeUnknown(_)));
+    assert_eq!(
+        svc.lookup(&scope(&user), &d.intent).unwrap(),
+        Some(d.incarnation)
+    );
+    owner.check(true)
+}
+
+#[test]
 fn transfer_before_prepare_and_expiry_at_decision() -> Result<()> {
     for transfer in [true, false] {
         let dir = TempDir::new()?;
@@ -371,7 +480,8 @@ fn transfer_before_prepare_and_expiry_at_decision() -> Result<()> {
         let service = owner.service();
         let d = descriptor();
         let p = principal();
-        assert!(service.publish(&scope(&p), &lease, &d, &owner).is_err());
+        let error = service.attempt(&scope(&p), &lease, &d, &owner).unwrap_err();
+        assert!(matches!(Error::from(error), Error::OutcomeUnknown(_)));
         owner.check(false)?;
         assert_eq!(service.lookup(&scope(&p), &d.intent).unwrap(), None);
     }
@@ -550,7 +660,9 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
         interrupt(&node.tables(Arc::new(EmbeddedTableIdCatalog)), false)?
     };
     let node = Node::open(dir.path())?;
-    let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let live = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    // Only orphan recovery runs at the simulated end of time.
+    let mut t = live.clone();
     t.decision_clock = Arc::new(Fixed(u64::MAX));
     let owner = Owner {
         tables: &t,
@@ -580,7 +692,8 @@ fn undecided_survives_restart_until_abort_cas() -> Result<()> {
         None
     );
     assert!(release(&t, &lease));
-    let next = acquire(&t, "other");
+    let next = acquire(&live, "other");
+    let svc = StackPublicationService::new(Arc::new(live));
     assert_eq!(
         svc.publish(&scope(&principal()), &next, &prep.descriptor, &owner)
             .unwrap(),

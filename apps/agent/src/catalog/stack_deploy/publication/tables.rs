@@ -71,17 +71,17 @@ impl Publications {
         )
     }
 
-    pub fn publish_table(
+    pub(crate) fn publish_table(
         &self,
         scope: &Scope<'_>,
         lease: &Lease,
         intent: Intent,
         plan: Plan,
         placement: Placement,
-    ) -> std::result::Result<PhysicalId, StateError> {
+    ) -> super::Attempt<PhysicalId> {
         let d = descriptor(intent, scope.region, &plan, &placement).map_err(storage)?;
         let client = self.0.router.publication_client().map_err(storage)?;
-        self.publish(
+        self.attempt(
             scope,
             lease,
             &d,

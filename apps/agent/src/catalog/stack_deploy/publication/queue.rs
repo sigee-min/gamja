@@ -107,16 +107,16 @@ impl Publications {
     /// The locked lease revision, receipt and conditional queue image share
     /// one deadline-guarded decision. Delete publishes a durable tombstone,
     /// then resumes generation-specific cleanup even after a lost reply.
-    pub fn publish_queue(
+    pub(crate) fn publish_queue(
         &self,
         engine: &SqsEngine,
         scope: &Scope<'_>,
         lease: &Lease,
         intent: &Intent,
         change: &QueueChange,
-    ) -> Result<PhysicalId> {
+    ) -> Attempt<PhysicalId> {
         let (descriptor, participant) = self.queue_plan(engine, scope, intent, change)?;
-        let id = self.publish(scope, lease, &descriptor, &participant)?;
+        let id = self.attempt(scope, lease, &descriptor, &participant)?;
         if let QueueChange::Delete { revision } = change {
             let pk = SqsCatalog::queue_pk(&intent.target.account, intent.name.as_str());
             let generation = id

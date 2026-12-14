@@ -172,12 +172,12 @@ impl Preparation {
     pub fn projection_evidence(
         &self,
         authority: &dyn contracts::table::decision::DecisionPort,
-    ) -> Result<Option<Outcome>> {
+    ) -> Result<contracts::table::decision::DecisionRecord> {
         let record = self.evidence(authority)?;
         if record.decision == Some(Outcome::Commit) && !record.settled() {
             return Err(Error::outcome_unknown("publication delivery incomplete"));
         }
-        Ok(record.decision)
+        Ok(record)
     }
 
     /// Check the logical attempt before asking the authority for its exact record.
