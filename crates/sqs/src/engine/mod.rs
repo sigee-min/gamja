@@ -227,10 +227,10 @@ impl SqsEngine {
 
     // Catalog reads can create platform tables and cold receives can publish a
     // generation. Keep synchronous approval and lifecycle guards off RPC workers.
-    fn storage_operation<R: Send + 'static, T: Send + 'static>(
+    pub(crate) fn storage_operation<R: Send + 'static, T: Send + 'static>(
         &self,
         req: R,
-        run: impl FnOnce(&Self, R) -> SqsResult<T> + Send + 'static,
+        run: impl FnOnce(&Arc<Self>, R) -> SqsResult<T> + Send + 'static,
     ) -> contracts::sqs::SqsFuture<'_, T> {
         Box::pin(async move {
             let engine = self
@@ -399,7 +399,15 @@ async fn run_wheel_driver(weak: std::sync::Weak<SqsEngine>, mut stop_rx: watch::
         let Some(engine) = weak.upgrade().filter(|_| !*stop_rx.borrow_and_update()) else {
             return;
         };
-        engine.drive_wheel_once();
+        if let Err(err) = engine
+            .storage_operation((), |engine, ()| {
+                engine.drive_wheel_once();
+                Ok(())
+            })
+            .await
+        {
+            panic!("SQS wheel driver failed: {err}");
+        }
         let next_ms = engine.wheel.lock().next_deadline_ms();
         let wake = Arc::clone(&engine.wheel_wake);
         let now = engine.clock.now_ms();

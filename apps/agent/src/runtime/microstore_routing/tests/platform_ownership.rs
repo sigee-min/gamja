@@ -995,31 +995,39 @@ impl GuardedCase<'_> {
     }
 }
 
+fn single_member_sqs_node() -> Result<(
+    MultiDiskFixture,
+    Arc<ReplicaApplier>,
+    Arc<QuorumCoordinator>,
+)> {
+    // Enrolled single-agent deployments use real approval even without peers.
+    let node = MultiDiskFixture::open(4)?;
+    let leader = Pair::replica(&node.router, node._dir.path(), ReplicaGroupId([8; 16]), 8)?;
+    let quorum = QuorumCoordinator::new(
+        QuorumConfig::new(leader.group(), leader.replica_id(), AuthorityTerm(1)),
+        vec![],
+        leader.repl_state().clone(),
+        leader.replicated_log().clone(),
+    )?;
+    leader.attach_coordinator(&quorum);
+    node.router.attach_quorum_all(&quorum)?;
+    Ok((node, leader, quorum))
+}
+
 #[test]
 fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
     use contracts::sqs::{
-        CreateQueueReq, FUNCTION_DLQ_QUEUE_NAME, SYSTEM_QUEUE_NAMESPACE, SqsRpcRequest,
-        SqsRpcResponse, decode_rpc_response, encode_rpc_request,
+        ChangeMessageVisibilityReq, CreateQueueReq, DeleteMessageReq, FUNCTION_DLQ_QUEUE_NAME,
+        ReceiveMessageReq, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SqsRpcRequest, SqsRpcResponse,
+        decode_rpc_response, encode_rpc_request,
     };
     use tokio::runtime::Builder;
-    use transport::{
-        ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs::PATH_SQS_CREATE_QUEUE,
-    };
+    use transport::{ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs as paths};
 
     let mut multi = Builder::new_multi_thread();
     multi.worker_threads(2);
     for mut builder in [Builder::new_current_thread(), multi] {
-        // Enrolled single-agent deployments use real approval even without peers.
-        let node = MultiDiskFixture::open(4)?;
-        let leader = Pair::replica(&node.router, node._dir.path(), ReplicaGroupId([8; 16]), 8)?;
-        let quorum = QuorumCoordinator::new(
-            QuorumConfig::new(leader.group(), leader.replica_id(), AuthorityTerm(1)),
-            vec![],
-            leader.repl_state().clone(),
-            leader.replicated_log().clone(),
-        )?;
-        leader.attach_coordinator(&quorum);
-        node.router.attach_quorum_all(&quorum)?;
+        let (node, _leader, quorum) = single_member_sqs_node()?;
         let tables = Arc::new(MicroStoreTableRouter::new(
             node.router.clone(),
             TableRuntimeConfig::default(),
@@ -1054,7 +1062,7 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         };
         let before = quorum.committed_order();
         let created = call(
-            PATH_SQS_CREATE_QUEUE,
+            paths::PATH_SQS_CREATE_QUEUE,
             SqsRpcRequest::CreateQueue(CreateQueueReq {
                 namespace: SYSTEM_QUEUE_NAMESPACE.into(),
                 queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
@@ -1067,20 +1075,190 @@ fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
         assert!(quorum.committed_order() > before);
         let after_create = quorum.committed_order();
         // The first poll durably activates the queue even when it has no messages.
-        let received = call(
-            transport::client::sqs::PATH_SQS_RECEIVE_MESSAGE,
-            SqsRpcRequest::ReceiveMessage(contracts::sqs::ReceiveMessageReq {
-                queue_url: queue.queue_url,
-                wait_time_seconds: Some(0),
-                ..Default::default()
-            }),
-        )?;
+        let receive = || {
+            call(
+                paths::PATH_SQS_RECEIVE_MESSAGE,
+                SqsRpcRequest::ReceiveMessage(ReceiveMessageReq {
+                    queue_url: queue.queue_url.clone(),
+                    wait_time_seconds: Some(0),
+                    ..Default::default()
+                }),
+            )
+        };
+        let received = receive()?;
         assert!(
             matches!(&received, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()),
             "{received:?}"
         );
         assert!(quorum.committed_order() > after_create);
+
+        let before_send = quorum.committed_order();
+        let sent = call(
+            paths::PATH_SQS_SEND_MESSAGE,
+            SqsRpcRequest::SendMessage(SendMessageReq {
+                queue_url: queue.queue_url.clone(),
+                message_body: "function event".into(),
+                ..Default::default()
+            }),
+        )?;
+        let SqsRpcResponse::SendMessage(sent) = sent else {
+            panic!("send failed: {sent:?}");
+        };
+        assert!(quorum.committed_order() > before_send);
+        let before_receive = quorum.committed_order();
+        let received = receive()?;
+        let SqsRpcResponse::ReceiveMessage(received) = received else {
+            panic!("receive failed: {received:?}");
+        };
+        assert_eq!(received.messages.len(), 1);
+        let message = &received.messages[0];
+        assert_eq!(message.message_id, sent.message_id);
+        assert_eq!(message.body, "function event");
+        assert!(quorum.committed_order() > before_receive);
+
+        let before_visibility = quorum.committed_order();
+        let changed = call(
+            paths::PATH_SQS_CHANGE_VISIBILITY,
+            SqsRpcRequest::ChangeMessageVisibility(ChangeMessageVisibilityReq {
+                queue_url: queue.queue_url.clone(),
+                receipt_handle: message.receipt_handle.clone(),
+                visibility_timeout: 60,
+                execution: None,
+            }),
+        )?;
+        assert_eq!(changed, SqsRpcResponse::Ack);
+        assert!(quorum.committed_order() > before_visibility);
+        let before_delete = quorum.committed_order();
+        let deleted = call(
+            paths::PATH_SQS_DELETE_MESSAGE,
+            SqsRpcRequest::DeleteMessage(DeleteMessageReq {
+                queue_url: queue.queue_url.clone(),
+                receipt_handle: message.receipt_handle.clone(),
+            }),
+        )?;
+        assert_eq!(deleted, SqsRpcResponse::Ack);
+        assert!(quorum.committed_order() > before_delete);
+        assert!(matches!(receive()?, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()));
         quorum.shutdown();
     }
+    Ok(())
+}
+
+#[test]
+fn function_queue_approval_on_wheel_visibility_expiry() -> Result<()> {
+    use contracts::sqs::{CreateQueueReq, ReceiveMessageReq, SendMessageReq, SqsPort};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    #[derive(Default)]
+    struct ExpiryClock {
+        expired: AtomicBool,
+        observed: Notify,
+    }
+    impl model::time::Clock for ExpiryClock {
+        fn now_ms(&self) -> u64 {
+            if self.expired.load(Ordering::SeqCst) {
+                self.observed.notify_one();
+                12_000
+            } else {
+                10_000
+            }
+        }
+    }
+
+    let (node, _leader, quorum) = single_member_sqs_node()?;
+    let tables = Arc::new(MicroStoreTableRouter::new(
+        node.router.clone(),
+        TableRuntimeConfig::default(),
+        node.slab.clone(),
+        None,
+    ));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let clock = Arc::new(ExpiryClock::default());
+    // Handle::block_on runs setup without driving background tasks on a current-thread runtime.
+    let (engine, dlq, source) = runtime.handle().block_on(async {
+        let engine = sqs::SqsEngine::open_with_router_and_clock(
+            Arc::new(crate::runtime::sqs::MicroStoreSqsRouter::new(
+                node.router.clone(),
+            )),
+            node.slab.clone(),
+            tables.clone(),
+            tables,
+            Default::default(),
+            clock.clone(),
+        );
+        let dlq = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: "wheel-dlq".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let source = engine
+            .create_queue(&CreateQueueReq {
+                queue_name: "wheel-source".into(),
+                attributes: [(
+                    "RedrivePolicy".into(),
+                    serde_json::json!({
+                        "deadLetterTargetArn": dlq.queue_arn, "maxReceiveCount": 1
+                    })
+                    .to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        engine
+            .send_message(&SendMessageReq {
+                queue_url: source.queue_url.clone(),
+                message_body: "expired event".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let received = engine
+            .receive_message(&ReceiveMessageReq {
+                queue_url: source.queue_url.clone(),
+                visibility_timeout: Some(1),
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(received.messages.len(), 1);
+        (engine, dlq, source)
+    });
+    let before = quorum.committed_order();
+    clock.expired.store(true, Ordering::SeqCst);
+    runtime.block_on(async {
+        // Only the wheel runs until it observes the deadline. Join its in-flight commit
+        // before any receive can opportunistically advance the wheel.
+        clock.observed.notified().await;
+        engine.shutdown().await;
+        assert!(quorum.committed_order() > before);
+        let receive = |queue_url| ReceiveMessageReq {
+            queue_url,
+            wait_time_seconds: Some(0),
+            ..Default::default()
+        };
+        let moved = engine
+            .receive_message(&receive(dlq.queue_url))
+            .await
+            .unwrap();
+        assert_eq!(moved.messages.len(), 1);
+        assert_eq!(moved.messages[0].body, "expired event");
+        assert!(
+            engine
+                .receive_message(&receive(source.queue_url))
+                .await
+                .unwrap()
+                .messages
+                .is_empty()
+        );
+    });
+    quorum.shutdown();
     Ok(())
 }

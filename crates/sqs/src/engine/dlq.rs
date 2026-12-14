@@ -142,8 +142,8 @@ impl SqsEngine {
         res
     }
 
-    pub(crate) async fn start_move_task_impl(
-        &self,
+    pub(crate) fn start_move_task_impl(
+        self: &Arc<Self>,
         req: &StartMessageMoveTaskReq,
     ) -> SqsResult<StartMessageMoveTaskResp> {
         // Move tasks are keyed and stored by canonical `arn:gamja:sqs:` ARNs.
@@ -195,7 +195,7 @@ impl SqsEngine {
         );
 
         let (ready, _, _) = source_rt.approximate_counts();
-        let mut info = MessageMoveTaskInfo {
+        let info = MessageMoveTaskInfo {
             task_handle: Some(handle.clone()),
             status: "RUNNING".to_owned(),
             source_arn: source_arn.clone(),
@@ -213,30 +213,21 @@ impl SqsEngine {
             .lock()
             .insert(source_arn.clone(), Arc::clone(&cancel_flag));
 
-        let weak = self.self_weak.upgrade();
-        if let Some(engine_arc) = weak {
-            tokio::spawn(run_move_task(
-                engine_arc,
-                task_id,
-                info,
-                source_queue,
-                cancel_flag,
-            ));
-        } else {
-            // Execute inline if called outside an Arc-wrapped SqsEngine (defensive fallback).
-            let moved = execute_move_loop(self, &task_id, &mut info, &source_queue, &cancel_flag)
-                .await
-                .unwrap_or(info.approximate_number_of_messages_moved);
-            info.approximate_number_of_messages_moved = moved;
-            self.active_move_cancels.lock().remove(&source_arn);
-        }
+        tokio::spawn(run_move_task(
+            Arc::clone(self),
+            task_id,
+            info,
+            source_queue,
+            source_rt,
+            cancel_flag,
+        ));
 
         Ok(StartMessageMoveTaskResp {
             task_handle: handle,
         })
     }
 
-    pub(crate) async fn cancel_move_task_impl(
+    pub(crate) fn cancel_move_task_impl(
         &self,
         req: &CancelMessageMoveTaskReq,
     ) -> SqsResult<CancelMessageMoveTaskResp> {
@@ -281,34 +272,72 @@ async fn run_move_task(
     task_id: String,
     mut info: MessageMoveTaskInfo,
     source_queue: QueueRecord,
+    source_rt: Arc<QueueRuntime>,
     cancel: Arc<MoveCancel>,
 ) {
     let source_arn = info.source_arn.clone();
-    if let Err(err) = execute_move_loop(&engine, &task_id, &mut info, &source_queue, &cancel).await
+    if let Err(err) = execute_move_loop(
+        &engine,
+        &task_id,
+        &mut info,
+        source_queue,
+        source_rt,
+        &cancel,
+    )
+    .await
     {
         info.status = "FAILED".to_owned();
         info.failure_reason = Some(err.message);
-        let _ = engine.catalog.put_move_task(&task_id, &info);
+        let _ = persist_move_task(&engine, &task_id, &info).await;
     }
     engine.active_move_cancels.lock().remove(&source_arn);
+}
+
+async fn persist_move_task(
+    engine: &SqsEngine,
+    task_id: &str,
+    info: &MessageMoveTaskInfo,
+) -> SqsResult<()> {
+    engine
+        .storage_operation((task_id.to_owned(), info.clone()), |engine, (id, info)| {
+            engine.catalog.put_move_task(&id, &info)
+        })
+        .await
+}
+
+struct MoveSource {
+    queue: QueueRecord,
+    runtime: Arc<QueueRuntime>,
+    destination: Option<String>,
+    fallback_sources: Vec<String>,
 }
 
 async fn execute_move_loop(
     engine: &SqsEngine,
     task_id: &str,
     info: &mut MessageMoveTaskInfo,
-    source_queue: &QueueRecord,
+    source_queue: QueueRecord,
+    source_rt: Arc<QueueRuntime>,
     cancel: &MoveCancel,
-) -> SqsResult<u64> {
-    let source_rt = engine.get_or_open_runtime(source_queue)?;
+) -> SqsResult<()> {
     let fallback_sources = if info.destination_arn.is_none() {
         engine
-            .catalog
-            .list_dlq_source_queues(&source_queue.queue_arn, None, Some(2))?
-            .0
+            .storage_operation(source_queue.queue_arn.clone(), |engine, arn| {
+                Ok(engine
+                    .catalog
+                    .list_dlq_source_queues(&arn, None, Some(2))?
+                    .0)
+            })
+            .await?
     } else {
         Vec::new()
     };
+    let source = Arc::new(MoveSource {
+        queue: source_queue,
+        runtime: Arc::clone(&source_rt),
+        destination: info.destination_arn.clone(),
+        fallback_sources,
+    });
     let mut stop_rx = engine.stop_tx.subscribe();
     let per_sec = info.max_number_of_messages_per_second;
 
@@ -318,8 +347,7 @@ async fn execute_move_loop(
         cancel_notified.as_mut().enable();
         if cancel.is_cancelled() || *stop_rx.borrow() {
             info.status = "CANCELLED".to_owned();
-            engine.catalog.put_move_task(task_id, info)?;
-            return Ok(info.approximate_number_of_messages_moved);
+            return persist_move_task(engine, task_id, info).await;
         }
 
         let waiter_notified = source_rt.waiters.notified();
@@ -328,13 +356,20 @@ async fn execute_move_loop(
         let claim_epoch = source_rt.move_claim_epoch();
 
         let batch_max = per_sec.map_or(10, |r| r.clamp(1, 10));
-        let msgs = source_rt.receive_for_move(
-            source_queue,
-            &move_receive_req(source_queue, batch_max, DEFAULT_MOVE_CLAIM_TIMEOUT_SECS),
-            None,
-        )?;
+        // Keep claims, transfers and failure cleanup in one blocking job.
+        let (moved_in_batch, result) = engine
+            .storage_operation(Arc::clone(&source), move |engine, source| {
+                let mut moved = 0;
+                let result = move_batch(engine, &source, batch_max, &mut moved);
+                Ok((moved, result))
+            })
+            .await?;
+        info.approximate_number_of_messages_moved = info
+            .approximate_number_of_messages_moved
+            .saturating_add(moved_in_batch);
+        result?;
 
-        if msgs.is_empty() {
+        if moved_in_batch == 0 {
             if source_rt.has_active_move_claims() {
                 tokio::select! {
                     () = &mut waiter_notified => {}
@@ -347,40 +382,10 @@ async fn execute_move_loop(
                 continue;
             }
             info.status = "COMPLETED".to_owned();
-            engine.catalog.put_move_task(task_id, info)?;
-            return Ok(info.approximate_number_of_messages_moved);
+            return persist_move_task(engine, task_id, info).await;
         }
 
-        let moved_in_batch = msgs.len() as u64;
-        let mut pending = msgs.into_iter();
-        while let Some(msg) = pending.next() {
-            let result = resolve_destination(
-                engine,
-                source_queue,
-                info.destination_arn.as_deref(),
-                &msg,
-                &fallback_sources,
-            )
-            .and_then(|(dest_queue, dest_rt)| {
-                transfer_claimed(&source_rt, source_queue, &dest_rt, &dest_queue, &msg)
-            });
-            if let Err(err) = result {
-                // All reservations have no active expiry timer, so release the unprocessed
-                // claims explicitly on every failure path.
-                let _ = source_rt.release_move_receipt(source_queue, &msg.receipt_handle, false);
-                for remaining in pending {
-                    let _ = source_rt.release_move_receipt(
-                        source_queue,
-                        &remaining.receipt_handle,
-                        false,
-                    );
-                }
-                return Err(err);
-            }
-            info.approximate_number_of_messages_moved =
-                info.approximate_number_of_messages_moved.saturating_add(1);
-        }
-        engine.catalog.put_move_task(task_id, info)?;
+        persist_move_task(engine, task_id, info).await?;
 
         if let Some(rate) = per_sec {
             let delay_ms = ((moved_in_batch.saturating_mul(1000)) / u64::from(rate)).max(10);
@@ -393,6 +398,47 @@ async fn execute_move_loop(
             tokio::task::yield_now().await;
         }
     }
+}
+
+fn move_batch(
+    engine: &SqsEngine,
+    source: &MoveSource,
+    batch_max: u32,
+    moved: &mut u64,
+) -> SqsResult<()> {
+    let source_queue = &source.queue;
+    let source_rt = &source.runtime;
+    let msgs = source_rt.receive_for_move(
+        source_queue,
+        &move_receive_req(source_queue, batch_max, DEFAULT_MOVE_CLAIM_TIMEOUT_SECS),
+        None,
+    )?;
+
+    let mut pending = msgs.into_iter();
+    while let Some(msg) = pending.next() {
+        let result = resolve_destination(
+            engine,
+            source_queue,
+            source.destination.as_deref(),
+            &msg,
+            &source.fallback_sources,
+        )
+        .and_then(|(dest_queue, dest_rt)| {
+            transfer_claimed(source_rt, source_queue, &dest_rt, &dest_queue, &msg)
+        });
+        if let Err(err) = result {
+            // All reservations have no active expiry timer, so release the unprocessed
+            // claims explicitly on every failure path.
+            let _ = source_rt.release_move_receipt(source_queue, &msg.receipt_handle, false);
+            for remaining in pending {
+                let _ =
+                    source_rt.release_move_receipt(source_queue, &remaining.receipt_handle, false);
+            }
+            return Err(err);
+        }
+        *moved += 1;
+    }
+    Ok(())
 }
 
 fn transfer_claimed(

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 ///   reserved system queue (`namespace == "_gamja"` or `queue_name` starting with `"_gamja."`),
 ///   including across URL, ARN, redrive policy, `ListQueues`, and move-task operations; unresolved
 ///   or malformed queue references fail closed with [`Error::Unauthorized`].
-pub(crate) fn authorize_sqs_rpc_request(
+pub(crate) async fn authorize_sqs_rpc_request(
     engine: &SqsEngine,
     peer: Option<&PeerPrincipal>,
     req: &SqsRpcRequest,
@@ -38,7 +38,18 @@ pub(crate) fn authorize_sqs_rpc_request(
     };
     match peer.role {
         PeerRole::GatewayFunction => authorize_gateway_function(req),
-        PeerRole::GatewaySqs | PeerRole::GatewayS3 => authorize_tenant_gateway(engine, req),
+        PeerRole::GatewaySqs | PeerRole::GatewayS3 => match req {
+            // Only move-task authorization can resolve tenant scope through the catalog.
+            SqsRpcRequest::StartMessageMoveTask(_) | SqsRpcRequest::CancelMessageMoveTask(_) => {
+                engine
+                    .storage_operation(req.clone(), |engine, req| {
+                        Ok(authorize_tenant_gateway(engine, &req))
+                    })
+                    .await
+                    .map_err(|_| Error::Unauthorized)?
+            }
+            _ => authorize_tenant_gateway(engine, req),
+        },
         PeerRole::Agent | PeerRole::Controller => Ok(()),
         _ => Err(Error::Unauthorized),
     }

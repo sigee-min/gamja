@@ -135,7 +135,7 @@ impl CustomRouteHandler for SqsRouteHandler {
         let engine = Arc::clone(&self.engine);
         Box::pin(async move {
             let req = decode_rpc_request(&ctx.body)?;
-            authorize_sqs_rpc_request(&engine, ctx.peer.as_ref(), &req)?;
+            authorize_sqs_rpc_request(&engine, ctx.peer.as_ref(), &req).await?;
             let resp = dispatch_request(&engine, &ctx.path, req).await?;
             let encoded = encode_rpc_response(&resp)?;
             Ok(Bytes::from(encoded))
