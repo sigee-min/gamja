@@ -243,12 +243,22 @@ async fn serve_webdav_http(
                     }
                     WebdavRoute::Credential => {
                         let mut request = request;
-                        request.extensions_mut().insert(Arc::new(
-                            crate::plane::CredentialAdmission {
-                                pre,
-                                authority: authority.clone(),
-                            },
-                        ));
+                        let admission = match crate::plane::CredentialAdmission::begin(
+                            request.method().as_str(),
+                            pre,
+                            &authority,
+                        )
+                        .await
+                        {
+                            Ok(admission) => admission,
+                            Err(_) => {
+                                return auth::http::boxed_reply(auth::http::text_plain_response(
+                                    503,
+                                    "WebDAV revocation check unavailable",
+                                ));
+                            }
+                        };
+                        request.extensions_mut().insert(Arc::new(admission));
                         authority.handle_dav_request(request, transport).await
                     }
                     WebdavRoute::NotWebdav => not_webdav_reply(),
@@ -531,6 +541,29 @@ mod tests {
         assert!(!authority.is_quarantined("alice"));
         assert_eq!(authority.local_revocation_epoch(), 0);
 
+        // A key revoked before the request is not a quarantine. A change
+        // during authentication still invalidates admission, even after sync.
+        let plane = crate::plane::isolation(&Default::default())?;
+        let begin = || {
+            crate::plane::CredentialAdmission::begin(
+                "PROPPATCH",
+                plane.try_acquire_preauth().unwrap(),
+                &authority,
+            )
+        };
+        tables.set_revocation_epoch(1)?;
+        begin().await?.verify("alice").await?;
+        let pending = [begin().await?, begin().await?];
+        tables.set_revocation_epoch(2)?;
+        // The first verification applies the new epoch. The second must
+        // reject its stale credentials even though sync is now a no-op.
+        for admission in pending {
+            assert!(matches!(
+                admission.verify("alice").await,
+                Err(model::Error::Unauthorized)
+            ));
+        }
+
         // 1. Publish both quarantine list and revocation epoch -> single sync updates both.
         let records = vec![QuarantinedPrincipal {
             target: QuarantineTarget {
@@ -543,6 +576,9 @@ mod tests {
             quarantined_by: "controller".into(),
         }];
         tables.set_quarantine_list(&records)?;
+        assert!(
+            matches!(begin().await?.verify("alice").await, Err(e) if auth::http::quarantine_denial(&e).is_some())
+        );
         tables.set_revocation_epoch(3)?;
 
         let sync_pool = pool.clone();
