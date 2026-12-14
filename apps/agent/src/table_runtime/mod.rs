@@ -3,6 +3,7 @@
 
 mod auto_rag;
 mod branch_ops;
+pub(crate) use branch_ops::BranchRows;
 mod bridge;
 mod embedder;
 mod gsi_router;

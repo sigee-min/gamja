@@ -9,13 +9,12 @@
 
 use std::ops::Range;
 
-use model::{Error, Result, STRIPE_CHUNK_BYTES};
+use model::{Error, Result};
 
 use crate::{
     galois::{GF_INV, gf_mul, invert_square},
     stripe::{
-        StripeReconstructSpec, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices,
-        run_stripe_encode, run_stripe_reconstruct, stripe_worker_count, stripe_worker_count_for,
+        StripeCodec, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices, stripe_chunks,
     },
 };
 
@@ -148,86 +147,6 @@ impl ReedSolomon {
         workers: usize,
     ) -> Result<()> {
         self.encode_inner(data, parity, Some(workers))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn encode_serial<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-    ) -> Result<()> {
-        self.encode_inner(data, parity, Some(1))
-    }
-
-    fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        forced_workers: Option<usize>,
-    ) -> Result<()> {
-        if data.len() != self.data_shards {
-            return Err(Error::InvalidArgument(
-                "RS data shard count mismatch".into(),
-            ));
-        }
-        if parity.len() != self.parity_shards {
-            return Err(Error::InvalidArgument(
-                "RS parity shard count mismatch".into(),
-            ));
-        }
-
-        let shard_len = data[0].as_ref().len();
-        if data.iter().any(|d| d.as_ref().len() != shard_len)
-            || parity.iter_mut().any(|p| p.as_mut().len() != shard_len)
-        {
-            return Err(Error::InvalidArgument(
-                "all RS shards must have equal length".into(),
-            ));
-        }
-        if shard_len == 0 {
-            return Ok(());
-        }
-
-        let workers = match forced_workers {
-            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
-            None => stripe_worker_count(shard_len),
-        };
-        if workers <= 1 {
-            self.encode_range(data, parity, 0..shard_len);
-            return Ok(());
-        }
-
-        let codec = self.clone();
-        run_stripe_encode(
-            data,
-            parity,
-            shard_len,
-            workers,
-            |range, d, p| self.encode_range(d, p, range),
-            move |data_part, parity_part, len| {
-                codec.encode_range(data_part, parity_part, 0..len);
-            },
-        )
-    }
-
-    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        range: Range<usize>,
-    ) {
-        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
-            for (p_idx, parity_shard) in parity.iter_mut().enumerate() {
-                let row = self.parity_row(p_idx);
-                gf_mul_acc_slices(
-                    &mut parity_shard.as_mut()[offset..end],
-                    data,
-                    row,
-                    offset..end,
-                );
-            }
-        }
     }
 
     /// Computes a reusable decode plan for the given `present` bitmap (`k + m` entries).
@@ -388,93 +307,6 @@ impl ReedSolomon {
         self.reconstruct_with_plan_inner(plan, shards, Some(workers))
     }
 
-    #[cfg(test)]
-    pub(crate) fn reconstruct_with_plan_serial<S: AsMut<[u8]>>(
-        &self,
-        plan: &RsDecodePlan,
-        shards: &mut [S],
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, Some(1))
-    }
-
-    fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
-        &self,
-        plan: &RsDecodePlan,
-        shards: &mut [S],
-        forced_workers: Option<usize>,
-    ) -> Result<()> {
-        if plan.data_shards != self.data_shards || plan.parity_shards != self.parity_shards {
-            return Err(Error::InvalidArgument(
-                "RS decode plan does not match codec parameters".into(),
-            ));
-        }
-        if shards.len() != self.total_shards() {
-            return Err(Error::InvalidArgument(
-                "RS shard buffer count mismatch".into(),
-            ));
-        }
-
-        let shard_len = shards[0].as_mut().len();
-        if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
-            return Err(Error::InvalidArgument(
-                "all RS shards must have equal length".into(),
-            ));
-        }
-        if shard_len == 0 || (plan.missing_data.is_empty() && plan.missing_parity.is_empty()) {
-            return Ok(());
-        }
-
-        let workers = match forced_workers {
-            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
-            None => stripe_worker_count(shard_len),
-        };
-        if workers <= 1 {
-            self.reconstruct_chunk_range(plan, shards, 0..shard_len);
-            return Ok(());
-        }
-
-        let write_indices = plan.write_indices();
-        let codec = self.clone();
-        let plan_owned = plan.clone();
-        run_stripe_reconstruct(
-            shards,
-            StripeReconstructSpec {
-                read_indices: plan.shards_read(),
-                write_indices: &write_indices,
-                shard_len,
-                workers,
-            },
-            |range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, range);
-            },
-            move |remote_shards, len| {
-                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
-            },
-        )
-    }
-
-    fn reconstruct_chunk_range<S: AsMut<[u8]>>(
-        &self,
-        plan: &RsDecodePlan,
-        shards: &mut [S],
-        range: Range<usize>,
-    ) {
-        let src_count = plan.source_shards.len();
-        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
-
-            for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
-                let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
-                gf_mul_acc_indexed(shards, dst_idx, &plan.source_shards, row, offset, end);
-            }
-
-            for &p_idx in &plan.missing_parity {
-                let dst_idx = self.data_shards + p_idx;
-                gf_mul_acc_parity(shards, dst_idx, self.parity_row(p_idx), offset, end);
-            }
-        }
-    }
-
     /// Reconstructs all missing shards (`!present[i]`) in place and returns the
     /// sorted list of surviving shard indices read during reconstruction.
     pub fn reconstruct<S: AsMut<[u8]>>(
@@ -485,6 +317,69 @@ impl ReedSolomon {
         let plan = self.plan_reconstruct(present)?;
         self.reconstruct_with_plan(&plan, shards)?;
         Ok(plan.shards_read)
+    }
+}
+
+impl StripeCodec for ReedSolomon {
+    type Plan = RsDecodePlan;
+    const NAME: &'static str = "RS";
+    fn shape(&self) -> (usize, usize) {
+        (self.data_shards, self.parity_shards())
+    }
+
+    fn validate_plan(&self, plan: &Self::Plan) -> Result<()> {
+        if plan.data_shards != self.data_shards || plan.parity_shards != self.parity_shards {
+            return Err(Error::InvalidArgument(
+                "RS decode plan does not match codec parameters".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn is_noop(plan: &Self::Plan) -> bool {
+        plan.missing_data.is_empty() && plan.missing_parity.is_empty()
+    }
+
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>) {
+        (plan.shards_read(), plan.write_indices())
+    }
+
+    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        range: Range<usize>,
+    ) {
+        for (offset, end) in stripe_chunks(range) {
+            for (p_idx, parity_shard) in parity.iter_mut().enumerate() {
+                let row = self.parity_row(p_idx);
+                gf_mul_acc_slices(
+                    &mut parity_shard.as_mut()[offset..end],
+                    data,
+                    row,
+                    offset..end,
+                );
+            }
+        }
+    }
+
+    fn reconstruct_chunk_range<S: AsMut<[u8]>>(
+        &self,
+        plan: &RsDecodePlan,
+        shards: &mut [S],
+        range: Range<usize>,
+    ) {
+        let src_count = plan.source_shards.len();
+        for (offset, end) in stripe_chunks(range) {
+            for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
+                let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
+                gf_mul_acc_indexed(shards, dst_idx, &plan.source_shards, row, offset, end);
+            }
+
+            for &p_idx in &plan.missing_parity {
+                let dst_idx = self.data_shards + p_idx;
+                gf_mul_acc_parity(shards, dst_idx, self.parity_row(p_idx), offset, end);
+            }
+        }
     }
 }
 
@@ -524,7 +419,7 @@ mod tests {
                 let mut par_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
                 let mut ser_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
                 rs.encode(&data, &mut par_parity).unwrap();
-                rs.encode_serial(&data, &mut ser_parity).unwrap();
+                rs.encode_with_workers(&data, &mut ser_parity, 1).unwrap();
                 assert_eq!(par_parity, ser_parity);
 
                 let mut missing = Vec::with_capacity(m);
@@ -553,7 +448,7 @@ mod tests {
                     ser_shards[idx].fill(0x5A);
                 }
                 rs.reconstruct_with_plan(&plan, &mut par_shards).unwrap();
-                rs.reconstruct_with_plan_serial(&plan, &mut ser_shards)
+                rs.reconstruct_with_plan_workers(&plan, &mut ser_shards, 1)
                     .unwrap();
                 assert_eq!(par_shards, ser_shards);
             }
@@ -572,7 +467,8 @@ mod tests {
                 .collect(),
         );
         let mut expected_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
-        rs.encode_serial(&data, &mut expected_parity).unwrap();
+        rs.encode_with_workers(&data, &mut expected_parity, 1)
+            .unwrap();
         let expected_parity = Arc::new(expected_parity);
 
         let callers = 8usize;

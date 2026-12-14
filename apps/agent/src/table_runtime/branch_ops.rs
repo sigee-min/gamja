@@ -1,6 +1,7 @@
 //! Agent `TableRuntime` branch catalog (`BranchStore`) and branch query/mutation methods.
 
 use super::TableRuntime;
+use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
     branch::{
         BranchId, BranchRef, BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq,
@@ -18,11 +19,14 @@ use pool::branch::{
     BranchStore, DecodedTableRow, MergeApplierRegistry, TableBranchDecoder, TableMergeApplier,
 };
 use std::sync::Arc;
-use table::engine::{TableEngine, branch::DecodedBranchRow};
+use table::engine::TableEngine;
 
-struct EngineTableBranchDecoder(Arc<TableEngine>);
+pub(crate) enum BranchRows {
+    Direct(Arc<TableEngine>),
+    Routed(Arc<MicroStoreTableRouter>),
+}
 
-impl TableBranchDecoder for EngineTableBranchDecoder {
+impl TableBranchDecoder for BranchRows {
     fn row_prefix(&self, snap: &volume::Snapshot, name: &str) -> Result<Vec<u8>> {
         table::engine::branch::branch_row_prefix(snap, name)
     }
@@ -33,37 +37,28 @@ impl TableBranchDecoder for EngineTableBranchDecoder {
         raw_key: &[u8],
         raw_value: Option<&[u8]>,
     ) -> Result<Option<DecodedTableRow>> {
-        let Some(decoded) = self.0.decode_branch_row(snap, raw_key, raw_value)? else {
+        let Some((id, key)) = table::keys::parse_row_key(raw_key)? else {
             return Ok(None);
         };
-        Ok(Some(DecodedTableRow {
-            table_id: decoded.table_id,
-            table_name: decoded.table_name,
-            key: decoded.key,
-            pk: decoded.pk,
-            item: decoded.item,
-        }))
+        let runtime;
+        let engine = match self {
+            Self::Direct(engine) => engine.as_ref(),
+            Self::Routed(router) => {
+                runtime = router.engine_for_table(id)?;
+                runtime.engine()
+            }
+        };
+        engine.decode_branch_row(snap, id, key, raw_value).map(Some)
     }
 }
 
 impl TableRuntime {
-    /// Decode a raw table overlay `(key, value)` pair into its typed table name, primary key, and
-    /// full item map (`None` for derived `/lsi/` index entries).
-    pub fn decode_branch_row(
-        &self,
-        snap: &volume::Snapshot,
-        raw_key: &[u8],
-        raw_value: Option<&[u8]>,
-    ) -> Result<Option<DecodedBranchRow>> {
-        self.engine.decode_branch_row(snap, raw_key, raw_value)
-    }
-
     /// Returns [`BranchStore`] wired to the agent's Tier 1 `pool::approval::Runtime` and the
     /// table engine's typed diff decoder and write-path [`TableMergeApplier`].
     pub fn branch_store(&self) -> BranchStore {
         let engine = Arc::new(self.engine.clone());
         let table_port: Arc<dyn TableMergePort> = Arc::clone(&engine) as Arc<dyn TableMergePort>;
-        let decoder: Arc<dyn TableBranchDecoder> = Arc::new(EngineTableBranchDecoder(engine));
+        let decoder: Arc<dyn TableBranchDecoder> = Arc::new(BranchRows::Direct(engine));
         let registry = Arc::new(
             MergeApplierRegistry::new()
                 .with_applier(Arc::new(TableMergeApplier::new(table_port)))

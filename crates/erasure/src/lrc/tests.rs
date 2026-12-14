@@ -109,7 +109,7 @@ fn lrc_parallel_encode_local_and_plan_match_serial_bit_exact() {
         let mut par_parity = vec![vec![0u8; shard_len]; lrc.parity_shards()];
         let mut ser_parity = vec![vec![0u8; shard_len]; lrc.parity_shards()];
         lrc.encode(&data, &mut par_parity).unwrap();
-        lrc.encode_serial(&data, &mut ser_parity).unwrap();
+        lrc.encode_with_workers(&data, &mut ser_parity, 1).unwrap();
         assert_eq!(par_parity, ser_parity);
 
         let mut all_shards = data;
@@ -143,7 +143,7 @@ fn lrc_parallel_encode_local_and_plan_match_serial_bit_exact() {
             ser_shards[idx].fill(0x3C);
         }
         lrc.reconstruct_with_plan(&plan, &mut par_shards).unwrap();
-        lrc.reconstruct_with_plan_serial(&plan, &mut ser_shards)
+        lrc.reconstruct_with_plan_workers(&plan, &mut ser_shards, 1)
             .unwrap();
         assert_eq!(par_shards, ser_shards);
     }

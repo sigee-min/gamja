@@ -9,11 +9,24 @@ use model::{Error, Result, binary::read_u64_be};
 
 pub(crate) use contracts::table::is_stored_row;
 use contracts::table::{MIG_TAG, ROW_TAG};
+fn row_parts(raw: &[u8]) -> Option<(TableId, &[u8])> {
+    let rest = raw.strip_prefix(contracts::table::TABLE_KEY_PREFIX)?;
+    let (id, suffix) = rest.split_first_chunk::<8>()?;
+    let key = suffix.strip_prefix(ROW_TAG)?;
+    Some((TableId(u64::from_be_bytes(*id)), key))
+}
+
 pub(crate) fn is_row_key(key: &[u8]) -> bool {
-    key.starts_with(contracts::table::TABLE_KEY_PREFIX)
-        && key
-            .get(super::TABLE_HEADER_LEN..)
-            .is_some_and(|suffix| suffix.starts_with(ROW_TAG))
+    row_parts(key).is_some()
+}
+
+/// Classify before routing. A recognized row must have a valid ID and key.
+pub fn parse_row_key(raw: &[u8]) -> Result<Option<(TableId, TableKey)>> {
+    let Some((id, key)) = row_parts(raw) else {
+        return Ok(None);
+    };
+    id.validate()?;
+    Ok(Some((id, decode_pk_slash_sk(key)?)))
 }
 
 /// Replica owning the physical KVStore row's CAS pins.
@@ -223,9 +236,9 @@ pub fn decode_mig_release_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
 
 /// Decodes `\x82tbl/<table_id_be>/row/<pk_ord>/<sk_ord>` into `TableKey`.
 pub fn decode_row_key(table_id: TableId, raw: &[u8]) -> Result<TableKey> {
-    let prefix = row_prefix(table_id)?;
-    let rest = raw
-        .strip_prefix(prefix.as_slice())
+    table_id.validate()?;
+    let (_, rest) = row_parts(raw)
+        .filter(|(id, _)| *id == table_id)
         .ok_or_else(|| Error::Corruption("row key prefix mismatch".into()))?;
     decode_pk_slash_sk(rest)
 }

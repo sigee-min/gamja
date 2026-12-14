@@ -26,14 +26,13 @@ use crate::{
     galois::{GF_EXP, gf_pow},
     simd,
     stripe::{
-        StripeReconstructSpec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity,
-        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_count,
-        stripe_worker_count_for,
+        StripeCodec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices,
+        run_stripe_encode, stripe_chunks, stripe_worker_count,
     },
 };
 #[cfg(test)]
 use model::ChunkId;
-use model::{Error, Result, STRIPE_CHUNK_BYTES};
+use model::{Error, Result};
 use plan::LocalXorStep;
 
 /// Local Reconstruction Code `LRC(k, l, r)`.
@@ -195,96 +194,6 @@ impl LocalReconstructionCode {
         self.encode_inner(data, parity, Some(workers))
     }
 
-    #[cfg(test)]
-    pub(crate) fn encode_serial<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-    ) -> Result<()> {
-        self.encode_inner(data, parity, Some(1))
-    }
-
-    fn encode_inner<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        forced_workers: Option<usize>,
-    ) -> Result<()> {
-        if data.len() != self.data_shards {
-            return Err(Error::InvalidArgument(
-                "LRC data shard count mismatch".into(),
-            ));
-        }
-        if parity.len() != self.parity_shards() {
-            return Err(Error::InvalidArgument(
-                "LRC parity shard count mismatch".into(),
-            ));
-        }
-
-        let shard_len = data[0].as_ref().len();
-        if data.iter().any(|d| d.as_ref().len() != shard_len)
-            || parity.iter_mut().any(|p| p.as_mut().len() != shard_len)
-        {
-            return Err(Error::InvalidArgument(
-                "all LRC shards must have equal length".into(),
-            ));
-        }
-        if shard_len == 0 {
-            return Ok(());
-        }
-
-        let workers = match forced_workers {
-            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
-            None => stripe_worker_count(shard_len),
-        };
-        if workers <= 1 {
-            self.encode_range(data, parity, 0..shard_len);
-            return Ok(());
-        }
-
-        let codec = self.clone();
-        run_stripe_encode(
-            data,
-            parity,
-            shard_len,
-            workers,
-            |range, d, p| self.encode_range(d, p, range),
-            move |data_part, parity_part, len| {
-                codec.encode_range(data_part, parity_part, 0..len);
-            },
-        )
-    }
-
-    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
-        &self,
-        data: &[D],
-        parity: &mut [P],
-        range: Range<usize>,
-    ) {
-        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
-
-            for (grp, local_parity) in parity[..self.local_parities].iter_mut().enumerate() {
-                let start = grp * self.group_size;
-                let dst = &mut local_parity.as_mut()[offset..end];
-                dst.copy_from_slice(&data[start].as_ref()[offset..end]);
-                for data_shard in &data[start + 1..start + self.group_size] {
-                    simd::xor_slices(dst, &data_shard.as_ref()[offset..end]);
-                }
-            }
-
-            for (i, global_parity) in parity[self.local_parities..].iter_mut().enumerate() {
-                let row = self.global_row(i);
-                gf_mul_acc_slices(
-                    &mut global_parity.as_mut()[offset..end],
-                    data,
-                    row,
-                    offset..end,
-                );
-            }
-        }
-    }
-
     /// Pure-XOR local recovery of a single missing data or local-parity shard
     /// reading ONLY its `k / l` local peer shards.
     pub fn reconstruct_local<S: AsRef<[u8]>>(
@@ -344,10 +253,7 @@ impl LocalReconstructionCode {
             return Ok(());
         }
 
-        let workers = match forced_workers {
-            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
-            None => stripe_worker_count(shard_len),
-        };
+        let workers = stripe_worker_count(shard_len, forced_workers);
         if workers <= 1 {
             xor_peers_range(peer_shards, dst, 0..shard_len);
             return Ok(());
@@ -442,69 +348,68 @@ impl LocalReconstructionCode {
         self.reconstruct_with_plan_inner(plan, shards, Some(workers))
     }
 
-    #[cfg(test)]
-    pub(crate) fn reconstruct_with_plan_serial<S: AsMut<[u8]>>(
+    /// Reconstructs all missing shards (`!present[i]`) in place and returns the
+    /// sorted list of surviving shard indices read during reconstruction.
+    pub fn reconstruct<S: AsMut<[u8]>>(
         &self,
-        plan: &LrcDecodePlan,
         shards: &mut [S],
-    ) -> Result<()> {
-        self.reconstruct_with_plan_inner(plan, shards, Some(1))
+        present: &[bool],
+    ) -> Result<Vec<usize>> {
+        let plan = self.plan_reconstruct(present)?;
+        self.reconstruct_with_plan(&plan, shards)?;
+        Ok(plan.shards_read().to_vec())
+    }
+}
+
+impl StripeCodec for LocalReconstructionCode {
+    type Plan = LrcDecodePlan;
+    const NAME: &'static str = "LRC";
+    fn shape(&self) -> (usize, usize) {
+        (self.data_shards, self.parity_shards())
     }
 
-    fn reconstruct_with_plan_inner<S: AsMut<[u8]>>(
-        &self,
-        plan: &LrcDecodePlan,
-        shards: &mut [S],
-        forced_workers: Option<usize>,
-    ) -> Result<()> {
+    fn validate_plan(&self, plan: &Self::Plan) -> Result<()> {
         if !plan.matches_codec(self.data_shards, self.local_parities, self.global_parities) {
             return Err(Error::InvalidArgument(
                 "LRC decode plan does not match codec parameters".into(),
             ));
         }
-        if shards.len() != self.total_shards() {
-            return Err(Error::InvalidArgument(
-                "LRC shard buffer count mismatch".into(),
-            ));
-        }
+        Ok(())
+    }
+    fn is_noop(plan: &Self::Plan) -> bool {
+        plan.is_noop()
+    }
 
-        let shard_len = shards[0].as_mut().len();
-        if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
-            return Err(Error::InvalidArgument(
-                "all LRC shards must have equal length".into(),
-            ));
-        }
-        if shard_len == 0 || plan.is_noop() {
-            return Ok(());
-        }
+    fn parallel_indices(plan: &Self::Plan) -> (&[usize], Vec<usize>) {
+        (plan.shards_read(), plan.write_indices())
+    }
 
-        let workers = match forced_workers {
-            Some(max_workers) => stripe_worker_count_for(shard_len, max_workers),
-            None => stripe_worker_count(shard_len),
-        };
-        if workers <= 1 {
-            self.reconstruct_chunk_range(plan, shards, 0..shard_len);
-            return Ok(());
-        }
+    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        range: Range<usize>,
+    ) {
+        for (offset, end) in stripe_chunks(range) {
+            for (grp, local_parity) in parity[..self.local_parities].iter_mut().enumerate() {
+                let start = grp * self.group_size;
+                let dst = &mut local_parity.as_mut()[offset..end];
+                dst.copy_from_slice(&data[start].as_ref()[offset..end]);
+                for data_shard in &data[start + 1..start + self.group_size] {
+                    simd::xor_slices(dst, &data_shard.as_ref()[offset..end]);
+                }
+            }
 
-        let write_indices = plan.write_indices();
-        let codec = self.clone();
-        let plan_owned = plan.clone();
-        run_stripe_reconstruct(
-            shards,
-            StripeReconstructSpec {
-                read_indices: plan.shards_read(),
-                write_indices: &write_indices,
-                shard_len,
-                workers,
-            },
-            |range, local_shards| {
-                self.reconstruct_chunk_range(plan, local_shards, range);
-            },
-            move |remote_shards, len| {
-                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
-            },
-        )
+            for (i, global_parity) in parity[self.local_parities..].iter_mut().enumerate() {
+                let row = self.global_row(i);
+                gf_mul_acc_slices(
+                    &mut global_parity.as_mut()[offset..end],
+                    data,
+                    row,
+                    offset..end,
+                );
+            }
+        }
     }
 
     fn reconstruct_chunk_range<S: AsMut<[u8]>>(
@@ -513,9 +418,7 @@ impl LocalReconstructionCode {
         shards: &mut [S],
         range: Range<usize>,
     ) {
-        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
-
+        for (offset, end) in stripe_chunks(range) {
             // Pass 1: Local-peel XOR data shards.
             for step in &plan.local_data_steps {
                 apply_xor_step(shards, step, offset, end);
@@ -542,23 +445,10 @@ impl LocalReconstructionCode {
             }
         }
     }
-
-    /// Reconstructs all missing shards (`!present[i]`) in place and returns the
-    /// sorted list of surviving shard indices read during reconstruction.
-    pub fn reconstruct<S: AsMut<[u8]>>(
-        &self,
-        shards: &mut [S],
-        present: &[bool],
-    ) -> Result<Vec<usize>> {
-        let plan = self.plan_reconstruct(present)?;
-        self.reconstruct_with_plan(&plan, shards)?;
-        Ok(plan.shards_read().to_vec())
-    }
 }
 
 fn xor_peers_range<S: AsRef<[u8]>>(peer_shards: &[S], dst: &mut [u8], range: Range<usize>) {
-    for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
-        let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
+    for (offset, end) in stripe_chunks(range) {
         let out = &mut dst[offset..end];
         out.copy_from_slice(&peer_shards[0].as_ref()[offset..end]);
         for peer in &peer_shards[1..] {

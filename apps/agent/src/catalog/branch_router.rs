@@ -19,55 +19,20 @@ use contracts::{
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{
     MicroStoreRouter, MicroStoreShard,
-    branch::{
-        DecodedTableRow, MergeApplierRegistry, S3MergeApplier, TableBranchDecoder,
-        TableMergeApplier,
-    },
+    branch::{MergeApplierRegistry, S3MergeApplier, TableBranchDecoder, TableMergeApplier},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
 const BRANCH_SHARD_CACHE_CAP: usize = 4096;
-
-struct MicroStoreTableBranchDecoder {
-    table_router: Arc<MicroStoreTableRouter>,
-}
-
-impl TableBranchDecoder for MicroStoreTableBranchDecoder {
-    fn row_prefix(&self, snap: &volume::Snapshot, name: &str) -> Result<Vec<u8>> {
-        table::engine::branch::branch_row_prefix(snap, name)
-    }
-
-    fn decode_row(
-        &self,
-        snap: &volume::Snapshot,
-        raw_key: &[u8],
-        raw_value: Option<&[u8]>,
-    ) -> Result<Option<DecodedTableRow>> {
-        let Some(table_id) = table::engine::branch::parse_row_key_table_id(raw_key) else {
-            return Ok(None);
-        };
-        let rt = self.table_router.engine_for_table(table_id)?;
-        let Some(decoded) = rt.decode_branch_row(snap, raw_key, raw_value)? else {
-            return Ok(None);
-        };
-        Ok(Some(DecodedTableRow {
-            table_id: decoded.table_id,
-            table_name: decoded.table_name,
-            key: decoded.key,
-            pk: decoded.pk,
-            item: decoded.item,
-        }))
-    }
-}
 
 fn build_merge_registry(
     table_router: &Arc<MicroStoreTableRouter>,
     objects: Arc<dyn ObjectService>,
 ) -> Arc<MergeApplierRegistry> {
     let table_port: Arc<dyn TableMergePort> = Arc::clone(table_router) as Arc<dyn TableMergePort>;
-    let decoder: Arc<dyn TableBranchDecoder> = Arc::new(MicroStoreTableBranchDecoder {
-        table_router: Arc::clone(table_router),
-    });
+    let decoder: Arc<dyn TableBranchDecoder> = Arc::new(crate::table_runtime::BranchRows::Routed(
+        Arc::clone(table_router),
+    ));
     let s3_applier = S3MergeApplier::new(objects.clone());
     Arc::new(
         MergeApplierRegistry::new()
