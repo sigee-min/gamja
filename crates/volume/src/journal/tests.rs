@@ -753,7 +753,7 @@ fn fused_publish_survives_unavailable_fsync_and_recovers_cancelled_proof() -> Re
 }
 
 #[test]
-fn cancelled_payload_fences_until_reopen() -> Result<()> {
+fn fused_publish_bypasses_ring_cancellation_and_fences_failed_payload_syscall() -> Result<()> {
     check_cancelled_write(0, "fused_payload_dsync")
 }
 
@@ -770,10 +770,7 @@ fn check_failed_write(
     completion: rustix::io::Errno,
     wait_error: Option<rustix::io::Errno>,
 ) -> Result<()> {
-    use crate::device::{
-        DirectOp,
-        direct_io::{BatchFailure, FAIL_AT},
-    };
+    use crate::device::direct_io::{BatchFailure, CANCEL_LINKED_SQES, FAIL_AT};
     use rustix::io::Errno;
 
     let dir = tempfile::tempdir()?;
@@ -792,16 +789,9 @@ fn check_failed_write(
         )
     };
 
-    // The former WRITE -> FSYNC -> WRITE -> FSYNC chain would receive
-    // ECANCELED at its first barrier even after writing the entire payload.
-    FAIL_AT.set(Some(BatchFailure {
-        select: |ops| {
-            ops.iter()
-                .position(|op| matches!(op, DirectOp::Fsync { .. }))
-        },
-        completion: Errno::CANCELED,
-        wait_error: None,
-    }));
+    // A failed ring wait would cancel even SQE 0 in the former linked
+    // chain. The durable path must publish without ever entering that ring.
+    CANCEL_LINKED_SQES.set(true);
     for (seq, bytes) in [(1, b"docs".as_slice()), (2, b"runbook".as_slice())] {
         let published = publish(&shard, bytes)?;
         assert_eq!(published[0].sequence(), seq);
@@ -813,25 +803,13 @@ fn check_failed_write(
             .operations,
         2
     );
-    // Cancellation of either durable write must still fence, with no
-    // replay of the failed mutation and no further work on the old owner.
+    CANCEL_LINKED_SQES.set(false);
+    // An actual failed durable syscall still fences, including ECANCELED.
     FAIL_AT.set(Some(BatchFailure {
-        select: match index {
-            0 => |ops| fused_pair(ops).then_some(0),
-            _ => |ops| fused_pair(ops).then_some(1),
-        },
+        index,
         completion,
         wait_error,
     }));
-    fn fused_pair(ops: &[DirectOp<'_>]) -> bool {
-        matches!(
-            ops,
-            [
-                DirectOp::DurableWrite { link: true, .. },
-                DirectOp::DurableWrite { link: false, .. },
-            ]
-        )
-    }
     let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
     let result = publish(&shard, b"private-payload");
     FAIL_AT.set(None);
@@ -860,6 +838,10 @@ fn check_failed_write(
             "{message}"
         );
         assert!(message.contains(operation), "{message}");
+        assert!(
+            message.contains(&format!("reaped_mask_before_cancel={index},")),
+            "{message}"
+        );
         let logs = capture.snapshot();
         assert!(
             logs.lines().any(|line| {

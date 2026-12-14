@@ -139,12 +139,12 @@ fn propose_ok(eng: &ConsensusEngine, cmd: ControllerCommand) {
     eng.propose(cmd).unwrap().into_result().unwrap();
 }
 
-fn seed_hook_and_events(eng: &ConsensusEngine, url: String, events: u64) {
+fn register(eng: &ConsensusEngine, id: &str, url: String) {
     propose_ok(
         eng,
         ControllerCommand::UpsertHook {
             hook: Box::new(HookUpsertRequest {
-                id: "replay-hook".into(),
+                id: id.into(),
                 name: "Replay Hook".into(),
                 preset: HookTargetPreset::Webhook,
                 url,
@@ -158,13 +158,17 @@ fn seed_hook_and_events(eng: &ConsensusEngine, url: String, events: u64) {
                 actor: "test".into(),
                 actor_role: PeerRole::CliAdmin,
                 action: "hook_upsert".into(),
-                target: "replay-hook".into(),
+                target: id.into(),
                 confirmation_digest: None,
                 outcome: "ok".into(),
                 detail: "test".into(),
             }),
         },
     );
+}
+
+fn seed_hook_and_events(eng: &ConsensusEngine, url: String, events: u64) {
+    register(eng, "replay-hook", url);
     for seq in 1..=events {
         propose_ok(
             eng,
@@ -315,4 +319,67 @@ async fn replay_with_hook_redirects_on_follower_and_dispatches_on_leader() {
     assert_eq!(resp.status, 200);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
     srv.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn term_change_fences_retries_and_queued_targets_then_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = leader_engine(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    seed_hook_and_events(&eng, url.clone(), 1);
+    for i in 0..16 {
+        register(&eng, &format!("fanout-{i:02}"), url.clone());
+    }
+    let records = eng.store().hook_dispatch_batch(0, 1).unwrap();
+    let term = eng.require_leader().unwrap();
+    let hooks = eng.ephemeral().hooks();
+    let transfer = async {
+        // Hold the entire admission window in flight. The seventeenth
+        // registration must still be queued when the first 503 arrives.
+        let mut active = Vec::new();
+        for _ in 0..16 {
+            let (mut socket, _) = streaming::net::accept_resilient(&listener).await;
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            active.push(socket);
+        }
+        become_follower(&eng, term.get() + 1);
+        for mut socket in active {
+            socket
+                .write_all(b"HTTP/1.1 503 Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        }
+    };
+    let (result, ()) = tokio::join!(
+        hooks.dispatch_outbox_records(&eng, term, &records, None),
+        transfer
+    );
+    assert!(result.is_err());
+    assert!(eng.store().list_hook_dlq().unwrap().is_empty());
+    assert!(eng.store().hook_record_pinned(records[0].seq));
+    // Close the old endpoint. Any retry or newly admitted sibling would
+    // have left another connection in the accept queue.
+    let listener = listener.into_std().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(listener);
+    relead_at(&eng, term.get() + 2);
+    let (url, hits, server) = counting_webhook().await;
+    for registration in eng.store().hook_registrations().1 {
+        register(&eng, &registration.hook.id, url.clone());
+    }
+    let current = eng.require_leader().unwrap();
+    for _ in 0..2 {
+        hooks
+            .dispatch_outbox_records(&eng, current, &records, None)
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 17);
+    }
+    eng.shutdown();
+    server.abort();
 }

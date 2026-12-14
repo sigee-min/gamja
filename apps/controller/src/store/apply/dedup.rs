@@ -18,7 +18,7 @@ pub(super) fn apply_deduplicated_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     dedup: DeduplicatedCommand,
-    ctx: ApplyContext,
+    ctx: ApplyContext<'_>,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     let request_digest = match dedup.request_digest {
         Some(digest) => digest,

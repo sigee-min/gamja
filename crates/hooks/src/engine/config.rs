@@ -76,6 +76,7 @@ impl HookDispatchReport {
         event: &CloudEvent,
         now_ms: u64,
         id_suffix: String,
+        incarnation: u64,
     ) -> Self {
         Self {
             hook_id: hook_id.to_owned(),
@@ -84,6 +85,7 @@ impl HookDispatchReport {
             skipped_circuit_open: true,
             record: None,
             dlq_entry: Some(HookDlqEntry {
+                incarnation: Some(incarnation),
                 entry_id: format!("dlq-{id_suffix}"),
                 hook_id: hook_id.into(),
                 event: event.clone(),

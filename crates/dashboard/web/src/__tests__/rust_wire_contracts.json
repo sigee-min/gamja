@@ -1515,6 +1515,7 @@
     }
   },
   "hook_dlq_entry": {
+    "incarnation": 7,
     "entry_id": "hdlq-0001",
     "hook_id": "ops-slack",
     "event": {

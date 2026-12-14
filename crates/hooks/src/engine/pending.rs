@@ -9,6 +9,8 @@ use tokio::sync::watch;
 /// A replicated dispatcher supplies the sequence, durable lookup and commit.
 /// A returned dead letter alone is never evidence of durable completion.
 pub trait DeliveryProgress: Clone + Send + Sync + 'static {
+    /// Check the authority that admitted this dispatch, including after backoff.
+    fn check_active(&self) -> Result<()>;
     fn sequence(&self) -> Option<u64>;
     fn completed(&self, hook: &str, incarnation: u64) -> bool;
     /// Consume a dead letter on durable commit. Only an untracked caller
@@ -22,6 +24,9 @@ pub trait DeliveryProgress: Clone + Send + Sync + 'static {
 }
 
 impl DeliveryProgress for () {
+    fn check_active(&self) -> Result<()> {
+        Ok(())
+    }
     fn sequence(&self) -> Option<u64> {
         None
     }
@@ -127,6 +132,7 @@ impl HookEngine {
             exact: (window == 0 || self.config.max_dedup_entries == 0).then(|| identity.clone()),
         };
         let owner = loop {
+            progress.check_active()?;
             match self.reserve(&key, &identity)? {
                 Slot::Owner(owner) => break owner,
                 Slot::Wait(mut rx, same) => {
@@ -149,7 +155,13 @@ impl HookEngine {
                 return Ok(HookDispatchReport::suppressed_dedup(id));
             }
             let mut report = self
-                .dispatch_to_hook(id, event, now, Some(incarnation))
+                .dispatch_to_hook(
+                    id,
+                    event,
+                    now,
+                    super::delivery::Mode::Automatic(incarnation),
+                    &progress,
+                )
                 .await?;
             // Only a filter miss is ineligible. A deferred target must pass
             // through the same durable commit as a failed HTTP attempt.

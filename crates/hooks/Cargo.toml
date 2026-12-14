@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 contracts = { path = "../contracts", features = ["control"] }
+getrandom.workspace = true
 model = { path = "../model" }
 transport = { path = "../transport" }
 parking_lot.workspace = true

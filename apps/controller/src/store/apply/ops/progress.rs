@@ -4,6 +4,7 @@ use crate::store::{
     apply::{ApplyRejection, ApplyResult},
     snapshot::SnapshotDelta,
 };
+use crate::store::{PinnedEvent, apply::ApplyContext};
 use contracts::events::HookDlqEntry;
 
 fn unchanged(meta: &RaftMeta) -> ApplyResult {
@@ -18,7 +19,12 @@ fn unchanged(meta: &RaftMeta) -> ApplyResult {
 
 // Resolve sequences from Raft state, never from a caller-supplied payload.
 // A lost reply or a new leader must resume the same batch before admitting more.
-pub(super) fn pin(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta, first: u64) -> ApplyResult {
+pub(super) fn pin(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &RaftMeta,
+    first: u64,
+    ctx: ApplyContext<'_>,
+) -> ApplyResult {
     let mut batch = tx.open_table(HOOK_BATCH.def())?;
     if batch.get(first.to_be_bytes().as_slice())?.is_some() {
         return unchanged(meta);
@@ -37,10 +43,18 @@ pub(super) fn pin(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta, first: u64) ->
     let outbox = tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
     let (result, mut delta) = unchanged(meta)?;
     for seq in (first..=meta.outbox_head_seq).take(OUTBOX_DISPATCH_BATCH_LIMIT) {
-        let record = OUTBOX_EVENTS_TABLE
-            .get_from(&outbox, &seq.to_be_bytes())?
+        let key = seq.to_be_bytes();
+        let raw = outbox
+            .get(key.as_slice())?
             .ok_or_else(|| model::Error::Corruption("missing outbox record".into()))?;
-        HOOK_BATCH.put_into(&mut batch, &seq.to_be_bytes(), &record)?;
+        let record = std::sync::Arc::new(OUTBOX_EVENTS_TABLE.codec().decode(raw.value())?);
+        if record.seq != seq {
+            return Err(
+                model::Error::Corruption("outbox key does not match sequence".into()).into(),
+            );
+        }
+        batch.insert(key.as_slice(), raw.value())?;
+        ctx.hook_batch.borrow_mut().insert(seq, record.clone());
         delta.ops.pinned.push(record);
     }
     Ok((result, delta))
@@ -50,7 +64,8 @@ pub(super) fn complete(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     target: HookTarget,
-    entry: Option<Box<HookDlqEntry>>,
+    entry: Option<Box<HookDlqEntry<PinnedEvent>>>,
+    ctx: ApplyContext<'_>,
 ) -> ApplyResult {
     if target.seq <= meta.outbox_dispatch_cursor {
         return unchanged(meta);
@@ -70,24 +85,30 @@ pub(super) fn complete(
     {
         return unchanged(meta);
     }
-    let record = HOOK_BATCH
-        .get_from(&tx.open_table(HOOK_BATCH.def())?, &target.seq.to_be_bytes())?
+    let pins = ctx.hook_batch.borrow();
+    let record = pins
+        .get(&target.seq)
         .ok_or_else(|| ApplyRejection::not_found("outbox record not admitted"))?;
-    if record.event.source != target.source
-        || entry
-            .as_ref()
-            .is_some_and(|e| e.hook_id != target.hook_id || e.event != record.event)
-    {
+    if record.event.source != target.source {
         return Err(ApplyRejection::invalid_arg("hook target does not match outbox record").into());
     }
-    let (result, mut delta) = if let Some(mut entry) = entry {
+    let (result, mut delta) = if let Some(entry) = entry {
+        if entry.hook_id != target.hook_id
+            || entry.incarnation.is_some_and(|i| i != target.incarnation)
+            || entry.event != PinnedEvent::of(&record.event)?
+        {
+            return Err(
+                ApplyRejection::invalid_arg("dead letter does not match pinned event").into(),
+            );
+        }
+        let mut entry = entry.map_event(|_| record.event.clone());
         // Sequence and creation revision identify a delivery independently
         // of the engine instance. Generation zero also needs the hook id.
         entry.entry_id = format!(
             "outbox-{}-{}-{}",
             target.seq, target.incarnation, target.hook_id
         );
-        super::catalog::apply_upsert_hook_dlq(tx, meta, *entry)?
+        super::catalog::apply_upsert_hook_dlq(tx, meta, entry)?
     } else {
         unchanged(meta)?
     };

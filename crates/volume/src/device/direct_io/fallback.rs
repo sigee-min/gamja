@@ -182,6 +182,12 @@ fn execute_coalesced_read_run(run: &mut [DirectOp<'_>], codes: &mut [i32]) -> io
     Ok(())
 }
 
+pub(super) fn write_durable(file: &IoFile, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    let n = pwrite_full(file, offset, buf)?;
+    super::sync_file(file, true)?;
+    Ok(n)
+}
+
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     validate_batch_ops(ops)?;
     let mut codes = [0i32; MAX_BATCH_OPS];
@@ -207,7 +213,6 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
         let link = match op {
             DirectOp::Read { link, .. }
             | DirectOp::Write { link, .. }
-            | DirectOp::DurableWrite { link, .. }
             | DirectOp::Fsync { link, .. } => *link,
         };
         if canceled {
@@ -231,20 +236,12 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 let phys = file.translate_range(*offset, buf.len())?;
                 pwrite_full(file, phys, buf)
             }
-            DirectOp::DurableWrite {
-                file, offset, buf, ..
-            } => {
-                let phys = file.translate_range(*offset, buf.len())?;
-                pwrite_full(file, phys, buf).and_then(|n| super::sync_file(file, true).map(|()| n))
-            }
             DirectOp::Fsync { file, datasync, .. } => super::sync_file(file, *datasync).map(|()| 0),
         };
         match res {
             Ok(n) => {
                 codes[idx] = i32::try_from(n).unwrap_or(i32::MAX);
-                if link
-                    && matches!(op, DirectOp::Write { buf, .. } | DirectOp::DurableWrite { buf, .. } if n != buf.len())
-                {
+                if link && matches!(op, DirectOp::Write { buf, .. } if n != buf.len()) {
                     canceled = true;
                 }
             }

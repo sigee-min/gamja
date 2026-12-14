@@ -875,3 +875,58 @@ pub(super) mod ring_wait_tests {
         );
     }
 }
+
+#[test]
+fn durable_chain_stops_before_proof_or_wrap_on_short_or_failed_write() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = IoFile::new(open_device_file(
+        &dir.path().join("chain"),
+        DirectOpenFlags::create_new(),
+    )?);
+    let page = AlignedPage::zeroed();
+    let mut ops = [0, 1, 2].map(|i| DurableWrite {
+        file: &file,
+        offset: i * PAGE_BYTES as u64,
+        buf: page.as_slice(),
+    });
+    for failed in 0..3 {
+        for short in [false, true] {
+            let mut issued = Vec::new();
+            let results = ops::submit_durable_chain(&ops, |_, offset, buf| {
+                issued.push(offset);
+                if issued.len() == failed + 1 {
+                    if short {
+                        return Ok(0);
+                    }
+                    return Err(rustix::io::Errno::IO.into());
+                }
+                Ok(buf.len())
+            })?;
+            assert_eq!(
+                issued,
+                ops[..=failed]
+                    .iter()
+                    .map(|op| op.offset)
+                    .collect::<Vec<_>>()
+            );
+            let error = results.check_exact(failed, PAGE_BYTES).unwrap_err();
+            if short {
+                assert_eq!(error.kind(), io::ErrorKind::WriteZero);
+            } else {
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(rustix::io::Errno::IO.raw_os_error())
+                );
+            }
+            for i in failed + 1..3 {
+                assert_eq!(
+                    results.result(i).unwrap_err().raw_os_error(),
+                    Some(rustix::io::Errno::CANCELED.raw_os_error())
+                );
+            }
+        }
+    }
+    ops[2].offset += 1;
+    assert!(ops::submit_durable_chain(&ops, |_, _, _| panic!("issued before validation")).is_err());
+    Ok(())
+}

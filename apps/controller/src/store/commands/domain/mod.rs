@@ -371,7 +371,7 @@ pub enum ControllerCommand {
     /// Record terminal progress atomically with any dead letter.
     CompleteHookTarget {
         target: Box<crate::store::HookTarget>,
-        entry: Option<Box<HookDlqEntry>>,
+        entry: Option<Box<HookDlqEntry<crate::store::PinnedEvent>>>,
     },
     /// Persist a dead-letter queue entry (`HOOK_DLQ`) after failed hook delivery.
     UpsertHookDlq { entry: Box<HookDlqEntry> },

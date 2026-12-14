@@ -197,7 +197,12 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
 
     let hooks = HOOK_CONFIGS_TABLE.load_arc_map(tx, |h| h.hook.id.as_str())?;
     let mut hook_batch = PersistentMap::new();
-    for rec in HOOK_BATCH.scan_read(tx)? {
+    for row in tx.open_table(HOOK_BATCH.def())?.iter()? {
+        let (key, value) = row?;
+        let rec = HOOK_BATCH.codec().decode(value.value())?;
+        if rec.seq.to_be_bytes() != key.value() {
+            return Err(model::Error::Corruption("invalid hook batch key".into()));
+        }
         hook_batch.insert(rec.seq, Arc::new(rec));
     }
     let mut hook_outcomes = PersistentMap::new();

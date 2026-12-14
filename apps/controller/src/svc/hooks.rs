@@ -208,8 +208,15 @@ impl ControllerHooks {
                     .require_leader_term(authority)
                     .map_err(after_delivery)?;
             }
+            let progress = OutboxProgress::new(consensus, authority, rec);
             if let Some(hook_id) = target_hook_id {
-                let report = self.engine.send_test_event(hook_id, &rec.event).await?;
+                let report = self
+                    .engine
+                    .send_targeted(hook_id, &rec.event, &progress)
+                    .await?;
+                consensus
+                    .require_leader_term(authority)
+                    .map_err(after_delivery)?;
                 if let Some(entry) = report.dlq_entry {
                     persist_dlq_entry(consensus, entry)
                         .await
@@ -217,8 +224,7 @@ impl ControllerHooks {
                 }
             } else {
                 let revision = self.last_synced_hooks_rev.load(Ordering::Acquire);
-                let progress = OutboxProgress::new(consensus, authority, rec);
-                progress.admit().await?;
+                progress.admit(rec).await?;
                 self.engine
                     .dispatch_with_progress(&rec.event, now_ms(), progress)
                     .await?;

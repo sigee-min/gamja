@@ -141,6 +141,20 @@ impl RingWaitDriver for LinuxRingDriver<'_> {
     }
 }
 
+// Fused publication already runs on a blocking approval worker. Submit
+// RWF_DSYNC on that thread: no io-wq handoff and no outstanding payload
+// SQE for a failed io_uring_enter's synchronous cancel to invalidate.
+pub(super) fn write_durable(file: &IoFile, offset: u64, buf: &[u8]) -> io::Result<usize> {
+    use rustix::io::{ReadWriteFlags, pwritev2};
+    let flags = if super::fast_sync_enabled() {
+        ReadWriteFlags::empty()
+    } else {
+        ReadWriteFlags::DSYNC
+    };
+    let raw: &File = file;
+    Ok(pwritev2(raw, &[io::IoSlice::new(buf)], offset, flags)?)
+}
+
 pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults> {
     validate_batch_ops(ops)?;
     let count = ops.len();
@@ -165,9 +179,6 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                 })?,
             ),
             DirectOp::Write {
-                file, offset, buf, ..
-            }
-            | DirectOp::DurableWrite {
                 file, offset, buf, ..
             } => (
                 file.translate_range(*offset, buf.len())?,
@@ -198,8 +209,6 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
             }
             for (idx, op) in ops.iter_mut().enumerate() {
                 let (phys, len) = prepared[idx];
-                let durable =
-                    matches!(op, DirectOp::DurableWrite { .. }) && !super::fast_sync_enabled();
                 let (mut sqe, link) = match op {
                     DirectOp::Read {
                         file, buf, link, ..
@@ -211,16 +220,8 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                     ),
                     DirectOp::Write {
                         file, buf, link, ..
-                    }
-                    | DirectOp::DurableWrite {
-                        file, buf, link, ..
                     } => (
                         opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
-                            .rw_flags(if durable {
-                                rustix::io::ReadWriteFlags::DSYNC.bits() as i32
-                            } else {
-                                0
-                            })
                             .offset(phys)
                             .build(),
                         *link,

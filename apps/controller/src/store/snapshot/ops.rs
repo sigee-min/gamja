@@ -25,7 +25,7 @@ pub(in crate::store) struct OpsSnapshot {
 /// Incremental operational state mutations from a transaction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshotDelta {
-    pub(in crate::store) pinned: Vec<OutboxEventRecord>,
+    pub(in crate::store) pinned: Vec<Arc<OutboxEventRecord>>,
     pub(in crate::store) outbox_events: Vec<OutboxEventRecord>,
     pub(in crate::store) hook_changes: Vec<(String, Option<HookRegistration>)>,
     pub(in crate::store) hook_outcomes: Vec<HookTarget>,
@@ -67,7 +67,7 @@ impl OpsSnapshot {
         }
         apply_changes(&mut self.hooks, delta.hook_changes);
         for rec in delta.pinned {
-            self.hook_batch.insert(rec.seq, Arc::new(rec));
+            self.hook_batch.insert(rec.seq, rec);
         }
         while self
             .hook_batch
