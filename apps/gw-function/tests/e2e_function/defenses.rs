@@ -136,6 +136,95 @@ async fn assert_early_error(
         .unwrap()
 }
 
+/// Sign invalid JSON of exactly the allowed size. A 400 proves it reached
+/// parsing after verification. Overflow must instead stop at the HTTP reader.
+async fn assert_wire_limit(
+    fixture: &Fixture,
+    method: Method,
+    path: &str,
+    kind: Option<&str>,
+    limit: usize,
+) {
+    let mut request = fixture.prepare(method, path, None);
+    if let Some(kind) = kind {
+        request.headers.insert(
+            function::aws::wire::X_AMZ_INVOCATION_TYPE,
+            kind.parse().unwrap(),
+        );
+    }
+    request.body = vec![b'x'; limit].into();
+    fixture.sign(&mut request, path);
+    let overflow = begin_body(fixture, &request, path, Some(limit + 1)).await;
+    assert_early_error(overflow, 413, "RequestTooLargeException").await;
+    for (declared, extra) in [(Some(limit), false), (None, false), (None, true)] {
+        let mut stream = begin_body(fixture, &request, path, declared).await;
+        let (status, _) = read_head(&mut stream).await;
+        assert!(status.starts_with("HTTP/1.1 100 "), "{status}");
+        let writer = stream.get_mut();
+        if declared.is_none() {
+            writer
+                .write_all(format!("{limit:x}\r\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        writer.write_all(&request.body).await.unwrap();
+        if extra {
+            // No terminal chunk. The gateway must stop at the first excess byte.
+            writer.write_all(b"\r\n1\r\nx\r\n").await.unwrap();
+            assert_early_error(stream, 413, "RequestTooLargeException").await;
+        } else {
+            if declared.is_none() {
+                writer.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+            }
+            let (status, _) = read_head(&mut stream).await;
+            assert!(status.starts_with("HTTP/1.1 400 "), "{status}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn event_sync_and_small_global_limits_apply_before_continue_and_during_streaming() {
+    use function::aws::validation::MAX_ASYNC_PAYLOAD_BYTES;
+    use gamja_gw_function::FunctionGatewayConfig;
+    let invoke = format!("{FUNCTIONS}/fn/%69nvocations");
+    let mut config = FunctionGatewayConfig::default();
+    config.max_payload_bytes = MAX_ASYNC_PAYLOAD_BYTES * 2;
+    let sync_limit = config.max_payload_bytes;
+    let fixture = Fixture::start_with_config(config).await;
+    assert_wire_limit(
+        &fixture,
+        Method::POST,
+        &invoke,
+        Some("Event"),
+        MAX_ASYNC_PAYLOAD_BYTES,
+    )
+    .await;
+    assert_wire_limit(
+        &fixture,
+        Method::POST,
+        &invoke,
+        Some("RequestResponse"),
+        sync_limit,
+    )
+    .await;
+    drop(fixture);
+
+    let mut config = FunctionGatewayConfig::default();
+    config.max_body_bytes = 4096;
+    config.max_payload_bytes = 1024;
+    let fixture = Fixture::start_with_config(config).await;
+    assert_wire_limit(
+        &fixture,
+        Method::PUT,
+        &format!("{FUNCTIONS}/fn/configuration"),
+        None,
+        4096,
+    )
+    .await;
+    assert_wire_limit(&fixture, Method::POST, &invoke, Some("Event"), 1024).await;
+    assert_wire_limit(&fixture, Method::POST, &invoke, None, 1024).await;
+}
+
 #[tokio::test]
 async fn pre_body_auth_route_limit_and_shared_budget_reject_before_continue() {
     let fixture = Fixture::start(PassRole::Lambda).await;

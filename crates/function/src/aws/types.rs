@@ -62,6 +62,13 @@ pub enum InvocationType {
 }
 
 impl InvocationType {
+    pub(crate) fn payload_limit(self, configured: usize) -> usize {
+        match self {
+            Self::Event => configured.min(super::validation::MAX_ASYNC_PAYLOAD_BYTES),
+            Self::RequestResponse | Self::DryRun => configured,
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         match raw {
             "RequestResponse" => Some(Self::RequestResponse),
@@ -116,7 +123,7 @@ pub struct CreateFunctionRequest {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct FunctionCodeInput {
     /// Base64-encoded ZIP bundle.
-    pub zip_file: Option<String>,
+    pub(super) zip_file: Option<super::wire::ZipSpan>,
     /// S3 bucket containing the ZIP bundle.
     pub s3_bucket: Option<String>,
     /// S3 object key of the ZIP bundle.
@@ -129,7 +136,7 @@ pub struct FunctionCodeInput {
 #[serde(rename_all = "PascalCase", deny_unknown_fields)]
 pub struct UpdateFunctionCodeRequest {
     /// Base64-encoded ZIP bundle.
-    pub zip_file: Option<String>,
+    pub(super) zip_file: Option<super::wire::ZipSpan>,
     /// S3 bucket containing the ZIP bundle.
     pub s3_bucket: Option<String>,
     /// S3 object key of the ZIP bundle.

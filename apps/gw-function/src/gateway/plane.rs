@@ -4,26 +4,19 @@
 
 use function::{
     FunctionError,
-    aws::{
-        LambdaHttpResponse,
-        router::{RoutePlaneKind, classify_route_plane},
-    },
+    aws::{LambdaHttpResponse, router::RoutePlaneKind},
 };
 use gateway_kit::{
     plane::{PlaneClass, PlaneRejection},
     sigv4::VerificationFreshness,
 };
-use http::{HeaderMap, HeaderValue, Method, header};
+use http::{HeaderValue, header};
 
 /// Classify a Lambda HTTP request into [`PlaneClass::Data`] (`Invoke` and unknown routes)
 /// or [`PlaneClass::Control`] (all management CRUD/code/config/versions/aliases/policies/ESM/tags).
 #[must_use]
-pub(crate) fn classify_function_plane(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-) -> PlaneClass {
-    match classify_route_plane(method, path, headers) {
+pub(crate) fn classify_function_plane(kind: RoutePlaneKind) -> PlaneClass {
+    match kind {
         RoutePlaneKind::Invoke => PlaneClass::Data,
         RoutePlaneKind::ControlRead | RoutePlaneKind::ControlWrite => PlaneClass::Control,
         RoutePlaneKind::Unknown => PlaneClass::default_unclassified(),
@@ -34,12 +27,8 @@ pub(crate) fn classify_function_plane(
 /// routes use [`VerificationFreshness::LiveControlPlane`], while read-only CP and all DP
 /// routes remain cache-backed (`CachedDataPlane`).
 #[must_use]
-pub(crate) fn freshness_for_function_route(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-) -> VerificationFreshness {
-    match classify_route_plane(method, path, headers) {
+pub(crate) fn freshness_for_function_route(kind: RoutePlaneKind) -> VerificationFreshness {
+    match kind {
         RoutePlaneKind::ControlWrite => VerificationFreshness::LiveControlPlane,
         RoutePlaneKind::Invoke | RoutePlaneKind::ControlRead | RoutePlaneKind::Unknown => {
             VerificationFreshness::CachedDataPlane
@@ -64,8 +53,9 @@ pub(crate) fn plane_rejection_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use function::aws::router::classify_route_plane;
     use gateway_kit::plane::{AdmissionPlane, RejectionReason};
-    use http::StatusCode;
+    use http::{HeaderMap, Method, StatusCode};
 
     #[test]
     fn function_plane_classification_and_freshness_cover_invoke_cp_and_unknown() {
@@ -78,12 +68,16 @@ mod tests {
             "/2015-03-31/functions/arn%3Aaws%3Alambda%3Aus-east-1%3Aroot%3Afunction%3Amy-fn/invocations/",
         ] {
             assert_eq!(
-                classify_function_plane(&Method::POST, invoke_path, &empty),
+                classify_function_plane(classify_route_plane(&Method::POST, invoke_path, &empty)),
                 PlaneClass::Data,
                 "POST {invoke_path}"
             );
             assert_eq!(
-                freshness_for_function_route(&Method::POST, invoke_path, &empty),
+                freshness_for_function_route(classify_route_plane(
+                    &Method::POST,
+                    invoke_path,
+                    &empty
+                )),
                 VerificationFreshness::CachedDataPlane,
                 "POST {invoke_path}"
             );
@@ -157,12 +151,12 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                classify_function_plane(&method, path, &empty),
+                classify_function_plane(classify_route_plane(&method, path, &empty)),
                 PlaneClass::Control,
                 "{method} {path}"
             );
             assert_eq!(
-                freshness_for_function_route(&method, path, &empty),
+                freshness_for_function_route(classify_route_plane(&method, path, &empty)),
                 expected_freshness,
                 "{method} {path}"
             );
@@ -180,12 +174,12 @@ mod tests {
             (Method::DELETE, "/2017-03-31/tags"),
         ] {
             assert_eq!(
-                classify_function_plane(&method, path, &empty),
+                classify_function_plane(classify_route_plane(&method, path, &empty)),
                 PlaneClass::Data,
                 "{method} {path}"
             );
             assert_eq!(
-                freshness_for_function_route(&method, path, &empty),
+                freshness_for_function_route(classify_route_plane(&method, path, &empty)),
                 VerificationFreshness::CachedDataPlane,
                 "{method} {path}"
             );

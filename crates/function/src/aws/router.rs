@@ -1,6 +1,8 @@
 //! Side-effect-free Lambda REST route and IAM classification.
 
-pub use super::plane_classify::{RoutePlaneKind, classify_route_plane};
+pub use super::plane_classify::{
+    MatchedRequest, RoutePlaneKind, body_too_large, classify_route_plane,
+};
 use super::{
     dlq_router::{parse_list_dead_letters, parse_redrive_dead_letters},
     error::{FunctionError, FunctionResult},
@@ -8,7 +10,7 @@ use super::{
         EsmRoute, parse_create_esm, parse_delete_esm, parse_get_esm, parse_list_esm,
         parse_update_esm,
     },
-    plane_classify::{RouteMatch, match_route},
+    plane_classify::{BodyLimit, RouteMatch},
     policy_router::{PolicyRoute, parse_add_permission, parse_get_policy, parse_remove_permission},
     types::{
         CreateAliasRequest, CreateFunctionRequest, InvocationType, LogType, PublishVersionRequest,
@@ -22,14 +24,13 @@ use super::{
         validate_role_arn,
     },
     wire::{
-        LambdaHttpRequest, Query, X_AMZ_CLIENT_CONTEXT, X_AMZ_INVOCATION_TYPE, X_AMZ_LOG_TYPE,
-        header_str, parse_body,
+        LambdaHttpRequest, Query, X_AMZ_CLIENT_CONTEXT, X_AMZ_LOG_TYPE, header_str, parse_body,
     },
 };
+use crate::ports::S3CodeFetcher;
 use crate::{record::VersionRef, service::InvokeInput};
 use contracts::{authz::Arn, iam_actions::lambda as action};
-use http::{HeaderMap, Method};
-use model::encoding::percent_decode_utf8;
+use std::sync::Arc;
 
 pub const FUNCTIONS_PREFIX: &str = "/2015-03-31/functions";
 pub(super) const EVENT_INVOKE_FUNCTIONS_PREFIX: &str = "/2019-09-25/functions";
@@ -156,6 +157,7 @@ pub struct ClassifiedLambdaRequest {
     pub(super) request_id: String,
     pub(super) namespace: String,
     pub(super) body_len: usize,
+    pub(super) limit: BodyLimit,
     pub(super) authorization: RouteAuthorization,
     pub(super) route: LambdaRoute,
 }
@@ -165,47 +167,59 @@ impl ClassifiedLambdaRequest {
         &self.authorization
     }
 
+    /// Only code uploads with an authorized object ARN need session credentials.
+    pub fn s3_fetcher(
+        &self,
+        build: impl FnOnce() -> Option<Arc<dyn S3CodeFetcher>>,
+    ) -> Option<Arc<dyn S3CodeFetcher>> {
+        self.authorization.s3_code_arn.as_ref()?;
+        build()
+    }
+
     pub fn route(&self) -> &LambdaRoute {
         &self.route
     }
 }
 
-/// Normalize a Lambda REST path by stripping a single trailing slash.
-pub(super) fn normalize_path(path: &str) -> &str {
-    path.strip_suffix('/').unwrap_or(path)
-}
-
-/// Maximum HTTP body bytes allowed for the method and path before request parsing.
-pub fn request_body_limit(method: &Method, path: &str, code: usize, invoke: usize) -> usize {
-    match match_route(method, path, &HeaderMap::new()) {
-        Ok(RouteMatch::CreateFunction | RouteMatch::UpdateFunctionCode(_)) => code,
-        Ok(RouteMatch::Invoke(_)) => invoke,
-        _ => 262_144,
-    }
-}
-
-/// Resolve a request's operation, IAM action, and target ARN for a caller in `namespace`.
+/// Resolve an already buffered request for a caller in the verified namespace.
 pub fn classify_request(
     req: &LambdaHttpRequest,
     region: &str,
     namespace: &str,
 ) -> FunctionResult<ClassifiedLambdaRequest> {
-    let matched = match_route(&req.method, &req.path, &req.headers)?;
-    let query = Query::parse(&req.query)?;
-    let parser = RouteParser {
-        req,
-        query: &query,
-        region,
-        namespace,
-    };
-    let (authorization, route) = parser.parse_matched(matched)?;
-    Ok(ClassifiedLambdaRequest {
-        request_id: req.request_id.clone(),
-        namespace: namespace.to_owned(),
-        body_len: req.body.len(),
-        authorization,
-        route,
-    })
+    MatchedRequest::new(req.clone()).classify(region, namespace)
+}
+
+impl MatchedRequest {
+    pub fn classify(
+        self,
+        region: &str,
+        namespace: &str,
+    ) -> FunctionResult<ClassifiedLambdaRequest> {
+        let Self {
+            mut request,
+            matched,
+            limit,
+        } = self;
+        let body_len = request.body.len();
+        let matched = matched?;
+        let query = Query::parse(&request.query)?;
+        let (authorization, route) = RouteParser {
+            req: &mut request,
+            query: &query,
+            region,
+            namespace,
+        }
+        .parse_matched(matched)?;
+        Ok(ClassifiedLambdaRequest {
+            request_id: request.request_id,
+            body_len,
+            limit,
+            namespace: namespace.to_owned(),
+            authorization,
+            route,
+        })
+    }
 }
 
 type ParsedRoute = (RouteAuthorization, LambdaRoute);
@@ -221,33 +235,15 @@ pub(super) fn unknown_operation() -> FunctionError {
     FunctionError::ResourceNotFound("Unknown Lambda API operation".into())
 }
 
-/// Split the path below `prefix` into decoded segments, or `None` outside `prefix`.
-pub(super) fn decode_segments(path: &str, prefix: &str) -> FunctionResult<Option<Vec<String>>> {
-    let Some(rest) = path.strip_prefix(prefix) else {
-        return Ok(None);
-    };
-    if rest.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let Some(rest) = rest.strip_prefix('/') else {
-        return Ok(None);
-    };
-    let segments = rest
-        .split('/')
-        .map(|seg| percent_decode_utf8(seg).map_err(FunctionError::from))
-        .collect::<FunctionResult<_>>()?;
-    Ok(Some(segments))
-}
-
 struct RouteParser<'a> {
-    req: &'a LambdaHttpRequest,
+    req: &'a mut LambdaHttpRequest,
     query: &'a Query,
     region: &'a str,
     namespace: &'a str,
 }
 
 impl RouteParser<'_> {
-    fn parse_matched(&self, matched: RouteMatch) -> FunctionResult<ParsedRoute> {
+    fn parse_matched(&mut self, matched: RouteMatch) -> FunctionResult<ParsedRoute> {
         match matched {
             RouteMatch::ListInvocations => {
                 let body: crate::history::ListInvocationsRequest = parse_body(&self.req.body)?;
@@ -326,8 +322,8 @@ impl RouteParser<'_> {
                     LambdaRoute::ListVersionsByFunction { name, page }
                 })
             }
-            RouteMatch::Invoke(name) => {
-                let input = self.invoke_input()?;
+            RouteMatch::Invoke(name, kind) => {
+                let input = self.invoke_input(kind)?;
                 self.qualified(action::INVOKE_FUNCTION, &name, |target| {
                     LambdaRoute::Invoke { target, input }
                 })
@@ -464,7 +460,7 @@ impl RouteParser<'_> {
         Ok(())
     }
 
-    fn create_function(&self) -> FunctionResult<ParsedRoute> {
+    fn create_function(&mut self) -> FunctionResult<ParsedRoute> {
         let mut request: CreateFunctionRequest = parse_body(&self.req.body)?;
         let raw_name = request
             .function_name
@@ -474,6 +470,7 @@ impl RouteParser<'_> {
         validate_role_arn(&role, self.namespace)?;
         let code = request.code.take().ok_or_else(|| missing_member("code"))?;
         let code_source = validate_code_source(
+            std::mem::take(&mut self.req.body),
             code.zip_file,
             code.s3_bucket,
             code.s3_key,
@@ -495,9 +492,10 @@ impl RouteParser<'_> {
         Ok((authz, route))
     }
 
-    fn update_function_code(&self, raw_name: &str) -> FunctionResult<ParsedRoute> {
+    fn update_function_code(&mut self, raw_name: &str) -> FunctionResult<ParsedRoute> {
         let mut request: UpdateFunctionCodeRequest = parse_body(&self.req.body)?;
         let code_source = validate_code_source(
+            std::mem::take(&mut self.req.body),
             request.zip_file.take(),
             request.s3_bucket.take(),
             request.s3_key.take(),
@@ -516,21 +514,17 @@ impl RouteParser<'_> {
         Ok((authz, route))
     }
 
-    fn invoke_input(&self) -> FunctionResult<InvokeInput> {
+    fn invoke_input(
+        &self,
+        invocation_type: FunctionResult<InvocationType>,
+    ) -> FunctionResult<InvokeInput> {
         let headers = &self.req.headers;
         if headers.contains_key(X_AMZ_CLIENT_CONTEXT) {
             return Err(FunctionError::invalid(
                 "'X-Amz-Client-Context' is not supported",
             ));
         }
-        let invocation_type = match header_str(headers, &X_AMZ_INVOCATION_TYPE)? {
-            None => InvocationType::default(),
-            Some(raw) => InvocationType::parse(raw).ok_or_else(|| {
-                FunctionError::invalid(
-                    "Value at 'invocationType' failed to satisfy constraint: Member must satisfy enum value set: [Event, RequestResponse, DryRun]",
-                )
-            })?,
-        };
+        let invocation_type = invocation_type?;
         let log_type = match header_str(headers, &X_AMZ_LOG_TYPE)? {
             None => LogType::default(),
             Some(raw) => LogType::parse(raw).ok_or_else(|| {

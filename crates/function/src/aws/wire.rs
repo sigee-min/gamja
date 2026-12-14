@@ -131,6 +131,79 @@ impl Query {
     }
 }
 
+/// Serde borrows the raw JSON token, including escapes, without building its
+/// string scratch buffer. Resolve the span only against the same live body.
+/// The address is used exclusively for checked offset arithmetic.
+#[derive(Clone)]
+pub(super) struct ZipSpan {
+    start: usize,
+    len: usize,
+}
+
+impl<'de> serde::Deserialize<'de> for ZipSpan {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = <&serde_json::value::RawValue>::deserialize(deserializer)?.get();
+        let text = raw
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .ok_or_else(|| serde::de::Error::custom("ZipFile must be a string"))?;
+        Ok(Self {
+            start: text.as_ptr().addr(),
+            len: text.len(),
+        })
+    }
+}
+
+impl ZipSpan {
+    pub(super) fn extract(self, body: Bytes) -> FunctionResult<String> {
+        let invalid = || FunctionError::invalid("'ZipFile' must be base64-encoded");
+        let start = self
+            .start
+            .checked_sub(body.as_ptr().addr())
+            .ok_or_else(invalid)?;
+        let end = start
+            .checked_add(self.len)
+            .filter(|&n| n <= body.len())
+            .ok_or_else(invalid)?;
+        // Bytes transfers the unique gateway allocation to Vec and compacts
+        // the slice at its start. Unescape in that same allocation. The only
+        // JSON escapes that can spell base64 are solidus and ASCII \u00XX.
+        let mut body = body;
+        body.truncate(end);
+        bytes::Buf::advance(&mut body, start);
+        let mut buf = Vec::from(body);
+        if let Some(mut read) = buf.iter().position(|&b| b == b'\\') {
+            let mut write = read;
+            while read < buf.len() {
+                let byte = match &buf[read..] {
+                    [b'\\', b'/', ..] => {
+                        read += 2;
+                        b'/'
+                    }
+                    [b'\\', b'u', b'0', b'0', hi, lo, ..] => {
+                        let value = model::hex::nibble(*hi)
+                            .zip(model::hex::nibble(*lo))
+                            .map(|(h, l)| (h << 4) | l)
+                            .filter(u8::is_ascii)
+                            .ok_or_else(invalid)?;
+                        read += 6;
+                        value
+                    }
+                    [b'\\', ..] | [] => return Err(invalid()),
+                    [byte, ..] => {
+                        read += 1;
+                        *byte
+                    }
+                };
+                buf[write] = byte;
+                write += 1;
+            }
+            buf.truncate(write);
+        }
+        String::from_utf8(buf).map_err(|_| invalid())
+    }
+}
+
 /// Parse a JSON request body, treating an empty body as `{}`.
 pub(super) fn parse_body<T: DeserializeOwned>(body: &[u8]) -> FunctionResult<T> {
     let body = if body.is_empty() { b"{}" } else { body };

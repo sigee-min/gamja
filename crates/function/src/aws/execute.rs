@@ -35,14 +35,12 @@ where
         request_id,
         namespace,
         body_len,
+        limit,
         route,
         ..
     } = classified;
-    let max_body = service.policy().max_body_bytes;
-    let result = if body_len > max_body {
-        Err(FunctionError::RequestTooLarge(format!(
-            "Request must be smaller than {max_body} bytes"
-        )))
+    let result = if let Err(error) = limit.check(service.policy(), [body_len as u64]) {
+        Err(error)
     } else if route.is_mutation() {
         let service = Arc::clone(service);
         tokio::spawn(async move { run_route(&service, &namespace, route, s3_fetcher).await })
