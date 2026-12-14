@@ -17,12 +17,42 @@ use std::sync::Arc;
 #[derive(Clone, Default)]
 pub struct MultiplexServices {
     pub data: DataPlaneServices,
+    pub publications: Option<Arc<dyn contracts::stack_rpc::mutation::ServiceOwner>>,
     pub replication: ReplicationPlaneServices,
     pub control: ControlPlaneServices,
     pub extensions: MultiplexRouter,
 }
 
 impl MultiplexServices {
+    pub fn with_publications(
+        mut self,
+        owner: Arc<dyn contracts::stack_rpc::mutation::ServiceOwner>,
+    ) -> Self {
+        self.publications = Some(owner);
+        self
+    }
+
+    pub(in crate::server) fn publication(
+        &self,
+        role: Option<pki::PeerRole>,
+        path: &str,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        use contracts::stack_rpc::{decode, encode, mutation::ServiceCall};
+        let call: ServiceCall = decode(bytes)?;
+        let (required, route) = crate::client::publication::destination(&call);
+        if role != Some(required) || path != route {
+            return Err(model::Error::Unauthorized);
+        }
+        encode(
+            &self
+                .publications
+                .as_ref()
+                .ok_or(model::Error::FeatureNotActive)?
+                .execute(call)?,
+        )
+    }
+
     pub fn builder() -> MultiplexServicesBuilder {
         MultiplexServicesBuilder::default()
     }

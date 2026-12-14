@@ -5,6 +5,7 @@ mod files;
 mod objects;
 mod pool;
 mod pool_wrappers;
+pub(crate) mod publication;
 pub mod rdb;
 pub(crate) mod slab;
 pub mod sqs;

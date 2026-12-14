@@ -1,0 +1,220 @@
+//! Per-attempt authorization. Evidence is never
+//! reconstructed from the client header or persisted in a creation receipt.
+use super::{SigV4Request, canonical::single_header_str, parse_authorization};
+use crate::{Authority, authz::AuthzRequest, revocation::load_remote_epoch_raw};
+use contracts::{
+    authz::{Arn, Principal},
+    headers::{STACK_MUTATION, amz},
+    shield::{parse_quarantine_revision, quarantine_revision_key},
+    stack_rpc::mutation::{Action, EpochGuards, Kind, MutationContext},
+    table::{GetItemReq, platform_specs::shield_quarantine_spec},
+};
+use model::{Error, Result, time::now_ms};
+
+pub struct StackAllow {
+    caller: Principal,
+    region: String,
+    context: MutationContext,
+    instance: Option<contracts::containers::BucketInstance>,
+    guards: EpochGuards,
+}
+
+impl StackAllow {
+    pub fn into_evaluation(self) -> contracts::stack_rpc::mutation::Evaluated {
+        contracts::stack_rpc::mutation::Evaluated {
+            account: self.caller.namespace().to_owned(),
+            arn: self.caller.arn().to_owned(),
+            userid: self.caller.userid().to_owned(),
+            region: self.region,
+            context: self.context,
+            guards: self.guards,
+        }
+    }
+
+    pub fn caller(&self) -> &Principal {
+        &self.caller
+    }
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+    pub fn context(&self) -> &MutationContext {
+        &self.context
+    }
+    pub fn instance(&self) -> Option<contracts::containers::BucketInstance> {
+        self.instance
+    }
+    pub fn guards(&self) -> &EpochGuards {
+        &self.guards
+    }
+}
+
+fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
+    let headers = request.headers;
+    let raw = single_header_str(headers, STACK_MUTATION)?.ok_or(Error::Unauthorized)?;
+    let auth =
+        single_header_str(headers, http::header::AUTHORIZATION)?.ok_or(Error::Unauthorized)?;
+    let parsed = parse_authorization(auth)?;
+    if !parsed.signed_headers.contains(&STACK_MUTATION)
+        || (headers.contains_key(amz::TARGET) && !parsed.signed_headers.contains(&amz::TARGET))
+        || single_header_str(headers, amz::CONTENT_SHA256)?
+            != Some(super::sha256_hex(request.body).as_str())
+    {
+        return Err(Error::Unauthorized);
+    }
+    MutationContext::decode(raw, request.body)
+}
+
+/// Service configuration supplied by the trusted gateway. This is never
+/// extracted from credential scope or from the mutation header.
+pub struct StackVerifier<'a> {
+    pub region: &'a str,
+    pub services: &'a [&'a str],
+    pub max_clock_skew_secs: u64,
+    pub sync_deadline_ms: u64,
+}
+
+impl Authority {
+    /// The gateway supplies the action and ARN derived from the actual route.
+    /// Capture all counters *before* resolving the signing session or its role.
+    pub async fn authorize_stack(
+        &self,
+        request: SigV4Request<'_>,
+        verifier: &StackVerifier<'_>,
+        check: AuthzRequest<'_>,
+    ) -> Result<StackAllow> {
+        let context = signed_context(request)?;
+        let region = verifier.region;
+        let service = context.service().sigv4_name();
+        if !verifier.services.contains(&service)
+            || check.action != context.permission()?
+            || check.tag_loader.is_some()
+            || !check.resource_tags.is_empty()
+            || !check.existing_object_tags.is_empty()
+            || check.resource_policy_json.is_some()
+            || check.resource_policy_namespace.is_some()
+        {
+            return Err(Error::Unauthorized);
+        }
+        match (context.kind, &context.action) {
+            (Kind::BucketPolicy, _) | (Kind::Bucket, Action::Delete(_)) => {
+                let instance = check.bucket_instance.ok_or(Error::Unauthorized)?;
+                if instance.owner_generation == 0 || instance.revision == 0 {
+                    return Err(Error::Unauthorized);
+                }
+                if context.kind == Kind::BucketPolicy
+                    && context.dependencies.get("bucket") != Some(&instance.id())
+                {
+                    return Err(Error::Unauthorized);
+                }
+                match &context.action {
+                    Action::Delete(id) | Action::Update(id) if *id != instance.id() => {
+                        return Err(Error::Unauthorized);
+                    }
+                    _ => {}
+                }
+            }
+            (Kind::Table | Kind::Queue, _) if check.bucket_instance.is_some() => {
+                return Err(Error::Unauthorized);
+            }
+            _ => {}
+        }
+        // Avoid triggering provisioning through the ordinary auth table
+        // resolver during recovery, even when a required table is missing.
+        for spec in [
+            contracts::table::platform_specs::auth_policies_spec(),
+            contracts::table::platform_specs::auth_resource_policies_spec(),
+            contracts::table::platform_specs::auth_sessions_spec(),
+        ] {
+            self.tables
+                .resolve_readonly(&spec.name)?
+                .ok_or(Error::FeatureNotActive)?;
+        }
+        let (policy, resource) = self.authz_store.epoch_preimages()?;
+        let (rev, raw) = load_remote_epoch_raw(&self.records)?;
+        let credentials = raw.map(|_| rev);
+        let quarantine = self
+            .tables
+            .resolve_readonly(&shield_quarantine_spec().name)?
+            .ok_or(Error::FeatureNotActive)?;
+        let quarantine = self
+            .tables
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: quarantine,
+                key: quarantine_revision_key(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+            .as_ref()
+            .map(parse_quarantine_revision)
+            .transpose()?;
+        let start = now_ms();
+        if start >= verifier.sync_deadline_ms {
+            return Err(Error::Unauthorized);
+        }
+        let (access, session) = self
+            .verify_sigv4_session_detailed_with_freshness(
+                request,
+                region,
+                &[service],
+                verifier.max_clock_skew_secs,
+                start / 1000,
+                crate::VerificationFreshness::LiveControlPlane,
+            )
+            .await
+            .map_err(Error::from)?;
+        if self
+            .check_session_quarantine_live(&access, &session, start / 1000)
+            .await?
+        {
+            return Err(contracts::QuarantineSet::denied_error());
+        }
+        let caller = session.authz_principal().ok_or(Error::Unauthorized)?;
+        if !session.local_stack_identity()
+            || !caller.is_authenticated()
+            || caller.namespace() != context.target.account
+            || caller
+                .issuer()
+                .is_some_and(|iss| !matches!(iss, "local" | "sts" | ""))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let arn = match context.kind {
+            Kind::Bucket | Kind::BucketPolicy => Arn::s3_bucket(&context.name),
+            Kind::Table => Arn::table(region, caller.namespace(), &context.name),
+            Kind::Queue => Arn::sqs_queue(region, caller.namespace(), &context.name),
+        };
+        if contracts::authz::parse_arn(check.resource)?.to_gamja_arn() != arn.to_gamja_arn() {
+            return Err(Error::Unauthorized);
+        }
+        // Never interpret an unavailable tag source as an empty tag set:
+        // a deny clause may depend on a mutable tag.
+        let mut check = check;
+        check.tag_loader = Some(&|_| Err(Error::Unauthorized));
+        check.inline_policy_json = session.inline_policy_json();
+        check.session_policy_json = session.session_policy_json();
+        check.email_verified = session.email_verified();
+        let deadline = self
+            .authorizer
+            .authorize_stack_at(caller, &check, policy, resource, start)?;
+        let guards = EpochGuards::new(
+            policy,
+            resource,
+            credentials,
+            quarantine,
+            deadline.min(verifier.sync_deadline_ms),
+        )?;
+        Ok(StackAllow {
+            caller: caller.clone(),
+            region: region.to_owned(),
+            context,
+            instance: check.bucket_instance,
+            guards,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -195,7 +195,50 @@ impl Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<(Decision, S3EventOwner)> {
         let snapshot = self.eval_snapshot(freshness)?;
-        match self.prepare_stage4(principal, req, freshness, &snapshot)? {
+        self.authorize_at(principal, req, freshness, &snapshot)
+    }
+
+    pub(crate) fn authorize_stack_at(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        policy: Option<u64>,
+        resource: Option<u64>,
+        now_ms: u64,
+    ) -> Result<u64> {
+        let snapshot = EvalSnapshot {
+            policy_epoch: policy.unwrap_or_default(),
+            resource_epoch: resource.unwrap_or_default(),
+            now_ms,
+            issuer_active: OnceCell::new(),
+        };
+        let sync = self.last_security_sync_ms.load(Ordering::Acquire);
+        let (decision, _) = self.authorize_at(
+            principal,
+            req,
+            VerificationFreshness::LiveControlPlane,
+            &snapshot,
+        )?;
+        if !decision.is_allow() {
+            return Err(Error::Unauthorized);
+        }
+        // IAM time conditions, credential expiry and SigV4 checks use whole seconds.
+        let deadline = (now_ms / 1000 + 1).saturating_mul(1000);
+        Ok(if self.max_staleness_ms == 0 {
+            deadline
+        } else {
+            deadline.min(sync.saturating_add(self.max_staleness_ms).saturating_add(1))
+        })
+    }
+
+    fn authorize_at(
+        &self,
+        principal: &Principal,
+        req: &AuthzRequest<'_>,
+        freshness: VerificationFreshness,
+        snapshot: &EvalSnapshot,
+    ) -> Result<(Decision, S3EventOwner)> {
+        match self.prepare_stage4(principal, req, freshness, snapshot)? {
             PreparedEval::PrePolicyDeny(stage, detail, reason) => {
                 let kind = reason.kind;
                 let build_trace = || {

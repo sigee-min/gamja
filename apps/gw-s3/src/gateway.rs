@@ -242,6 +242,12 @@ impl S3GatewayNode {
             cluster_tls.clone(),
         )
         .await?;
+        s3_cfg.security.stack = Some(Arc::new(crate::stack::StackS3 {
+            pool: pool.clone(),
+            authority: authority.clone(),
+            sync: sync_tracker.clone(),
+            quarantine: pipeline.quarantine.clone(),
+        }));
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);

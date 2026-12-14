@@ -382,7 +382,7 @@ async fn authorize_request(
     })
 }
 
-fn extract_sigv4_region(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_sigv4_region(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let cred_part = raw.split("Credential=").nth(1)?.split(',').next()?.trim();
     let mut parts = cred_part.split('/');
@@ -416,7 +416,7 @@ fn extract_session_token(
     Ok(first)
 }
 
-fn extract_bucket_from_path(path: &str) -> Result<String> {
+pub(crate) fn extract_bucket_from_path(path: &str) -> Result<String> {
     let trimmed = path.trim_start_matches('/').trim_end_matches('/');
     if trimmed.is_empty() || trimmed.contains('/') {
         return Err(Error::InvalidArgument(
@@ -428,7 +428,7 @@ fn extract_bucket_from_path(path: &str) -> Result<String> {
     Ok(decoded)
 }
 
-async fn read_bounded_body(
+pub(crate) async fn read_bounded_body(
     mut body: hyper::body::Incoming,
     max_bytes: usize,
 ) -> std::result::Result<Vec<u8>, Box<Response<Body>>> {

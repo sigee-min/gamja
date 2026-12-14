@@ -113,6 +113,7 @@ pub enum QuarantineMode {
 /// Single canonical SigV4 + IAM Authorizer verifier shared across gateways.
 #[derive(Clone)]
 pub struct GatewaySigV4Authorizer {
+    pub stack_pool: Option<transport::AgentPool>,
     region: String,
     allowed_services: &'static [&'static str],
     max_clock_skew_secs: u64,
@@ -133,6 +134,7 @@ impl GatewaySigV4Authorizer {
             max_clock_skew_secs,
             authority,
             sync_tracker: None,
+            stack_pool: None,
         }
     }
 
@@ -166,6 +168,62 @@ impl GatewaySigV4Authorizer {
             return Err(GatewaySigV4Error::StaleSecuritySync);
         }
         Ok(())
+    }
+
+    /// One forward per live Allow. Any uncertain outcome goes back to
+    /// the caller so a retry must repeat the entire signature and IAM check.
+    pub async fn publish_stack(
+        &self,
+        request: SigV4Request<'_>,
+        check: auth::authz::AuthzRequest<'_>,
+        effect: contracts::stack_rpc::mutation::Effect,
+    ) -> model::Result<Vec<u8>> {
+        let mut request_check = check;
+        if let contracts::stack_rpc::mutation::Effect::CreateQueue { tags, .. } = &effect {
+            request_check.request_tags = tags;
+        }
+        let evaluation = self
+            .authorize_stack(request, request_check)
+            .await?
+            .into_evaluation();
+        let reply = self
+            .stack_pool
+            .as_ref()
+            .ok_or(model::Error::FeatureNotActive)?
+            .publish_stack_resource(&contracts::stack_rpc::mutation::ServiceCall {
+                evaluation,
+                effect,
+            })
+            .await?;
+        contracts::stack_rpc::encode(&reply)
+    }
+
+    /// Stack dispatch consumes a signed service operation and can never
+    /// downgrade to anonymous or cached authorization.
+    pub async fn authorize_stack(
+        &self,
+        request: SigV4Request<'_>,
+        check: auth::authz::AuthzRequest<'_>,
+    ) -> model::Result<auth::sigv4::stack::StackAllow> {
+        self.check_sync_freshness()
+            .map_err(|_| model::Error::Unauthorized)?;
+        let sync_deadline_ms = self.sync_tracker.as_ref().map_or(u64::MAX, |tracker| {
+            tracker
+                .last_sync_at_ms()
+                .saturating_add(tracker.max_staleness_ms())
+                .saturating_add(1)
+        });
+        let verifier = auth::sigv4::stack::StackVerifier {
+            region: &self.region,
+            services: self.allowed_services,
+            max_clock_skew_secs: self.max_clock_skew_secs,
+            sync_deadline_ms,
+        };
+        self.authority
+            .as_ref()
+            .ok_or(model::Error::Unauthorized)?
+            .authorize_stack(request, &verifier, check)
+            .await
     }
 
     /// Check that a SigV4 Authorization header names an active credential before reading a body.

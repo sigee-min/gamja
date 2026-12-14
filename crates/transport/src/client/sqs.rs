@@ -137,7 +137,7 @@ impl SqsRpcClient {
     }
 }
 
-fn format_sqs_shard_key(ns: &str, name: &str) -> Vec<u8> {
+pub(super) fn format_sqs_shard_key(ns: &str, name: &str) -> Vec<u8> {
     let ns = if ns.is_empty() { "root" } else { ns };
     let mut key = Vec::with_capacity(6 + ns.len() + name.len());
     key.extend_from_slice(b"sqs\0");

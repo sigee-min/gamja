@@ -1,0 +1,179 @@
+//! Live S3 Allow followed by an exact catalog candidate and a pure owner plan.
+use auth::{Authority, SigV4Request, authz::AuthzRequest};
+use contracts::{
+    authz::AuthMethod,
+    containers::ownership::{
+        BucketOwnership, BucketPolicy, ExistingPolicyTables, OwnerSource, PolicyWrite,
+    },
+    stack_rpc::{
+        bucket::Projection,
+        mutation::{Action, Effect, Kind, LiveBinding, ServiceCall, ServiceReply},
+    },
+};
+use gateway_kit::{security::SecuritySyncTracker, sigv4::GatewaySigV4Authorizer};
+use model::{Error, Result};
+use std::sync::Arc;
+
+pub(crate) struct StackS3 {
+    pub pool: transport::AgentPool,
+    pub authority: Arc<Authority>,
+    pub sync: Arc<SecuritySyncTracker>,
+    pub quarantine: Arc<contracts::QuarantineSet>,
+}
+
+#[async_trait::async_trait]
+impl s3::bucket::StackPort for StackS3 {
+    async fn publish(
+        &self,
+        request: SigV4Request<'_>,
+        region: &str,
+        check: AuthzRequest<'_>,
+    ) -> Result<Vec<u8>> {
+        let verifier =
+            GatewaySigV4Authorizer::new(region, &["s3"], 900, Some(self.authority.clone()))
+                .with_sync_tracker(self.sync.clone());
+        let allow = verifier.authorize_stack(request, check).await?;
+        let principal = allow.caller().clone();
+        let instance = allow.instance();
+        let key = auth::sigv4::authorization_access_key(request.headers)
+            .map_err(Error::from)?
+            .ok_or(Error::Unauthorized)?;
+        if principal.auth_method() != AuthMethod::SigV4
+            || self.quarantine.is_quarantined(key)
+            || principal
+                .quarantine_keys()
+                .iter()
+                .any(|v| self.quarantine.is_quarantined(v))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let recover = allow.context().action == Action::Recover;
+        let mut call = ServiceCall {
+            evaluation: allow.into_evaluation(),
+            effect: if recover {
+                Effect::Recover
+            } else {
+                Effect::InspectBucket
+            },
+        };
+        let reply = self.pool.publish_stack_resource(&call).await?;
+        let authorizer = self.authority.authorizer().clone();
+        let reply = match reply {
+            ServiceReply::Candidate(bucket) if !recover => {
+                if bucket.name != call.evaluation.context.name
+                    || instance.is_some_and(|i| i != bucket.bucket_instance())
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let document = if call.evaluation.context.kind == Kind::BucketPolicy
+                    && !matches!(call.evaluation.context.action, Action::Delete(_))
+                {
+                    Some(
+                        std::str::from_utf8(request.body)
+                            .map_err(|_| Error::Unauthorized)?
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+                let tables = self.pool.platform_tables();
+                call = tokio::task::spawn_blocking(move || -> Result<ServiceCall> {
+                    let port = tables.tables().clone();
+                    let source = OwnerSource {
+                        schema: Arc::new(ExistingPolicyTables(
+                            tables.directory().ok_or(Error::FeatureNotActive)?.clone(),
+                        )),
+                        read: Arc::new(move |req| port.get_item(req)),
+                    };
+                    let c = &call.evaluation.context;
+                    let guards = &call.evaluation.guards;
+                    let image = match (&c.kind, &c.action) {
+                        (Kind::Bucket, Action::Create) => {
+                            let (token, action) = s3::bucket::Ownership.activate(
+                                source,
+                                &bucket,
+                                principal.namespace(),
+                            )?;
+                            Projection::activation(&bucket, token, action, guards)?
+                        }
+                        (Kind::Bucket, Action::Delete(_)) => {
+                            let actions = s3::bucket::Ownership.remove(
+                                source,
+                                &bucket,
+                                principal.namespace(),
+                            )?;
+                            Projection::retirement(&bucket, &actions, guards)?
+                        }
+                        (Kind::BucketPolicy, _) => {
+                            let write = PolicyWrite {
+                                parent_id: bucket.bucket_instance_id(),
+                                expected_revision: c.expected_revision,
+                                document,
+                            };
+                            let plan = s3::bucket::PolicyPublisher {
+                                authorizer: &authorizer,
+                                inline_policy: None,
+                                session_policy: None,
+                            }
+                            .actions(source, &bucket, &principal, &write)?;
+                            Projection::policy(&bucket, plan, guards)?
+                        }
+                        _ => return Err(Error::Unauthorized),
+                    };
+                    call.effect = Effect::Bucket(Box::new(image));
+                    Ok(call)
+                })
+                .await
+                .map_err(Error::backend)??;
+                let reply = self.pool.publish_stack_resource(&call).await?;
+                if !matches!(reply, ServiceReply::Published(_)) {
+                    return Err(Error::outcome_unknown("unexpected bucket commit reply"));
+                }
+                self.authority.authorizer().invalidate_cache();
+                reply
+            }
+            ServiceReply::Recovered {
+                ref incarnation,
+                revision,
+                binding: LiveBinding::Bucket { generation },
+            } if recover => {
+                let live = instance.ok_or(Error::Unauthorized)?;
+                if live.id() != *incarnation || live.owner_generation != generation {
+                    return Err(Error::Unauthorized);
+                }
+                let c = call.evaluation.context;
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let store = authorizer.store();
+                    let owner = store
+                        .get_bucket_owner(&c.name)?
+                        .ok_or(Error::Unauthorized)?;
+                    if owner.owner_namespace != principal.namespace()
+                        || owner.active_instance(&c.name)? != live
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    if c.kind == Kind::BucketPolicy
+                        && !store
+                            .resource_policy_for(&c.name, Some(live))?
+                            .is_some_and(|row| row.revision == revision)
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(Error::backend)??;
+                call.evaluation.guards.check_deadline()?;
+                reply
+            }
+            ServiceReply::Missing if recover => reply,
+            ServiceReply::Published(_) if !recover => reply,
+            _ => {
+                return Err(Error::outcome_unknown(
+                    "unexpected bucket publication reply",
+                ));
+            }
+        };
+        contracts::stack_rpc::encode(&reply)
+    }
+}

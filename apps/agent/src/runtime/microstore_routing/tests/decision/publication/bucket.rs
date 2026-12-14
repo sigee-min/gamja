@@ -15,7 +15,7 @@ impl UploadActivity for Fixture {
     }
 }
 
-fn catalog(t: &MicroStoreTableRouter) -> Result<Arc<Catalog>> {
+pub(super) fn catalog(t: &MicroStoreTableRouter) -> Result<Arc<Catalog>> {
     Catalog::open(
         t.router.primary_owner(),
         t.router.clone(),
@@ -293,7 +293,13 @@ fn stop(t: &MicroStoreTableRouter, commit: bool) -> Result<Stopped> {
     let principal = principal();
     let scope = scope(&principal);
     let pause = Pause {
-        owner: Buckets::plan(&cat, Arc::new(t.clone()), &scope, &intent(), &Fixture)?,
+        owner: Buckets::plan(
+            &cat,
+            Arc::new(t.clone()),
+            &scope,
+            &forwarded_intent(&lease, wire::Kind::Bucket, intent())?,
+            &Fixture,
+        )?,
         catalog: &cat,
         tables: t,
         fault: Fault::Crash(commit),
@@ -334,7 +340,7 @@ fn resume(
     let d = &p.descriptor;
     if !commit {
         assert!(visible_owner(t)?.is_none());
-        assert_eq!(svc.lookup(&scope, &intent()).unwrap(), None);
+        assert_eq!(svc.lookup(&scope, &d.intent).unwrap(), None);
         no_residue(t, d, &baseline)?;
         let replacement = cat.create(ordinary())?;
         assert_ne!(replacement.bucket_instance_id(), d.incarnation.as_str());
@@ -349,15 +355,19 @@ fn resume(
     );
     assert!(release(t, &lease));
     let next = acquire(t, "next");
+    let recover = || recover_create(t, evaluation(&next, wire::Kind::Bucket));
+    assert!(
+        matches!(recover()?,wire::ServiceReply::Recovered{incarnation,..} if incarnation==d.incarnation.0)
+    );
     let publish = |i: &Intent| cat.publish_bucket(Arc::new(t.clone()), &scope, &next, i, &Fixture);
-    assert_eq!(publish(&intent()).unwrap(), d.incarnation);
-    let mut wrong = intent();
+    assert_eq!(publish(&d.intent).unwrap(), d.incarnation);
+    let mut wrong = d.intent.clone();
     wrong.digest = canonical_json_digest(&"replacement").unwrap();
     assert!(publish(&wrong).is_err());
     let delete = Intent {
         mutation: Mutation::Delete(d.incarnation.clone()),
         operation_id: canonical_json_digest(&"remove").unwrap(),
-        ..intent()
+        ..d.intent.clone()
     };
     let objects = MicroStoreObjectRouter::new(t.router.clone());
     let planned = Buckets::plan(&cat, Arc::new(t.clone()), &scope, &delete, &Fixture)?;
@@ -388,7 +398,8 @@ fn resume(
     no_residue(t, d, &baseline)?;
     let replacement = cat.create(ordinary())?;
     assert_ne!(replacement.dataset, ds.0);
-    assert_eq!(publish(&intent()).unwrap(), d.incarnation);
+    assert!(recover().is_err());
+    assert_eq!(publish(&d.intent).unwrap(), d.incarnation);
     assert_eq!(publish(&delete).unwrap(), d.incarnation);
     let stale = Intent {
         operation_id: canonical_json_digest(&"stale").unwrap(),

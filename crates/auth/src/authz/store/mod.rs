@@ -249,9 +249,23 @@ impl AuthzStore {
     }
 
     pub fn epoch_pair(&self) -> Result<(u64, u64)> {
-        let policy_epoch = load_u64_counter(&self.authz, AUTHZ_EPOCH_KEY)?.0;
-        let resource_epoch = load_u64_counter(&self.resources, AUTHZ_RESOURCE_EPOCH_KEY)?.0;
-        Ok((policy_epoch, resource_epoch))
+        let (policy, resource) = self.epoch_preimages()?;
+        Ok((policy.unwrap_or_default(), resource.unwrap_or_default()))
+    }
+
+    /// A missing row and a stored zero have different publication predicates.
+    pub(crate) fn epoch_preimages(&self) -> Result<(Option<u64>, Option<u64>)> {
+        let read = |table: &AuthTable, key: &str| {
+            table
+                .load(key)?
+                .as_deref()
+                .map(decode_authz_epoch)
+                .transpose()
+        };
+        Ok((
+            read(&self.authz, AUTHZ_EPOCH_KEY)?,
+            read(&self.resources, AUTHZ_RESOURCE_EPOCH_KEY)?,
+        ))
     }
 
     pub fn epoch(&self) -> Result<u64> {

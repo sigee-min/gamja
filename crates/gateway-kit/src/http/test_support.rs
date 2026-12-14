@@ -7,6 +7,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
 pub mod readiness;
+pub mod stack;
 
 use super::ClusterTlsSlot;
 use bytes::Bytes;
@@ -142,6 +143,13 @@ pub async fn static_key_authority(policy_json: &str) -> (Arc<auth::Authority>, S
     let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
         contracts::test_support::MemTable::new(),
     ));
+    static_key_with_tables(policy_json, tables).await
+}
+
+async fn static_key_with_tables(
+    policy_json: &str,
+    tables: contracts::table::PlatformTableClient,
+) -> (Arc<auth::Authority>, String, String) {
     let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
     cfg.network.allow_insecure_loopback = true;
     let password = "GatewayKit-Test-Admin-1234!";
