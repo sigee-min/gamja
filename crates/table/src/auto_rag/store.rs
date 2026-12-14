@@ -555,6 +555,29 @@ mod tests {
     }
 
     #[test]
+    fn unbound_delete_stays_pending_even_with_an_absent_target() -> Result<()> {
+        let (_dir, store, _, engine) = fixture("dlq-unbound.img")?;
+        let worker = AutoRagWorker::zero_egress(engine.clone());
+        install_dlq_policy(&worker)?;
+        let mut rec = dlq_record_at_size(512, 1)?;
+        rec.entry.event_type = AutoRagEventKind::Delete.as_str().into();
+        rec.event.kind = AutoRagEventKind::Delete;
+        let key = dlq_key("policy", &rec.entry.entry_id);
+        write_record(&engine, &key, encode_tagged_dlq(&rec)?)?;
+        let before = store
+            .snapshot()?
+            .get(&key)?
+            .expect("persisted legacy record");
+        let report = worker.replay_dlq(Some("policy"), 1)?;
+        assert_eq!(
+            (report.attempted, report.recovered, report.still_failing),
+            (1, 0, 1)
+        );
+        assert_eq!(store.snapshot()?.get(&key)?.as_deref(), Some(&*before));
+        Ok(())
+    }
+
+    #[test]
     fn dlq_status_projects_one_extent_and_replay_reads_only_selected_records() -> Result<()> {
         let (_dir, store, slab, _) = fixture("dlq-projection.img")?;
         let counted = Arc::new(CountedSlab {
@@ -575,6 +598,9 @@ mod tests {
         let mut summaries = Vec::new();
         for (i, size) in [256 * 1024 + 1, 2 * 1024 * 1024].into_iter().enumerate() {
             let mut rec = dlq_record_at_size(size, i as u8)?;
+            // Match the standalone worker's producer. Legacy unbound records
+            // cannot authorize even a delete against an absent table.
+            rec.source = contracts::auto_rag::codec::DlqSource::Offline;
             rec.entry.entry_id = format!("failure-{i}");
             rec.entry.event_type = AutoRagEventKind::Delete.as_str().into();
             rec.event.kind = AutoRagEventKind::Delete;
