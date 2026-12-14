@@ -31,6 +31,7 @@ mod requirements_routes;
 mod requirements_user;
 #[cfg(feature = "admin")]
 mod shield;
+mod sse;
 #[cfg(feature = "admin")]
 mod sse_hub;
 #[cfg(feature = "user")]

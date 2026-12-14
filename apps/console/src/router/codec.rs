@@ -6,8 +6,8 @@ use model::{Error, Result};
 use std::sync::Arc;
 
 pub(super) use crate::shared::http::{
-    BoxBody as RouterBoxBody, apply_security_headers, boxed_text, json_response, parse_json,
-    parse_optional_json, parse_query, query_param, read_json_body, to_val,
+    BoxBody as RouterBoxBody, boxed_text, json_response, parse_json, parse_optional_json,
+    parse_query, query_param, read_json_body, to_val,
 };
 #[cfg(feature = "admin")]
 pub(super) use crate::shared::http::{bytes_response, parse_seq_limit_query};

@@ -4,6 +4,7 @@ use contracts::events::{
 };
 use http_body_util::BodyExt;
 use std::collections::HashSet;
+use std::sync::atomic::Ordering;
 
 struct RingEventsSource {
     rings: Vec<(String, Arc<LiveEventRing>)>,
@@ -981,4 +982,83 @@ async fn reconnect_replays_pending_event_when_sequence_growth_overflows_checkpoi
     )
     .await;
     assert!(read_frame(&mut body).await.contains(r#""id":"live-11""#));
+}
+
+#[tokio::test]
+async fn failed_setup_and_disconnect_return_user_slots_independently_of_outbox() {
+    struct Failing(Arc<AtomicUsize>);
+    impl UserEventsSource for Failing {
+        fn poll_all_nodes(
+            &self,
+            _: &LiveEventsPollRequest,
+            _: &ResumePosition,
+        ) -> Result<RingReplies> {
+            assert_eq!(self.0.load(Ordering::SeqCst), 1);
+            Err(Error::ResourceExhausted("setup".into()))
+        }
+    }
+    let active = Arc::new(AtomicUsize::new(0));
+    let (stop, rx) = watch::channel(false);
+    let open = |source: Arc<dyn UserEventsSource>| {
+        open_user_events_sse(
+            test_caller(),
+            scope(),
+            source,
+            allow_arns("acct-a", &[]),
+            rx.clone(),
+            active.clone(),
+            UserEventsStreamConfig::default(),
+        )
+    };
+    assert!(matches!(open(Arc::new(Failing(active.clone()))).await,
+        Err(UserApiError::Core(Error::ResourceExhausted(msg))) if msg == "setup"));
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    let source = Arc::new(RingEventsSource { rings: vec![] });
+    let mut responses = Vec::new();
+    for _ in 0..128 {
+        responses.push(open(source.clone()).await.unwrap());
+    }
+    assert!(matches!(
+        open(source.clone()).await,
+        Err(UserApiError::Core(Error::ResourceExhausted(_)))
+    ));
+    assert_eq!(active.load(Ordering::SeqCst), 128);
+    #[cfg(feature = "admin")]
+    let outbox = {
+        struct Empty;
+        impl crate::ops_proxy::ports::OpsEventsBackend for Empty {
+            fn list_outbox(
+                &self,
+                _: u64,
+                _: usize,
+            ) -> Result<Vec<contracts::events::OutboxEventRecord>> {
+                Ok(vec![])
+            }
+        }
+        let hub = Arc::new(crate::router::sse_hub::OutboxSseHub::new(
+            Arc::new(Empty),
+            rx.clone(),
+        ));
+        let streams: Vec<_> = (0..128).map(|_| hub.subscribe(0).unwrap()).collect();
+        assert!(matches!(hub.subscribe(0), Err(Error::ResourceExhausted(_))));
+        streams
+    };
+    drop(responses);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    let response = open(source).await.unwrap();
+    assert_eq!(
+        response.headers()["content-type"],
+        "text/event-stream; charset=utf-8"
+    );
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["x-content-type-options"], "nosniff");
+    let mut body = response.into_body();
+    assert_eq!(read_frame(&mut body).await, ": connected\n\n");
+    stop.send(true).unwrap();
+    assert!(body.frame().await.is_none());
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    drop(body);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+    #[cfg(feature = "admin")]
+    drop(outbox);
 }
