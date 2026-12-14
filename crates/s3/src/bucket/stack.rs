@@ -4,6 +4,7 @@ use crate::{
     server::{ClientTransportMeta, State, static_xml_error, storage_task},
 };
 use auth::{SigV4Request, authz::AuthzRequest};
+use contracts::stack_rpc::mutation::ServiceReply;
 use contracts::{
     RequestId, authz::Arn, containers::BucketLifecycle, iam_actions::s3,
     validation::MAX_CONFIG_BYTES,
@@ -23,7 +24,7 @@ pub trait StackPort: Send + Sync {
         request: SigV4Request<'_>,
         check: AuthzRequest<'_>,
         resolve: ResolveBucket,
-    ) -> Result<Vec<u8>>;
+    ) -> Result<ServiceReply>;
 }
 
 pub(crate) async fn dispatch(
@@ -97,9 +98,14 @@ pub(crate) async fn dispatch(
         )
         .await
     }
-    .await;
+    .await
+    .and_then(|reply| match reply {
+        ServiceReply::BucketNotEmpty => Ok(None),
+        reply => contracts::stack_rpc::encode(&reply).map(Some),
+    });
     match result {
-        Ok(bytes) => Response::new(Body::from(bytes::Bytes::from(bytes))),
+        Ok(None) => static_xml_error(StatusCode::CONFLICT, "BucketNotEmpty", None, id),
+        Ok(Some(bytes)) => Response::new(Body::from(bytes::Bytes::from(bytes))),
         Err(Error::Unauthorized) => {
             static_xml_error(StatusCode::FORBIDDEN, "AccessDenied", None, id)
         }

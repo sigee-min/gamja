@@ -298,6 +298,7 @@ impl Drop for InFlightGuard<'_> {
 
 /// Configurable fake [`Driver`] backed by a shared [`FakeCluster`].
 pub struct FakeDriver {
+    pub leased_recovery: bool,
     cluster: Arc<FakeCluster>,
     kind: ResourceKind,
     replace_strategy: ReplaceStrategy,
@@ -327,6 +328,7 @@ impl FakeDriver {
         Self {
             cluster,
             kind,
+            leased_recovery: false,
             replace_strategy,
             immutable_fields,
             authority: authority.clone(),
@@ -469,11 +471,23 @@ impl Driver for FakeDriver {
         }
     }
 
+    fn recovery_requires_lease(&self) -> bool {
+        self.leased_recovery
+    }
+
     async fn recover_create(
         &self,
         node: &ResourceNode,
         operation_id: &Digest,
+        bindings: &[DependencyBinding],
+        fence: Option<&dyn MutationFence>,
     ) -> Result<Live, DriverError> {
+        if self.leased_recovery {
+            assert!(
+                matches!(fence, Some(current) if current.checkpoint().await.is_ok()),
+                "receipt lookup requires the current lease"
+            );
+        }
         let guard = self.cluster.state.lock();
         let found = guard.resources.iter().find(|(_, resource)| {
             resource.kind == self.kind
@@ -481,6 +495,11 @@ impl Driver for FakeDriver {
                 && resource.physical == node.physical
                 && resource.operation_id.as_ref() == Some(operation_id)
         });
+        if self.leased_recovery
+            && let Some((_, resource)) = found
+        {
+            assert_eq!(resource.bindings, bindings);
+        }
         Ok(match found {
             Some((id, resource)) => Live::Present {
                 id: id.clone(),
@@ -544,40 +563,63 @@ impl Driver for FakeDriver {
         let operation_id = operation_id.clone();
         let strategy = self.replace_strategy;
         let kind = self.kind;
-        let (id, seq) = self.remote_mutation(FakeOp::Create, fence, move |guard, cluster| {
-            if guard.fail_create_once.remove(&node.addr) {
-                return Err(DriverError::retryable(format!("injected create failure for {}", node.addr)));
-            }
-            if let Some((id, _)) = guard.resources.iter().find(|(_, res)| {
-                res.operation_id.as_ref() == Some(&operation_id)
-            }) {
-                return Ok((id.clone(), None));
-            }
-            validate_bindings(guard, &bindings)?;
-            let id_seq = cluster.next_id.fetch_add(1, Ordering::Relaxed);
-            let id = match strategy {
-                ReplaceStrategy::CreateBeforeDelete =>
-                    PhysicalId(format!("{}:{}:{id_seq}", kind.as_str(), node.physical.as_str())),
-                ReplaceStrategy::DeleteBeforeCreate => {
-                    let candidate = PhysicalId(format!("{}:{}", kind.as_str(), node.physical.as_str()));
-                    if guard.resources.contains_key(&candidate) {
-                        return Err(DriverError::failed(format!("resource `{candidate}` already exists (DeleteBeforeCreate conflict)")));
-                    }
-                    candidate
+        let (id, seq) = self
+            .remote_mutation(FakeOp::Create, fence, move |guard, cluster| {
+                if guard.fail_create_once.remove(&node.addr) {
+                    return Err(DriverError::retryable(format!(
+                        "injected create failure for {}",
+                        node.addr
+                    )));
                 }
-            };
-            guard.resources.insert(id.clone(), FakeLiveResource {
-                kind, addr: Some(node.addr.clone()), physical: node.physical.clone(),
-                observed: node.desired.clone(), owned_marker: Some(node.addr.to_key()),
-                seq: id_seq, bindings, operation_id: Some(operation_id),
-            });
-            *guard.create_counts.entry(node.addr.clone()).or_insert(0) += 1;
-            guard.events.push(FakeEvent {
-                op: FakeOp::Create, kind, addr: Some(node.addr), physical: Some(node.physical), id: id.clone(),
-            });
-            let seq = cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1;
-            Ok((id, Some(seq)))
-        }).await?;
+                if let Some((id, _)) = guard
+                    .resources
+                    .iter()
+                    .find(|(_, res)| res.operation_id.as_ref() == Some(&operation_id))
+                {
+                    return Ok((id.clone(), None));
+                }
+                validate_bindings(guard, &bindings)?;
+                let id_seq = cluster.next_id.fetch_add(1, Ordering::Relaxed);
+                let id = match strategy {
+                    ReplaceStrategy::CreateBeforeDelete => PhysicalId(format!(
+                        "{}:{}:{id_seq}",
+                        kind.as_str(),
+                        node.physical.as_str()
+                    )),
+                    ReplaceStrategy::DeleteBeforeCreate => {
+                        let candidate =
+                            PhysicalId(format!("{}:{}", kind.as_str(), node.physical.as_str()));
+                        if guard.resources.contains_key(&candidate) {
+                            return Err(DriverError::Conflict);
+                        }
+                        candidate
+                    }
+                };
+                guard.resources.insert(
+                    id.clone(),
+                    FakeLiveResource {
+                        kind,
+                        addr: Some(node.addr.clone()),
+                        physical: node.physical.clone(),
+                        observed: node.desired.clone(),
+                        owned_marker: Some(node.addr.to_key()),
+                        seq: id_seq,
+                        bindings,
+                        operation_id: Some(operation_id),
+                    },
+                );
+                *guard.create_counts.entry(node.addr.clone()).or_insert(0) += 1;
+                guard.events.push(FakeEvent {
+                    op: FakeOp::Create,
+                    kind,
+                    addr: Some(node.addr),
+                    physical: Some(node.physical),
+                    id: id.clone(),
+                });
+                let seq = cluster.total_mutations.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok((id, Some(seq)))
+            })
+            .await?;
         if let Some(seq) = seq {
             self.cluster.maybe_trigger_crash(seq).await;
         }
@@ -630,7 +672,12 @@ impl Driver for FakeDriver {
         Ok(())
     }
 
-    async fn delete(&self, id: &PhysicalId, fence: &dyn MutationFence) -> Result<(), DriverError> {
+    async fn delete(
+        &self,
+        _: &ResourceNode,
+        id: &PhysicalId,
+        fence: &dyn MutationFence,
+    ) -> Result<(), DriverError> {
         let id = id.clone();
         let kind = self.kind;
         let seq = self

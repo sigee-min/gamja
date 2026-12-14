@@ -15,6 +15,9 @@ use std::sync::Arc;
 /// authoritative mutation endpoint; a local checkpoint by itself is not a remote fence.
 #[async_trait]
 pub trait MutationFence: Send + Sync {
+    async fn publication_guard(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        None
+    }
     fn target(&self) -> &StackTarget;
     fn lease(&self) -> Lease;
     async fn checkpoint(&self) -> Result<(), StateError>;
@@ -49,7 +52,19 @@ pub trait Driver: Send + Sync {
         &self,
         node: &ResourceNode,
         operation_id: &Digest,
+        bindings: &[DependencyBinding],
+        fence: Option<&dyn MutationFence>,
     ) -> Result<Live, DriverError>;
+
+    /// Some services require a current lease even to inspect a creation receipt.
+    fn recovery_requires_lease(&self) -> bool {
+        false
+    }
+
+    /// Check the policy for both initial adoption and later edits to an adopted identity.
+    fn validate_adoption(&self, _node: &ResourceNode) -> Result<(), super::PlanError> {
+        Ok(())
+    }
 
     /// Pure non-binding field diff between `node.desired` and the observed JSON.
     /// Physical dependency identities are observed and supplied separately as bindings;
@@ -86,7 +101,12 @@ pub trait Driver: Send + Sync {
     /// Deletes the exact physical identity. An already-absent resource counts as success.
     /// Must not implicitly cascade into other resources: if a still-live dependency
     /// prevents safe deletion, fail without changing either resource.
-    async fn delete(&self, id: &PhysicalId, fence: &dyn MutationFence) -> Result<(), DriverError>;
+    async fn delete(
+        &self,
+        node: &ResourceNode,
+        id: &PhysicalId,
+        fence: &dyn MutationFence,
+    ) -> Result<(), DriverError>;
 }
 
 /// Registry mapping each [`ResourceKind`] to its single canonical [`Driver`] implementation.

@@ -272,7 +272,15 @@ impl Owners {
             let bucket = if policy {
                 parent()?.1.container
             } else {
-                self.catalog.candidate(intent)?.1
+                // Reject unbound deletes before revealing even the emptiness
+                // of the candidate. Commit independently checks the binding.
+                if let Action::Delete(id) = &c.action {
+                    self.catalog.bound_parent(scope, intent, id)?;
+                }
+                let Some((_, bucket)) = self.catalog.candidate(intent)? else {
+                    return Ok(ServiceReply::BucketNotEmpty);
+                };
+                bucket
             };
             return Ok(ServiceReply::Candidate(bucket));
         }

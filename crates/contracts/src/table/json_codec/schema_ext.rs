@@ -147,7 +147,7 @@ pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexS
     })
 }
 
-fn append_extended_indexes(desc: &mut Value, schema: &TableSchema) {
+fn append_extended_indexes(desc: &mut Value, schema: &crate::table::TableSpec) {
     if !schema.sparse_indexes.is_empty() {
         let sparse_json: Vec<Value> = schema
             .sparse_indexes
@@ -223,6 +223,84 @@ pub fn encode_table_description(
     status: &str,
     region: &str,
 ) -> Value {
+    let mut desc = encode_definition(&schema.clone().into());
+    desc["TableId"] = serde_json::json!(schema.id.get());
+    desc["TableStatus"] = serde_json::json!(status);
+    desc["CreationDateTime"] = serde_json::json!((schema.created_at_ms as f64) / 1000.0);
+    desc["PartitionCount"] = serde_json::json!(partition_count);
+    if let Some(stream) = &schema.stream_specification {
+        let mut specification = serde_json::json!({"StreamEnabled": stream.enabled});
+        if let Some(view_type) = stream.view_type {
+            specification["StreamViewType"] = serde_json::json!(view_type);
+        }
+        desc["StreamSpecification"] = specification;
+        if stream.enabled {
+            let label = stream.label();
+            let arn = crate::authz::Arn::table(region, "root", &schema.name).to_aws_arn();
+            desc["LatestStreamArn"] = serde_json::json!(format!("{arn}/stream/{label}"));
+            desc["LatestStreamLabel"] = serde_json::json!(label);
+        }
+    } else {
+        desc["StreamSpecification"] = serde_json::json!({"StreamEnabled": false});
+    }
+    if let Some(ttl) = &schema.ttl {
+        desc["TimeToLiveDescription"] = serde_json::json!({
+            "AttributeName": ttl.attr_name,
+            "TimeToLiveStatus": if ttl.enabled { "ENABLED" } else { "DISABLED" },
+        });
+    }
+    desc
+}
+
+fn encode_key_schema(pk_name: &str, sk_name: Option<&str>) -> Vec<Value> {
+    let mut out = vec![serde_json::json!({
+        "AttributeName": pk_name,
+        "KeyType": "HASH",
+    })];
+    if let Some(sk) = sk_name {
+        out.push(serde_json::json!({
+            "AttributeName": sk,
+            "KeyType": "RANGE",
+        }));
+    }
+    out
+}
+
+fn encode_projection(proj: &Projection) -> Value {
+    match proj {
+        Projection::All => serde_json::json!({ "ProjectionType": "ALL" }),
+        Projection::KeysOnly => serde_json::json!({ "ProjectionType": "KEYS_ONLY" }),
+        Projection::Include(attrs) => serde_json::json!({
+            "ProjectionType": "INCLUDE",
+            "NonKeyAttributes": attrs,
+        }),
+    }
+}
+
+const fn attr_type_tag(kind: AttributeType) -> &'static str {
+    match kind {
+        AttributeType::String => "S",
+        AttributeType::Number => "N",
+        AttributeType::Binary => "B",
+    }
+}
+
+/// Shared id-less DynamoDB request fields, without catalog-assigned identity.
+pub fn encode_create_table(schema: &crate::table::TableSpec) -> Value {
+    let mut desc = encode_definition(schema);
+    if let Some(ttl) = &schema.ttl {
+        desc["TimeToLiveSpecification"] =
+            serde_json::json!({"AttributeName":ttl.attr_name,"Enabled":ttl.enabled});
+    }
+    if let Some(stream) = &schema.stream_specification {
+        desc["StreamSpecification"] = serde_json::json!({"StreamEnabled":stream.enabled});
+        if let Some(view) = stream.view_type {
+            desc["StreamSpecification"]["StreamViewType"] = serde_json::json!(view);
+        }
+    }
+    desc
+}
+fn encode_definition(schema: &crate::table::TableSpec) -> Value {
     let mut defs: BTreeMap<&str, &'static str> = BTreeMap::new();
     defs.insert(
         schema.key_schema.partition_key.name.as_str(),
@@ -251,8 +329,6 @@ pub fn encode_table_description(
 
     let mut desc = serde_json::json!({
         "TableName": schema.name,
-        "TableId": schema.id.get(),
-        "TableStatus": status,
         "KeySchema": encode_key_schema(
             &schema.key_schema.partition_key.name,
             schema.key_schema.sort_key.as_ref().map(|s| s.name.as_str()),
@@ -262,8 +338,6 @@ pub fn encode_table_description(
             "ReadCapacityUnits": schema.throughput.read_capacity_units,
             "WriteCapacityUnits": schema.throughput.write_capacity_units,
         },
-        "CreationDateTime": (schema.created_at_ms as f64) / 1000.0,
-        "PartitionCount": partition_count,
     });
     if !schema.lsis.is_empty() {
         let lsi_json: Vec<Value> = schema
@@ -316,60 +390,6 @@ pub fn encode_table_description(
             .collect();
         desc["VectorIndexes"] = Value::Array(vec_json);
     }
-    if let Some(stream) = &schema.stream_specification {
-        let mut specification = serde_json::json!({"StreamEnabled": stream.enabled});
-        if let Some(view_type) = stream.view_type {
-            specification["StreamViewType"] = serde_json::json!(view_type);
-        }
-        desc["StreamSpecification"] = specification;
-        if stream.enabled {
-            let label = stream.label();
-            let arn = crate::authz::Arn::table(region, "root", &schema.name).to_aws_arn();
-            desc["LatestStreamArn"] = serde_json::json!(format!("{arn}/stream/{label}"));
-            desc["LatestStreamLabel"] = serde_json::json!(label);
-        }
-    } else {
-        desc["StreamSpecification"] = serde_json::json!({"StreamEnabled": false});
-    }
     append_extended_indexes(&mut desc, schema);
-    if let Some(ttl) = &schema.ttl {
-        desc["TimeToLiveDescription"] = serde_json::json!({
-            "AttributeName": ttl.attr_name,
-            "TimeToLiveStatus": if ttl.enabled { "ENABLED" } else { "DISABLED" },
-        });
-    }
     desc
-}
-
-fn encode_key_schema(pk_name: &str, sk_name: Option<&str>) -> Vec<Value> {
-    let mut out = vec![serde_json::json!({
-        "AttributeName": pk_name,
-        "KeyType": "HASH",
-    })];
-    if let Some(sk) = sk_name {
-        out.push(serde_json::json!({
-            "AttributeName": sk,
-            "KeyType": "RANGE",
-        }));
-    }
-    out
-}
-
-fn encode_projection(proj: &Projection) -> Value {
-    match proj {
-        Projection::All => serde_json::json!({ "ProjectionType": "ALL" }),
-        Projection::KeysOnly => serde_json::json!({ "ProjectionType": "KEYS_ONLY" }),
-        Projection::Include(attrs) => serde_json::json!({
-            "ProjectionType": "INCLUDE",
-            "NonKeyAttributes": attrs,
-        }),
-    }
-}
-
-const fn attr_type_tag(kind: AttributeType) -> &'static str {
-    match kind {
-        AttributeType::String => "S",
-        AttributeType::Number => "N",
-        AttributeType::Binary => "B",
-    }
 }

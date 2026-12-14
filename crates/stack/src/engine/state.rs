@@ -65,6 +65,7 @@ impl Pending {
 
     pub(crate) fn item(&self, id: PhysicalId) -> InventoryItem {
         InventoryItem {
+            adopted: matches!(self.op, PendingOp::Adopt { .. }),
             id,
             digest: self.desired_digest.clone(),
             physical: self.physical.clone(),
@@ -79,6 +80,9 @@ impl Pending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryItem {
+    /// Provenance of this exact incarnation, independent of later spec edits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopted: bool,
     pub id: PhysicalId,
     pub digest: Digest,
     pub physical: PhysicalName,
@@ -90,6 +94,7 @@ pub struct InventoryItem {
 impl InventoryItem {
     pub(crate) fn committed(self, addr: ResourceAddr) -> JournalEntry {
         JournalEntry::Committed {
+            adopted: self.adopted,
             addr,
             id: self.id,
             digest: self.digest,
@@ -127,6 +132,8 @@ pub struct Retirement {
 pub enum JournalEntry {
     Pending(Pending),
     Committed {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        adopted: bool,
         addr: ResourceAddr,
         id: PhysicalId,
         digest: Digest,
@@ -227,6 +234,17 @@ impl TryFrom<RecordWire> for DeploymentRecord {
     }
 }
 
+// Resolve a live physical reference only when kind, name and identity agree.
+// Desired graph edges cannot prove which incarnation a policy references.
+pub(super) type BindingNames<'a> =
+    BTreeMap<(super::types::ResourceKind, &'a str, &'a PhysicalId), &'a ResourceAddr>;
+pub(super) fn binding_names(items: &BTreeMap<ResourceAddr, InventoryItem>) -> BindingNames<'_> {
+    items
+        .iter()
+        .map(|(addr, item)| ((addr.kind, item.physical.as_str(), &item.id), addr))
+        .collect()
+}
+
 impl DeploymentRecord {
     /// Rebuild the same checked identity index as a serialized record reload.
     pub fn from_rows(
@@ -295,6 +313,7 @@ impl DeploymentRecord {
                 self.pending.insert(pending.addr.clone(), pending);
             }
             JournalEntry::Committed {
+                adopted,
                 addr,
                 id,
                 digest,
@@ -307,6 +326,7 @@ impl DeploymentRecord {
                 self.publish(
                     addr,
                     InventoryItem {
+                        adopted,
                         id,
                         digest,
                         physical,
@@ -410,6 +430,12 @@ mod inventory_serde {
 /// Implemented over `/stack/v1` in Phase S5 and in-memory in tests.
 #[async_trait]
 pub trait StackStatePort: Send + Sync {
+    /// Registries whose service publications rotate the journal header share
+    /// their writer lock with the driver for the duration of that RPC.
+    fn publication_lock(&self) -> Option<&tokio::sync::Mutex<()>> {
+        None
+    }
+
     /// Loads the current deployment record (returning a zero-generation empty record if absent).
     async fn load(&self, target: &StackTarget) -> Result<DeploymentRecord, StateError>;
 

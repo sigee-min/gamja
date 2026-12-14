@@ -27,9 +27,11 @@ pub(crate) async fn get(
     let Some(record) = record else {
         return Err(s3s::s3_error!(NoSuchBucketPolicy));
     };
-    Ok(S3Response::new(GetBucketPolicyOutput {
+    let mut reply = S3Response::new(GetBucketPolicyOutput {
         policy: Some(record.policy_json),
-    }))
+    });
+    super::identify(&mut reply, binding, record.revision)?;
+    Ok(reply)
 }
 
 pub(crate) async fn put(

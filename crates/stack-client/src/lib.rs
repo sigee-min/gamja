@@ -2,8 +2,10 @@
 //! Stack state over the mutually authenticated agent RPC or signed public HTTP.
 #[cfg(feature = "conformance")]
 pub mod conformance;
+pub mod drivers;
 use async_trait::async_trait;
 use contracts::stack_rpc::{Call, Operation, Request, Response, Summary};
+pub use drivers::DriverSet;
 use stack::{
     engine::*,
     registry::{Changes, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, Registry, Row, Rows},
@@ -280,6 +282,9 @@ impl StackRegistryClient {
 
 #[async_trait]
 impl StackStatePort for StackRegistryClient {
+    fn publication_lock(&self) -> Option<&tokio::sync::Mutex<()>> {
+        Some(&self.writes)
+    }
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
         Ok(self.read(t, true).await?.1)
     }

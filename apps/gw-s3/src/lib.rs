@@ -14,6 +14,12 @@ mod plane;
 mod shield_auth;
 mod stack;
 
+#[cfg(all(gamja_stack_clock, debug_assertions))]
+#[doc(hidden)]
+pub static BEFORE_RECOVERY_REPLY: std::sync::OnceLock<
+    fn(&contracts::stack_rpc::mutation::EpochGuards),
+> = std::sync::OnceLock::new();
+
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;
 

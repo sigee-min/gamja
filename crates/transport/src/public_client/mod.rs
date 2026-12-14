@@ -87,6 +87,10 @@ impl PublicClient {
         })
     }
 
+    pub fn region(&self) -> &str {
+        &self.region
+    }
+
     /// Send an origin-form request through the configured edge origin. The
     /// service scope and optional target must agree. No redirects are followed.
     /// Only HTTP-idempotent methods receive up to three attempts; every attempt

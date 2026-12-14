@@ -58,9 +58,11 @@ pub async fn plan<S: StackStatePort + ?Sized>(
     opts: &PlanOptions,
 ) -> Result<Plan, EngineError> {
     let record = state.load(target).await?;
-    Ok(plan_with_record(graph, &record, drivers, opts.concurrency)
-        .await?
-        .plan)
+    Ok(
+        plan_with_record(graph, &record, drivers, opts.concurrency, None)
+            .await?
+            .plan,
+    )
 }
 
 pub async fn drift<S: StackStatePort + ?Sized>(
@@ -90,8 +92,9 @@ pub(crate) async fn plan_with_record(
     original: &DeploymentRecord,
     drivers: &DriverRegistry,
     concurrency: usize,
+    fence: Option<&dyn super::MutationFence>,
 ) -> Result<EvaluatedPlan, EngineError> {
-    let recovery = project_pending(original, drivers).await?;
+    let recovery = project_pending(original, drivers, fence).await?;
     let record = recovery.record;
     let mut errors = Vec::new();
     let mut observed = observe_initial(graph, &record, drivers, concurrency, &mut errors).await?;

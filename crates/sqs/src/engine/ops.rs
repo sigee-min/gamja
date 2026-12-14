@@ -112,6 +112,8 @@ impl SqsPort for SqsEngine {
             engine.drive_wheel_once();
             let (queue, rt) = engine.resolve_queue(&req.queue_url)?;
             Ok(GetQueueAttributesResp {
+                generation: queue.generation,
+                revision: queue.revision,
                 attributes: engine.queue_attributes_map(&queue, &rt, &req.attribute_names)?,
             })
         })

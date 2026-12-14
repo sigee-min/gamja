@@ -7,8 +7,8 @@ use crate::engine::state::{
     InventoryItem, JournalEntry, Lease, Pending, PendingOp, StackStatePort, StackTarget,
 };
 use crate::engine::types::{
-    AppliedChange, ChangeAction, DependencyBinding, FailedChange, FieldDiff, PhysicalId,
-    ReplaceStrategy, ResourceAddr, ResourceNode,
+    AppliedChange, ChangeAction, DependencyBinding, FailedChange, FieldDiff, ReplaceStrategy,
+    ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -35,6 +35,9 @@ impl<S: StackStatePort + ?Sized> Copy for ExecContext<'_, S> {}
 
 #[async_trait]
 impl<S: StackStatePort + ?Sized> MutationFence for ExecContext<'_, S> {
+    async fn publication_guard(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        Some(self.state.publication_lock()?.lock().await)
+    }
     fn target(&self) -> &StackTarget {
         self.target
     }
@@ -113,33 +116,43 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
     let binding_changed = existing
         .as_ref()
         .is_some_and(|item| item.bindings != bindings);
-    let op = match action {
-        ChangeAction::NoOp => {
-            let Some(old) = existing else {
-                return Ok(Err(failed(
-                    &node.addr,
-                    "missing physical identity for no-op",
-                )));
-            };
-            let item = InventoryItem {
-                id: old.id,
-                physical: node.physical.clone(),
-                digest: node.desired_digest.clone(),
-                deletion: node.deletion,
-                deps: node.deps.clone(),
-                bindings,
-            };
-            let metadata_synced = inventory.as_ref() != Some(&item);
-            if metadata_synced {
-                ctx.journal(item.clone().committed(node.addr.clone()))
-                    .await?;
-            }
-            return Ok(Ok(TaskSuccess {
-                applied: None,
-                item,
-                metadata_synced,
-            }));
+    // A pure adoption has no service mutation to recover. Claim the exact
+    // observed identity with the inventory write, leaving no pending claim
+    // behind if the exclusive owner comparison fails.
+    if action == ChangeAction::NoOp
+        || (action == ChangeAction::Adopt && diff.is_empty() && !binding_changed)
+    {
+        let Some(old) = existing else {
+            return Ok(Err(failed(
+                &node.addr,
+                "missing physical identity for no-op",
+            )));
+        };
+        let item = InventoryItem {
+            adopted: old.adopted,
+            id: old.id,
+            physical: node.physical.clone(),
+            digest: node.desired_digest.clone(),
+            deletion: node.deletion,
+            deps: node.deps.clone(),
+            bindings,
+        };
+        let metadata_synced = inventory.as_ref() != Some(&item);
+        if metadata_synced {
+            ctx.journal(item.clone().committed(node.addr.clone()))
+                .await?;
         }
+        return Ok(Ok(TaskSuccess {
+            applied: (action == ChangeAction::Adopt).then(|| AppliedChange {
+                addr: node.addr.clone(),
+                action,
+                id: Some(item.id.clone()),
+            }),
+            item,
+            metadata_synced,
+        }));
+    }
+    let op = match action {
         ChangeAction::Create => PendingOp::Create,
         ChangeAction::Replace if detached => PendingOp::Create,
         ChangeAction::Update | ChangeAction::Adopt => {
@@ -167,8 +180,11 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 strategy: driver.replace_strategy(),
             }
         }
-        ChangeAction::Delete | ChangeAction::Orphan => {
-            return Ok(Err(failed(&node.addr, "prune action in desired graph")));
+        ChangeAction::NoOp | ChangeAction::Delete | ChangeAction::Orphan => {
+            return Ok(Err(failed(
+                &node.addr,
+                "unexpected action for service mutation",
+            )));
         }
     };
     let mut pending = ctx.pending(node, bindings, op)?;
@@ -179,7 +195,10 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
     } = &pending.op
     {
         ctx.checkpoint().await?;
-        if let Err(err) = driver.delete(&old.id, &ctx).await {
+        if let Err(err) = driver
+            .delete(&old.probe(node.addr.clone()), &old.id, &ctx)
+            .await
+        {
             return Ok(Err(failed(&node.addr, err)));
         }
         // The former identity must not be used to resolve the forthcoming create.
@@ -199,15 +218,21 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
                 .await
             {
                 Ok(id) => id,
+                Err(source @ super::DriverError::Conflict)
+                    if matches!(pending.op, PendingOp::Create) =>
+                {
+                    return Err(EngineError::Driver {
+                        addr: node.addr.clone(),
+                        source,
+                    });
+                }
                 Err(err) => return Ok(Err(failed(&node.addr, err))),
             }
         }
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
-            // A pure adoption may still require rebinding, even when its field diff is empty.
-            if (action == ChangeAction::Update || !diff.is_empty() || binding_changed)
-                && let Err(err) = driver
-                    .update(node, id, &diff, &pending.bindings, &ctx)
-                    .await
+            if let Err(err) = driver
+                .update(node, id, &diff, &pending.bindings, &ctx)
+                .await
             {
                 return Ok(Err(failed(&node.addr, err)));
             }
@@ -215,7 +240,8 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
         }
         _ => return Ok(Err(failed(&node.addr, "unexpected pending action"))),
     };
-    let item = pending.item(id.clone());
+    let mut item = pending.item(id.clone());
+    item.adopted |= inventory.is_some_and(|old| old.id == id && old.adopted);
     let entry = match pending.op {
         PendingOp::Replace {
             old,
@@ -265,7 +291,12 @@ pub(crate) async fn execute_prune_item<S: StackStatePort + ?Sized>(
     ctx.journal(JournalEntry::Pending(pending)).await?;
     if action == ChangeAction::Delete {
         ctx.checkpoint().await?;
-        if let Err(err) = ctx.drivers.get(addr.kind)?.delete(&item.id, &ctx).await {
+        if let Err(err) = ctx
+            .drivers
+            .get(addr.kind)?
+            .delete(&probe, &item.id, &ctx)
+            .await
+        {
             return Ok(Err(failed(&addr, err)));
         }
     }
@@ -281,12 +312,14 @@ pub(crate) async fn execute_prune_item<S: StackStatePort + ?Sized>(
 pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
     ctx: ExecContext<'_, S>,
     addr: ResourceAddr,
-    id: PhysicalId,
+    item: InventoryItem,
 ) -> Result<Result<AppliedChange, FailedChange>, EngineError> {
+    let probe = item.probe(addr.clone());
+    let id = item.id;
     // The durable retirement record was written before dependent reconciliation. Check the
     // live lease again immediately before dispatching cleanup, not just at that earlier write.
     ctx.checkpoint().await?;
-    if let Err(err) = ctx.drivers.get(addr.kind)?.delete(&id, &ctx).await {
+    if let Err(err) = ctx.drivers.get(addr.kind)?.delete(&probe, &id, &ctx).await {
         return Ok(Err(failed(&addr, err)));
     }
     ctx.journal(JournalEntry::Retired {

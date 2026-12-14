@@ -128,6 +128,51 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
             "CreateTable does not accept TableId: the table catalog assigns it".into(),
         ));
     }
+    let spec = decode_definition(
+        obj,
+        table_name,
+        now_ms,
+        super::super::allocate_table_incarnation(),
+        decode_ttl(obj.get("TimeToLiveSpecification"))?,
+    )?;
+    let initial_partitions = obj
+        .get("InitialPartitions")
+        .and_then(Value::as_u64)
+        .unwrap_or(1) as usize;
+    Ok((spec, initial_partitions))
+}
+
+/// Decode spec-owned fields without allocating a new incarnation on a read.
+pub fn decode_table_description(val: &Value) -> Result<TableSpec> {
+    let invalid = || Error::InvalidArgument("incomplete TableDescription".into());
+    let obj = val.as_object().ok_or_else(invalid)?;
+    let name = val["TableName"].as_str().ok_or_else(invalid)?;
+    if !obj.contains_key("StreamSpecification") {
+        return Err(invalid());
+    }
+    let ttl = obj
+        .get("TimeToLiveDescription")
+        .map(|t| -> Result<_> {
+            Ok(TtlSpec {
+                attr_name: t["AttributeName"].as_str().ok_or_else(invalid)?.to_owned(),
+                enabled: match t["TimeToLiveStatus"].as_str() {
+                    Some("ENABLED") => true,
+                    Some("DISABLED") => false,
+                    _ => return Err(invalid()),
+                },
+            })
+        })
+        .transpose()?;
+    decode_definition(obj, name, 0, 0, ttl)
+}
+
+fn decode_definition(
+    obj: &Map<String, Value>,
+    table_name: &str,
+    now_ms: u64,
+    incarnation: u64,
+    ttl: Option<TtlSpec>,
+) -> Result<TableSpec> {
     let attr_defs = decode_attr_definitions(obj.get("AttributeDefinitions"))?;
     let key_schema = decode_key_schema(
         obj.get("KeySchema")
@@ -157,13 +202,7 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
         "MultiVectorIndexes",
         decode_multi_vector_index,
     )?;
-    let ttl = decode_ttl(obj.get("TimeToLiveSpecification"))?;
     let throughput = decode_throughput(obj.get("ProvisionedThroughput"))?;
-    let initial_partitions = obj
-        .get("InitialPartitions")
-        .and_then(Value::as_u64)
-        .unwrap_or(1) as usize;
-
     let spec = TableSpec {
         name: table_name.to_owned(),
         ownership: TableOwnership::default(),
@@ -177,14 +216,14 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
         ttl,
         throughput,
         created_at_ms: now_ms,
-        incarnation: super::super::allocate_table_incarnation(),
+        incarnation,
         stream_specification: obj
             .get("StreamSpecification")
             .map(|v| decode_stream_specification(v, now_ms))
             .transpose()?,
     };
     spec.validate()?;
-    Ok((spec, initial_partitions))
+    Ok(spec)
 }
 
 fn decode_lsis(

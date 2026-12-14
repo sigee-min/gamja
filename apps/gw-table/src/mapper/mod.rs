@@ -340,6 +340,7 @@ pub(super) fn handle_describe_table(
         )));
     }
     Ok(serde_json::json!({
+        "GamjaIncarnation":reply.schema.physical_identity(), "GamjaRevision":reply.schema.schema_version,
         "Table": encode_table_description(&reply.schema, reply.directory.partitions.len(), "ACTIVE", control.region())
     }))
 }

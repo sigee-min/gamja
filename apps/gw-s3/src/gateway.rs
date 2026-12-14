@@ -112,7 +112,7 @@ struct S3ObjectPipeline {
     objects: Arc<dyn ObjectService>,
     s3_parts: Arc<dyn ObjectService>,
     tables: PlatformTableClient,
-    catalog: Arc<dyn contracts::containers::Directory>,
+    catalog: Arc<transport::PooledCatalogClient>,
     quarantine: Arc<contracts::QuarantineSet>,
 }
 
@@ -121,7 +121,7 @@ fn build_object_pipeline(pool: &transport::AgentPool) -> Result<S3ObjectPipeline
     let s3_parts: Arc<dyn ObjectService> =
         Arc::new(pool.pooled_objects(None, Some("tenant:s3-parts"))?);
     let tables = pool.platform_tables();
-    let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
+    let catalog = Arc::new(pool.pooled_catalog());
     let quarantine = Arc::new(contracts::QuarantineSet::new());
     let objects: Arc<dyn ObjectService> =
         Arc::new(crate::branch::BranchingObjectService::new(raw_objects));
@@ -151,7 +151,7 @@ async fn build_s3_config(
             tables: pipeline.tables.clone(),
             parts: Arc::clone(&pipeline.s3_parts),
         },
-        Arc::clone(&pipeline.catalog),
+        pipeline.catalog.clone(),
     );
     s3_cfg.security.authorizer = Some(authorizer);
     if let Some(kms) = crate::kms::HttpSseKmsAdapter::from_settings(&config.kms, cluster_tls)? {
@@ -252,6 +252,7 @@ impl S3GatewayNode {
         )
         .await?;
         s3_cfg.security.stack = Some(Arc::new(crate::stack::StackS3 {
+            catalog: pipeline.catalog.clone(),
             pool: pool.clone(),
             authority: authority.clone(),
             verifier: gateway_kit::sigv4::GatewaySigV4Authorizer::new(

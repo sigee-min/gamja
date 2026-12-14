@@ -29,6 +29,7 @@ impl PooledCatalogClient {
     }
 
     delegate_pooled! {
+        pub fn release_cached_admission(&self, kind: ContainerKind, name: &str) -> Result<()>;
         pub fn resolve(&self, kind: ContainerKind, name: &str) -> Result<DatasetId>;
         pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease>;
         pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease>;

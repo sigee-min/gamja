@@ -15,7 +15,27 @@ pub(crate) async fn head(
     req: S3Request<HeadBucketInput>,
 ) -> S3Result<S3Response<HeadBucketOutput>> {
     authorize(&gateway.state, &req, &req.input.bucket, false)?;
-    Ok(S3Response::new(HeadBucketOutput::default()))
+    let mut reply = S3Response::new(HeadBucketOutput::default());
+    if let Some(binding) = crate::authentication::instance(&req) {
+        identify(&mut reply, binding, binding.revision)?;
+    }
+    Ok(reply)
+}
+fn identify<T>(
+    reply: &mut S3Response<T>,
+    binding: contracts::containers::BucketInstance,
+    revision: u64,
+) -> S3Result<()> {
+    use contracts::headers::{RESOURCE_INCARNATION, RESOURCE_REVISION};
+    reply.headers.insert(
+        RESOURCE_INCARNATION,
+        binding
+            .id()
+            .parse()
+            .map_err(|_| s3s::s3_error!(InternalError))?,
+    );
+    reply.headers.insert(RESOURCE_REVISION, revision.into());
+    Ok(())
 }
 pub(crate) async fn location(
     gateway: &Gateway,

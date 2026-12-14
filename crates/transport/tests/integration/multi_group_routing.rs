@@ -594,6 +594,8 @@ impl RpcServiceExtension for GroupMockExtension {
                             let mut attrs = BTreeMap::new();
                             attrs.insert("GroupTag".into(), tag.into());
                             SqsRpcResponse::GetQueueAttributes(GetQueueAttributesResp {
+                                generation: 1,
+                                revision: 1,
                                 attributes: attrs,
                             })
                         } else {

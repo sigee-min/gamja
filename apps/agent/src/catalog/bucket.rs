@@ -100,7 +100,8 @@ impl Catalog {
 
     // Optimistic planning only. The prepare batch compares the epoch and
     // advances the allocator together with the name and work index.
-    pub(super) fn candidate(&self, intent: &Intent) -> Result<(u64, Container)> {
+    // None means only that the exact delete candidate is non-empty.
+    pub(super) fn candidate(&self, intent: &Intent) -> Result<Option<(u64, Container)>> {
         let _guard = self.mutation.lock();
         self.refresh_from_store_locked()?;
         let mut control: ControlRecord =
@@ -138,12 +139,15 @@ impl Catalog {
                 if id.as_str() != c.bucket_instance_id() {
                     return Err(changed());
                 }
-                self.check_empty(c)?;
+                match self.check_empty(c) {
+                    Err(Error::Conflict(_)) => return Ok(None),
+                    result => result?,
+                }
                 c.as_ref().clone()
             }
             Mutation::Update(_) => return Err(Error::FeatureNotActive),
         };
-        Ok((control.epoch, c))
+        Ok(Some((control.epoch, c)))
     }
 
     pub(crate) fn publish_bucket(
@@ -216,7 +220,9 @@ impl<'a> Buckets<'a> {
         ownership: &dyn BucketOwnership,
     ) -> Result<Self> {
         intent.validate(scope)?;
-        let (epoch, mut c) = catalog.candidate(intent)?;
+        let (epoch, mut c) = catalog
+            .candidate(intent)?
+            .ok_or_else(|| Error::conflict("bucket is not empty"))?;
         let router = tables.clone();
         let source = OwnerSource {
             schema: tables.clone(),

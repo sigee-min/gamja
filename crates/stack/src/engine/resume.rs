@@ -23,19 +23,21 @@ impl Recovery {
 pub(crate) async fn project_pending(
     record: &DeploymentRecord,
     drivers: &DriverRegistry,
+    fence: Option<&dyn super::MutationFence>,
 ) -> Result<Recovery, EngineError> {
     let mut projected = Recovery {
         record: record.clone(),
         entries: Vec::new(),
     };
+    let names = std::cell::LazyCell::new(|| super::state::binding_names(record.inventory()));
     for pending in record.pending().values() {
-        let entry = resolve_one(pending, record, drivers).await?;
+        let entry = resolve_one(pending, record, drivers, fence, &names).await?;
         projected.project(entry)?;
     }
     // Defer removals until the ordered pass releases its mutable borrow.
     let start = projected.entries.len();
     for (probe, id, recorded) in projected.record.retirement_probes() {
-        match describe(&probe, id, drivers).await? {
+        match describe(&probe, id, drivers, &names).await? {
             Live::Absent => projected.entries.push(JournalEntry::Retired {
                 addr: probe.addr,
                 id: id.clone(),
@@ -53,6 +55,7 @@ async fn describe(
     node: &ResourceNode,
     id: &PhysicalId,
     drivers: &DriverRegistry,
+    names: &super::state::BindingNames<'_>,
 ) -> Result<Live, EngineError> {
     let mut live = drivers
         .get(node.addr.kind)?
@@ -72,7 +75,7 @@ async fn describe(
             ),
         });
     }
-    live.normalize_bindings();
+    live.normalize_bindings(names);
     Ok(live)
 }
 
@@ -80,6 +83,8 @@ async fn resolve_one(
     pending: &Pending,
     record: &DeploymentRecord,
     drivers: &DriverRegistry,
+    fence: Option<&dyn super::MutationFence>,
+    names: &super::state::BindingNames<'_>,
 ) -> Result<JournalEntry, EngineError> {
     let removed = || JournalEntry::Removed {
         addr: pending.addr.clone(),
@@ -91,14 +96,17 @@ async fn resolve_one(
     let probe = pending.node();
     let driver = drivers.get(pending.addr.kind)?;
     let recover_create = || async {
+        if fence.is_none() && driver.recovery_requires_lease() {
+            return Err(EngineError::ApplyRequired(pending.addr.clone()));
+        }
         let mut live = driver
-            .recover_create(&probe, &pending.operation_id)
+            .recover_create(&probe, &pending.operation_id, &pending.bindings, fence)
             .await
             .map_err(|source| EngineError::Driver {
                 addr: pending.addr.clone(),
                 source,
             })?;
-        live.normalize_bindings();
+        live.normalize_bindings(names);
         Ok::<_, EngineError>(live)
     };
     match &pending.op {
@@ -111,7 +119,7 @@ async fn resolve_one(
             Live::Absent => Ok(removed()),
         },
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
-            match describe(&probe, id, drivers).await? {
+            match describe(&probe, id, drivers, names).await? {
                 Live::Present {
                     id,
                     observed,
@@ -119,6 +127,10 @@ async fn resolve_one(
                     ..
                 } => {
                     let mut item = pending.item(id);
+                    item.adopted |= record
+                        .inventory()
+                        .get(&pending.addr)
+                        .is_some_and(|old| old.id == item.id && old.adopted);
                     if !driver.diff(&probe, &observed).is_empty() || bindings != pending.bindings {
                         item.digest = record
                             .inventory()
@@ -132,7 +144,7 @@ async fn resolve_one(
                 Live::Absent => Ok(removed()),
             }
         }
-        PendingOp::Delete { id } => match describe(&probe, id, drivers).await? {
+        PendingOp::Delete { id } => match describe(&probe, id, drivers, names).await? {
             Live::Absent => Ok(removed()),
             Live::Present { .. } => Ok(record
                 .inventory()
@@ -163,7 +175,7 @@ async fn resolve_one(
             }
             // A failed or interrupted delete-before-create retains old ownership if the
             // exact old identity is still present. The next plan can retry the replacement.
-            match describe(&old.probe(pending.addr.clone()), &old.id, drivers).await? {
+            match describe(&old.probe(pending.addr.clone()), &old.id, drivers, names).await? {
                 Live::Present { .. } => Ok(old.clone().committed(pending.addr.clone())),
                 Live::Absent => Ok(removed()),
             }
