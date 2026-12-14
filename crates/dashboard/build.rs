@@ -3,34 +3,52 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::SystemTime;
+
+fn newest_input(path: &Path) -> std::io::Result<SystemTime> {
+    let meta = path.metadata()?;
+    let mut newest = meta.modified()?;
+    // Directory timestamps also invalidate the bundle on removal or rename.
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            newest = newest.max(newest_input(&entry?.path())?);
+        }
+    }
+    Ok(newest)
+}
+
+fn input_time(input: &str) -> SystemTime {
+    println!("cargo:rerun-if-changed=web/{input}");
+    newest_input(&Path::new("web").join(input))
+        .unwrap_or_else(|err| panic!("cannot inspect web/{input}: {err}"))
+}
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_USER_UI");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_ADMIN_UI");
 
-    let user_ui = env::var_os("CARGO_FEATURE_USER_UI").is_some();
-    let admin_ui = env::var_os("CARGO_FEATURE_ADMIN_UI").is_some();
-
-    if user_ui {
-        ensure_and_generate_bundle(
-            "ui/dist-user",
-            "build:user",
-            "get_user_dist_asset",
-            "user_dist_assets.rs",
-        );
-    }
-
-    if admin_ui {
-        ensure_and_generate_bundle(
-            "ui/dist-admin",
-            "build:admin",
-            "get_admin_dist_asset",
-            "admin_dist_assets.rs",
-        );
+    let standalone = env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--ensure-dist");
+    for (target, feature) in [
+        ("user", "CARGO_FEATURE_USER_UI"),
+        ("admin", "CARGO_FEATURE_ADMIN_UI"),
+    ] {
+        if standalone || env::var_os(feature).is_some() {
+            ensure_bundle(target, standalone);
+        }
     }
 }
 
-fn ensure_and_generate_bundle(dist_dir: &str, npm_script: &str, fn_name: &str, out_file: &str) {
+fn ensure_bundle(target: &str, standalone: bool) {
+    let dist_dir = &format!("ui/dist-{target}");
+    let npm_script = &format!("build:{target}");
+    let dependencies = input_time("package.json").max(input_time("package-lock.json"));
+    let newest = dependencies
+        .max(input_time("src"))
+        .max(input_time("tsconfig.json"))
+        .max(input_time("vite.config.ts"))
+        .max(input_time(&format!("{target}.html")));
     let assets_dir_rel = format!("{dist_dir}/assets");
     let required_files = [
         format!("{dist_dir}/index.html"),
@@ -44,9 +62,13 @@ fn ensure_and_generate_bundle(dist_dir: &str, npm_script: &str, fn_name: &str, o
         println!("cargo:rerun-if-changed={rel}");
     }
 
-    if !required_files.iter().all(|rel| Path::new(rel).is_file()) {
-        let web_dir = Path::new("web");
-        if !web_dir.join("node_modules").is_dir() {
+    let fresh = |path: &str, since: SystemTime| {
+        fs::metadata(path).is_ok_and(|m| {
+            m.is_file() && m.len() > 0 && m.modified().is_ok_and(|time| time >= since)
+        })
+    };
+    if !required_files.iter().all(|rel| fresh(rel, newest)) {
+        if !fresh("web/node_modules/.package-lock.json", dependencies) {
             run_npm(
                 dist_dir,
                 &[
@@ -69,7 +91,14 @@ fn ensure_and_generate_bundle(dist_dir: &str, npm_script: &str, fn_name: &str, o
         }
     }
 
-    generate_dist_assets(dist_dir, &assets_dir_rel, fn_name, out_file);
+    if !standalone {
+        generate_dist_assets(
+            dist_dir,
+            &assets_dir_rel,
+            &format!("get_{target}_dist_asset"),
+            &format!("{target}_dist_assets.rs"),
+        );
+    }
 }
 
 fn generate_dist_assets(dist_dir: &str, assets_dir_rel: &str, fn_name: &str, out_file: &str) {
