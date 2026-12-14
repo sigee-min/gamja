@@ -75,25 +75,31 @@ impl FunctionEventInvoker for FailAfterNInvoker {
     }
 }
 
-struct CountingInvoker {
+#[derive(Default)]
+struct BurstInvoker {
     count: AtomicUsize,
+    first_mismatch: Mutex<Option<usize>>,
 }
 
-impl CountingInvoker {
-    fn new() -> Self {
-        Self {
-            count: AtomicUsize::new(0),
-        }
-    }
-
+impl BurstInvoker {
     fn count(&self) -> usize {
         self.count.load(Ordering::Acquire)
     }
 }
 
-impl FunctionEventInvoker for CountingInvoker {
-    fn invoke(&self, _invocation: FunctionInvocation) -> Result<()> {
-        self.count.fetch_add(1, Ordering::AcqRel);
+impl FunctionEventInvoker for BurstInvoker {
+    fn invoke(&self, invocation: FunctionInvocation) -> Result<()> {
+        // One ordered bucket lets us check every identity in constant space.
+        let i = self.count.fetch_add(1, Ordering::AcqRel);
+        let payload: serde_json::Value =
+            serde_json::from_str(&invocation.payload_json).map_err(Error::backend)?;
+        let records = &payload["Records"];
+        if invocation.bucket != "burst-50k"
+            || records.as_array().is_none_or(|rows| rows.len() != 1)
+            || records[0]["s3"]["object"]["key"] != format!("burst%2Fk-{i:06}.bin")
+        {
+            self.first_mismatch.lock().get_or_insert(i);
+        }
         Ok(())
     }
 }
@@ -521,7 +527,7 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
     )?);
     let node = AgentNode::start(cfg)?;
     let dispatcher = node.s3_event_dispatcher().unwrap();
-    let counter = Arc::new(CountingInvoker::new());
+    let counter = Arc::new(BurstInvoker::default());
     dispatcher.set_function_invoker(Some(counter.clone()));
 
     let catalog = test_pki().catalog(node.rpc_addr())?;
@@ -573,6 +579,7 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
         count_s3_event_keys_all_shards(&node)?,
     );
     assert_eq!(counter.count(), TOTAL_PUTS);
+    assert_eq!(*counter.first_mismatch.lock(), None);
     assert_eq!(count_s3_event_keys_all_shards(&node)?, 0);
 
     node.shutdown()
