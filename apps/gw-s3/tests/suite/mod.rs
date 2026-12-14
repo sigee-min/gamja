@@ -721,7 +721,12 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         stack::{Change, context},
     };
     use std::sync::atomic::Ordering::SeqCst;
-    let h = Harness::start(&["orders"], Duration::ZERO, |_| {}).await?;
+    let h = Harness::start(&["orders"], Duration::ZERO, |cfg| {
+        cfg.base.plane_isolation = Some(gateway_kit::http::test_support::single_slot_planes());
+    })
+    .await?;
+    let plane = h.gw.plane();
+    let reads = || h.catalog.1.load(SeqCst);
     h.boundary.prepare()?;
     let session = h
         .seed_auth
@@ -776,6 +781,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
             )
         };
         let send = || h2_send(&h.edge_tls, h.gw.s3_addr(), sign(&signed));
+        let before = reads();
         let wrong_region = sign(&SignedCall {
             method: signed.method.clone(),
             region: "eu-west-1",
@@ -817,6 +823,55 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
                 .is_success()
         );
         assert_eq!(h.boundary.attempts.load(SeqCst), index * 3);
+        assert_eq!(reads(), before);
+        let held = plane
+            .try_acquire_post_auth(gateway_kit::PlaneClass::Control)
+            .unwrap();
+        let throttled = send().await;
+        assert_eq!(throttled.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(throttled.headers()["retry-after"], "3");
+        assert_eq!(reads(), before);
+        assert_eq!(h.boundary.attempts.load(SeqCst), index * 3);
+        drop(held);
+        if kind == Kind::BucketPolicy {
+            // Cancel after verified admission while the resolver is suspended.
+            let mut req = sign(&signed);
+            let host = req.uri().authority().unwrap().as_str().parse().unwrap();
+            req.headers_mut().insert(http::header::HOST, host);
+            let verifier = gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+                signed.region,
+                &["s3"],
+                900,
+                Some(h.seed_auth.clone()),
+            );
+            let admission = contracts::stream_admission::Admission::begin(
+                &gateway_kit::streaming::Adapter(plane.clone()),
+            )
+            .unwrap();
+            let (entered, wait) = tokio::sync::oneshot::channel();
+            let arn = contracts::authz::Arn::s3_bucket("orders").to_gamja_arn();
+            let resolving = verifier.authorize_stack(
+                auth::SigV4Request {
+                    method: req.method().as_str(),
+                    path: req.uri().path(),
+                    query: req.uri().query().unwrap_or_default(),
+                    headers: req.headers(),
+                    body,
+                },
+                auth::authz::AuthzRequest::new(c.permission()?, &arn),
+                |_, _| async move {
+                    admission.handoff(true).unwrap();
+                    assert_eq!(plane.snapshot().control.inflight, 1);
+                    entered.send(()).unwrap();
+                    std::future::pending().await
+                },
+            );
+            tokio::select! {
+                _ = resolving => panic!("verification did not enter the resolver"),
+                r = wait => { r.unwrap(); }
+            }
+            assert_eq!(plane.snapshot().control.inflight, 0);
+        }
         h.boundary.arm(Change::Policy);
         let response = send().await;
         assert!(!response.status().is_success(), "{response:?}");
@@ -827,6 +882,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         );
         assert_eq!(send().await.status(), http::StatusCode::FORBIDDEN);
         assert_eq!(h.boundary.attempts.load(SeqCst), index * 3 + 1);
+        assert_eq!(plane.snapshot().control.inflight, 0);
         h.boundary.deny(false)?;
         h.boundary.arm(Change::Resource);
         let response = send().await;
@@ -875,7 +931,10 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         } else {
             "/orders?policy"
         };
+        let before = reads();
         let response = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
+        assert_eq!(reads(), before + 1);
+        assert_eq!(plane.snapshot().control.inflight, 0);
         assert!(response.status().is_success(), "{response:?}");
         assert!(
             matches!(contracts::stack_rpc::decode::<contracts::stack_rpc::mutation::ServiceReply>(response.body())?,contracts::stack_rpc::mutation::ServiceReply::Recovered{incarnation,..} if incarnation=="10:1")

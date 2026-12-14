@@ -12,9 +12,18 @@ use http::{Method, Request, Response, StatusCode};
 use model::{Error, Result};
 use s3s::Body;
 
+pub type ResolveBucket = std::pin::Pin<
+    Box<dyn Future<Output = Result<Option<contracts::containers::BucketInstance>>> + Send>,
+>;
+
 #[async_trait::async_trait]
 pub trait StackPort: Send + Sync {
-    async fn publish(&self, request: SigV4Request<'_>, check: AuthzRequest<'_>) -> Result<Vec<u8>>;
+    async fn publish(
+        &self,
+        request: SigV4Request<'_>,
+        check: AuthzRequest<'_>,
+        resolve: ResolveBucket,
+    ) -> Result<Vec<u8>>;
 }
 
 pub(crate) async fn dispatch(
@@ -51,21 +60,30 @@ pub(crate) async fn dispatch(
         check.source_ip = transport.source_ip;
         check.secure_transport = transport.secure_transport;
         check.request_id = Some(id);
-        if action != s3::CREATE_BUCKET {
-            let dir = security.bucket_directory.clone();
-            check.bucket_instance = match storage_task(move || dir.bucket_lifecycle(&name))
+        let admission = parts
+            .extensions
+            .get::<std::sync::Arc<contracts::stream_admission::Admission>>()
+            .cloned()
+            .ok_or(Error::Unauthorized)?;
+        let dir = security.bucket_directory.clone();
+        let resolve = async move {
+            admission.handoff(true).map_err(|_| Error::Unauthorized)?;
+            if action == s3::CREATE_BUCKET {
+                return Ok(None);
+            }
+            match storage_task(move || dir.bucket_lifecycle(&name))
                 .await
                 .map_err(Error::backend)??
             {
-                BucketLifecycle::Active(bucket) => Some(bucket.bucket_instance()),
+                BucketLifecycle::Active(bucket) => Ok(Some(bucket.bucket_instance())),
                 BucketLifecycle::Absent { .. }
                     if matches!(action, s3::GET_BUCKET_LOCATION | s3::DELETE_BUCKET) =>
                 {
-                    None
+                    Ok(None)
                 }
-                _ => return Err(Error::Unauthorized),
-            };
-        }
+                _ => Err(Error::Unauthorized),
+            }
+        };
         port.publish(
             SigV4Request {
                 method: parts.method.as_str(),
@@ -75,6 +93,7 @@ pub(crate) async fn dispatch(
                 body: &body,
             },
             check,
+            Box::pin(resolve),
         )
         .await
     }

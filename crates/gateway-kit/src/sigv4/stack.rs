@@ -22,7 +22,7 @@ impl GatewaySigV4Authorizer {
             check.request_tags = tags;
         }
         let evaluation = self
-            .authorize_stack(request, check)
+            .authorize_stack(request, check, |_, _| async { Ok(None) })
             .await?
             .into_evaluation();
         let reply = self
@@ -36,11 +36,15 @@ impl GatewaySigV4Authorizer {
 
     /// Stack dispatch consumes a signed service operation and can never
     /// downgrade to anonymous or cached authorization.
-    pub async fn authorize_stack(
+    pub async fn authorize_stack<F>(
         &self,
         request: SigV4Request<'_>,
         check: AuthzRequest<'_>,
-    ) -> model::Result<StackAllow> {
+        resolve: impl FnOnce(&contracts::authz::Principal, &str) -> F,
+    ) -> model::Result<StackAllow>
+    where
+        F: Future<Output = model::Result<Option<contracts::containers::BucketInstance>>>,
+    {
         self.check_sync_freshness()
             .map_err(|_| model::Error::Unauthorized)?;
         let sync_deadline_ms = self.sync_tracker.as_ref().map_or(u64::MAX, |tracker| {
@@ -58,7 +62,7 @@ impl GatewaySigV4Authorizer {
         self.authority
             .as_ref()
             .ok_or(model::Error::Unauthorized)?
-            .authorize_stack(request, &verifier, check)
+            .authorize_stack(request, &verifier, check, resolve)
             .await
     }
 }
