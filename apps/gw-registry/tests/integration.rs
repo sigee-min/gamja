@@ -38,6 +38,7 @@ struct TestMtls {
     srv_key: Vec<u8>,
     edge_cert: Vec<u8>,
     edge_key: Vec<u8>,
+    vault_tls: gateway_kit::http::ClusterTlsSlot,
     client_tls_dir: std::path::PathBuf,
 }
 
@@ -83,6 +84,9 @@ fn test_mtls() -> Result<TestMtls> {
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayRegistry, "gw-registry-1")?;
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
+    let (cert, key) = issue(13, pki::PeerRole::IdVault, "vault-1")?;
+    let vault_tls =
+        gateway_kit::http::ClusterTlsReloader::new().install_material(&cert, &key, &ca)?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -92,6 +96,7 @@ fn test_mtls() -> Result<TestMtls> {
         srv_key,
         edge_cert,
         edge_key,
+        vault_tls,
         client_tls_dir,
     })
 }
@@ -740,7 +745,17 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         cert_ips: Vec::new(),
     });
 
-    seed_credential_authority(&mem_tables).await?;
+    let authority = auth::Authority::new(
+        PlatformTableClient::from_unified(mem_tables.clone()),
+        cfg.build_auth_config()?,
+    )
+    .await?;
+    let vault = gateway_kit::http::test_support::web_identity::MockIdVault::spawn(
+        authority,
+        mtls.vault_tls.clone(),
+    )
+    .await;
+    cfg.id_vault_url = vault.url();
     let gw = RegistryGatewayNode::start(cfg).await?;
     let auth = gw.authority().unwrap();
     let seed_store = auth::authz::AuthzStore::new(
@@ -799,9 +814,8 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     let base = format!("https://{}/v2", gw.registry_addr());
     let empty = format!("sha256:{}", sha256_hex(b""));
 
-    // 1. Before quarantine: push succeeds with 201 Created.
-    let pre = client
-        .send(
+    let push = || {
+        client.send(
             transport::http_client::HttpRequest::post(format!(
                 "{base}/team/app/blobs/uploads/?digest={empty}"
             ))
@@ -814,9 +828,15 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             .header("content-length", "0")
             .unwrap(),
         )
-        .await
-        .unwrap();
-    assert_eq!(pre.status, 201);
+    };
+    vault
+        .offline
+        .store(true, std::sync::atomic::Ordering::Release);
+    assert_eq!(push().await.unwrap().status, 503);
+    vault
+        .offline
+        .store(false, std::sync::atomic::Ordering::Release);
+    assert_eq!(push().await.unwrap().status, 201);
 
     // 2. Quarantine `mallory` in `_gamja.shield.quarantine` -> sync into gw-registry!
     let q = QuarantinedPrincipal {
@@ -838,22 +858,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     assert!(gw.authority().unwrap().is_quarantined("mallory"));
 
     // Quarantined push is rejected with 403 DENIED; pull remains allowed until block_reads=true.
-    let blocked_push = client
-        .send(
-            transport::http_client::HttpRequest::post(format!(
-                "{base}/team/app/blobs/uploads/?digest={empty}"
-            ))
-            .header("host", "127.0.0.1:5000")
-            .unwrap()
-            .header("x-forwarded-proto", "https")
-            .unwrap()
-            .header("authorization", &basic)
-            .unwrap()
-            .header("content-length", "0")
-            .unwrap(),
-        )
-        .await
-        .unwrap();
+    let blocked_push = push().await.unwrap();
     assert_eq!(blocked_push.status, 403);
 
     let allowed_pull = client

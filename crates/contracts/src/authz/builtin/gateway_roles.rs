@@ -140,6 +140,7 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
       "Resource": [
+        "arn:gamja:rpc:::/v1/internal/id-vault/sts/assume-role-with-web-identity",
         "arn:gamja:rpc:::/v1/platform-table/rpc",
         "arn:gamja:rpc:::/v1/platform-table/ensure",
         "arn:gamja:rpc:::/v1/objects",
@@ -161,10 +162,7 @@ pub(super) const GATEWAY_REGISTRY_POLICY_JSON: &str = r#"{
       "Sid": "GatewayRegistryPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": [
-        "arn:gamja:platform-table:::service/registry/*",
-        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
-      ]
+      "Resource": "arn:gamja:platform-table:::service/registry/*"
     },
     {
       "Sid": "GatewayRegistryPlatformTableReadOnly",
@@ -188,6 +186,7 @@ pub(super) const GATEWAY_WEBDAV_POLICY_JSON: &str = r#"{
       "Effect": "Allow",
       "Action": "peer:RpcInvoke",
       "Resource": [
+        "arn:gamja:rpc:::/v1/internal/id-vault/sts/assume-role-with-web-identity",
         "arn:gamja:rpc:::/v1/files",
         "arn:gamja:rpc:::/v1/files/read",
         "arn:gamja:rpc:::/v1/files/write",
@@ -202,10 +201,7 @@ pub(super) const GATEWAY_WEBDAV_POLICY_JSON: &str = r#"{
       "Sid": "GatewayWebdavPlatformTableReadWrite",
       "Effect": "Allow",
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
-      "Resource": [
-        "arn:gamja:platform-table:::service/webdav/*",
-        "arn:gamja:platform-table:::service/auth/_gamja.auth.sessions"
-      ]
+      "Resource": "arn:gamja:platform-table:::service/webdav/*"
     },
     {
       "Sid": "GatewayWebdavPlatformTableReadOnly",

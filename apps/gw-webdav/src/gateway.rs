@@ -102,6 +102,7 @@ impl WebdavGatewayNode {
             plane.clone(),
             &config,
             Arc::clone(&sync_tracker),
+            gateway_kit::http::IdVaultStsClient::new(&config.id_vault_url, tls.clone())?,
         )?);
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let (stop, stopping) = watch::channel(false);

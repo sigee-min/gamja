@@ -5,6 +5,17 @@ use contracts::{SecretString, secret::serialize_exposed};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// The peer certificate identifies the gateway. No identity claims are trusted on the wire.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssumeRoleWithWebIdentityRequest {
+    #[serde(serialize_with = "serialize_exposed")]
+    pub token: SecretString,
+    pub role_arn: String,
+    pub role_session_name: String,
+    pub duration_seconds: Option<u64>,
+}
+
 /// `AssumeRoleAsService` request. The service principal is never part of the request: id-vault
 /// derives it from the caller's verified peer role.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

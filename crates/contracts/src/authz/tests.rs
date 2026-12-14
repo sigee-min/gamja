@@ -2268,12 +2268,6 @@ fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_u
     const SHIELD_QUARANTINE: &str =
         "arn:gamja:platform-table:::service/shield/_gamja.shield.quarantine";
     const TABLE_OP: &str = "arn:gamja:rpc:::/v1/table/op";
-    // Exactly two tracked exceptions; `assert_eq!` below also fails once a listed role loses the
-    // grant, so an exception cannot outlive its fix.
-    const PENDING_SESSION_WRITERS: &[&str] = &[
-        "gateway-registry", // sigee-hub/gamja#978: data-path web-identity role sessions move to gamja-id.
-        "gateway-webdav",   // sigee-hub/gamja#962: auth HTTP front door moves off gw-webdav.
-    ];
     let gateways: Vec<&str> = builtin::PEER_POLICIES
         .iter()
         .map(|spec| spec.role)
@@ -2285,9 +2279,8 @@ fn stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_u
     );
     for role in gateways {
         let writes_sessions = builtin_peer_allows(role, "peer:PlatformTableWrite", SESSIONS);
-        assert_eq!(
-            writes_sessions,
-            PENDING_SESSION_WRITERS.contains(&role),
+        assert!(
+            !writes_sessions,
             "{role}: stateless gateways must not write _gamja.auth.sessions"
         );
         if role != "gateway-nfs" {

@@ -1,12 +1,13 @@
 //! Shared Role-First JWT / WebIdentity session resolution for protocol gateways.
 
-use crate::{Authority, http::front_door::ParsedAuthorization, sts::VerifiedWebIdentityInput};
+use crate::{Authority, http::front_door::ParsedAuthorization};
 use ::http::HeaderMap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::authz::{Arn, Principal};
 use model::{ChunkId, Error, Result, cache::ShardedTtlClockCache, time::now_secs};
 use serde_json::Value;
 use std::{sync::Arc, time::Duration};
+use transport::id_vault_rpc::{AssumeRoleWithWebIdentityRequest, WebIdentityPort};
 use zeroize::Zeroizing;
 
 const ROLE_SESSION_CACHE_CAP: usize = 4_096;
@@ -24,57 +25,18 @@ pub struct CachedRoleSession {
     pub revocation_epoch: u64,
 }
 
-/// Shared Role-First WebIdentity authenticator with authz/revocation-epoch-aware caching.
-pub struct RoleSessionResolver {
+/// Read-only role lookup for gateways which verify a principal without minting.
+pub struct RoleLookup {
     authority: Arc<Authority>,
     role_claim: String,
-    session_name: &'static str,
-    session_cache: ShardedTtlClockCache<ChunkId, Arc<CachedRoleSession>>,
 }
-
-impl RoleSessionResolver {
-    pub fn new(authority: Arc<Authority>, role_claim: String, session_name: &'static str) -> Self {
+impl RoleLookup {
+    pub fn new(authority: Arc<Authority>, role_claim: String) -> Self {
         Self {
             authority,
             role_claim,
-            session_name,
-            session_cache: ShardedTtlClockCache::new(
-                ROLE_SESSION_CACHE_CAP,
-                ROLE_SESSION_CACHE_TTL,
-            ),
         }
     }
-
-    pub fn authority(&self) -> &Arc<Authority> {
-        &self.authority
-    }
-
-    /// Authenticate `Authorization: Bearer|Basic` headers and enforce quarantine allow checks.
-    pub async fn authenticate(
-        &self,
-        headers: &HeaderMap,
-        is_write: bool,
-    ) -> Result<Option<Arc<CachedRoleSession>>> {
-        let Some((alias, jwt)) = extract_role_jwt_credentials(headers) else {
-            return Ok(None);
-        };
-        let Some(role_arn) = self.resolve_authz_role_arn(alias.as_deref(), &jwt).await? else {
-            return Ok(None);
-        };
-        let Some(session) = self.resolve_role_session(&role_arn, &jwt).await? else {
-            return Ok(None);
-        };
-        let sub = session.subject.as_deref();
-        if is_write {
-            self.authority
-                .check_write_allowed(&session.principal_id, sub)?;
-        } else {
-            self.authority
-                .check_read_allowed(&session.principal_id, sub)?;
-        }
-        Ok(Some(session))
-    }
-
     /// Resolve a target IAM role ARN from an optional Basic username alias or untrusted JWT claims.
     pub async fn resolve_authz_role_arn(
         &self,
@@ -99,6 +61,71 @@ impl RoleSessionResolver {
             })
             .await
     }
+}
+
+/// Role sessions are issued exclusively by the authenticated id-vault peer.
+pub struct RoleSessionResolver<M> {
+    lookup: RoleLookup,
+    vault: M,
+    session_name: &'static str,
+    session_cache: ShardedTtlClockCache<ChunkId, Arc<CachedRoleSession>>,
+}
+
+impl<M: WebIdentityPort> RoleSessionResolver<M> {
+    pub fn new(
+        authority: Arc<Authority>,
+        role_claim: String,
+        session_name: &'static str,
+        vault: M,
+    ) -> Self {
+        Self {
+            lookup: RoleLookup::new(authority, role_claim),
+            vault,
+            session_name,
+            session_cache: ShardedTtlClockCache::new(
+                ROLE_SESSION_CACHE_CAP,
+                ROLE_SESSION_CACHE_TTL,
+            ),
+        }
+    }
+
+    pub fn authority(&self) -> &Arc<Authority> {
+        &self.lookup.authority
+    }
+
+    /// Authenticate `Authorization: Bearer|Basic` headers and enforce quarantine allow checks.
+    pub async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        is_write: bool,
+    ) -> Result<Option<Arc<CachedRoleSession>>> {
+        let Some((alias, jwt)) = extract_role_jwt_credentials(headers) else {
+            return Ok(None);
+        };
+        let Some(role_arn) = self.resolve_authz_role_arn(alias.as_deref(), &jwt).await? else {
+            return Ok(None);
+        };
+        let Some(session) = self.resolve_role_session(&role_arn, &jwt).await? else {
+            return Ok(None);
+        };
+        let sub = session.subject.as_deref();
+        if is_write {
+            self.authority()
+                .check_write_allowed(&session.principal_id, sub)?;
+        } else {
+            self.authority()
+                .check_read_allowed(&session.principal_id, sub)?;
+        }
+        Ok(Some(session))
+    }
+
+    pub async fn resolve_authz_role_arn(
+        &self,
+        alias: Option<&str>,
+        jwt: &str,
+    ) -> Result<Option<String>> {
+        self.lookup.resolve_authz_role_arn(alias, jwt).await
+    }
 
     /// Verify and cache a WebIdentity session for `(role_arn, jwt)`.
     pub async fn resolve_role_session(
@@ -106,12 +133,12 @@ impl RoleSessionResolver {
         role_arn: &str,
         jwt: &str,
     ) -> Result<Option<Arc<CachedRoleSession>>> {
-        let store = self.authority.authz_store().clone();
+        let store = self.authority().authz_store().clone();
         let authz_epoch = self
-            .authority
+            .authority()
             .run_authz_blocking(move || store.epoch())
             .await?;
-        let revocation_epoch = self.authority.local_revocation_epoch();
+        let revocation_epoch = self.authority().local_revocation_epoch();
         let cache_key = session_cache_digest(role_arn, jwt);
         let now = now_secs();
         if let Some(hit) = self.session_cache.get(&cache_key)
@@ -122,39 +149,32 @@ impl RoleSessionResolver {
             return Ok(Some(hit));
         }
 
-        let (identity, token_exp) = match self.authority.verify_external_workload_token(jwt).await {
-            Ok(v) => v,
+        // Keep the gateway's issuer and audience restrictions even if the vault
+        // accepts a broader set. The vault independently verifies the raw token.
+        match self.authority().verify_external_workload_token(jwt).await {
+            Ok(_) => {}
             Err(Error::Unauthorized | Error::InvalidArgument(_)) => return Ok(None),
             Err(err) => return Err(err),
+        }
+        let request = AssumeRoleWithWebIdentityRequest {
+            token: jwt.into(),
+            role_arn: role_arn.into(),
+            role_session_name: self.session_name.into(),
+            duration_seconds: None,
         };
-        let email_verified = identity
-            .claims
-            .get("email_verified")
-            .and_then(|v| v.first())
-            .and_then(|s| s.parse::<bool>().ok());
-        let assumed = match self
-            .authority
-            .issue_verified_web_identity(VerifiedWebIdentityInput {
-                identity,
-                token_exp,
-                email_verified,
-                role_arn,
-                session_name: self.session_name,
-                duration_seconds: None,
-                session_policy_json: None,
-                tags: &[],
-                transitive_tag_keys: &[],
-                source_identity: None,
-            })
-            .await
-        {
-            Ok(assumed) => assumed,
+        let creds = match self.vault.assume_role_with_web_identity(&request).await {
+            Ok(creds) => creds,
             Err(Error::Unauthorized | Error::InvalidArgument(_)) => return Ok(None),
-            Err(err) => return Err(err),
+            Err(_) => return Err(Error::outcome_unknown("web identity session unavailable")),
         };
-        let creds = assumed.credentials;
-        let Some(session) = self.authority.signing_session(&creds.access_key_id).await? else {
-            return Ok(None);
+        let Some(session) = self
+            .authority()
+            .signing_session(&creds.access_key_id)
+            .await?
+        else {
+            return Err(Error::outcome_unknown(
+                "issued web identity session unavailable",
+            ));
         };
         let Some(principal) = session.authz_principal().cloned() else {
             return Ok(None);

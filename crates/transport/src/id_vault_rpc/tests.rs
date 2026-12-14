@@ -50,7 +50,12 @@ fn route_role_table_matches_peer_policies_for_every_role() {
     }
     assert_eq!(
         admitted_peer_roles(),
-        vec![PeerRole::GatewayFunction, PeerRole::Agent]
+        vec![
+            PeerRole::GatewayFunction,
+            PeerRole::Agent,
+            PeerRole::GatewayRegistry,
+            PeerRole::GatewayWebdav
+        ]
     );
 }
 
@@ -85,6 +90,21 @@ fn non_allowed_roles_and_anonymous_peers_are_denied_on_every_route() {
         Err(Error::NotFound)
     ));
     assert!(!is_rpc_path("/v1/sys/seal-status"));
+}
+
+#[test]
+fn web_identity_never_accepts_a_wire_caller_or_logs_the_token() {
+    let request = AssumeRoleWithWebIdentityRequest {
+        token: "secret-jwt".into(),
+        role_arn: "arn:gamja:iam::root:role/reader".into(),
+        role_session_name: "gw-registry".into(),
+        duration_seconds: None,
+    };
+    assert!(!format!("{request:?}").contains("secret-jwt"));
+    let mut body = serde_json::to_value(request).unwrap();
+    assert_eq!(body["token"], "secret-jwt");
+    body["caller"] = serde_json::json!("gateway-webdav");
+    assert!(serde_json::from_value::<AssumeRoleWithWebIdentityRequest>(body).is_err());
 }
 
 #[test]

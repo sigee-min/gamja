@@ -13,6 +13,14 @@ use std::future::Future;
 /// Domain implementation of every id-vault peer RPC. Implementations only see requests that
 /// already passed [`super::authorize`].
 pub trait IdVaultRpcHandler: Send + Sync {
+    fn assume_role_with_web_identity(
+        &self,
+        _caller: &PeerPrincipal,
+        _request: super::AssumeRoleWithWebIdentityRequest,
+    ) -> impl Future<Output = Result<ServiceStsCredentials>> + Send {
+        std::future::ready(Err(Error::Unauthorized))
+    }
+
     /// Mint a session for `service_principal` (derived from the caller's peer role).
     fn assume_role_as_service(
         &self,
@@ -65,6 +73,14 @@ async fn run<H: IdVaultRpcHandler>(
     }
     let caller = authorized.caller();
     match authorized.rpc() {
+        IdVaultRpc::AssumeRoleWithWebIdentity => {
+            let request = parse_json_body(body)?;
+            encode_json_bytes(
+                &handler
+                    .assume_role_with_web_identity(caller, request)
+                    .await?,
+            )
+        }
         IdVaultRpc::AssumeRoleAsService => {
             let principal = service_principal(caller.role).ok_or(Error::Unauthorized)?;
             let request: AssumeRoleAsServiceRequest = parse_json_body(body)?;

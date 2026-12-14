@@ -236,10 +236,24 @@ async fn other_peer_roles_are_denied_on_both_peer_rpcs() {
 #[tokio::test]
 async fn peer_rpc_only_roles_are_kept_off_the_front_door_and_unlisted_roles_off_the_listener() {
     let listener = Listener::start().await;
-    assert_eq!(
-        listener.raw_status(PeerRole::GatewayFunction, "/").await,
-        StatusCode::UNAUTHORIZED
-    );
+    for role in [
+        PeerRole::GatewayFunction,
+        PeerRole::GatewayRegistry,
+        PeerRole::GatewayWebdav,
+    ] {
+        assert_eq!(
+            listener.raw_status(role, "/").await,
+            StatusCode::UNAUTHORIZED
+        );
+        for rpc in IdVaultRpc::ALL {
+            if !rpc.peer_roles().contains(&role) {
+                assert_eq!(
+                    listener.raw_status(role, rpc.path()).await,
+                    StatusCode::UNAUTHORIZED
+                );
+            }
+        }
+    }
     for rpc in IdVaultRpc::ALL {
         // The Agent listener is now admitted; only the two specific RPCs reach the parser.
         let expected = if rpc.peer_roles() == [PeerRole::Agent] {
@@ -252,12 +266,7 @@ async fn peer_rpc_only_roles_are_kept_off_the_front_door_and_unlisted_roles_off_
             expected
         );
         if rpc.peer_roles() == [PeerRole::Agent] {
-            for role in [
-                PeerRole::GatewayFunction,
-                PeerRole::GatewayS3,
-                PeerRole::GatewayRdb,
-                PeerRole::Edge,
-            ] {
+            for role in [PeerRole::GatewayS3, PeerRole::GatewayRdb, PeerRole::Edge] {
                 assert_eq!(
                     listener.raw_status(role, rpc.path()).await,
                     StatusCode::UNAUTHORIZED

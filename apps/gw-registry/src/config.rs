@@ -137,6 +137,10 @@ impl RegistryStorageLimits {
     }
 }
 
+fn default_vault_origin() -> String {
+    "https://gamja-id:8084".to_owned()
+}
+
 /// Top-level configuration for `gamja-gw-registry`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "RegistryGatewayConfigWire")]
@@ -151,6 +155,8 @@ pub struct RegistryGatewayConfig {
     pub limits: RegistryStorageLimits,
     #[serde(default)]
     pub auth: AuthSettings,
+    #[serde(default = "default_vault_origin")]
+    pub id_vault_url: String,
     #[serde(default)]
     pub authz: AuthzSettings,
     /// AWS region for ECR SigV4 scope and canonical `arn:gamja:registry:{region}:...` ARNs.
@@ -171,6 +177,8 @@ struct RegistryGatewayConfigWire {
     limits: RegistryStorageBoundsWire,
     #[serde(default)]
     auth: AuthSettings,
+    #[serde(default = "default_vault_origin")]
+    id_vault_url: String,
     #[serde(default)]
     authz: AuthzSettings,
     #[serde(default = "default_region")]
@@ -187,6 +195,7 @@ impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
             runtime: w.runtime,
             limits: w.limits.into_limits(w.stream),
             auth: w.auth,
+            id_vault_url: w.id_vault_url,
             authz: w.authz,
             region: w.region,
         }
@@ -201,6 +210,7 @@ impl Default for RegistryGatewayConfig {
             runtime: RuntimeLimits::default(),
             limits: RegistryStorageLimits::default(),
             auth: AuthSettings::default(),
+            id_vault_url: default_vault_origin(),
             authz: AuthzSettings::default(),
             region: default_region(),
         }
@@ -239,6 +249,7 @@ impl RegistryGatewayConfig {
             &env,
             &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
+        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
         self.authz.apply_env(&env, "GAMJA_REGISTRY_ROLE_CLAIM")?;
         env.set_str(gamja_env::REGISTRY_REGION, &mut self.region);
         Ok(())
@@ -268,6 +279,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        gateway_kit::http::IdVaultStsClient::validate_endpoint(&self.id_vault_url)?;
         self.authz
             .validate("invalid gamja-gw-registry authz configuration")?;
         self.origin_url()?;
