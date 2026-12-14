@@ -2,6 +2,7 @@
 //! quarantine SSOT (`gw-table`, `gw-sqs`, `gw-rdb` `:8086`, `gw-s3`).
 
 mod helpers;
+mod stack;
 pub use helpers::{eval_authorizer_in_place, is_session_quarantined, verify_session_token};
 
 use crate::security::SecuritySyncTracker;
@@ -14,9 +15,8 @@ use auth::{
 };
 use contracts::authz::{ContextNeeds, Principal};
 use helpers::{check_session_quarantine, map_session_err, run_authorizer_blocking};
-use http::HeaderMap;
 use model::time::now_ms;
-use std::{net::IpAddr, sync::Arc};
+use std::sync::Arc;
 
 /// Typed failure returned by [`GatewaySigV4Authorizer`] so each protocol gateway maps exact
 /// AWS wire errors (`DynamoError`, `SqsError`, `DataApiError`, `S3Error`) without duplicating
@@ -153,9 +153,9 @@ impl GatewaySigV4Authorizer {
     #[cfg(feature = "http-mtls")]
     pub fn resolve_edge_transport(
         &self,
-        peer: Option<IpAddr>,
+        peer: Option<std::net::IpAddr>,
         principal: Option<&pki::PeerPrincipal>,
-        headers: &HeaderMap,
+        headers: &http::HeaderMap,
     ) -> FrontDoorTransport {
         crate::http::forwarded::resolve_edge_transport(peer, principal, headers)
     }
@@ -168,62 +168,6 @@ impl GatewaySigV4Authorizer {
             return Err(GatewaySigV4Error::StaleSecuritySync);
         }
         Ok(())
-    }
-
-    /// One forward per live Allow. Any uncertain outcome goes back to
-    /// the caller so a retry must repeat the entire signature and IAM check.
-    pub async fn publish_stack(
-        &self,
-        request: SigV4Request<'_>,
-        check: auth::authz::AuthzRequest<'_>,
-        effect: contracts::stack_rpc::mutation::Effect,
-    ) -> model::Result<Vec<u8>> {
-        let mut request_check = check;
-        if let contracts::stack_rpc::mutation::Effect::CreateQueue { tags, .. } = &effect {
-            request_check.request_tags = tags;
-        }
-        let evaluation = self
-            .authorize_stack(request, request_check)
-            .await?
-            .into_evaluation();
-        let reply = self
-            .stack_pool
-            .as_ref()
-            .ok_or(model::Error::FeatureNotActive)?
-            .publish_stack_resource(&contracts::stack_rpc::mutation::ServiceCall {
-                evaluation,
-                effect,
-            })
-            .await?;
-        contracts::stack_rpc::encode(&reply)
-    }
-
-    /// Stack dispatch consumes a signed service operation and can never
-    /// downgrade to anonymous or cached authorization.
-    pub async fn authorize_stack(
-        &self,
-        request: SigV4Request<'_>,
-        check: auth::authz::AuthzRequest<'_>,
-    ) -> model::Result<auth::sigv4::stack::StackAllow> {
-        self.check_sync_freshness()
-            .map_err(|_| model::Error::Unauthorized)?;
-        let sync_deadline_ms = self.sync_tracker.as_ref().map_or(u64::MAX, |tracker| {
-            tracker
-                .last_sync_at_ms()
-                .saturating_add(tracker.max_staleness_ms())
-                .saturating_add(1)
-        });
-        let verifier = auth::sigv4::stack::StackVerifier {
-            region: &self.region,
-            services: self.allowed_services,
-            max_clock_skew_secs: self.max_clock_skew_secs,
-            sync_deadline_ms,
-        };
-        self.authority
-            .as_ref()
-            .ok_or(model::Error::Unauthorized)?
-            .authorize_stack(request, &verifier, check)
-            .await
     }
 
     /// Check that a SigV4 Authorization header names an active credential before reading a body.

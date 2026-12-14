@@ -5,6 +5,7 @@ use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput},
 };
 use contracts::{
+    authz::Arn,
     containers::{Container, Kind as ContainerKind, ownership::PolicyPlan},
     stack_rpc::mutation::{
         Action, Effect, Kind, MutationContext, ServiceCall, ServiceOwner, ServiceReply,
@@ -99,7 +100,15 @@ impl Boundary {
                     Some(o) => o,
                     None => store.record_bucket_owner(bucket, "root", "55:1")?,
                 };
-                let doc = serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":contracts::iam_actions::s3::GET_OBJECT,"Resource":"arn:aws:s3:::unrelated/*","Principal":"*"}]});
+                let doc = serde_json::json!({
+                    "Version": "2012-10-17",
+                    "Statement": [{
+                        "Effect": "Deny",
+                        "Action": contracts::iam_actions::s3::GET_OBJECT,
+                        "Resource": Arn::s3_object(bucket, "*").to_aws_arn(),
+                        "Principal": "*"
+                    }]
+                });
                 store.write_bucket_policy(
                     &ActorAuthority::root(),
                     bucket,
