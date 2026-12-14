@@ -678,6 +678,10 @@ pub struct MockAutoRagStateHandler {
     records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
 }
 
+fn autorag_extension() -> AutoRagRpcExtension {
+    AutoRagRpcExtension::new(Arc::new(MockAutoRagStateHandler::default()))
+}
+
 impl AutoRagRpcHandler for MockAutoRagStateHandler {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
@@ -2189,7 +2193,8 @@ impl DirectHarness {
             .with_objects(objs)
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
             .with_agent_admin(agent.clone())
-            .with_table(tbls);
+            .with_table(tbls)
+            .with_extension(&autorag_extension())?;
         let rpc_server = start_multiplex_tls(sc, svcs, &ac, &ak, &ca_pem)?;
         *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
@@ -2309,9 +2314,6 @@ impl TlsClusterHarness {
         let proj_ext = Arc::new(ProjectionRpcExtension::new(Arc::new(
             MockProjectionStateHandler::default(),
         )));
-        let autorag_ext = Arc::new(AutoRagRpcExtension::new(Arc::new(
-            MockAutoRagStateHandler::default(),
-        )));
         let combined = CombinedTableService::new(Some(tsvc), platform_tables.clone());
         let tbls = TableServices::new(combined.clone())
             .with_scan(combined.clone())
@@ -2327,7 +2329,7 @@ impl TlsClusterHarness {
             .with_table(tbls)
             .with_extension(branch_ext.as_ref())?
             .with_extension(proj_ext.as_ref())?
-            .with_extension(autorag_ext.as_ref())?;
+            .with_extension(&autorag_extension())?;
         let agent_srv = start_multiplex_tls(ag_cfg, ag_svcs, &ac, &ak, &ca_pem)?;
 
         let hooks: Arc<Mutex<Vec<HookConfig>>> = Arc::new(Mutex::new(webhook_url.map(|u| de(&format!(r#"{{"id":"admin-global-hook","name":"Admin","preset":"webhook","url":{},"secret_masked":null,"enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}"#, to_j(&u)))).into_iter().collect()));
