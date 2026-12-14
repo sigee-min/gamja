@@ -393,7 +393,10 @@ impl contracts::table::PartitionDirectoryPort for MockPlatformTableAgent {
 #[path = "../../../crates/autopilot/tests/support/deadline.rs"]
 mod deadline;
 
-impl contracts::table::TablePort for MockPlatformTableAgent {
+impl contracts::test_support::TestTablePort for MockPlatformTableAgent {
+    fn unexpected_call(&self) -> model::Error {
+        model::Error::NotFound
+    }
     fn put_item(
         &self,
         req: &contracts::table::PutItemReq,
@@ -423,38 +426,23 @@ impl contracts::table::TablePort for MockPlatformTableAgent {
         Ok(contracts::table::GetItemResp { item })
     }
 
-    fn update_item(
+    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> Result<()> {
+        Ok(())
+    }
+
+    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> Result<()> {
+        Ok(())
+    }
+
+    fn table_metrics(
         &self,
-        _: &contracts::table::UpdateItemReq,
-    ) -> Result<contracts::table::UpdateItemResp> {
+        _: contracts::table::TableId,
+    ) -> Result<contracts::table::TableMetricsSnapshot> {
         Err(model::Error::NotFound)
     }
-
-    fn delete_item(
-        &self,
-        _: &contracts::table::DeleteItemReq,
-    ) -> Result<contracts::table::DeleteItemResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn query(&self, _: &contracts::table::QueryReq) -> Result<contracts::table::QueryResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn batch_get(
-        &self,
-        _: &contracts::table::BatchGetReq,
-    ) -> Result<contracts::table::BatchGetResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn batch_write(
-        &self,
-        _: &contracts::table::BatchWriteReq,
-    ) -> Result<contracts::table::BatchWriteResp> {
-        Err(model::Error::NotFound)
-    }
-
+}
+impl contracts::table::TablePort for MockPlatformTableAgent {
+    contracts::test_support::impl_table_port!();
     fn transact_write_before(
         &self,
         req: &contracts::table::TransactWriteReq,
@@ -478,34 +466,6 @@ impl contracts::table::TablePort for MockPlatformTableAgent {
             Self::eval_cond,
         )?;
         Ok(())
-    }
-    fn transact_write(
-        &self,
-        _: &contracts::table::TransactWriteReq,
-    ) -> Result<contracts::table::TransactWriteResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn prepare_transact_item(
-        &self,
-        _: &contracts::table::PrepareTransactReq,
-    ) -> Result<contracts::table::PrepareTransactResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> Result<()> {
-        Ok(())
-    }
-
-    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> Result<()> {
-        Ok(())
-    }
-
-    fn table_metrics(
-        &self,
-        _: contracts::table::TableId,
-    ) -> Result<contracts::table::TableMetricsSnapshot> {
-        Err(model::Error::NotFound)
     }
 }
 

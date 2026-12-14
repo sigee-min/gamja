@@ -8,15 +8,13 @@ use contracts::{
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     table::{
-        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-        DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, Item,
+        AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, CompactVectorsReq,
+        CompactVectorsResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, Item,
         KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
         PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, ReturnValues, StreamConsumerPort, TableId, TableMetricsSnapshot,
-        TableOwnership, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        ProvisionedThroughput, PutItemReq, PutItemResp, ReturnValues, StreamConsumerPort, TableId,
+        TableMetricsSnapshot, TableOwnership, TablePort, TableSchema, VectorQueryReq,
+        VectorQueryResp, VectorSearchPort,
     },
 };
 use model::{Error, Result};
@@ -45,34 +43,16 @@ impl CountingStubPort {
     }
 }
 
-impl TablePort for CountingStubPort {
+impl contracts::test_support::TestTablePort for CountingStubPort {
+    fn unexpected_call(&self) -> model::Error {
+        Error::NotFound
+    }
     fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
         self.puts.fetch_add(1, Ordering::AcqRel);
         Ok(PutItemResp { attributes: None })
     }
     fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
         Ok(GetItemResp { item: None })
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::NotFound)
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::NotFound)
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::NotFound)
     }
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
         Ok(())
@@ -84,6 +64,7 @@ impl TablePort for CountingStubPort {
         Err(Error::NotFound)
     }
 }
+contracts::test_support::impl_table_port!(CountingStubPort);
 
 impl VectorSearchPort for CountingStubPort {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

@@ -643,7 +643,7 @@ mod tests {
             Ok(BatchWriteResp { unprocessed })
         }
     }
-    impl_table_port!(MockBatch);
+    impl_table_port!(MockBatch, scan);
 
     fn bcluster(probe: Option<Arc<ConcurrencyProbe>>) -> Arc<MapCluster<MockBatch>> {
         let s = make_schema(42, "batch_tbl", false, 0, 0);
@@ -780,7 +780,7 @@ mod tests {
                 .expect("scripted batch_write response")
         }
     }
-    impl_table_port!(ScriptedBatchPort);
+    impl_table_port!(ScriptedBatchPort, scan);
 
     fn put_op(pk: &str) -> BatchWriteOp {
         BatchWriteOp::Put(BTreeMap::from([(

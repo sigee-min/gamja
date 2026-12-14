@@ -2,13 +2,10 @@
 use crate::support::*;
 use contracts::{
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, GetItemReq, GetItemResp, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteAction,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
+        PlatformTableEnsurePort, TableId, TableName, TablePort, TableSchema, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp,
     },
     test_support::MemTable,
 };
@@ -50,27 +47,9 @@ impl LostReplies {
         PlatformTableClient::from_unified(Arc::clone(self))
     }
 }
-impl TablePort for LostReplies {
-    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        self.inner.put_item(req)
-    }
-    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        self.inner.get_item(req)
-    }
-    fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        self.inner.update_item(req)
-    }
-    fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        self.inner.delete_item(req)
-    }
-    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        self.inner.query(req)
-    }
-    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        self.inner.batch_get(req)
-    }
-    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        self.inner.batch_write(req)
+impl contracts::test_support::TestTablePort for LostReplies {
+    fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+        Some(&self.inner)
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         let part_add = req.items.iter().any(|a| match a.as_ref() {
@@ -111,19 +90,8 @@ impl TablePort for LostReplies {
         }
         Ok(resp)
     }
-    fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        self.inner.prepare_transact_item(req)
-    }
-    fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.inner.commit_transact(req)
-    }
-    fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.inner.abort_transact(req)
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        self.inner.table_metrics(table_id)
-    }
 }
+contracts::test_support::impl_table_port!(LostReplies);
 impl PartitionDirectoryPort for LostReplies {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
         self.inner.get_table_schema(table_id)

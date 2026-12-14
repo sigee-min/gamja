@@ -2,15 +2,12 @@ use super::{MAX_ENCODED_CURSOR_LEN, client_for_key, decode_cursor, encode_cursor
 use contracts::controller::ReplicaGroupRecord;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
 use contracts::table::{
-    AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    AbortTransactReq, AttributeValue, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
     GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyScalar, MAX_PARTITION_KEY_BYTES,
     MAX_PARTITIONS_PER_TABLE, MAX_SORT_KEY_BYTES, MultiVectorQueryReq, MultiVectorQueryResp,
     PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq,
-    PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq,
-    QueryResp, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort,
-    TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-    VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    PollCdcResp, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort,
+    TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -41,9 +38,9 @@ impl RoutingStubPort {
     }
 }
 
-impl TablePort for RoutingStubPort {
-    fn put_item(&self, _: &PutItemReq) -> Result<PutItemResp> {
-        Err(Error::NotFound)
+impl contracts::test_support::TestTablePort for RoutingStubPort {
+    fn unexpected_call(&self) -> model::Error {
+        Error::NotFound
     }
     fn get_item(&self, _: &GetItemReq) -> Result<GetItemResp> {
         Ok(GetItemResp {
@@ -52,27 +49,6 @@ impl TablePort for RoutingStubPort {
                 AttributeValue::S(self.group_label.clone()),
             )])),
         })
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-        Err(Error::NotFound)
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Err(Error::NotFound)
-    }
-    fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-        Err(Error::NotFound)
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Err(Error::NotFound)
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Err(Error::NotFound)
     }
     fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
         Ok(())
@@ -84,6 +60,7 @@ impl TablePort for RoutingStubPort {
         Err(Error::NotFound)
     }
 }
+contracts::test_support::impl_table_port!(RoutingStubPort);
 
 impl VectorSearchPort for RoutingStubPort {
     fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {

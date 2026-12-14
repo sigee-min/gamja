@@ -355,7 +355,7 @@ impl TestTablePort for Faultable2pcPort {
         Ok(())
     }
 }
-impl_table_port!(Faultable2pcPort);
+impl_table_port!(Faultable2pcPort, scan);
 
 fn cluster_3p(
     prep_probe: Option<Arc<ConcurrencyProbe>>,

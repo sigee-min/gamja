@@ -11,14 +11,10 @@ use crate::{
 use contracts::{
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq,
-        BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-        DeleteItemResp, GetItemReq, GetItemResp, Item, KeyAttribute, KeyScalar, KeySchema,
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PrepareTransactReq,
-        PrepareTransactResp, ProvisionedThroughput, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableId, TableIdCatalog, TableKey, TableMetricsSnapshot, TablePort,
-        TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, Item, KeyAttribute,
+        KeyScalar, KeySchema, PartitionDirectorySnapshot, PartitionId, PartitionRange,
+        ProvisionedThroughput, TableId, TableIdCatalog, TableKey, TablePort, TableScanPort,
+        TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::{Error, Result as ModelResult};
@@ -42,160 +38,11 @@ use transport::{
 pub const TEST_AK: &str = "AKIAIOSFODNN7EXAMPLE";
 pub const TEST_SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
-pub trait TestTablePort: Send + Sync {
-    fn put_item(&self, _: &PutItemReq) -> ModelResult<PutItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn get_item(&self, _: &GetItemReq) -> ModelResult<GetItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn update_item(&self, _: &UpdateItemReq) -> ModelResult<UpdateItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn delete_item(&self, _: &DeleteItemReq) -> ModelResult<DeleteItemResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn query(&self, _: &QueryReq) -> ModelResult<QueryResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn scan(&self, _: &ScanReq) -> ModelResult<ScanResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn batch_get(&self, _: &BatchGetReq) -> ModelResult<BatchGetResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> ModelResult<TransactWriteResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> ModelResult<PrepareTransactResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> ModelResult<()> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> ModelResult<()> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn table_metrics(&self, table_id: TableId) -> ModelResult<TableMetricsSnapshot> {
-        Ok(TableMetricsSnapshot {
-            table_id,
-            ..Default::default()
-        })
-    }
-    fn with_schema_fences(&self, _fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
-        None
-    }
-    fn with_scan_schema_fences(
-        &self,
-        _fences: &[(TableId, u64)],
-    ) -> Option<Arc<dyn TableScanPort>> {
-        None
-    }
-}
-
-macro_rules! impl_table_port {
-    ($ty:ty) => {
-        impl contracts::table::TablePort for $ty {
-            fn put_item(
-                &self,
-                r: &contracts::table::PutItemReq,
-            ) -> model::Result<contracts::table::PutItemResp> {
-                crate::test_support::TestTablePort::put_item(self, r)
-            }
-            fn get_item(
-                &self,
-                r: &contracts::table::GetItemReq,
-            ) -> model::Result<contracts::table::GetItemResp> {
-                crate::test_support::TestTablePort::get_item(self, r)
-            }
-            fn update_item(
-                &self,
-                r: &contracts::table::UpdateItemReq,
-            ) -> model::Result<contracts::table::UpdateItemResp> {
-                crate::test_support::TestTablePort::update_item(self, r)
-            }
-            fn delete_item(
-                &self,
-                r: &contracts::table::DeleteItemReq,
-            ) -> model::Result<contracts::table::DeleteItemResp> {
-                crate::test_support::TestTablePort::delete_item(self, r)
-            }
-            fn query(
-                &self,
-                r: &contracts::table::QueryReq,
-            ) -> model::Result<contracts::table::QueryResp> {
-                crate::test_support::TestTablePort::query(self, r)
-            }
-            fn batch_get(
-                &self,
-                r: &contracts::table::BatchGetReq,
-            ) -> model::Result<contracts::table::BatchGetResp> {
-                crate::test_support::TestTablePort::batch_get(self, r)
-            }
-            fn batch_write(
-                &self,
-                r: &contracts::table::BatchWriteReq,
-            ) -> model::Result<contracts::table::BatchWriteResp> {
-                crate::test_support::TestTablePort::batch_write(self, r)
-            }
-            fn transact_write(
-                &self,
-                r: &contracts::table::TransactWriteReq,
-            ) -> model::Result<contracts::table::TransactWriteResp> {
-                crate::test_support::TestTablePort::transact_write(self, r)
-            }
-            fn prepare_transact_item(
-                &self,
-                r: &contracts::table::PrepareTransactReq,
-            ) -> model::Result<contracts::table::PrepareTransactResp> {
-                crate::test_support::TestTablePort::prepare_transact_item(self, r)
-            }
-            fn commit_transact(
-                &self,
-                r: &contracts::table::CommitTransactReq,
-            ) -> model::Result<()> {
-                crate::test_support::TestTablePort::commit_transact(self, r)
-            }
-            fn abort_transact(&self, r: &contracts::table::AbortTransactReq) -> model::Result<()> {
-                crate::test_support::TestTablePort::abort_transact(self, r)
-            }
-            fn table_metrics(
-                &self,
-                id: contracts::table::TableId,
-            ) -> model::Result<contracts::table::TableMetricsSnapshot> {
-                crate::test_support::TestTablePort::table_metrics(self, id)
-            }
-            fn with_schema_fences(
-                &self,
-                fences: &[(contracts::table::TableId, u64)],
-            ) -> Option<std::sync::Arc<dyn contracts::table::TablePort>> {
-                crate::test_support::TestTablePort::with_schema_fences(self, fences)
-            }
-        }
-        impl contracts::table::TableScanPort for $ty {
-            fn scan(
-                &self,
-                r: &contracts::table::ScanReq,
-            ) -> model::Result<contracts::table::ScanResp> {
-                crate::test_support::TestTablePort::scan(self, r)
-            }
-            fn with_schema_fences(
-                &self,
-                fences: &[(contracts::table::TableId, u64)],
-            ) -> Option<std::sync::Arc<dyn contracts::table::TableScanPort>> {
-                crate::test_support::TestTablePort::with_scan_schema_fences(self, fences)
-            }
-        }
-    };
-}
-pub(crate) use impl_table_port;
+pub(crate) use contracts::test_support::{TestTablePort, impl_table_port};
 
 pub struct StubPort;
 impl TestTablePort for StubPort {}
-impl_table_port!(StubPort);
+impl_table_port!(StubPort, scan);
 impl VectorSearchPort for StubPort {
     fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {
         Err(Error::InvalidArgument("unused".into()))

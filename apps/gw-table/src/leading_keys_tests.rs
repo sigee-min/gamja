@@ -641,7 +641,7 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
             })
         }
     }
-    crate::test_support::impl_table_port!(RecordingQueryPort);
+    crate::test_support::impl_table_port!(RecordingQueryPort, scan);
     impl VectorSearchPort for RecordingQueryPort {
         fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
             unreachable!()

@@ -1109,18 +1109,9 @@ mod secondary_keys {
         _dir: Option<tempfile::TempDir>,
     }
 
-    impl TablePort for Participant {
-        fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            self.engine.put_item(req)
-        }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            self.engine.get_item(req)
-        }
-        fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-            self.engine.delete_item(req)
-        }
-        fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-            self.engine.update_item(req)
+    impl contracts::test_support::TestTablePort for Participant {
+        fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+            Some(&self.engine)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
             let page = self.engine.query(req)?;
@@ -1128,30 +1119,12 @@ mod secondary_keys {
                 .fetch_add(page.scanned_count, Ordering::Relaxed);
             Ok(page)
         }
-        fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-            self.engine.batch_write(req)
-        }
-        fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-            self.engine.batch_get(req)
-        }
-        fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-            self.engine.transact_write(req)
-        }
-        fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            self.engine.prepare_transact_item(req)
-        }
-        fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-            self.engine.abort_transact(req)
-        }
         fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
             self.commits.fetch_add(1, Ordering::SeqCst);
             self.engine.commit_transact(req)
         }
-
-        fn table_metrics(&self, id: TableId) -> Result<TableMetricsSnapshot> {
-            self.engine.table_metrics(id)
-        }
     }
+    contracts::test_support::impl_table_port!(Participant);
 
     #[derive(Clone)]
     struct Shards(Vec<Arc<Participant>>);

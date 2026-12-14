@@ -250,7 +250,7 @@ mod tests {
             })
         }
     }
-    impl_table_port!(MockScan);
+    impl_table_port!(MockScan, scan);
 
     fn pk_key(pk: &str) -> TableKey {
         TableKey {
@@ -405,7 +405,7 @@ mod tests {
                 })
             }
         }
-        impl_table_port!(CapturePort);
+        impl_table_port!(CapturePort, scan);
 
         let port = Arc::new(CapturePort {
             last_query: Mutex::new(None),

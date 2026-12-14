@@ -109,7 +109,10 @@ impl contracts::table::PlatformTableEnsurePort for FaultInjectingPlatformTable {
 #[path = "../../../../crates/autopilot/tests/support/deadline.rs"]
 mod deadline;
 
-impl contracts::table::TablePort for FaultInjectingPlatformTable {
+impl contracts::test_support::TestTablePort for FaultInjectingPlatformTable {
+    fn unexpected_call(&self) -> model::Error {
+        model::Error::NotFound
+    }
     fn put_item(
         &self,
         req: &contracts::table::PutItemReq,
@@ -150,38 +153,23 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
         Ok(contracts::table::GetItemResp { item })
     }
 
-    fn update_item(
+    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> model::Result<()> {
+        Ok(())
+    }
+
+    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> model::Result<()> {
+        Ok(())
+    }
+
+    fn table_metrics(
         &self,
-        _: &contracts::table::UpdateItemReq,
-    ) -> model::Result<contracts::table::UpdateItemResp> {
+        _: contracts::table::TableId,
+    ) -> model::Result<contracts::table::TableMetricsSnapshot> {
         Err(model::Error::NotFound)
     }
-
-    fn delete_item(
-        &self,
-        _: &contracts::table::DeleteItemReq,
-    ) -> model::Result<contracts::table::DeleteItemResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn query(&self, _: &contracts::table::QueryReq) -> model::Result<contracts::table::QueryResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn batch_get(
-        &self,
-        _: &contracts::table::BatchGetReq,
-    ) -> model::Result<contracts::table::BatchGetResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn batch_write(
-        &self,
-        _: &contracts::table::BatchWriteReq,
-    ) -> model::Result<contracts::table::BatchWriteResp> {
-        Err(model::Error::NotFound)
-    }
-
+}
+impl contracts::table::TablePort for FaultInjectingPlatformTable {
+    contracts::test_support::impl_table_port!();
     fn transact_write_before(
         &self,
         req: &contracts::table::TransactWriteReq,
@@ -225,34 +213,6 @@ impl contracts::table::TablePort for FaultInjectingPlatformTable {
             return Err(model::Error::backend_message("lost mode write reply"));
         }
         Ok(())
-    }
-    fn transact_write(
-        &self,
-        _: &contracts::table::TransactWriteReq,
-    ) -> model::Result<contracts::table::TransactWriteResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn prepare_transact_item(
-        &self,
-        _: &contracts::table::PrepareTransactReq,
-    ) -> model::Result<contracts::table::PrepareTransactResp> {
-        Err(model::Error::NotFound)
-    }
-
-    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn table_metrics(
-        &self,
-        _: contracts::table::TableId,
-    ) -> model::Result<contracts::table::TableMetricsSnapshot> {
-        Err(model::Error::NotFound)
     }
 }
 

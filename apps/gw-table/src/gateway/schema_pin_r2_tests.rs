@@ -125,7 +125,7 @@ impl crate::test_support::TestTablePort for UnfencedPort {
         })
     }
 }
-crate::test_support::impl_table_port!(UnfencedPort);
+crate::test_support::impl_table_port!(UnfencedPort, scan);
 
 struct UnfencedExecutor {
     schema: Arc<TableSchema>,
