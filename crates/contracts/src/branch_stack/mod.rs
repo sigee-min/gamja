@@ -272,6 +272,7 @@ pub struct CreateStackReq {
     pub name: String,
     #[serde(deserialize_with = "request::members")]
     pub members: Vec<MemberSpec>,
+    #[serde(deserialize_with = "request::as_of")]
     pub as_of: AsOfPoint,
 }
 

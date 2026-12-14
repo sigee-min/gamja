@@ -2225,6 +2225,67 @@ fn bounded_stack_create_decoding_on_http_and_sealed_rpc() {
         [h, r]
     };
     let mut req = scoped_req("bounded");
+    let base = serde_json::to_string(&req).unwrap();
+    let selector = |raw: &str| base.replace(r#"{"kind":"latest"}"#, raw);
+    for (kind, point) in [
+        ("timestamp_ms", AsOfPoint::TimestampMs(u64::MAX)),
+        ("generation", AsOfPoint::Generation(u64::MAX)),
+    ] {
+        let expected = CreateStackReq {
+            as_of: point,
+            ..req.clone()
+        };
+        let reversed = selector(&format!(
+            r#"{{"value":{},"extra":true,"kind":"{kind}"}}"#,
+            u64::MAX
+        ));
+        decode("reversed scalar", &reversed, Some(&expected));
+        decode(
+            "canonical scalar",
+            &serde_json::to_string(&expected).unwrap(),
+            Some(&expected),
+        );
+    }
+    for raw in [
+        r#"{"kind":"latest","value":1}"#,
+        r#"{"kind":"timestamp_ms"}"#,
+        r#"{"value":null,"kind":"timestamp_ms"}"#,
+        r#"{"value":{},"kind":"generation"}"#,
+        r#"{"value":false,"kind":"timestamp_ms"}"#,
+        r#"{"value":-1,"kind":"timestamp_ms"}"#,
+        r#"{"value":1,"kind":"unknown"}"#,
+        r#"{"value":1,"value":2,"kind":"timestamp_ms"}"#,
+        r#"{"value":1,"kind":"timestamp_ms","kind":"latest"}"#,
+    ] {
+        decode("invalid selector", &selector(raw), None);
+    }
+    for value_first in [false, true] {
+        let rejected = |n: usize| {
+            let array = format!("[{}0]", "0,".repeat(n - 1));
+            let raw = if value_first {
+                format!(r#"{{"value":{array},"kind":"timestamp_ms"}}"#)
+            } else {
+                format!(r#"{{"kind":"timestamp_ms","value":{array}}}"#)
+            };
+            decode(
+                if value_first {
+                    "value first"
+                } else {
+                    "kind first"
+                },
+                &selector(&raw),
+                None,
+            )
+        };
+        let small = rejected(4);
+        for n in [4096, 65536] {
+            for (actual, baseline) in rejected(n).into_iter().zip(small) {
+                assert_eq!(actual.count_total, baseline.count_total);
+                assert_eq!(actual.bytes_total, baseline.bytes_total);
+            }
+        }
+    }
+
     req.members = (0..MAX_STACK_MEMBERS)
         .map(|i| MemberSpec::new(MemberService::S3, format!("{i:03}{}", "a".repeat(252))))
         .collect();

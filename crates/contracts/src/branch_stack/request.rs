@@ -1,5 +1,5 @@
 //! Bound JSON at the shared Console and stack RPC request boundary.
-use super::{MAX_STACK_MEMBERS, MemberService, MemberSpec};
+use super::{AsOfPoint, MAX_STACK_MEMBERS, MemberService, MemberSpec};
 use serde::{
     Deserialize, Deserializer,
     de::{Error, SeqAccess, Visitor},
@@ -35,6 +35,25 @@ pub(super) fn string<'de, D: Deserializer<'de>, const MAX: usize>(
 pub(super) fn service<'de, D: Deserializer<'de>>(d: D) -> Result<MemberService, D::Error> {
     let name = bounded::<_, { MemberService::Vector.as_str().len() }>(d)?;
     MemberService::parse(&name).map_err(|_| D::Error::custom("invalid stack member service"))
+}
+
+// All payload-bearing selectors use u64. Decode the scalar immediately even
+// when it precedes the tag, so serde never buffers an untyped collection.
+pub(super) fn as_of<'de, D: Deserializer<'de>>(d: D) -> Result<AsOfPoint, D::Error> {
+    #[derive(Deserialize)]
+    struct Selector<'a> {
+        #[serde(borrow, deserialize_with = "bounded::<_, { \"timestamp_ms\".len() }>")]
+        kind: Cow<'a, str>,
+        #[serde(default)]
+        value: Option<u64>,
+    }
+    let selector = Selector::deserialize(d)?;
+    match (selector.kind.as_ref(), selector.value) {
+        ("latest", None) => Ok(AsOfPoint::Latest),
+        ("generation", Some(g)) => Ok(AsOfPoint::Generation(g)),
+        ("timestamp_ms", Some(ms)) => Ok(AsOfPoint::TimestampMs(ms)),
+        _ => Err(D::Error::custom("invalid stack as_of selector")),
+    }
 }
 
 pub(super) fn members<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<MemberSpec>, D::Error> {
