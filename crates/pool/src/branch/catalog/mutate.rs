@@ -518,11 +518,8 @@ impl BranchStore {
         // Atomically drop pin marker, fenced catalog tombstone, and state marker.
         let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let snap = self.store.snapshot()?;
-        let generation = snap
-            .get_with(&meta_key, decode_ref)?
-            .map_or(branch_ref.base_generation, |current| {
-                current.base_generation
-            });
+        // The catalog lock spans the fence and drain, including startup replay.
+        // Release exactly the generation of the member we fenced.
         let mut final_ops = vec![
             OwnedKvOp::Delete(meta_key),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
@@ -531,7 +528,7 @@ impl BranchStore {
         release_pins(
             &snap,
             &mut final_ops,
-            generation,
+            branch_ref.base_generation,
             &branch_ref.branch_id,
             HistoryPinKind::Branch,
         )?;
