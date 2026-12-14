@@ -504,14 +504,14 @@ impl Intent {
                     expected,
                 )?;
             }
-            if self.completion == Completion::Repair && converged {
+            if self.completion != Completion::Repair {
+                tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)?;
+            } else if converged {
                 tx.delete_auto_rag_kv(&super::catchup::dirty_key(
                     &self.policy,
                     self.generation,
                     &self.key,
                 ))?;
-            } else {
-                tx.put_auto_rag_kv(&skey, encode_stats_inline(&stats)?)?;
             }
 
             self.complete(tx)
