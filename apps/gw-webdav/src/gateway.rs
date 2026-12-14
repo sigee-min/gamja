@@ -502,9 +502,20 @@ mod tests {
             AgentEndpoint::direct(agent.address()),
             AgentPoolConfig::mtls(&ca, &cc, &ck)?,
         )?;
-        let mut auth_cfg = auth::Config::new("http://127.0.0.1:8081")?;
-        auth_cfg.network.allow_insecure_loopback = true;
-        let authority = auth::Authority::new(pool.platform_tables(), auth_cfg).await?;
+        // Only the credential owner initializes auth state. The WebDAV mTLS
+        // peer must exercise the same read-only boot as the running gateway.
+        let config = || -> Result<auth::Config> {
+            let mut cfg = auth::Config::new("http://127.0.0.1:8081")?;
+            cfg.network.allow_insecure_loopback = true;
+            Ok(cfg)
+        };
+        let owner = auth::Authority::new(
+            contracts::table::PlatformTableClient::from_unified(Arc::clone(&tables)),
+            config()?,
+        )
+        .await?;
+        owner.quiesce(Duration::from_secs(2)).await?;
+        let authority = auth::Authority::open_readonly(pool.platform_tables(), config()?).await?;
 
         assert!(!authority.is_quarantined("alice"));
         assert_eq!(authority.local_revocation_epoch(), 0);
