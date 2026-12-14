@@ -10,29 +10,21 @@ use contracts::{
         mutation::{Action, Effect, Kind, LiveBinding, ServiceCall, ServiceReply},
     },
 };
-use gateway_kit::{security::SecuritySyncTracker, sigv4::GatewaySigV4Authorizer};
+use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use model::{Error, Result};
 use std::sync::Arc;
 
 pub(crate) struct StackS3 {
     pub pool: transport::AgentPool,
     pub authority: Arc<Authority>,
-    pub sync: Arc<SecuritySyncTracker>,
+    pub verifier: GatewaySigV4Authorizer,
     pub quarantine: Arc<contracts::QuarantineSet>,
 }
 
 #[async_trait::async_trait]
 impl s3::bucket::StackPort for StackS3 {
-    async fn publish(
-        &self,
-        request: SigV4Request<'_>,
-        region: &str,
-        check: AuthzRequest<'_>,
-    ) -> Result<Vec<u8>> {
-        let verifier =
-            GatewaySigV4Authorizer::new(region, &["s3"], 900, Some(self.authority.clone()))
-                .with_sync_tracker(self.sync.clone());
-        let allow = verifier.authorize_stack(request, check).await?;
+    async fn publish(&self, request: SigV4Request<'_>, check: AuthzRequest<'_>) -> Result<Vec<u8>> {
+        let allow = self.verifier.authorize_stack(request, check).await?;
         let principal = allow.caller().clone();
         let instance = allow.instance();
         let key = auth::sigv4::authorization_access_key(request.headers)
@@ -60,9 +52,7 @@ impl s3::bucket::StackPort for StackS3 {
         let authorizer = self.authority.authorizer().clone();
         let reply = match reply {
             ServiceReply::Candidate(bucket) if !recover => {
-                if bucket.name != call.evaluation.context.name
-                    || instance.is_some_and(|i| i != bucket.bucket_instance())
-                {
+                if bucket.name != call.evaluation.context.name {
                     return Err(Error::Unauthorized);
                 }
                 let document = if call.evaluation.context.kind == Kind::BucketPolicy
@@ -96,7 +86,15 @@ impl s3::bucket::StackPort for StackS3 {
                             )?;
                             Projection::activation(&bucket, token, action, guards)?
                         }
-                        (Kind::Bucket, Action::Delete(_)) => {
+                        // Only a committed receipt may bypass live incarnation checks.
+                        (Kind::Bucket, Action::Delete(id))
+                            if instance.is_some_and(|live| {
+                                live.owner_generation != 0
+                                    && live.revision != 0
+                                    && live == bucket.bucket_instance()
+                                    && live.id() == *id
+                            }) =>
+                        {
                             let actions = s3::bucket::Ownership.remove(
                                 source,
                                 &bucket,
@@ -104,7 +102,7 @@ impl s3::bucket::StackPort for StackS3 {
                             )?;
                             Projection::retirement(&bucket, &actions, guards)?
                         }
-                        (Kind::BucketPolicy, _) => {
+                        (Kind::BucketPolicy, _) if instance == Some(bucket.bucket_instance()) => {
                             let write = PolicyWrite {
                                 parent_id: bucket.bucket_instance_id(),
                                 expected_revision: c.expected_revision,

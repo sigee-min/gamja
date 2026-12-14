@@ -230,6 +230,7 @@ impl SqsGatewayApp {
                     }
                     let arn = queue_gamja_arn(self.verifier.region(), &namespace, &name);
                     let mut check = auth::authz::AuthzRequest::new(action, &arn);
+                    check.request_id = Some(req_id_val);
                     check.source_ip = transport.source_ip;
                     check.secure_transport = transport.secure_transport;
                     self.verifier

@@ -283,6 +283,7 @@ impl GatewayApp {
                 };
                 let arn = self.verifier.resource_arn(Some(name));
                 let mut check = auth::authz::AuthzRequest::new(auth_meta.iam_action, &arn);
+                check.request_id = Some(request_id);
                 check.source_ip = transport.source_ip;
                 check.secure_transport = transport.secure_transport;
                 self.verifier

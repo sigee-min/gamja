@@ -245,7 +245,13 @@ impl S3GatewayNode {
         s3_cfg.security.stack = Some(Arc::new(crate::stack::StackS3 {
             pool: pool.clone(),
             authority: authority.clone(),
-            sync: sync_tracker.clone(),
+            verifier: gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+                &config.region,
+                &["s3"],
+                900,
+                Some(authority.clone()),
+            )
+            .with_sync_tracker(sync_tracker.clone()),
             quarantine: pipeline.quarantine.clone(),
         }));
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;

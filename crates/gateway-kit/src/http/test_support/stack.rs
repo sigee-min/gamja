@@ -52,6 +52,7 @@ pub struct Boundary {
     auth: Arc<Authority>,
     tables: PlatformTableClient,
     next: parking_lot::Mutex<Change>,
+    retired: parking_lot::Mutex<Option<(String, [u8; 32])>>,
     pub attempts: AtomicUsize,
     pub committed: AtomicUsize,
 }
@@ -62,6 +63,7 @@ impl Boundary {
             auth,
             tables,
             next: Default::default(),
+            retired: Default::default(),
             attempts: Default::default(),
             committed: Default::default(),
         })
@@ -130,6 +132,11 @@ impl ServiceOwner for Boundary {
         assert_eq!(e.region, "us-east-1");
         assert_eq!(c.name, "orders");
         assert!(!e.userid.is_empty());
+        let delete = c.kind == Kind::Bucket && matches!(c.action, Action::Delete(_));
+        let receipt = (c.operation_id.clone(), c.intent_digest()?);
+        if delete && self.retired.lock().as_ref() == Some(&receipt) {
+            return Ok(ServiceReply::Published("10:1".into()));
+        }
         let bucket = Container {
             kind: ContainerKind::Bucket,
             name: c.name.clone(),
@@ -138,7 +145,7 @@ impl ServiceOwner for Boundary {
             revision: 1,
             slot: 0,
             read_only: false,
-            creation_token: (c.kind == Kind::BucketPolicy)
+            creation_token: (c.kind == Kind::BucketPolicy || delete)
                 .then(|| contracts::containers::bucket_creation_token(&c.name, 1, 1)),
         };
         if matches!(call.effect, Effect::Recover) {
@@ -172,6 +179,9 @@ impl ServiceOwner for Boundary {
             (Kind::Bucket | Kind::BucketPolicy, Effect::InspectBucket) => {
                 return Ok(ServiceReply::Candidate(bucket));
             }
+            (Kind::Bucket, Effect::Bucket(image)) if delete => {
+                image.retire(&bucket, table, &e.guards)?
+            }
             (Kind::Bucket, Effect::Bucket(image)) => {
                 vec![image.activate(&bucket, table, &e.guards)?.1]
             }
@@ -194,6 +204,9 @@ impl ServiceOwner for Boundary {
         self.tables
             .tables()
             .transact_write(&TransactWriteReq::untokenized(guarded))?;
+        if delete {
+            *self.retired.lock() = Some(receipt);
+        }
         self.committed.fetch_add(1, Ordering::SeqCst);
         Ok(ServiceReply::Published(bucket.bucket_instance_id()))
     }

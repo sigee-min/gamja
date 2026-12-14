@@ -1,6 +1,6 @@
 //! Stack requests never fall through to ordinary S3 execution.
 use crate::{
-    auto_index::{extract_bucket_from_path, extract_sigv4_region, read_bounded_body},
+    auto_index::{extract_bucket_from_path, read_bounded_body},
     server::{ClientTransportMeta, State, static_xml_error, storage_task},
 };
 use auth::{SigV4Request, authz::AuthzRequest};
@@ -14,12 +14,7 @@ use s3s::Body;
 
 #[async_trait::async_trait]
 pub trait StackPort: Send + Sync {
-    async fn publish(
-        &self,
-        request: SigV4Request<'_>,
-        region: &str,
-        check: AuthzRequest<'_>,
-    ) -> Result<Vec<u8>>;
+    async fn publish(&self, request: SigV4Request<'_>, check: AuthzRequest<'_>) -> Result<Vec<u8>>;
 }
 
 pub(crate) async fn dispatch(
@@ -51,7 +46,6 @@ pub(crate) async fn dispatch(
         if action != s3::PUT_BUCKET_POLICY && !body.is_empty() {
             return Err(Error::Unauthorized);
         }
-        let region = extract_sigv4_region(&parts.headers).ok_or(Error::Unauthorized)?;
         let arn = Arn::s3_bucket(&name).to_gamja_arn();
         let mut check = AuthzRequest::new(action, &arn);
         check.source_ip = transport.source_ip;
@@ -64,7 +58,11 @@ pub(crate) async fn dispatch(
                 .map_err(Error::backend)??
             {
                 BucketLifecycle::Active(bucket) => Some(bucket.bucket_instance()),
-                BucketLifecycle::Absent { .. } if action == s3::GET_BUCKET_LOCATION => None,
+                BucketLifecycle::Absent { .. }
+                    if matches!(action, s3::GET_BUCKET_LOCATION | s3::DELETE_BUCKET) =>
+                {
+                    None
+                }
                 _ => return Err(Error::Unauthorized),
             };
         }
@@ -76,7 +74,6 @@ pub(crate) async fn dispatch(
                 headers: &parts.headers,
                 body: &body,
             },
-            region,
             check,
         )
         .await

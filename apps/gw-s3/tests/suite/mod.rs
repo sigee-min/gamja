@@ -415,7 +415,7 @@ impl contracts::ObjectPublication for PrincipalRecordingObjects {
 }
 
 fn start_agent_with_tables(
-    buckets: &[&str],
+    catalog: Arc<MemCatalog>,
     tables: Arc<MemTable>,
     outbox: Arc<MemAutoRag>,
     objects: Arc<PrincipalRecordingObjects>,
@@ -433,7 +433,7 @@ fn start_agent_with_tables(
         .with_objects(objs)
         .with_table(table_svc)
         .with_extension(&AutoRagRpcExtension::new(outbox))?
-        .with_catalog(CatalogServices::new(MemCatalog::buckets(buckets)));
+        .with_catalog(CatalogServices::new(catalog));
     start_multiplex_tls(
         ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         svc,
@@ -446,6 +446,7 @@ fn start_agent_with_tables(
 struct Harness {
     _dir: tempfile::TempDir,
     agent: ServerHandle,
+    catalog: Arc<MemCatalog>,
     gw: S3GatewayNode,
     seed_auth: Arc<auth::Authority>,
     boundary: Arc<gateway_kit::http::test_support::stack::Boundary>,
@@ -499,8 +500,9 @@ impl Harness {
             seed_auth.clone(),
             PlatformTableClient::from_unified(tables.clone()),
         );
+        let catalog = MemCatalog::buckets(buckets);
         let agent = start_agent_with_tables(
-            buckets,
+            catalog.clone(),
             Arc::clone(&tables),
             Arc::clone(&outbox),
             Arc::clone(&objects),
@@ -522,6 +524,7 @@ impl Harness {
         let principal = format!("static:{ak}");
         Ok(Self {
             _dir: dir,
+            catalog,
             agent,
             gw,
             seed_auth,
@@ -772,6 +775,17 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
             )
         };
         let send = || h2_send(&h.edge_tls, h.gw.s3_addr(), sign(&signed));
+        let wrong_region = sign(&SignedCall {
+            method: signed.method.clone(),
+            region: "eu-west-1",
+            ..signed
+        });
+        assert_eq!(
+            h2_send(&h.edge_tls, h.gw.s3_addr(), wrong_region)
+                .await
+                .status(),
+            http::StatusCode::FORBIDDEN
+        );
         c.target.account = "other".into();
         let foreign = c.encode(body)?;
         let mut tampered = sign(&signed);
@@ -881,5 +895,53 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         h.boundary.deny(false)?;
         assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
     }
+    // Lose the successful delete response. Only the matching receipt may be
+    // replayed after retirement or recreation, never a new delete attempt.
+    let delete = |id: &str, op: u8| {
+        let mut c = context(Kind::Bucket, Action::Delete(id.into()), b"");
+        c.operation_id = format!("{op:064x}");
+        let header = c.encode(b"").unwrap();
+        let req = signed_h2_request(
+            h.gw.s3_addr().port(),
+            &creds.access_key_id,
+            creds.secret_access_key.expose_secret(),
+            &SignedCall {
+                method: http::Method::DELETE,
+                path: "/orders",
+                service: "s3",
+                region: "us-east-1",
+                headers: &[
+                    (STACK_MUTATION, &header),
+                    ("x-amz-security-token", &creds.session_token),
+                ],
+                body: b"",
+            },
+        );
+        h2_send(&h.edge_tls, h.gw.s3_addr(), req)
+    };
+    assert_eq!(
+        delete("11:1", 4).await.status(),
+        http::StatusCode::FORBIDDEN
+    );
+    let committed = delete("10:1", 3).await;
+    assert!(committed.status().is_success(), "{committed:?}");
+    assert_eq!(h.boundary.committed.load(SeqCst), 3);
+    h.catalog.delete(ContainerKind::Bucket, "orders", 1)?;
+    for recreated in [false, true] {
+        if recreated {
+            let mut bucket = MemCatalog::buckets(&["orders"]).0.lock().unwrap()[0].clone();
+            bucket.dataset = 11;
+            h.catalog.0.lock().unwrap().push(bucket);
+        }
+        let replay = delete("10:1", 3).await;
+        assert!(replay.status().is_success(), "{replay:?}");
+        assert_eq!(replay.body(), committed.body());
+        assert_eq!(
+            delete("10:1", 4).await.status(),
+            http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(h.boundary.committed.load(SeqCst), 3);
+    }
+    assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
     h.shutdown().await
 }

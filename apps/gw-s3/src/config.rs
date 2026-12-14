@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
 use transport::BootstrapConfig;
 
+fn default_region() -> String {
+    "us-east-1".to_owned()
+}
 const fn default_bind() -> SocketAddr {
     loopback_addr(9000)
 }
@@ -187,6 +190,7 @@ impl S3TransferLimits {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(from = "S3GatewayConfigWire")]
 pub struct S3GatewayConfig {
+    pub region: String,
     #[serde(flatten)]
     pub base: BaseConfig,
     #[serde(flatten)]
@@ -205,6 +209,8 @@ pub struct S3GatewayConfig {
 
 #[derive(Deserialize)]
 struct S3GatewayConfigWire {
+    #[serde(default = "default_region")]
+    region: String,
     #[serde(flatten)]
     base: BaseConfigWire,
     #[serde(flatten)]
@@ -228,6 +234,7 @@ struct S3GatewayConfigWire {
 impl From<S3GatewayConfigWire> for S3GatewayConfig {
     fn from(w: S3GatewayConfigWire) -> Self {
         Self {
+            region: w.region,
             base: w.base.into_base(default_bind()),
             runtime: w.runtime,
             access: w.access,
@@ -242,6 +249,7 @@ impl From<S3GatewayConfigWire> for S3GatewayConfig {
 impl Default for S3GatewayConfig {
     fn default() -> Self {
         Self {
+            region: default_region(),
             base: BaseConfig::with_bind(default_bind()),
             runtime: RuntimeLimits::default(),
             access: S3AuthAccessConfig::default(),
@@ -281,6 +289,7 @@ impl S3GatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base.apply_env(&env, &BaseSpec::S3)?;
+        env.set_str(gamja_env::S3_REGION, &mut self.region);
         self.authz.apply_env(&env)?;
         env.apply_edge_origin_env(
             &[gamja_env::PUBLIC_ORIGIN],
@@ -304,6 +313,9 @@ impl S3GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.region.trim().is_empty() || self.region.len() > 64 {
+            return Err(Error::InvalidArgument("invalid AWS region".into()));
+        }
         self.authz.validate()?;
         self.access.validate()?;
         self.kms.validate()?;
@@ -316,6 +328,17 @@ impl S3GatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_signing_region_uses_gateway_settings() {
+        let mut cfg: S3GatewayConfig = toml::from_str("region = 'eu-west-1'").unwrap();
+        assert_eq!(cfg.region, "eu-west-1");
+        cfg.apply_env_with(|name| (name == gamja_env::S3_REGION).then(|| "us-west-2".into()))
+            .unwrap();
+        assert_eq!(cfg.region, "us-west-2");
+        cfg.region.clear();
+        assert!(cfg.validate().is_err());
+    }
 
     #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {

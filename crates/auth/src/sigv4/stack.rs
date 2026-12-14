@@ -95,15 +95,13 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        match (context.kind, &context.action) {
-            (Kind::BucketPolicy, _) | (Kind::Bucket, Action::Delete(_)) => {
+        match context.kind {
+            Kind::BucketPolicy => {
                 let instance = check.bucket_instance.ok_or(Error::Unauthorized)?;
                 if instance.owner_generation == 0 || instance.revision == 0 {
                     return Err(Error::Unauthorized);
                 }
-                if context.kind == Kind::BucketPolicy
-                    && context.dependencies.get("bucket") != Some(&instance.id())
-                {
+                if context.dependencies.get("bucket") != Some(&instance.id()) {
                     return Err(Error::Unauthorized);
                 }
                 match &context.action {
@@ -113,7 +111,7 @@ impl Authority {
                     _ => {}
                 }
             }
-            (Kind::Table | Kind::Queue, _) if check.bucket_instance.is_some() => {
+            Kind::Table | Kind::Queue if check.bucket_instance.is_some() => {
                 return Err(Error::Unauthorized);
             }
             _ => {}
