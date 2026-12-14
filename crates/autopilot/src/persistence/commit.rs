@@ -86,19 +86,21 @@ impl PlatformTableAutopilotStore {
             .ok_or("autopilot revision exhausted")?;
         let seq = match write {
             StateWrite::Snapshot(state) => {
-                return self.publish_records(
-                    fence,
-                    (
-                        state.next_card_seq,
-                        state.audit_checkpoint,
-                        state.outbox.clone(),
-                        &state.asks,
-                        state.approval_window.clone(),
-                    ),
-                    state.cards.iter().map(records::Source::Owned),
-                    state.prescriptions.iter().map(records::Source::Owned),
-                    state.audit_entries.iter(),
-                );
+                return self
+                    .publish_records(
+                        fence,
+                        (
+                            state.next_card_seq,
+                            state.audit_checkpoint,
+                            state.outbox.clone(),
+                            &state.asks,
+                            state.approval_window.clone(),
+                        ),
+                        state.cards.iter().map(records::Source::Owned),
+                        state.prescriptions.iter().map(records::Source::Owned),
+                        state.audit_entries.iter(),
+                    )
+                    .map(|(revision, _)| revision);
             }
             StateWrite::Cursor(seq) => seq,
         };

@@ -19,29 +19,25 @@ pub(super) enum Source<'a, T> {
     Owned(&'a T),
     Shared(&'a Arc<T>),
 }
-impl<T: Serialize> Source<'_, T> {
-    fn save(
-        self,
-        writer: &mut Writer<'_>,
-        cache: &mut BTreeMap<usize, (Weak<T>, Record)>,
-    ) -> Save<Record> {
+impl<'a, T: Serialize> Source<'a, T> {
+    fn describe(self, cache: &mut BTreeMap<usize, (Weak<T>, Record)>) -> Save<(&'a T, Record)> {
         let value = match self {
-            Self::Owned(value) => return writer.record(value),
+            Self::Owned(value) => return Ok((value, Record::measure(value)?)),
             Self::Shared(value) => value,
         };
         let key = Arc::as_ptr(value) as usize;
         if let Some((identity, record)) = cache.get(&key)
             && identity.ptr_eq(&Arc::downgrade(value))
-            && (writer.seen.contains(record) || writer.retired.remove(record))
         {
-            writer.seen.insert(record.clone());
-            return Ok(record.clone());
+            return Ok((value, record.clone()));
         }
-        let record = writer.record(value.as_ref())?;
+        let record = Record::measure(value.as_ref())?;
         cache.insert(key, (Arc::downgrade(value), record.clone()));
-        Ok(record)
+        Ok((value, record))
     }
 }
+
+mod admission;
 
 type Save<T> = std::result::Result<T, String>;
 pub(crate) const CAPACITY: &str = "autopilot card capacity exhausted";
@@ -60,6 +56,15 @@ pub(super) struct Record {
 }
 
 impl Record {
+    fn measure(value: &impl Serialize) -> Save<Self> {
+        let mut hash = blake3::Hasher::new();
+        serde_json::to_writer(&mut hash, value).map_err(|e| e.to_string())?;
+        Ok(Self {
+            hash: *hash.finalize().as_bytes(),
+            bytes: hash.count() as usize,
+        })
+    }
+
     fn key(&self, index: usize) -> String {
         chunk_key(self.hash, index)
     }
@@ -399,7 +404,7 @@ impl PlatformTableAutopilotStore {
         cards: impl Iterator<Item = Source<'a, HumanApprovalCard>>,
         prescriptions: impl Iterator<Item = Source<'a, DecisionPrescription>>,
         audit: impl DoubleEndedIterator<Item = &'a AuditEntry> + Clone,
-    ) -> Save<u64> {
+    ) -> Save<(u64, usize)> {
         if self.usable_epoch() != Some(fence.epoch.get()) || self.holder_id != fence.holder_id {
             return Err("autopilot commit fenced".into());
         }
@@ -454,23 +459,18 @@ impl PlatformTableAutopilotStore {
             audit_head: audit.clone().next_back().map(|a| a.entry_hash.clone()),
             ..Default::default()
         };
-        let admitting = next_card_seq > previous_sequence;
-        let mut used = 0usize;
-        for card in cards {
-            let record = card.save(&mut writer, &mut cache.cards)?;
-            used += record.bytes;
-            if admitting
-                && (used > CARD_BYTES
-                    || cp.cards.len() >= crate::MAX_RETAINED_CARDS
-                    || record.bytes > MAX_RECORD - RESERVE)
-            {
-                return Err(CAPACITY.into());
-            }
-            cp.cards.push(record);
+        let mut cards = cards
+            .map(|card| card.describe(&mut cache.cards))
+            .collect::<Save<Vec<_>>>()?;
+        if next_card_seq > previous_sequence {
+            admission::retain(&mut cards, previous_sequence)?;
+        }
+        for (card, record) in cards {
+            cp.cards.push(writer.stage(card, record)?);
         }
         for rx in prescriptions {
-            cp.prescriptions
-                .push(rx.save(&mut writer, &mut cache.prescriptions)?);
+            let (value, record) = rx.describe(&mut cache.prescriptions)?;
+            cp.prescriptions.push(writer.stage(value, record)?);
         }
         for receipt in asks {
             cp.asks.push(writer.record(receipt)?);
@@ -481,7 +481,7 @@ impl PlatformTableAutopilotStore {
         writer.publish(&cp)?;
         *self.cache.lock() = cache;
         self.sync_audit_entries(audit);
-        Ok(generation)
+        Ok((generation, cp.cards.len()))
     }
 }
 
@@ -557,12 +557,10 @@ impl Writer<'_> {
     }
 
     fn record(&mut self, value: &impl Serialize) -> Save<Record> {
-        let mut hash = blake3::Hasher::new();
-        serde_json::to_writer(&mut hash, value).map_err(|e| e.to_string())?;
-        let r = Record {
-            hash: *hash.finalize().as_bytes(),
-            bytes: hash.count() as usize,
-        };
+        self.stage(value, Record::measure(value)?)
+    }
+
+    fn stage(&mut self, value: &impl Serialize, r: Record) -> Save<Record> {
         if r.bytes > MAX_RECORD + RESERVE {
             return Err("autopilot record too large".into());
         }

@@ -117,6 +117,16 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         };
         self.commit(fence, StateWrite::Snapshot(&state))
     }
+    /// Return the committed card count so the live engine can discard the
+    /// same oldest resolved cards only after the checkpoint CAS succeeds.
+    fn commit_engine_with_retention(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<(u64, usize), String> {
+        self.commit_engine(fence, engine)
+            .map(|revision| (revision, engine.cards.len()))
+    }
     fn reserve_effect(
         &self,
         _fence: &CommitFence,
@@ -442,6 +452,15 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
         fence: &CommitFence,
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<u64, String> {
+        self.commit_engine_with_retention(fence, engine)
+            .map(|(revision, _)| revision)
+    }
+
+    fn commit_engine_with_retention(
+        &self,
+        fence: &CommitFence,
+        engine: &crate::AutopilotEngine,
+    ) -> std::result::Result<(u64, usize), String> {
         self.publish_records(
             fence,
             (
@@ -1529,6 +1548,106 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn resolved_cards_restore_byte_capacity_oldest_first_across_restart() {
+        use ApprovalCardStatus::*;
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let mut template = durable_engine(&store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        template.dossier = None;
+        template.evidence_summary.clear();
+        let mut state = PersistedEngineState {
+            next_card_seq: 6,
+            ..Default::default()
+        };
+        // Fill the byte budget with just five protected cards.
+        for i in 1..=5 {
+            let mut card = template.clone();
+            card.card_id = format!("card-{i:06}");
+            if i == 2 {
+                card.status = InFlight;
+            }
+            let overhead = serde_json::to_vec(&card).unwrap().len();
+            card.evidence_summary = "x".repeat(64 * 1024 * 1024 / 5 - overhead);
+            state.cards.push(card);
+        }
+        commit_snapshot(&store, &state);
+        drop(state);
+        let mut engine = durable_engine(&store);
+        assert!(
+            engine
+                .decide_now(incident())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains(CAPACITY)
+        );
+        engine.reject_card("card-000003", "op", "no", 1).unwrap();
+        engine.reject_card("card-000004", "op", "no", 2).unwrap();
+        engine.decide_now(incident()).await.unwrap();
+        let expected = [
+            (1, Pending),
+            (2, InFlight),
+            (4, Rejected),
+            (5, Pending),
+            (6, Pending),
+        ];
+        for view in [&engine, &durable_engine(&store)] {
+            assert_eq!(view.approval_cards().len(), expected.len());
+            for (card, (id, status)) in view.approval_cards().iter().zip(&expected) {
+                assert_eq!(card.card_id, format!("card-{id:06}"));
+                assert_eq!(&card.status, status);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transitioned_card_using_reserve_allows_small_admission() {
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        let mut card = durable_engine(&store)
+            .decide_now(incident())
+            .await
+            .unwrap()
+            .blocked_cards
+            .remove(0);
+        card.dossier = None;
+        card.evidence_summary.clear();
+        let limit = 15 * 1024 * 1024;
+        card.evidence_summary = "x".repeat(limit - serde_json::to_vec(&card).unwrap().len());
+        commit_snapshot(
+            &store,
+            &PersistedEngineState {
+                cards: vec![card],
+                next_card_seq: 2,
+                ..Default::default()
+            },
+        );
+        let mut engine = durable_engine(&store);
+        engine
+            .reject_card("card-000001", "op", "transition into reserve", 1)
+            .unwrap();
+        let bytes = serde_json::to_vec(&engine.approval_cards()[0])
+            .unwrap()
+            .len();
+        assert!(bytes > limit && bytes <= contracts::table::MAX_PLATFORM_ITEM_BYTES);
+        engine.decide_now(incident()).await.unwrap();
+        let recovered = durable_engine(&store);
+        assert_eq!(recovered.approval_cards().len(), 2);
+        assert_eq!(
+            recovered.approval_cards()[0].status,
+            ApprovalCardStatus::Rejected
+        );
+        assert_eq!(recovered.pending_cards()[0].card_id, "card-000002");
     }
 
     #[tokio::test]

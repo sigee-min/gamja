@@ -23,6 +23,19 @@ struct CardDecisionParams<'a> {
     now_ms: u64,
 }
 
+impl HumanApprovalCard {
+    pub(crate) fn sequence(&self) -> Option<u64> {
+        self.card_id.strip_prefix("card-")?.parse().ok()
+    }
+
+    pub(crate) fn is_resolved(&self) -> bool {
+        matches!(
+            self.status,
+            ApprovalCardStatus::Approved | ApprovalCardStatus::Rejected
+        )
+    }
+}
+
 impl AutopilotEngine {
     /// Restore policy, cards, prescriptions and audit together. The platform store
     /// persists the configured mode during first lease acquisition.
@@ -55,7 +68,7 @@ impl AutopilotEngine {
         let min_next_seq = state
             .cards
             .iter()
-            .filter_map(|c| c.card_id.strip_prefix("card-")?.parse::<u64>().ok())
+            .filter_map(HumanApprovalCard::sequence)
             .max()
             .unwrap_or(0)
             .saturating_add(1);
@@ -130,13 +143,14 @@ impl AutopilotEngine {
             .attempt
             .as_ref()
             .ok_or_else(|| AutopilotError::Unavailable("missing commit fence".into()))?;
-        match store.commit_engine(fence, self) {
-            Ok(revision) => {
+        match store.commit_engine_with_retention(fence, self) {
+            Ok((revision, retained)) => {
                 self.revision = revision;
                 self.attempt = Some(crate::CommitFence {
                     revision,
                     ..fence.clone()
                 });
+                self.prune_cards_with_limit(retained);
                 // A successful decision can outlive its caller, including
                 // while the idempotent audit mirror is catching up.
                 if let Err(err) = self.validate_attempt(&self.attempt) {

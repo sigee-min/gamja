@@ -343,12 +343,7 @@ impl AutopilotEngine {
         }
         let mut to_evict = self.cards.len() - max_retained;
         self.cards.retain(|card| {
-            if to_evict > 0
-                && !matches!(
-                    card.status,
-                    ApprovalCardStatus::Pending | ApprovalCardStatus::InFlight
-                )
-            {
+            if to_evict > 0 && card.is_resolved() {
                 to_evict -= 1;
                 false
             } else {
