@@ -98,7 +98,7 @@ where
         }
 
         let slot = self.runtime.acquire_slot()?;
-        let (snapshot, code_bytes) = self.load_code(ns, target).await?;
+        let (snapshot, code_bytes) = self.load_code(ns, target, None).await?;
         let input = InvokeInput { payload, ..input };
         self.execute_snapshot(slot, ns, target, snapshot, code_bytes, input)
             .await
@@ -353,7 +353,13 @@ where
         envelope: &AsyncInvocationEnvelope,
     ) -> FunctionResult<ResolvedAsyncTarget> {
         let target = envelope_target(envelope)?;
-        let snapshot = self.resolve(&envelope.namespace, &target).await?;
+        let snapshot = self
+            .resolve_instance(
+                &envelope.namespace,
+                &target,
+                envelope.function_instance_id.as_deref(),
+            )
+            .await?;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         Ok(ResolvedAsyncTarget {
             function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier)
@@ -372,7 +378,13 @@ where
     ) -> FunctionResult<AsyncExecutionResult> {
         let target = envelope_target(envelope)?;
         let slot = self.runtime.acquire_slot()?;
-        let (snapshot, code_bytes) = self.load_code(&envelope.namespace, &target).await?;
+        let (snapshot, code_bytes) = self
+            .load_code(
+                &envelope.namespace,
+                &target,
+                envelope.function_instance_id.as_deref(),
+            )
+            .await?;
         let settings = snapshot.settings;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
         let function_arn =
@@ -414,16 +426,30 @@ where
         })
     }
 
+    async fn resolve_instance(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        expected: Option<&str>,
+    ) -> FunctionResult<FunctionSnapshot> {
+        let snapshot = self.resolve(ns, target).await?;
+        if expected.is_some_and(|id| id != snapshot.instance_id) {
+            return Err(self.not_found(ns, &target.name, None));
+        }
+        Ok(snapshot)
+    }
+
     /// Resolve the target and read its bundle, resolving again if a concurrent update or delete
     /// removed the bundle in between.
     async fn load_code(
         &self,
         ns: &str,
         target: &FunctionTarget,
+        expected: Option<&str>,
     ) -> FunctionResult<(FunctionSnapshot, Bytes)> {
         let mut missing = String::new();
         for _ in 0..COMMIT_ATTEMPTS {
-            let snapshot = self.resolve(ns, target).await?;
+            let snapshot = self.resolve_instance(ns, target, expected).await?;
             match self.bundles.get_bundle(&snapshot.code.blob_key).await {
                 Ok(bundle) => return Ok((snapshot, bundle)),
                 Err(FunctionError::ResourceNotFound(_)) => missing = snapshot.code.blob_key,

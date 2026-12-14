@@ -17,7 +17,7 @@ use function::{
     },
 };
 mod admission;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     future::Future,
     sync::Arc,
@@ -170,12 +170,13 @@ async fn worker_loop<M, C>(
 async fn process_delivery<M, C>(
     service: &FunctionService<M, C, V8FunctionRuntime>,
     cfg: &AsyncWorkerConfig,
-    delivery: AsyncInvocationDelivery,
+    mut delivery: AsyncInvocationDelivery,
 ) where
     M: FunctionMetadataStore,
     C: CodeBundleStore,
 {
-    let Some((effective, admission)) = admission::admit(service, cfg, &delivery).await else {
+    let Some((effective, admission, missing)) = admission::admit(service, cfg, &mut delivery).await
+    else {
         return;
     };
     let queue = service.async_queue();
@@ -189,7 +190,14 @@ async fn process_delivery<M, C>(
     let started_ms = admission.last_ms;
     let started_at = Instant::now();
     service.publish_async_started(&envelope, started_ms);
-    let result = service.execute_async_envelope(&envelope).await;
+    let result = if missing {
+        Err(FunctionError::ResourceNotFound(format!(
+            "Function not found: {}",
+            envelope.function_name
+        )))
+    } else {
+        service.execute_async_envelope(&envelope).await
+    };
     let duration_ms = started_at.elapsed().as_millis() as u64;
     match result {
         Ok(exec) if exec.outcome.function_error.is_none() => {
@@ -208,15 +216,13 @@ async fn process_delivery<M, C>(
                 payload: envelope.payload.as_bytes(),
             });
             if let Some(dest) = &effective.destination_config.on_success {
-                let response_payload =
-                    serde_json::from_slice(&exec.outcome.payload).unwrap_or(Value::Null);
                 let record = build_destination_record(
                     &envelope,
                     &exec.target,
                     "Success",
                     envelope.attempt,
                     None,
-                    response_payload,
+                    &exec.outcome.payload,
                 );
                 let _ = dispatch_sqs_destination(
                     service,
@@ -235,8 +241,7 @@ async fn process_delivery<M, C>(
                 .function_error
                 .map(|k| k.as_str())
                 .unwrap_or("Unhandled");
-            let response_payload =
-                serde_json::from_slice(&exec.outcome.payload).unwrap_or(Value::Null);
+            let response_payload = exec.outcome.payload;
             handle_failure(
                 service,
                 cfg,
@@ -267,12 +272,11 @@ async fn process_delivery<M, C>(
                 last_attempt_ms: started_ms,
                 source: FailureSource::Async,
             };
-            let instance_id = resolve_instance_id(service, &envelope, None).await;
             route_terminal_failure(
                 service,
                 &receipt_handle,
                 &envelope,
-                instance_id.as_deref(),
+                envelope.function_instance_id.as_deref(),
                 TerminalFailure {
                     trace_failure: TraceFailure::ResourceNotFound,
                     failure,
@@ -286,7 +290,9 @@ async fn process_delivery<M, C>(
             let response_payload = json!({
                 "errorType": err.code(),
                 "errorMessage": err.public_message(),
-            });
+            })
+            .to_string()
+            .into();
             let target = service.resolve_async_target(&envelope).await.ok();
             handle_failure(
                 service,
@@ -312,7 +318,7 @@ struct FailureContext<'a> {
     target: Option<ResolvedAsyncTarget>,
     function_error: &'a str,
     trace_failure: TraceFailure,
-    response_payload: Value,
+    response_payload: bytes::Bytes,
     started_ms: u64,
     duration_ms: u64,
 }
@@ -328,40 +334,26 @@ enum TerminalAttempt {
     Recover,
 }
 
-async fn resolve_instance_id<M, C>(
-    service: &FunctionService<M, C, V8FunctionRuntime>,
-    envelope: &AsyncInvocationEnvelope,
-    target: Option<&ResolvedAsyncTarget>,
-) -> Option<String>
-where
-    M: FunctionMetadataStore,
-    C: CodeBundleStore,
-{
-    if let Some(target) = target {
-        return Some(target.function_instance_id.clone());
+fn error_type_and_message(payload: &[u8], fallback_type: &str) -> (String, String) {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase")]
+    struct Fields<'a> {
+        #[serde(borrow)]
+        error_type: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow)]
+        error_message: Option<&'a serde_json::value::RawValue>,
     }
-    if let Some(id) = &envelope.function_instance_id {
-        return Some(id.clone());
-    }
-    service
-        .get_function_instance_id(&envelope.namespace, &envelope.function_name)
-        .await
-        .ok()
-        .flatten()
-}
-
-fn error_type_and_message(payload: &Value, fallback_type: &str) -> (String, String) {
-    let error_type = payload
-        .get("errorType")
-        .and_then(|v| v.as_str())
+    let fields: Fields<'_> = serde_json::from_slice(payload).unwrap_or_default();
+    let string = |v: &serde_json::value::RawValue| serde_json::from_str::<String>(v.get()).ok();
+    let error_type = fields
+        .error_type
+        .and_then(string)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_type)
-        .to_owned();
-    let error_message = payload
-        .get("errorMessage")
-        .and_then(|v| v.as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| payload.to_string());
+        .unwrap_or_else(|| fallback_type.to_owned());
+    let error_message = fields
+        .error_message
+        .and_then(string)
+        .unwrap_or_else(|| String::from_utf8_lossy(payload).into_owned());
     (error_type, error_message)
 }
 
@@ -495,7 +487,7 @@ async fn handle_failure<M, C>(
     let queue = service.async_queue();
     let (error_type, error_message) =
         error_type_and_message(&failure.response_payload, failure.function_error);
-    let instance_id = resolve_instance_id(service, envelope, failure.target.as_ref()).await;
+    let instance_id = envelope.function_instance_id.as_deref();
     if envelope.attempt <= effective.maximum_retry_attempts {
         service.publish_async_retrying(
             envelope,
@@ -503,7 +495,7 @@ async fn handle_failure<M, C>(
             failure.duration_ms,
             failure.trace_failure,
         );
-        if let Some(instance_id) = instance_id.as_deref() {
+        if let Some(instance_id) = instance_id {
             service.record_invocation(RecordInvocationInput {
                 namespace: &envelope.namespace,
                 function_name: &envelope.function_name,
@@ -563,7 +555,7 @@ async fn handle_failure<M, C>(
                     "RetriesExhausted",
                     envelope.attempt,
                     Some(function_error),
-                    response_payload,
+                    &response_payload,
                 );
                 dispatch_sqs_destination(service, envelope, &target, &dest_arn, record).await
             }
@@ -572,7 +564,7 @@ async fn handle_failure<M, C>(
         service,
         receipt_handle,
         envelope,
-        instance_id.as_deref(),
+        instance_id,
         TerminalFailure {
             trace_failure: failure.trace_failure,
             failure: dlq_failure,
