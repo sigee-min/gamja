@@ -2652,3 +2652,181 @@ fn table_merge_scope_fences_direct_writes_and_preserves_namespace_after_promotio
     }
     pair.shutdown()
 }
+fn replay_store(shard: &pool::MicroStoreShard) -> pool::branch::BranchStore {
+    let objects = shard.user_objects();
+    shard.branch_store().with_merge_registry(Arc::new(
+        pool::branch::MergeApplierRegistry::new()
+            .with_s3_objects(objects.clone())
+            .with_applier(Arc::new(pool::branch::S3MergeApplier::new(objects))),
+    ))
+}
+
+#[test]
+fn lagging_merge_preserves_main_across_promotion() -> Result<()> {
+    replay_fork(true)
+}
+
+#[test]
+fn lagging_merge_preserves_main_across_restart() -> Result<()> {
+    replay_fork(false)
+}
+
+fn replay_fork(promote: bool) -> Result<()> {
+    use super::replicated_pair::K4ReplicatedAgentPair;
+    let mut pair = K4ReplicatedAgentPair::start("main-history", 97)?;
+    let ds = DatasetId(98);
+    let mut cases = Vec::new();
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = replay_store(&shard);
+        let follower = pair
+            .follower()
+            .microstore_router()
+            .shard_for_dataset_healthy(ds)?;
+        let verify = |b: &model::ObjectInfo| -> Result<()> {
+            let current = objs.head_object(ds, &b.key)?;
+            assert_eq!(current.version, b.version);
+            assert_eq!(current.application_metadata, b.application_metadata);
+            let mut bytes = Vec::new();
+            objs.get_range(&current, 0, current.size, &mut bytes)?;
+            assert_eq!(bytes, b"A");
+            Ok(())
+        };
+        for (key, strategy) in [
+            ("same", MergeStrategy::FailOnConflict),
+            ("meta", MergeStrategy::PreferMain),
+            ("unchanged", MergeStrategy::FailOnConflict),
+            ("unpinned", MergeStrategy::FailOnConflict),
+        ] {
+            let gate = follower.runtime().pause_background_checkpoint();
+            let a = objs
+                .put_object_bytes(ds, key, b"A", ObjectCondition::Any, b"")?
+                .into_info();
+            let id = BranchId::parse(key)?;
+            let fork = store.create_branch_for_dataset(
+                &CreateBranchReq {
+                    branch_id: id.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Bucket("photos".into()),
+                    as_of: None,
+                    owner: None,
+                },
+                ds,
+            )?;
+            shard.runtime().read_fence()?;
+            assert!(
+                pool::branch::active_pin_count(&follower.branch_store().store().snapshot()?)? > 0
+            );
+            drop(gate);
+            store
+                .open_view(&id, None)?
+                .delete(&contracts::branch_cow::branch_obj_key(ds, key)?)?;
+            if key == "unpinned" {
+                store.unpin_history(
+                    ds,
+                    fork.base_generation,
+                    contracts::branch_cow::pins::HistoryPinKind::Branch,
+                    &id,
+                )?;
+                assert!(matches!(
+                    store.merge_branch(&test_merge_req(&id, key)),
+                    Err(model::Error::Conflict(_))
+                ));
+                verify(&a)?;
+                store.delete_branch(&contracts::branch::DeleteBranchReq { branch_id: id })?;
+                continue;
+            }
+            if key == "unchanged" {
+                let req = test_merge_req(&id, key);
+                let report = store.merge_branch(&req)?;
+                assert_eq!(report.applied, 1);
+                assert!(matches!(
+                    objs.head_object(ds, key),
+                    Err(model::Error::NotFound)
+                ));
+                cases.push((req, a, report));
+                continue;
+            }
+            let b = objs
+                .put_object_bytes(
+                    ds,
+                    key,
+                    b"A",
+                    ObjectCondition::Any,
+                    if key == "same" { b"" } else { b"new" },
+                )?
+                .into_info();
+            shard.runtime().settle_all_pending_objects()?;
+            assert_ne!(a.version, b.version);
+            let raw = contracts::branch_cow::branch_obj_key(ds, key)?;
+            assert_eq!(
+                store
+                    .changed_since(Some(&raw), fork.base_generation, None, 2)?
+                    .keys
+                    .len(),
+                1
+            );
+            let req = MergeBranchReq {
+                strategy,
+                ..test_merge_req(&id, key)
+            };
+            let report = store.merge_branch(&req)?;
+            assert_eq!(report.applied, 0);
+            assert_eq!(
+                report.skipped,
+                u64::from(strategy == MergeStrategy::PreferMain)
+            );
+            assert_eq!(
+                report.conflicts.len(),
+                usize::from(strategy == MergeStrategy::FailOnConflict)
+            );
+            verify(&b)?;
+            cases.push((req, b, report));
+        }
+        shard.runtime().read_fence()?;
+    }
+    pair.restart(promote)?;
+    {
+        let shard = pair.primary().microstore_router().pin_dataset_healthy(ds)?;
+        let objs = shard.user_objects();
+        let store = replay_store(&shard);
+        for (req, b, report) in cases {
+            shard.runtime().settle_all_pending_objects()?;
+            if report.applied == 0 {
+                let cut = store.get_branch(&req.source_branch)?.base_generation;
+                let raw = contracts::branch_cow::branch_obj_key(ds, &b.key)?;
+                assert_eq!(store.changed_since(Some(&raw), cut, None, 2)?.keys.len(), 1);
+            }
+            for _ in 0..2 {
+                let replay = store.merge_branch(&req)?;
+                assert_eq!(replay.applied, report.applied);
+                assert_eq!(replay.skipped, report.skipped);
+                assert_eq!(replay.conflicts, report.conflicts);
+                if report.applied == 1 {
+                    assert!(matches!(
+                        objs.head_object(ds, &b.key),
+                        Err(model::Error::NotFound)
+                    ));
+                    continue;
+                }
+                if req.strategy == MergeStrategy::PreferMain {
+                    assert_eq!(replay, report);
+                }
+                let current = objs.head_object(ds, &b.key)?;
+                assert_eq!(current.version, b.version);
+                assert_eq!(current.application_metadata, b.application_metadata);
+                let mut bytes = Vec::new();
+                objs.get_range(&current, 0, current.size, &mut bytes)?;
+                assert_eq!(bytes, b"A");
+            }
+            store.delete_branch(&contracts::branch::DeleteBranchReq {
+                branch_id: req.source_branch,
+            })?;
+        }
+        let snap = store.store().snapshot()?;
+        assert_eq!(pool::branch::active_pin_count(&snap)?, 0);
+        assert_eq!(pool::branch::overlay_entry_count(&snap)?, 0);
+    }
+    pair.shutdown()
+}

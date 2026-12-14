@@ -225,6 +225,7 @@ impl ApplyReservation {
 
 #[derive(Default)]
 struct ProjectionSlabs<'a> {
+    runtime: Option<&'a super::Runtime>,
     replay: Option<&'a dyn contracts::slab::SlabPort>,
     pool: Option<&'a crate::Pool>,
 }
@@ -339,6 +340,15 @@ fn apply_ops_to_store(
     }
     let timeout = Duration::from_secs(10);
     let applied = if needs_cow {
+        // Object HEAD is projected before its metadata. A later fork must not
+        // make an older PUT capture a preimage under the newly visible pin.
+        if let Some(runtime) = slabs.runtime
+            && kv_ops
+                .iter()
+                .any(|op| matches!(op, KvOp::Put(key, _) if key.starts_with(branch::keys::FORK_TS)))
+        {
+            runtime.settle_pending(|| runtime.bound.shared.objects.has_pending())?;
+        }
         apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
     } else {
         match mode {
@@ -444,7 +454,11 @@ impl TableKvPreparedContext {
             None,
             origin,
             decision.mutation,
-            ProjectionSlabs { replay: None, pool },
+            ProjectionSlabs {
+                replay: None,
+                pool,
+                runtime: None,
+            },
         )
         .map_err(approved_projection_error)?;
         self.applied
@@ -549,7 +563,7 @@ pub(crate) fn project(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
-    observer: Option<&ProjectObserverSlot>,
+    runtime: Option<&super::Runtime>,
     pool: Option<&crate::Pool>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
@@ -582,7 +596,7 @@ pub(crate) fn project(
     {
         return edits::replay(store, pool, decoder);
     }
-    let observer = observer.map(ProjectObserverSlot::read);
+    let observer = runtime.map(|rt| rt.bound.shared.table_kv_observer.read());
     project_ops(
         store,
         decoder,
@@ -591,6 +605,7 @@ pub(crate) fn project(
         origin,
         decision.mutation,
         ProjectionSlabs {
+            runtime,
             replay: pool.map(|p| p.blob.slab().as_ref()),
             pool,
         },

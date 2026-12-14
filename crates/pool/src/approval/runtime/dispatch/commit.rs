@@ -271,7 +271,7 @@ impl Runtime {
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();
         let replay = |payload: Payload<'_>, record: &Record, decision: Decision<'_>| {
-            shared.project_with_router(&self.bound.pool, payload, record, decision, router.as_ref())
+            shared.project_with_router(self, payload, record, decision, router.as_ref())
         };
         if shard_id > 0 && !dedicated_shard_quorum {
             let (origin_incarnation, first_origin_seq) = publication.origin_identity()?;

@@ -89,6 +89,8 @@ pub struct Runtime {
     shard_stamp_router: parking_lot::RwLock<Option<ShardStampHook>>,
     routed_apply_lock: parking_lot::Mutex<()>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
+    #[cfg(feature = "test-raw-store")]
+    background_gate: parking_lot::Mutex<()>,
     checkpoint_wakeup: Condvar,
     #[allow(clippy::disallowed_types)]
     // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
@@ -99,6 +101,17 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    #[cfg(feature = "test-raw-store")]
+    pub fn pause_background_checkpoint(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.background_gate.lock()
+    }
+
+    pub fn background_checkpoint(&self, maximum: usize) -> Result<usize> {
+        #[cfg(feature = "test-raw-store")]
+        let _gate = self.pause_background_checkpoint();
+        self.checkpoint(maximum)
+    }
+
     pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Arc<Self>> {
         Self::from_shared_pool(Pool::open_shared(paths, limits)?)
     }
@@ -115,6 +128,8 @@ impl Runtime {
             shard_stamp_router: parking_lot::RwLock::new(None),
             routed_apply_lock: parking_lot::Mutex::new(()),
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
+            #[cfg(feature = "test-raw-store")]
+            background_gate: Default::default(),
             checkpoint_wakeup: Condvar::new(),
             #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
             checkpoint_sync: Mutex::new(CheckpointSync::default()),
@@ -258,13 +273,7 @@ impl Runtime {
         let projected = shared
             .executor
             .project_through(order, |payload, record, decision| {
-                shared.project_with_router(
-                    &self.bound.pool,
-                    payload,
-                    record,
-                    decision,
-                    router.as_ref(),
-                )
+                shared.project_with_router(self, payload, record, decision, router.as_ref())
             })?;
         self.notify_checkpoint_progress();
         self.notify_checkpoint_if_needed();

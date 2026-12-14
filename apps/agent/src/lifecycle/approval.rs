@@ -438,7 +438,7 @@ impl CheckpointDriver for Runtime {
     }
 
     fn checkpoint(&self, batch: usize) -> Result<usize> {
-        Runtime::checkpoint(self, batch)
+        Runtime::background_checkpoint(self, batch)
     }
 
     fn require_healthy(&self) -> Result<()> {
