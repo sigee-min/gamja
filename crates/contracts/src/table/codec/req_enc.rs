@@ -551,7 +551,8 @@ impl Writer<'_> {
 
     fn write_apply_gsi_batch(&mut self, r: &ApplyGsiBatchReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(26);
+        self.u8(super::EPOCH_GSI_TAG);
+        self.u64(r.directory_epoch);
         self.u64(r.table_id.0);
         self.u64(r.partition_id.0);
         self.vec(&r.mutations, |w, m| match m {

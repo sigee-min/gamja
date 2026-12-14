@@ -202,6 +202,7 @@ fn seed(index: &MicroStoreTableRouter, peer: &Peer, s: &TableSchema, rows: &[Ite
         });
     }
     index.apply_gsi_batch(&ApplyGsiBatchReq {
+        directory_epoch: 1,
         table_id: s.id,
         partition_id: PartitionId(1),
         mutations,

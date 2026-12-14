@@ -1,5 +1,6 @@
 //! Durable drop visibility and publication ordering across engines sharing a Store.
 use super::*;
+use crate::engine::split::gsi;
 use contracts::table::TABLE_KEY_PREFIX;
 use parking_lot::RwLock;
 use volume::Snapshot;
@@ -219,6 +220,7 @@ impl TableEngine {
         if ctx.kind == WriteOpKind::DeleteTable {
             let now = self.store.snapshot()?;
             crate::engine::platform_migration::check_migration(&now, ctx.table_id, true)?;
+            gsi::check_write(&now, ctx.table_id)?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
             unchanged(before, &now, &publication::id_key(ctx.table_id)?)?;
@@ -274,7 +276,9 @@ impl TableEngine {
         let capture = |id| -> Result<_> {
             let key = keys::meta_key(id, b"schema")?;
             let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
-            Ok((id, key, digest))
+            let state = keys::meta_key(id, gsi::STATE)?;
+            let generation = before.get(&state)?;
+            Ok((id, key, digest, state, generation))
         };
         let primary = (ctx.table_id.get() != 0)
             .then(|| capture(ctx.table_id))
@@ -317,7 +321,18 @@ impl TableEngine {
                 "split ownership changed before commit".into(),
             ));
         }
-        for (id, key, expected) in primary.into_iter().chain(secondary) {
+        for (id, key, expected, state, generation) in primary.into_iter().chain(secondary) {
+            if now.get(&state)?.as_deref() != generation.as_deref() {
+                return Err(Error::conflict("GSI generation changed before commit"));
+            }
+            if ctx.kind == WriteOpKind::SplitSeal
+                && tx.staged_table_ops().any(|(key, _)| key == state)
+            {
+                Self::ensure_settled_prefix(&now, &keys::row_prefix(id)?)?;
+            }
+            if ctx.kind != WriteOpKind::SplitSeal && generation.is_some() {
+                gsi::check_write(&now, id)?;
+            }
             if let Some(permit) = &migration {
                 check_drop(&now, id)?;
                 permit.validate(self, &now, id)?;

@@ -159,9 +159,13 @@ impl TableEngine {
         // batches on the shared side of the publication barrier.
         let exclusive = exclusive
             || (matches!(ctx.kind, WriteOpKind::SplitImport | WriteOpKind::SplitSeal)
-                && wtx
+                && (wtx
                     .staged
-                    .contains_key(&crate::keys::meta_key(table_id, b"split_state")?));
+                    .contains_key(&crate::keys::meta_key(table_id, b"split_state")?)
+                    || wtx.staged.contains_key(&crate::keys::meta_key(
+                        table_id,
+                        crate::engine::split::gsi::STATE,
+                    )?)));
         let writer = exclusive.then(|| barrier.write());
         let reader = (!exclusive).then(|| barrier.read());
         // Only logical edits have been staged. Reuse the lifecycle validation

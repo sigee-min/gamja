@@ -94,7 +94,12 @@ pub fn gsi_table_prefix(table_id: TableId) -> Result<Vec<u8>> {
     table_header(table_id, &[GSI_TAG], 0)
 }
 
-/// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/`.
+/// Private, unpublished postings. The equal length preserves the maximum key budget.
+pub fn split_gsi_prefix(table_id: TableId) -> Result<Vec<u8>> {
+    table_header(table_id, &[b"/gs2/"], 0)
+}
+
+/// Index prefix for one GSI.
 pub fn gsi_index_prefix(table_id: TableId, gsi_id: u32) -> Result<Vec<u8>> {
     indexed_header(table_id, &[GSI_TAG], gsi_id, 0)
 }

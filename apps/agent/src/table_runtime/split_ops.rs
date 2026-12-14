@@ -57,6 +57,12 @@ impl TableSplitPort for TableRuntime {
         self.timed_import(|| self.engine.import_range_snapshot_for_op(bytes, op_id))
     }
 
+    fn split_gsi(
+        &self,
+        req: &contracts::table::SplitGsiRequest,
+    ) -> Result<contracts::table::SplitGsiReply> {
+        self.timed_write(|| self.engine.split_gsi(req))
+    }
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
         let res = self.timed_write(|| self.engine.seal_split_range(req));
         if res.is_ok() {

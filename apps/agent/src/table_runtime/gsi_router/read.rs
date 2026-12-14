@@ -71,6 +71,9 @@ impl GsiResolver for RoutedResolver {
 }
 
 impl GsiPage for Page<'_> {
+    fn epoch(&self) -> u64 {
+        self.directory.epoch
+    }
     fn branch_directory(
         &self,
         _: &table::engine::TableEngine,

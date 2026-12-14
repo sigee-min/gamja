@@ -109,6 +109,7 @@ pub(crate) fn abort_and_unfence_split(
         abort_outcome.into_result()?;
     }
 
+    super::gsi::settle(consensus, op, contracts::table::SplitGsiAction::Abort)?;
     restore_source(op, source_client)?;
     complete_split(consensus, op)
 }
@@ -160,6 +161,7 @@ pub(crate) fn finalize_committed_split(
         ))?;
     }
 
+    super::gsi::settle(consensus, op, contracts::table::SplitGsiAction::Publish)?;
     drain_split_purge(
         source_client,
         op.table_id,
@@ -242,6 +244,7 @@ pub fn reconcile_table_split(
         }
         binding::probe(consensus, &source)?;
         consensus.require_leader_term(term)?;
+        super::gsi::settle(consensus, &op, contracts::table::SplitGsiAction::Abort)?;
         restore_source(&op, &source_client)?;
         #[cfg(feature = "test-support")]
         super::test_support::interrupt(super::test_support::Stop::Restored)?;

@@ -31,7 +31,7 @@ pub enum CdcEmission {
 /// emit `/cdc/` records for GSI maintenance.
 #[inline]
 pub const fn has_async_gsi(schema: &TableSchema) -> bool {
-    !schema.is_platform_managed() && !schema.gsis.is_empty()
+    schema.has_async_gsi()
 }
 
 /// Canonical SSOT predicate deciding whether a table mutation emits a `/cdc/` outbox record.

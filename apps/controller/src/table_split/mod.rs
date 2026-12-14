@@ -15,6 +15,7 @@
 //!    `complete == true` (P2), clear source `owner_token`, and commit `CompleteTableSplit`.
 
 pub(crate) mod binding;
+mod gsi;
 mod reconcile;
 mod stream;
 #[cfg(feature = "test-support")]
@@ -369,6 +370,8 @@ fn drive_split(
         resolve_target_primary(consensus, store, &target_group, source_group.leader_replica)?;
     let now_ms = now_ms();
     let check = |op: &TableSplitOp| binding.as_ref().map_or(Ok(()), |b| b.verify(op));
+    let (new_directory, lower_partition, upper_partition) =
+        build_split_directory(&current_dir, part_idx, &split_op)?;
     // 1. Warm copy: ensure the source matches the fenced schema revision.
     // The snapshot import itself installs or validates that revision on each target.
     let prepare_res = (|| -> std::result::Result<(), ProposeError> {
@@ -431,6 +434,10 @@ fn drive_split(
             source_range.end_key.clone(),
             split_op.op_id,
         ))?;
+        if schema.has_async_gsi() {
+            check(&split_op)?;
+            gsi::prepare(consensus, term, &split_op, &new_directory, &target_client)?;
+        }
         Ok(())
     })();
 
@@ -444,9 +451,7 @@ fn drive_split(
 
     #[cfg(feature = "test-support")]
     test_support::interrupt(test_support::Stop::Sealed)?;
-    // 4. Construct new PartitionDirectorySnapshot at expected_epoch + 1 and propose atomic flip.
-    let (new_directory, lower_partition, upper_partition) =
-        build_split_directory(&current_dir, part_idx, &split_op)?;
+    // 4. Publish only after every index owner acknowledged the proposed epoch.
 
     let audit = AuditInput {
         timestamp_ms: now_ms,

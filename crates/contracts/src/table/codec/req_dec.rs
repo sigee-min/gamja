@@ -161,7 +161,7 @@ impl<'a> Reader<'a> {
             tag @ (8..=11 | super::TRANSACT_BEFORE_TAG) => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
-            tag @ (18 | 26) => self.read_cdc_req(tag),
+            tag @ (18 | super::EPOCH_GSI_TAG) => self.read_cdc_req(tag),
             27 => self.read_fenced_req(),
             32 => self.read_decision_request().map(TableRpcRequest::Decision),
             _ => Err(Error::corruption("unknown table RPC request tag")),
@@ -467,8 +467,9 @@ impl<'a> Reader<'a> {
                 Ok(TableRpcRequest::PollCdc(r))
             }
 
-            26 => {
+            super::EPOCH_GSI_TAG => {
                 let r = ApplyGsiBatchReq {
+                    directory_epoch: self.u64()?,
                     table_id: TableId(self.u64()?),
                     partition_id: PartitionId(self.u64()?),
                     mutations: self.vec(MAX_GSI_MUTATIONS_PER_BATCH, |r| match r.u8()? {

@@ -51,6 +51,13 @@ pub trait TableSplitPort: Send + Sync {
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize>;
 
+    fn split_gsi(
+        &self,
+        req: &contracts::table::SplitGsiRequest,
+    ) -> Result<contracts::table::SplitGsiReply> {
+        let _ = req;
+        Err(Error::conflict("GSI split service unavailable"))
+    }
     fn seal_split_range(&self, req: &SplitSealReq) -> Result<u64>;
 
     fn purge_fenced_out_split_range(&self, req: &SplitPurgeReq) -> Result<SplitPurgePage>;

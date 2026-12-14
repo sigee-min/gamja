@@ -1,6 +1,7 @@
 //! Partition split primitives: streaming median sampling, cursor-paginated zero-copy export/import,
 //! epoch fencing, and post-flip fenced-out range purge.
 
+pub(crate) mod gsi;
 pub use super::split_codec::SplitSnapshotHeader;
 use crate::{
     engine::{

@@ -82,6 +82,7 @@ impl TableEngine {
         }
         self.bridge.read_fence(req.table, None)?;
         let snap = self.store.snapshot()?;
+        crate::engine::split::gsi::check_epoch(&snap, req.table, dir.epoch)?;
         self.validate_plan(&snap, schema)?;
         let view = View::open(&snap, &req.selector)?;
         let pin = pin(&snap, &view, &req.selector)?;

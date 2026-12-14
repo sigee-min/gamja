@@ -159,6 +159,15 @@ impl TableEngine {
         if settled && !req.consistent_read {
             self.bridge.read_fence(req.table_id, None)?;
         }
+        // Pin routing before taking the MVCC snapshot. A flip before
+        // revalidation forces a retry, even for an empty page.
+        let route = match prepared.index() {
+            ResolvedIndex::Gsi(index) => Some(self.gsi_route(
+                &prepared.schema,
+                super::projection::GsiOwner::Index(&index.name, &prepared.parsed.pk),
+            )?),
+            _ => None,
+        };
         self.with_table_io_class(&prepared.schema, || {
             let snap = self.store.snapshot()?;
             self.validate_plan(&snap, &prepared.schema)?;
@@ -183,7 +192,16 @@ impl TableEngine {
                     enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                     execute_lsi_query(&snap, slab, req, &prepared, lsi)?
                 }
-                ResolvedIndex::Gsi(gsi) => execute_gsi_query(&snap, self, req, &prepared, gsi)?,
+                ResolvedIndex::Gsi(gsi) => execute_gsi_query(
+                    &snap,
+                    self,
+                    req,
+                    &prepared,
+                    gsi,
+                    route
+                        .as_deref()
+                        .ok_or_else(|| Error::corruption("missing GSI route"))?,
+                )?,
             };
             self.record_read(req.table_id);
             Ok(resp)
