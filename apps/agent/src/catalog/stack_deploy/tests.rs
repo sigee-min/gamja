@@ -241,6 +241,67 @@ fn assert_owners(f: &K4Fixture, t: &StackTarget, r: &DeploymentRecord) {
     assert!(expected.is_empty());
 }
 
+#[test]
+fn journal_preflight_bounds_strong_reads_and_fences() {
+    let f = K4Fixture::open_new(1000);
+    let svc = Service::new(f.tables());
+    let t = target("bounded");
+    let lease = acquire(&svc, &t, false);
+    let id = svc.table_id().unwrap();
+    let runtime = svc.router.engine_for_table(id).unwrap();
+    let reads = Arc::new(AtomicU64::default());
+    let count = reads.clone();
+    let table =
+        contracts::test_support::HookedTable::new(runtime.clone()).on_get(move |port, req| {
+            assert!(req.consistent_read);
+            count.fetch_add(1, Ordering::Relaxed);
+            port.get_item(req)
+        });
+    let db = Db {
+        table: &table,
+        id,
+        t: &t,
+    };
+    let plan = |entries, expected| {
+        let mut header = Header {
+            blockers: Some(0),
+            ..Default::default()
+        };
+        let before = runtime.bridge().read_fences_total();
+        let result = db.journal(entries, &mut vec![], &mut header);
+        assert_eq!(reads.swap(0, Ordering::Relaxed), expected);
+        assert_eq!(runtime.bridge().read_fences_total() - before, expected);
+        result.map(|actions| actions.len())
+    };
+    let remove = |i| JournalEntry::Removed { addr: addr(i) };
+    let removals = |n| (0..n).map(remove).collect();
+    assert_eq!(plan(removals(49), 49).unwrap(), 98);
+    for range in [0..33, 33..49] {
+        invoke(
+            &svc,
+            &t,
+            Operation::Journal {
+                lease: lease.clone(),
+                entries: range.map(|i| publish(i, format!("owned-{i}"))).collect(),
+            },
+        )
+        .unwrap();
+    }
+    // Owner deletes depend on inventory. Mandatory writes alone exclude 50.
+    assert_eq!(plan(removals(33), 66).unwrap(), 99);
+    for (n, reads) in [(34, 34), (49, 49), (50, 0), (500, 0)] {
+        assert!(plan(removals(n), reads).is_err());
+    }
+    assert_eq!(plan(vec![remove(0); 500], 2).unwrap(), 3);
+    let missing = |i| JournalEntry::Retired {
+        addr: addr(0),
+        id: format!("missing-{i}").into(),
+    };
+    assert_eq!(plan(vec![missing(0); 500], 2).unwrap(), 0);
+    assert_eq!(plan((0..99).map(missing).collect(), 100).unwrap(), 0);
+    assert!(plan((0..100).map(missing).collect(), 0).is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn packing_and_interrupted_prefixes() {
     let f = K4Fixture::open_new(1000);
@@ -281,6 +342,20 @@ async fn packing_and_interrupted_prefixes() {
         assert_eq!(*p.calls.lock(), widths);
         p.stop.store(u64::MAX, Ordering::Relaxed);
     }
+    let t = target("missing-retirements");
+    let l = s.acquire_lease(&t, "a", TTL).await.unwrap();
+    p.calls.lock().clear();
+    s.journal_many(
+        &t,
+        &l,
+        (0..200).map(|i| JournalEntry::Retired {
+            addr: addr(0),
+            id: format!("missing-{i}").into(),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(*p.calls.lock(), [99, 99, 2]);
     stack_client::conformance::packing(&s, || std::mem::take(&mut *p.calls.lock()))
         .await
         .unwrap();

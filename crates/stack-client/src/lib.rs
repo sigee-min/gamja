@@ -3,13 +3,10 @@
 #[cfg(feature = "conformance")]
 pub mod conformance;
 use async_trait::async_trait;
-use contracts::{
-    stack_rpc::{Call, Operation, Request, Response, Summary},
-    table::MAX_TRANSACT_WRITE_ITEMS,
-};
+use contracts::stack_rpc::{Call, Operation, Request, Response, Summary};
 use stack::{
     engine::*,
-    registry::{Changes, Registry, Row, Rows},
+    registry::{Changes, MAX_JOURNAL_ACTIONS, MAX_JOURNAL_PROBES, Registry, Row, Rows},
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -240,6 +237,7 @@ impl StackRegistryClient {
         let mut record = self.load(t).await?;
         let mut batch = Vec::new();
         let mut keys = std::collections::BTreeSet::new();
+        let mut probes = std::collections::BTreeSet::new();
         let overhead = contracts::stack_rpc::encode(&Request {
             target: t.clone(),
             op: Operation::Journal {
@@ -254,13 +252,16 @@ impl StackRegistryClient {
             let mut delta = Changes::default();
             delta.append(&mut record, entry.clone())?;
             let additional = delta.rows.keys().filter(|k| !keys.contains(*k)).count();
+            probes.extend(entry.probes());
             let size = serde_json::to_vec(&entry).map_err(storage)?.len();
             if !batch.is_empty()
-                && (keys.len() + additional + 1 > MAX_TRANSACT_WRITE_ITEMS
+                && (keys.len() + additional > MAX_JOURNAL_ACTIONS
+                    || probes.len() > MAX_JOURNAL_PROBES
                     || bytes + size + 1 > REQUEST_LIMIT)
             {
                 self.send_entries(t, l, std::mem::take(&mut batch)).await?;
                 keys.clear();
+                probes = entry.probes().collect();
                 bytes = overhead;
             }
             bytes += size + usize::from(!batch.is_empty());

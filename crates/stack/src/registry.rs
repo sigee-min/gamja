@@ -5,6 +5,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
 
+/// Reserve one transaction item for the deployment header. Missing retirements
+/// may produce no writes, so give strong reads an independent ceiling.
+pub const MAX_JOURNAL_ACTIONS: usize = contracts::table::MAX_TRANSACT_WRITE_ITEMS - 1;
+pub const MAX_JOURNAL_PROBES: usize = contracts::table::MAX_TRANSACT_WRITE_ITEMS;
+
 pub struct Registry;
 impl Protocol for Registry {
     type Journal = JournalEntry;
@@ -134,6 +139,35 @@ impl JournalEntry {
             | Self::Retired { addr, .. } => addr,
         }
     }
+    pub fn probes(&self) -> impl Iterator<Item = Key> + '_ {
+        let addr = self.address();
+        std::iter::once(Key::Inventory(addr.clone())).chain(
+            self.identities()
+                .into_iter()
+                .map(|id| Key::Retirement(addr.clone(), id.clone())),
+        )
+    }
+
+    // A replacement may be an exact replay. Only include its writes once
+    // the loaded before-image proves that it will publish.
+    fn writes(&self, publishing: bool) -> impl Iterator<Item = Key> + use<> {
+        let addr = self.address();
+        let (pending, inventory) = match self {
+            Self::Pending(_) => (true, false),
+            Self::Committed { .. } | Self::Removed { .. } => (true, true),
+            Self::ReplacementCreated { .. } => (publishing, publishing),
+            Self::Retired { .. } => (false, false),
+        };
+        pending
+            .then(|| Key::Pending(addr.clone()))
+            .into_iter()
+            .chain(inventory.then(|| Key::Inventory(addr.clone())))
+    }
+
+    pub fn mandatory_writes(&self) -> impl Iterator<Item = Key> {
+        self.writes(false)
+    }
+
     /// Only a named identity can be newly claimed or retired.
     pub fn identities(&self) -> Vec<&PhysicalId> {
         match self {
@@ -164,8 +198,7 @@ impl Changes {
             r.retiring().contains_key(&(addr.clone(), id.clone()))
         };
         let retired: Vec<_> = ids.iter().map(|id| held(r, id)).collect();
-        let pending = matches!(e, JournalEntry::Pending(_));
-        let retire = matches!(e, JournalEntry::Retired { .. });
+        let writes = e.writes(true);
         let replacement_retry =
             matches!(&e, JournalEntry::ReplacementCreated { old, .. } if held(r, &old.id));
         r.apply_journal(e)?;
@@ -174,11 +207,8 @@ impl Changes {
         if replacement_retry {
             return Ok(());
         }
-        if !retire {
-            self.rows.entry(Key::Pending(addr.clone())).or_default();
-            if !pending {
-                self.rows.entry(Key::Inventory(addr.clone())).or_default();
-            }
+        for key in writes {
+            self.rows.entry(key).or_default();
         }
         let after = r.inventory().get(&addr).map(|i| &i.id);
         for (id, was_retired) in ids.into_iter().zip(retired) {

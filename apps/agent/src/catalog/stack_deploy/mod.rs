@@ -251,7 +251,7 @@ impl Db<'_> {
         if h.blockers.is_none()
             && matches!(
                 op,
-                AcquireLease { .. } | Journal { .. } | Commit { .. } | FinalizeUnchanged { .. }
+                AcquireLease { .. } | Commit { .. } | FinalizeUnchanged { .. }
             )
         {
             h.blockers = Some(if previous.is_none() {
