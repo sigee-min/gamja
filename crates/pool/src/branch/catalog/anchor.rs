@@ -365,9 +365,6 @@ impl BranchStore {
             }
             AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => unreachable!(),
         }
-        if crate::backup::is_branch_worm_locked(&snap, req.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
         let meta_key = keys::branch_meta_key(&req.branch_id);
         let Some((branch_ref, stored)) =
             snap.get_with(&meta_key, branch::codec::decode_ref_with_format)?
@@ -380,6 +377,11 @@ impl BranchStore {
         }
         drop(snap);
 
+        crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            req.branch_id.as_str(),
+        )?;
         if branch_ref.status != BranchStatus::Deleted {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;

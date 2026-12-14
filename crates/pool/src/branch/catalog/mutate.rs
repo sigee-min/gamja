@@ -394,10 +394,11 @@ impl BranchStore {
         keys::require_unmanaged(&req.branch_id)?;
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(&req.branch_id);
-        let snap_check = self.store.snapshot()?;
-        if crate::backup::is_branch_worm_locked(&snap_check, req.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
+        let snap_check = crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            req.branch_id.as_str(),
+        )?;
         let (branch_ref, stored) =
             branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         if let Some(stack) = stack {
@@ -499,10 +500,11 @@ impl BranchStore {
     }
 
     pub(super) fn finalize_fenced_branch_delete(&self, branch_ref: &BranchRef) -> Result<()> {
-        let snap_check = self.store.snapshot()?;
-        if crate::backup::is_branch_worm_locked(&snap_check, branch_ref.branch_id.as_str())? {
-            return Err(Error::Unauthorized);
-        }
+        let snap_check = crate::backup::worm::roots::unlocked_snapshot(
+            &self.store,
+            self.bridge(),
+            branch_ref.branch_id.as_str(),
+        )?;
         drop(snap_check);
 
         self.cleanup_fork_writes()?;
