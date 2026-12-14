@@ -195,7 +195,7 @@ impl ControllerHooks {
         {
             return Err(Error::NotFound);
         }
-        if target_hook_id.is_none() && !self.engine.list_hooks().iter().any(|h| h.enabled) {
+        if target_hook_id.is_none() && !consensus.store().has_enabled_hooks() {
             return Ok(());
         }
 

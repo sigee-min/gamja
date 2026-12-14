@@ -18,7 +18,7 @@ use std::{
 #[derive(Clone)]
 pub(super) struct RegisteredHook {
     pub(super) incarnation: u64,
-    pub(super) config: HookConfig,
+    pub(super) config: Arc<HookConfig>,
     pub(super) secret: Option<SecretString>,
     pub(super) circuit: CircuitBreaker,
 }
@@ -42,8 +42,11 @@ struct DedupEntry {
     seen_ms: u64,
 }
 
+type Enabled = Arc<[(Arc<HookConfig>, u64)]>;
+
 #[derive(Default)]
 pub(super) struct EngineState {
+    pub(super) enabled: Option<Enabled>,
     pub(super) hooks: BTreeMap<String, RegisteredHook>,
     pub(super) pending: super::pending::Reservations,
     dedup: BTreeMap<Arc<DedupKey>, DedupEntry>,
@@ -86,6 +89,13 @@ impl EngineState {
         }
     }
 
+    pub(super) fn enabled(&mut self) -> Enabled {
+        self.enabled.get_or_insert_with(|| self.hooks.values()
+            .filter(|hook| hook.config.enabled)
+            .map(|hook| (hook.config.clone(), hook.incarnation))
+            .collect()).clone()
+    }
+
     pub(super) fn replace_hooks(&mut self, mut next: BTreeMap<String, RegisteredHook>) {
         for (id, hook) in &mut next {
             if let Some(old) = self.hooks.get(id)
@@ -107,6 +117,7 @@ impl EngineState {
         {
             self.retain_deliveries(|key| current.get(key.0.as_str()) == Some(&key.3));
         }
+        self.enabled = None;
         self.hooks = next;
     }
 
@@ -276,7 +287,7 @@ mod tests {
         let secret_val = "whsec_super_sensitive_hmac_key_12345";
         let hook = RegisteredHook {
             incarnation: 0,
-            config: HookConfig {
+            config: Arc::new(HookConfig {
                 id: "hook-1".into(),
                 name: "alerts".into(),
                 preset: HookTargetPreset::default(),
@@ -285,7 +296,7 @@ mod tests {
                 enabled: true,
                 dedup_window_secs: 0,
                 filter: HookEventFilter::default(),
-            },
+            }),
             secret: Some(SecretString::new(secret_val)),
             circuit: CircuitBreaker::new(CircuitBreakerConfig::default()),
         };

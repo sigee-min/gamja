@@ -37,12 +37,7 @@ impl ControllerStore {
 
     /// Return `true` if at least one enabled webhook is configured in the replicated store.
     pub fn has_enabled_hooks(&self) -> bool {
-        self.snapshot
-            .load()
-            .ops
-            .hooks
-            .values()
-            .any(|h| h.hook.enabled)
+        self.snapshot.load().ops.enabled_hooks != 0
     }
 
     pub fn list_outbox_events(

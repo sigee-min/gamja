@@ -12,6 +12,7 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) hook_batch: PersistentMap<u64, Arc<OutboxEventRecord>>,
     pub(in crate::store) outbox: PersistentMap<u64, Arc<OutboxEventRecord>>,
+    pub(in crate::store) enabled_hooks: usize,
     pub(in crate::store) hooks: PersistentMap<Arc<str>, Arc<HookRegistration>>,
     pub(in crate::store) hook_outcomes: PersistentMap<HookTarget, ()>,
     pub(in crate::store) hook_dlq: PersistentMap<Arc<str>, Arc<HookDlqEntry>>,
@@ -65,7 +66,15 @@ impl OpsSnapshot {
                 self.outbox.pop_first();
             }
         }
-        apply_changes(&mut self.hooks, delta.hook_changes);
+        for (id, next) in delta.hook_changes {
+            let previous = if let Some(next) = next {
+                self.enabled_hooks += usize::from(next.hook.enabled);
+                self.hooks.insert(id.into(), Arc::new(next))
+            } else {
+                self.hooks.remove(id.as_str())
+            };
+            self.enabled_hooks -= usize::from(previous.is_some_and(|r| r.hook.enabled));
+        }
         for rec in delta.pinned {
             self.hook_batch.insert(rec.seq, rec);
         }

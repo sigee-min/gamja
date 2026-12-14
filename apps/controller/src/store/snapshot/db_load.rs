@@ -232,6 +232,7 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
 
     Ok(OpsSnapshot {
         outbox,
+        enabled_hooks: hooks.values().filter(|h| h.hook.enabled).count(),
         hooks,
         hook_batch,
         hook_outcomes,
