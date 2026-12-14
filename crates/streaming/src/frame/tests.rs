@@ -393,3 +393,47 @@ fn lazy_copy_payload_charges_match_estimator_and_enforce_admission_before_alloca
         &[expected_credits, expected_payload, expected_payload]
     );
 }
+
+#[test]
+fn cancelled_read_returns_reservations_before_releasing_admission() {
+    struct Admission(Arc<AtomicUsize>);
+    impl Drop for Admission {
+        fn drop(&mut self) {
+            assert_eq!(self.0.load(Ordering::SeqCst), 0);
+        }
+    }
+    // A drained receiver needs cancellation access only. It must not hold admission.
+    let live = Arc::new(AtomicUsize::new(1));
+    let (mut writer, mut rx) = crate::frame_channel(CONFIG, 0, None).unwrap();
+    let job = writer
+        .hold_until_last_frame(Box::new(Lease(live.clone())))
+        .unwrap();
+    writer.finish(Ok(()));
+    drop(job);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+    assert!(rx.blocking_recv().is_none());
+
+    for producer_last in [true, false] {
+        let live = Arc::new(AtomicUsize::new(0));
+        let (mut writer, mut rx) =
+            crate::frame_channel(CONFIG, 8192, Some(&reserve_hook(&live, None))).unwrap();
+        let job = writer
+            .hold_until_last_frame(Box::new(Admission(live.clone())))
+            .unwrap();
+        let credit = writer.reserve_credit().unwrap();
+        writer.push_copy(credit, &[1; 4096]).unwrap();
+        let frame = rx.blocking_recv().unwrap().unwrap();
+        drop(rx);
+        drop(writer);
+        if producer_last {
+            drop(frame);
+            assert_eq!(live.load(Ordering::SeqCst), 1);
+            drop(job);
+        } else {
+            drop(job);
+            assert_eq!(live.load(Ordering::SeqCst), 2);
+            drop(frame);
+        }
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}
