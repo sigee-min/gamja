@@ -21,7 +21,13 @@ impl Authority {
     /// creation, no bootstrap admin or workload-issuer seeding) and fails closed until the
     /// credential authority has initialized the auth state.
     pub async fn open_readonly(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
-        match Self::open_readonly_classified(tables, Box::new(config)).await? {
+        match Self::open_readonly_classified(
+            tables,
+            Box::new(config),
+            Arc::new(model::time::SystemClock),
+        )
+        .await?
+        {
             ReadonlyAuthorityOpen::Ready(authority) => Ok(authority),
             ReadonlyAuthorityOpen::NotInitialized(_) => Err(Error::ResourceExhausted(
                 "auth state not initialized yet; waiting for the credential authority".into(),
@@ -33,6 +39,7 @@ impl Authority {
     pub async fn open_readonly_classified(
         tables: PlatformTableClient,
         mut config: Box<Config>,
+        clock: Arc<dyn model::time::Clock>,
     ) -> Result<ReadonlyAuthorityOpen> {
         config.validate()?;
         if config.providers.bootstrap_admin_password.is_some()
@@ -52,7 +59,7 @@ impl Authority {
                 Err(records::LoadReadonlyError::Other(error)) => return Err(error),
             };
         config.limits = effective_limits;
-        Self::assemble(tables, *config, records, master, policy_gen)
+        Self::assemble(tables, *config, records, master, policy_gen, clock)
             .await
             .map(ReadonlyAuthorityOpen::Ready)
     }

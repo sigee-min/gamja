@@ -9,7 +9,7 @@ use contracts::{
     stack_rpc::mutation::{Action, EpochGuards, Kind, MutationContext},
     table::{GetItemReq, platform_specs::shield_quarantine_spec},
 };
-use model::{Error, Result, time::now_ms};
+use model::{Error, Result};
 
 pub struct StackAllow {
     caller: Principal,
@@ -132,7 +132,7 @@ impl Authority {
             .as_ref()
             .map(parse_quarantine_revision)
             .transpose()?;
-        let start = now_ms();
+        let start = self.authorizer.clock().now_ms();
         if start >= verifier.sync_deadline_ms {
             return Err(Error::Unauthorized);
         }

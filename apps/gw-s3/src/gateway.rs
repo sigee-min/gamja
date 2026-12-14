@@ -213,6 +213,13 @@ impl S3GatewayNode {
     /// Bootstrap via `GAMJA_CONTROLLER` or `GAMJA_AGENT`, wire remote `ObjectClient`/`PlatformTableClient`/
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
     pub async fn start(config: S3GatewayConfig) -> Result<Self> {
+        Self::start_with_clock(config, Arc::new(model::time::SystemClock)).await
+    }
+
+    pub(crate) async fn start_with_clock(
+        config: S3GatewayConfig,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
@@ -232,6 +239,7 @@ impl S3GatewayNode {
             config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
+            clock,
         )?;
         let (authority, authorizer, sync_tracker) = start_authority.await?;
         let mut s3_cfg = build_s3_config(
