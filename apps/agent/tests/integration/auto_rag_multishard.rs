@@ -795,6 +795,304 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
 
 mod durability {
     use super::*;
+    use table::auto_rag::SourceAuthority;
+
+    const LOST_CONFIRMATION: i32 = 74;
+
+    struct Source {
+        dataset: DatasetId,
+        object: Option<(u64, Vec<u8>)>,
+        fail_read: bool,
+        heads: usize,
+        replace_after_check: Option<(u64, Vec<u8>)>,
+        stop_before_ack: bool,
+    }
+
+    struct Reader(RwLock<Source>);
+
+    impl AutoRagObjectReader for Reader {
+        fn authority(self: Arc<Self>) -> Option<Arc<dyn SourceAuthority>> {
+            Some(self)
+        }
+        fn read_object(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<DatasetId>,
+            _: u64,
+        ) -> Result<Option<Vec<u8>>> {
+            panic!("unversioned read")
+        }
+    }
+
+    impl SourceAuthority for Reader {
+        fn dataset(&self, _: &str) -> Result<DatasetId> {
+            Ok(self.0.read().dataset)
+        }
+
+        fn head(&self, dataset: DatasetId, key: &str) -> Result<Option<model::ObjectInfo>> {
+            let mut s = self.0.write();
+            s.heads += 1;
+            if s.heads == 3 && s.stop_before_ack {
+                // The third HEAD runs after the target CAS, before acknowledgement.
+                std::process::exit(LOST_CONFIRMATION);
+            }
+            let Some((inode, body)) = &s.object else {
+                return Ok(None);
+            };
+            let info = model::ObjectInfo::from_file(
+                dataset,
+                key.into(),
+                model::FileReference {
+                    export_id: [1; 16],
+                    inode: *inode,
+                    generation: 1,
+                    change: 1,
+                },
+                body.len() as u64,
+                None,
+                vec![],
+                None,
+            )?;
+            if s.heads == 2
+                && let Some(new) = s.replace_after_check.take()
+            {
+                s.object = Some(new);
+            }
+            Ok(Some(info))
+        }
+
+        fn read(&self, info: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
+            let s = self.0.read();
+            if s.fail_read {
+                return Err(Error::backend_message(format!(
+                    "temporary range failure {}",
+                    "x".repeat(5000)
+                )));
+            }
+            let (inode, bytes) = s.object.as_ref().unwrap();
+            assert!(
+                matches!(&info.reference, model::ObjectReference::File(r) if r.inode == *inode)
+            );
+            Ok((bytes.clone(), "constant".into(), Some("text/plain".into())))
+        }
+    }
+
+    #[test]
+    fn source_replay_survives_promotion_and_reconciles_replacements() -> Result<()> {
+        use super::super::replicated_pair::K4ReplicatedAgentPair;
+        use table::auto_rag::AutoRagWorker;
+        const CHILD: &str = "RAG_SOURCE_CRASH_ROOT";
+        let policy = CreateAutoRagPolicyReq {
+            policy_id: "source-ledger".into(),
+            source_bucket: "harvest".into(),
+            prefix_filter: "fruit/".into(),
+            target_table: "ledger_chunks".into(),
+            vector_index_name: None,
+            sparse_index_name: Some("ledger_words".into()),
+            chunk_tokens: 128,
+            chunk_overlap: 0,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1 << 20,
+            enabled: true,
+        }
+        .into_policy(1_700_000_000_000)?;
+        let pid = &policy.policy_id;
+        let reader = Arc::new(Reader(RwLock::new(Source {
+            dataset: DatasetId(42),
+            object: Some((1, b"old".to_vec())),
+            fail_read: true,
+            heads: 0,
+            replace_after_check: None,
+            stop_before_ack: false,
+        })));
+        let key = "fruit/ledger.txt";
+        let put = |id| make_put_event(id, "harvest", key, 1_700_000_000_000);
+        let mut delete = put("delete");
+        delete.event_type = "io.gamja.storage.object.delete".into();
+        let rows = |router: &MicroStoreTableRouter, id| indexed_rows(router, id, "harvest", key);
+        if let Some(root) = std::env::var_os(CHILD) {
+            let pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "rag-source", 87, 1, false)?;
+            let router = pair.primary().table_router().unwrap();
+            let spec = default_rag_table_schema(TableId(2000), &policy)?.into();
+            let id =
+                create_on_non_primary_shard(&pair.primary().microstore_router(), &router, &spec)?;
+            let rt = router.metadata_authority_engine()?;
+            let rag = rt.auto_rag();
+            rag.attach_object_reader(reader.clone());
+            let rpc = AgentAutoRagRpc::new(router.clone());
+            rpc.handle(AutoRagRpcReq::UpsertPolicy(policy.clone()))?;
+            rpc.process_outbox_event(put("initial"))?;
+            let failures = rag.list_dlq(Some(pid), 10, None)?.entries;
+            assert_eq!(failures.len(), 1);
+            assert!(failures[0].error.contains("temporary range failure"));
+            assert!(failures[0].error.len() < 5000);
+            let entry = failures[0].entry_id.clone();
+            assert_eq!(rag.replay_dlq(Some(pid), 1)?.still_failing, 1);
+            assert_eq!(rag.stats(pid)?.dlq_count, 1);
+            assert_eq!(rag.list_dlq(Some(pid), 1, None)?.entries[0].entry_id, entry);
+            reader.0.write().fail_read = false;
+            reader.0.write().object = Some((2, b"new".to_vec()));
+            rpc.process_outbox_event(delete.clone())?;
+            assert_eq!(
+                rows(&router, id)?[0]["body"],
+                AttributeValue::S("new".into())
+            );
+            reader.0.write().object = None;
+            rpc.process_outbox_event(put("delayed"))?;
+            assert!(rows(&router, id)?.is_empty());
+            reader.0.write().heads = 0;
+            reader.0.write().stop_before_ack = true;
+            rag.replay_dlq(Some(pid), 1)?;
+            panic!("replay missed interruption");
+        }
+        let root = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "auto_rag_multishard::durability::source_replay_survives_promotion_and_reconciles_replacements"])
+            .env(CHILD, root.path())
+            .env("TMPDIR", root.path())
+            .status()?;
+        assert_eq!(status.code(), Some(LOST_CONFIRMATION));
+        let mut pair = K4ReplicatedAgentPair::start_in(root.path(), "rag-source", 87, 2, true)?;
+        let table;
+        {
+            let router = pair.primary().table_router().unwrap();
+            let id = router
+                .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?
+                .id;
+            table = id;
+            reader.0.write().object = Some((3, b"new".to_vec()));
+            reader.0.write().fail_read = false;
+            let rt = router.metadata_authority_engine()?;
+            let rag = rt.auto_rag();
+            rag.attach_object_reader(reader.clone());
+            let w = AutoRagWorker::zero_egress(rt.engine().clone())
+                .with_table_target(Arc::new(router.engine_for_table(id)?.engine().clone()))
+                .with_source(reader.clone());
+            let entry = rag.list_dlq(Some(pid), 1, None)?.entries[0]
+                .entry_id
+                .clone();
+            w.recover_publications(8)?;
+            assert!(rows(&router, id)?.is_empty());
+            assert_eq!(rag.list_dlq(Some(pid), 1, None)?.entries[0].entry_id, entry);
+            let rpc = AgentAutoRagRpc::new(router.clone());
+            rpc.process_outbox_event(delete.clone())?;
+            reader.0.write().dataset = DatasetId(43);
+            assert_eq!(rag.replay_dlq(Some(pid), 1)?.still_failing, 1);
+            reader.0.write().dataset = DatasetId(42);
+            reader.0.write().object = Some((4, vec![0; (1 << 20) + 1]));
+            assert_eq!(rag.replay_dlq(Some(pid), 1)?.still_failing, 1);
+            assert_eq!(
+                rows(&router, id)?[0]["body"],
+                AttributeValue::S("new".into())
+            );
+            reader.0.write().object = Some((5, b"new".to_vec()));
+            reader.0.write().heads = 0;
+            reader.0.write().replace_after_check = Some((6, b"winner".to_vec()));
+            assert_eq!(rag.replay_dlq(Some(pid), 1)?.recovered, 1);
+            assert_eq!(
+                rows(&router, id)?[0]["body"],
+                AttributeValue::S("winner".into())
+            );
+            assert_eq!(rag.stats(pid)?.dlq_count, 0);
+            assert_eq!(rag.stats(pid)?.failed_events, 1);
+            assert_eq!(rag.replay_dlq(Some(pid), 1)?.attempted, 0);
+            // A delayed delete also rehydrates a put. Recreating the same
+            // bytes and ETag with a new inode must force a second observation.
+            reader.0.write().fail_read = true;
+            let mut delayed = delete.clone();
+            delayed.id = "delayed-delete".into();
+            rpc.process_outbox_event(delayed)?;
+            assert_eq!(rag.stats(pid)?.dlq_count, 1);
+            reader.0.write().fail_read = false;
+            reader.0.write().heads = 0;
+            reader.0.write().replace_after_check = Some((7, b"winner".to_vec()));
+            assert_eq!(rag.replay_dlq(None, 1)?.recovered, 1);
+            assert_eq!(reader.0.read().heads, 6);
+            assert_eq!(rag.stats(pid)?.dlq_count, 0);
+            assert_eq!(rag.stats(pid)?.failed_events, 2);
+            // A stale backfill payload must use the same authority as replay.
+            let backfill = w.clone().with_dataset(Some(DatasetId(42)));
+            let stale = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
+                &put("backfill"),
+                Some(b"historical".to_vec()),
+            )?;
+            let current = w.get_policy(pid)?.unwrap();
+            let chunk = backfill.stage_backfill_chunk_for_generation(
+                &current,
+                vec![(stale, None)],
+                id,
+                0,
+                false,
+            )?;
+            assert_eq!(
+                backfill.commit_backfill_meta_for_generation(&current, vec![chunk], 0)?,
+                1
+            );
+            assert_eq!(
+                rows(&router, id)?[0]["body"],
+                AttributeValue::S("winner".into())
+            );
+            reader.0.write().object = Some((8, vec![]));
+            rpc.process_outbox_event(put("empty"))?;
+            assert!(w.get_index_record(pid, "harvest", key)?.is_some());
+            reader.0.write().object = None;
+            rpc.process_outbox_event(delete)?;
+            assert!(w.get_index_record(pid, "harvest", key)?.is_none());
+            assert!(rows(&router, id)?.is_empty());
+            let expired = model::time::now_ms() + table::engine::cdc_gate::CDC_STREAM_RETENTION_MS;
+            let engine = router
+                .engine_for_table(id)?
+                .engine()
+                .clone()
+                .with_clock(Arc::new(move || expired));
+            let count = engine.table_metrics(id)?.cdc_events_pending as usize;
+            assert!(count > 0);
+            assert_eq!(
+                table::workers::GsiApplier::new(&engine).reclaim_expired_cdc(id, count)?,
+                count
+            );
+        }
+        let drained = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+            use contracts::auto_rag::{
+                AUTO_RAG_DLQ_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX,
+                AUTO_RAG_PUBLICATION_PREFIX,
+            };
+            for shard in pair.primary().microstore_router().shards().iter() {
+                shard.runtime().read_fence()?;
+            }
+            // The source tombstone must survive. Only transient publication
+            // keys, DLQ entries, rows and storage pins must disappear.
+            let transient = |suffix: &[u8]| [AUTO_RAG_PUBLICATION_PREFIX, suffix].concat();
+            for node in [pair.primary(), pair.follower()] {
+                super::super::replicated_pair::assert_zero_residual_storage(
+                    node,
+                    &[
+                        AUTO_RAG_DLQ_PREFIX,
+                        AUTO_RAG_IDX_PREFIX,
+                        AUTO_RAG_DOC_PREFIX,
+                        &transient(b"pin/"),
+                        &transient(b"reading/"),
+                        &transient(b"policy/"),
+                        &transient(b"pending/"),
+                        &transient(b"cleanup/"),
+                        &transient(b"candidate/"),
+                        &table::keys::row_prefix(table)?,
+                        &table::keys::cdc_prefix(table)?,
+                        &table::keys::cdc_pin_prefix(table)?,
+                        &table::keys::cdc_release_prefix(table)?,
+                    ],
+                )?;
+            }
+            Ok(())
+        };
+        drained(&pair)?;
+        pair.restart(true)?;
+        drained(&pair)?;
+        pair.shutdown()
+    }
+
     #[test]
     fn replicated_publication_retires_replaced_pins_on_both_agents() -> Result<()> {
         use super::super::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};

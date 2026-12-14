@@ -146,25 +146,32 @@ impl AutoRagRuntime {
                     slot.insert(pending)
                 }
             };
-            if event.kind == AutoRagEventKind::Put
+            let mut read_error = None;
+            let authority = self.zero_egress_worker().has_source();
+            if !authority
+                && event.kind == AutoRagEventKind::Put
                 && event.payload.is_none()
                 && !pending.ids.is_empty()
                 && let Some(reader) = self.reader.load().as_deref()
             {
-                event.payload = reader
-                    .read_object(
-                        &event.bucket,
-                        &event.object_key,
-                        item.dataset_hint,
-                        pending.max_object_bytes,
-                    )
-                    .ok()
-                    .flatten();
+                match reader.read_object(
+                    &event.bucket,
+                    &event.object_key,
+                    item.dataset_hint,
+                    pending.max_object_bytes,
+                ) {
+                    Ok(bytes) => event.payload = bytes,
+                    Err(error) => read_error = Some(error),
+                }
             }
 
             while let Some(policy_id) = pending.ids.front() {
-                if let Some(outcome) = self.process_policy_event_locked(policy_id, event)?
-                    && !outcome.succeeded
+                if let Some(outcome) = self.process_policy_event_locked(
+                    policy_id,
+                    event,
+                    item.dataset_hint,
+                    read_error.as_ref(),
+                )? && !outcome.succeeded
                 {
                     self.failed_events_total.fetch_add(1, Ordering::Relaxed);
                 }
@@ -179,6 +186,8 @@ impl AutoRagRuntime {
         &self,
         policy_id: &str,
         full_evt: &AutoRagObjectEvent,
+        dataset: Option<DatasetId>,
+        read_error: Option<&Error>,
     ) -> Result<Option<AutoRagProcessOutcome>> {
         for _ in 0..MAX_POLICY_REVISION_RETRIES {
             let expected_epoch = *self.policy_gate.read();
@@ -188,14 +197,25 @@ impl AutoRagRuntime {
             if !policy.matches_object(&full_evt.bucket, &full_evt.object_key) {
                 return Ok(None);
             }
+            let failure_worker = self.zero_egress_worker().with_dataset(dataset);
+            if let Some(error) = read_error {
+                return failure_worker
+                    .record_policy_failure(&policy, full_evt, error)
+                    .map(Some);
+            }
+            // Even a delete may reconcile to a new, present object.
+            let kind = if failure_worker.has_source() {
+                AutoRagEventKind::Put
+            } else {
+                full_evt.kind
+            };
             let mut bucket_job = self.bucket_job_for_policy(&policy)?;
             if let Some(job) = bucket_job.as_mut() {
                 if self.enrolled {
                     return Ok(None);
                 }
                 if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, job)? {
-                    return self
-                        .zero_egress_worker()
+                    return failure_worker
                         .record_policy_failure(&policy, full_evt, &err)
                         .map(Some);
                 }
@@ -212,14 +232,14 @@ impl AutoRagRuntime {
             let serving = bucket_job
                 .as_ref()
                 .filter(|job| {
-                    full_evt.kind == AutoRagEventKind::Put
+                    kind == AutoRagEventKind::Put
                         && policy.provider_fingerprint() != job.active_provider_fingerprint
                 })
                 .map(|job| self.serving_policy(&policy, job))
                 .transpose();
             let (policy, worker) = match serving.and_then(|serving| {
                 let selected = serving.as_ref().unwrap_or(&policy);
-                self.worker_for_policy_event(selected, full_evt.kind, expected_epoch)
+                self.worker_for_policy_event(selected, kind, expected_epoch)
                     .map(|worker| (serving, worker))
             }) {
                 Ok((serving, worker)) => (serving.unwrap_or(policy), worker),
@@ -227,11 +247,14 @@ impl AutoRagRuntime {
                     if self.policy_epoch.load(Ordering::Acquire) != expected_epoch {
                         continue;
                     }
-                    return self
-                        .zero_egress_worker()
+                    return failure_worker
                         .record_policy_failure(&policy, full_evt, &err)
                         .map(Some);
                 }
+            };
+            let worker = match dataset {
+                Some(id) => worker.with_dataset(Some(id)),
+                None => worker,
             };
             let dispatch = if let Some(job) = bucket_job {
                 worker
