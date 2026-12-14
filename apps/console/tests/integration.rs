@@ -1891,6 +1891,147 @@ POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
     fx.shutdown().await
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn console_binary_cli_and_shutdown() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Child, Command, Stdio},
+    };
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let pw = "pw-isolation-123";
+    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let dir = h._dir.path();
+    let config = dir.join("console.toml");
+    let bad = dir.join("invalid.toml");
+    std::fs::write(&bad, "function_region = ''")?;
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+bind = "127.0.0.1:0"
+metrics_bind = "127.0.0.1:0"
+public_origin = "{}"
+allow_insecure_loopback = true
+[auth]
+bootstrap_admin_password = "{pw}"
+[bootstrap]
+node_id = "console-test"
+agent_addr = "{}"
+tls_dir = "{}"
+"#,
+            h.origin,
+            h.rpc_server.address(),
+            dir.join("direct-tls").display()
+        ),
+    )?;
+
+    for (path, binary, description) in [
+        (
+            env!("CARGO_BIN_EXE_gamja-console-admin"),
+            "gamja-console-admin",
+            "Admin Console: cluster operations, IAM administration, and 4-layer\nguarded cluster admin gateway",
+        ),
+        (
+            env!("CARGO_BIN_EXE_gamja-console-user"),
+            "gamja-console-user",
+            "User Portal: storage/files/registry browsers, resumable uploads,\nuser tables/volumes/webhooks, and session IAM/STS endpoints",
+        ),
+    ] {
+        let cli = || {
+            let mut cmd = Command::new(path);
+            cmd.env_clear()
+                .env("GAMJA_LOG_FORMAT", "json")
+                .current_dir(dir);
+            cmd
+        };
+        let usage = format!(
+            "Usage:
+  {binary} serve [config.toml]
+  {binary} check-config [config.toml]
+  {binary} probe <http://127.0.0.1:9090/readyz|livez>
+
+Stateless Gamja {description} (:8080 HTTP + :9090 probes/metrics).
+Connects to gamja-controller (:7443) or directly to gamja-agent (:7000).\n"
+        );
+        for args in [&[][..], &["help"], &["--help"], &["-h"]] {
+            let out = cli().args(args).output()?;
+            assert!(out.status.success());
+            assert_eq!(out.stdout, usage.as_bytes());
+            assert!(out.stderr.is_empty());
+        }
+        for action in ["serve", "check-config"] {
+            let out = cli().arg(action).arg(&bad).output()?;
+            assert_eq!(out.status.code(), Some(1));
+            let log: Value = serde_json::from_slice(&out.stderr).unwrap();
+            assert_eq!(log["component"], binary);
+            assert!(
+                log["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("invalid Lambda region")
+            );
+        }
+        let out = cli().arg("check-config").arg(&config).output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout,
+            format!("{binary} configuration is valid.\n").as_bytes()
+        );
+
+        let mut server = Server(
+            cli()
+                .arg("serve")
+                .arg(&config)
+                .stderr(Stdio::piped())
+                .spawn()?,
+        );
+        let mut logs = BufReader::new(server.0.stderr.take().unwrap()).lines();
+        for field in ["http", "metrics"] {
+            let log = logs
+                .by_ref()
+                .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .find(|v| v["component"] == binary && v["fields"][field].is_string())
+                .expect("missing listening address");
+            let addr: SocketAddr = log["fields"][field].as_str().unwrap().parse().unwrap();
+            assert!(addr.ip().is_loopback() && addr.port() != 0);
+            if field == "http" {
+                std::net::TcpStream::connect(addr)?;
+            } else {
+                let probe = cli()
+                    .arg("probe")
+                    .arg(format!("http://{addr}/livez"))
+                    .output()?;
+                assert!(
+                    probe.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&probe.stderr)
+                );
+            }
+        }
+        assert!(
+            Command::new("kill")
+                .arg("-TERM")
+                .arg(server.0.id().to_string())
+                .status()?
+                .success()
+        );
+        assert!(server.0.wait()?.success());
+    }
+    h.shutdown().await
+}
+
 // Fail-closed `404` surface isolation between `gamja-console-user` and `gamja-console-admin`
 // (#717): neither binary serves or delegates the other surface, even for a root-admin session.
 
