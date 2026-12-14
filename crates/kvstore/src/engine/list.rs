@@ -319,7 +319,7 @@ pub(super) fn cmd_lrange(
             None => break,
         }
     }
-    RespValue::Array(out)
+    engine.finish_collection(&pk, &meta, RespValue::Array(out))
 }
 
 /// `LLEN key`

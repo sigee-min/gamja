@@ -331,7 +331,7 @@ pub(super) fn cmd_zrange(
             }
         }
     }
-    RespValue::Array(out)
+    engine.finish_collection(&pk, &meta, RespValue::Array(out))
 }
 
 /// `ZSCORE key member`
@@ -352,11 +352,12 @@ pub fn cmd_zscore(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue
     if meta.kind != KeyType::ZSet {
         return RespValue::error(ERR_WRONGTYPE);
     }
-    match members::score(engine, &pk, meta.version, &args[1]) {
+    let reply = match members::score(engine, &pk, meta.version, &args[1]) {
         Ok(Some(score)) => RespValue::Double(score),
         Ok(None) => RespValue::Null,
         Err(e) => e,
-    }
+    };
+    engine.finish_collection(&pk, &meta, reply)
 }
 
 /// `ZCARD key`

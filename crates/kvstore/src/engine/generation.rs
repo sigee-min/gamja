@@ -16,10 +16,22 @@ use std::collections::{BTreeMap, HashSet};
 
 /// Recognize a complete permanent fence, excluding pre-adoption roots in the same slot.
 pub fn is_generation_watermark(item: &Item) -> bool {
-    item.len() == 3
-        && matches!(item.get(ATTR_PK), Some(AttributeValue::S(_)))
-        && matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK)
-        && matches!(schema::get_u64_attr(item, HIGH), Ok(Some(_)))
+    matches!(watermark(item), Ok(Some(_)))
+}
+
+// Only a complete M row can prove absence. A projection cannot distinguish
+// a permanent mark from one carrying a payload or legacy metadata.
+fn watermark(item: &Item) -> Result<Option<u64>, RespValue> {
+    let Some(high) = schema::get_u64_attr(item, HIGH)? else {
+        return Ok(None);
+    };
+    if item.len() != 3
+        || !matches!(item.get(ATTR_PK), Some(AttributeValue::S(_)))
+        || !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK)
+    {
+        return Err(RespValue::error("ERR corrupt generation watermark"));
+    }
+    Ok(Some(high))
 }
 
 pub(super) struct Publication {
@@ -30,17 +42,7 @@ pub(super) struct Publication {
 
 impl Publication {
     pub fn fresh(&self, kind: KeyType, prev: Option<&KeyMeta>) -> KeyMeta {
-        KeyMeta {
-            kind,
-            version: self.version,
-            rev: KeyMeta::next_rev(prev),
-            incarnation: u128::from(self.version),
-            exp_ms: None,
-            val: None,
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
+        KeyMeta::fresh(kind, self.version, prev)
     }
 
     pub fn extra_actions(&self) -> usize {
@@ -79,21 +81,17 @@ impl Publication {
 #[derive(Default)]
 pub(super) struct GenerationSlots {
     pub root: Option<KeyMeta>,
-    pub mark: Option<Item>,
+    pub mark: Option<u64>,
 }
 
 impl KvEngine {
     /// Only the cutover may interpret M as metadata. Read the whole item even
     /// for projected commands, and never return its contents to the caller.
     /// A concurrent adopter can publish R between the initial miss and M read.
-    /// Returns whether M was present and R must be read again.
-    fn cutover(&self, pk: &str) -> Result<bool, RespValue> {
+    fn cutover(&self, pk: &str, mut item: Item) -> Result<u64, RespValue> {
         for _ in 0..MAX_TX_CONFLICT_RETRIES {
-            let Some(item) = self.get_item(schema::table_key(pk, WATERMARK_SK))? else {
-                return Ok(false);
-            };
-            if is_generation_watermark(&item) {
-                return Ok(true);
+            if let Some(high) = watermark(&item)? {
+                return Ok(high);
             }
             let mut old = schema::parse_meta(item)?;
             let high = self.highest_retained_version(pk)?.max(old.version);
@@ -106,8 +104,12 @@ impl KvEngine {
                 },
             ];
             match self.transact_write_cond(actions) {
-                Ok(()) => return Ok(true),
-                Err(WriteErr::Conflict) => continue,
+                Ok(()) => return Ok(high),
+                Err(WriteErr::Conflict) => {
+                    item = self
+                        .get_item(schema::table_key(pk, WATERMARK_SK))?
+                        .ok_or_else(conflict_err)?;
+                }
                 Err(WriteErr::Fatal(e)) => return Err(e),
             }
         }
@@ -123,16 +125,36 @@ impl KvEngine {
         if let Some(root) = self.read_item(key.clone(), projection.clone())? {
             return Ok(Some(root));
         }
-        if !self.cutover(pk)? {
+        let Some(item) = self.get_item(schema::table_key(pk, WATERMARK_SK))? else {
             return Ok(None);
-        }
+        };
+        self.cutover(pk, item)?;
         self.read_item(key, projection)
+    }
+
+    // Bound transient legacy payloads even when every key needs adoption.
+    fn read_marks(&self, keys: &[TableKey]) -> Result<BTreeMap<String, u64>, RespValue> {
+        let mut marks = BTreeMap::new();
+        for chunk in
+            keys.chunks((crate::resp::MAX_FRAME_BYTES / contracts::table::MAX_ITEM_BYTES).max(1))
+        {
+            for item in self.read_batch(chunk, None)? {
+                let Some(AttributeValue::S(pk)) = item.get(ATTR_PK) else {
+                    return Err(RespValue::error("ERR missing partition key"));
+                };
+                let pk = pk.clone();
+                let high = self.cutover(&pk, item)?;
+                marks.insert(pk, high);
+            }
+        }
+        Ok(marks)
     }
 
     pub(super) fn read_roots(
         &self,
         keys: &[TableKey],
         projection: Option<&str>,
+        absent: &mut BTreeMap<String, Option<u64>>,
     ) -> Result<Vec<Item>, RespValue> {
         let mut rows = self.read_batch(keys, projection)?;
         let seen: HashSet<_> = rows
@@ -151,20 +173,19 @@ impl KvEngine {
                 _ => None,
             })
             .collect();
-        let mut moved = Vec::new();
-        // Probe only the missing keys. Fetch full payloads one at a time
-        // during cutover, then load the published roots in a single batch.
-        let probe = format!("{ATTR_PK},{HIGH}");
-        for row in self.read_batch(&missing, Some(&probe))? {
-            let Some(AttributeValue::S(pk)) = row.get(ATTR_PK) else {
-                return Err(RespValue::error("ERR missing partition key"));
-            };
-            if !row.contains_key(HIGH) && !self.cutover(pk)? {
-                continue;
-            }
-            moved.push(schema::table_key(pk, META_SK));
-        }
+        let marks = self.read_marks(&missing)?;
+        let moved: Vec<_> = marks
+            .keys()
+            .map(|pk| schema::table_key(pk, META_SK))
+            .collect();
+        // Recheck R after observing M, including concurrent adoption.
         rows.extend(self.read_batch(&moved, projection)?);
+        for key in missing {
+            if let KeyScalar::String(pk) = key.pk {
+                let high = marks.get(&pk).copied();
+                absent.insert(pk, high);
+            }
+        }
         Ok(rows)
     }
 
@@ -207,66 +228,39 @@ impl KvEngine {
         self.plan_publication(
             pk,
             prev,
-            self.get_item(schema::table_key(pk, WATERMARK_SK))?,
+            self.get_item(schema::table_key(pk, WATERMARK_SK))?
+                .map(|item| watermark(&item)?.ok_or_else(conflict_err))
+                .transpose()?,
         )
     }
 
-    /// DEL and MSET read both slots in one bounded batch. Retry split
-    /// observations that straddle adoption or a concurrent publication.
+    /// The transaction checks both observations. Replan if they straddle
+    /// adoption or a new generation.
     pub(super) fn generation_slots<'a>(
         &self,
         order: impl Iterator<Item = &'a String>,
     ) -> Result<BTreeMap<String, GenerationSlots>, WriteErr> {
-        let keys: Vec<_> = order
-            .flat_map(|pk| [META_SK, WATERMARK_SK].map(|sk| schema::table_key(pk, sk)))
+        let mut keys: Vec<_> = order
+            .map(|pk| schema::table_key(pk, WATERMARK_SK))
             .collect();
-        let cols = format!(
-            "{ATTR_PK},{ATTR_SK},{HIGH},{}",
-            super::storage::fence_columns()
-        );
         let mut slots = BTreeMap::<String, GenerationSlots>::new();
-        let mut migrated = false;
-        for mut item in self
+        for (pk, high) in self.read_marks(&keys).map_err(WriteErr::Fatal)? {
+            slots.entry(pk).or_default().mark = Some(high);
+        }
+        for key in &mut keys {
+            key.sk = Some(KeyScalar::String(META_SK.into()));
+        }
+        let cols = format!("{ATTR_PK},{}", super::storage::fence_columns());
+        for item in self
             .read_batch(&keys, Some(&cols))
             .map_err(WriteErr::Fatal)?
         {
-            let Some(AttributeValue::S(pk)) = item.remove(ATTR_PK) else {
-                return Err(WriteErr::Fatal(RespValue::error(
-                    "ERR missing partition key",
-                )));
-            };
-            match item.get(ATTR_SK) {
-                Some(AttributeValue::S(sk)) if sk == WATERMARK_SK => {
-                    if item.contains_key(HIGH) {
-                        slots.entry(pk).or_default().mark = Some(item);
-                    } else {
-                        self.cutover(&pk).map_err(WriteErr::Fatal)?;
-                        migrated = true;
-                    }
-                }
-                Some(AttributeValue::S(sk)) if sk == META_SK => {
-                    slots.entry(pk).or_default().root =
-                        Some(schema::parse_meta(item).map_err(WriteErr::Fatal)?);
-                }
-                _ => {
-                    return Err(WriteErr::Fatal(RespValue::error(
-                        "ERR invalid generation slot",
-                    )));
-                }
+            let (pk, root) = super::multi_get::parse_batch_meta(item).map_err(WriteErr::Fatal)?;
+            let slot = slots.entry(pk).or_default();
+            if slot.mark.is_none_or(|high| high < root.version) {
+                return Err(WriteErr::Conflict);
             }
-        }
-        // Replan the entire command against the newly published roots.
-        if migrated {
-            return Err(WriteErr::Conflict);
-        }
-        for slot in slots.values() {
-            if let Some(root) = &slot.root {
-                let item = slot.mark.as_ref().ok_or(WriteErr::Conflict)?;
-                let high = schema::get_u64_attr(item, HIGH).map_err(WriteErr::Fatal)?;
-                if high.is_none_or(|n| n < root.version) {
-                    return Err(WriteErr::Conflict);
-                }
-            }
+            slot.root = Some(root);
         }
         Ok(slots)
     }
@@ -293,13 +287,11 @@ impl KvEngine {
         &self,
         pk: &str,
         prev: Option<&KeyMeta>,
-        observed: Option<Item>,
+        observed: Option<u64>,
     ) -> Result<Publication, RespValue> {
         let root = schema::meta_cas_condition(prev);
         let (highest, condition) = match observed {
-            Some(item) => {
-                let high = schema::get_u64_attr(&item, HIGH)?
-                    .ok_or_else(|| RespValue::error("ERR missing watermark"))?;
+            Some(high) => {
                 if prev.is_some_and(|m| m.version > high) {
                     return Err(RespValue::error("ERR inconsistent generation watermark"));
                 }

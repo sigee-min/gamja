@@ -10,7 +10,7 @@ use contracts::table::{
 };
 use model::ErrorKind;
 
-use super::schema::{self, ATTR_SK, KeyMeta, META_SK};
+use super::schema::{self, ATTR_SK, KeyMeta};
 use super::{KvEngine, QuerySkFilter};
 use crate::resp::RespValue;
 
@@ -53,6 +53,12 @@ impl KvEngine {
             .get_item(&req)
             .map(|r| r.item)
             .map_err(map_table_err)
+    }
+
+    pub(super) fn get_fence(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
+        self.root_item(pk, Some(fence_columns()))?
+            .map(schema::parse_meta)
+            .transpose()
     }
 
     /// Read the collection length and CAS fence without fetching a string payload.
@@ -109,9 +115,24 @@ impl KvEngine {
         Ok(highest)
     }
 
-    pub(super) fn batch_get_fences(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
-        let columns = format!("{},{}", schema::ATTR_PK, fence_columns());
-        self.read_roots(keys, Some(&columns))
+    /// A collection edit and its root revision commit atomically. Only
+    /// release buffered children if that revision still names a live root.
+    pub(super) fn finish_collection(
+        &self,
+        pk: &str,
+        meta: &KeyMeta,
+        reply: RespValue,
+    ) -> RespValue {
+        if matches!(reply, RespValue::SimpleError(_)) {
+            return reply;
+        }
+        match self.get_fence(pk) {
+            Ok(Some(current)) if meta.same_fence(&current) && current.is_live(self.now_ms()) => {
+                reply
+            }
+            Ok(_) => conflict_err(),
+            Err(e) => e,
+        }
     }
 
     pub(super) fn batch_get_field_keys(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
@@ -119,10 +140,6 @@ impl KvEngine {
     }
 
     pub(crate) fn batch_get_chunked(&self, keys: &[TableKey]) -> Result<Vec<Item>, RespValue> {
-        if matches!(keys.first().and_then(|k| k.sk.as_ref()), Some(contracts::table::KeyScalar::String(sk)) if sk == META_SK)
-        {
-            return self.read_roots(keys, None);
-        }
         self.read_batch(keys, None)
     }
 

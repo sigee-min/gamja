@@ -86,7 +86,7 @@ pub fn cmd_set(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
     }
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_raw_meta(&pk) {
+        let raw_meta = match engine.get_fence(&pk) {
             Ok(m) => m,
             Err(e) => return e,
         };
@@ -147,19 +147,29 @@ pub(super) fn cmd_mget(
     }
 
     let now = engine.now_ms();
-    budget.multi_get(
-        engine,
+    let mut view = super::multi_get::RootView::default();
+    let reply = budget.multi_get(
+        |keys| view.collect(engine, keys, Some(now)),
         args,
         |raw| {
             let pk = schema::data_pk(ks, raw)?;
             Ok((pk.clone(), schema::table_key(pk, META_SK)))
         },
-        |item| {
-            let (pk, meta) = super::multi_get::parse_batch_meta(item)?;
-            Ok((meta.is_live(now) && meta.kind == KeyType::String)
-                .then(|| (pk, Bytes::from(meta.val.unwrap_or_default()))))
-        },
-    )
+    );
+    if matches!(reply, RespValue::Array(_)) {
+        let cut = engine.now_ms();
+        if view
+            .roots
+            .values()
+            .any(|meta| meta.is_live(now) != meta.is_live(cut))
+        {
+            return conflict_err();
+        }
+        if let Err(e) = view.validate(engine) {
+            return e;
+        }
+    }
+    reply
 }
 
 /// `MSET key value [key value ...]` (committed atomically via a single `TransactWriteReq`).
@@ -189,6 +199,20 @@ pub fn cmd_mset(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         return RespValue::error(format!(
             "ERR MSET exceeds maximum atomic key count ({MAX_MSET_KEYS})"
         ));
+    }
+
+    // Size the smallest possible root without copying any winner. The
+    // final transaction still checks the actual generation and revision.
+    let mut minimum = schema::KeyMeta::fresh(KeyType::String, 1, None);
+    minimum.val = Some(Vec::new());
+    let root = schema::meta_item(String::new(), &mut minimum);
+    let available = contracts::table::validated_item_bytes(&root, contracts::table::MAX_ITEM_BYTES)
+        .map_or(0, |size| contracts::table::MAX_ITEM_BYTES - size);
+    if dedup
+        .iter()
+        .any(|(pk, (_, value))| pk.len().saturating_add(value.len()) > available)
+    {
+        return RespValue::error("ERR value exceeds storage limit");
     }
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {

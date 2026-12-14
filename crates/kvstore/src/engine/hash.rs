@@ -36,14 +36,15 @@ pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
         Ok(sk) => sk,
         Err(e) => return e,
     };
-    match engine.get_item(schema::table_key(pk, sk)) {
+    let reply = match engine.get_item(schema::table_key(&pk, sk)) {
         Ok(Some(mut item)) => match item.remove(ATTR_VAL) {
             Some(AttributeValue::B(b)) => RespValue::BulkString(Bytes::from(b)),
             _ => RespValue::Null,
         },
         Ok(None) => RespValue::Null,
         Err(e) => e,
-    }
+    };
+    engine.finish_collection(&pk, &meta, reply)
 }
 
 /// `HSET key field value [field value ...]`
@@ -186,22 +187,28 @@ pub(super) fn cmd_hmget(
         return RespValue::error(ERR_WRONGTYPE);
     }
 
-    budget.multi_get(
-        engine,
+    let reply = budget.multi_get(
+        |keys| {
+            Ok(engine
+                .batch_get_chunked(keys)?
+                .into_iter()
+                .filter_map(
+                    |mut item| match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
+                        (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
+                            Some((sk, Bytes::from(val)))
+                        }
+                        _ => None,
+                    },
+                )
+                .collect())
+        },
         fields,
         |field| {
             let sk = schema::hash_sk(meta.version, field)?;
             Ok((sk.clone(), schema::table_key(pk.clone(), sk)))
         },
-        |mut item| {
-            Ok(match (item.remove(ATTR_SK), item.remove(ATTR_VAL)) {
-                (Some(AttributeValue::S(sk)), Some(AttributeValue::B(val))) => {
-                    Some((sk, Bytes::from(val)))
-                }
-                _ => None,
-            })
-        },
-    )
+    );
+    engine.finish_collection(&pk, &meta, reply)
 }
 
 /// `HGETALL key`
@@ -252,7 +259,7 @@ pub(super) fn cmd_hgetall(
             None => break,
         }
     }
-    RespValue::Map(pairs)
+    engine.finish_collection(&pk, &meta, RespValue::Map(pairs))
 }
 
 /// `HDEL key field [field ...]`
