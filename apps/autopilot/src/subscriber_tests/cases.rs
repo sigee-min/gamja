@@ -336,6 +336,18 @@ async fn cursor_save_failure_leaves_in_memory_cursor_uncommitted() {
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(30));
     assert!(!state.was_leader);
 
+    let committed = store.load_engine_state().unwrap();
+    assert!(matches!(
+        committed
+            .as_ref()
+            .unwrap()
+            .1
+            .outbox
+            .as_ref()
+            .unwrap()
+            .outcome,
+        autopilot::engine::outbox::Outcome::Completed
+    ));
     table.fail_cursor_write.store(false, Ordering::Release);
     poll_subscriber_once(
         &mut state,
@@ -344,6 +356,8 @@ async fn cursor_save_failure_leaves_in_memory_cursor_uncommitted() {
         fetch_from_vec(Arc::clone(&outbox)),
     )
     .await;
+    assert_eq!(store.load_engine_state().unwrap(), committed);
+    assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
     assert_eq!(state.last_seq, 31);
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(31));
 }

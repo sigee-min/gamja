@@ -42,6 +42,7 @@ impl AutopilotEngine {
             .unwrap_or_default();
         self.attempt = None;
         self.revision = revision;
+        self.outbox = state.outbox;
         self.coalescer =
             crate::coalescer::IncidentCoalescer::new(self.config().coalesce_window_secs);
         let (restored, status) = AuditLog::from_persisted_with_status(
@@ -789,6 +790,7 @@ mod tests {
             audit_entries: legacy.entries().iter().cloned().collect(),
             audit_checkpoint: AuditCheckpoint::default(),
             approval_window: None,
+            outbox: None,
         };
         let store = Arc::new(StubDurability {
             state: Some(persisted),
@@ -856,6 +858,7 @@ mod tests {
                     audit_entries: Vec::new(),
                     audit_checkpoint: bad_checkpoint,
                     approval_window: None,
+                    outbox: None,
                 }),
                 fail_save: false,
             });

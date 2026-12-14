@@ -48,6 +48,8 @@ const DEFAULT_AUDIT_STREAM: &str = "default";
 pub struct PersistedEngineState {
     #[serde(default)]
     pub approval_window: Option<crate::decision::review::ApprovalWindow>,
+    #[serde(default)]
+    pub outbox: Option<crate::engine::outbox::Event>,
     pub cards: Vec<HumanApprovalCard>,
     pub next_card_seq: u64,
     #[serde(default)]
@@ -102,6 +104,7 @@ pub trait AutopilotDurabilityPort: Send + Sync {
         engine: &crate::AutopilotEngine,
     ) -> std::result::Result<u64, String> {
         let state = PersistedEngineState {
+            outbox: engine.outbox.clone(),
             cards: engine.cards.iter().map(|c| c.as_ref().clone()).collect(),
             next_card_seq: engine.next_card_seq,
             prescriptions: engine.decision.list_prescriptions(),
@@ -110,6 +113,13 @@ pub trait AutopilotDurabilityPort: Send + Sync {
             audit_checkpoint: engine.audit.checkpoint(),
         };
         self.commit(fence, StateWrite::Snapshot(&state))
+    }
+    fn reserve_effect(
+        &self,
+        _fence: &CommitFence,
+        _event: &crate::engine::outbox::Event,
+    ) -> std::result::Result<u64, String> {
+        Err("durable effect reservations unavailable".into())
     }
     fn verify_replica_fence(&self) -> std::result::Result<u64, String>;
 }
@@ -434,6 +444,7 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
             (
                 engine.next_card_seq,
                 engine.audit.checkpoint(),
+                engine.outbox.clone(),
                 Some(engine.circuit_breaker().window.clone()),
             ),
             engine.cards.iter().map(records::Source::Shared),
@@ -444,6 +455,14 @@ impl AutopilotDurabilityPort for PlatformTableAutopilotStore {
                 .map(records::Source::Shared),
             engine.audit.entries().iter(),
         )
+    }
+
+    fn reserve_effect(
+        &self,
+        fence: &CommitFence,
+        event: &crate::engine::outbox::Event,
+    ) -> std::result::Result<u64, String> {
+        self.write_reservation(fence, event)
     }
 
     fn capture(&self, revision: u64) -> std::result::Result<CommitFence, String> {
@@ -1242,6 +1261,201 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             summary: "node degraded".into(),
             details: serde_json::json!({"offline_nodes":1}),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Fault {
+        Reservation,
+        Reply,
+        Terminal,
+        Cursor,
+    }
+
+    struct InspectEffect {
+        store: Arc<PlatformTableAutopilotStore>,
+        table: Arc<MockCasPlatformTable>,
+        calls: AtomicUsize,
+        fault: Fault,
+    }
+
+    impl ClusterBackend for InspectEffect {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a Tier0Tool,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async { Ok(serde_json::json!({})) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            action: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            Box::pin(async move {
+                use crate::engine::outbox::Outcome;
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                let event = self.store.load_engine_state()?.unwrap().1.outbox.unwrap();
+                let Outcome::InFlight(records) = event.outcome else {
+                    panic!()
+                };
+                assert_eq!(records.len(), 1);
+                assert_eq!(records[0].id, "controller/43/0");
+                assert_eq!(&records[0].action, action);
+                match self.fault {
+                    Fault::Reply => return Err("reply lost".into()),
+                    Fault::Terminal => self
+                        .table
+                        .decision_ms
+                        .store(u64::MAX - 9000, Ordering::Release),
+                    _ => {}
+                }
+                Ok(serde_json::json!({}))
+            })
+        }
+        fn verify_tier1<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a crate::ClusterFeatureVector,
+        ) -> BoxFuture<'a, std::result::Result<crate::VerificationCheck, String>> {
+            Box::pin(async {
+                Ok(crate::VerificationCheck {
+                    passed: true,
+                    reason: "verified".into(),
+                })
+            })
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, std::result::Result<serde_json::Value, String>> {
+            panic!()
+        }
+    }
+
+    #[tokio::test]
+    async fn outbox_reservation_survives_every_dispatch_boundary() {
+        use crate::engine::outbox::{Effect, Event, Outcome, ReceiptAuthority};
+        struct Authority(Vec<Effect>);
+        impl ReceiptAuthority for Authority {
+            fn confirmed(&self, actor: &str, _: &Event) -> Option<Vec<Effect>> {
+                (actor == "authorized").then(|| self.0.clone())
+            }
+        }
+        for fault in [
+            Fault::Reservation,
+            Fault::Reply,
+            Fault::Terminal,
+            Fault::Cursor,
+        ] {
+            let table = MockCasPlatformTable::new();
+            let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+            let t = u64::MAX - 10000;
+            a.try_become_leader(t).unwrap();
+            a.commit(&a.capture_cursor(None).unwrap(), StateWrite::Cursor(42))
+                .unwrap();
+            let backend = Arc::new(InspectEffect {
+                store: a.clone(),
+                table: table.clone(),
+                calls: AtomicUsize::new(0),
+                fault,
+            });
+            let mut engine = AutopilotEngine::with_durability(
+                AutopilotConfig::default(),
+                backend.clone(),
+                a.clone(),
+            )
+            .unwrap();
+            let mut alert = incident();
+            alert.details = serde_json::json!({"scrub_lag_pct":90});
+            alert.event_type = "io.gamja.scrub".into();
+            table
+                .lose_ack
+                .store(fault == Fault::Reservation, Ordering::Release);
+            let result = engine.prepare_event(alert.clone(), Some((42, 43))).await;
+            assert_eq!(result.is_ok(), fault == Fault::Cursor, "{fault:?}");
+            if fault == Fault::Cursor {
+                table.decision_ms.store(t + 1000, Ordering::Release);
+                assert!(
+                    a.commit(&a.capture_cursor(Some(42)).unwrap(), StateWrite::Cursor(43))
+                        .is_err()
+                );
+            }
+            let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
+            b.try_become_leader(t + 1000).unwrap();
+            let mut successor = AutopilotEngine::with_durability(
+                AutopilotConfig::default(),
+                backend.clone(),
+                b.clone(),
+            )
+            .unwrap();
+            assert_eq!(b.load_outbox_cursor().unwrap(), Some(42));
+            assert!(successor.skip_outbox(42, 44, "filtered").is_err());
+            if fault != Fault::Cursor {
+                assert!(
+                    successor
+                        .prepare_event(alert, Some((42, 43)))
+                        .await
+                        .is_err()
+                );
+                let Outcome::InFlight(receipts) = successor.outbox_event().unwrap().outcome.clone()
+                else {
+                    panic!()
+                };
+                let proof = Authority(receipts);
+                assert!(successor.reconcile_outbox("unknown", &proof).is_err());
+                assert!(
+                    successor
+                        .reconcile_outbox("authorized", &Authority(vec![]))
+                        .is_err()
+                );
+                assert!(successor.outbox_replay(42, 43).is_err());
+                successor.reconcile_outbox("authorized", &proof).unwrap();
+                assert_eq!(successor.audit_log().last().unwrap().status, "reconciled");
+            }
+            assert!(durable_engine(&b).outbox_replay(42, 43).unwrap());
+            assert_eq!(
+                backend.calls.load(Ordering::Acquire),
+                usize::from(fault != Fault::Reservation)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_event_and_rejection_writes_do_not_suppress_redelivery() {
+        let table = MockCasPlatformTable::new();
+        let t = u64::MAX - 10000;
+        let mut last = String::new();
+        for (i, holder) in ["a", "b", "c"].iter().enumerate() {
+            let store = Arc::new(replica(&table, holder, Tier2ApprovalMode::ManualOnly));
+            let at = t + i as u64 * 1000;
+            store.try_become_leader(at).unwrap();
+            let mut engine = durable_engine(&store);
+            match i {
+                0 => {
+                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    assert!(
+                        engine
+                            .prepare_event(incident(), Some((1, 2)))
+                            .await
+                            .is_err()
+                    );
+                    assert!(store.load_engine_state().unwrap().is_none());
+                }
+                1 => {
+                    engine
+                        .prepare_event(incident(), Some((1, 2)))
+                        .await
+                        .unwrap();
+                    last = engine.pending_cards()[0].card_id.clone();
+                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    assert!(engine.reject_card(&last, "op", "no", 1).is_err());
+                }
+                _ => {
+                    assert!(engine.outbox_replay(1, 2).unwrap());
+                    assert_eq!(engine.pending_cards()[0].card_id, last);
+                }
+            }
         }
     }
 

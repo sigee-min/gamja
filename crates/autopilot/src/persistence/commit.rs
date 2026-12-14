@@ -91,6 +91,7 @@ impl PlatformTableAutopilotStore {
                     (
                         state.next_card_seq,
                         state.audit_checkpoint,
+                        state.outbox.clone(),
                         state.approval_window.clone(),
                     ),
                     state.cards.iter().map(records::Source::Owned),

@@ -70,7 +70,8 @@ struct Checkpoint {
     version: u8,
     #[serde(default)]
     approval_window: Option<crate::decision::review::ApprovalWindow>,
-
+    #[serde(default)]
+    outbox: Option<crate::engine::outbox::Event>,
     generation: u64,
     next_card_seq: u64,
     audit_checkpoint: AuditCheckpoint,
@@ -208,7 +209,7 @@ impl PlatformTableAutopilotStore {
         let cp = Self::read_checkpoint(row, revision)?;
         let state = PersistedEngineState {
             approval_window: cp.approval_window,
-
+            outbox: cp.outbox,
             next_card_seq: cp.next_card_seq,
             audit_checkpoint: cp.audit_checkpoint,
             cards: cp
@@ -233,12 +234,66 @@ impl PlatformTableAutopilotStore {
         Ok(state)
     }
 
+    pub(super) fn write_reservation(
+        &self,
+        fence: &CommitFence,
+        event: &crate::engine::outbox::Event,
+    ) -> Save<u64> {
+        if fence.holder_id != self.holder_id || self.usable_epoch() != Some(fence.epoch.get()) {
+            return Err("stale effect owner".into());
+        }
+        let row = self.read_state(ENGINE_STATE_KEY)?;
+        if row.as_ref().map(Self::revision).transpose()?.unwrap_or(0) != fence.revision {
+            return Err("stale effect reservation".into());
+        }
+        let mut cp = match row {
+            Some(row) if row.contains_key("digest") => Self::read_checkpoint(&row, fence.revision)?,
+            Some(row) => {
+                let mut legacy: PersistedEngineState = decode(payload(&row)?)?;
+                legacy.outbox = Some(event.clone());
+                return self.commit(fence, StateWrite::Snapshot(&legacy));
+            }
+            None => Checkpoint {
+                version: 1,
+                approval_window: Some(Default::default()),
+                next_card_seq: 1,
+                ..Default::default()
+            },
+        };
+        cp.outbox = Some(event.clone());
+        cp.generation = fence.revision.checked_add(1).ok_or("revision exhausted")?;
+        let bytes = encode(&cp)?;
+        let item = BTreeMap::from([
+            (
+                STATE_PK_ATTR.into(),
+                AttributeValue::S(ENGINE_STATE_KEY.into()),
+            ),
+            (
+                "revision".into(),
+                AttributeValue::N(cp.generation.to_string()),
+            ),
+            (
+                "fence_epoch".into(),
+                AttributeValue::N(fence.epoch.to_string()),
+            ),
+            (
+                "digest".into(),
+                AttributeValue::S(blake3::hash(&bytes).to_hex().to_string()),
+            ),
+            ("payload".into(), AttributeValue::B(bytes)),
+        ]);
+        self.fenced_put(fence, item, cas(fence.revision))
+            .map_err(|e| e.to_string())?;
+        Ok(cp.generation)
+    }
+
     pub(super) fn publish_records<'a>(
         &self,
         fence: &CommitFence,
-        (next_card_seq, audit_checkpoint, approval_window): (
+        (next_card_seq, audit_checkpoint, outbox, approval_window): (
             u64,
             AuditCheckpoint,
+            Option<crate::engine::outbox::Event>,
             Option<crate::decision::review::ApprovalWindow>,
         ),
         cards: impl Iterator<Item = Source<'a, HumanApprovalCard>>,
@@ -293,6 +348,7 @@ impl PlatformTableAutopilotStore {
             version: 1,
             generation,
             approval_window,
+            outbox,
             next_card_seq,
             audit_checkpoint,
             audit_head: audit.clone().next_back().map(|a| a.entry_hash.clone()),

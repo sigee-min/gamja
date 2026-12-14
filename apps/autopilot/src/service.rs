@@ -182,6 +182,14 @@ impl AutopilotService {
     }
 
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {
+        self.ingest_position(alert, None).await
+    }
+
+    pub(crate) async fn ingest_position(
+        &self,
+        alert: AlertEvent,
+        position: Option<(u64, u64)>,
+    ) -> Result<serde_json::Value> {
         self.require_leader().await?;
         validate_alert_record(&alert).map_err(|msg| Error::InvalidArgument(msg.into()))?;
 
@@ -196,7 +204,8 @@ impl AutopilotService {
                     engine
                         .maintenance_guard_mut()
                         .replace_controller(maintenance);
-                    tokio::runtime::Handle::current().block_on(engine.prepare_ticket(alert))
+                    tokio::runtime::Handle::current()
+                        .block_on(engine.prepare_event(alert, position))
                 })
                 .await?;
             match prepared {
@@ -220,6 +229,26 @@ impl AutopilotService {
             })
             .await?;
         Ok(self.finish_ticket_response(&engine, outcome))
+    }
+
+    pub(crate) async fn replayed(&self, previous: u64, seq: u64) -> Result<bool> {
+        let (_, done) = self
+            .engine_phase(move |engine| engine.outbox_replay(previous, seq))
+            .await?;
+        Ok(done)
+    }
+
+    pub(crate) async fn record_skip(
+        &self,
+        previous: u64,
+        seq: u64,
+        reason: &'static str,
+    ) -> Result<()> {
+        let (engine, ()) = self
+            .engine_phase(move |engine| engine.skip_outbox(previous, seq, reason))
+            .await?;
+        self.sync_after_card_decision(&engine);
+        Ok(())
     }
 
     fn finish_ticket_response(

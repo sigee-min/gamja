@@ -41,6 +41,15 @@ impl AutopilotReadSnapshot {
         let circuit_breaker = engine.circuit_breaker().clone();
 
         let status = AutopilotStatusReply {
+            outbox_block: engine.outbox_event().and_then(|event| {
+                let autopilot::engine::outbox::Outcome::InFlight(effects) = &event.outcome else {
+                    return None;
+                };
+                Some(crate::dto::OutboxBlock {
+                    reason: "outcome_unknown: authoritative receipts required",
+                    effect_ids: effects.iter().map(|effect| effect.id.clone()).collect(),
+                })
+            }),
             configured: true,
             enabled: true,
             native_decision_enabled: true,

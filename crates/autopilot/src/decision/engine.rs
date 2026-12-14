@@ -114,6 +114,13 @@ impl DecisionEngine {
         &mut self,
         ctx: CoalescedDecisionContext<'_>,
     ) -> Result<CoalescedDecisionOutcome, String> {
+        self.process_event(ctx, None).await
+    }
+    pub(crate) async fn process_event(
+        &mut self,
+        ctx: CoalescedDecisionContext<'_>,
+        dispatch: Option<&mut crate::engine::outbox::Dispatch>,
+    ) -> Result<CoalescedDecisionOutcome, String> {
         // Fail before ingest so a rejected root cannot suppress a retry.
         self.history.next_sequence()?;
         let now_ms = ctx.alert.timestamp_ms;
@@ -173,6 +180,7 @@ impl DecisionEngine {
                     next_card_seq: ctx.next_card_seq,
                 },
                 None,
+                dispatch,
             )
             .await?;
         Ok(CoalescedDecisionOutcome::Evaluated {
@@ -188,13 +196,14 @@ impl DecisionEngine {
         ctx: EvaluateAlertContext<'_>,
     ) -> Result<DecisionEvalResult, String> {
         let marker = ctx.maintenance.active_for_alert(ctx.alert);
-        self.evaluate_resolved(ctx, marker).await
+        self.evaluate_resolved(ctx, marker, None).await
     }
 
     async fn evaluate_resolved(
         &mut self,
         ctx: EvaluateAlertContext<'_>,
         marker: Option<&crate::MaintenanceMarker>,
+        dispatch: Option<&mut crate::engine::outbox::Dispatch>,
     ) -> Result<DecisionEvalResult, String> {
         let prescription_id = self.history.allocate_id()?;
         let EvaluateAlertContext {
@@ -244,6 +253,7 @@ impl DecisionEngine {
 
         let outcome = evaluate_matched_rule(
             RuleEvalContext {
+                dispatch,
                 rule,
                 alert,
                 incident_id,

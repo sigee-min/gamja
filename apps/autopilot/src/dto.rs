@@ -286,7 +286,15 @@ pub struct SetModeReply {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct OutboxBlock {
+    pub reason: &'static str,
+    pub effect_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AutopilotStatusReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outbox_block: Option<OutboxBlock>,
     pub configured: bool,
     pub enabled: bool,
     pub native_decision_enabled: bool,
