@@ -837,6 +837,55 @@ GET /console/api/user/tables | 403
 }
 
 #[tokio::test]
+async fn console_replays_max_length_hook_dlq_ids_on_both_routes() -> Result<()> {
+    use contracts::{events::MAX_HOOK_DLQ_ENTRY_ID_BYTES, validation::MAX_IDENTIFIER_BYTES};
+
+    let fx = TenantClusterFixture::start().await?;
+    let seed = |entry_id: &str| {
+        let mut dlq = fx.h.dlq.lock().unwrap();
+        let entry = dlq.iter_mut().find(|e| e.entry_id == entry_id).unwrap();
+        // Keep the tenant prefix on user hooks and exercise both decimal widths.
+        entry
+            .hook_id
+            .push_str(&"h".repeat(MAX_IDENTIFIER_BYTES - entry.hook_id.len()));
+        entry.entry_id = format!("outbox-{}-{}-{}", u64::MAX, u64::MAX, entry.hook_id);
+        assert_eq!(entry.entry_id.len(), MAX_HOOK_DLQ_ENTRY_ID_BYTES);
+        entry.entry_id.clone()
+    };
+    let admin_id = seed("dlq-admin");
+    let user_id = seed("dlq-a");
+    fx.b.run_cases(&format!(
+        "POST /console/api/user/webhooks/dlq/{user_id}/replay | 403 | {{}}"
+    ))
+    .await;
+    for (session, base, id) in [
+        (&fx.adm, "/console/api/hooks", admin_id),
+        (&fx.a, "/console/api/user/webhooks", user_id),
+    ] {
+        let list = session.get(&format!("{base}/dlq")).await;
+        assert_eq!(list.status.as_u16(), 200);
+        assert!(
+            j(list.text().unwrap())["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["entry_id"] == id)
+        );
+        session
+            .run_cases(&format!(
+                r#"
+POST {base}/dlq/{id}x/replay | 400 | {{}}
+POST {base}/dlq/bad!id/replay | 400 | {{}}
+POST {base}/{id}/delete | 400 | {{}}
+POST {base}/dlq/{id}/replay | 200 | {{}} | {{"status":"delivered","delivery_id":"deliv-{id}"}}
+"#,
+            ))
+            .await;
+    }
+    fx.shutdown().await
+}
+
+#[tokio::test]
 async fn console_user_space_anon_csrf_origin_and_webhook_dlq_isolation() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
     check_anon(

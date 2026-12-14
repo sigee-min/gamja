@@ -58,7 +58,7 @@ impl AdminRouterState {
                     .strip_prefix("/console/api/hooks/dlq/")
                     .and_then(|s| s.strip_suffix("/replay"))
                     .unwrap_or("");
-                validate_segment_id(id)?;
+                contracts::events::validate_hook_dlq_entry_id(id)?;
                 to_val(self.ops.hooks().replay_hook_dlq(id).await?)
             }
             _ => Err(Error::NotFound),
