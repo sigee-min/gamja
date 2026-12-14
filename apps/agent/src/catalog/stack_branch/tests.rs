@@ -744,6 +744,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         .unwrap();
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].name, "snap-2");
+    assert!(page2.next_cursor.is_none());
 
     // Verify AgentBranchRpc::handle_stack_branch delegates cleanly.
     let rpc = AgentBranchRpc::new(
@@ -2532,6 +2533,12 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
             },
         )
     };
+    for bad in ["", "??", "00000000000000000000000000", &"x".repeat(4096)] {
+        assert!(matches!(
+            list(&east, "snap-", Some(bad.into())),
+            Err(StackBranchError::InvalidArgument(_))
+        ));
+    }
     let leading = list(&east, "snap-", None).unwrap();
     assert!(leading.items.is_empty());
     assert!(leading.next_cursor.is_some());
