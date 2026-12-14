@@ -6,6 +6,7 @@ pub mod hash;
 pub mod key_scan;
 pub mod list;
 mod multi_get;
+mod removal;
 pub mod schema;
 pub mod set;
 pub(crate) mod storage;
