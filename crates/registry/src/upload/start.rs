@@ -9,8 +9,7 @@ pub(crate) fn get(
     if !wire::valid_id(id) {
         return Err(Error::unknown());
     }
-    let (value, rev) =
-        storage::load_upload_kv::<Upload>(state, &key(id))?.ok_or_else(Error::unknown)?;
+    let (value, rev) = state.tables.lookup_upload(id)?;
     if value.binding.repo != repo
         || value.owner != owner
         || value.binding.id != id

@@ -109,6 +109,22 @@ pub(super) fn load_row<T: DeserializeOwned>(
     tables: &super::RegistryTables,
     key: &str,
 ) -> Result<Option<(T, ChunkId)>> {
+    read_item(tables, key)?
+        .as_ref()
+        .map(extract_val::<T>)
+        .transpose()
+}
+
+impl super::RegistryTables {
+    /// A client cannot use an undecodable session (including an unknown phase).
+    /// Keep table failures visible and leave recovery reads strict.
+    pub(crate) fn lookup_upload(&self, id: &str) -> Result<(Upload, ChunkId)> {
+        let item = read_item(self, &upload::key(id))?.ok_or_else(Error::unknown)?;
+        extract_val(&item).map_err(|_| Error::unknown())
+    }
+}
+
+fn read_item(tables: &super::RegistryTables, key: &str) -> Result<Option<Item>> {
     let tid = tables.uploads().map_err(map_table_err)?;
     let req = GetItemReq {
         table_id: tid,
@@ -119,7 +135,7 @@ pub(super) fn load_row<T: DeserializeOwned>(
     };
     let resp = super::retry_table_contention(|| tables.client.tables().get_item(&req))
         .map_err(map_table_err)?;
-    resp.item.as_ref().map(extract_val::<T>).transpose()
+    Ok(resp.item)
 }
 
 fn upload_guard(state: &State, key: &str, upload: &Upload) -> Result<TransactWriteAction> {
