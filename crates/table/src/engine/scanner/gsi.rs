@@ -5,10 +5,9 @@ use super::{PageCollector, PreparedQuery, ResolvedIndex, gsi_sk_bounds, lsi_sk_b
 use crate::{
     engine::{
         TableEngine,
-        cdc_gate::has_async_gsi,
         pipeline::decode_and_project_row,
         projection::{
-            GsiCandidate, LocalGsiResolver, check_split_range, current_gsi_projection,
+            GsiCandidate, GsiOwner, check_split_range, current_gsi_projection,
             load_split_state_snapshot, resolve_lsi_item_from_snap, validate_key_against_schema,
         },
         store_io::scan_snapshot_range,
@@ -125,13 +124,7 @@ pub(super) fn execute_gsi_query(
 
     let schema = &prepared.schema;
     let now_secs = (engine.now_ms)() / 1000;
-    // Synchronous platform indexes are always written alongside the base row.
-    let resolver = if has_async_gsi(schema) {
-        engine.gsi_resolver.as_ref()
-    } else {
-        &LocalGsiResolver
-    };
-    let route = resolver.begin(schema.id, &gsi.name, &prepared.parsed.pk)?;
+    let route = engine.gsi_route(schema, GsiOwner::Index(&gsi.name, &prepared.parsed.pk))?;
     let split = load_split_state_snapshot(snap, schema.id)?;
     let local = |key: &TableKey| {
         check_split_range(&split, schema.id, &key.pk)?;

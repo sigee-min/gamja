@@ -3,6 +3,7 @@
 use crate::{
     engine::{
         codec::{encode_lsi_value, encode_row_for_write_tx},
+        projection::{project_gsi_entries, validate_gsi_key_types},
         write_tx::TableWriteTx,
     },
     keys,
@@ -30,15 +31,24 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
     Ok(bid)
 }
 
+pub(crate) struct BranchTransition<'a> {
+    pub branch_id: &'a BranchId,
+    pub frame_format: BranchFrameFormat,
+}
+
 pub(crate) fn apply_branch_transition(
     tx: &mut TableWriteTx,
-    branch_id: &BranchId,
+    transition: BranchTransition<'_>,
     schema: &TableSchema,
     key: &TableKey,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
-    frame_format: BranchFrameFormat,
 ) -> Result<()> {
+    let BranchTransition {
+        branch_id,
+        frame_format,
+    } = transition;
+    validate_gsi_key_types(schema, new_item)?;
     let encoded = if let Some(item) = new_item {
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
@@ -92,6 +102,10 @@ pub(crate) fn apply_branch_transition(
             }
         }
     }
+
+    project_gsi_entries(schema, key, old_item, new_item, |key, value| {
+        write.stage(key, value.as_deref())
+    })?;
 
     for (key, value) in write.finish()? {
         tx.put_branch_kv(&key, &value)?;

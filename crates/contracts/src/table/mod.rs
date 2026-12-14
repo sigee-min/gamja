@@ -50,9 +50,10 @@ pub fn is_stored_row(key: &[u8]) -> bool {
 mod tests;
 
 pub use branch_rpc::{
-    BranchRpcError, BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp,
-    PATH_BRANCH_TABLE_CALL, decode_branch_table_rpc_req, decode_branch_table_rpc_resp,
-    encode_branch_table_rpc_req, encode_branch_table_rpc_resp,
+    BranchGsiData, BranchGsiOp, BranchGsiPin, BranchGsiReply, BranchGsiRequest, BranchRpcError,
+    BranchTableRpcReq, BranchTableRpcReqRef, BranchTableRpcResp, PATH_BRANCH_TABLE_CALL,
+    decode_branch_table_rpc_req, decode_branch_table_rpc_resp, encode_branch_table_rpc_req,
+    encode_branch_table_rpc_resp,
 };
 pub use codec::{
     MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES, TABLE_WIRE_MAGIC, TableRpcRequest,

@@ -115,7 +115,11 @@ fn query_gsi(
     attr: &str,
     val: &str,
 ) -> Result<Vec<BTreeMap<String, AttributeValue>>> {
-    let resp = engine.query(&QueryReq {
+    Ok(engine.query(&gsi_request(tid, idx, attr, val))?.items)
+}
+
+fn gsi_request(tid: TableId, idx: &str, attr: &str, val: &str) -> QueryReq {
+    QueryReq {
         table_id: tid,
         index_name: Some(idx.into()),
         key_condition: KeyCondition {
@@ -130,8 +134,7 @@ fn query_gsi(
         scan_index_forward: true,
         limit: 32,
         exclusive_start_key: None,
-    })?;
-    Ok(resp.items)
+    }
 }
 
 fn count_raw_gsi_keys(store: &volume::Store, tid: TableId, idx_name: &str) -> Result<usize> {
@@ -547,4 +550,572 @@ fn secondary_cursor_ties_survive_filtering_on_main_and_branch() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn assert_branch_include(
+    store: &volume::Store,
+    tid: TableId,
+    id: &contracts::branch::BranchId,
+    included: &contracts::table::Item,
+) -> Result<()> {
+    use branch::keys::{OverlayEntry, decode_overlay_value};
+    // Verify the persisted INCLUDE image independently of query resolution.
+    let base = tkey("u", Some(1));
+    let index = keys::gsi_key(
+        tid,
+        keys::deterministic_index_id("gsi_inc"),
+        &contracts::table::KeyScalar::String("same".into()),
+        None,
+        &base,
+    )?;
+    let overlay = branch::keys::branch_overlay_key(id, &index)?;
+
+    let raw = store.snapshot()?.get(&overlay)?.unwrap();
+    let OverlayEntry::Live(value) = decode_overlay_value(&raw)? else {
+        panic!("missing INCLUDE entry")
+    };
+    assert_eq!(
+        crate::engine::codec::decode_lsi_value(value)?.as_ref(),
+        Some(included)
+    );
+
+    Ok(())
+}
+
+fn assert_deleted_overlay(store: &volume::Store, id: &contracts::branch::BranchId) -> Result<()> {
+    use branch::keys::{OverlayEntry, branch_overlay_prefix, decode_overlay_value};
+    let prefix = branch_overlay_prefix(id);
+
+    let mut count = 0;
+    store_io::scan_snapshot_prefix(&store.snapshot()?, &prefix, None, true, |_, raw| {
+        assert_eq!(decode_overlay_value(raw)?, OverlayEntry::Tombstone);
+        count += 1;
+        Ok(true)
+    })?;
+    // Two rows, three ALL memberships and two INCLUDE memberships.
+    assert_eq!(count, 7);
+
+    Ok(())
+}
+
+#[test]
+fn branch_gsi_move_insert_and_delete_survive_promotion() -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, branch_ctx, create_branch_meta, slab_live_extent_count,
+    };
+    use contracts::{
+        branch::BranchId,
+        table::{DeleteItemReq, GetItemReq, PutItemReq},
+    };
+
+    const ROOT: &str = "BRANCH_GSI_RECOVERY_ROOT";
+    const TAG: &str = "branch-gsi";
+    let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
+    let mut cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
+    assert!(cluster.shard_count() >= 4);
+    let tid = TableId(77);
+    let mut schema = gsi_schema(tid);
+    schema.incarnation = 1;
+    let ctx = branch_ctx(TAG, None);
+    let original = gsi_item("u", 1, "A", 10, "same", "original");
+    let moved = gsi_item("u", 1, "B", 10, "same", "moved");
+    let inserted = gsi_item("u", 2, "B", 20, "new", "inserted");
+    for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+        let stores = [
+            &cluster.primary_stores[shard],
+            &cluster.follower_stores[shard],
+        ];
+        let query = |idx, attr, value| {
+            engine
+                .query_branch(&gsi_request(tid, idx, attr, value), Some(&ctx))
+                .map(|r| r.items)
+        };
+        let get = |sk| {
+            engine
+                .get_item_branch(
+                    &GetItemReq {
+                        table_id: tid,
+                        key: tkey("u", Some(sk)),
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                    },
+                    Some(&ctx),
+                )
+                .map(|r| r.item)
+        };
+        if root.is_none() {
+            engine.create_table(&schema)?;
+            put(engine, tid, original.clone())?;
+            let applier = GsiApplier::new(engine);
+            assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 1);
+            assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
+            for store in stores {
+                create_branch_meta(store, TAG, None, "gsi-batch-tbl", None, 1000);
+            }
+            assert_eq!(
+                query("gsi_all", "tag", "A")?,
+                std::slice::from_ref(&original)
+            );
+            let request = UpdateItemReq {
+                table_id: tid,
+                key: tkey("u", Some(1)),
+                condition: None,
+                return_values: ReturnValues::None,
+                update: UpdateExpr {
+                    expression: "SET tag = :t, title = :v".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([
+                        (":t".into(), moved["tag"].clone()),
+                        (":v".into(), moved["title"].clone()),
+                    ]),
+                },
+            };
+            assert_eq!(get(1)?.as_ref(), Some(&original));
+            engine.update_item_branch(&request, Some(&ctx))?;
+            engine.put_item_branch(
+                &PutItemReq {
+                    table_id: tid,
+                    item: inserted.clone(),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
+                Some(&ctx),
+            )?;
+        }
+        assert_eq!(get(1)?.as_ref(), Some(&moved));
+        assert_eq!(get(2)?.as_ref(), Some(&inserted));
+        assert!(query("gsi_all", "tag", "A")?.is_empty());
+        assert_eq!(
+            query("gsi_all", "tag", "B")?,
+            [get(1)?.unwrap(), get(2)?.unwrap()]
+        );
+        let included = query("gsi_inc", "cat", "same")?;
+        assert_eq!(included.len(), 1);
+        assert_eq!(included[0]["title"], moved["title"]);
+        assert!(!included[0].contains_key("tag"));
+        let id = BranchId::parse(TAG)?;
+        for store in stores {
+            assert_branch_include(store, tid, &id, &included[0])?;
+        }
+        if root.is_some() {
+            for sk in [1, 2] {
+                engine.delete_item_branch(
+                    &DeleteItemReq {
+                        table_id: tid,
+                        key: tkey("u", Some(sk)),
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    },
+                    Some(&ctx),
+                )?;
+                assert!(get(sk)?.is_none());
+            }
+            assert!(query("gsi_all", "tag", "B")?.is_empty());
+            assert!(query("gsi_all", "tag", "A")?.is_empty());
+            assert_eq!(
+                query_gsi(engine, tid, "gsi_all", "tag", "A")?,
+                std::slice::from_ref(&original)
+            );
+            assert!(query_gsi(engine, tid, "gsi_all", "tag", "B")?.is_empty());
+            for store in stores {
+                assert_deleted_overlay(store, &id)?;
+            }
+        }
+    }
+    if let Some(root) = root {
+        assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
+        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+        return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
+    }
+    let dir = cluster._owned_dir.take().unwrap();
+    drop(cluster);
+    let module = module_path!().split_once("::").unwrap().1;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .arg("--exact")
+        .arg(format!(
+            "{module}::branch_gsi_move_insert_and_delete_survive_promotion"
+        ))
+        .env(ROOT, dir.path())
+        .status()?;
+    assert!(status.success() && dir.path().join("verified").is_file());
+    Ok(())
+}
+
+mod distributed_branch {
+    use super::*;
+    use crate::engine::projection::{GsiCandidate, GsiOwner, GsiPage, GsiResolver};
+    use crate::test_support::{K4TableCluster, branch_ctx, create_branch_meta};
+    use contracts::table::{
+        BranchGsiData, BranchGsiOp, BranchGsiReply, BranchGsiRequest, BranchTableRpcReq,
+        BranchTableRpcReqRef, BranchTableRpcResp, GetItemReq, Item, KeyScalar,
+        PartitionDirectorySnapshot, PartitionRange, PutItemReq, ReplicaGroupId, TableKey,
+        TableSchema, decode_branch_table_rpc_req, decode_branch_table_rpc_resp,
+        encode_branch_table_rpc_req, encode_branch_table_rpc_resp,
+    };
+    use model::Error;
+    const TAG: &str = "distributed-branch-gsi";
+    const TID: TableId = TableId(81);
+    const PK: [&str; 4] = ["a", "b", "c", "d"];
+
+    #[derive(Clone, Copy)]
+    enum Fault {
+        None,
+        Unavailable,
+        Incomplete,
+        ShortDelta,
+        Changed,
+        WrongFork,
+    }
+    #[derive(Clone)]
+    struct Routes {
+        engines: Arc<Vec<TableEngine>>,
+        dir: PartitionDirectorySnapshot,
+        local: usize,
+        fault: Fault,
+    }
+    impl Routes {
+        fn engine(&self, local: usize) -> TableEngine {
+            self.engines[local]
+                .clone()
+                .with_gsi_resolver(Arc::new(Self {
+                    local,
+                    ..self.clone()
+                }))
+        }
+        fn index(&self, tag: &str) -> Result<usize> {
+            let owner =
+                GsiOwner::Index("gsi_all", &KeyScalar::String(tag.into())).locate(&self.dir)?;
+            Ok(owner.id.0 as usize - 1)
+        }
+        fn new(cluster: &K4TableCluster) -> Result<Self> {
+            assert_eq!(cluster.shard_count(), 4);
+            let mut partitions = Vec::new();
+            let mut start = Vec::new();
+            for i in 0..4 {
+                let end = PK
+                    .get(i + 1)
+                    .map(|pk| tkey(pk, None).encode_partition_key())
+                    .transpose()?;
+                partitions.push(PartitionRange {
+                    id: PartitionId(i as u64 + 1),
+                    table_id: TID,
+                    start_key: start,
+                    end_key: end.clone(),
+                    group_id: ReplicaGroupId([i as u8 + 1; 16]),
+                    epoch: 1,
+                });
+                start = end.unwrap_or_default();
+            }
+            Ok(Self {
+                engines: Arc::new(cluster.primary_engines.clone()),
+                dir: PartitionDirectorySnapshot {
+                    table_id: TID,
+                    epoch: 1,
+                    partitions,
+                },
+                local: 0,
+                fault: Fault::None,
+            })
+        }
+    }
+    impl GsiResolver for Routes {
+        fn begin(&self, table: TableId, owner: GsiOwner<'_>) -> Result<Box<dyn GsiPage + '_>> {
+            assert_eq!(table, TID);
+            assert_eq!(owner.locate(&self.dir)?.id.0 as usize, self.local + 1);
+            Ok(Box::new(self.clone()))
+        }
+    }
+    impl GsiPage for Routes {
+        fn branch_directory(
+            &self,
+            _: &TableEngine,
+            _: TableId,
+        ) -> Result<PartitionDirectorySnapshot> {
+            Ok(self.dir.clone())
+        }
+        fn branch_call(
+            &self,
+            req: &BranchGsiRequest,
+            local: &dyn Fn() -> Result<BranchGsiReply>,
+        ) -> Result<BranchGsiReply> {
+            let dest = req.group.0[0] as usize - 1;
+            if dest == self.local {
+                return local();
+            }
+            let wire = encode_branch_table_rpc_req(BranchTableRpcReqRef::Gsi(req))?;
+            let BranchTableRpcReq::Gsi(decoded) = decode_branch_table_rpc_req(&wire)? else {
+                unreachable!()
+            };
+            assert_eq!(decoded.as_ref(), req);
+            let mut reply = self.engine(dest).branch_gsi_owner(&decoded)?;
+            match (self.fault, &req.op, &mut reply.data) {
+                (Fault::Unavailable, BranchGsiOp::Delta { .. }, _) => {
+                    return Err(Error::resource_exhausted("owner offline"));
+                }
+                (Fault::ShortDelta, _, BranchGsiData::Delta { entries, exhausted }) => {
+                    entries.clear();
+                    *exhausted = false;
+                }
+                (Fault::Incomplete, _, BranchGsiData::Rows(rows)) => {
+                    rows.pop();
+                }
+                (Fault::Changed, BranchGsiOp::Delta { .. }, _) => reply.pin.overlay += 1,
+                (Fault::WrongFork, _, _) => reply.pin.fork_ms += 1,
+                _ => {}
+            }
+            let wire = encode_branch_table_rpc_resp(&BranchTableRpcResp::Gsi(reply))?;
+            let BranchTableRpcResp::Gsi(reply) = decode_branch_table_rpc_resp(&wire)? else {
+                unreachable!()
+            };
+            Ok(reply)
+        }
+        fn resolve(
+            &self,
+            _: &TableSchema,
+            _: &[GsiCandidate],
+            _: &dyn Fn(&TableKey) -> Result<Option<Item>>,
+        ) -> Result<Vec<Option<Item>>> {
+            panic!("unexpected main read")
+        }
+        fn revalidate(&self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn original(i: usize) -> Item {
+        let mut item = gsi_item(PK[i], 1, "tie", 7, "same", "fork");
+        if i % 2 == 1 {
+            item.insert("payload".into(), AttributeValue::B(vec![42; 8192]));
+        }
+        item
+    }
+    fn branch_put(routes: &Routes, i: usize, item: Item) -> Result<()> {
+        routes.engine(i).put_item_branch(
+            &PutItemReq {
+                table_id: TID,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            },
+            Some(&branch_ctx(TAG, None)),
+        )?;
+        Ok(())
+    }
+
+    fn seed(cluster: &K4TableCluster, routes: &Routes) -> Result<()> {
+        let mut schema = gsi_schema(TID);
+        schema.incarnation = 1;
+        schema.gsis.truncate(1);
+        for engine in routes.engines.iter() {
+            engine.create_table(&schema)?;
+        }
+        let owner = routes.index("tie")?;
+        for (i, engine) in routes.engines.iter().enumerate() {
+            put(engine, TID, original(i))?;
+            let records = engine
+                .poll_cdc(&PollCdcReq {
+                    table_id: TID,
+                    partition_id: PartitionId(1),
+                    after_sequence: 0,
+                    limit: 8,
+                })?
+                .records;
+            assert_eq!(records.len(), 1);
+            GsiApplier::new(&routes.engines[owner]).apply_gsi_batch(&schema, &records)?;
+        }
+        for store in cluster
+            .primary_stores
+            .iter()
+            .chain(&cluster.follower_stores)
+        {
+            create_branch_meta(store, TAG, None, "gsi-batch-tbl", None, 1000);
+        }
+        for (i, engine) in routes.engines.iter().enumerate() {
+            let key = keys::gsi_key(
+                TID,
+                keys::deterministic_index_id("gsi_all"),
+                &KeyScalar::String("tie".into()),
+                Some(&KeyScalar::Number("7".into())),
+                &tkey(PK[i], Some(1)),
+            )?;
+            let raw = routes.engines[owner]
+                .store()
+                .snapshot()?
+                .get(&key)?
+                .unwrap();
+            assert_eq!(
+                crate::engine::codec::decode_lsi_value(&raw)?.is_none(),
+                i % 2 == 1
+            );
+            put(engine, TID, gsi_item(PK[i], 1, "main", 7, "same", "later"))?;
+            let records = engine
+                .poll_cdc(&PollCdcReq {
+                    table_id: TID,
+                    partition_id: PartitionId(1),
+                    after_sequence: 1,
+                    limit: 8,
+                })?
+                .records;
+            assert_eq!(records.len(), 1);
+            GsiApplier::new(&routes.engines[owner]).apply_gsi_batch(&schema, &records)?;
+        }
+        let ctx = branch_ctx(TAG, None);
+        let query = gsi_request(TID, "gsi_all", "tag", "tie");
+        assert_eq!(
+            routes.engine(owner).query_branch(&query, Some(&ctx))?.items,
+            (0..4).map(original).collect::<Vec<_>>()
+        );
+        for (i, pk) in PK.iter().enumerate() {
+            branch_put(routes, i, gsi_item(pk, 2, "tie", 7, "same", "new"))?;
+        }
+        let mut updated = original(1);
+        updated.insert("title".into(), AttributeValue::S("branch".into()));
+        branch_put(routes, 1, updated)?;
+        let mut sparse = original(2);
+        sparse.remove("tag");
+        branch_put(routes, 2, sparse.clone())?;
+        assert_eq!(
+            routes
+                .engine(2)
+                .get_item_branch(
+                    &GetItemReq {
+                        table_id: TID,
+                        key: tkey("c", Some(1)),
+                        consistent_read: true,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new()
+                    },
+                    Some(&ctx)
+                )?
+                .item,
+            Some(sparse)
+        );
+        branch_put(routes, 3, gsi_item("d", 1, "moved", 7, "same", "elsewhere"))?;
+        Ok(())
+    }
+
+    fn verify(routes: &Routes) -> Result<()> {
+        let ctx = branch_ctx(TAG, None);
+        let owner = routes.index("tie")?;
+        let engine = routes.engine(owner);
+        let mut req = gsi_request(TID, "gsi_all", "tag", "tie");
+        let mut expected = Vec::new();
+        for (i, pk) in PK.iter().enumerate() {
+            assert_eq!(
+                crate::test_support::get(&routes.engines[i], TID, tkey(pk, Some(1)), true)?,
+                Some(gsi_item(pk, 1, "main", 7, "same", "later"))
+            );
+            assert!(
+                crate::test_support::get(&routes.engines[i], TID, tkey(pk, Some(2)), true)?
+                    .is_none()
+            );
+            if i < 2 {
+                let mut item = original(i);
+                if i == 1 {
+                    item.insert("title".into(), AttributeValue::S("branch".into()));
+                }
+                expected.push(item);
+            }
+            expected.push(gsi_item(pk, 2, "tie", 7, "same", "new"));
+        }
+        assert_eq!(engine.query_branch(&req, Some(&ctx))?.items, expected);
+        let moved = gsi_request(TID, "gsi_all", "tag", "moved");
+        assert_eq!(
+            routes
+                .engine(routes.index("moved")?)
+                .query_branch(&moved, Some(&ctx))?
+                .items,
+            [gsi_item("d", 1, "moved", 7, "same", "elsewhere")]
+        );
+        for fault in [
+            Fault::Unavailable,
+            Fault::Incomplete,
+            Fault::ShortDelta,
+            Fault::Changed,
+            Fault::WrongFork,
+        ] {
+            let broken = Routes {
+                fault,
+                ..routes.clone()
+            };
+            assert!(broken.engine(owner).query_branch(&req, Some(&ctx)).is_err());
+        }
+        req.limit = 1;
+        for forward in [true, false] {
+            req.scan_index_forward = forward;
+            req.exclusive_start_key = None;
+            if !forward {
+                expected.reverse()
+            }
+            for (i, item) in expected.iter().enumerate() {
+                let page = engine.query_branch(&req, Some(&ctx))?;
+                assert_eq!(page.items, std::slice::from_ref(item));
+                assert_eq!(page.scanned_count, 1);
+                assert_eq!(page.last_evaluated_key.is_some(), i + 1 < expected.len());
+                req.filter = Some(contracts::table::FilterExpr {
+                    expression: "title = :missing".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::from([(
+                        ":missing".into(),
+                        AttributeValue::S("no-match".into()),
+                    )]),
+                });
+                let empty = engine.query_branch(&req, Some(&ctx))?;
+                assert!(empty.items.is_empty());
+                assert_eq!(empty.scanned_count, 1);
+                assert_eq!(empty.last_evaluated_key, page.last_evaluated_key);
+                req.filter = None;
+                req.exclusive_start_key = page.last_evaluated_key;
+                if i == 0 {
+                    // A main-only commit must not invalidate the vector.
+                    put(
+                        &routes.engines[0],
+                        TID,
+                        gsi_item("a", 1, "main", 7, "same", "later"),
+                    )?;
+                }
+            }
+        }
+        req.exclusive_start_key = engine.query_branch(&req, Some(&ctx))?.last_evaluated_key;
+        let remote = (owner + 1) % 4;
+        branch_put(
+            routes,
+            remote,
+            gsi_item(PK[remote], 2, "tie", 7, "same", "new"),
+        )?;
+        assert!(matches!(
+            engine.query_branch(&req, Some(&ctx)),
+            Err(Error::Conflict(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn branch_gsi_four_owner_merge_survives_restart_and_failover() -> Result<()> {
+        const ROOT: &str = "DISTRIBUTED_BRANCH_GSI_ROOT";
+        let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
+        let mut cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
+        let routes = Routes::new(&cluster)?;
+        if root.is_none() {
+            seed(&cluster, &routes)?;
+        }
+        verify(&routes)?;
+        if let Some(root) = root {
+            return model::fs::atomic_write(&root.join("complete"), b"ok", Some(0o600));
+        }
+        drop(routes);
+        let dir = cluster._owned_dir.take().unwrap();
+        drop(cluster);
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg(format!(
+                "{module}::branch_gsi_four_owner_merge_survives_restart_and_failover"
+            ))
+            .env(ROOT, dir.path())
+            .status()?;
+        assert!(status.success() && dir.path().join("complete").is_file());
+        Ok(())
+    }
 }

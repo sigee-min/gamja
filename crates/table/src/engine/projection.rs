@@ -4,7 +4,8 @@ mod gsi;
 mod preimage;
 mod split_fence;
 
-pub use gsi::{GsiCandidate, GsiPage, GsiResolver, LocalGsiResolver};
+pub(super) use gsi::project_gsi_entries;
+pub use gsi::{GsiCandidate, GsiOwner, GsiPage, GsiResolver, LocalGsiResolver};
 pub(crate) use preimage::{RowPreimage, load_row_preimage_tx};
 pub use preimage::{load_row_tx, load_row_tx_with_limit};
 pub use split_fence::{
@@ -298,7 +299,7 @@ fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
     out
 }
 
-fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
+pub(super) fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
     let Some(item) = new_item else {
         return Ok(());
     };

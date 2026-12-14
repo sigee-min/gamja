@@ -139,7 +139,14 @@ impl RpcServiceExtension for BranchRpcExtension {
             ]),
             decode_branch_table_rpc_req,
             encode_branch_table_rpc_resp,
-            move |_, req| ht.handle_table_branch(req),
+            move |role, req| {
+                if matches!(req, BranchTableRpcReq::Gsi(_) | BranchTableRpcReq::Fork(_))
+                    && role != Some(PeerRole::Agent)
+                {
+                    return Err(Error::Unauthorized);
+                }
+                ht.handle_table_branch(req)
+            },
         ))?;
 
         let hs = Arc::clone(&self.handler);

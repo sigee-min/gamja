@@ -137,6 +137,13 @@ impl TableRuntime {
         self.timed_write(|| self.engine.delete_item_branch(req, ctx))
     }
 
+    pub fn branch_gsi_owner(
+        &self,
+        req: &contracts::table::BranchGsiRequest,
+    ) -> Result<contracts::table::BranchGsiReply> {
+        self.timed_read(|| self.engine.branch_gsi_owner(req))
+    }
+
     pub fn query_branch(
         &self,
         req: &QueryReq,

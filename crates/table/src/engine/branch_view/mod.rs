@@ -2,7 +2,7 @@
 
 mod tx;
 
-pub(crate) use tx::{apply_branch_transition, require_writable_branch};
+pub(crate) use tx::{BranchTransition, apply_branch_transition, require_writable_branch};
 
 use crate::engine::codec::decode_row_from_snapshot;
 use branch::View;

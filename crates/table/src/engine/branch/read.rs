@@ -4,10 +4,10 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
-        codec::{decode_lsi_value, parse_pk_ord_from_row_key, row_is_expired},
-        projection::{enforce_split_range_snapshot, project_gsi_item, resolve_lsi_value},
+        codec::{parse_pk_ord_from_row_key, row_is_expired},
+        projection::{enforce_split_range_snapshot, resolve_lsi_value},
         scanner::{
-            PageCollector, PreparedQuery, ResolvedIndex, gsi_sk_bounds, lsi_sk_bounds, pk_segment,
+            PageCollector, PreparedQuery, ResolvedIndex, lsi_sk_bounds, pk_segment,
             primary_query_start_after, primary_sk_bounds, secondary_start_after,
         },
     },
@@ -17,8 +17,8 @@ use branch::{View, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
     table::{
-        GetItemReq, GetItemResp, GlobalSecondaryIndex, LocalSecondaryIndex, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableBranchContext, TableKey,
+        GetItemReq, GetItemResp, LocalSecondaryIndex, QueryReq, QueryResp, ScanReq, ScanResp,
+        TableBranchContext, TableKey,
     },
 };
 use model::{Error, Result};
@@ -102,7 +102,7 @@ impl TableEngine {
         match prepared.index() {
             ResolvedIndex::Primary => scan_branch_primary(&ctx, &mut page)?,
             ResolvedIndex::Lsi(lsi) => scan_branch_lsi(&ctx, lsi, &mut page)?,
-            ResolvedIndex::Gsi(gsi) => scan_branch_gsi(&ctx, gsi, &mut page)?,
+            ResolvedIndex::Gsi(gsi) => super::gsi::scan(self, sel, req, &prepared, gsi, &mut page)?,
         }
         self.record_read(req.table_id);
         Ok(page.into_query_resp())
@@ -251,40 +251,4 @@ fn visible_index_base_row(
         .view
         .get_key(ctx.snap, &row_key)?
         .filter(|raw| !row_is_expired(raw)))
-}
-
-fn scan_branch_gsi(
-    ctx: &BranchQueryCtx<'_>,
-    gsi: &GlobalSecondaryIndex,
-    page: &mut PageCollector<'_>,
-) -> Result<()> {
-    let gsi_id = keys::deterministic_index_id(&gsi.name);
-    let prefix = keys::gsi_pk_prefix(ctx.req.table_id, gsi_id, &ctx.prepared.parsed.pk)?;
-    let (range_start, range_end) = gsi_sk_bounds(&prefix, ctx.prepared.parsed.sk.as_ref())?;
-    let start_after = secondary_start_after(ctx.req, ctx.prepared, gsi_id)?;
-    ctx.view.scan_merged_range(
-        ctx.snap,
-        &range_start,
-        range_end.as_deref(),
-        start_after,
-        ctx.req.scan_index_forward,
-        |k, v| {
-            if !page.has_budget() {
-                return Ok(false);
-            }
-            let (gsi_pk, _, base_key) = keys::decode_gsi_key(ctx.req.table_id, gsi_id, k)?;
-            let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
-                return Ok(true);
-            };
-            let item = match decode_lsi_value(v)? {
-                Some(it) => it,
-                None => {
-                    let full = ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?;
-                    project_gsi_item(&full, &ctx.prepared.schema, gsi).into_owned()
-                }
-            };
-            page.accept_secondary(gsi_pk, item, |_| Ok(k.to_vec()))?;
-            Ok(true)
-        },
-    )
 }
