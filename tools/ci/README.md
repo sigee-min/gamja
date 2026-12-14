@@ -45,6 +45,15 @@ All local workflows use **three top-level verbs (`build`, `test`, `check`) paire
 | `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | Build all MSA binaries, render Helm charts (`tools/deploy/controller`, `tools/deploy/helm`, `charts/csi`) and 2-Zone Docker Compose profiles (including `compose.autopilot.yaml`), and validate configs with real `check-config` binaries |
 | `mise run check:all` (`mise run check all`) | Run `check:fmt` -> `check:lint` -> `check:deploy` sequentially |
 
+### Architecture checks
+
+[The architecture target](../../crates/contracts/tests/architecture.rs) checks crate layers against Cargo metadata. Its [parity tests](../../crates/contracts/tests/architecture/parity_guards.rs) cover shared headers and nextest configuration.
+
+Two concurrency rules rely on [Clippy](../../clippy.toml). The [CI lint command](lint.py) denies warnings, so the checks apply to resolved Rust paths even through aliases.
+
+- `clippy::disallowed_types` rejects `std::sync::Mutex`. Use `parking_lot::Mutex` for ordinary shared state.
+- `clippy::disallowed_methods` rejects `std::sync::mpsc::sync_channel`. Use `tokio::sync::mpsc::channel` in async code.
+
 ### MSA Short Aliases (`<component>`)
 
 The `<component|crate>` argument in `build`, `test`, and `check` accepts both component IDs from `tools/deploy/components.json` and any workspace crate name (`volume`, `pool`, `s3`, `nfs`, `transport`, etc.).

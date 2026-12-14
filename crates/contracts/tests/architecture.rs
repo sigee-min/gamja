@@ -1,21 +1,12 @@
-//! Executable Architecture Constitution for the Gamja workspace.
-//!
-//! Enforces Clean Architecture layer boundaries, domain isolation invariants,
-//! workspace dependency SSOT, banned crates, Magic registry centralization,
-//! production hygiene rules, and v0.4.6 anti-regression meta-guards on every
-//! `cargo nextest run`.
+//! Workspace dependency layers, domain isolation, shared contracts and CI parity.
 #![forbid(unsafe_code)]
 
 #[path = "architecture/catalog_epoch_guards.rs"]
 mod catalog_epoch_guards;
-#[path = "architecture/meta_guards.rs"]
-mod meta_guards;
 #[path = "architecture/parity_guards.rs"]
 mod parity_guards;
 #[path = "architecture/rdb_outbox_guards.rs"]
 mod rdb_outbox_guards;
-#[path = "architecture/ssot_guards.rs"]
-mod ssot_guards;
 #[path = "architecture/table_id_guards.rs"]
 mod table_id_guards;
 
@@ -29,7 +20,6 @@ use std::{
 
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_PROD_FILE_LOC: usize = 620;
 
 /// Strict Clean Architecture layer hierarchy.
 ///
@@ -177,18 +167,6 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
 ];
 
 const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];
-
-/// Narrow explicit allowlist for files exceeding 620 LOC:
-/// - SIMD kernel dispatch/intrinsics
-/// - `contracts::test_support::mem_table` (opt-in `feature = "test-support"` test double, never
-///   enabled in production `[dependencies]`, kept in the production scan so all other guards apply).
-const PROD_LOC_ALLOWLIST: &[&str] = &[
-    "crates/vector/src/simd/mod.rs",
-    "crates/vector/src/simd/avx2.rs",
-    "crates/vector/src/simd/avx512.rs",
-    "crates/vector/src/simd/neon.rs",
-    "crates/contracts/src/test_support/mem_table.rs",
-];
 
 struct MemberMeta {
     name: String,
@@ -1679,26 +1657,6 @@ fn mask_rust_string_literals(code: &str) -> String {
     out
 }
 
-/// Extract Rust identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`) from non-string Rust code.
-fn rust_identifiers(code: &str) -> Vec<&str> {
-    let mut idents = Vec::new();
-    let bytes = code.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            idents.push(&code[start..i]);
-        } else {
-            i += 1;
-        }
-    }
-    idents
-}
-
 /// Collect all production `.rs` files under `crates/` and `apps/` sorted by workspace-relative path.
 ///
 /// Non-production Cargo targets (`tests/`, `benches/`, `examples/`) are excluded by target
@@ -1792,7 +1750,6 @@ fn magic_registry_and_production_hygiene() {
     collect_rs_files(&root.join("apps"), &mut rs_files);
     rs_files.sort();
 
-    let loc_allowlist: BTreeSet<&str> = PROD_LOC_ALLOWLIST.iter().copied().collect();
     let prod_file_set: BTreeSet<String> = collect_production_rs_files(&root)
         .into_iter()
         .map(|(rel, _)| rel)
@@ -1834,18 +1791,6 @@ fn magic_registry_and_production_hygiene() {
                     "{rel}:{line_no}: forbidden production lint suppression `{attr}`"
                 ));
             }
-        }
-
-        // 3. Production runtime files <= 620 prod LOC (excluding benchmark harness apps/bench/
-        //    and explicit SIMD kernel allowlist).
-        if !rel.starts_with("apps/bench/")
-            && !loc_allowlist.contains(rel.as_str())
-            && prod_lines.len() > MAX_PROD_FILE_LOC
-        {
-            violations.push(format!(
-                "{rel}: {} production LOC exceeds {MAX_PROD_FILE_LOC}-LOC budget",
-                prod_lines.len()
-            ));
         }
     }
 

@@ -300,7 +300,6 @@ impl MicroStoreShard {
     }
 
     /// Internal L6 engine composition boundary (`TableEngine`, `RdbEngine`, `SqsEngine`).
-    /// Callers are strictly allowlisted by `crates/contracts/tests/architecture/ssot_guards.rs`.
     #[doc(hidden)]
     pub fn engine_composition_store(&self) -> (Arc<Store>, Arc<dyn KvDurabilityPort>) {
         (Arc::clone(&self.store), self.kv_durability())

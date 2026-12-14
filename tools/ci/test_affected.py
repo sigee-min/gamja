@@ -312,7 +312,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("apps/gw-s3/tests/suite/edge.rs", ["lib"]),
             ("crates/stack/tests/fixtures/shop.toml", ["test:spec"]),
             ("crates/function/tests/support/esm_tables.rs", ["test:esm_hardening", "test:esm_integration"]),
-            ("crates/contracts/tests/architecture/ssot_guards.rs", ["test:architecture"]),
+            ("crates/contracts/tests/architecture/parity_guards.rs", ["test:architecture"]),
         ):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(list(scope["targets"].values()), [expected])

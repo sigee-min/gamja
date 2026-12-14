@@ -154,8 +154,7 @@ impl Principal {
 
     /// Construct a validated authenticated principal.
     ///
-    /// Production callers are restricted by `ssot_guards.rs` to `crates/auth/src` and
-    /// `crates/transport/src`.
+    /// Authentication and transport adapters must verify the caller before construction.
     pub fn authenticated(spec: AuthenticatedPrincipalSpec) -> Result<Self> {
         if spec.kind == PrincipalKind::Anonymous || spec.auth_method == AuthMethod::Anonymous {
             return Err(Error::InvalidArgument(
