@@ -81,9 +81,10 @@ impl AuthzStore {
             else {
                 return Err(Error::NotFound);
             };
-            if self.quotas.max_policies_per_namespace > 0
-                && counts.policies >= self.quotas.max_policies_per_namespace
-            {
+            if contracts::authz::quota::reached(
+                self.quotas.max_policies_per_namespace,
+                counts.policies,
+            ) {
                 return Err(Error::ResourceExhausted(
                     "authz policy quota exceeded for namespace".into(),
                 ));
@@ -305,9 +306,7 @@ impl AuthzStore {
             else {
                 return Err(Error::NotFound);
             };
-            if self.quotas.max_roles_per_namespace > 0
-                && counts.roles >= self.quotas.max_roles_per_namespace
-            {
+            if contracts::authz::quota::reached(self.quotas.max_roles_per_namespace, counts.roles) {
                 return Err(Error::ResourceExhausted(
                     "authz role quota exceeded for namespace".into(),
                 ));

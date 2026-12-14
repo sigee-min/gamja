@@ -410,7 +410,7 @@ impl AuthzStore {
             }
 
             let (ns_count, count_raw) = load_u64_counter(&self.authz, AUTHZ_NS_COUNT_KEY)?;
-            if self.quotas.max_namespaces > 0 && ns_count >= self.quotas.max_namespaces {
+            if contracts::authz::quota::reached(self.quotas.max_namespaces, ns_count) {
                 return Err(Error::ResourceExhausted(
                     "authz namespace quota exceeded".into(),
                 ));
