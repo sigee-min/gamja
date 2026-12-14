@@ -231,6 +231,63 @@ fn register(store: &ControllerStore, g: &ReplicaGroupRecord) -> Result<()> {
 }
 
 #[test]
+fn initial_placement_distinguishes_partial_enrollment_from_single_agent_bootstrap() -> Result<()> {
+    use contracts::table::{PlatformTableIdRecord, platform_specs::sqs_queues_spec};
+
+    for configured_followers in [true, false] {
+        let root = tempfile::tempdir()?;
+        let controller = ReplicaId([99; 16]);
+        let store = ControllerStore::open(root.path(), ReplicaGroupId([99; 16]), controller)?;
+        store.persist_term_and_vote(1, Some(controller))?;
+        let mut first = group(1);
+        first.term = AuthorityTerm(1);
+        if !configured_followers {
+            first.members.truncate(1);
+        }
+        // Only the primary has heartbeated, regardless of its configured peer set.
+        apply(
+            &store,
+            ControllerCommand::UpsertAgent {
+                record: Box::new(agent(&first, first.leader_replica)),
+            },
+        )?;
+        assert_eq!(
+            store.find_replica_group(first.group_id)?.unwrap().members,
+            [first.leader_replica]
+        );
+        let expected = if configured_followers {
+            assert!(matches!(
+                assign_initial_partition_group(&store, 1),
+                Err(Error::ResourceExhausted(_))
+            ));
+            let healthy = group(4);
+            register(&store, &healthy)?;
+            healthy
+        } else {
+            first
+        };
+        assert_eq!(
+            assign_initial_partition_group(&store, 1)?,
+            (expected.clone(), false)
+        );
+        let id = TableId(1);
+        apply(
+            &store,
+            ControllerCommand::CreatePlatformTable {
+                expected_revision: store.raft_meta().revision,
+                record: Box::new(PlatformTableIdRecord::from_spec(&sqs_queues_spec(), id)?),
+                audit: None,
+            },
+        )?;
+        assert_eq!(
+            store.platform_directory(id)?.directory,
+            directory(&expected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn raft_rejects_stale_copy_and_flip_and_preserves_promoted_group() -> Result<()> {
     use contracts::table::{AttributeType, KeyAttribute, KeySchema, TableSpec};
 
