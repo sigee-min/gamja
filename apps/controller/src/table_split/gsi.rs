@@ -40,15 +40,15 @@ pub(super) fn prepare(
     })
 }
 
-pub(super) fn settle(
-    consensus: &ConsensusEngine,
+pub(super) fn settle_owners<'a>(
+    consensus: &'a ConsensusEngine,
     op: &TableSplitOp,
     action: SplitGsiAction,
-) -> std::result::Result<(), ProposeError> {
+) -> std::result::Result<Option<Settlement<'a>>, ProposeError> {
     let store = consensus.store();
     let schema = store.get_table_by_id(op.table_id)?.ok_or(Error::NotFound)?;
     if !schema.has_async_gsi() {
-        return Ok(());
+        return Ok(None);
     }
     let term = consensus.require_leader()?;
     let published = action == SplitGsiAction::Publish;
@@ -73,36 +73,41 @@ pub(super) fn settle(
         epoch,
         action,
     };
-    let drain = |peer: TableClient| -> std::result::Result<(), ProposeError> {
+    let settlement = Settlement {
+        consensus,
+        term,
+        phase,
+        request,
+    };
+    for range in &dir.partitions {
+        settlement.drain(&client(consensus, range)?)?;
+    }
+    Ok(Some(settlement))
+}
+
+// Keep the same term and durable decision across source restoration.
+pub(super) struct Settlement<'a> {
+    consensus: &'a ConsensusEngine,
+    term: AuthorityTerm,
+    phase: TableSplitPhase,
+    request: SplitGsiRequest,
+}
+
+impl Settlement<'_> {
+    pub(super) fn drain(&self, peer: &TableClient) -> std::result::Result<(), ProposeError> {
         loop {
-            consensus.require_leader_term(term)?;
-            if !store
-                .get_table_split_op(op.table_id)
-                .is_some_and(|o| o.op_id == op.op_id && o.phase == phase)
+            self.consensus.require_leader_term(self.term)?;
+            if !self
+                .consensus
+                .store()
+                .get_table_split_op(self.request.table_id)
+                .is_some_and(|o| o.op_id == self.request.op_id && o.phase == self.phase)
             {
                 return Err(Error::conflict("GSI split decision changed").into());
             }
-            if !peer.split_gsi(&request)?.more {
+            if !peer.split_gsi(&self.request)?.more {
                 return Ok(());
             }
         }
-    };
-    for range in &dir.partitions {
-        drain(client(consensus, range)?)?;
     }
-    if !published {
-        let group = store.find_replica_group(op.target_group.group_id)?;
-        let target = resolve_target_primary(
-            consensus,
-            store,
-            group.as_deref().unwrap_or(&op.target_group),
-            op.source_group.leader_replica,
-        )?;
-        // Aborting before the first import leaves no table on the target.
-        match drain(target) {
-            Err(ProposeError::Other(Error::NotFound)) => {}
-            other => other?,
-        }
-    }
-    Ok(())
 }

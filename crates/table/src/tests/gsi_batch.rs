@@ -1007,6 +1007,10 @@ mod distributed_branch {
         for engine in routes.engines.iter() {
             engine.delete_table(TID)?;
         }
+        assert_split_clean(&cluster)
+    }
+
+    fn assert_split_clean(cluster: &K4TableCluster) -> Result<()> {
         for store in cluster
             .primary_stores
             .iter()
@@ -1029,8 +1033,42 @@ mod distributed_branch {
     }
 
     #[test]
+    fn aborted_target_can_rejoin_after_skipping_directory_epochs() -> Result<()> {
+        use contracts::table::{SplitGsiAction as A, SplitGsiRequest, SplitSealReq};
+        let cluster = K4TableCluster::open_at("split-reuse", None, false)?;
+        let routes = Routes::new(&cluster)?;
+        let src = &routes.engines[0];
+        let dst = &routes.engines[1];
+        let boundary = routes.dir.partitions[1].start_key.clone();
+        src.create_table(&gsi_schema(TID))?;
+        put(src, TID, gsi_item("z", 1, "tag", 1, "cat", "upper"))?;
+        let snapshot = src.export_range_snapshot(TID, &boundary, None)?;
+        for (op_id, epoch) in [(10, 2), (11, 5)] {
+            dst.import_range_snapshot_for_op(&snapshot, op_id)?;
+            let request = |action| SplitGsiRequest {
+                table_id: TID,
+                op_id,
+                epoch,
+                action,
+            };
+            dst.split_gsi(&request(A::Freeze))?;
+            dst.seal_split_range(&SplitSealReq::target_abort(
+                TID,
+                boundary.clone(),
+                None,
+                op_id,
+            ))?;
+            assert!(!dst.split_gsi(&request(A::Abort))?.more);
+            assert!(dst.split_gsi(&request(A::Freeze)).is_err());
+        }
+        for engine in [src, dst] {
+            engine.delete_table(TID)?;
+        }
+        assert_split_clean(&cluster)
+    }
+
+    #[test]
     fn split_redistributes_drained_index_and_replays_tail() -> Result<()> {
-        use crate::test_support::slab_live_extent_count;
         use contracts::table::{SplitGsiAction as A, SplitGsiRequest, SplitPurgeReq, SplitSealReq};
         const ROOT: &str = "GSI_SPLIT_RECOVERY_ROOT";
         let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
@@ -1236,21 +1274,7 @@ mod distributed_branch {
         for e in [src, dst] {
             e.delete_table(TID)?;
         }
-        for shard in cluster
-            .primary_stores
-            .iter()
-            .chain(&cluster.follower_stores)
-        {
-            assert!(
-                shard
-                    .snapshot()?
-                    .scan_prefix(&keys::table_prefix(TID)?, None, 1)?
-                    .entries
-                    .is_empty()
-            );
-        }
-        assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
-        assert_eq!(slab_live_extent_count(&cluster.slab), 0);
+        assert_split_clean(&cluster)?;
         model::fs::atomic_write(&root.join("verify"), b"ok", Some(0o600))
     }
 

@@ -299,9 +299,11 @@ impl TableEngine {
                                 state.epoch = req.epoch;
                             } else {
                                 let fence = load_split_state_tx(tx, id)?;
-                                if fence.role == SplitSealRole::TargetComplete
-                                    && (fence.owner_token == req.op_id
-                                        || fence.retired_op_watermark == req.op_id)
+                                if matches!(
+                                    fence.role,
+                                    SplitSealRole::TargetComplete | SplitSealRole::TargetAbort
+                                ) && (fence.owner_token == req.op_id
+                                    || fence.retired_op_watermark == req.op_id)
                                 {
                                     // An unpublished target may sit out several epochs before reuse.
                                     state.epoch = 0;

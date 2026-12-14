@@ -6,9 +6,9 @@ use contracts::{
     agent::AgentAdmin,
     controller::{AgentRecord, ReplicaGroupRecord},
     table::{
-        AttributeValue, GetItemReq, KeyScalar, PartitionDirectoryPort, PartitionDirectorySnapshot,
-        PartitionRange, PutItemReq, ReturnValues, SplitSealReq, SplitSealRole, TableId, TableKey,
-        TablePort,
+        AttributeType, AttributeValue, GetItemReq, GlobalSecondaryIndex, KeyAttribute, KeyScalar,
+        KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, Projection,
+        PutItemReq, ReturnValues, SplitSealReq, SplitSealRole, TableId, TableKey, TablePort,
     },
 };
 use gamja_controller::{
@@ -167,7 +167,19 @@ fn replicated_split_recovers_copy_and_seal_on_promoted_primaries() -> Result<()>
     let mut source = Pair::start("split-src", 81)?;
     let mut target = Pair::start_with_members("split-dst", 82, [3, 4])?;
     let router = source.primary().table_router().unwrap();
-    let schema = router.create_table(&k4_table_spec("split_k4".into()))?;
+    let mut spec = k4_table_spec("split_k4".into());
+    spec.gsis.push(GlobalSecondaryIndex {
+        name: "by_pk".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        projection: Projection::KeysOnly,
+    });
+    let schema = router.create_table(&spec)?;
     let tid = schema.id;
     let other = router
         .create_table(&k4_table_spec("unrelated_k4".into()))?
@@ -261,13 +273,36 @@ fn replicated_split_recovers_copy_and_seal_on_promoted_primaries() -> Result<()>
     target.replace_follower(5, replacement.path())?;
     verify_storage(&target, tid, first, SplitSealRole::TargetComplete, 41)?;
     let c = open(dir.path())?;
+    register(&c, &target)?;
+    // The replacement group has moved to new endpoints and a higher term.
+    // Until registration catches up no target RPC can complete.
+    target.restart(false)?;
+    assert!(split::recover(&c, None).is_err());
+    assert_eq!(
+        c.store().get_table_split_op(tid).unwrap().phase,
+        TableSplitPhase::Aborting
+    );
+    src.put_item(&put(tid, "z", "restored"))?;
+    verify_storage(&source, tid, first, SplitSealRole::SourceAbort, 42)?;
+    verify_storage(&target, tid, first, SplitSealRole::TargetComplete, 41)?;
+    let shadow = table::keys::split_gsi_prefix(tid)?;
+    for node in [target.primary(), target.follower()] {
+        let mut staged = 0;
+        for shard in node.microstore_router().shards().iter() {
+            staged += shard
+                .snapshot()?
+                .scan_prefix(&shadow, None, 1)?
+                .entries
+                .len();
+        }
+        assert!(staged > 0, "target cleanup must still be pending");
+    }
     let replacement = register(&c, &target)?;
     assert!(split::recover(&c, Some(Stop::Restored)).is_err());
     assert_eq!(
         c.store().get_table_split_op(tid).unwrap().phase,
         TableSplitPhase::Aborting
     );
-    src.put_item(&put(tid, "z", "restored"))?;
     assert!(commit(&c, delayed.clone()).is_err());
     drop(c);
 
@@ -294,6 +329,11 @@ fn replicated_split_recovers_copy_and_seal_on_promoted_primaries() -> Result<()>
     assert!(dst.put_item(&put(tid, "z", "invalid")).is_err());
     verify_storage(&source, tid, first, SplitSealRole::SourceAbort, 42)?;
     verify_storage(&target, tid, first, SplitSealRole::TargetAbort, 0)?;
+    for pair in [&source, &target] {
+        for node in [pair.primary(), pair.follower()] {
+            assert_zero_residual_storage(node, &[&shadow])?;
+        }
+    }
     assert_eq!(
         src.get_item(&get(other, "z"))?.item,
         Some(put(other, "z", "untouched").item)

@@ -1,7 +1,7 @@
 //! Deterministic reconciliation, conditional unfencing, and paginated purge drain for
 //! durable [`TableSplitOp`] records (B5, B6, P2).
 
-use super::binding;
+use super::{binding, gsi};
 use crate::{
     consensus::{ConsensusEngine, ProposeError},
     store::{ControllerCommand, ControllerStore, TableSplitOp, TableSplitPhase},
@@ -9,7 +9,7 @@ use crate::{
 use contracts::{
     controller::ReplicaGroupRecord,
     replication::ReplicaId,
-    table::{SplitPurgeReq, SplitSealReq, TableId},
+    table::{SplitGsiAction, SplitPurgeReq, SplitSealReq, TableId},
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -109,12 +109,24 @@ pub(crate) fn abort_and_unfence_split(
         abort_outcome.into_result()?;
     }
 
-    super::gsi::settle(consensus, op, contracts::table::SplitGsiAction::Abort)?;
-    restore_source(op, source_client)?;
+    if let Some(settlement) = restore_source(consensus, op, source_client)? {
+        let target = resolve_target_primary(
+            consensus,
+            consensus.store(),
+            &op.target_group,
+            op.source_group.leader_replica,
+        )?;
+        abort_target(op, &target, Some(settlement))?;
+    }
     complete_split(consensus, op)
 }
 
-fn restore_source(op: &TableSplitOp, source_client: &TableClient) -> Result<()> {
+fn restore_source<'a>(
+    consensus: &'a ConsensusEngine,
+    op: &TableSplitOp,
+    source_client: &TableClient,
+) -> std::result::Result<Option<gsi::Settlement<'a>>, ProposeError> {
+    let settlement = gsi::settle_owners(consensus, op, SplitGsiAction::Abort)?;
     // Only unfence if source is still owned by `op.owner_token` (or unfenced on the same range),
     // advancing `retired_op_watermark` to `op.op_id` so delayed first seals from a former leader
     // are rejected fail-closed.
@@ -123,6 +135,27 @@ fn restore_source(op: &TableSplitOp, source_client: &TableClient) -> Result<()> 
         op.source_partition.start_key.clone(),
         op.source_partition.end_key.clone(),
         op.owner_token,
+        op.op_id,
+    ))?;
+    Ok(settlement)
+}
+
+fn abort_target(
+    op: &TableSplitOp,
+    target: &TableClient,
+    settlement: Option<gsi::Settlement<'_>>,
+) -> std::result::Result<(), ProposeError> {
+    if let Some(gsi) = settlement {
+        // An abort before the first import leaves no schema on this target.
+        match gsi.drain(target) {
+            Err(ProposeError::Other(Error::NotFound)) => {}
+            other => other?,
+        }
+    }
+    target.seal_split_range(&SplitSealReq::target_abort(
+        op.table_id,
+        op.split_key.clone(),
+        op.source_partition.end_key.clone(),
         op.op_id,
     ))?;
     Ok(())
@@ -161,7 +194,7 @@ pub(crate) fn finalize_committed_split(
         ))?;
     }
 
-    super::gsi::settle(consensus, op, contracts::table::SplitGsiAction::Publish)?;
+    gsi::settle_owners(consensus, op, SplitGsiAction::Publish)?;
     drain_split_purge(
         source_client,
         op.table_id,
@@ -244,8 +277,7 @@ pub fn reconcile_table_split(
         }
         binding::probe(consensus, &source)?;
         consensus.require_leader_term(term)?;
-        super::gsi::settle(consensus, &op, contracts::table::SplitGsiAction::Abort)?;
-        restore_source(&op, &source_client)?;
+        let settlement = restore_source(consensus, &op, &source_client)?;
         #[cfg(feature = "test-support")]
         super::test_support::interrupt(super::test_support::Stop::Restored)?;
         let active = binding::resolve(consensus, term, &op, source)?.ok_or(Error::NotFound)?;
@@ -255,12 +287,7 @@ pub fn reconcile_table_split(
             &active.target,
             active.source.leader_replica,
         )?;
-        client.seal_split_range(&SplitSealReq::target_abort(
-            table_id,
-            op.split_key.clone(),
-            op.source_partition.end_key.clone(),
-            op.op_id,
-        ))?;
+        abort_target(&op, &client, settlement)?;
         active.check(&op)?;
         complete_split(consensus, &op)?;
         return Ok(true);
