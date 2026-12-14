@@ -994,3 +994,93 @@ impl GuardedCase<'_> {
         Ok(tx)
     }
 }
+
+#[test]
+fn function_queue_approval_on_rpc_runtimes() -> Result<()> {
+    use contracts::sqs::{
+        CreateQueueReq, FUNCTION_DLQ_QUEUE_NAME, SYSTEM_QUEUE_NAMESPACE, SqsRpcRequest,
+        SqsRpcResponse, decode_rpc_response, encode_rpc_request,
+    };
+    use tokio::runtime::Builder;
+    use transport::{
+        ExtensionContext, MultiplexRouter, RpcServiceExtension, client::sqs::PATH_SQS_CREATE_QUEUE,
+    };
+
+    let mut multi = Builder::new_multi_thread();
+    multi.worker_threads(2);
+    for mut builder in [Builder::new_current_thread(), multi] {
+        // Enrolled single-agent deployments use real approval even without peers.
+        let node = MultiDiskFixture::open(4)?;
+        let leader = Pair::replica(&node.router, node._dir.path(), ReplicaGroupId([8; 16]), 8)?;
+        let quorum = QuorumCoordinator::new(
+            QuorumConfig::new(leader.group(), leader.replica_id(), AuthorityTerm(1)),
+            vec![],
+            leader.repl_state().clone(),
+            leader.replicated_log().clone(),
+        )?;
+        leader.attach_coordinator(&quorum);
+        node.router.attach_quorum_all(&quorum)?;
+        let tables = Arc::new(MicroStoreTableRouter::new(
+            node.router.clone(),
+            TableRuntimeConfig::default(),
+            node.slab.clone(),
+            None,
+        ));
+        let extension = crate::runtime::sqs::build_sqs_extension(
+            node.router.clone(),
+            node.slab.clone(),
+            tables.clone(),
+            tables,
+        );
+        let mut routes = MultiplexRouter::new();
+        extension.register(&mut routes)?;
+        let runtime = builder.enable_all().build()?;
+        let call = |path: &str, req: SqsRpcRequest| -> Result<SqsRpcResponse> {
+            let handler = routes.get(path).unwrap().handler();
+            let ctx = ExtensionContext {
+                path: path.into(),
+                headers: Default::default(),
+                peer: Some(pki::PeerPrincipal {
+                    role: PeerRole::GatewayFunction,
+                    node_id: "function".into(),
+                    fingerprint: [0; 16],
+                }),
+                fingerprint: Some([0; 16]),
+                body: encode_rpc_request(&req)?.into(),
+            };
+            let reply =
+                runtime.block_on(async { tokio::spawn(handler.handle(ctx)).await.unwrap() })?;
+            decode_rpc_response(&reply)
+        };
+        let before = quorum.committed_order();
+        let created = call(
+            PATH_SQS_CREATE_QUEUE,
+            SqsRpcRequest::CreateQueue(CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: FUNCTION_DLQ_QUEUE_NAME.into(),
+                ..Default::default()
+            }),
+        )?;
+        let SqsRpcResponse::CreateQueue(queue) = created else {
+            panic!("queue creation failed: {created:?}");
+        };
+        assert!(quorum.committed_order() > before);
+        let after_create = quorum.committed_order();
+        // The first poll durably activates the queue even when it has no messages.
+        let received = call(
+            transport::client::sqs::PATH_SQS_RECEIVE_MESSAGE,
+            SqsRpcRequest::ReceiveMessage(contracts::sqs::ReceiveMessageReq {
+                queue_url: queue.queue_url,
+                wait_time_seconds: Some(0),
+                ..Default::default()
+            }),
+        )?;
+        assert!(
+            matches!(&received, SqsRpcResponse::ReceiveMessage(r) if r.messages.is_empty()),
+            "{received:?}"
+        );
+        assert!(quorum.committed_order() > after_create);
+        quorum.shutdown();
+    }
+    Ok(())
+}

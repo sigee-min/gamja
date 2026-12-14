@@ -57,15 +57,15 @@ fn batch_err(id: &str, err: SqsError) -> BatchResultErrorEntry {
 
 impl SqsPort for SqsEngine {
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async move {
-            self.validate_redrive_target(&req.attributes)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.validate_redrive_target(&req.attributes)?;
             let ns = if req.namespace.is_empty() {
                 "root"
             } else {
                 req.namespace.as_str()
             };
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
-            let lifecycle = self.queue_lifecycle_lock(&pk);
+            let lifecycle = engine.queue_lifecycle_lock(&pk);
             let lc_guard = lifecycle.state.read();
             if matches!(*lc_guard, crate::engine::QueueLifecycle::Deleting(_)) {
                 return Err(SqsError::new(
@@ -73,7 +73,7 @@ impl SqsPort for SqsEngine {
                     "A queue with this name is currently being deleted",
                 ));
             }
-            let (resp, _) = self.catalog.create_queue(req)?;
+            let (resp, _) = engine.catalog.create_queue(&req)?;
             Ok(resp)
         })
     }
@@ -83,7 +83,7 @@ impl SqsPort for SqsEngine {
     }
 
     fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        Box::pin(async move {
+        self.storage_operation(req.clone(), |engine, req| {
             let ns_owned = req
                 .queue_owner_aws_account_id
                 .as_deref()
@@ -95,7 +95,7 @@ impl SqsPort for SqsEngine {
                 None => req.namespace.as_str(),
             };
             let pk = crate::catalog::SqsCatalog::queue_pk(ns, &req.queue_name);
-            let queue = self.catalog.get_queue_by_pk(&pk)?;
+            let queue = engine.catalog.get_queue_by_pk(&pk)?;
             Ok(GetQueueUrlResp {
                 queue_url: queue.queue_url,
             })
@@ -116,12 +116,12 @@ impl SqsPort for SqsEngine {
     }
 
     fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            self.validate_redrive_target(&req.attributes)?;
+        self.storage_operation(req.clone(), |engine, req| {
+            engine.validate_redrive_target(&req.attributes)?;
             let (ns, name) = parse_queue_url_parts(&req.queue_url, "root")?;
             let pk = crate::catalog::SqsCatalog::queue_pk(&ns, &name);
-            self.with_active_queue_lifecycle(&pk, || {
-                self.catalog.set_queue_attributes(&pk, &req.attributes)?;
+            engine.with_active_queue_lifecycle(&pk, || {
+                engine.catalog.set_queue_attributes(&pk, &req.attributes)?;
                 Ok(())
             })
         })

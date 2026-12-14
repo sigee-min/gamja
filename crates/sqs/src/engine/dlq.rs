@@ -213,7 +213,7 @@ impl SqsEngine {
             .lock()
             .insert(source_arn.clone(), Arc::clone(&cancel_flag));
 
-        let weak = self.self_weak_hint();
+        let weak = self.self_weak.upgrade();
         if let Some(engine_arc) = weak {
             tokio::spawn(run_move_task(
                 engine_arc,
@@ -273,19 +273,6 @@ impl SqsEngine {
             }
         }
         Ok(ListMessageMoveTasksResp { results })
-    }
-
-    fn self_weak_hint(&self) -> Option<Arc<SqsEngine>> {
-        // Retrieve an Arc<SqsEngine> via Weak stored in no extra field? No, SqsEngine is created via
-        // Arc<Self>. Instead, move task runner clones `catalog`, `durable`, `runtimes`? Wait: we only
-        // need resolve_queue_by_arn + resolve_source + active_move_cancels!
-        // Let's keep `self_weak: Mutex<Weak<SqsEngine>>` or simply pass weak from SqsEngine::open?
-        // Actually check engine/mod.rs: it doesn't have self_weak yet, so let's add one tiny field or
-        // return None? Wait — returning None executes synchronously inside start_message_move_task or
-        // fails fast! Let's check: in AWS `StartMessageMoveTask` is async, returning immediately. Adding
-        // `pub(crate) self_weak: Mutex<Weak<SqsEngine>>` to SqsEngine is 3 lines and enables real async
-        // background task execution!
-        self.self_weak.lock().upgrade()
     }
 }
 
