@@ -147,6 +147,13 @@ class CiScopeTest(unittest.TestCase):
         for scope in (self.scope("tools/ci/lint.py"), affected.ci_scope([], _metadata(), full=True)):
             self.assertTrue(suites.keys() <= lint.commands(scope).keys())
 
+    def test_skill_changes_preserve_rust_selection(self):
+        rust = "crates/core/src/lib.rs"
+        for skill in (".agents/skills/github-flow/SKILL.md", ".agents/skills/gamja-architecture/SKILL.md"):
+            with self.subTest(skill=skill):
+                self.assertFalse(self.scope(skill)["targets"])
+                self.assertEqual(self.scope(skill, rust)["targets"], self.scope(rust)["targets"])
+
     def test_empty_and_uncertain(self):
         for path in ("README.md", "docs/guide.md", "apps/website/app/page.tsx"):
             scope = self.scope(path)

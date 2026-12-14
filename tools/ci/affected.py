@@ -85,6 +85,7 @@ class InputOwner:
 # One owner table for files (exact) and directories (trailing slash). An empty
 # owner is intentional; an unrecognized path still fails closed in CI.
 NON_RUST_PACKAGE_INPUTS = {
+    ".agents/": InputOwner(),
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
     "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
     # crates/contracts/tests/architecture/ssot_guards.rs::wave7f_track2_k8s_enroll_and_deploy_guards
