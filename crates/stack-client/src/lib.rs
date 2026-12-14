@@ -13,7 +13,12 @@ use stack::{
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use transport::{AgentPool, ext_rpc::stack::REQUEST_LIMIT, public_client::PublicClient};
+use transport::{
+    AgentPool,
+    ext_rpc::stack::REQUEST_LIMIT,
+    http_client::Bytes,
+    public_client::{PublicApiError, PublicClient, TransportFailure},
+};
 
 type Result<T> = std::result::Result<T, StateError>;
 
@@ -113,8 +118,17 @@ impl StackRegistryClient {
                 .map_err(storage)?
             }
             Endpoint::Public(client) => {
-                let body = checked_frame(&req)?;
-                let response = client.stack_call(body.into()).await.map_err(storage)?;
+                let body = Bytes::from(checked_frame(&req)?);
+                // All stack RPCs use POST. Recheck the live fence once on a lost
+                // exchange. Never replay a mutation whose outcome is unknown.
+                let recheck = matches!(req.op, Operation::CheckLease { .. }).then(|| body.clone());
+                let response = match (client.stack_call(body).await, recheck) {
+                    (Err(PublicApiError::Transport(TransportFailure::Exchange)), Some(check)) => {
+                        client.stack_call(check).await
+                    }
+                    (result, _) => result,
+                }
+                .map_err(storage)?;
                 let reply: contracts::stack_rpc::Reply<Registry> =
                     contracts::stack_rpc::decode(&response.body)
                         .map_err(|_| storage(response.status))?;
