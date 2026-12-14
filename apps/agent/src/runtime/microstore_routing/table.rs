@@ -52,7 +52,52 @@ pub struct MicroStoreTableRouter {
     pub(super) s3_notifications_table_id: Arc<AtomicU64>,
 }
 
+/// A cold or expanded mount needs a complete discovery. After a miss,
+/// check the shared DDL name index and one rotating shard per sweep so
+/// externally replicated installs are also discovered without an idle scan.
+#[derive(Default)]
+pub(crate) struct PlatformDiscovery {
+    mounted: usize,
+    next: usize,
+    #[cfg(test)]
+    pub(crate) probes: usize,
+}
+
 impl MicroStoreTableRouter {
+    pub(crate) fn discover_platform(
+        &self,
+        name: &TableName,
+        cursor: &mut PlatformDiscovery,
+    ) -> Result<Option<TableId>> {
+        let shards = self.router.shards();
+        let mounted = shards.len();
+        if mounted == 0 {
+            return Err(Error::backend_message("no mounted table shards"));
+        }
+        let check = if cursor.mounted != mounted {
+            &shards[..]
+        } else {
+            &shards[cursor.next..cursor.next + 1]
+        };
+        #[cfg(test)]
+        {
+            cursor.probes += check.len();
+        }
+        match self.lookup_local_on(name, check) {
+            Ok(schema) => Ok(Some(schema.id)),
+            Err(Error::NotFound) => {
+                cursor.next = if cursor.mounted == mounted {
+                    (cursor.next + 1) % mounted
+                } else {
+                    0
+                };
+                cursor.mounted = mounted;
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn new(
         router: Arc<MicroStoreRouter>,
         config: TableRuntimeConfig,
@@ -370,6 +415,14 @@ impl MicroStoreTableRouter {
     }
 
     pub(super) fn lookup_local_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.lookup_local_on(name, &self.router.shards())
+    }
+
+    fn lookup_local_on(
+        &self,
+        name: &TableName,
+        shards: &[Arc<MicroStoreShard>],
+    ) -> Result<TableSchema> {
         if let Some(cached_id) = self.name_index.get(name.as_str()) {
             match self
                 .engine_for_table(cached_id)
@@ -383,8 +436,8 @@ impl MicroStoreTableRouter {
             }
         }
         let mut best: Option<(u64, TableSchema)> = None;
-        for shard in self.router.healthy_shards() {
-            let eng = self.resolve_shard_engine(&shard)?;
+        for shard in shards.iter().filter(|s| !s.is_fenced()) {
+            let eng = self.resolve_shard_engine(shard)?;
             match eng.get_table_schema_by_name(name) {
                 Ok(schema) => {
                     let gen_n = eng

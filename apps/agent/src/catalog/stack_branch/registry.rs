@@ -5,6 +5,7 @@
 mod checkpoint;
 mod plan;
 use super::cut::PlanIndex;
+use crate::runtime::microstore_routing::{MicroStoreTableRouter, PlatformDiscovery};
 use checkpoint::req_str;
 pub(super) use checkpoint::{decode_listing, decode_row, encode_checkpoint};
 use contracts::{
@@ -14,9 +15,8 @@ use contracts::{
     },
     table::{
         AttributeValue, ConditionExpr, EnsurePlatformTablesRequest, GetItemReq, Item, KeyCondition,
-        KeyScalar, MAX_QUERY_LIMIT, PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq,
-        QueryReq, ReturnValues, TableId, TableKey, TableName, TablePort, TransactWriteAction,
-        TransactWriteReq,
+        KeyScalar, MAX_QUERY_LIMIT, PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues,
+        TableId, TableKey, TableName, TablePort, TransactWriteAction, TransactWriteReq,
         platform_specs::{
             BRANCH_STACKS_BY_ACCOUNT_INDEX, BRANCH_STACKS_BY_STATE_INDEX, BRANCH_STACKS_TABLE,
             StackPlanPart, branch_platform_table_specs, branch_stack_attrs as attrs,
@@ -73,7 +73,8 @@ pub(super) struct ListReads {
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
     ensure: Arc<dyn PlatformTableEnsurePort>,
-    directory: Arc<dyn PartitionDirectoryPort>,
+    directory: Arc<MicroStoreTableRouter>,
+    pub(super) discovery: Mutex<PlatformDiscovery>,
     table_id: OnceLock<TableId>,
     // Keep physical GSI keys private. Eviction or Agent restart requires a fresh list.
     cursors: ShardedCache<String, ListCursor>,
@@ -86,12 +87,13 @@ impl StackRegistry {
     pub(super) fn new(
         table: Arc<dyn TablePort>,
         ensure: Arc<dyn PlatformTableEnsurePort>,
-        directory: Arc<dyn PartitionDirectoryPort>,
+        directory: Arc<MicroStoreTableRouter>,
     ) -> Self {
         Self {
             table,
             ensure,
             directory,
+            discovery: Mutex::default(),
             table_id: OnceLock::new(),
             cursors: ShardedCache::new(4096),
             recovery: Mutex::default(),
@@ -380,11 +382,9 @@ impl StackRegistry {
             return Ok(Some(id));
         }
         let name = TableName::parse(BRANCH_STACKS_TABLE).map_err(map_table_err)?;
-        match self.directory.get_table_schema_by_name(&name) {
-            Ok(schema) => Ok(Some(schema.id)),
-            Err(Error::NotFound) => Ok(None),
-            Err(err) => Err(map_table_err(err)),
-        }
+        self.directory
+            .discover_platform(&name, &mut self.discovery.lock())
+            .map_err(map_table_err)
     }
 
     /// Queries stuck rows in `state` with `updated_at_ms <= cutoff_ms` via synchronous GSI `by_state`.

@@ -496,6 +496,75 @@ fn reconcile_unprovisioned_registry_is_read_only() {
         Err(Error::NotFound)
     ));
     assert_eq!(fx.kv_key_set_across_all_shards(), before);
+    let reg = &fx.stack.registry;
+    let probes = || reg.discovery.lock().probes;
+    assert_eq!(probes(), 4);
+    for i in 1..=8 {
+        assert_eq!(
+            fx.stack.reconcile_once().unwrap(),
+            ReconcileReport::default()
+        );
+        assert_eq!(probes(), 4 + i);
+    }
+    assert_eq!(fx.kv_key_set_across_all_shards(), before);
+    // The next probe is shard zero. A failing lookup must not record a miss.
+    let key =
+        table::keys::global_meta_key(format!("table_names/{}", name.as_str()).as_bytes()).unwrap();
+    let shard = fx.router.primary_shard();
+    let write = |op| {
+        shard
+            .raw_store()
+            .commit_kv_ops(&[op], std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    write(volume::KvOp::Put(&key, b"bad"));
+    for _ in 0..2 {
+        assert!(matches!(
+            fx.stack.reconcile_once(),
+            Err(StackBranchError::Internal(_))
+        ));
+    }
+    write(volume::KvOp::Delete(&key));
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    let before = probes();
+    fx.router
+        .add_disk(DiskSpec {
+            disk_id: "more".into(),
+            control_path: fx.root.join("more"),
+            devices: Vec::new(),
+            media_class: MediaClass::Nvme,
+            shards_override: Some(1),
+        })
+        .unwrap();
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    assert_eq!(probes(), before + 5);
+    assert_eq!(reg.existing_table_id().unwrap(), None);
+    assert_eq!(probes(), before + 6);
+}
+
+#[test]
+fn idle_registry_observes_external_provisioning_on_next_sweep() -> Result<()> {
+    use contracts::table::{
+        EnsurePlatformTablesRequest,
+        platform_specs::{BRANCH_STACKS_TABLE, branch_platform_table_specs},
+    };
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let reg = &fx.stack.registry;
+    assert_eq!(reg.existing_table_id()?, None);
+    let provisioned = fx
+        .table_router
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: branch_platform_table_specs(),
+        })?;
+    let id = provisioned
+        .tables
+        .iter()
+        .find(|t| t.name == BRANCH_STACKS_TABLE)
+        .unwrap()
+        .table_id;
+    assert_eq!(reg.existing_table_id()?, Some(id));
+    assert_eq!(fx.stack.reconcile_once()?, ReconcileReport::default());
+    Ok(())
 }
 
 #[test]
@@ -1743,7 +1812,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     let reg = super::registry::StackRegistry::new(
         Arc::clone(&fx.table_router) as Arc<dyn TablePort>,
         Arc::clone(&fx.table_router) as Arc<dyn PlatformTableEnsurePort>,
-        Arc::clone(&fx.table_router) as Arc<dyn contracts::table::PartitionDirectoryPort>,
+        Arc::clone(&fx.table_router),
     );
     let current_row = reg.get(&ctx, "fenced-stack").unwrap().unwrap();
     let mut forged_old = current_row.clone();

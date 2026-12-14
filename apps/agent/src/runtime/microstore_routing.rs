@@ -29,4 +29,5 @@ pub use object::{MicroStoreObjectRouter, MicroStoreObjectScope};
 pub(crate) use pinning_tests::{CatalogAuthority, TestFixture};
 pub use platform_ids::table_id_conflicts_total;
 pub use table::MicroStoreTableRouter;
+pub(crate) use table::PlatformDiscovery;
 pub(crate) use table_batch::MicroStoreTx2pcResolver;
