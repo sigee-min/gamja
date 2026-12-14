@@ -16,7 +16,7 @@ use crate::{
         AdmittedObjects, AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps,
         StackBranchService, TableUploadActivity, UserObjectRouter,
     },
-    config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
+    config::{AgentConfig, encode_hex, parse_hex16},
     lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
     table_runtime::{AgentAutoRagRpc, AutoRagBranchReader, TableRuntimeConfig},
 };
@@ -78,13 +78,7 @@ pub(super) fn init_data_services(
 ) -> Result<(DataServices, MultiplexServices)> {
     let owner = storage.primary_owner();
     let router = &storage.microstore_router;
-    let replica_id = config
-        .replication
-        .as_ref()
-        .map(|r| r.replica_id)
-        .or(config.identity.replica_id)
-        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
-
+    let replica_id = storage.slab_plane.local_replica();
     let opened_tables = open_table_services(config, storage, replica_id)?;
     let table_router = opened_tables.table_router;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(

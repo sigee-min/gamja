@@ -154,13 +154,6 @@ pub(super) fn start_rpc_and_metrics(
                 }
             })
         };
-        if repl_shield.replication.is_none() {
-            let local = data.replica_id;
-            let resolve = leader.clone();
-            data.table_router.attach_standalone_owner(move |group| {
-                resolve(group).is_ok_and(|ep| ep.replica_id == Some(local))
-            })?;
-        }
         data.table_router.attach_decision_peers(move |group| {
             peers.table_client(leader(group)?.address, Duration::from_secs(5))
         })?;

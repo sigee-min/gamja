@@ -71,6 +71,10 @@ fn id16(n: u8) -> [u8; 16] {
 fn rep(n: u8) -> ReplicaId {
     ReplicaId(id16(n))
 }
+// The incident group can lose quorum while Autopilot still needs its tables.
+fn platform_group() -> ReplicaGroupId {
+    grp(10)
+}
 fn grp(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
 }
@@ -391,7 +395,7 @@ impl contracts::table::PartitionDirectoryPort for MockPlatformTableAgent {
                 table_id,
                 start_key: Vec::new(),
                 end_key: None,
-                group_id: grp(9),
+                group_id: platform_group(),
                 epoch: 1,
             }],
         })
@@ -498,8 +502,15 @@ impl contracts::table::TablePort for MockPlatformTableAgent {
     }
 }
 
-fn mk_agent_at(id: u8, node: &str, rack: &str, role: ReplicaRole, rpc: String) -> AgentRecord {
-    let (rid, gid, rstr, now) = (rep(id).to_hex(), grp(9).to_hex(), to_j(&role), now_ms());
+fn mk_agent_at(
+    id: u8,
+    group: ReplicaGroupId,
+    node: &str,
+    rack: &str,
+    role: ReplicaRole,
+    rpc: String,
+) -> AgentRecord {
+    let (rid, gid, rstr, now) = (rep(id).to_hex(), group.to_hex(), to_j(&role), now_ms());
     de(&format!(
         r#"{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","rpc_addr":"{rpc}","role":{rstr},"node_state":"active","last_heartbeat_ms":{now},"zone":"az-a","last_status":{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","node_state":"active","role":{rstr},"group_id":"{gid}","last_term":2,"last_order":200,"committed_order":200,"applied_order":200,"generation":7,"uptime_secs":900,"version":"0.1.0","rpc_addr":"{rpc}","disk":{{"capacity_bytes":1000000000,"committed_bytes":400000000,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":512000000,"used_bytes":128000000,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
     ))
@@ -637,6 +648,7 @@ fn start_mock_controller(
         ag_c.as_bytes(),
         ag_k.as_bytes(),
     );
+    let term = grp_rec.term;
     let st = Arc::new(MockCtrl {
         ca_pem: ca_arc.cert_pem().into(),
         pki_dir: Some(pki_dir),
@@ -650,6 +662,7 @@ fn start_mock_controller(
             agents: vec![
                 mk_agent_at(
                     2,
+                    grp_rec.group_id,
                     "node-01",
                     "rack-a",
                     ReplicaRole::Primary,
@@ -657,6 +670,7 @@ fn start_mock_controller(
                 ),
                 mk_agent_at(
                     3,
+                    grp_rec.group_id,
                     "node-02",
                     "rack-a",
                     ReplicaRole::Follower,
@@ -664,14 +678,41 @@ fn start_mock_controller(
                 ),
                 mk_agent_at(
                     4,
+                    grp_rec.group_id,
                     "node-03",
                     "rack-b",
                     ReplicaRole::Follower,
                     agent_addr.clone(),
                 ),
-                mk_agent_at(5, "node-maint", "rack-b", ReplicaRole::Follower, agent_addr),
+                mk_agent_at(
+                    5,
+                    grp_rec.group_id,
+                    "node-maint",
+                    "rack-b",
+                    ReplicaRole::Follower,
+                    agent_addr.clone(),
+                ),
+                mk_agent_at(
+                    6,
+                    platform_group(),
+                    "platform",
+                    "rack-c",
+                    ReplicaRole::Primary,
+                    agent_addr,
+                ),
             ],
-            groups: vec![grp_rec],
+            groups: vec![
+                grp_rec,
+                ReplicaGroupRecord {
+                    group_id: platform_group(),
+                    leader_replica: rep(6),
+                    members: vec![rep(6)],
+                    term,
+                    erasure: None,
+                    last_promotion_ms: 0,
+                    sub_quorum_fail_closed: false,
+                },
+            ],
             ..Default::default()
         }),
     });

@@ -4,6 +4,10 @@
 //! `TableId` allocator, get ids distinct from the existing tables, reach `Ready`, and converge
 //! again on a second activation against the same cluster.
 
+#[path = "common/enrolled.rs"]
+pub mod enrolled;
+use enrolled::enrolled_pair;
+
 use contracts::{
     controller::PeerRole,
     replication::{ReplicaGroupId, ReplicaId},
@@ -14,7 +18,6 @@ use contracts::{
         },
     },
 };
-use gamja_agent::AgentNode;
 use gamja_controller::{
     ControllerNode,
     config::{
@@ -122,9 +125,7 @@ fn table_id(client: &PooledTableClient, name: &str) -> Result<TableId> {
         .id)
 }
 
-#[tokio::test]
-async fn id_vault_activation_converges_after_agent_local_platform_tables_exist() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn controller(dir: &tempfile::TempDir) -> Result<(ControllerNode, CaAuthority, String)> {
     let ctrl_port = free_port();
     let ctrl_seed = format!("https://127.0.0.1:{ctrl_port}");
     let ctrl_cfg = ControllerConfig {
@@ -157,36 +158,78 @@ async fn id_vault_activation_converges_after_agent_local_platform_tables_exist()
         &root_key,
     )?;
 
-    let agent_pki = dir.path().join("agent-pki");
+    Ok((ControllerNode::start(ctrl_cfg)?, ca, ctrl_seed))
+}
+
+#[test]
+fn fresh_standalone_boot_commits_platform_ownership_and_serves_metadata() -> Result<()> {
+    use contracts::agent::AgentAdmin;
+    use enrolled::replicated_pair::k4_agent_cfg;
+    let dir = tempfile::tempdir()?;
+    let (ctrl, ca, seed) = controller(&dir)?;
+    let pki = dir.path().join("agent-pki");
+    sign_and_write_leaf(&ca, &pki, 204, PeerRole::Agent, "agent-1")?;
+    let mut cfg = k4_agent_cfg(
+        "agent-1",
+        "rack-a",
+        &dir.path().join("data"),
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        false,
+        32,
+    );
+    cfg.security.tls_dir = None;
+    cfg.cluster =
+        Some(toml::from_str(&format!("controller_seeds=[{seed:?}]\npki_dir={pki:?}")).unwrap());
+    let console_pki = dir.path().join("console-pki");
+    sign_and_write_leaf(&ca, &console_pki, 201, PeerRole::Console, "console-1")?;
+    let mut original = None;
+    for _ in 0..2 {
+        assert!(cfg.replication.is_none());
+        let node = gamja_agent::AgentNode::start(cfg.clone())?;
+        let status = node.agent_admin().status()?;
+        let groups = ctrl.store().list_replica_groups_arc()?;
+        assert_eq!(groups.len(), 1);
+        let group = &groups[0];
+        assert_eq!(group.members, [status.replica_id]);
+        assert_eq!(group.leader_replica, status.replica_id);
+        assert_eq!(Some(group.group_id), status.group_id);
+        assert_eq!(group.term, status.last_term);
+        assert_eq!(node.microstore_router().shards().len(), 4);
+        for shard in node.microstore_router().shards().iter() {
+            shard.runtime().read_fence()?;
+        }
+        let boot = settings(&seed, &console_pki, "console-1").to_bootstrap_config("console")?;
+        let console = transport::bootstrap(boot, None)?;
+        console.agent_pool().wait_ready(Duration::from_secs(20))?;
+        let tables = console.agent_pool().pooled_platform_table();
+        let ensured = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![auth_policies_spec()],
+        })?;
+        let entry = &ensured.tables[0];
+        assert_eq!(table_id(&tables, &entry.name)?, entry.table_id);
+        let directory = ctrl
+            .store()
+            .get_partition_directory(entry.table_id)?
+            .unwrap();
+        assert_eq!(directory.partitions.len(), 1);
+        assert_eq!(directory.partitions[0].group_id, group.group_id);
+        assert_eq!(original.get_or_insert(directory.clone()), &directory);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn id_vault_activation_converges_after_agent_local_platform_tables_exist() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (ctrl_node, ca, ctrl_seed) = controller(&dir)?;
     let console_pki = dir.path().join("console-pki");
     let id1_pki = dir.path().join("id1-pki");
     let id2_pki = dir.path().join("id2-pki");
-    sign_and_write_leaf(&ca, &agent_pki, 200, PeerRole::Agent, "agent-1")?;
     sign_and_write_leaf(&ca, &console_pki, 201, PeerRole::Console, "console-1")?;
     sign_and_write_leaf(&ca, &id1_pki, 202, PeerRole::IdVault, "id-vault-1")?;
     sign_and_write_leaf(&ca, &id2_pki, 203, PeerRole::IdVault, "id-vault-2")?;
 
-    let ctrl_node = ControllerNode::start(ctrl_cfg)?;
-    let agent_img = dir.path().join("agent-1.img");
-    drop(pool::Pool::create_image(
-        &agent_img,
-        64 << 20,
-        volume::Limits::default(),
-    )?);
-    let agent_toml = format!(
-        "node_id=\"agent-1\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\n\
-         heartbeat_interval_ms=100\nmax_blocking_workers=2\n\
-         drain_timeout_seconds=5\nbuckets_enabled=true\nshares_enabled=false\n\
-         [cluster]\ncontroller_seeds=[{:?}]\npki_dir={:?}\n\
-         [gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
-        agent_img.to_str().expect("p"),
-        ctrl_seed,
-        agent_pki.to_str().expect("p"),
-    );
-    let mut agent_cfg: gamja_agent::config::AgentConfig =
-        toml::from_str(&agent_toml).expect("acfg");
-    agent_cfg.network.metrics_bind = None;
-    let agent_node = AgentNode::start(agent_cfg)?;
+    let agents = enrolled_pair(dir.path(), &ca, &ctrl_seed, &ctrl_node)?;
 
     // Another service (Console here, gateways in Compose) creates agent-local platform tables
     // first, exactly as `auth::Authority::new` does through `AgentPool::platform_tables`.
@@ -241,7 +284,7 @@ async fn id_vault_activation_converges_after_agent_local_platform_tables_exist()
     first.shutdown().await?;
     tokio::task::spawn_blocking(move || {
         drop(console);
-        drop(agent_node);
+        drop(agents);
         drop(ctrl_node);
     })
     .await

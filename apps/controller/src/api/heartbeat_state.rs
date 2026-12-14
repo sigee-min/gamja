@@ -15,34 +15,25 @@ pub(super) fn build_agent_status(
     maintenance: &[MaintenanceKind],
     existing_status: Option<&AgentStatus>,
 ) -> AgentStatus {
-    let replication = match (
-        existing_status.and_then(|s| s.replication.clone()),
-        item.reconcile_report.clone(),
-    ) {
-        (Some(mut repl), report) => {
-            repl.last_reconcile = report;
-            Some(repl)
-        }
-        (None, Some(report)) => Some(ReplicationStatus {
-            role: item.role,
-            group: group_id.unwrap_or(ReplicaGroupId(item.replica_id.0)),
-            replica: item.replica_id,
-            term: AuthorityTerm(item.last_term),
-            committed_order: item.durable_order,
-            applied_order: item.durable_order,
-            fenced: item.node_state == NodeState::Fenced,
-            peers: Vec::new(),
-            local_shards: 0,
-            local_shard_bytes: 0,
-            stripe_manifests: 0,
-            last_reconcile: Some(report),
-            auto_seal: AutoSealStats::default(),
-            orphan_gc: OrphanShardGcStats::default(),
-        }),
-        (None, None) => None,
-    };
+    let replication = item.quorum.as_ref().map(|q| ReplicationStatus {
+        role: item.role,
+        group: group_id.unwrap_or(ReplicaGroupId(item.replica_id.0)),
+        replica: item.replica_id,
+        term: AuthorityTerm(item.last_term),
+        committed_order: item.durable_order,
+        applied_order: item.durable_order,
+        fenced: q.fenced || item.node_state == NodeState::Fenced,
+        peers: q.peers.clone(),
+        local_shards: 0,
+        local_shard_bytes: 0,
+        stripe_manifests: 0,
+        last_reconcile: item.reconcile_report.clone(),
+        auto_seal: AutoSealStats::default(),
+        orphan_gc: OrphanShardGcStats::default(),
+    });
     let (mut disk, mut memory, mut activity) =
         existing_status.map_or_else(Default::default, |s| (s.disk, s.memory, s.activity));
+    activity.draining = item.quorum.as_ref().is_some_and(|q| q.draining);
     (disk.capacity_bytes, disk.committed_bytes) = (item.capacity_bytes, item.committed_bytes);
     (
         memory.budget_bytes,
@@ -153,6 +144,31 @@ pub(super) fn group_requires_upsert(
     }
 }
 
+// Persist changes to the evidence used by platform placement, without
+// proposing a Raft write for every advancement of durable_order.
+pub(super) fn quorum_changed(previous: Option<&AgentStatus>, current: &AgentStatus) -> bool {
+    let Some(previous) = previous else {
+        return current.replication.is_some();
+    };
+    match (&previous.replication, &current.replication) {
+        (None, None) => false,
+        (Some(old), Some(new)) => {
+            old.group != new.group
+                || old.term != new.term
+                || old.role != new.role
+                || old.fenced != new.fenced
+                || previous.activity.draining != current.activity.draining
+                || old.peers.len() != new.peers.len()
+                || old
+                    .peers
+                    .iter()
+                    .zip(&new.peers)
+                    .any(|(a, b)| a.replica != b.replica || a.reachable != b.reachable)
+        }
+        _ => true,
+    }
+}
+
 pub(super) fn agent_durable_fields_changed(
     existing: Option<&AgentRecord>,
     replica_id: ReplicaId,
@@ -250,6 +266,13 @@ mod tests {
             activity_write_waiters: 0,
             activity_journal_waiters: 0,
             s3_fifo_hits_total: 10,
+            quorum: reconcile_report
+                .as_ref()
+                .map(|_| contracts::controller::HeartbeatQuorum {
+                    fenced: false,
+                    draining: false,
+                    peers: vec![],
+                }),
             reconcile_report,
         }
     }

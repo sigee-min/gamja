@@ -190,6 +190,26 @@ impl NodeDescriptor {
     }
 }
 
+/// Current quorum evidence. An explicitly empty peer set proves a local
+/// quorum whereas an absent report cannot establish ownership.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeartbeatQuorum {
+    pub fenced: bool,
+    pub draining: bool,
+    pub peers: Vec<crate::replication::PeerStatus>,
+}
+
+impl HeartbeatQuorum {
+    pub fn from_status(status: &crate::agent::AgentStatus) -> Option<Self> {
+        status.replication.as_ref().map(|r| Self {
+            fenced: r.fenced,
+            draining: status.activity.draining,
+            peers: r.peers.clone(),
+        })
+    }
+}
+
 /// Compact per-tick volatile heartbeat state for a single agent node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,6 +240,8 @@ pub struct HeartbeatItem {
     pub s3_fifo_hits_total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconcile_report: Option<ReconcileReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quorum: Option<HeartbeatQuorum>,
 }
 
 impl HeartbeatItem {

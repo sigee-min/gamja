@@ -620,11 +620,9 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         64 << 20,
         true,
     )?;
-    let cluster_slab: Arc<dyn SlabPort> = Arc::new(SlabFabric::open_embedded_image(
-        dir.path().join("cluster-slabs.img"),
-        volume::block_container::MIN_CONTAINER_CAPACITY,
-        None,
-    )?);
+    // This TCP harness replicates the journal only. Share the slab backing
+    // that actually receives the primary's approved table acquisitions.
+    let cluster_slab = Arc::clone(c.rt_p.pool().blob().slab());
     let open_tr = |rt: &Arc<Runtime>| {
         let cfg = TableRuntimeConfig::default();
         let pid = cfg.partition_id;

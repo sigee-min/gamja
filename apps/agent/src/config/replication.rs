@@ -130,6 +130,21 @@ pub struct ReplicationConfig {
 }
 
 impl ReplicationConfig {
+    pub(crate) fn single_member(replica_id: ReplicaId, catchup_directory: PathBuf) -> Self {
+        Self {
+            replica_id,
+            group_id: ReplicaGroupId(replica_id.0),
+            role: ReplicationRole::Primary,
+            term: default_term(),
+            catchup_directory,
+            max_catchup_bytes: default_max_catchup_bytes(),
+            rpc_timeout_ms: default_rpc_timeout_ms(),
+            backing_devices: Vec::new(),
+            peers: Vec::new(),
+            reconcile: ReconcilePolicy::default(),
+        }
+    }
+
     pub fn rpc_timeout(&self) -> Duration {
         Duration::from_millis(self.rpc_timeout_ms)
     }

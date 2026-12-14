@@ -391,12 +391,7 @@ impl ControllerClient {
         }
         let mut groups = std::collections::BTreeSet::new();
         for group in &reply.groups {
-            group.validate()?;
-            if group.members.len() < 2
-                || group.erasure.is_some()
-                || group.sub_quorum_fail_closed
-                || !groups.insert(group.group_id)
-            {
+            if !group.is_quorum_group() || !groups.insert(group.group_id) {
                 return Err(Error::resource_exhausted("platform placement unavailable"));
             }
         }

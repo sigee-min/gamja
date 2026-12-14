@@ -80,6 +80,10 @@ fn enqueue(tx: &mut TableWriteTx, id: TableId, pk: &KeyScalar, task: Retirement)
     tx.put(&key, SUBROW_PREFIXES[0].as_bytes())
 }
 
+// A tag without a namespace denotes a reference acquired on every replica.
+// Local pins retain their four-byte namespace, including imported split pins.
+const REPLICATED_PIN: &[u8] = b"R";
+
 pub(super) fn release_preimage(
     tx: &mut TableWriteTx,
     t: &ItemTransition<'_>,
@@ -94,6 +98,11 @@ pub(super) fn release_preimage(
     let owner = tx.get(&pin)?;
     if owner.is_some() {
         tx.delete(&pin)?;
+        if owner.as_deref() == Some(REPLICATED_PIN) {
+            // The owner approval retires the reference on every replica.
+            t.old.schedule_releases(tx);
+            return Ok(());
+        }
     }
     if let Some((intent, value)) = build_release_intent_entry(b"kvstore", row_key, &t.old.releases)?
     {
@@ -123,7 +132,12 @@ pub(super) fn record_pin(
         // A metadata tag keeps the owner distinct from slab row tags during drop.
         let mut value = [0; 5];
         value[1..].copy_from_slice(&owner.to_be_bytes());
-        tx.put(&keys::kv_pin_key(t.schema.id, t.key)?, &value)?;
+        let pin = if tx.has_replicated_acquisitions() {
+            REPLICATED_PIN
+        } else {
+            &value
+        };
+        tx.put(&keys::kv_pin_key(t.schema.id, t.key)?, pin)?;
     }
     Ok(())
 }

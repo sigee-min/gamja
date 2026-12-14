@@ -44,6 +44,9 @@ pub struct MemTable {
 }
 
 impl MemTable {
+    /// Advertise this owner in controller fixtures serving the in-memory directory.
+    pub const GROUP_ID: ReplicaGroupId = ReplicaGroupId(1u128.to_be_bytes());
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -1034,7 +1037,7 @@ impl PartitionDirectoryPort for MemTable {
                 table_id,
                 start_key: Vec::new(),
                 end_key: None,
-                group_id: ReplicaGroupId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                group_id: Self::GROUP_ID,
                 epoch: 1,
             }],
         })
@@ -1046,7 +1049,7 @@ impl PartitionDirectoryPort for MemTable {
             table_id,
             start_key: Vec::new(),
             end_key: None,
-            group_id: ReplicaGroupId([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            group_id: Self::GROUP_ID,
             epoch: 1,
         })
     }

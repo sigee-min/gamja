@@ -101,6 +101,7 @@ pub enum KvCommitStatus {
 pub trait KvDurabilityPort: Send + Sync {
     /// Replicated table owners provide a fenced acquisition group. Local stores
     /// without a replication journal use their ordinary scoped slab guard.
+    #[cfg(feature = "control")]
     fn table_acquisitions(
         self: std::sync::Arc<Self>,
     ) -> Result<Option<Box<dyn crate::slab::acquisition::TableAcquisitions>>> {

@@ -104,6 +104,7 @@ pub trait AcquisitionPort: Send + Sync {
 
 /// A shard-owned group of table references. Prepared and acquired receipts
 /// outlive this handle. Dropping it never decides the publication outcome.
+#[cfg(feature = "control")]
 pub trait TableAcquisitions: Send + Sync {
     fn put(&mut self, raw: &[u8]) -> model::Result<ExtentPtr>;
     fn pin(&mut self, ptr: ExtentPtr) -> model::Result<()>;

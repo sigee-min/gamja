@@ -90,6 +90,18 @@ fn sample_heartbeat_item(n: u8, include_descriptor: bool) -> HeartbeatItem {
         activity_write_waiters: 1,
         activity_journal_waiters: 2,
         s3_fifo_hits_total: 100 + u64::from(n),
+        quorum: n
+            .is_multiple_of(2)
+            .then(|| crate::controller::HeartbeatQuorum {
+                fenced: false,
+                draining: false,
+                peers: vec![crate::replication::PeerStatus {
+                    replica: replica_id(n + 1),
+                    node: "peer".into(),
+                    reachable: true,
+                    durable_order: 5,
+                }],
+            }),
         reconcile_report: match n % 3 {
             0 => None,
             1 => Some(ReconcileReport::default()),
@@ -709,7 +721,7 @@ fn wrong_magic_and_oversized_counts_fail_closed() {
     // Forge a valid BLAKE3-sealed frame claiming MAX_HEARTBEAT_BATCH + 1 entries.
     let oversized_hb = seal_versioned_frame(
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        CTRL_WIRE_VERSION,
+        super::heartbeat::HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         16,
         |w: &mut BinaryWriter| {
@@ -726,7 +738,7 @@ fn wrong_magic_and_oversized_counts_fail_closed() {
     // Forge a valid BLAKE3-sealed frame claiming 0 heartbeat entries.
     let empty_hb = seal_versioned_frame(
         Magic::CtrlHeartbeatBatchReq.as_bytes(),
-        CTRL_WIRE_VERSION,
+        super::heartbeat::HEARTBEAT_REQUEST_VERSION,
         WIRE_ENDIAN,
         16,
         |w: &mut BinaryWriter| {

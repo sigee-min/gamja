@@ -65,7 +65,16 @@ pub(crate) fn assign_initial_partition_group(
     })? {
         return Ok((group.clone(), false));
     }
-    Ok((allocate_replica_group(store, now_ms, &[])?, true))
+    // A rejected primary cannot be repurposed as a new group while enrolling.
+    let rejected: BTreeSet<_> = groups
+        .iter()
+        .filter(|g| g.members.len() == 1)
+        .map(|g| g.leader_replica)
+        .collect();
+    Ok((
+        allocate_replica_group(store, now_ms, &rejected, false)?,
+        true,
+    ))
 }
 
 /// Reuse the controller's existing initial placement policy without provisioning voters.
@@ -74,26 +83,29 @@ pub(crate) fn initial_committed_group<'a>(
     mut agent: impl FnMut(ReplicaId) -> Result<Option<Arc<AgentRecord>>>,
 ) -> Result<Option<&'a ReplicaGroupRecord>> {
     for group in groups {
-        if group.erasure.is_some() || group.members.len() < 2 || group.sub_quorum_fail_closed {
+        if !group.is_quorum_group() {
             continue;
         }
         if let Some(leader) = agent(group.leader_replica)?
             && leader.node_state == NodeState::Active
             && leader.role == ReplicaRole::Primary
         {
+            // A primary may heartbeat before its configured followers. Only
+            // explicit zero-peer status proves this is a live single-agent group.
+            if group.members.len() == 1
+                && binding::live_quorum(
+                    group,
+                    |_| Ok(Arc::clone(&leader)),
+                    |a| a.last_status.clone().ok_or(Error::NotFound),
+                )
+                .is_err()
+            {
+                continue;
+            }
             return Ok(Some(group));
         }
     }
     Ok(None)
-}
-
-/// Allocate a deterministic Tier 1 quorum `ReplicaGroupRecord` using `crates/placement`.
-pub(crate) fn allocate_replica_group(
-    store: &ControllerStore,
-    now_ms: u64,
-    prefer_exclude: &[ReplicaId],
-) -> Result<ReplicaGroupRecord> {
-    allocate_replica_group_inner(store, now_ms, prefer_exclude, false)
 }
 
 /// Select an independent live target group for replicated sources for a partition split (B6).
@@ -104,13 +116,18 @@ pub(crate) fn allocate_split_target_group(
     now_ms: u64,
     source_members: &[ReplicaId],
 ) -> Result<ReplicaGroupRecord> {
-    allocate_replica_group_inner(store, now_ms, source_members, true)
+    allocate_replica_group(
+        store,
+        now_ms,
+        &source_members.iter().copied().collect(),
+        true,
+    )
 }
 
-fn allocate_replica_group_inner(
+fn allocate_replica_group(
     store: &ControllerStore,
     now_ms: u64,
-    exclude: &[ReplicaId],
+    exclude: &BTreeSet<ReplicaId>,
     require_independent: bool,
 ) -> Result<ReplicaGroupRecord> {
     let agents: Vec<Arc<AgentRecord>> = store
@@ -124,35 +141,26 @@ fn allocate_replica_group_inner(
                         .is_none_or(|s| s.role == ReplicaRole::Standalone && s.group_id.is_none())
             } else {
                 a.role != ReplicaRole::Follower
+                    && (a.role != ReplicaRole::Primary || !exclude.contains(&a.replica_id))
             }
         })
         .cloned()
         .collect();
-    let all_targets = build_replica_targets(&agents)?;
+    let mut all_targets = build_replica_targets(&agents)?;
+    if !all_targets.iter().any(|t| !t.draining && !t.unhealthy) {
+        return Err(Error::ResourceExhausted(
+            "no active healthy agents available for table partition placement".into(),
+        ));
+    }
+    if require_independent {
+        all_targets.retain(|t| !exclude.contains(&t.replica));
+    }
     let healthy_nodes: BTreeSet<&str> = all_targets
         .iter()
         .filter(|t| !t.draining && !t.unhealthy)
         .map(|t| t.node.as_str())
         .collect();
     if healthy_nodes.is_empty() {
-        return Err(Error::ResourceExhausted(
-            "no active healthy agents available for table partition placement".into(),
-        ));
-    }
-
-    let exclude_set: BTreeSet<ReplicaId> = exclude.iter().copied().collect();
-    let non_excluded: Vec<ReplicaTarget> = all_targets
-        .iter()
-        .filter(|t| !exclude_set.contains(&t.replica))
-        .cloned()
-        .collect();
-    let non_excluded_nodes: BTreeSet<&str> = non_excluded
-        .iter()
-        .filter(|t| !t.draining && !t.unhealthy)
-        .map(|t| t.node.as_str())
-        .collect();
-
-    if require_independent && non_excluded_nodes.is_empty() {
         return Err(Error::Conflict(
             "partition split requires at least one independent healthy target replica outside the source group".into(),
         ));
@@ -173,24 +181,14 @@ fn allocate_replica_group_inner(
         saw_healthy
     };
 
-    let (chosen_targets, replica_count) = if !non_excluded_nodes.is_empty() {
-        let count = if !targets_are_standalone(&non_excluded) && non_excluded_nodes.len() >= 3 {
-            3.min(MAX_REPLICAS_PER_GROUP)
-        } else {
-            1
-        };
-        (non_excluded.as_slice(), count)
+    let replica_count = if !targets_are_standalone(&all_targets) && healthy_nodes.len() >= 3 {
+        3.min(MAX_REPLICAS_PER_GROUP)
     } else {
-        let count = if !targets_are_standalone(&all_targets) && healthy_nodes.len() >= 3 {
-            3.min(MAX_REPLICAS_PER_GROUP)
-        } else {
-            1
-        };
-        (all_targets.as_slice(), count)
+        1
     };
 
     let group_id = store.allocate_replica_group_id()?;
-    let plan = plan_quorum_group(group_id, replica_count, 1, chosen_targets)?;
+    let plan = plan_quorum_group(group_id, replica_count, 1, &all_targets)?;
     let mut members: Vec<ReplicaId> = plan.members.iter().map(|m| m.replica).collect();
     members.sort();
 

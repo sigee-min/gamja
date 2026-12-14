@@ -12,7 +12,9 @@ use std::{
 };
 
 impl ReplicationCluster {
-    pub fn planned_step_down(&self, req: StepDownRequest) -> Result<StepDownReply> {
+    // Local handoff primitives only. External callers must use the admin
+    // service so enrolled groups can commit the new term via the controller.
+    pub(crate) fn planned_step_down(&self, req: StepDownRequest) -> Result<StepDownReply> {
         req.validate()?;
         if req.group != self.meta.config.group_id {
             return Err(Error::InvalidArgument("step-down group_id mismatch".into()));
@@ -45,7 +47,7 @@ impl ReplicationCluster {
     ///    Primary); fail closed without switching role if quorum fails.
     /// 5. ONLY after `ReadFence` + catch-up succeed, switch `Runtime` quorum and flip role to
     ///    `Primary` and wake an immediate heartbeat to `gamja-controller`.
-    pub fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
+    pub(crate) fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
         req.validate()?;
         if req.group != self.meta.config.group_id {
             return Err(Error::InvalidArgument(
