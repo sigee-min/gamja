@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::table::{
     MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType, TableId,
-    TableSchema, decode_table_schema,
+    TableSchema, decode_persisted_table_schema,
 };
 use model::{
     Error, Result,
@@ -186,7 +186,7 @@ pub(crate) fn load_stream_gens_for_poll(
         return Ok(stored.into_iter().map(|e| e.generation).collect());
     }
     let schema_key = keys::meta_key(schema.id, b"schema")?;
-    let schema = snap.get_with(&schema_key, decode_table_schema)?;
+    let schema = snap.get_with(&schema_key, decode_persisted_table_schema)?;
     Ok(schema
         .as_ref()
         .and_then(|s| s.stream_specification.as_ref())

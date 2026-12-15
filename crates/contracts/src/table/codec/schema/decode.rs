@@ -236,21 +236,28 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub(crate) fn read_schema(&mut self) -> Result<TableSchema> {
+    pub(in crate::table::codec) fn read_schema_prefix(
+        &mut self,
+        with_incarnation: bool,
+    ) -> Result<TableSchema> {
         let id = TableId(self.u64()?);
-        let mut schema = self.read_spec_fields()?.into_schema(id);
+        Ok(self.read_spec_fields(with_incarnation)?.into_schema(id))
+    }
+
+    pub(crate) fn read_schema(&mut self) -> Result<TableSchema> {
+        let mut schema = self.read_schema_prefix(true)?;
         schema.schema_version = self.u64()?;
         schema.stream_specification = self.read_stream_specification()?;
         Ok(schema)
     }
 
     pub(crate) fn read_table_spec(&mut self) -> Result<TableSpec> {
-        let mut spec = self.read_spec_fields()?;
+        let mut spec = self.read_spec_fields(true)?;
         spec.stream_specification = self.read_stream_specification()?;
         Ok(spec)
     }
 
-    fn read_spec_fields(&mut self) -> Result<TableSpec> {
+    fn read_spec_fields(&mut self, with_incarnation: bool) -> Result<TableSpec> {
         let name = self.str(255)?;
         let ownership = match self.u8()? {
             0 => TableOwnership::User,
@@ -335,7 +342,7 @@ impl<'a> Reader<'a> {
                 write_capacity_units: self.u64()?,
             },
             created_at_ms: self.u64()?,
-            incarnation: self.u64()?,
+            incarnation: if with_incarnation { self.u64()? } else { 0 },
             stream_specification: None,
         })
     }

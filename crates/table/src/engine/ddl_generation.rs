@@ -6,7 +6,9 @@ use crate::engine::{
     schema_cache::{global_table_generation_key, global_table_id_key, global_table_name_key},
     write_tx,
 };
-use contracts::table::{TableGeneration, TableId, TableName, TableSchema, decode_table_schema};
+use contracts::table::{
+    TableGeneration, TableId, TableName, TableSchema, decode_persisted_table_schema,
+};
 use model::{Error, Result};
 
 fn stamp_generation_activated_at(
@@ -73,7 +75,7 @@ impl TableEngine {
                     ));
                 }
                 let raw_new = tx.get(&new_global_id_key)?.ok_or(Error::NotFound)?;
-                let new_schema = decode_table_schema(&raw_new)?;
+                let new_schema = decode_persisted_table_schema(&raw_new)?;
                 if new_schema.name != name.as_str() {
                     return Err(Error::Conflict(
                         format!(
@@ -122,7 +124,7 @@ impl TableEngine {
             let _write_guard = self.lock_write_shard(table_id);
             let (schema, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
                 let raw = tx.get(&global_id_key)?.ok_or(Error::NotFound)?;
-                let schema = decode_table_schema(&raw)?;
+                let schema = decode_persisted_table_schema(&raw)?;
                 if schema.name != name.as_str() {
                     return Err(Error::Conflict(
                         format!("table {} name mismatch", table_id.get()).into(),

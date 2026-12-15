@@ -69,7 +69,8 @@ enum FrameKind {
     TransactAction = 7,
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
-    // Standalone schema kinds 2 and 10 are retired.
+    StoredSchemaV1 = 2,
+    StoredSchemaV2 = 10,
     TableSchema = 11,
     // Earlier tags lacked the authority deadline or durable replica routes.
     Decision = 14,
@@ -341,6 +342,22 @@ pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
 }
 
+/// Decode a schema from durable Table metadata. The storage tags predate RPC V4.
+/// Only the current format is written. Older records remain readable in place.
+pub fn decode_persisted_table_schema(bytes: &[u8]) -> Result<TableSchema> {
+    let kind = match bytes.get(TABLE_WIRE_MAGIC.len()).copied() {
+        Some(tag) if tag == FrameKind::StoredSchemaV1 as u8 => FrameKind::StoredSchemaV1,
+        Some(tag) if tag == FrameKind::StoredSchemaV2 as u8 => FrameKind::StoredSchemaV2,
+        _ => return decode_table_schema(bytes),
+    };
+    decode_framed(bytes, kind, |r| {
+        let schema = r.read_schema_prefix(kind == FrameKind::StoredSchemaV2)?;
+        schema.validate()?;
+        Ok(schema)
+    })
+}
+
+/// Decode a standalone schema on the wire. Only the current layout is accepted.
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
     decode_framed(bytes, FrameKind::TableSchema, |r| {
         let schema = r.read_schema()?;
