@@ -3,6 +3,7 @@ pub mod bucket;
 pub mod function;
 pub mod iam;
 pub mod mutation;
+pub mod publication;
 pub mod rdb;
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
 use model::binary::Magic;
@@ -57,12 +58,21 @@ impl fmt::Display for StackTarget {
 
 /// Exclusive deployment lease token guarding journal, commit and driver mutations.
 /// Tokens must be unique across acquisitions of the same deployment, including after restart.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lease {
     pub token: String,
     pub holder: String,
     pub expires_at_ms: u64,
+}
+
+impl fmt::Debug for Lease {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Lease")
+            .field("holder", &self.holder)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Errors returned by the registry implementations.

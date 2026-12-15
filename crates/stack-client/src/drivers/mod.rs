@@ -261,7 +261,7 @@ impl Data {
         let revision = (self.kind != Kind::Bucket).then_some(live.revision);
         let op = canonical_json_digest(&(
             fence.target(),
-            fence.lease().token,
+            fence.lease().acquisition_id(),
             &node.addr,
             &action,
             revision,

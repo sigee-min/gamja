@@ -23,12 +23,25 @@ fn incarnation(arn: &str, generation: u64) -> PhysicalId {
 }
 
 impl Publications {
+    #[cfg(test)]
     pub(crate) fn queue_plan(
         &self,
         engine: &SqsEngine,
         scope: &Scope<'_>,
         intent: &Intent,
         change: &QueueChange,
+    ) -> Result<(Descriptor, impl PublicationParticipant + use<>)> {
+        change.validate_shape().map_err(storage)?;
+        self.queue_plan_from(engine, scope, intent, change, self.lookup(scope, intent)?)
+    }
+
+    fn queue_plan_from(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        change: &QueueChange,
+        prior: Option<PhysicalId>,
     ) -> Result<(Descriptor, impl PublicationParticipant + use<>)> {
         change.validate_shape().map_err(storage)?;
         let arn = queue_scope(engine, scope, intent)?;
@@ -45,7 +58,7 @@ impl Publications {
         let owner_digest =
             model::hex::decode_array_lower::<32>(digest(change)?.as_str(), "invalid queue digest")
                 .map_err(storage)?;
-        let (id, action) = match self.lookup(scope, intent)? {
+        let (id, action) = match prior {
             Some(original) => {
                 self.queue_row(engine, intent)?;
                 (original, None)
@@ -76,9 +89,7 @@ impl Publications {
         ))
     }
 
-    /// The locked lease revision, receipt and conditional queue image share
-    /// one deadline-guarded decision. Delete publishes a durable tombstone,
-    /// then resumes generation-specific cleanup even after a lost reply.
+    #[cfg(test)]
     pub(crate) fn publish_queue(
         &self,
         engine: &SqsEngine,
@@ -87,7 +98,25 @@ impl Publications {
         intent: &Intent,
         change: &QueueChange,
     ) -> Attempt<PhysicalId> {
-        let (descriptor, participant) = self.queue_plan(engine, scope, intent, change)?;
+        change.validate_shape().map_err(storage)?;
+        let prior = self.replay(scope, lease, intent)?.map(|r| r.incarnation);
+        self.publish_queue_from(engine, scope, lease, intent, change, prior)
+    }
+
+    /// The locked lease revision, receipt and conditional queue image share
+    /// one deadline-guarded decision. Delete publishes a durable tombstone,
+    /// then resumes generation-specific cleanup even after a lost reply.
+    pub(super) fn publish_queue_from(
+        &self,
+        engine: &SqsEngine,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        change: &QueueChange,
+        prior: Option<PhysicalId>,
+    ) -> Attempt<PhysicalId> {
+        let (descriptor, participant) =
+            self.queue_plan_from(engine, scope, intent, change, prior)?;
         let id = self.attempt(scope, lease, &descriptor, &participant)?;
         if let QueueChange::Delete { revision } = change {
             let pk = SqsCatalog::queue_pk(&intent.target.account, intent.name.as_str());
@@ -199,7 +228,7 @@ mod tests {
         for (source, entry, check) in [
             (
                 include_str!("queue.rs"),
-                "fn queue_plan(",
+                "fn queue_plan_from(",
                 "change.validate_shape().map_err(storage)?;",
             ),
             (

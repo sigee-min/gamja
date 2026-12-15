@@ -1562,7 +1562,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         ])
         .unwrap();
     let target = StackTarget::new("root", "shop", "main");
-    let Response::Lease(lease) =
+    let Response::Lease(mut lease) =
         transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
             &stack.id_pool,
             &contracts::stack_rpc::Request {
@@ -1581,6 +1581,21 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     else {
         panic!("missing lease")
     };
+    // This fixture owns the private registry endpoint. Bind its lease to the
+    // same signing principal the gateway will resolve for the HTTP request.
+    let session = authority.signing_session(&ak).await.unwrap().unwrap();
+    let principal = session.authz_principal().unwrap();
+    lease.token = contracts::stack_rpc::publication::Publication {
+        session: contracts::stack_rpc::publication::SigningSession::verified(&ak).unwrap(),
+        account: principal.namespace(),
+        arn: principal.arn(),
+        userid: principal.userid(),
+        region: "us-east-1",
+        target: &target,
+        destroy: false,
+    }
+    .issue(&lease, "fixture-ciphertext")
+    .unwrap();
     let (cert, key) = stack.wrong_role_client_pems();
     let pool = AgentPool::direct(
         AgentEndpoint::direct(stack.agent.rpc_addr()),

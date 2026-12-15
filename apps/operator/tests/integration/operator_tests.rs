@@ -21,7 +21,7 @@ use auth::{
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use contracts::{
-    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    table::{PlatformTableClient, TablePort},
     test_support::MemTable,
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
@@ -886,6 +886,7 @@ fn publish_driver_bucket(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Enrollment {
+    Publication,
     Primary,
     Unbound,
     OtherNamespace,
@@ -894,8 +895,14 @@ enum Enrollment {
     Allowed,
 }
 
+mod publication;
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_lease_survives_retry_and_agent_restart() -> Result<()> {
+    namespace_exchange(Enrollment::Publication).await
+}
+
 async fn namespace_exchange(case: Enrollment) -> Result<()> {
-    let allowed = case == Enrollment::Allowed;
+    let allowed = matches!(case, Enrollment::Allowed | Enrollment::Publication);
     use contracts::{
         ops::{WorkloadOidcIssuerConfig, auth::OperatorBinding},
         table::platform_specs::*,
@@ -953,13 +960,24 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     ));
 
     // 2. Open an in-process IdVaultService trusting the mock K8s OIDC issuer.
-    let mem = Arc::new(MemTable::default());
-    let ids = ensure_vault_tables(mem.as_ref(), mem.as_ref())?;
-    let table_port: Arc<dyn TablePort> = Arc::clone(&mem) as Arc<dyn TablePort>;
-    let platform_tables = PlatformTableClient::new(
-        Arc::clone(&table_port),
-        Arc::clone(&mem) as Arc<dyn PlatformTableEnsurePort>,
-    );
+    let agent = (case == Enrollment::Publication)
+        .then(publication::Agent::start)
+        .transpose()?;
+    let (ids, table_port, platform_tables) = if let Some(agent) = &agent {
+        let remote = Arc::new(agent.vault.pooled_platform_table());
+        (
+            ensure_vault_tables(remote.as_ref(), remote.as_ref())?,
+            remote.clone() as Arc<dyn TablePort>,
+            PlatformTableClient::from_unified(remote),
+        )
+    } else {
+        let mem = Arc::new(MemTable::default());
+        (
+            ensure_vault_tables(mem.as_ref(), mem.as_ref())?,
+            mem.clone() as Arc<dyn TablePort>,
+            PlatformTableClient::from_unified(mem),
+        )
+    };
     let mut auth_cfg = AuthConfig::new("http://127.0.0.1:8084")?;
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.authz.security_max_staleness_secs = 3600;
@@ -968,11 +986,15 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     if case == Enrollment::Primary {
         auth_cfg.providers.oidc = Some(oidc);
     }
-    platform_tables.ensure_tables(&[
+    let setup = agent
+        .as_ref()
+        .map(|a| PlatformTableClient::from_unified(a.node.table_router().expect("router")));
+    setup.as_ref().unwrap_or(&platform_tables).ensure_tables(&[
         auth_resource_policies_spec(),
         shield_quarantine_spec(),
         idp_directory_spec(),
     ])?;
+    drop(setup);
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     if case != Enrollment::Primary {
         authority
@@ -1029,6 +1051,10 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         },
         Some(Arc::new(InMemoryMailSender::default())),
     );
+    let svc = match &agent {
+        Some(agent) => svc.with_stack_pool(agent.vault.clone()),
+        None => svc,
+    };
     svc.bootstrap_auto_unseal()?;
 
     let root = ActorAuthority::root();
@@ -1051,7 +1077,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
                 "Version": "2012-10-17",
                 "Statement": [{
                     "Effect": "Allow",
-                    "Action": ["s3:*"],
+                    "Action": if agent.is_some() {vec!["s3:*","stack:*","sqs:*"]} else {vec!["s3:*"]},
                     "Resource": "*"
                 }]
             })
@@ -1155,9 +1181,9 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
 
     // 5. Allowed namespace receives valid ASIA... session credentials; mismatched namespace is denied.
     let creds = NamespaceCredentials::new(
-        kube_client,
+        kube_client.clone(),
         HttpClient::new(HttpClientConfig::default())?,
-        sts_endpoint,
+        sts_endpoint.clone(),
         "gamja-sts",
     );
 
@@ -1171,6 +1197,26 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         session.access_key_id
     );
     assert!(session.session_token.is_some());
+    if let Some(agent) = agent {
+        let other = NamespaceCredentials::new(
+            kube_client,
+            HttpClient::new(HttpClientConfig::default())?,
+            sts_endpoint.clone(),
+            "gamja-sts",
+        );
+        Box::pin(publication::exercise(
+            agent,
+            &svc,
+            &creds,
+            &other,
+            &sts_endpoint,
+        ))
+        .await?;
+        let _ = sts_stop.send(true);
+        let _ = jwks_stop.send(true);
+        k8s_task.abort();
+        return Ok(());
+    }
     use auth::sigv4::{SigV4Request, SigV4Signer, stack::StackVerifier};
     use contracts::stack_rpc::{self, mutation::ServiceReply};
     use stack::engine::*;

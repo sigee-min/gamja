@@ -65,8 +65,7 @@ impl<S: StackStatePort + ?Sized> ExecContext<'_, S> {
     ) -> Result<Pending, EngineError> {
         // Each apply lease is a unique acquisition. There is at most one creation per
         // logical address per acquisition, including a delete-before-create replacement.
-        let operation_id =
-            canonical_json_digest(&(self.target, self.lease().token, &node.addr, &op))?;
+        let operation_id = operation_id(self.target, &self.lease(), &node.addr, &op)?;
         Ok(Pending {
             addr: node.addr.clone(),
             op,
@@ -90,6 +89,15 @@ pub(crate) struct NodeExecInput<'a, S: StackStatePort + ?Sized> {
     pub(crate) diff: FieldDiff,
     pub(crate) bindings: Vec<DependencyBinding>,
     pub(crate) detached: bool,
+}
+
+fn operation_id(
+    target: &StackTarget,
+    lease: &Lease,
+    addr: &ResourceAddr,
+    op: &PendingOp,
+) -> Result<super::Digest, EngineError> {
+    canonical_json_digest(&(target, lease.acquisition_id(), addr, op))
 }
 
 fn failed(addr: &ResourceAddr, error: impl ToString) -> FailedChange {
@@ -332,4 +340,38 @@ pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
         action: ChangeAction::Delete,
         id: Some(id),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::stack_rpc::publication::{Publication, SigningSession};
+
+    #[test]
+    fn renewal_keeps_operation_identity_until_reacquisition() -> model::Result<()> {
+        let target = StackTarget::new("acme", "orders", "main");
+        let addr = ResourceAddr::new(crate::engine::ResourceKind::Queue, "queue");
+        let proof = Publication {
+            session: SigningSession::verified("key")?,
+            account: "acme",
+            arn: "role",
+            userid: "worker",
+            region: "east",
+            target: &target,
+            destroy: false,
+        };
+        let id = |secret: &str, sealed: &str, expires_at_ms| -> model::Result<_> {
+            let mut l = Lease {
+                holder: "one".into(),
+                token: secret.repeat(64),
+                expires_at_ms,
+            };
+            l.token = proof.issue(&l, sealed)?;
+            operation_id(&target, &l, &addr, &PendingOp::Create).map_err(model::Error::backend)
+        };
+        let first = id("a", "first", 100)?;
+        assert_eq!(first, id("a", "renewed", 200)?);
+        assert_ne!(first, id("b", "next", 200)?);
+        Ok(())
+    }
 }

@@ -707,6 +707,8 @@ use contracts::stack_rpc::mutation as wire;
 fn evaluation(lease: &Lease, kind: wire::Kind) -> wire::Evaluated {
     let i = descriptor().intent;
     wire::Evaluated {
+        session: contracts::stack_rpc::publication::SigningSession::verified("fixture-key")
+            .unwrap(),
         account: i.target.account.clone(),
         arn: principal().arn().into(),
         userid: "worker".into(),
@@ -734,10 +736,23 @@ fn forwarded_intent(lease: &Lease, kind: wire::Kind, mut intent: Intent) -> Resu
 }
 fn forward(
     t: &MicroStoreTableRouter,
-    evaluation: wire::Evaluated,
+    mut evaluation: wire::Evaluated,
     effect: wire::Effect,
 ) -> Result<wire::ServiceReply> {
     use pki::PeerRole;
+    // Keep private registry operations on the original lease. Only the service
+    // RPC carries an opaque envelope, as in the signed registry fixture.
+    let c = &mut evaluation.context;
+    c.lease.token = contracts::stack_rpc::publication::Publication {
+        session: evaluation.session,
+        account: &evaluation.account,
+        arn: &evaluation.arn,
+        userid: &evaluation.userid,
+        region: &evaluation.region,
+        target: &c.target,
+        destroy: false,
+    }
+    .issue(&c.lease, "fixture-ciphertext")?;
     let role = match evaluation.context.kind {
         wire::Kind::Bucket | wire::Kind::BucketPolicy | wire::Kind::AutoIndex => {
             PeerRole::GatewayS3
