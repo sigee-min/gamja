@@ -10,9 +10,8 @@ use contracts::table::{
     AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchWriteReq, CommitTransactReq,
     CompactVectorsReq, DeleteItemReq, GetItemReq, HybridQueryReq, MAX_WIRE_FRAME_BYTES,
     MultiVectorQueryReq, PollCdcReq, PrepareTransactReq, PutItemReq, QueryReq, ScanReq, TableId,
-    TableName, TableRpcRequest, TableRpcResponse, TableSpec, TableWireVersion, TransactWriteAction,
-    UpdateItemReq, VectorQueryReq, decode_rpc_request, encode_rpc_response_versioned,
-    is_platform_table_name,
+    TableName, TableRpcRequest, TableRpcResponse, TableSpec, TransactWriteAction, UpdateItemReq,
+    VectorQueryReq, decode_rpc_request, encode_rpc_response, is_platform_table_name,
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
@@ -24,7 +23,6 @@ pub(in crate::server) async fn op(
     role: Option<PeerRole>,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let wire_version = super::negotiate_table_wire_version(request.headers());
     let (prepared, bytes) = match work::prepare_message_bounded(
         request.into_body(),
         state,
@@ -34,10 +32,6 @@ pub(in crate::server) async fn op(
     .await
     {
         Ok(prepared) => prepared,
-        Err(error) => return reply_error(error),
-    };
-    let wire_version = match wire_version {
-        Ok(version) => version,
         Err(error) => return reply_error(error),
     };
     let state_c = Arc::clone(state);
@@ -50,7 +44,7 @@ pub(in crate::server) async fn op(
                 .services
                 .publication(role, crate::wire::table::PATH_OP, &bytes);
         }
-        dispatch_op(services, role, &bytes, &state_c.rpc_metrics, wire_version)
+        dispatch_op(services, role, &bytes, &state_c.rpc_metrics)
     })
     .await
 }
@@ -448,48 +442,15 @@ fn reject_platform_managed_on_user_path(
     Ok(())
 }
 
-fn encode_rpc_response_v1(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_rpc_response_versioned(resp, TableWireVersion::V1)
-}
-
-fn encode_rpc_response_v3(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_rpc_response_versioned(resp, TableWireVersion::V3)
-}
-
-fn encode_rpc_response_v4(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_rpc_response_versioned(resp, TableWireVersion::V4)
-}
-
-fn encode_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_rpc_response_versioned(resp, TableWireVersion::V2)
-}
-
 fn dispatch_op(
     services: &TableServices,
     role: Option<PeerRole>,
     bytes: &[u8],
     metrics: &RpcMetrics,
-    wire_version: TableWireVersion,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
-    if !wire_version.supports_stream_schema()
-        && (matches!(
-            req.unwrap_fenced(),
-            TableRpcRequest::UpdateTableSchema { .. }
-        ) || matches!(req.unwrap_fenced(), TableRpcRequest::CreateTable(spec) if spec.stream_specification.is_some()))
-    {
-        return Err(Error::Conflict(
-            "stream metadata requires table wire version 3".into(),
-        ));
-    }
     reject_platform_managed_on_user_path(services, &req)?;
-    let encode_resp = match wire_version {
-        TableWireVersion::V1 => encode_rpc_response_v1,
-        TableWireVersion::V2 => encode_rpc_response_v2,
-        TableWireVersion::V3 => encode_rpc_response_v3,
-        TableWireVersion::V4 => encode_rpc_response_v4,
-    };
-    exec_rpc_request(services, role, req, metrics, false, encode_resp)
+    exec_rpc_request(services, role, req, metrics, false, encode_rpc_response)
 }
 
 pub(super) fn exec_rpc_request(

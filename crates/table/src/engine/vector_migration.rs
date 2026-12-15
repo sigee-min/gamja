@@ -16,7 +16,7 @@ use contracts::{
         MANIFEST_RELEASE_TAG, build_release_intent_entry_with_op_id, decode_release_intent_items,
         new_release_intent_op_id,
     },
-    table::{TableId, decode_table_schema},
+    table::{TableId, decode_persisted_table_schema},
 };
 use model::{Error, Result};
 use vector::spfresh::{
@@ -108,7 +108,7 @@ impl TableEngine {
             let schema_raw = tx
                 .get(&keys::meta_key(table_id, b"schema")?)?
                 .ok_or_else(|| Error::corruption("SPFresh directory has no stored table schema"))?;
-            let schema = decode_table_schema(&schema_raw)?;
+            let schema = decode_persisted_table_schema(&schema_raw)?;
             let spec = schema
                 .vector_indexes
                 .iter()

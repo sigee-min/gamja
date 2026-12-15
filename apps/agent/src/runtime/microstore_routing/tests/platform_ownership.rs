@@ -792,7 +792,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
 }
 
 #[test]
-fn enrolled_queue_guard_reopens_primary_and_follower_without_serving() -> Result<()> {
+fn enrolled_queue_reopens_primary_and_follower_without_serving() -> Result<()> {
     use contracts::{sqs::SYSTEM_QUEUE_NAMESPACE, table::platform_specs::sqs_queues_spec};
     for queue in ["current", "_gamja.lambda.async"] {
         let mut pair = Pair::open(8)?;
@@ -833,14 +833,8 @@ fn enrolled_queue_guard_reopens_primary_and_follower_without_serving() -> Result
             if index == 1 {
                 tables.router.set_all_follower_mode();
             }
-            let opened = tables.open_checked_tables();
-            if queue == "_gamja.lambda.async" {
-                assert!(
-                    matches!(opened, Err(Error::InvalidArgument(msg)) if msg.contains("legacy SQS queue"))
-                );
-                continue;
-            }
-            let tables = opened?;
+            let tables = tables.open_checked_tables()?;
+
             assert_eq!(tables.get_table_schema(id)?, schema);
             assert!(matches!(
                 tables.get_item(&GetItemReq {

@@ -768,7 +768,7 @@ mod incarnation_fence_tests {
             // suffix) still decode cleanly with default stream/version fields.
             let mut v2_bytes = v3_bytes[..v3_bytes.len() - 9].to_vec();
             v2_bytes[6] = 10; // legacy FrameKind::TableSchemaV2 (v2)
-            let decoded_v2 = contracts::table::decode_table_schema(&v2_bytes).unwrap();
+            let decoded_v2 = contracts::table::decode_persisted_table_schema(&v2_bytes).unwrap();
             assert_ne!(decoded_v2.incarnation, 0);
             assert_eq!(decoded_v2.schema_version, 0);
             assert_eq!(decoded_v2.stream_specification, None);
@@ -777,7 +777,7 @@ mod incarnation_fence_tests {
             // v2 incarnation (8 bytes) to synthesize exact pre-upgrade v1 bytes.
             let mut v1_bytes = v3_bytes[..v3_bytes.len() - 17].to_vec();
             v1_bytes[6] = 2; // legacy FrameKind::TableSchema (v1)
-            let decoded_v1 = contracts::table::decode_table_schema(&v1_bytes).unwrap();
+            let decoded_v1 = contracts::table::decode_persisted_table_schema(&v1_bytes).unwrap();
             assert_eq!(decoded_v1.incarnation, 0);
             assert_eq!(decoded_v1.schema_version, 0);
             assert_eq!(decoded_v1.stream_specification, None);

@@ -17,7 +17,6 @@ pub const SOURCE_ARN: &str = "x-gamja-source-arn";
 pub const SOURCE_ACCOUNT: &str = "x-gamja-source-account";
 pub const SERVICE_TIMESTAMP: &str = "x-gamja-service-timestamp";
 pub const SERVICE_SIGNATURE: &str = "x-gamja-service-signature";
-pub const TABLE_WIRE_VERSION: &str = "x-gamja-table-wire-version";
 pub const REQUEST_ID: &str = "x-gamja-request-id";
 pub const CLIENT_REQUEST_ID: &str = "x-gamja-client-request-id";
 pub const AMZN_REQUEST_ID: &str = "x-amzn-requestid";

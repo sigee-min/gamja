@@ -125,7 +125,17 @@ impl MockTable {
             epoch: 1,
         };
         Self {
-            schema: schema(tid, "orders"),
+            schema: {
+                let mut schema = schema(tid, "orders");
+                schema.incarnation = 42;
+                schema.schema_version = 2;
+                schema.stream_specification = Some(StreamSpecification {
+                    enabled: true,
+                    view_type: Some(StreamViewType::NewImage),
+                    label_ms: 1000,
+                });
+                schema
+            },
             items: Mutex::default(),
             dir: PartitionDirectorySnapshot {
                 table_id: tid,
@@ -334,7 +344,13 @@ impl StreamConsumerPort for MockTable {
                 new_image: Some(item("pk-1", "sk-1", "v1")),
             }],
             high_watermark: r.after_sequence + 1,
-            stream_generations: vec![],
+            stream_generations: vec![StreamGeneration {
+                label_ms: 1000,
+                view_type: StreamViewType::NewImage,
+                enabled: r.after_sequence == 0,
+                activation_seq: 1,
+                closure_seq: (r.after_sequence > 0).then_some(2),
+            }],
         })
     }
 }
@@ -446,7 +462,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             TableServices::from_ports(be.clone(), be.clone(), be.clone())
                 .with_scan(be.clone())
                 .with_directory(be.clone())
-                .with_split(be),
+                .with_split(be.clone()),
         ),
     )?;
     let a = srv.address();
@@ -632,17 +648,27 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
             && hq.plan.unwrap().execution_path == ExecutionPath::HybridRrf
             && mvq.plan.unwrap().execution_path == ExecutionPath::MultiVectorMaxSim
     );
-    assert_eq!(
-        gw.poll_cdc(&PollCdcReq {
+    for after_sequence in [0, 1] {
+        let poll = PollCdcReq {
             table_id: tid,
             partition_id: PartitionId(1),
-            after_sequence: 0,
-            limit: 10
-        })?
-        .records
-        .len(),
-        1
-    );
+            after_sequence,
+            limit: 10,
+        };
+        let reply = gw.poll_cdc(&poll)?;
+        assert_eq!(reply.records.len(), 1);
+        assert_eq!(reply, be.poll_cdc(&poll)?);
+    }
+    assert_eq!(gw.get_table_schema(tid)?, be.schema);
+    let fingerprint = be.schema.incarnation_fingerprint();
+    let get = get_req(tid, "pk-1", "sk-1", true);
+    let stale = TablePort::with_schema_fences(&gw, &[(tid, fingerprint ^ 1)]).unwrap();
+    let before = be.calls.load(Ordering::Relaxed);
+    assert!(matches!(stale.get_item(&get), Err(Error::Conflict(_))));
+    assert_eq!(be.calls.load(Ordering::Relaxed), before, "unfenced retry");
+    let current = TablePort::with_schema_fences(&gw, &[(tid, fingerprint)]).unwrap();
+    current.get_item(&get)?;
+    assert_eq!(be.calls.load(Ordering::Relaxed), before + 1);
 
     assert_eq!(
         (

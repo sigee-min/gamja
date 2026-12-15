@@ -49,7 +49,6 @@ pub struct PlatformFunctionMetadataStore {
 impl PlatformFunctionMetadataStore {
     /// Resolve and provision the canonical Function platform tables. This performs blocking I/O.
     pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
-        super::verify_no_legacy_lambda_tables(&client)?;
         let open = |spec| RowTable::new(&client, spec);
         let functions = open(function_functions_spec())?.with_function_generation();
         let versions = open(function_versions_spec())?.with_version_generation(functions.clone());

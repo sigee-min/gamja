@@ -3,7 +3,7 @@ use super::{
     MigrationPhase, MigrationRun, MigrationState, TableEngine, TableId, TableSchema, keys,
     specs::MIGRATION_META_SUFFIX, write_tx,
 };
-use contracts::table::{TableConflict, decode_table_schema};
+use contracts::table::{TableConflict, decode_persisted_table_schema};
 use model::{Error, Result};
 use parking_lot::{Mutex, MutexGuard};
 use volume::Snapshot;
@@ -79,7 +79,10 @@ impl MigrationPermit {
         if id != self.source.id
             || checkpoint(now, id)? != self.expected
             || now
-                .get_with(&keys::meta_key(id, b"schema")?, decode_table_schema)?
+                .get_with(
+                    &keys::meta_key(id, b"schema")?,
+                    decode_persisted_table_schema,
+                )?
                 .as_ref()
                 != Some(self.source.as_ref())
         {

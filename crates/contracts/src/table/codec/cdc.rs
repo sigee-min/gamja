@@ -48,26 +48,20 @@ impl Writer<'_> {
         self.opt(rec.new_image.as_ref(), Self::write_item)
     }
 
-    pub(crate) fn write_poll_cdc_body(
-        &mut self,
-        r: &PollCdcResp,
-        with_generations: bool,
-    ) -> Result<()> {
+    pub(crate) fn write_poll_cdc_body(&mut self, r: &PollCdcResp) -> Result<()> {
         self.vec(&r.records, Self::write_cdc_record)?;
         self.u64(r.high_watermark);
-        if with_generations {
-            self.vec(&r.stream_generations, |w, g| {
-                g.validate()?;
-                w.u64(g.label_ms);
-                w.u8(g.view_type.to_tag());
-                w.bool(g.enabled);
-                w.u64(g.activation_seq);
-                w.opt(g.closure_seq.as_ref(), |w, seq| {
-                    w.u64(*seq);
-                    Ok(())
-                })
-            })?;
-        }
+        self.vec(&r.stream_generations, |w, g| {
+            g.validate()?;
+            w.u64(g.label_ms);
+            w.u8(g.view_type.to_tag());
+            w.bool(g.enabled);
+            w.u64(g.activation_seq);
+            w.opt(g.closure_seq.as_ref(), |w, seq| {
+                w.u64(*seq);
+                Ok(())
+            })
+        })?;
         Ok(())
     }
 }
@@ -86,24 +80,20 @@ impl Reader<'_> {
         })
     }
 
-    pub(crate) fn read_poll_cdc_body(&mut self, with_generations: bool) -> Result<PollCdcResp> {
+    pub(crate) fn read_poll_cdc_body(&mut self) -> Result<PollCdcResp> {
         let records = self.vec(MAX_CDC_POLL_LIMIT, Self::read_cdc_record)?;
         let high_watermark = self.u64()?;
-        let stream_generations = if with_generations {
-            self.vec(MAX_STREAM_GENERATIONS, |r| {
-                let g = StreamGeneration {
-                    label_ms: r.u64()?,
-                    view_type: StreamViewType::from_tag(r.u8()?)?,
-                    enabled: r.bool()?,
-                    activation_seq: r.u64()?,
-                    closure_seq: r.opt(Self::u64)?,
-                };
-                g.validate()?;
-                Ok(g)
-            })?
-        } else {
-            Vec::new()
-        };
+        let stream_generations = self.vec(MAX_STREAM_GENERATIONS, |r| {
+            let g = StreamGeneration {
+                label_ms: r.u64()?,
+                view_type: StreamViewType::from_tag(r.u8()?)?,
+                enabled: r.bool()?,
+                activation_seq: r.u64()?,
+                closure_seq: r.opt(Self::u64)?,
+            };
+            g.validate()?;
+            Ok(g)
+        })?;
         Ok(PollCdcResp {
             records,
             high_watermark,
