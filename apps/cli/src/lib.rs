@@ -32,6 +32,7 @@ mod probe;
 mod rag_cmd;
 mod remote;
 mod shield_cmd;
+mod stack_cmd;
 mod storage;
 mod table_cmd;
 mod up;
@@ -52,7 +53,7 @@ pub(crate) const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamj
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             eprintln!("gamja: {error}");
             ExitCode::FAILURE
@@ -145,6 +146,13 @@ pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 pub(crate) use model::text::split_csv;
 
 fn edge_client(endpoint: &str) -> Result<transport::public_client::PublicClient> {
+    edge_client_for(endpoint, None)
+}
+
+fn edge_client_for(
+    endpoint: &str,
+    context: Option<&str>,
+) -> Result<transport::public_client::PublicClient> {
     use auth::sigv4::SigV4Signer;
     use std::{env, sync::Arc};
     use transport::{
@@ -164,7 +172,7 @@ fn edge_client(endpoint: &str) -> Result<transport::public_client::PublicClient>
     let credentials = default_provider(
         client.clone(),
         endpoint,
-        ProfileProvider::default_context(None),
+        ProfileProvider::default_context(context.map(str::to_owned)),
     )
     .map_err(Error::backend)?;
     PublicClient::new(
@@ -177,18 +185,18 @@ fn edge_client(endpoint: &str) -> Result<transport::public_client::PublicClient>
     .map_err(Error::backend)
 }
 
-pub fn run_args(args: &[OsString]) -> Result<()> {
+pub fn run_args(args: &[OsString]) -> Result<ExitCode> {
     let (global, positional) = extract_global_flags(args)?;
     let ctx_output = resolve_context_output(global.context.as_deref())?;
 
     let [cmd_os, rest @ ..] = positional.as_slice() else {
         println!("{}", command_spec::usage_text());
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
     let cmd = text(cmd_os)?;
     if matches!(cmd, "--help" | "-h" | "help") && rest.is_empty() {
         println!("{}", command_spec::usage_text());
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     let Some(spec) = command_spec::find_command(cmd) else {
@@ -197,6 +205,9 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
 
     match spec.dispatch {
+        CommandDispatch::Local(local @ (LocalCommand::Stack | LocalCommand::Deploy)) => {
+            return stack_cmd::run(local, rest, global.context.as_deref(), format);
+        }
         CommandDispatch::Local(LocalCommand::Branch) => branch::run(rest, format),
         CommandDispatch::Local(LocalCommand::Function) => function_schedule::run(rest, format),
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
@@ -217,7 +228,8 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
         CommandDispatch::Remote(remote_cmd) => {
             remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
         }
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn resolve_context_output(ctx_name: Option<&str>) -> Result<Option<OutputFormat>> {

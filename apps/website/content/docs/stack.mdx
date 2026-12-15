@@ -1,0 +1,118 @@
+---
+title: Plan and deploy a stack
+description: Review a versioned plan, apply it on main, detect drift and export a GamjaStack.
+---
+
+A stack records the resources a team manages together. Save this as `gamja.toml` and choose bucket names that are free in your account.
+
+```toml
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "checkout"
+account = "acme"
+
+[buckets.assets]
+name = "checkout-assets"
+deletionPolicy = "retain"
+
+[buckets.scratch]
+name = "checkout-scratch"
+deletionPolicy = "delete"
+```
+
+Set `GAMJA_ENDPOINT` to the public HTTPS edge origin. Use a principal with `stack:GetStack` and read access to the resources. Apply and destroy also need `stack:ApplyStack` or `stack:DestroyStack` and the corresponding service permissions. Use an assumed-role session for S3 publication. The CLI signs requests with SigV4 and checks environment credentials, web identity, then the context profile selected with `--context`. The default region is `us-east-1`. Set `AWS_REGION` to change it.
+
+```sh
+export GAMJA_ENDPOINT=https://edge.example.com
+gamja --context staging stack plan -f gamja.toml --target main
+gamja --context staging stack status
+```
+
+All commands use `gamja.toml` by default. The stack name and account (default `root`) identify the deployment on `main`. Status shows the manager, generation, last-applied digest and inventory. The current drivers reconcile buckets, bucket policies, tables and queues. Export supports the full spec. Applying a kind without a driver fails.
+
+## Review and apply in CI
+
+Plan only observes state. Plan and drift exit with **0** for no changes, **2** for changes, or **1** on error. Handle changes explicitly in a shell with `set -e`.
+
+```sh
+rc=0
+gamja stack plan --format text --out plan.json || rc=$?
+case "$rc" in
+  0) exit 0 ;;
+  2) echo "Review plan.json and the matching gamja.toml revision" ;;
+  *) exit 1 ;;
+esac
+```
+
+Store the plan as a protected artifact. Use `--format json` for the same [versioned JSON format](https://github.com/sigee-min/gamja/blob/main/apps/cli/tests/integration/stack-plan.schema.json) on stdout. Review the resource addresses, actions and changed paths with the source diff. Before and after values are redacted. After approval, run the following in the same account with the reviewed revision.
+
+```sh
+gamja stack apply --plan plan.json --yes
+```
+
+Apply checks `planDigest` before writing and checks it again under the lease. On `PlanStale`, generate a fresh plan and repeat review. Without `--yes`, writes require an interactive confirmation. For a pending create that needs receipt recovery, run `gamja stack apply --yes` after reviewing the original change. Use `apply --take-over` only after stopping operator reconciliation and confirming the ownership transfer to `cli`. To adopt an existing retained bucket, set `adopt = true` on that bucket.
+
+## Schedule drift detection
+
+Schedule a job such as `0 6 * * *` in the directory containing the deployed revision. Give it read access and alert on changes separately from failed checks.
+
+```sh
+rc=0
+gamja stack drift --format json > drift.json || rc=$?
+case "$rc" in
+  0) exit 0 ;;
+  2) echo "Review drift.json and plan a repair" >&2 ;;
+  *) echo "Drift check failed" >&2 ;;
+esac
+exit "$rc"
+```
+
+Run `gamja stack destroy` to preview cleanup and confirm it, or use `--yes` after approval. The engine deletes resources recorded with `delete`, releases those recorded with `retain`, then removes the deployment record. Apply policy changes before destruction. A nonempty bucket can prevent cleanup.
+
+## Package and export
+
+`gamja deploy --yes` packages local function code into the existing `codeBucket` before applying on main. Paths resolve relative to the TOML file. Use an isolated function directory containing only files intended for publication. ZIP keys include the SHA-256 digest. An existing object skips the upload.
+
+```sh
+gamja stack export --format k8s --name checkout --k8s-namespace shop \
+  --role-arn arn:gamja:iam::acme:role/Stack --package-bucket packages > stack.yaml
+kubectl apply --dry-run=client -f stack.yaml
+```
+
+Export emits one deterministic YAML document. The name defaults to the stack name and the namespace to `default`. Local paths require `--package-bucket`. Other exports run offline. See [Kubernetes enrollment](/docs/kubernetes) before handing the manifest to the operator.
+
+## Spec reference
+
+The table comes from `stack::spec::json_schema()`. An asterisk marks required fields. Resource maps use logical names as keys. See the [full schema](https://github.com/sigee-min/gamja/blob/main/crates/stack/tests/fixtures/stack.schema.json) for nested constraints.
+
+{/* begin stack schema */}
+
+| Type | Fields |
+| --- | --- |
+| `StackSpec` | One wire form for gamja.toml and the Kubernetes CRD spec. `account`, `apiVersion*`, `buckets`, `codeBucket`, `functions`, `iam`, `kv`, `name*`, `outputs`, `queues`, `rdb`, `roleArn`, `tables`, `triggers` |
+| `AutoIndexSpec` | `enabled`, `includePrefixes`, `includeSuffixes`, `maxObjectBytes`, `providerId` |
+| `BucketSpec` | `adopt`, `autoIndex`, `deletionPolicy`, `name`, `onBranch`, `policy` |
+| `FunctionSpec` | `adopt`, `code*`, `deletionPolicy`, `env`, `handler*`, `memoryMb`, `name`, `onBranch`, `role`, `runtime*`, `secrets`, `timeoutS` |
+| `GlobalSecondaryIndex` | `keySchema*`, `name*`, `projection*` |
+| `IamSpec` | `policies`, `roles` |
+| `KeyAttribute` | `name*`, `type*` |
+| `KeySchema` | `partitionKey*`, `sortKey` |
+| `KvClusterSpec` | `adopt`, `deletionPolicy`, `engine*`, `name`, `onBranch`, `tags`, `tls` |
+| `LocalSecondaryIndex` | `name*`, `projection*`, `sortKey*` |
+| `MultiVectorIndexSpec` | `attribute*`, `compression*`, `dimensions*`, `metric*`, `name*` |
+| `OutputsSpec` | `appRole`, `exportSecrets` |
+| `PayloadIndexSpec` | `attribute*`, `fieldType*`, `name*` |
+| `ProvisionedThroughput` | `readCapacityUnits*`, `writeCapacityUnits*` |
+| `QueueSpec` | `adopt`, `attributes`, `deletionPolicy`, `fifo`, `name`, `onBranch` |
+| `RdbDatabaseSpec` | `adminSecret*`, `adopt`, `cluster`, `deletionPolicy`, `extensions`, `name`, `onBranch`, `roles` |
+| `RdbRoleSpec` | `login`, `memberOf`, `password` |
+| `RoleSpec` | `adopt`, `deletionPolicy`, `maxSessionS`, `name`, `onBranch`, `policies`, `trust*` |
+| `SecretArn` | A concrete Secrets Manager ARN, never a raw credential. |
+| `SecretKeyRef` | `key*`, `name*` |
+| `SecretRef` | Only the operator may resolve Kubernetes references, and neither variant contains plaintext credential material. |
+| `SparseIndexSpec` | `attribute*`, `metric*`, `name*`, `tokenizer*` |
+| `TableSpec` | `adopt`, `createdAtMs`, `deletionPolicy`, `gsis`, `incarnation`, `lsis`, `multiVectorIndexes`, `name`, `onBranch`, `ownership`, `partitionKey*`, `payloadIndexes`, `sortKey`, `sparseIndexes`, `stream`, `throughput`, `ttl`, `vectorIndexes` |
+| `TriggerSpec` | `adopt`, `batchSize`, `deletionPolicy`, `enabled`, `function*`, `name`, `onBranch`, `onFailure`, `source*` |
+| `TtlSpec` | `attrName*`, `enabled*` |
+| `VectorIndexSpec` | `dimension*`, `metric*`, `name*`, `nlist*`, `quantization*`, `vectorAttr*` |
+
+{/* end stack schema */}

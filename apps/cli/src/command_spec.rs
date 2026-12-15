@@ -25,6 +25,8 @@ impl CommandCategory {
 /// Local (offline or direct utility) CLI commands handled outside `remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalCommand {
+    Stack,
+    Deploy,
     Function,
     Branch,
     Completions,
@@ -41,6 +43,8 @@ pub enum LocalCommand {
 #[cfg(test)]
 impl LocalCommand {
     pub const ALL: &'static [Self] = &[
+        Self::Stack,
+        Self::Deploy,
         Self::Function,
         Self::Branch,
         Self::Completions,
@@ -218,6 +222,31 @@ pub const GLOBAL_FLAGS: &[GlobalFlagSpec] = &[
 
 pub const CLI_COMMANDS: &[CliCommandSpec] = &[
     // Cluster & Node Administration
+    CliCommandSpec {
+        name: "stack",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Plan, reconcile or export a declarative stack",
+        usage_lines: &[
+            "stack plan [-f gamja.toml] [--target main] [--format text|json] [--out plan.json]",
+            "stack apply [-f gamja.toml] [--plan plan.json] [--yes] [--take-over]",
+            "stack drift [-f gamja.toml] [--format text|json]",
+            "stack destroy [-f gamja.toml] [--yes]",
+            "stack status [-f gamja.toml]",
+            "stack export [-f gamja.toml] --format k8s [--name NAME] [--k8s-namespace NS] [--role-arn ARN] [--package-bucket BUCKET]",
+        ],
+        subcommands: &["plan", "apply", "drift", "destroy", "status", "export"],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Stack),
+    },
+    CliCommandSpec {
+        name: "deploy",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Package local function code and apply the main stack",
+        usage_lines: &["deploy [-f gamja.toml] [--yes]"],
+        subcommands: &[],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Deploy),
+    },
     CliCommandSpec {
         name: "status",
         category: CommandCategory::ClusterAdmin,
@@ -759,6 +788,7 @@ mod tests {
     fn all_enum_variants_are_listed_in_all_slices() {
         for &cmd in LocalCommand::ALL {
             match cmd {
+                LocalCommand::Stack | LocalCommand::Deploy => {}
                 LocalCommand::Function | LocalCommand::Branch => {}
                 LocalCommand::Completions
                 | LocalCommand::Context

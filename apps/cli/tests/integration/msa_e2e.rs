@@ -1,6 +1,9 @@
 //! Full Multi-Process MSA End-to-End Test Suite (`#283` §3).
 #![allow(clippy::disallowed_methods)]
 
+#[path = "stack_cli.rs"]
+mod stack_cli;
+
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -1195,6 +1198,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let (cc, ccs) = login_admin(&http, &con_o).await;
         for (path, body) in [
             ("/auth/v1/authz/namespaces/root", json!({"display_name": "Root"})),
+            ("/auth/v1/authz/roles/root/stack-cli", json!({"trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRole"}]},"inline_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","stack:*"],"Resource":"*"}]},"enabled":true})),
             ("/auth/v1/authz/policies/root/publisher-pol", json!({"policy_json": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["registry:*"], "Resource": "*"}]}})),
             ("/auth/v1/authz/roles/root/publisher", json!({"trust_policy_json": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRoleWithWebIdentity", "Condition": {"StringEquals": {"gamja:sub": "pub"}}}]}, "attached_policies": ["publisher-pol"], "enabled": true})),
         ] {
@@ -1240,6 +1244,8 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let s3p = spawn_s3(dir.path(), "1", a[4], a[5], &s3_kms, &logs);
         let (s3_ak, s3_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-s3", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "PUT", "/photos", b"").await.0, 200);
+        let publisher = create_sa(&http, &con_o, &cc, &ccs, "stack-cli", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#).await;
+        stack_cli::lifecycle(&edge, a[16], publisher, (&s3_ak, &s3_sk)).await;
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "PUT", "/photos/msa.txt", b"hello-s3").await.0, 200);
         assert_eq!(s3(&edge, a[4], &s3_ak, &s3_sk, "GET", "/photos/msa.txt", b"").await, (200, b"hello-s3".to_vec()));
         let sse = [("x-amz-server-side-encryption", "aws:kms")];
