@@ -88,6 +88,12 @@ test-group = "multi-node-durability"
 filter = "package(gamja-controller) & binary(integration) & test(/^integration::scale_10k::/)"
 test-group = "controller-scale-serial"
 
+# The four-shard failover test replicates reservations and releases for at least
+# 24 members. Keep other disk-intensive tests off its critical path.
+[[profile.default.overrides]]
+filter = "binary_id(=gamja-agent) & test(=catalog::stack_branch::tests::failover::stack_publication_and_compensation_survive_promotion)"
+threads-required = "num-test-threads"
+
 [[profile.default.overrides]]
 filter = 'binary_id(bench::ci_metrics) | binary_id(gamja-autopilot::integration)'
 test-group = 'ci-metrics-serial'
