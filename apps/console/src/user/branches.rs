@@ -50,7 +50,14 @@ impl UserOpsService {
             #[cfg(test)]
             let _ = crate::shared::auth_gate::AUTHORIZATION_TRACE
                 .try_with(|trace| trace.lock().branch_sessions += 1);
-            let (owner, is_admin) = self.authority.checked_branch_owner(&auth.cookie).await?;
+            let (owner, is_admin) = self
+                .authority
+                .checked_branch_owner(&auth.cookie)
+                .await
+                .map_err(|err| match err {
+                    Error::InvalidArgument(_) => invalid(err),
+                    other => other.into(),
+                })?;
             return Ok((
                 String::new(),
                 owner.account_id().to_owned(),

@@ -2190,6 +2190,15 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
             Ok(false)
         }
 
+        fn commit_conditional_kv_ops(
+            &self,
+            scope: u64,
+            encoded: &[u8],
+        ) -> model::Result<contracts::storage::KvCommitStatus> {
+            assert!(!self.commit_kv_ops(scope, encoded)?);
+            Ok(contracts::storage::KvCommitStatus::Unbridged)
+        }
+
         fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
             self.after_commits.fetch_add(1, Ordering::Relaxed);
             Ok(())

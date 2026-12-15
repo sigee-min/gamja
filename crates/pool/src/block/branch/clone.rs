@@ -42,6 +42,7 @@ pub fn clone_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
+    let writer = branch_store.frame_format_source().mounted_writer()?;
     BlockBranchVolume::clone_routed(
         branch_store,
         shard,
@@ -49,7 +50,7 @@ pub fn clone_volume_cow_branch(
         branch_id,
         as_of,
         slab,
-        None,
+        writer,
     )
 }
 
@@ -123,7 +124,8 @@ pub fn open_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
-    BlockBranchVolume::open_routed(branch_store, shard, volume, branch_id, as_of, slab, None)
+    let writer = branch_store.frame_format_source().mounted_writer()?;
+    BlockBranchVolume::open_routed(branch_store, shard, volume, branch_id, as_of, slab, writer)
 }
 
 impl BlockBranchVolume {
