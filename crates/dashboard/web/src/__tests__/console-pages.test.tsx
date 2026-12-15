@@ -47,7 +47,8 @@ describe('console page metadata (single declaration per page)', () => {
   it('resolves membership only from the declared pages', () => {
     expect(findPage(ADMIN_PAGES, 'topology')?.id).toBe('topology');
     expect(findPage(ADMIN_PAGES, 'buckets')).toBeNull();
-    expect(findPage(USER_PAGES, 'buckets')?.id).toBe('buckets');
+    expect(findPage(USER_PAGES, 'browser')?.id).toBe('browser');
+    for (const id of ['buckets','tables','kv','rdb','vector']) expect(findPage(USER_PAGES,id)).toBeNull();
     expect(findPage(USER_PAGES, 'overview')).toBeNull();
     expect(findPage(USER_PAGES, 'block_volumes')).toBeNull();
     expect(findPage(USER_PAGES, '')).toBeNull();

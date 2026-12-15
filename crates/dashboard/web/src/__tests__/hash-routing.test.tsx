@@ -77,7 +77,7 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
   });
 
   it('parses workspace-isolated admin and user hash routes accurately', () => {
-    expect(parseUserHashRoute('#/user/buckets')).toBe('buckets');
+    expect(parseUserHashRoute('#/user/browser')).toBe('browser');
     expect(parseUserHashRoute('#/user/account')).toBe('credentials');
     expect(parseUserHashRoute('#/account')).toBe('credentials');
     expect(parseUserHashRoute('#/user/webhooks')).toBe('webhooks');
@@ -87,7 +87,7 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
     expect(parseAdminHashRoute('#/admin/topology')).toBe('topology');
     expect(parseAdminHashRoute('#/security')).toBe('security');
     expect(parseAdminHashRoute('#/account')).toBeNull();
-    expect(parseAdminHashRoute('#/user/buckets')).toBeNull();
+    expect(parseAdminHashRoute('#/user/browser')).toBeNull();
     expect(formatAdminHashRoute('topology')).toBe('#/admin/topology');
   });
 
@@ -132,14 +132,14 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
     });
   });
 
-  it('renders UserApp on #/user/buckets without mounting PilotWidget or admin polling', async () => {
-    window.location.hash = '#/user/buckets';
+  it('renders UserApp on #/user/browser without mounting PilotWidget or admin polling', async () => {
+    window.location.hash = '#/user/browser';
     render(<UserApp />);
 
     await waitFor(() => {
-      expect(screen.getByRole('heading', { level: 1, name: 'Buckets' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1, name: 'Data browser' })).toBeInTheDocument();
     });
-    expect(await screen.findByText('ml-data')).toBeInTheDocument();
+    expect(await screen.findByRole('navigation', {name:'Data sources'})).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Open Pilot' })).toBeNull();
     expect(screen.queryByRole('region', { name: /AI Ops/i })).toBeNull();
     expect(api.getClusterSnapshot).not.toHaveBeenCalled();

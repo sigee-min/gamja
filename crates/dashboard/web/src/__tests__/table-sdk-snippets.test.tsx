@@ -1,8 +1,7 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import * as React from 'react';
 import type { PropsWithChildren } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import {
@@ -11,9 +10,7 @@ import {
 } from '@/components/user/tables/TableItemsPanel';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
 import { VectorSdkSnippets } from '@/components/user/tables/VectorResultsPanel';
-import * as api from '@/lib/api';
 import type { TableOverviewView } from '@/lib/types';
-import { UserTablesView } from '@/views/user/UserTablesView';
 import { SAMPLE_TABLE } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -244,72 +241,5 @@ describe('table SDK examples and PutItem editor schema', () => {
     expect(next.rag).toContain('No dense vector index selected');
     expect(next.rag).not.toContain('dense_vector=');
     expect(next.rag).not.toContain('4096');
-  });
-});
-
-describe('UserTablesView endpoint discovery refresh', () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-    vi.mocked(api.getUserTables).mockResolvedValue({ tables: [SAMPLE_TABLE] });
-    vi.mocked(api.queryUserTableItems).mockResolvedValue({ items: [] });
-    vi.mocked(api.listUserBranches).mockResolvedValue([]);
-  });
-
-  function Harness() {
-    const [selectedTableName, setSelectedTableName] = React.useState<string | null>(null);
-    return (
-      <UserTablesView
-        csrfToken="csrf-user"
-        locale="en"
-        selectedTableName={selectedTableName}
-        onSelectTableName={setSelectedTableName}
-      />
-    );
-  }
-
-  it('clears a previously discovered endpoint on a successful empty response while preserving it on failure', async () => {
-    const user = userEvent.setup();
-    vi.mocked(api.getUserEndpoints)
-      .mockResolvedValueOnce({
-        table: 'https://table.example.test:8000',
-        dynamodb: 'https://ddb.example.test:8000',
-      })
-      .mockRejectedValueOnce(new Error('discovery offline'))
-      .mockResolvedValueOnce({ table: '   ', dynamodb: 'https://ddb.example.test:8000' })
-      .mockResolvedValueOnce({});
-
-    const { container } = render(<Harness />, { wrapper: Providers });
-
-    await user.click(await screen.findByText(SAMPLE_TABLE.name));
-    await user.click(screen.getByRole('tab', { name: /vector/i }));
-    expect(snippets(container).boto3).toContain('endpoint_url="https://table.example.test:8000"');
-    expect(snippets(container).rag).toContain('GamjaClient("https://table.example.test:8000")');
-
-    // Discovery failure keeps the last-known endpoint.
-    await user.click(screen.getByRole('button', { name: /tables/i }));
-    await user.click(screen.getByRole('button', { name: /refresh/i }));
-    await waitFor(() => expect(api.getUserEndpoints).toHaveBeenCalledTimes(2));
-    await user.click(await screen.findByText(SAMPLE_TABLE.name));
-    await user.click(screen.getByRole('tab', { name: /vector/i }));
-    expect(snippets(container).boto3).toContain('endpoint_url="https://table.example.test:8000"');
-
-    // Usable dynamodb URL is used when table URL is blank.
-    await user.click(screen.getByRole('button', { name: /tables/i }));
-    await user.click(screen.getByRole('button', { name: /refresh/i }));
-    await waitFor(() => expect(api.getUserEndpoints).toHaveBeenCalledTimes(3));
-    await user.click(await screen.findByText(SAMPLE_TABLE.name));
-    await user.click(screen.getByRole('tab', { name: /vector/i }));
-    expect(snippets(container).boto3).toContain('endpoint_url="https://ddb.example.test:8000"');
-
-    // Successful empty discovery response clears the stale endpoint to the placeholder.
-    await user.click(screen.getByRole('button', { name: /tables/i }));
-    await user.click(screen.getByRole('button', { name: /refresh/i }));
-    await waitFor(() => expect(api.getUserEndpoints).toHaveBeenCalledTimes(4));
-    await user.click(await screen.findByText(SAMPLE_TABLE.name));
-    await user.click(screen.getByRole('tab', { name: /vector/i }));
-    expect(snippets(container).boto3).toContain('endpoint_url="<TABLE_ENDPOINT_URL>"');
-    expect(snippets(container).rag).toContain('GamjaClient("<TABLE_ENDPOINT_URL>")');
-    expect(snippets(container).boto3).not.toContain('https://');
-    expect(snippets(container).rag).not.toContain('https://');
   });
 });

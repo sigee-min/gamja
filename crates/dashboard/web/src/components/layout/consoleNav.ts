@@ -2,7 +2,6 @@ import {
   Database,
   Disc,
   FolderOpen,
-  HardDrive,
   KeyRound,
   LayoutGrid,
   Network,
@@ -40,10 +39,7 @@ const ADMIN_PAGE_DEFS = [
 ] as const satisfies readonly PageDef[];
 
 const USER_PAGE_DEFS = [
-  { id: 'buckets', labelKey: 'nav.buckets', icon: HardDrive, keywords: 's3 object storage presign copy' },
-  { id: 'tables', labelKey: 'nav.tables', icon: Database, keywords: 'dynamodb vector rag hybrid colbert' },
-  { id: 'kv', labelKey: 'nav.kv', icon: KeyRound, keywords: 'kvstore redis keys cache ttl' },
-  { id: 'rdb', labelKey: 'nav.rdb', icon: Database, keywords: 'rdb postgres sql database tables query' },
+  { id: 'browser', labelKey: 'nav.browser', icon: Database, keywords: 's3 buckets tables vector rdb postgres sql kv redis' },
   { id: 'files', labelKey: 'nav.files', icon: FolderOpen, keywords: 'nfs webdav directory mount' },
   { id: 'registry', labelKey: 'nav.registry', icon: Package, keywords: 'oci docker images tags manifests' },
   { id: 'volumes', labelKey: 'nav.block_volumes', icon: Disc, keywords: 'csi pvc snapshots storageclass' },

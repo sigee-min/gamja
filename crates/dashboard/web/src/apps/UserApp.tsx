@@ -15,16 +15,7 @@ import { type UserSelectionState, useUserInventory } from '@/hooks/useUserInvent
 import { formatUserHashRoute, parseUserHashRoute } from '@/lib/userRouting';
 
 const FunctionsView = lazyView(() => import('@/views/user/functions'));
-const BucketsView = lazyView(() =>
-  import('@/views/user/BucketsView').then((m) => ({ default: m.BucketsView })),
-);
-const UserTablesView = lazyView(() =>
-  import('@/views/user/UserTablesView').then((m) => ({ default: m.UserTablesView })),
-);
-const UserKvView = lazyView(() => import('@/views/user/UserKvView'));
-const UserRdbView = lazyView(() =>
-  import('@/views/user/UserRdbView').then((m) => ({ default: m.UserRdbView })),
-);
+const DataBrowser = lazyView(() => import('@/views/user/browser'));
 const AccessDenialsView = lazyView(() => import('@/views/user/AccessDenialsView'));
 const FilesView = lazyView(() =>
   import('@/views/user/FilesView').then((m) => ({ default: m.FilesView })),
@@ -114,29 +105,14 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
       >
         <ViewErrorBoundary key={`user:${activePage}`} resetKey={`user:${activePage}`}>
           <React.Suspense fallback={<ViewLoadingFallback />}>
-            {activePage === 'buckets' && (
-              <BucketsView
-                csrfToken={session.csrf_token}
+            {activePage === 'browser' && (
+              <DataBrowser
+                key={JSON.stringify([session.csrf_token, selection.bucket, selection.tableName])}
+                csrf={session.csrf_token}
                 locale={sessionState.locale}
-                selectedBucket={selection.bucket}
-                onSelectBucket={(bucket) => updateSelection({ bucket })}
-                onBucketsLoaded={inventorySetters.onBucketsLoaded}
+                bucket={selection.bucket}
+                table={selection.tableName}
               />
-            )}
-            {activePage === 'tables' && (
-              <UserTablesView
-                csrfToken={session.csrf_token}
-                locale={sessionState.locale}
-                selectedTableName={selection.tableName}
-                onSelectTableName={(tableName) => updateSelection({ tableName })}
-                onTablesLoaded={inventorySetters.onTablesLoaded}
-              />
-            )}
-            {activePage === 'kv' && (
-              <UserKvView key={session.csrf_token} csrfToken={session.csrf_token} locale={sessionState.locale} />
-            )}
-            {activePage === 'rdb' && (
-              <UserRdbView csrfToken={session.csrf_token} locale={sessionState.locale} />
             )}
             {activePage === 'files' && (
               <FilesView
@@ -192,20 +168,19 @@ function UserConsoleApp({ sessionState }: { sessionState: ReadySession }) {
         repos={inventory.repos}
         volumes={inventory.volumes}
         onSelectNav={(pg) => {
-          if (pg === 'buckets') updateSelection({ bucket: null });
-          if (pg === 'tables') updateSelection({ tableName: null });
+          if (pg === 'browser') updateSelection({ bucket: null, tableName: null });
           if (pg === 'files') updateSelection({ shareId: null });
           if (pg === 'registry') updateSelection({ repo: null });
           if (pg === 'volumes') updateSelection({ volumeId: null });
           navigate(pg);
         }}
         onSelectUserTable={(tableName) => {
-          updateSelection({ tableName });
-          navigate('tables');
+          updateSelection({ tableName, bucket: null });
+          navigate('browser');
         }}
         onSelectBucket={(bucket) => {
-          updateSelection({ bucket });
-          navigate('buckets');
+          updateSelection({ bucket, tableName: null });
+          navigate('browser');
         }}
         onSelectShare={(shareId) => {
           updateSelection({ shareId });

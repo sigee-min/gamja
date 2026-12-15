@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use transport::{AgentPool, ControllerClient};
 
 impl UserOpsService {
-    async fn run_table_blocking<T, F>(&self, label: &'static str, task: F) -> Result<T>
+    pub(crate) async fn run_table_blocking<T, F>(&self, label: &'static str, task: F) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(&AgentPool, Option<&ControllerClient>) -> Result<T> + Send + 'static,
@@ -109,7 +109,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         table_name: &str,
         req: TableItemsQueryRequest,
-    ) -> ApiResult<TableItemsResponse> {
+    ) -> ApiResult<(contracts::table::TableSchema, TableItemsResponse)> {
         self.authorize_table(auth, table_name, "query").await?;
         let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
         if let Some(ts) = req.as_of_ms {

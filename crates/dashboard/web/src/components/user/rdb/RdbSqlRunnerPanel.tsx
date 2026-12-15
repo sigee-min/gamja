@@ -2,8 +2,8 @@ import { AlertTriangle, Play } from 'lucide-react';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
 import type { RdbSqlRunnerResult } from '@/lib/types/rdb';
-import { RdbCellValue } from './RdbCellValue';
-import { RdbErrorBanner } from './RdbErrorBanner';
+import { CellValue } from '@/views/user/browser/Cell';
+import { BrowserError } from '@/views/user/browser/BrowserError';
 
 export interface RdbSqlRunnerPanelProps {
   database: string;
@@ -64,7 +64,7 @@ export function RdbSqlRunnerPanel({
         </div>
       </div>
 
-      {error && <RdbErrorBanner error={error} />}
+      {error && <BrowserError error={error} />}
 
       {result?.truncated && (
         <div
@@ -100,7 +100,7 @@ export function RdbSqlRunnerPanel({
                   <tr key={rowIdx} className="hover:bg-canvas">
                     {row.map((cell, colIdx) => (
                       <td key={colIdx} className="px-3 py-1.5">
-                        <RdbCellValue value={cell} />
+                        <CellValue value={cell} />
                       </td>
                     ))}
                   </tr>

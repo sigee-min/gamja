@@ -27,7 +27,7 @@ pub fn query_table_items(
     controller: Option<&ControllerClient>,
     table_name: &str,
     req: TableItemsQueryRequest,
-) -> Result<TableItemsResponse> {
+) -> Result<(TableSchema, TableItemsResponse)> {
     let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
     let limit = crate::shared::http::parse_bounded_limit(
@@ -48,7 +48,7 @@ pub fn query_table_items(
         branch_ctx: branch_ctx.as_ref(),
     };
 
-    match req.mode.as_str() {
+    let result = match req.mode.as_str() {
         "get" => run_get_item(
             pool,
             controller,
@@ -62,7 +62,8 @@ pub fn query_table_items(
         _ => Err(Error::InvalidArgument(
             "query mode must be 'get', 'query', or 'scan'".into(),
         )),
-    }
+    }?;
+    Ok((schema, result))
 }
 
 fn parse_required_pk(
@@ -71,7 +72,6 @@ fn parse_required_pk(
     msg: &'static str,
 ) -> Result<KeyScalar> {
     let pk_raw = raw
-        .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(Error::InvalidArgument(msg.into()))?;
     parse_key_scalar_str(pk_raw, kind)
@@ -108,8 +108,8 @@ fn run_get_item(
         "get mode requires pk",
     )?;
     let sk = match (&schema.key_schema.sort_key, req.sk.as_deref()) {
-        (Some(sk_attr), Some(raw)) if !raw.trim().is_empty() => {
-            Some(parse_key_scalar_str(raw.trim(), sk_attr.kind)?)
+        (Some(sk_attr), Some(raw)) if !raw.is_empty() => {
+            Some(parse_key_scalar_str(raw, sk_attr.kind)?)
         }
         (Some(_), _) => return Err(Error::InvalidArgument("get mode requires sort key".into())),
         (None, _) => None,

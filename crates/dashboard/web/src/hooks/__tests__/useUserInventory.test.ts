@@ -36,8 +36,6 @@ import {
   reportPreloadError,
   useUserInventory,
 } from '@/hooks/useUserInventory';
-import { useBucketsView } from '@/views/user/useBucketsView';
-import { UserTablesView } from '@/views/user/UserTablesView';
 import { UserVolumesView } from '@/views/user/UserVolumesView';
 
 const TEST_SESSION: Session = {
@@ -67,9 +65,6 @@ function createDeferred<T>() {
   return { promise, resolve, reject };
 }
 
-function wrapper({ children }: { children: React.ReactNode }) {
-  return React.createElement(NotificationProvider, null, children);
-}
 
 describe('useUserInventory Quick Open preload error observability', () => {
   afterEach(() => {
@@ -310,75 +305,6 @@ describe('useUserInventory Quick Open preload error observability', () => {
     });
   });
 
-  it('keeps Quick Open inventory and useBucketsView in agreement across slow startup preload and refresh', async () => {
-    const startupCatalog = createDeferred<{ buckets: string[] }>();
-    const pageInitialCatalog = createDeferred<{ buckets: string[] }>();
-    const pageRefreshCatalog = createDeferred<{ buckets: string[] }>();
-
-    let catalogCalls = 0;
-    apiMocks.getCatalog.mockImplementation(() => {
-      catalogCalls += 1;
-      if (catalogCalls === 1) return startupCatalog.promise;
-      if (catalogCalls === 2) return pageInitialCatalog.promise;
-      return pageRefreshCatalog.promise;
-    });
-    apiMocks.getUserTables.mockResolvedValue({ tables: [] });
-    apiMocks.getShares.mockResolvedValue({ shares: [] });
-    apiMocks.getRegistry.mockResolvedValue({ items: [] });
-    apiMocks.getUserVolumes.mockResolvedValue({ volumes: [] });
-    apiMocks.getUserUsage.mockResolvedValue({ total_bytes: 0, object_count: 0 });
-    apiMocks.containerCommand.mockResolvedValue({ containers: [], can_create: true });
-
-    const { result } = renderHook(
-      () => {
-        const inv = useUserInventory({ phase: 'ready', session: TEST_SESSION });
-        const view = useBucketsView({
-          csrfToken: TEST_SESSION.csrf_token,
-          selectedBucket: null,
-          onBucketsLoaded: inv.inventorySetters.onBucketsLoaded,
-        });
-        return { inv, view };
-      },
-      { wrapper },
-    );
-
-    // Both useUserInventory (call 1) and useBucketsView (call 2) start loading on mount.
-    expect(catalogCalls).toBe(2);
-
-    // Resolve the newer page request first, then resolve the older startup preload later.
-    await act(async () => {
-      pageInitialCatalog.resolve({ buckets: ['page-a', 'page-b'] });
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(result.current.view.buckets).toEqual(['page-a', 'page-b']);
-      expect(result.current.inv.inventory.buckets).toEqual(['page-a', 'page-b']);
-    });
-
-    // Older startup preload resolves after the page update; it must NOT overwrite Quick Open.
-    await act(async () => {
-      startupCatalog.resolve({ buckets: ['stale-startup'] });
-      await Promise.resolve();
-    });
-
-    expect(result.current.view.buckets).toEqual(['page-a', 'page-b']);
-    expect(result.current.inv.inventory.buckets).toEqual(['page-a', 'page-b']);
-
-    // Subsequent refresh updates both the page view and Quick Open inventory in lockstep.
-    let refreshLoad!: Promise<void>;
-    act(() => {
-      refreshLoad = result.current.view.loadBuckets();
-    });
-    await act(async () => {
-      pageRefreshCatalog.resolve({ buckets: ['page-a', 'page-b', 'page-c'] });
-      await refreshLoad;
-    });
-
-    expect(result.current.view.buckets).toEqual(['page-a', 'page-b', 'page-c']);
-    expect(result.current.inv.inventory.buckets).toEqual(['page-a', 'page-b', 'page-c']);
-  });
-
   it('resets inventory state when session ends', async () => {
     apiMocks.getCatalog.mockResolvedValue({ buckets: ['alpha'] });
     apiMocks.getUserTables.mockResolvedValue({ tables: [] });
@@ -450,140 +376,6 @@ describe('useUserInventory Quick Open preload error observability', () => {
       '[console] Quick Open preload failed for buckets:',
       bucketsErr,
     );
-  });
-
-  it('publishes UserTablesView authoritative 404 empty results to invalidate stale startup preloads and clear prior items', async () => {
-    const startupTables = createDeferred<{ tables: TableOverviewView[] }>();
-    const pageInitialTables = createDeferred<{ tables: TableOverviewView[] }>();
-    const pageRefreshNonEmpty = createDeferred<{ tables: TableOverviewView[] }>();
-    const pageRefreshEmpty404 = createDeferred<{ tables: TableOverviewView[] }>();
-    const pageRefreshError503 = createDeferred<{ tables: TableOverviewView[] }>();
-
-    let pageCalls = 0;
-    let startupSignal: AbortSignal | undefined;
-    apiMocks.getUserTables.mockImplementation((opts?: { signal?: AbortSignal }) => {
-      if (opts?.signal) {
-        startupSignal = opts.signal;
-        return startupTables.promise;
-      }
-      pageCalls += 1;
-      if (pageCalls === 1) return pageInitialTables.promise;
-      if (pageCalls === 2) return pageRefreshNonEmpty.promise;
-      if (pageCalls === 3) return pageRefreshError503.promise;
-      return pageRefreshEmpty404.promise;
-    });
-    apiMocks.getUserEndpoints.mockResolvedValue({});
-    apiMocks.getCatalog.mockResolvedValue({ buckets: [] });
-    apiMocks.getShares.mockResolvedValue({ shares: [] });
-    apiMocks.getRegistry.mockResolvedValue({ items: [] });
-    apiMocks.getUserVolumes.mockResolvedValue({ volumes: [] });
-
-    let latestInv!: ReturnType<typeof useUserInventory>;
-    function Harness() {
-      const inv = useUserInventory({ phase: 'ready', session: TEST_SESSION });
-      latestInv = inv;
-      return React.createElement(UserTablesView, {
-        csrfToken: TEST_SESSION.csrf_token,
-        locale: 'en',
-        selectedTableName: null,
-        onSelectTableName: vi.fn(),
-        onTablesLoaded: inv.inventorySetters.onTablesLoaded,
-      });
-    }
-
-    render(React.createElement(NotificationProvider, null, React.createElement(Harness)));
-
-    expect(pageCalls).toBe(1);
-    expect(startupSignal?.aborted).toBe(false);
-
-    // Page receives authoritative 404 empty result before startup preload resolves.
-    await act(async () => {
-      pageInitialTables.reject(new ApiError(404, 'tables not enabled'));
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(latestInv.inventoryState.tables).toEqual({
-        status: 'ready',
-        items: [],
-        error: null,
-      });
-    });
-    expect(startupSignal?.aborted).toBe(true);
-
-    const makeTable = (name: string, partitionCount: number) =>
-      ({
-        name,
-        partition_key: { name: 'pk', kind: 'S' },
-        secondary_indexes: [],
-        vector_indexes: [],
-        sparse_indexes: [],
-        multi_vector_indexes: [],
-        partition_count: partitionCount,
-        metrics: {
-          item_count: 0,
-          total_bytes: 0,
-          read_ops_total: 0,
-          write_ops_total: 0,
-          vector_queries_total: 0,
-          cdc_events_pending: 0,
-          captured_at_ms: 0,
-        },
-      }) as unknown as TableOverviewView;
-
-    // Older startup preload resolves late with stale items; must be dropped.
-    const staleTable = makeTable('stale-orders', 1);
-    await act(async () => {
-      startupTables.resolve({ tables: [staleTable] });
-      await Promise.resolve();
-    });
-
-    expect(latestInv.inventory.tables).toEqual([]);
-    expect(latestInv.inventoryState.tables).toEqual({
-      status: 'ready',
-      items: [],
-      error: null,
-    });
-
-    // Refresh loads a nonempty list into both page and Quick Open.
-    const liveTable = makeTable('events', 2);
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    await act(async () => {
-      pageRefreshNonEmpty.resolve({ tables: [liveTable] });
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(latestInv.inventory.tables).toEqual([liveTable]);
-    });
-
-    // Genuine 503 failure must NOT clear Quick Open's prior nonempty list.
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    await act(async () => {
-      pageRefreshError503.reject(new ApiError(503, 'table gateway down'));
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(pageCalls).toBe(3);
-    });
-    expect(latestInv.inventory.tables).toEqual([liveTable]);
-
-    // Authoritative 404 on refresh MUST clear Quick Open's prior nonempty list.
-    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
-    await act(async () => {
-      pageRefreshEmpty404.reject(new ApiError(404, 'tables not enabled'));
-      await Promise.resolve();
-    });
-
-    await waitFor(() => {
-      expect(latestInv.inventory.tables).toEqual([]);
-      expect(latestInv.inventoryState.tables).toEqual({
-        status: 'ready',
-        items: [],
-        error: null,
-      });
-    });
   });
 
   it('publishes UserVolumesView authoritative 404 empty results to invalidate stale startup preloads and clear prior items', async () => {

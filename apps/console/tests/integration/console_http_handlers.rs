@@ -377,6 +377,84 @@ fn base_handler(authority: Arc<Authority>) -> ConsoleHttpHandler {
 }
 
 #[tokio::test]
+#[ignore = "million-object local latency check"]
+async fn browser_million_bucket_pages() {
+    struct Million(std::collections::BTreeSet<String>);
+    impl Catalog for Million {
+        fn buckets(&self) -> Vec<String> {
+            vec!["data".into()]
+        }
+        fn list(&self, _: &str, _: &str, after: Option<&str>, limit: usize) -> Result<Page> {
+            use std::ops::Bound::{Excluded, Unbounded};
+            let mut keys = self
+                .0
+                .range::<str, _>((after.map_or(Unbounded, Excluded), Unbounded));
+            let objects: Vec<_> = keys
+                .by_ref()
+                .take(limit)
+                .map(|key| Entry {
+                    key: key.clone(),
+                    size: 8,
+                    modified_unix_seconds: None,
+                    version: None,
+                    content_hash: None,
+                })
+                .collect();
+            let next_cursor = keys
+                .next()
+                .and_then(|_| objects.last().map(|e| e.key.clone()));
+            Ok(Page {
+                objects,
+                next_cursor,
+            })
+        }
+    }
+    let catalog = Million((0..1_000_000).map(|i| format!("obj-{i:06}")).collect());
+    let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
+    let auth = Authority::new(mem_tables(), idp.config("console", None))
+        .await
+        .unwrap();
+    seed_role(
+        &auth,
+        "root",
+        "v",
+        &oidc_trust(&idp.issuer, "operators"),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cluster:Snapshot","s3:ListBucket","s3:GetObject"],"Resource":"*"}]}"#,
+        true,
+    );
+    let sess = idp.login(&auth).await;
+    let mut handler = base_handler(auth);
+    handler.user_catalog = Some(Arc::new(catalog));
+    let (_srv, h) = serve_console(Arc::new(handler)).await;
+    let sp = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
+    let url = "/console/api/user/catalog?browser=s3";
+    let c = &h
+        .post_json(
+            url,
+            sp,
+            json!({"operation":"collections","container":"data"}),
+        )
+        .await["collections"][0];
+    let mut cursor = Value::Null;
+    for i in 0..5 {
+        let start = std::time::Instant::now();
+        let page = h
+            .post_json(
+                url,
+                sp,
+                json!({"operation":"page","request":{"collection":c,"limit":25,"cursor":cursor}}),
+            )
+            .await;
+        let elapsed = start.elapsed();
+        eprintln!("Bucket page {i} {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(300));
+        assert_eq!(page["rows"][0][0]["value"], format!("obj-{:06}", i * 25));
+        cursor = page["next_cursor"].clone();
+        assert!(cursor.as_str().unwrap().starts_with("c1."));
+    }
+}
+
+#[tokio::test]
 async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
     let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
     let (state, calls) = (mem_tables(), Arc::new(AtomicUsize::new(0)));
@@ -398,6 +476,24 @@ async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
     let (_srv, h) = serve_console(Arc::new(handler)).await;
     let sp = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
     let cat = "/console/api/user/catalog";
+    let browser = "/console/api/user/catalog?browser=s3";
+    let c = &h
+        .post_json(
+            browser,
+            sp,
+            json!({"operation":"collections","container":"data"}),
+        )
+        .await["collections"][0];
+    assert_eq!(h.post_st(browser,sp,json!({"operation":"item","collection":c,"key":{"values":[["key",{"type":"string","value":"hidden/p.csv"}]]}})).await,403);
+    assert_eq!(
+        h.post_st(
+            browser,
+            sp,
+            json!({"operation":"page","request":{"collection":c,"limit":1,"cursor":"raw"}})
+        )
+        .await,
+        400
+    );
 
     assert_eq!(
         h.get_json(cat, Some(&sess.cookie)).await["buckets"],

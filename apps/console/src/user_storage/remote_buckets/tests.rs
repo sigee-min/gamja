@@ -328,6 +328,21 @@ fn mkdir_refuses_when_root_share_lookup_fails() {
     assert!(objects.rows.read().is_empty());
 }
 
+#[cfg(feature = "user")]
+#[test]
+fn preview_reads_only_the_first_four_kib() {
+    let cat = Arc::new(StubCatalog::new(
+        vec![ctr(CK::Bucket, "src", 1, 0, false)],
+        vec![],
+    ));
+    let objs = Arc::new(MemObjectStore::default());
+    objs.insert(1, "data", &[255; 8192], vec![], 1);
+    let storage = RemoteBucketStorage::new(cat, objs);
+    let (entry, bytes) = storage.preview("src", "data").unwrap();
+    assert_eq!(entry.size, 8192);
+    assert_eq!(bytes, vec![255; 4096]);
+}
+
 #[test]
 fn upload_replace_copy_move_delete_and_metadata_roundtrip() {
     let cat = Arc::new(StubCatalog::new(

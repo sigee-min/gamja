@@ -1,4 +1,5 @@
 //! Policy-filtered catalog responses; private backend positions remain sealed, fixed-size cursors.
+mod browser;
 use super::*;
 use contracts::authz::Arn;
 #[derive(Deserialize)]
@@ -36,6 +37,11 @@ impl ConsoleHttpHandler {
             .await?;
         self.authority
             .check_principal_read_allowed(&access.principal, Some(&access.upload_owner))?;
+        if post && query == "browser=s3" {
+            return self
+                .browse_s3(cookie, access, body_json(request).await?)
+                .await;
+        }
         let q = parse_catalog_query(request, post, query).await?;
         let Some(catalog) = self.user_catalog.clone() else {
             return json(&serde_json::json!({"buckets":[],"objects":[],"next_cursor":null}));
@@ -49,24 +55,39 @@ impl ConsoleHttpHandler {
         if !visible.contains(&bucket) {
             return Err(Error::Unauthorized);
         }
+        let access = Arc::new(access);
+        let page = self
+            .catalog_page(cookie, catalog, access.clone(), &bucket, &q)
+            .await?;
+        self.build_catalog_response(&bucket, &q.prefix, page, &access)
+    }
+
+    async fn catalog_page(
+        &self,
+        cookie: &str,
+        catalog: Arc<dyn crate::user_storage::Catalog>,
+        access: Arc<auth::user::Access>,
+        bucket: &str,
+        q: &Query,
+    ) -> Result<crate::user_storage::listing::Listing> {
         let revision = format!(
             "{}{}",
             access.revision.as_deref().unwrap_or(""),
             if q.folders { ":folders-v1" } else { "" }
         );
         let after =
-            self.resolve_catalog_cursor(cookie, &bucket, &q.prefix, &revision, q.after.clone())?;
-        let (mut page, access) = self
-            .fetch_catalog_page(catalog, access, &bucket, &q, after)
+            self.resolve_catalog_cursor(cookie, bucket, &q.prefix, &revision, q.after.clone())?;
+        let mut page = self
+            .fetch_catalog_page(catalog, access, bucket, q, after)
             .await?;
         page.next_cursor = page
             .next_cursor
             .map(|after| {
                 self.authority
-                    .seal_cursor(cookie, &bucket, &q.prefix, &revision, &after)
+                    .seal_cursor(cookie, bucket, &q.prefix, &revision, &after)
             })
             .transpose()?;
-        self.build_catalog_response(&bucket, &q.prefix, page, &access)
+        Ok(page)
     }
 
     fn resolve_catalog_cursor(
@@ -93,11 +114,11 @@ impl ConsoleHttpHandler {
     async fn fetch_catalog_page(
         &self,
         catalog: Arc<dyn crate::user_storage::Catalog>,
-        access: auth::user::Access,
+        access: Arc<auth::user::Access>,
         bucket: &str,
         q: &Query,
         after: Option<String>,
-    ) -> Result<(crate::user_storage::listing::Listing, auth::user::Access)> {
+    ) -> Result<crate::user_storage::listing::Listing> {
         let permit = self.authority.try_acquire_catalog_slot()?;
         let requested = bucket.to_owned();
         let prefix = q.prefix.clone();
@@ -112,8 +133,7 @@ impl ConsoleHttpHandler {
                 after.as_deref(),
                 limit,
                 folders,
-            )
-            .map(|page| (page, access));
+            );
             drop(catalog);
             drop(permit);
             result
