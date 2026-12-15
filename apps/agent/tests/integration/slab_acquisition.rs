@@ -341,78 +341,84 @@ fn process_loss_before_owner_receives_replies() -> Result<()> {
 }
 
 #[test]
-fn foreign_pointer_local_projection_depends_on_marker_only() -> Result<()> {
+fn foreign_pointer_marker_on_follower() -> Result<()> {
+    foreign_pointer_local_projection_depends_on_marker_only(true)
+}
+
+#[test]
+fn foreign_pointer_marker_on_primary() -> Result<()> {
+    foreign_pointer_local_projection_depends_on_marker_only(false)
+}
+
+fn foreign_pointer_local_projection_depends_on_marker_only(owner_b: bool) -> Result<()> {
     use contracts::slab::acquisition::Receipt;
     // Isolate the local WAL projection from approval fan-out. A and B
     // have the same observable pointer and counts in both histories.
-    for owner_b in [true, false] {
-        let mut pair = K4ReplicatedAgentPair::start("toast-foreign", 89)?;
-        let raw = vec![0x47; 8192];
-        let id = Acquisition::new(Acquisition::operation_id(2, [31; 28]), 0, b"row", &raw);
-        let a = pair.primary().slab_fabric();
-        let b = pair.follower().slab_fabric();
-        let ptr = if owner_b {
-            a.put(&raw)?
-        } else {
-            Receipt(id, State::Prepared).acquire(a.as_ref(), &raw, Ok)?
-        };
+    let mut pair = K4ReplicatedAgentPair::start("toast-foreign", 89)?;
+    let raw = vec![0x47; 8192];
+    let id = Acquisition::new(Acquisition::operation_id(2, [31; 28]), 0, b"row", &raw);
+    let a = pair.primary().slab_fabric();
+    let b = pair.follower().slab_fabric();
+    let ptr = if owner_b {
+        a.put(&raw)?
+    } else {
+        Receipt(id, State::Prepared).acquire(a.as_ref(), &raw, Ok)?
+    };
+    assert_eq!(b.pin(&ptr)?, ptr);
+    if owner_b {
+        assert_eq!(
+            Receipt(id, State::Prepared).acquire(b.as_ref(), &raw, Ok)?,
+            ptr
+        );
+    } else {
         assert_eq!(b.pin(&ptr)?, ptr);
-        if owner_b {
-            assert_eq!(
-                Receipt(id, State::Prepared).acquire(b.as_ref(), &raw, Ok)?,
-                ptr
-            );
-        } else {
-            assert_eq!(b.pin(&ptr)?, ptr);
-        }
-        counts(&pair, id.content, 1, 2);
-        a.checkpoint_acquisitions_for_test()?;
-        b.checkpoint_acquisitions_for_test()?;
-        pair.restart(false)?;
-        let (owner, other) = if owner_b {
-            (pair.follower(), pair.primary())
-        } else {
-            (pair.primary(), pair.follower())
-        };
-        let release = AcquisitionRelease {
-            extent: AcquiredExtent { id, ptr },
-            item: [27; 32],
-        };
-        assert!(other.slab_fabric().release_acquisition(release).is_err());
-        counts(&pair, id.content, 1, 2);
-        assert_eq!(
-            owner.slab_fabric().release_acquisition(release)?,
-            PinSettlement::Released
-        );
-        pair.restart(false)?;
-        let owner = if owner_b {
-            pair.follower()
-        } else {
-            pair.primary()
-        };
-        assert_eq!(
-            owner.slab_fabric().release_acquisition(release)?,
-            PinSettlement::AlreadyReleased
-        );
-        owner.slab_fabric().apply_acquisition(id.token(), ptr)?;
-        counts(
-            &pair,
-            id.content,
-            u64::from(owner_b),
-            if owner_b { 1 } else { 2 },
-        );
-        assert_eq!(pair.follower().slab_fabric().get(&ptr)?.as_ref(), &raw);
-        if owner_b {
-            assert_eq!(pair.primary().slab_fabric().get(&ptr)?.as_ref(), &raw);
-            pair.primary().slab_fabric().release(&ptr)?;
-        } else {
-            pair.follower().slab_fabric().release(&ptr)?;
-        }
-        pair.follower().slab_fabric().release(&ptr)?;
-        counts(&pair, id.content, 0, 0);
-        pair.shutdown()?;
     }
-    Ok(())
+    counts(&pair, id.content, 1, 2);
+    a.checkpoint_acquisitions_for_test()?;
+    b.checkpoint_acquisitions_for_test()?;
+    pair.restart(false)?;
+    let (owner, other) = if owner_b {
+        (pair.follower(), pair.primary())
+    } else {
+        (pair.primary(), pair.follower())
+    };
+    let release = AcquisitionRelease {
+        extent: AcquiredExtent { id, ptr },
+        item: [27; 32],
+    };
+    assert!(other.slab_fabric().release_acquisition(release).is_err());
+    counts(&pair, id.content, 1, 2);
+    assert_eq!(
+        owner.slab_fabric().release_acquisition(release)?,
+        PinSettlement::Released
+    );
+    pair.restart(false)?;
+    let owner = if owner_b {
+        pair.follower()
+    } else {
+        pair.primary()
+    };
+    assert_eq!(
+        owner.slab_fabric().release_acquisition(release)?,
+        PinSettlement::AlreadyReleased
+    );
+    owner.slab_fabric().apply_acquisition(id.token(), ptr)?;
+    counts(
+        &pair,
+        id.content,
+        u64::from(owner_b),
+        if owner_b { 1 } else { 2 },
+    );
+    assert_eq!(pair.follower().slab_fabric().get(&ptr)?.as_ref(), &raw);
+    if owner_b {
+        assert_eq!(pair.primary().slab_fabric().get(&ptr)?.as_ref(), &raw);
+        pair.primary().slab_fabric().release(&ptr)?;
+    } else {
+        pair.follower().slab_fabric().release(&ptr)?;
+    }
+    pair.follower().slab_fabric().release(&ptr)?;
+    counts(&pair, id.content, 0, 0);
+    pair.shutdown()
 }
 
 #[test]
@@ -1672,27 +1678,7 @@ fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
 }
 
 #[test]
-fn bound_toast_pages_truncate() -> Result<()> {
-    reclaim_pages("TRUNCATE TABLE docs", "postgres")
-}
-#[test]
-fn bound_toast_pages_drop() -> Result<()> {
-    reclaim_pages("DROP TABLE docs", "postgres")
-}
-#[test]
-fn bound_toast_pages_history() -> Result<()> {
-    reclaim_pages("TRUNCATE TABLE docs", "history")
-}
-#[test]
-fn bound_toast_pages_overlay() -> Result<()> {
-    reclaim_pages("DROP DATABASE dev", "dev")
-}
-#[test]
-fn bound_toast_pages_tombstone() -> Result<()> {
-    reclaim_pages("TRUNCATE TABLE docs", "dev")
-}
-
-fn reclaim_pages(ddl: &str, target: &str) -> Result<()> {
+fn bound_toast_pages() -> Result<()> {
     use clustered_ddl::{Cut, Router};
     use contracts::{
         rdb::{RdbPort, RdbSessionContext, RdbValue},
@@ -1704,102 +1690,153 @@ fn reclaim_pages(ddl: &str, target: &str) -> Result<()> {
     use rdb::{RdbConfig, RdbEngine};
     use std::sync::{Arc, atomic::AtomicBool};
 
+    // A shared catalog allocates fresh OIDs. Identical payloads expose even
+    // a single leaked reference when the next case checks its starting counts.
     let pair = K4ReplicatedAgentPair::start("toast-pages", 101)?;
     let raw = vec![38; 8192];
     let other = vec![39; 8192];
-    let route = Acquisition::new(Acquisition::operation_id(2, [47; 28]), 0, b"pages", &raw);
-    let lane = pair.primary().slab_acquisition_runtime(route)?;
-    let slab = pair.primary().slab_fabric();
-    let store = lane.pool().raw_store();
-    assert_eq!(store.limits().max_write_operations, 512);
-    let cut = Arc::new(Cut {
-        bridge: PoolDurabilityBridge::new(lane.clone()),
-        interrupt: AtomicBool::new(false),
-    });
     let catalog = Arc::new(MemTable::new());
-    let engine = RdbEngine::open(
-        Arc::new(Router(cut)),
-        slab.clone(),
-        PlatformTableClient::new(catalog.clone(), catalog),
-        None,
-        RdbConfig::default(),
-    );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let execute = |db: &str, sql: &str, args: &[RdbValue]| {
-        let session = RdbSessionContext {
-            database: db.into(),
-            ..Default::default()
-        };
-        tokio::task::block_in_place(|| rt.block_on(engine.execute_statement(&session, sql, args)))
+    #[derive(Debug)]
+    enum Case {
+        Truncate,
+        Drop,
+        History,
+        Overlay,
+        Tombstone,
+    }
+    use Case::*;
+    // Spread the writes across the four bounded shard journals.
+    for (shard, case) in [
+        (0, Truncate),
+        (1, Drop),
+        (2, History),
+        (3, Overlay),
+        (0, Tombstone),
+    ] {
+        let name = format!("{case:?}").to_ascii_lowercase();
+        eprintln!("bound_toast_pages_{name}");
+        let db = format!("pages_{name}");
+        let branch = format!("dev_{name}");
+        let route = Acquisition::new(
+            Acquisition::operation_id(shard, [47; 28]),
+            0,
+            b"pages",
+            &raw,
+        );
+        let lane = pair.primary().slab_acquisition_runtime(route)?;
+        let slab = pair.primary().slab_fabric();
+        let store = lane.pool().raw_store();
+        assert_eq!(store.limits().max_write_operations, 512);
+        let cut = Arc::new(Cut {
+            bridge: PoolDurabilityBridge::new(lane.clone()),
+            interrupt: AtomicBool::new(false),
+        });
+        let engine = RdbEngine::open(
+            Arc::new(Router(cut)),
+            slab.clone(),
+            PlatformTableClient::new(catalog.clone(), catalog.clone()),
+            None,
+            RdbConfig::default(),
+        );
+        let execute = |db: &str, sql: &str, args: &[RdbValue]| {
+            let session = RdbSessionContext {
+                database: db.into(),
+                ..Default::default()
+            };
+            tokio::task::block_in_place(|| {
+                rt.block_on(engine.execute_statement(&session, sql, args))
+            })
             .unwrap_or_else(|err| panic!("{db} {sql}: {err:?}"));
-    };
-    let fill = |db: &str| {
-        for start in (0..128).step_by(16) {
-            let values = (start..start + 16)
-                .map(|n| {
-                    if n == start {
-                        format!("({n},$1,$2)")
-                    } else {
-                        format!("({n},$1,NULL)")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            execute(
-                db,
-                &format!("INSERT INTO docs (id,body,other) VALUES {values}"),
-                &[RdbValue::Bytea(raw.clone()), RdbValue::Bytea(other.clone())],
+        };
+        let fill = |db: &str| {
+            for start in (0..128).step_by(16) {
+                let values = (start..start + 16)
+                    .map(|n| {
+                        if n == start {
+                            format!("({n},$1,$2)")
+                        } else {
+                            format!("({n},$1,NULL)")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                execute(
+                    db,
+                    &format!("INSERT INTO docs (id,body,other) VALUES {values}"),
+                    &[RdbValue::Bytea(raw.clone()), RdbValue::Bytea(other.clone())],
+                );
+            }
+        };
+        let check = |want: u64| -> Result<()> {
+            lane.read_fence()?;
+            for node in [pair.primary(), pair.follower()] {
+                let replica = node.slab_acquisition_runtime(route)?.pool().raw_store();
+                volume::drain_slab_release_intents(&replica, node.slab_fabric())?;
+                assert!(
+                    replica
+                        .snapshot()?
+                        .scan_prefix(RELEASE_INTENT_PREFIX, None, 1)?
+                        .entries
+                        .is_empty()
+                );
+            }
+            counts(&pair, ContentId::from_bytes(&raw), want, want);
+            counts(&pair, ContentId::from_bytes(&other), want / 16, want / 16);
+            Ok(())
+        };
+        let fork = || execute(&db, &format!("CREATE DATABASE {branch} TEMPLATE {db}"), &[]);
+        let drop_branch = || execute(&db, &format!("DROP DATABASE {branch}"), &[]);
+        check(0)?;
+        execute("postgres", &format!("CREATE DATABASE {db}"), &[]);
+        execute(
+            &db,
+            "CREATE TABLE docs (id INT PRIMARY KEY, body BYTEA, other BYTEA)",
+            &[],
+        );
+        if matches!(case, Overlay | Tombstone) {
+            fork();
+            fill(&branch);
+        } else {
+            fill(&db);
+        }
+        check(128)?;
+        match case {
+            Overlay => drop_branch(),
+            Drop => execute(&db, "DROP TABLE docs", &[]),
+            Tombstone => execute(&branch, "TRUNCATE TABLE docs", &[]),
+            History => {
+                fork();
+                execute(&db, "TRUNCATE TABLE docs", &[]);
+                check(128)?;
+                drop_branch();
+            }
+            Truncate => execute(&db, "TRUNCATE TABLE docs", &[]),
+        }
+        check(0)?;
+        if matches!(case, Tombstone) {
+            drop_branch();
+        }
+        execute("postgres", &format!("DROP DATABASE {db}"), &[]);
+        let cluster = RdbSessionContext::default().cluster;
+        for database in [&db, &branch] {
+            assert!(
+                engine
+                    .catalog()
+                    .get_database(&cluster, database)
+                    .unwrap()
+                    .is_none(),
+                "{database}"
             );
         }
-    };
-    let check = |want: u64| -> Result<()> {
         lane.read_fence()?;
         for node in [pair.primary(), pair.follower()] {
-            let replica = node.slab_acquisition_runtime(route)?.pool().raw_store();
-            volume::drain_slab_release_intents(&replica, node.slab_fabric())?;
-            assert!(
-                replica
-                    .snapshot()?
-                    .scan_prefix(RELEASE_INTENT_PREFIX, None, 1)?
-                    .entries
-                    .is_empty()
-            );
+            super::replicated_pair::assert_zero_residual_storage(node, &[RELEASE_INTENT_PREFIX])?;
         }
-        counts(&pair, ContentId::from_bytes(&raw), want, want);
-        counts(&pair, ContentId::from_bytes(&other), want / 16, want / 16);
-        Ok(())
-    };
-    let create = "CREATE TABLE docs (id INT PRIMARY KEY, body BYTEA, other BYTEA)";
-    execute("postgres", create, &[]);
-
-    if target == "dev" {
-        execute("postgres", "CREATE DATABASE dev TEMPLATE postgres", &[]);
     }
-    fill(if target == "dev" { "dev" } else { "postgres" });
-    check(128)?;
-    if target == "history" {
-        execute("postgres", "CREATE DATABASE dev TEMPLATE postgres", &[]);
-    }
-    execute(
-        if target == "dev" && ddl.starts_with("TRUNCATE") {
-            "dev"
-        } else {
-            "postgres"
-        },
-        ddl,
-        &[],
-    );
-    if target == "history" {
-        check(128)?;
-        execute("postgres", "DROP DATABASE dev", &[]);
-    }
-    check(0)?;
-    drop(engine);
-    drop(store);
-    drop(lane);
     pair.shutdown()
 }
 // Restore the row by replaying the actual INSERT approvals. Mount each

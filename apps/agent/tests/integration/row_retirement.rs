@@ -118,46 +118,52 @@ fn delete_while_slab_owner_is_follower() -> Result<()> {
 }
 
 #[test]
-fn lost_row_delete_reply_before_and_after_publication() -> Result<()> {
-    for applied in [false, true] {
-        let mut pair = K4ReplicatedAgentPair::start("lost-row", 90)?;
-        let (_, delete) = release_fixture(&pair)?;
-        let id = delete.table_id;
-        let old = row_refs(&pair, &delete)?;
-        pair.restart(true)?;
-        let rt = pair
-            .primary()
-            .table_router()
-            .unwrap()
-            .engine_for_table(id)?;
-        let engine = table::engine::TableEngine::with_bridge(
-            rt.engine().store().clone(),
-            Arc::new(LostReply {
-                runtime: rt.pool_runtime().clone(),
-                applied,
-            }),
-            rt.engine().slab_port().clone(),
-        );
-        assert!(matches!(
-            engine.delete_item(&delete),
-            Err(model::Error::OutcomeUnknown(_))
-        ));
-        rt.pool_runtime().read_fence()?;
-        drop((rt, engine));
-        pair.restart(false)?;
-        if !applied {
-            assert_eq!(row_refs(&pair, &delete)?, old);
-            for (_, ptr) in old {
-                counts(&pair, ptr.content_id, 1, 1);
-            }
-            let router = pair.primary().table_router().unwrap();
-            router.delete_item(&delete)?;
-            router.engine_for_table(id)?.pool_runtime().read_fence()?;
+fn lost_row_delete_reply_before_publication() -> Result<()> {
+    lost_row_delete_reply(false)
+}
+
+#[test]
+fn lost_row_delete_reply_after_publication() -> Result<()> {
+    lost_row_delete_reply(true)
+}
+
+fn lost_row_delete_reply(applied: bool) -> Result<()> {
+    let mut pair = K4ReplicatedAgentPair::start("lost-row", 90)?;
+    let (_, delete) = release_fixture(&pair)?;
+    let id = delete.table_id;
+    let old = row_refs(&pair, &delete)?;
+    pair.restart(true)?;
+    let rt = pair
+        .primary()
+        .table_router()
+        .unwrap()
+        .engine_for_table(id)?;
+    let engine = table::engine::TableEngine::with_bridge(
+        rt.engine().store().clone(),
+        Arc::new(LostReply {
+            runtime: rt.pool_runtime().clone(),
+            applied,
+        }),
+        rt.engine().slab_port().clone(),
+    );
+    assert!(matches!(
+        engine.delete_item(&delete),
+        Err(model::Error::OutcomeUnknown(_))
+    ));
+    rt.pool_runtime().read_fence()?;
+    drop((rt, engine));
+    pair.restart(false)?;
+    if !applied {
+        assert_eq!(row_refs(&pair, &delete)?, old);
+        for (_, ptr) in old {
+            counts(&pair, ptr.content_id, 1, 1);
         }
-        assert_released(&pair, id)?;
-        pair.shutdown()?;
+        let router = pair.primary().table_router().unwrap();
+        router.delete_item(&delete)?;
+        router.engine_for_table(id)?.pool_runtime().read_fence()?;
     }
-    Ok(())
+    assert_released(&pair, id)?;
+    pair.shutdown()
 }
 
 #[test]
@@ -168,6 +174,10 @@ fn acquired_row_codec() {
         (Acquisition::table([1; 32], 8, ptr), ptr),
     ];
     model::binary::contract::assert_codec_contract(&items, |items| row::encode(items), row::decode);
+}
+
+#[test]
+fn acquired_row_rejects_legacy_json() {
     model::binary::contract::assert_rejects_legacy_json(row::decode);
 }
 
@@ -216,14 +226,23 @@ fn pinned_row_retires_only_after_history_pruning() -> Result<()> {
 }
 
 #[test]
+fn process_loss_before_row_retirement() -> Result<()> {
+    process_loss(true)
+}
+
+#[test]
 fn process_loss_during_row_retirement() -> Result<()> {
+    process_loss(false)
+}
+
+fn process_loss(before: bool) -> Result<()> {
     const CHILD: &str = "ROW_RETIREMENT_CRASH_ROOT";
     const EXIT: i32 = 74;
     if let Some(root) = std::env::var_os(CHILD) {
         let mut pair = K4ReplicatedAgentPair::start_in(root.as_ref(), "row-crash", 92, 1, false)?;
         let (_, delete) = release_fixture(&pair)?;
         pair.restart(true)?;
-        if std::env::var_os("ROW_RETIREMENT_BEFORE").is_some() {
+        if before {
             let rt = pair
                 .primary()
                 .table_router()
@@ -269,68 +288,58 @@ fn process_loss_during_row_retirement() -> Result<()> {
             .read_fence()?;
         panic!("follower missed retirement");
     }
-    for before in [true, false] {
-        let root = tempfile::tempdir()?;
-        let mut child = std::process::Command::new(std::env::current_exe()?);
-        if before {
-            child.env("ROW_RETIREMENT_BEFORE", "1");
+    let root = tempfile::tempdir()?;
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(CHILD, root.path())
+        .env("TMPDIR", root.path())
+        .env("TMP", root.path())
+        .env("TEMP", root.path())
+        .status()?;
+    assert_eq!(status.code(), Some(EXIT));
+    let pair = K4ReplicatedAgentPair::start_in(root.path(), "row-crash", 92, 3, true)?;
+    for shard in pair.primary().microstore_router().shards().iter() {
+        shard.runtime().before_write(0)?;
+        shard.runtime().read_fence()?;
+    }
+    if before {
+        for node in [pair.primary(), pair.follower()] {
+            replicated_pair::assert_zero_residual_kv(node, &[row::RELEASE])?;
+            assert!(node.slab_fabric().cas_index().live_bytes() > 0);
         }
-        let status = child
-            .args([
-                "--exact",
-                "slab_acquisition::row_retirement::process_loss_during_row_retirement",
-            ])
-            .env(CHILD, root.path())
-            .env("TMPDIR", root.path())
-            .env("TMP", root.path())
-            .env("TEMP", root.path())
-            .status()?;
-        assert_eq!(status.code(), Some(EXIT));
-        let pair = K4ReplicatedAgentPair::start_in(root.path(), "row-crash", 92, 3, true)?;
+        let router = pair.primary().table_router().unwrap();
+        let mut rows = Vec::new();
         for shard in pair.primary().microstore_router().shards().iter() {
-            shard.runtime().before_write(0)?;
-            shard.runtime().read_fence()?;
-        }
-        if before {
-            for node in [pair.primary(), pair.follower()] {
-                replicated_pair::assert_zero_residual_kv(node, &[row::RELEASE])?;
-                assert!(node.slab_fabric().cas_index().live_bytes() > 0);
-            }
-            let router = pair.primary().table_router().unwrap();
-            let mut rows = Vec::new();
-            for shard in pair.primary().microstore_router().shards().iter() {
-                let snap = shard.snapshot()?;
-                let page = snap.scan_prefix(contracts::table::TABLE_KEY_PREFIX, None, 128)?;
-                for (k, v) in &page.entries {
-                    if let Some((table_id, key)) = table::keys::parse_row_key(k)? {
-                        rows.push((table_id, key, row::decode(v)?));
-                    }
+            let snap = shard.snapshot()?;
+            let page = snap.scan_prefix(contracts::table::TABLE_KEY_PREFIX, None, 128)?;
+            for (k, v) in &page.entries {
+                if let Some((table_id, key)) = table::keys::parse_row_key(k)? {
+                    rows.push((table_id, key, row::decode(v)?));
                 }
             }
-            assert_eq!(rows.len(), 1);
-            let (table_id, key, refs) = rows.pop().unwrap();
-            for (_, ptr) in refs {
-                counts(&pair, ptr.content_id, 1, 1);
-            }
-            router.delete_item(&DeleteItemReq {
-                table_id,
-                key,
-                condition: None,
-                return_values: ReturnValues::None,
-            })?;
-            router
-                .engine_for_table(table_id)?
-                .pool_runtime()
-                .read_fence()?;
-            assert_released(&pair, table_id)?;
-        } else {
-            for node in [pair.primary(), pair.follower()] {
-                replicated_pair::assert_zero_residual_storage(node, &[row::RELEASE])?;
-            }
         }
-        pair.shutdown()?;
+        assert_eq!(rows.len(), 1);
+        let (table_id, key, refs) = rows.pop().unwrap();
+        for (_, ptr) in refs {
+            counts(&pair, ptr.content_id, 1, 1);
+        }
+        router.delete_item(&DeleteItemReq {
+            table_id,
+            key,
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        router
+            .engine_for_table(table_id)?
+            .pool_runtime()
+            .read_fence()?;
+        assert_released(&pair, table_id)?;
+    } else {
+        for node in [pair.primary(), pair.follower()] {
+            replicated_pair::assert_zero_residual_storage(node, &[row::RELEASE])?;
+        }
     }
-    Ok(())
+    pair.shutdown()
 }
 
 #[test]
