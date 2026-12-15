@@ -64,6 +64,7 @@ owner's read-only challenge. Never send SQL or plaintext credentials.
 | `database` | `extensions` lists the desired supported extensions | Create or update |
 | `role` | `login`, `memberOf` mapping up to 32 role names to stack incarnation IDs, optional `password` | Create or update |
 | `dropRole` | None | Delete |
+| `dropDatabase` | `deletionPolicy` must be `delete` | Delete the exact owned main database |
 | `observe` | Optional role `passwordSecretArn` | Recover with a distinct read ID |
 
 Each write returns `incarnation`. For create recovery, resend the exact original
@@ -83,8 +84,19 @@ the public schema and extensions. Role changes include membership predicates and
 the applied version. OID allocation, epoch advance, catalog effects, authorization
 conditions, lease CAS and receipt share a single Table decision. After a crash
 the decision settles before recovery, so there is no independently committed
-DDL prefix to resume. Unsupported compound operations and signed database
-deletion are rejected before publication. Database deletion belongs to #2491.
+DDL prefix to resume. Unsupported compound operations fail before publication.
+
+Databases default to retain. For explicit deletion send the observed incarnation
+in Delete and the observed revision in `expectedRevision`. The owner reserves
+the operation ID and closes that database to SQL in one decision. Each bounded
+reclaim page checks the current lease and admin authority. Its progress and
+release obligations commit with the physical edits. The parent name stays
+reserved until catalog removal and the terminal receipt commit together.
+
+After an interruption, repeat the same Delete with a live lease, the original
+operation ID and identical signed plan. Only a terminal receipt proves completion.
+An absent database cannot replace that evidence. Replaying a completed Delete
+returns its original incarnation even after the name has been reused.
 
 ## Bucket Auto-Index
 

@@ -196,6 +196,9 @@ pub(super) fn init_data_services(
     let services = MultiplexServices::default()
         .with_publications(Arc::new(crate::catalog::stack_deploy::Owners {
             catalog: catalog.clone(),
+            rdb: rdb_engine.clone(),
+            #[cfg(test)]
+            before_drop_step: None,
             registry: crate::catalog::stack_deploy::Publications::new(table_router.clone()),
             queues: sqs_extension.engine().clone(),
         }))

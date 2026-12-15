@@ -30,13 +30,32 @@ impl RdbEngine {
         self.catalog.ensure_bootstrap(cluster)?;
         session.check_timeout()?;
         let selected = self.catalog.get_database(cluster, &session.database)?;
+        if let Some(tx_id) = session.tx_id {
+            let db = selected
+                .as_ref()
+                .ok_or_else(|| model::Error::conflict("transaction database missing"))?;
+            self.check_transaction_database(tx_id, db)?;
+        }
         if let Some(db) = &selected {
             RdbBranchAdapter::new(self, session).upgrade_database(db)?;
         }
+        let target = match &stmt {
+            Statement::DropDatabase { name, .. } => {
+                Some((name, self.catalog.get_database(cluster, name)?))
+            }
+            Statement::CreateDatabase {
+                template: Some(name),
+                ..
+            } => Some((name, self.catalog.get_database(cluster, name)?)),
+            _ => None,
+        };
         let _schema = self.schema_guard.lock();
-        if selected.as_ref().is_some_and(|db| db.branch_id.is_some())
-            && self.catalog.get_database(cluster, &session.database)? != selected
+        if let Some((name, previous)) = target
+            && self.catalog.get_database(cluster, name)? != previous
         {
+            return Err(model::Error::conflict("DDL target changed").into());
+        }
+        if self.catalog.get_database(cluster, &session.database)? != selected {
             return Err(RdbError::from_model_error(model::Error::conflict(
                 "SQL database changed before DDL",
             )));

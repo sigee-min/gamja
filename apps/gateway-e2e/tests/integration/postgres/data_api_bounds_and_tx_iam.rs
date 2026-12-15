@@ -1473,7 +1473,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     db.expected_revision = Some(1);
     send(db.clone(), db_plan.clone(), StatusCode::BAD_REQUEST).await;
     db.expected_revision = Some(2);
-    send(db, db_plan, StatusCode::OK).await;
+    send(db.clone(), db_plan.clone(), StatusCode::OK).await;
     for (sql, revision) in [
         ("GRANT rds_iam TO app", 3),
         ("REVOKE rds_iam FROM app", 4),
@@ -1506,6 +1506,51 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         state["incarnation"].is_null() && state["revision"].is_null() && state["applied"].is_null()
     );
     assert!(!login("private-login-2").await);
+
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    for sql in [
+        "CREATE TABLE items (id INT PRIMARY KEY, label TEXT)",
+        "CREATE INDEX labels ON items(label)",
+        "INSERT INTO items VALUES (1,'one')",
+        "BEGIN",
+        "INSERT INTO items VALUES (2,'stale')",
+    ] {
+        let result = pg.simple_query(sql).await;
+        assert_eq!(
+            result.error_sqlstate, None,
+            "{sql}: {:?}",
+            result.error_message
+        );
+    }
+    let mut delete = db.clone();
+    delete.action = Action::Delete(db_created["incarnation"].as_str().unwrap().into());
+    delete.operation_id = "dc".repeat(32);
+    delete.expected_revision = Some(3);
+    for plan in [
+        json!({"type":"dropDatabase"}),
+        json!({"type":"dropDatabase","deletionPolicy":"retain"}),
+    ] {
+        send(delete.clone(), plan, StatusCode::FORBIDDEN).await;
+    }
+    let plan = json!({"type":"dropDatabase","deletionPolicy":"delete"});
+    let lost = send(delete.clone(), plan.clone(), StatusCode::OK).await;
+    assert_eq!(lost, db_created);
+    assert!(pg.simple_query("COMMIT").await.error_sqlstate.is_some());
+    drop(pg);
+    db.action = Action::Create;
+    db.expected_revision = None;
+    db.operation_id = "ac".repeat(32);
+    let new = send(db, db_plan, StatusCode::OK).await;
+    assert_ne!(new, db_created);
+    assert_eq!(send(delete, plan, StatusCode::OK).await, lost);
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    assert_eq!(
+        pg.simple_query("CREATE TABLE items (id INT PRIMARY KEY)")
+            .await
+            .error_sqlstate,
+        None
+    );
+    drop(pg);
     drop(app);
     stack.shutdown().await;
 }

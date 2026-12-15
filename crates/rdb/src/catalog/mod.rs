@@ -53,7 +53,6 @@ pub struct RdbCatalog {
     bootstrap_scram_verifier: Option<String>,
     schema_epoch: AtomicU64,
     pub(super) db_cluster_cache: ShardedCache<u32, String>,
-    pub(super) db_cache: ShardedCache<(u64, String, String), DatabaseMeta>,
     pub(super) table_cache: ShardedCache<(u64, u32, String, String), TableMeta>,
     pub(super) index_cache: ShardedCache<(u64, u32), Vec<IndexMeta>>,
 }
@@ -74,7 +73,6 @@ impl RdbCatalog {
             bootstrap_scram_verifier,
             schema_epoch: AtomicU64::new(1),
             db_cluster_cache: ShardedCache::new(CATALOG_CACHE_CAP),
-            db_cache: ShardedCache::new(CATALOG_CACHE_CAP),
             table_cache: ShardedCache::new(CATALOG_CACHE_CAP),
             index_cache: ShardedCache::new(CATALOG_CACHE_CAP),
         }
@@ -417,6 +415,28 @@ impl RdbCatalog {
         Ok(())
     }
 
+    fn partition(table_id: TableId, pk_attr: &str, pk_val: &str, limit: usize) -> QueryReq {
+        QueryReq {
+            table_id,
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: format!("{pk_attr} = :pk"),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":pk".into(),
+                    AttributeValue::S(pk_val.to_owned()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            scan_index_forward: true,
+            limit,
+            exclusive_start_key: None,
+        }
+    }
+
     pub(super) fn query_pk(
         &self,
         table_id: TableId,
@@ -430,23 +450,8 @@ impl RdbCatalog {
                 .client
                 .tables()
                 .query(&QueryReq {
-                    table_id,
-                    index_name: None,
-                    key_condition: KeyCondition {
-                        expression: format!("{pk_attr} = :pk"),
-                        expr_attr_names: BTreeMap::new(),
-                        expr_attr_values: BTreeMap::from([(
-                            ":pk".into(),
-                            AttributeValue::S(pk_val.to_owned()),
-                        )]),
-                    },
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: BTreeMap::new(),
-                    consistent_read: true,
-                    scan_index_forward: true,
-                    limit: 512,
                     exclusive_start_key: cursor.take(),
+                    ..Self::partition(table_id, pk_attr, pk_val, 512)
                 })
                 .map_err(RdbError::from_model_error)?;
             items.extend(page.items);

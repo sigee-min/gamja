@@ -30,8 +30,10 @@ pub(super) fn db_name(id: &BranchId) -> &str {
     id.as_str().strip_prefix("rdb/").unwrap_or(id.as_str())
 }
 
+const CLONES: &[u8] = b"\x83rdb_sys/clone/";
+
 fn clone_intent(id: &BranchId) -> Vec<u8> {
-    [b"\x83rdb_sys/clone/".as_slice(), id.as_bytes()].concat()
+    [CLONES, id.as_bytes()].concat()
 }
 
 fn resolve(snap: &Snapshot, point: AsOfPoint) -> Result<u64> {
@@ -51,6 +53,27 @@ fn resolve(snap: &Snapshot, point: AsOfPoint) -> Result<u64> {
 }
 
 impl<'a> RdbBranchAdapter<'a> {
+    // A crash can leave a durable template reservation before the child
+    // database row exists. The catalog scan alone cannot exclude that child.
+    pub(crate) fn check_no_pending_children(snap: &Snapshot, root: &DatabaseMeta) -> Result<()> {
+        let mut cursor = None;
+        loop {
+            let page = snap.scan_prefix(CLONES, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
+            for (_, raw) in &page.entries {
+                let CatalogRecord::Database(child) = decode_catalog_record(raw)? else {
+                    return Err(Error::corruption("invalid SQL clone reservation"));
+                };
+                if child.parent_db_id == Some(root.db_id) {
+                    return Err(Error::conflict("database has a pending clone"));
+                }
+            }
+            let Some((last, _)) = page.entries.last() else {
+                return Ok(());
+            };
+            cursor = Some(last.clone());
+        }
+    }
+
     pub fn new(engine: &'a RdbEngine, session: &'a RdbSessionContext) -> Self {
         Self {
             engine,

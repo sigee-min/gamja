@@ -55,8 +55,10 @@ impl TxManager {
         durability: &dyn KvDurabilityPort,
         branch_name: Option<&str>,
         mutations: &[LogicalMutation],
+        checkpoint: Option<(Vec<u8>, model::KvCommitDeadline)>,
     ) -> RdbResult<usize> {
         let mut page = ReclaimPage::default();
+        page.checkpoint = checkpoint;
         self.ensure_store_seq_recovered(store)?;
         let seq = self.allocate_commit_seq(Self::history_floor(store)?)?;
         commit_at(

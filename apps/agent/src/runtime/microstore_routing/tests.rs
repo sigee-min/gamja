@@ -51,6 +51,10 @@ impl Drop for MultiDiskFixture {
 
 impl MultiDiskFixture {
     fn open(shard_count: usize) -> Result<Self> {
+        Self::open_with_capacity(shard_count, 16 << 20)
+    }
+
+    fn open_with_capacity(shard_count: usize, capacity: u64) -> Result<Self> {
         let dir = TempDir::new()?;
         let limits = volume::Limits::default();
         let primary_img = dir.path().join("primary.img");
@@ -85,7 +89,7 @@ impl MultiDiskFixture {
                 ..MicroStoreConfig::default()
             },
             disks,
-            16 << 20,
+            capacity,
             Some(fabric),
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);

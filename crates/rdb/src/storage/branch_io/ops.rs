@@ -398,6 +398,11 @@ pub(crate) fn commit_at(
         }
     }
 
+    if let CommitMode::Reclaim(page) = &mode
+        && let Some((key, _)) = &page.checkpoint
+    {
+        owned_ops.push((key.clone(), Some(req.commit_seq.to_be_bytes().to_vec())));
+    }
     owned_ops.push((
         RDB_COMMIT_SEQ_KEY.to_vec(),
         Some(req.commit_seq.to_be_bytes().to_vec()),
@@ -419,6 +424,10 @@ pub(crate) fn commit_at(
         &pre_snap,
         &kv_ops,
         !matches!(mode, CommitMode::Transaction),
+        match mode {
+            CommitMode::Reclaim(page) => page.checkpoint.as_ref().map(|x| x.1),
+            _ => None,
+        },
     )
 }
 

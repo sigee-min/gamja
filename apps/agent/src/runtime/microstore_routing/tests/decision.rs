@@ -254,11 +254,20 @@ fn with_promotion<T, U>(
     demoted: impl FnOnce(&MicroStoreTableRouter, T) -> Result<U>,
     promoted: impl FnOnce(&MicroStoreTableRouter, U) -> Result<()>,
 ) -> Result<()> {
+    with_promotion_capacity(16 << 20, run, demoted, promoted)
+}
+
+fn with_promotion_capacity<T, U>(
+    capacity: u64,
+    run: impl FnOnce(&MicroStoreTableRouter) -> Result<T>,
+    demoted: impl FnOnce(&MicroStoreTableRouter, T) -> Result<U>,
+    promoted: impl FnOnce(&MicroStoreTableRouter, U) -> Result<()>,
+) -> Result<()> {
     use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
     use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
     use std::time::Duration;
-    let primary = MultiDiskFixture::open(4)?;
-    let follower = MultiDiskFixture::open(4)?;
+    let primary = MultiDiskFixture::open_with_capacity(4, capacity)?;
+    let follower = MultiDiskFixture::open_with_capacity(4, capacity)?;
     let dir = TempDir::new()?;
     let group = ReplicaGroupId([57; 16]);
     let primary_id = ReplicaId([1; 16]);

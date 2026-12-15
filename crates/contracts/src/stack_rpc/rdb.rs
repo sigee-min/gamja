@@ -1,4 +1,4 @@
-//! A signed Data API operation is a single bounded catalog transaction.
+//! Typed signed Data API catalog plans. Only database deletion spans decisions.
 use super::mutation::{Action, Kind, MutationContext};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -35,9 +35,19 @@ pub enum Plan {
         password: Option<PasswordVersion>,
     },
     DropRole {},
+    DropDatabase {
+        deletion_policy: DeletePolicy,
+    },
     Observe {
         password_secret_arn: Option<String>,
     },
+}
+
+/// Omission and retain cannot authorize a destructive plan.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DeletePolicy {
+    Delete,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -97,6 +107,13 @@ impl Request {
                 }
                 password.as_ref().map(|p| &p.password_secret_arn)
             }
+            (
+                Plan::DropDatabase {
+                    deletion_policy: DeletePolicy::Delete,
+                },
+                Kind::RdbDatabase,
+                Action::Delete(_),
+            ) => None,
             (Plan::DropRole {}, Kind::RdbRole, Action::Delete(_)) => None,
             (
                 Plan::Observe {

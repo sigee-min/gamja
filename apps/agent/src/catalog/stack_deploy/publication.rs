@@ -72,6 +72,17 @@ fn digest(value: &impl Serialize) -> Result<Digest> {
     canonical_json_digest(value).map_err(storage)
 }
 
+// Reserve the same operation slot as the terminal receipt. A pending tuple
+// cannot decode as a receipt, and only this exact caller/plan can resume it.
+fn pending_drop(h: &Header, region: &str, intent: &Intent) -> Result<Vec<u8>> {
+    pack(&("rdb-drop-v1", &h.deployment, digest(&(region, intent))?))
+}
+
+fn database_delete(intent: &Intent) -> bool {
+    intent.address.kind == stack::engine::ResourceKind::RdbDatabase
+        && matches!(intent.mutation, Mutation::Delete(_))
+}
+
 fn receipt_key(intent: &Intent, region: &str) -> String {
     format!("receipt/{region}/{}", intent.operation_id.as_str())
 }
@@ -180,6 +191,9 @@ impl Publications {
         let Some(raw) = self.settled(db, &receipt_key(intent, region))? else {
             return Ok(None);
         };
+        if database_delete(intent) && raw == pending_drop(h, region, intent)? {
+            return Ok(None);
+        }
         let receipt: Receipt = unpack(&raw)?;
         if h.deployment != receipt.deployment || receipt.intent != digest(&(region, intent))? {
             return Err(storage("publication identity conflict"));
@@ -258,6 +272,60 @@ impl Publications {
                 Ok(schema.id)
             })
             .map_err(storage)
+    }
+
+    // Keep the deployment, exact operation, live IAM predicates, admin and
+    // closing catalog row reserved throughout one bounded owner mutation.
+    fn database_step(
+        &self,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        close: bool,
+        mut actions: Vec<Action>,
+        effect: &mut dyn FnMut(model::KvCommitDeadline) -> model::Result<()>,
+    ) -> Result<()> {
+        let db = self.db(scope, intent)?;
+        let h = self.header(&db)?;
+        let deadline = h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
+        let pending = pending_drop(&h, scope.region, intent)?;
+        let slot = receipt_key(intent, scope.region);
+        actions.push(if close {
+            db.write(slot, Some(pending), Some(db::condition("pk", None)))
+        } else {
+            Action::ConditionCheck {
+                table_id: db.id,
+                key: db.key(&slot),
+                condition: db::condition("payload", Some(AttributeValue::B(pending))),
+            }
+        });
+        actions.push(Action::ConditionCheck {
+            table_id: db.id,
+            key: db.key(&db.dep()),
+            condition: db::condition("row_etag", Some(AttributeValue::S(h.etag))),
+        });
+        let (actions, deadline) = self.guarded(scope, actions, deadline)?;
+        let mut req = contracts::table::TransactWriteReq::untokenized(actions);
+        req.client_request_token = Some(token()?);
+        Table2pcCoordinator::publish_before(
+            &PlatformTx(&self.0.router),
+            &req,
+            deadline,
+            contracts::table::MAX_PLATFORM_ITEM_BYTES,
+            |reservation| {
+                let now = self.0.router.decision_clock.now_ms();
+                if now == 0 || now >= deadline {
+                    return Err(model::Error::Unauthorized);
+                }
+                effect(model::KvCommitDeadline {
+                    operation: model::OperationId(u128::from_be_bytes(
+                        reservation.id.transaction.0,
+                    )),
+                    before_ms: deadline,
+                })
+            },
+        )
+        .map_err(storage)
     }
 
     /// The owner close is the only mutation. The deployment header participates
@@ -430,7 +498,14 @@ impl Publications {
         actions.push(db.write(
             receipt_key(intent, scope.region),
             Some(pack(&receipt)?),
-            Some(db::condition("pk", None)),
+            Some(if database_delete(intent) {
+                db::condition(
+                    "payload",
+                    Some(AttributeValue::B(pending_drop(&h, scope.region, intent)?)),
+                )
+            } else {
+                db::condition("pk", None)
+            }),
         ));
         // Every registry writer rotates row_etag. The locked header CAS binds
         // the stored token, holder, deployment and expiry to this revision.

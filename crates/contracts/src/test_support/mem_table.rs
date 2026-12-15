@@ -661,6 +661,12 @@ impl TablePort for MemTable {
         })
     }
 
+    // The in-memory store publishes transactions under one mutex and
+    // has no outstanding prepared participants.
+    fn get_settled_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        self.get_item(req)
+    }
+
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         req.validate()?;
         let st = self.state.lock();

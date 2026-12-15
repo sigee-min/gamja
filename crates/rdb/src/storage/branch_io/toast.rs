@@ -70,10 +70,11 @@ impl ToastBatch {
         snap: &Snapshot,
         ops: &[KvOp<'_>],
         ddl: bool,
+        deadline: Option<model::KvCommitDeadline>,
     ) -> Result<super::CommitOutcome> {
         if ddl && self.publish.is_empty() {
             self.retire
-                .commit(req.store, req.durability, req.scope_id, snap, ops)?;
+                .commit(req.store, req.durability, req.scope_id, snap, ops, deadline)?;
             return Ok(super::CommitOutcome::default());
         }
         if self.publish.is_empty() && self.retire.bound.is_empty() {
@@ -144,6 +145,7 @@ fn checked(owner: &[u8], bytes: &[u8]) -> Result<References> {
 #[derive(Default)]
 pub(crate) struct ReclaimPage {
     pub(crate) rows: usize,
+    pub(crate) checkpoint: Option<(Vec<u8>, model::KvCommitDeadline)>,
     bound: usize,
     embedded: usize,
 }
@@ -158,16 +160,18 @@ impl ReclaimPage {
         // A bound retirement adds the sequence assertion and intent put.
         // Each ledger transition asserts, replaces and removes its pending key.
         let bound = retired.bound.len();
+        let assertion = usize::from(bound != 0 || self.checkpoint.is_some());
         let base = edits
+            + usize::from(self.checkpoint.is_some())
             + usize::from(bound != 0 || !retired.embedded.is_empty())
-            + usize::from(bound != 0);
+            + assertion;
         // Approval also bounds worst-case CoW projection pages independently
         // of operation count. Assertions are reads, each receipt changes two keys.
         use volume::{
             journal::approval::ProjectionOrigin,
             tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
         };
-        let writes = base - usize::from(bound != 0) + 2 * bound;
+        let writes = base - assertion + 2 * bound;
         let pages = ProjectionOrigin::max_pages()
             + writes * max_appended_pages([(MAX_KEY_BYTES, Some(MAX_VALUE_BYTES))]);
         if base <= 256
@@ -232,6 +236,7 @@ impl Retirement {
         scope: u64,
         snap: &Snapshot,
         ops: &[KvOp<'_>],
+        deadline: Option<model::KvCommitDeadline>,
     ) -> Result<bool> {
         let source = match ops.first() {
             Some(KvOp::Delete(key) | KvOp::Put(key, _)) => *key,
@@ -243,6 +248,25 @@ impl Retirement {
             return Err(Error::conflict(
                 "embedded TOAST cannot authorize replicated reclaim",
             ));
+        }
+        if self.bound.is_empty()
+            && let Some(deadline) = deadline
+        {
+            use contracts::storage::{KvCommitStatus, encode_tkv1_ops};
+            if !self.embedded.is_empty() {
+                return Err(Error::conflict("missing acquisition authority"));
+            }
+            let previous = snap.get(RDB_COMMIT_SEQ_KEY)?;
+            let encoded = encode_tkv1_ops(guarded_ops(&previous, ops), 512)?;
+            durability.before_write(scope)?;
+            if !matches!(
+                durability.commit_conditional_before(scope, &encoded, deadline)?,
+                KvCommitStatus::Committed
+            ) {
+                return Err(Error::conflict("reclaim page expired or changed"));
+            }
+            durability.after_commit(scope, store.generation()?)?;
+            return Ok(false);
         }
         if self.bound.is_empty() {
             // Only a standalone, single-owner adapter can produce embedded tuples.
@@ -272,7 +296,7 @@ impl Retirement {
         let mut batch = guarded_ops(&previous, ops);
         batch.push(Op::Put(&k, &v));
         durability.before_write(scope)?;
-        port.commit_references(epoch, &[], &releases, &batch)?;
+        port.commit_references_before(epoch, &[], &releases, &batch, deadline)?;
         durability.after_commit(scope, store.generation()?)?;
         Ok(true)
     }
