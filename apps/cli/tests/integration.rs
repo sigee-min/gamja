@@ -20,16 +20,8 @@ use contracts::{
         AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    branch::{
-        BranchDiffEntry, BranchDiffKind, BranchRef, BranchStatus, DiffKey, DiffPage, MemberService,
-        MergeReport,
-    },
-    branch_rpc::{BranchRpcReq, BranchRpcResp},
     projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    table::{
-        BranchTableRpcReq, BranchTableRpcResp, PartitionDirectoryPort, PlatformTableEnsurePort,
-        TablePort,
-    },
+    table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort},
     test_support::MemTable,
     unified_view::ProjectionRef,
 };
@@ -46,9 +38,9 @@ use std::{
     thread,
 };
 use transport::{
-    AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler,
-    MultiplexServices, ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, TableServices,
-    bootstrap::write_pki_files_atomic, start_multiplex_tls,
+    AutoRagRpcExtension, AutoRagRpcHandler, MultiplexServices, ProjectionRpcExtension,
+    ProjectionRpcHandler, ServerConfig, TableServices, bootstrap::write_pki_files_atomic,
+    start_multiplex_tls,
 };
 
 fn cli(line: &str, env: Option<(&str, &Path)>) -> String {
@@ -72,7 +64,7 @@ fn clij(line: &str, env: Option<(&str, &Path)>) -> Value {
 
 fn mock_http<F>(n: usize, mut f: F) -> (SocketAddr, thread::JoinHandle<()>)
 where
-    F: FnMut(&str, &str) -> (&'static str, String) + Send + 'static,
+    F: FnMut(&str, &str) -> (u16, &'static str, String) + Send + 'static,
 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
@@ -101,13 +93,13 @@ where
                 let k = s.read(&mut buf).unwrap();
                 raw.extend_from_slice(&buf[..k]);
             }
-            let (ct, body) = f(
+            let (status, ct, body) = f(
                 &String::from_utf8_lossy(&raw),
                 &String::from_utf8_lossy(&raw[end..end + clen]),
             );
             let _ = write!(
                 s,
-                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status} Response\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
         }
@@ -222,78 +214,8 @@ where
 
 #[derive(Default)]
 struct MockClusterRpc {
-    branches: Mutex<BTreeMap<String, BranchRef>>,
     projections: Mutex<BTreeMap<String, ProjectionRef>>,
     rag_policies: Mutex<BTreeMap<String, AutoRagPolicy>>,
-}
-
-impl BranchRpcHandler for MockClusterRpc {
-    fn handle_branch(&self, req: BranchRpcReq) -> model::Result<BranchRpcResp> {
-        match req {
-            BranchRpcReq::CreateBranch(r) => {
-                let meta = BranchRef {
-                    branch_id: r.branch_id.clone(),
-                    parent_branch: r.parent_branch,
-                    scope: r.scope,
-                    base_generation: 4,
-                    base_timestamp_ms: 1_700_000_000_000,
-                    created_at_ms: 1_700_000_000_000,
-                    overlay_key_count: 2,
-                    status: BranchStatus::Active,
-                    owner: r.owner,
-                };
-                self.branches
-                    .lock()
-                    .insert(r.branch_id.as_str().to_owned(), meta.clone());
-                Ok(BranchRpcResp::CreatedBranch(meta))
-            }
-            BranchRpcReq::ListBranches { .. } => Ok(BranchRpcResp::Branches(
-                self.branches.lock().values().cloned().collect(),
-            )),
-            BranchRpcReq::DiffBranches(_) => Ok(BranchRpcResp::Diff(DiffPage {
-                entries: vec![BranchDiffEntry {
-                    service: MemberService::S3,
-                    key: DiffKey::S3 {
-                        bucket: "docs".into(),
-                        key: "k1".into(),
-                        version_id: None,
-                    },
-                    change: BranchDiffKind::Added,
-                    base_etag: None,
-                    branch_etag: Some("etag-1".into()),
-                    main_etag: None,
-                }],
-                next_cursor: None,
-            })),
-            BranchRpcReq::MergeBranch(r) => Ok(BranchRpcResp::Merge(MergeReport {
-                merge_id: r.merge_id.unwrap_or_else(|| "cli-merge-1".into()),
-                source_branch: r.source_branch,
-                target_branch: r.target_branch,
-                strategy: r.strategy,
-                applied: 2,
-                skipped: 0,
-                conflicts: Vec::new(),
-                committed_generation: Some(5),
-                merged_at_ms: 1_700_000_001_000,
-            })),
-            BranchRpcReq::DeleteBranch(r) => {
-                self.branches.lock().remove(r.branch_id.as_str());
-                Ok(BranchRpcResp::Unit)
-            }
-            _ => Err(model::Error::InvalidArgument("unsupported".into())),
-        }
-    }
-
-    fn handle_table_branch(&self, _req: BranchTableRpcReq) -> model::Result<BranchTableRpcResp> {
-        Err(model::Error::InvalidArgument("unsupported".into()))
-    }
-
-    fn handle_stack_branch(
-        &self,
-        _req: contracts::branch_rpc::StackBranchRpcReq,
-    ) -> model::Result<contracts::branch_rpc::StackBranchRpcResp> {
-        Err(model::Error::InvalidArgument("unsupported".into()))
-    }
 }
 
 impl ProjectionRpcHandler for MockClusterRpc {
@@ -739,7 +661,7 @@ fn cli_dx_context_output_completions_diag_backup_ask_mtls_and_sse() {
     // `gamja events watch --sse` over HTTP SSE stream.
     let (sse_addr, sse_srv) = mock_http(1, |_, _| {
         (
-            "text/event-stream",
+            200,"text/event-stream",
             "id: 99\nevent: cloudevent\ndata: {\"specversion\":\"1.0\",\"id\":\"evt-99\",\"source\":\"ctrl\",\"type\":\"io.gamja.scrub.repaired\",\"time_ms\":1700000000123,\"subject\":\"s0\",\"severity\":\"warning\",\"data\":{\"repaired\":true}}\n\n".into(),
         )
     });
@@ -758,7 +680,7 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     for (sub, need) in [
         (
             "branch",
-            "gamja branch create|--strategy fail-on-conflict|prefer-branch|prefer-main|--merge-id|--as-of|--controller|--agent",
+            "gamja branch create|--strategy fail|prefer-branch|prefer-main|--include|--at|--addr|restore-point|rollback|promote",
         ),
         (
             "mount",
@@ -787,6 +709,8 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
 
     // Domain commands reject both offline direct-disk flags and purged --console / --cookie flags.
     for rejected in [
+        "branch create remote-exp --scope bucket:ml --json",
+        "branch list --agent 127.0.0.1:7000",
         "branch list --image /tmp/does-not-exist.img",
         "branch list --config /tmp/does-not-exist.toml",
         "branch list --console http://127.0.0.1:8080",
@@ -815,7 +739,7 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     let pki_dir = dir.path().join("pki");
     write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
 
-    // 1. Start mock :7000 mTLS Agent supporting Branch, Projection, Auto-RAG, and PlatformTable.
+    // 1. Start mock :7000 mTLS Agent supporting Projection, Auto-RAG, and PlatformTable.
     let rpc = Arc::new(MockClusterRpc::default());
     let mem_tables = Arc::new(MemTable::new());
     let mut table_svc = TableServices::new(Arc::clone(&mem_tables) as Arc<dyn TablePort>);
@@ -823,10 +747,6 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     table_svc.platform_ensure = Some(Arc::clone(&mem_tables) as Arc<dyn PlatformTableEnsurePort>);
     let svcs = MultiplexServices::default()
         .with_table(table_svc)
-        .with_extension(&BranchRpcExtension::new(
-            Arc::clone(&rpc) as Arc<dyn BranchRpcHandler>
-        ))
-        .unwrap()
         .with_extension(&ProjectionRpcExtension::new(
             Arc::clone(&rpc) as Arc<dyn ProjectionRpcHandler>
         ))
@@ -847,32 +767,6 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
         "--agent {} --tls-dir {}",
         agent.address(),
         pki_dir.display()
-    );
-
-    // Branch over :7000 mTLS
-    assert_eq!(
-        clij(
-            &format!("branch create remote-exp --scope bucket:ml {aflags} --json"),
-            None
-        )["branch_id"],
-        json!("remote-exp")
-    );
-    assert_eq!(
-        clij(&format!("branch list {aflags} --json"), None).pointer("/branches/0/branch_id"),
-        Some(&json!("remote-exp"))
-    );
-    assert_eq!(
-        clij(
-            &format!(
-                "branch merge --source remote-exp --strategy fail-on-conflict {aflags} --json"
-            ),
-            None
-        )["strategy"],
-        json!("fail_on_conflict")
-    );
-    assert_eq!(
-        clij(&format!("branch delete remote-exp {aflags} --json"), None)["deleted"],
-        json!(true)
     );
 
     // Mount (Projection) over :7000 mTLS
@@ -1038,4 +932,136 @@ roles:
         json!("delivered")
     );
     ctrl_srv.join().unwrap();
+}
+
+#[test]
+fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
+    let source = include_str!("../src/branch/mod.rs");
+    for removed in ["--scope", "--agent", "CliAdmin", "BranchRpcReq"] {
+        assert!(
+            !source.contains(removed),
+            "legacy branch interface {removed}"
+        );
+    }
+    use contracts::branch_stack::{
+        BranchRequest as B, MemberService, MemberSpec, StackRef, StackState,
+    };
+    let stack = StackRef {
+        stack_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        name: "remote-exp".into(),
+        account: "demo".into(),
+        region: "us-east-1".into(),
+        arn: "arn:gamja:branch:us-east-1:demo:stack/remote-exp".into(),
+        as_of_ms: 123,
+        state: StackState::Ready,
+        step: 1,
+        members: vec![contracts::branch_stack::StackMember {
+            service: MemberService::S3,
+            resource: "ml".into(),
+            shard_id: 0,
+            resource_id: "id".into(),
+            branch_id: contracts::branch::BranchId::parse("remote-exp-s3").unwrap(),
+            base_timestamp_ms: 123,
+            base_generation: 4,
+        }],
+        created_at_ms: 123,
+        updated_at_ms: 124,
+        owner_principal: "alice".into(),
+        error: None,
+    };
+    let mut step = 0;
+    let (addr, server) = mock_http(8, move |raw, body| {
+        assert!(raw.starts_with("POST /branch/v1/"));
+        assert!(raw.contains("/us-east-1/branch/aws4_request"));
+        assert!(!raw.contains("CliAdmin"));
+        let op: B = serde_json::from_str(body).unwrap();
+        let response = match (step, op) {
+            (0, B::CreateBranch(r)) => {
+                assert_eq!(r.name, stack.name);
+                assert_eq!(r.members, [MemberSpec::new(MemberService::S3, "ml")]);
+                json!(stack)
+            }
+            (1, B::ListBranches(_)) => json!({"items":[stack],"next_cursor":null}),
+            (2, B::GetBranch(name)) => {
+                assert_eq!(name, stack.name);
+                json!(stack)
+            }
+            (3, B::MergeBranch(scope, r)) => {
+                assert_eq!(
+                    scope,
+                    contracts::branch_stack::StackScope::from_stack(&stack)
+                );
+                assert_eq!(r.strategy, contracts::branch::MergeStrategy::FailOnConflict);
+                assert_eq!(r.merge_id, stack.stack_id);
+                json!(stack)
+            }
+            (4, B::RollbackBranch { .. }) => json!({"safety_stack":"before-rollback"}),
+            (5, B::GetBranch(_)) => json!(stack),
+            (6, B::PromoteBranch(_)) => {
+                json!(contracts::branch_stack::StackBranchError::MergeConflict {
+                    service: MemberService::S3,
+                    resource: "private-message".into(),
+                    keys: vec![contracts::branch::DiffKey::S3 {
+                        bucket: "ml".into(),
+                        key: "photo\n.jpg".into(),
+                        version_id: None
+                    }]
+                })
+            }
+            (7, B::DeleteBranch(name)) => {
+                assert_eq!(name, stack.name);
+                Value::Null
+            }
+            _ => panic!("unexpected branch operation at {step}"),
+        };
+        step += 1;
+        (
+            if step == 7 { 409 } else { 200 },
+            "application/json",
+            response.to_string(),
+        )
+    });
+    for args in [
+        "create remote-exp --include s3:ml",
+        "list",
+        "merge remote-exp --strategy fail",
+        "rollback s3:ml --to yesterday",
+        "promote remote-exp",
+        "delete remote-exp",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .env("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE123456789")
+            .env("AWS_SECRET_ACCESS_KEY", "example-only-secret-value")
+            .env("AWS_REGION", "us-east-1")
+            .args(["--output", "json", "branch"])
+            .args(args.split_whitespace())
+            .args(["--addr", &format!("http://{addr}")])
+            .output()
+            .unwrap();
+        if args.starts_with("promote") {
+            assert!(!out.status.success());
+            let msg = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                msg.contains("photo\\n.jpg") && !msg.contains("private-message"),
+                "{msg}"
+            );
+            continue;
+        }
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if args.starts_with("rollback") {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&out.stdout).unwrap()["safety_stack"],
+                "before-rollback"
+            );
+        } else if !args.starts_with("delete") {
+            let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let row = if args == "list" { &value[0] } else { &value };
+            assert_eq!(row["name"], "remote-exp");
+        }
+    }
+    server.join().unwrap();
 }

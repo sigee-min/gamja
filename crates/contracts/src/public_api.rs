@@ -16,8 +16,17 @@ pub enum ServiceId {
     Pki,
     Ssh,
     Stack,
+    Branch,
     Iam,
     Kvstore,
+}
+
+pub const BRANCH_PATH: &str = "/branch/v1";
+
+pub fn is_branch_path(path: &str) -> bool {
+    path.strip_prefix(BRANCH_PATH)
+        .and_then(|s| s.strip_prefix('/'))
+        .is_some_and(|s| crate::request_id::Ulid::parse_strict(s).is_ok())
 }
 
 pub const STACK_PATH: &str = "/stack/v1";
@@ -34,7 +43,7 @@ pub fn is_stack_path(path: &str) -> bool {
 pub const STS_PATH: &str = "/sts";
 
 impl ServiceId {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::S3,
         Self::Ecr,
         Self::Sqs,
@@ -48,6 +57,7 @@ impl ServiceId {
         Self::Pki,
         Self::Ssh,
         Self::Stack,
+        Self::Branch,
         Self::Iam,
         Self::Kvstore,
     ];
@@ -67,6 +77,7 @@ impl ServiceId {
             Self::Pki => "pki",
             Self::Ssh => "ssh",
             Self::Stack => "stack",
+            Self::Branch => "branch",
             Self::Iam => "iam",
             Self::Kvstore => "kvstore",
         }

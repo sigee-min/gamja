@@ -44,12 +44,7 @@ impl StackBranchPort for StackBranchService {
                 name.to_owned(),
             ));
         };
-        match self.recover(row)? {
-            Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
-            Recovery::Deleted => Err(contracts::branch_stack::StackBranchError::StackNotFound(
-                name.to_owned(),
-            )),
-        }
+        self.read_stack(row)
     }
 
     fn list(&self, ctx: &StackAuthContext, req: ListStackReq) -> StackBranchResult<Page<StackRef>> {
@@ -119,7 +114,7 @@ impl StackBranchPort for StackBranchService {
     ) -> StackBranchResult<RestorePoint> {
         let (ctx, scope, request) = req.into_parts();
         ctx.validate()?;
-        scope.validate()?;
+        scope.validate_restore()?;
         validate_stack_name(&request.name)?;
         let ttl = request.ttl_secs.unwrap_or(DEFAULT_RESTORE_TTL_SECS);
         let now = self.now_ms();
@@ -144,18 +139,124 @@ impl StackBranchPort for StackBranchService {
             stack_id: stack.stack_id,
         };
         if let Err(e) = self.registry.save_point(&ctx, &scope.name, &point) {
-            if matches!(e, StackBranchError::StackExists(_)) {
-                self.execute_delete(&ctx, &point.stack)?;
+            if matches!(e, StackBranchError::StackExists(_))
+                && let Some(row) = self.registry.get(&ctx, &point.stack)?
+                && row.stack.stack_id == point.stack_id
+            {
+                self.resume_deleting_row(row)?;
             }
             return Err(e);
         }
         Ok(point)
     }
 
+    fn list_restore_points(
+        &self,
+        req: Admitted<ListRestorePoints>,
+    ) -> StackBranchResult<Page<RestorePoint>> {
+        let (ctx, scope, req) = req.into_parts();
+        ctx.validate()?;
+        scope.validate_restore()?;
+        let mut page = self
+            .registry
+            .points(&ctx, &scope.name, req.page, self.now_ms() / 1000)?;
+        let mut items = Vec::new();
+        for p in page.items {
+            if let Some(row) = self.registry.get(&ctx, &p.stack)?
+                && row.stack.stack_id == p.stack_id
+                && row.stack.as_of_ms == p.as_of_ms
+                && StackScope::from_stack(&row.stack).members == scope.members
+            {
+                items.push(p);
+            }
+        }
+        page.items = items;
+        Ok(page)
+    }
+
+    fn delete_restore_point(&self, req: Admitted<DeleteRestorePoint>) -> StackBranchResult<()> {
+        let (ctx, scope, req) = req.into_parts();
+        ctx.validate()?;
+        scope.validate_restore()?;
+        validate_stack_name(&req.name)?;
+        let point = self
+            .registry
+            .load_point(&ctx, &scope.name, &req.name, self.now_ms() / 1000)?;
+        if req.stack_id != point.stack_id {
+            return Err(StackBranchError::StackNotFound(req.name));
+        }
+        let row = self.checked_row(&ctx, &scope, &point.stack)?;
+        let deleting = self
+            .registry
+            .retire_point(&ctx, &scope.name, &point, row, self.now_ms())?;
+        self.drive_delete_saga(deleting)
+    }
+
+    fn fork_restore_point(&self, req: Admitted<ForkRestorePoint>) -> StackBranchResult<StackRef> {
+        let (ctx, scope, request) = req.into_parts();
+        ctx.validate()?;
+        scope.validate_restore()?;
+        validate_stack_name(&request.point)?;
+        validate_stack_name(&request.destination)?;
+        BranchOwner::parse(&ctx.principal).map_err(internal)?;
+        let point =
+            self.registry
+                .load_point(&ctx, &scope.name, &request.point, self.now_ms() / 1000)?;
+        if point.stack_id != request.stack_id {
+            return Err(StackBranchError::StackNotFound(request.point));
+        }
+        let source = self.checked_row(&ctx, &scope, &point.stack)?;
+        if source.stack.stack_id != point.stack_id || source.stack.as_of_ms != point.as_of_ms {
+            return Err(StackBranchError::StackNotFound(request.point));
+        }
+        let binding = Some((point.stack.clone(), point.stack_id.clone()));
+        if let Some(existing) = self.registry.get(&ctx, &request.destination)? {
+            if existing.source != binding
+                || existing.stack.owner_principal != ctx.principal
+                || StackScope::from_stack(&existing.stack).members != scope.members
+            {
+                return Err(StackBranchError::StackExists(request.destination));
+            }
+            return self.read_stack(existing);
+        }
+        Self::ready(&source)?;
+        Self::validate_cut_vector(&source)?;
+        let now = self.now_ms();
+        if point.expires_at <= now / 1000 {
+            return Err(StackBranchError::StackNotFound(request.point));
+        }
+        let mut child = source.clone();
+        child.source = binding;
+        child.operation = None;
+        child.lease_epoch = 1;
+        child.row_etag = 1;
+        child.anchored_count = 0;
+        for cut in &mut child.shard_cuts {
+            cut.anchored = false;
+        }
+        let stack = &mut child.stack;
+        stack.name = request.destination;
+        stack.arn = stack_arn(&ctx.region, &ctx.account, &stack.name);
+        stack.stack_id = generate_stack_ulid(now)?;
+        stack.owner_principal = ctx.principal.clone();
+        stack.state = StackState::Creating;
+        stack.step = 0;
+        stack.created_at_ms = now;
+        stack.updated_at_ms = now;
+        for (idx, m) in stack.members.iter_mut().enumerate() {
+            m.branch_id = stack_member_branch_id(&stack.stack_id, m.service, idx)?;
+        }
+        self.registry
+            .fork_point(&ctx, &scope.name, &point, source, &child)?;
+        #[cfg(test)]
+        self.crash_at(super::SagaFaultPoint::Claimed)?;
+        self.drive_create_saga(child)
+    }
+
     fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport> {
         let (ctx, scope, to) = req.into_parts();
         ctx.validate()?;
-        scope.validate()?;
+        scope.validate_restore()?;
         let now = self.now_ms();
         let temporary = matches!(to, RollbackReq::AsOfMs(_));
         let (name, id) = match to {
@@ -232,8 +333,17 @@ impl StackBranchPort for StackBranchService {
 }
 
 impl StackBranchService {
+    fn read_stack(&self, row: StackRow) -> StackBranchResult<StackRef> {
+        let name = row.stack.name.clone();
+        match self.recover(row)? {
+            Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
+            Recovery::Deleted => Err(contracts::branch_stack::StackBranchError::StackNotFound(
+                name,
+            )),
+        }
+    }
     fn ready(row: &StackRow) -> StackBranchResult<()> {
-        if row.stack.state != StackState::Ready {
+        if row.reader.is_some() || row.stack.state != StackState::Ready {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
             });
@@ -247,7 +357,7 @@ impl StackBranchService {
         name: &str,
     ) -> StackBranchResult<StackRow> {
         ctx.validate()?;
-        scope.validate()?;
+        scope.validate_restore()?;
         validate_stack_name(name)?;
         let row = self
             .registry
@@ -409,10 +519,15 @@ impl StackBranchService {
             )
             .map_err(internal)?;
         if !report.conflicts.is_empty() {
-            return Err(StackBranchError::InvalidArgument(format!(
-                "merge conflict on {}:{}",
-                m.service, m.resource
-            )));
+            return Err(StackBranchError::MergeConflict {
+                service: m.service,
+                resource: m.resource.clone(),
+                keys: report
+                    .conflicts
+                    .into_iter()
+                    .map(|entry| entry.key)
+                    .collect(),
+            });
         }
         Ok(())
     }

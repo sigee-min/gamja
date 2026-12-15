@@ -1043,6 +1043,38 @@ fn only_selected_console_gets_stream_deadline() {
 }
 
 #[test]
+fn branch_requires_exact_signed_data_route() {
+    let cfg = RouterConfig::unified_default();
+    let scope = sigv4_header(ServiceId::Branch.sigv4_name());
+    let wrong = sigv4_header("kms");
+    let path = format!(
+        "/branch/v1/{}",
+        contracts::request_id::Ulid::try_new().unwrap()
+    );
+    let mut request = req("POST", &path);
+    let denied = |role, request: &RequestMeta<'_>| {
+        assert!(matches!(
+            route(role, &cfg, request),
+            RouteTarget::Deny { .. }
+        ))
+    };
+    denied(EdgeRole::Data, &request);
+    request.authorization = Some(&wrong);
+    denied(EdgeRole::Data, &request);
+    request.authorization = Some(&scope);
+    denied(EdgeRole::Control, &request);
+    assert_eq!(
+        route(EdgeRole::Data, &cfg, &request),
+        RouteTarget::Proxy(UpstreamService::ConsoleUser)
+    );
+    request.query = Some("scope=main");
+    denied(EdgeRole::Data, &request);
+    request.query = None;
+    request.path = "/branch/v1/not-a-nonce";
+    denied(EdgeRole::Data, &request);
+}
+
+#[test]
 fn stack_requires_matching_signed_data_route() {
     let cfg = RouterConfig::unified_default();
     let scope = sigv4_header(ServiceId::Stack.sigv4_name());

@@ -293,28 +293,32 @@ impl CreateStackReq {
     pub fn validate(&self) -> StackBranchResult<()> {
         validate_stack_name(&self.name)?;
         stack_timestamp(self.as_of)?;
-        if self.members.is_empty() {
-            return Err(StackBranchError::InvalidArgument(
-                "stack branch requires at least one member".into(),
-            ));
-        }
-        if self.members.len() > MAX_STACK_MEMBERS {
+        validate_members(&self.members)
+    }
+}
+
+fn validate_members(members: &[MemberSpec]) -> StackBranchResult<()> {
+    if members.is_empty() {
+        return Err(StackBranchError::InvalidArgument(
+            "stack branch requires at least one member".into(),
+        ));
+    }
+    if members.len() > MAX_STACK_MEMBERS {
+        return Err(StackBranchError::InvalidArgument(format!(
+            "stack branch exceeds maximum of {MAX_STACK_MEMBERS} members"
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for member in members {
+        member.validate()?;
+        if !seen.insert((member.service, member.resource.as_str())) {
             return Err(StackBranchError::InvalidArgument(format!(
-                "stack branch exceeds maximum of {MAX_STACK_MEMBERS} members"
+                "duplicate stack member '{}:{}'",
+                member.service, member.resource
             )));
         }
-        let mut seen = BTreeSet::new();
-        for member in &self.members {
-            member.validate()?;
-            if !seen.insert((member.service, member.resource.as_str())) {
-                return Err(StackBranchError::InvalidArgument(format!(
-                    "duplicate stack member '{}:{}'",
-                    member.service, member.resource
-                )));
-            }
-        }
-        Ok(())
     }
+    Ok(())
 }
 
 /// Pagination request parameters.
@@ -347,8 +351,13 @@ pub struct ListStackReq {
 }
 
 /// Typed error domain for [`StackBranchPort`] operations.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StackBranchError {
+    MergeConflict {
+        service: MemberService,
+        resource: String,
+        keys: Vec<crate::branch::DiffKey>,
+    },
     StackExists(String),
     StackNotFound(String),
     MemberNotFound {
@@ -372,6 +381,9 @@ pub enum StackBranchError {
 impl fmt::Display for StackBranchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MergeConflict {
+                service, resource, ..
+            } => write!(f, "merge conflict on {service}:{resource}"),
             Self::StackExists(name) => write!(f, "stack branch '{name}' already exists"),
             Self::StackNotFound(name) => write!(f, "stack branch '{name}' not found"),
             Self::MemberNotFound { service, resource } => {
@@ -399,6 +411,9 @@ impl std::error::Error for StackBranchError {}
 impl From<StackBranchError> for Error {
     fn from(err: StackBranchError) -> Self {
         match err {
+            conflict @ StackBranchError::MergeConflict { .. } => {
+                Error::conflict(conflict.to_string())
+            }
             StackBranchError::StackExists(name) => {
                 Error::conflict(format!("stack branch '{name}' already exists"))
             }
@@ -435,6 +450,12 @@ pub trait StackBranchPort: Send + Sync {
         &self,
         req: Admitted<CreateRestorePoint>,
     ) -> StackBranchResult<RestorePoint>;
+    fn list_restore_points(
+        &self,
+        req: Admitted<ListRestorePoints>,
+    ) -> StackBranchResult<Page<RestorePoint>>;
+    fn delete_restore_point(&self, req: Admitted<DeleteRestorePoint>) -> StackBranchResult<()>;
+    fn fork_restore_point(&self, req: Admitted<ForkRestorePoint>) -> StackBranchResult<StackRef>;
     fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport>;
     fn create(&self, ctx: &StackAuthContext, req: CreateStackReq) -> StackBranchResult<StackRef>;
     fn get(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<StackRef>;

@@ -1246,13 +1246,181 @@ fn msa_auto_join_token_mtls_bootstrap() {
     });
 }
 
+// Direct mode uses the same Edge peer as the other MSA requests. Tunnel
+// the signed host, path and payload unchanged and supply Edge transport metadata.
+async fn branch_lifecycle(
+    edge: &EdgePeerClient,
+    material: pki::tls::ClusterPeerMaterial,
+    user: SocketAddr,
+    s3_addr: SocketAddr,
+    table: SocketAddr,
+    db: impl contracts::rdb::RdbPort,
+    (ak, sk): (String, String),
+) {
+    use contracts::rdb::{RdbSessionContext, RdbValue};
+    let mut tls = (*material.client_config().unwrap()).clone();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let proxy = tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let conn = connector.clone();
+            tokio::spawn(async move {
+                let stream = tokio::net::TcpStream::connect(user).await.unwrap();
+                let mut server = conn.connect(user.ip().into(), stream).await.unwrap();
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let mut client = BufReader::new(client);
+                let mut line = String::new();
+                client.read_line(&mut line).await.unwrap();
+                server.write_all(line.as_bytes()).await.unwrap();
+                server
+                    .write_all(b"x-forwarded-proto: https\r\nconnection: close\r\n")
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+            });
+        }
+    });
+    let cli = |args: &str| {
+        let (ak, sk, args) = (ak.clone(), sk.clone(), args.to_owned());
+        tokio::task::spawn_blocking(move || {
+            let line = format!("--output json branch {args} --addr http://{addr}");
+            run_bin_ok(
+                "gamja",
+                &line.split_whitespace().collect::<Vec<_>>(),
+                &[
+                    ("AWS_ACCESS_KEY_ID", &ak),
+                    ("AWS_SECRET_ACCESS_KEY", &sk),
+                    ("AWS_REGION", "us-east-1"),
+                ],
+            )
+            .stdout
+        })
+    };
+    let dyn_call = |op: &str, body: Value| {
+        let (ak, sk, edge, op) = (
+            ak.clone(),
+            sk.clone(),
+            edge.clone(),
+            format!("DynamoDB_20120810.{op}"),
+        );
+        async move {
+            let (status, data) = edge
+                .sigv4(
+                    table,
+                    "dynamodb",
+                    &ak,
+                    &sk,
+                    "POST",
+                    "/",
+                    Some(&op),
+                    &serde_json::to_vec(&body).unwrap(),
+                )
+                .await;
+            assert_eq!(status, 200, "{op}: {}", String::from_utf8_lossy(&data));
+            serde_json::from_slice::<Value>(&data).unwrap()
+        }
+    };
+    dyn_call("CreateTable",json!({"TableName":"orders","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"})).await;
+    let main = RdbSessionContext::default();
+    db.execute_statement(
+        &main,
+        "CREATE TABLE items (id INT PRIMARY KEY, v TEXT)",
+        &[],
+    )
+    .await
+    .unwrap();
+    db.execute_statement(&main, "INSERT INTO items VALUES (1,'before')", &[])
+        .await
+        .unwrap();
+    let unsigned=edge.send(HttpRequest::post(format!("https://{user}/branch/v1/{}",contracts::request_id::Ulid::try_new().unwrap())).body(serde_json::to_vec(&json!({"CreateBranch":{"name":"experiment","members":[{"service":"s3","resource":"photos"}],"as_of":{"kind":"latest"}}})).unwrap())).await.unwrap();
+    assert!(matches!(unsigned.status.as_u16(), 401 | 403));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cli("list --prefix experiment").await.unwrap()).unwrap(),
+        json!([])
+    );
+    let stack: contracts::branch_stack::StackRef = serde_json::from_slice(
+        &cli("create experiment --include s3:photos table:orders rdb:postgres")
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    use contracts::branch_stack::MemberService;
+    let id = |svc| {
+        stack
+            .members
+            .iter()
+            .find(|m| m.service == svc)
+            .unwrap()
+            .branch_id
+            .to_string()
+    };
+    let put = edge
+        .s3_with_headers(
+            s3_addr,
+            &ak,
+            &sk,
+            "PUT",
+            "/photos/d.txt",
+            &[("x-gamja-branch", &id(MemberService::S3))],
+            b"after",
+        )
+        .await;
+    assert_eq!(put.status, 200, "{}", put.text().unwrap_or_default());
+    dyn_call("PutItem",json!({"TableName":"orders","BranchName":id(MemberService::Table),"Item":{"pk":{"S":"one"}}})).await;
+    let child = RdbSessionContext {
+        database: id(MemberService::Rdb),
+        ..main.clone()
+    };
+    db.execute_statement(&child, "UPDATE items SET v='after' WHERE id=1", &[])
+        .await
+        .unwrap();
+    let changes: Vec<contracts::branch::BranchDiffEntry> =
+        serde_json::from_slice(&cli("diff experiment").await.unwrap()).unwrap();
+    for member in &stack.members {
+        assert!(
+            changes
+                .iter()
+                .any(|entry| entry.key.service() == member.service)
+        );
+    }
+    assert_eq!(
+        s3(edge, s3_addr, &ak, &sk, "GET", "/photos/d.txt", b"").await,
+        (200, b"direct-s3".to_vec())
+    );
+    cli("promote experiment").await.unwrap();
+    assert_eq!(
+        s3(edge, s3_addr, &ak, &sk, "GET", "/photos/d.txt", b"").await,
+        (200, b"after".to_vec())
+    );
+    assert_eq!(
+        dyn_call(
+            "GetItem",
+            json!({"TableName":"orders","Key":{"pk":{"S":"one"}},"ConsistentRead":true})
+        )
+        .await["Item"]["pk"]["S"],
+        "one"
+    );
+    assert_eq!(
+        db.execute_statement(&main, "SELECT v FROM items WHERE id=1", &[])
+            .await
+            .unwrap()
+            .rows[0]
+            .values[0],
+        RdbValue::Text("after".into())
+    );
+    proxy.abort();
+}
+
 #[test]
 fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         fs::create_dir_all(&logs).unwrap();
-        let a = reserve_loopback_addrs(8);
+        let a = reserve_loopback_addrs(12);
         let img = dir.path().join("direct.img");
         run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
 
@@ -1343,7 +1511,18 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let (c2, _) = login_admin(&http, &con_o).await;
         let s2: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &c2).unwrap()).await.unwrap().json().unwrap();
         assert_eq!(s2["agents"][0]["node_id"], "direct-agent-1");
-        for mut p in [con_v2, s3_v2, nfsp, agent] { p.terminate_and_wait(); }
+        let (_, db_cert, db_key) = issue_dir(16, "tls-db", PeerRole::GatewayRdb, "direct-gw-rdb");
+        let (table_tls, _, _) = issue_dir(17, "tls-table", PeerRole::GatewayTable, "direct-table");
+        let (user_tls, _, _) = issue_dir(18, "tls-user", PeerRole::Console, "console-user");
+        let direct = |tls:&Path| format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}",a[0],tls.display());
+        let user = spawn_console("gamja-console-user",dir.path(),"user",a[8],a[9],&direct(&user_tls),&logs);
+        let table = spawn_svc("gamja-gw-table","table",&["serve"], &format!("GAMJA_NODE_ID=direct-table\nGAMJA_TABLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",a[10],a[11],a[10],direct(&table_tls)),a[11],&logs);
+        let (ck,csrf)=login_admin(&edge,&con_o).await;
+        let creds=create_sa(&edge,&con_o,&ck,&csrf,"direct-stack",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","s3:*","dynamodb:*","rds-data:*"],"Resource":"*"}]}"#).await;
+        let db=transport::DirectPeerPool::new_mtls(&ca_pem,&db_cert,&db_key).unwrap().rdb_client(a[0],Duration::from_secs(10)).unwrap();
+        let material=pki::tls::ClusterPeerMaterial::from_pem(&edge_cert,&edge_key,&ca_pem).unwrap();
+        branch_lifecycle(&edge, material, a[8],a[2],a[10],db,creds).await;
+        for mut p in [user,table,con_v2, s3_v2, nfsp, agent] { p.terminate_and_wait(); }
     });
 }
 

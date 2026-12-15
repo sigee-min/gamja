@@ -144,6 +144,39 @@ pub(crate) use model::hex::{decode_array as decode_hex, encode as encode_hex};
 
 pub(crate) use model::text::split_csv;
 
+fn edge_client(endpoint: &str) -> Result<transport::public_client::PublicClient> {
+    use auth::sigv4::SigV4Signer;
+    use std::{env, sync::Arc};
+    use transport::{
+        http_client::{HttpClient, HttpClientConfig, TlsMode},
+        public_client::{
+            PublicClient,
+            credentials::{ProfileProvider, default_provider},
+        },
+    };
+    let region = env::var("AWS_REGION")
+        .or_else(|_| env::var("AWS_DEFAULT_REGION"))
+        .unwrap_or_else(|_| "us-east-1".into());
+    let client = HttpClient::new(HttpClientConfig {
+        tls: TlsMode::WebPki,
+        ..HttpClientConfig::default()
+    })?;
+    let credentials = default_provider(
+        client.clone(),
+        endpoint,
+        ProfileProvider::default_context(None),
+    )
+    .map_err(Error::backend)?;
+    PublicClient::new(
+        endpoint,
+        region,
+        Arc::new(credentials),
+        Arc::new(SigV4Signer),
+        client,
+    )
+    .map_err(Error::backend)
+}
+
 pub fn run_args(args: &[OsString]) -> Result<()> {
     let (global, positional) = extract_global_flags(args)?;
     let ctx_output = resolve_context_output(global.context.as_deref())?;
@@ -164,6 +197,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
 
     match spec.dispatch {
+        CommandDispatch::Local(LocalCommand::Branch) => branch::run(rest, format),
         CommandDispatch::Local(LocalCommand::Function) => function_schedule::run(rest, format),
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
             [shell] => completions::run(text(shell)?),

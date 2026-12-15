@@ -436,6 +436,15 @@ impl BranchRpcHandler for AgentBranchRpc {
             StackBranchRpcReq::CreateRestorePoint(req) => {
                 StackBranchRpcResp::RestorePoint(self.stack_service.create_restore_point(req))
             }
+            StackBranchRpcReq::ListRestorePoints(req) => {
+                StackBranchRpcResp::RestorePoints(self.stack_service.list_restore_points(req))
+            }
+            StackBranchRpcReq::DeleteRestorePoint(req) => {
+                StackBranchRpcResp::Unit(self.stack_service.delete_restore_point(req))
+            }
+            StackBranchRpcReq::ForkRestorePoint(req) => {
+                StackBranchRpcResp::Stack(self.stack_service.fork_restore_point(req))
+            }
             StackBranchRpcReq::Rollback(req) => {
                 StackBranchRpcResp::Rollback(self.stack_service.rollback(req))
             }

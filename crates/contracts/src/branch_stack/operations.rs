@@ -54,6 +54,116 @@ pub struct MergeReq {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Promote;
 
+/// Public protocol. Authority, main scope and operation admission never cross
+/// this boundary from the caller.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum BranchRequest {
+    CreateBranch(CreateStackReq),
+    CreateBranchFromPoint {
+        #[serde(deserialize_with = "request::members")]
+        members: Vec<MemberSpec>,
+        request: ForkRestorePoint,
+    },
+    GetBranch(String),
+    ListBranches(ListStackReq),
+    DeleteBranch(String),
+    DiffBranch(StackScope, StackDiffReq),
+    MergeBranch(StackScope, MergeReq),
+    PromoteBranch(StackScope),
+    RollbackBranch {
+        #[serde(deserialize_with = "request::members")]
+        members: Vec<MemberSpec>,
+        request: RollbackReq,
+    },
+    CreateRestorePoint {
+        #[serde(deserialize_with = "request::members")]
+        members: Vec<MemberSpec>,
+        request: CreateRestorePoint,
+    },
+    ListRestorePoints {
+        #[serde(deserialize_with = "request::members")]
+        members: Vec<MemberSpec>,
+        request: ListRestorePoints,
+    },
+    DeleteRestorePoint {
+        #[serde(deserialize_with = "request::members")]
+        members: Vec<MemberSpec>,
+        request: DeleteRestorePoint,
+    },
+}
+
+/// Constructed by trusted ingress from member-only operations. No wire
+/// deserializer accepts this scope from a public request.
+pub struct MainScope(Vec<MemberSpec>);
+impl MainScope {
+    pub fn new(members: Vec<MemberSpec>) -> StackBranchResult<Self> {
+        validate_members(&members)?;
+        Ok(Self(members))
+    }
+}
+
+impl StackScope {
+    pub fn validate_restore(&self) -> StackBranchResult<()> {
+        if self.name == "main" {
+            validate_members(&self.members)
+        } else {
+            self.validate()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRestorePoint {
+    pub name: String,
+    pub stack_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRestorePoints {
+    pub page: PageReq,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkRestorePoint {
+    pub destination: String,
+    pub point: String,
+    pub stack_id: String,
+}
+
+impl ForkRestorePoint {
+    pub async fn authorize_main(
+        self,
+        caller: StackAuthContext,
+        scope: MainScope,
+        auth: &impl StackBranchAuthorizer,
+    ) -> StackBranchResult<Admitted<Self>> {
+        validate_stack_name(&self.point)?;
+        validate_stack_name(&self.destination)?;
+        caller.validate()?;
+        auth.authorize(&[RequiredPermission {
+            action: branch_act::CREATE_BRANCH,
+            resource_arn: stack_arn(&caller.region, &caller.account, &self.destination),
+        }])
+        .await
+        .map_err(|_| StackBranchError::Unauthorized("destination denied".into()))?;
+        Admitted::admit(
+            caller,
+            StackScope {
+                name: "main".into(),
+                members: scope.0,
+            },
+            self,
+            branch_act::CREATE_BRANCH,
+            auth,
+        )
+        .await
+    }
+}
+
 pub type RestorePointName = String;
 pub const DEFAULT_RESTORE_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 
@@ -105,7 +215,6 @@ impl<T> Admitted<T> {
         auth: &impl StackBranchAuthorizer,
     ) -> StackBranchResult<Self> {
         caller.validate()?;
-        scope.validate()?;
         scope.members.sort();
         let mut permissions = vec![RequiredPermission {
             action,
@@ -159,6 +268,7 @@ macro_rules! admission {
                 scope: StackScope,
                 auth: &impl StackBranchAuthorizer,
             ) -> StackBranchResult<Admitted<Self>> {
+                scope.validate()?;
                 Admitted::admit(caller, scope, self, branch_act::$action, auth).await
             }
         }
@@ -169,3 +279,35 @@ admission!(MergeReq, MERGE_BRANCH);
 admission!(Promote, MERGE_BRANCH);
 admission!(CreateRestorePoint, CREATE_BRANCH);
 admission!(RollbackReq, ROLLBACK_BRANCH);
+
+admission!(DeleteRestorePoint, DELETE_RESTORE_POINT);
+admission!(ListRestorePoints, LIST_RESTORE_POINTS);
+
+macro_rules! main_admission {
+    ($ty:ty,$action:ident) => {
+        impl $ty {
+            pub async fn authorize_main(
+                self,
+                caller: StackAuthContext,
+                scope: MainScope,
+                auth: &impl StackBranchAuthorizer,
+            ) -> StackBranchResult<Admitted<Self>> {
+                Admitted::admit(
+                    caller,
+                    StackScope {
+                        name: "main".into(),
+                        members: scope.0,
+                    },
+                    self,
+                    branch_act::$action,
+                    auth,
+                )
+                .await
+            }
+        }
+    };
+}
+main_admission!(CreateRestorePoint, CREATE_BRANCH);
+main_admission!(DeleteRestorePoint, DELETE_RESTORE_POINT);
+main_admission!(ListRestorePoints, LIST_RESTORE_POINTS);
+main_admission!(RollbackReq, ROLLBACK_BRANCH);

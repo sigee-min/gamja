@@ -26,6 +26,7 @@ impl CommandCategory {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalCommand {
     Function,
+    Branch,
     Completions,
     Context,
     Storage,
@@ -41,6 +42,7 @@ pub enum LocalCommand {
 impl LocalCommand {
     pub const ALL: &'static [Self] = &[
         Self::Function,
+        Self::Branch,
         Self::Completions,
         Self::Context,
         Self::Storage,
@@ -76,7 +78,6 @@ pub enum RemoteCommand {
     Quota,
     Ilm,
     Authz,
-    Branch,
     Mount,
     Rag,
     Shield,
@@ -107,7 +108,6 @@ impl RemoteCommand {
         Self::Quota,
         Self::Ilm,
         Self::Authz,
-        Self::Branch,
         Self::Mount,
         Self::Rag,
         Self::Shield,
@@ -441,10 +441,20 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         name: "branch",
         category: CommandCategory::OperabilityLifecycle,
         summary: "Create, list, diff, merge, or delete zero-copy branches",
-        usage_lines: &["branch <create|list|diff|merge|delete> ..."],
-        subcommands: &["create", "list", "diff", "merge", "delete"],
+        usage_lines: crate::branch::USAGE,
+        subcommands: &[
+            "create",
+            "list",
+            "get",
+            "diff",
+            "merge",
+            "promote",
+            "rollback",
+            "restore-point",
+            "delete",
+        ],
         default_output: OutputFormat::Table,
-        dispatch: CommandDispatch::Remote(RemoteCommand::Branch),
+        dispatch: CommandDispatch::Local(LocalCommand::Branch),
     },
     CliCommandSpec {
         name: "mount",
@@ -749,7 +759,7 @@ mod tests {
     fn all_enum_variants_are_listed_in_all_slices() {
         for &cmd in LocalCommand::ALL {
             match cmd {
-                LocalCommand::Function => {}
+                LocalCommand::Function | LocalCommand::Branch => {}
                 LocalCommand::Completions
                 | LocalCommand::Context
                 | LocalCommand::Storage
@@ -783,7 +793,6 @@ mod tests {
                 | RemoteCommand::Quota
                 | RemoteCommand::Ilm
                 | RemoteCommand::Authz
-                | RemoteCommand::Branch
                 | RemoteCommand::Mount
                 | RemoteCommand::Rag
                 | RemoteCommand::Shield
