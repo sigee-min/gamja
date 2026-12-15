@@ -29,7 +29,7 @@ pub use table_pooled::{DirectoryFetcher, PooledTableClient};
 
 use crate::{
     bootstrap::{parse_direct_agent_endpoint, resolve_first_addr},
-    rpc::{RpcClient, RpcRequestBody, RpcResponse, quic::QuicProfile},
+    rpc::{RpcClient, RpcRequestBody, RpcResponse},
     server::auth,
     wire::{self, Decoder, Encoder},
 };
@@ -48,7 +48,6 @@ pub struct ClientConfig {
     pub token: String,
     pub timeout: Duration,
     pub max_stream_bytes: u64,
-    pub quic_profile: QuicProfile,
 }
 
 impl ClientConfig {
@@ -58,7 +57,6 @@ impl ClientConfig {
             token: token.into(),
             timeout: Duration::from_secs(30),
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            quic_profile: QuicProfile::BulkData,
         }
     }
 
@@ -69,14 +67,7 @@ impl ClientConfig {
             token: String::new(),
             timeout: Duration::from_secs(30),
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            quic_profile: QuicProfile::BulkData,
         }
-    }
-
-    /// Select the QUIC flow-control workload profile for this client's connections.
-    pub const fn with_quic_profile(mut self, quic_profile: QuicProfile) -> Self {
-        self.quic_profile = quic_profile;
-        self
     }
 
     fn validate(&self, has_tls: bool) -> Result<()> {
@@ -147,7 +138,6 @@ impl Connection {
         }
         let mut config = ClientConfig::new(socket, token);
         config.timeout = Duration::from_secs(2);
-        config.quic_profile = QuicProfile::Control;
         Self::build(config, tls, Some(host))
     }
 
@@ -166,13 +156,7 @@ impl Connection {
             Some(val)
         };
         let server_name = server_name.unwrap_or_else(|| config.address.ip().to_string());
-        let rpc = RpcClient::with_profile(
-            config.address,
-            server_name,
-            tls,
-            config.timeout,
-            config.quic_profile,
-        );
+        let rpc = RpcClient::new(config.address, server_name, tls, config.timeout);
         Ok(Self {
             max_stream_bytes: config.max_stream_bytes,
             authorization,
@@ -199,11 +183,6 @@ impl Connection {
 
     pub(crate) fn shares_transport(&self, other: &Self) -> bool {
         self.rpc.shares_transport(&other.rpc)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rpc(&self) -> &RpcClient {
-        &self.rpc
     }
 
     pub(crate) fn post(&self, path: &str, body: impl AsRef<[u8]>) -> Result<RpcResponse> {

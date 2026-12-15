@@ -675,7 +675,6 @@ export const ko = {
   'telemetry.p0_control': 'P0 제어',
   'telemetry.p1_data': 'P1 데이터',
   'telemetry.p2_bulk': 'P2 대량',
-  'telemetry.quic_share': 'QUIC 전송 비율',
   'telemetry.credit_stalls': '크레딧 정체',
   'telemetry.rw_chart': '읽기/쓰기 처리량 차트',
   'telemetry.no_samples': '{range} 구간에 텔레메트리 샘플이 없습니다',

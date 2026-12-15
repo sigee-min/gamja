@@ -120,10 +120,7 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
             </>
           ) : null
         }
-        subtitle={joinParts([
-          m.p50Ms !== null && `p50 ${latency(m.p50Ms)} ms`,
-          m.qos !== null && `${number(m.qos.quic_pct, 0)}% QUIC`,
-        ])}
+        subtitle={m.p50Ms !== null ? `p50 ${latency(m.p50Ms)} ms` : ''}
         sparkValues={m.latSpark}
         strokeClass="stroke-accent"
         fillClass="fill-accent/10"

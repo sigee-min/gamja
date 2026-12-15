@@ -21,7 +21,7 @@ pub use request::HttpRequest;
 pub use response::{HttpBlockingStream, HttpResponse};
 pub use ssrf::SsrfSafeResolver;
 pub use wire::{ParsedUrl, parse_http_url};
-pub(crate) use wire::{is_tls_auth_alert, is_tls_peer_rejection, tls_handshake_error};
+pub(crate) use wire::{is_tls_peer_rejection, tls_handshake_error};
 
 use execution::{
     SendPhase, resend_after_reuse_failure, response_requests_close_headers, run_on_handle,

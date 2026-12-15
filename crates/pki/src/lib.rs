@@ -50,7 +50,7 @@ use model::{Error, Result};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
-/// TLS ALPN protocol identifier for `:7000` `GJRPC01` (QUIC & TCP mux).
+/// TLS ALPN protocol identifier for `:7000` `GJRPC01` (TCP mux).
 pub const ALPN_GJRPC01: &[u8] = b"gamja-gjrpc01";
 
 /// Default Root CA validity period (10 years).

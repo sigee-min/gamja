@@ -588,7 +588,7 @@ fn real_transport_server_consensus_progress_not_starved_by_concurrent_linearizab
     };
 
     let dir = tempfile::tempdir().unwrap();
-    let listener = PreboundListener::bind_loopback_ephemeral(false).unwrap();
+    let listener = PreboundListener::bind_loopback_ephemeral().unwrap();
     let bind = listener.addr();
     let mut pki_cfg = test_config(dir.path(), GID, rid(2), vec![]);
     pki_cfg.node_id = "ctrl-2".into();

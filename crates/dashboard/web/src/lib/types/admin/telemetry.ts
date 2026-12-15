@@ -17,7 +17,6 @@ export interface QosPipeStats {
   p1: number;
   p2: number;
   credit_stalls: number;
-  quic_pct: number;
 }
 
 export interface MicroStoreCell {

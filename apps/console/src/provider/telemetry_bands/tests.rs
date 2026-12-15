@@ -1,6 +1,6 @@
 use super::*;
 use contracts::{
-    agent::{AgentStatus, DeviceTelemetry, MaintenanceKind},
+    agent::{AgentStatus, DeviceTelemetry, MaintenanceKind, NodeState},
     replication::{
         AuthorityTerm, ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
     },
@@ -108,7 +108,6 @@ fn micro_store_cap_preserves_device_order_and_all_cluster_aggregates() {
     assert_eq!(bands.capacity_waterfall.physical, 42);
     assert_eq!(bands.scrub_pct, 75.0);
     assert_eq!(bands.qos_pipe.p2, 4);
-    assert_eq!(bands.qos_pipe.quic_pct, 100.0);
     assert_eq!(bands.workload_mix.csi, 7);
     assert_eq!(bands.latency_histogram[23], 1);
     assert_eq!(bands.read_write_series.m15[0].read_iops, 2.0);

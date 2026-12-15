@@ -425,7 +425,7 @@ mod tests {
     use transport::PreboundListener;
 
     fn start_test_controller(root: &std::path::Path) -> ControllerNode {
-        let listener = PreboundListener::bind_loopback_ephemeral(false).unwrap();
+        let listener = PreboundListener::bind_loopback_ephemeral().unwrap();
         let port = listener.addr().port();
         let cfg: ControllerConfig = serde_json::from_str(&format!(
             r#"{{"cluster_id":"shield-unit","group_id":"{}","replica_id":"{}","node_id":"ctrl-1","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:0","state_dir":{},"peers":[],"cert_dns_names":["localhost"],"cert_ip_addrs":["127.0.0.1"]}}"#,

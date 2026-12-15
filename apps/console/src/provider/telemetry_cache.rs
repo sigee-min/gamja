@@ -118,12 +118,7 @@ impl TelemetryPeerReloader {
             if let Some(peers) = guard.as_ref() {
                 peers.reload_mtls(ca_pem, cert_pem, key_pem)?;
             } else {
-                *guard = Some(DirectPeerPool::new_mtls_with_profile(
-                    ca_pem,
-                    cert_pem,
-                    key_pem,
-                    transport::QuicProfile::Control,
-                )?);
+                *guard = Some(DirectPeerPool::new_mtls(ca_pem, cert_pem, key_pem)?);
             }
             Ok(())
         })
@@ -141,12 +136,7 @@ impl TelemetryPeerReloader {
         let Some(pki) = pki else {
             return Ok(None);
         };
-        let peers = DirectPeerPool::new_mtls_with_profile(
-            &pki.ca_pem,
-            &pki.cert_pem,
-            &pki.key_pem,
-            transport::QuicProfile::Control,
-        )?;
+        let peers = DirectPeerPool::new_mtls(&pki.ca_pem, &pki.cert_pem, &pki.key_pem)?;
         *guard = Some(peers.clone());
         Ok(Some(peers))
     }

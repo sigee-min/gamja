@@ -52,11 +52,6 @@ impl AgentClient {
     pub fn shares_connection(&self, other: &Self) -> bool {
         self.connection.shares_transport(&other.connection)
     }
-
-    #[cfg(test)]
-    pub(crate) fn rpc(&self) -> &crate::rpc::RpcClient {
-        self.connection.rpc()
-    }
 }
 
 impl AgentAdmin for AgentClient {

@@ -38,12 +38,6 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
       </div>
 
       <div className="flex items-center justify-between border-t border-line-soft pt-2.5 text-xs">
-        <span className="text-muted">{t('telemetry.quic_share')}</span>
-        <span className="font-semibold tabular-nums text-ink">
-          {number(qos.quic_pct, 1)}%
-        </span>
-      </div>
-      <div className="flex items-center justify-between text-xs">
         <span className="text-muted">{t('telemetry.credit_stalls')}</span>
         <span
           className={cn(

@@ -160,7 +160,6 @@ impl TelemetryAccumulator {
     fn into_overview_bands(self, now_ms: u64, total_iops: u64) -> OverviewTelemetryBands {
         let delta_overlay_pressure_pct = ratio_pct(self.mem_used_sum, self.mem_budget_sum);
         let scrub_pct = ratio_pct(self.scrub_healthy, self.scrub_total);
-        let quic_pct = if self.healthy_nodes > 0 { 100.0 } else { 0.0 };
         let series_point = ReadWritePoint {
             ts_ms: now_ms,
             read_bps: 0.0,
@@ -182,7 +181,6 @@ impl TelemetryAccumulator {
                 p1: self.p1_total,
                 p2: self.scrub_total,
                 credit_stalls: self.credit_stalls,
-                quic_pct,
             },
             micro_stores: self.micro_stores,
             capacity_waterfall: CapacityWaterfall {

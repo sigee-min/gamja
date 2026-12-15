@@ -569,7 +569,6 @@ fn real_tcp_mux_upload_survives_saturated_ingress_during_quota_progress() -> Res
     let server = transport::start_objects(config, fix.quota.wrap_objects(fix.objects.clone()), 1)?;
     let mut config = transport::ClientConfig::new(server.address(), TOKEN);
     config.timeout = Duration::from_secs(30);
-    // Plaintext loopback RPC uses TCP mux (QUIC requires TLS).
     let client = transport::ObjectClient::with_config(config, 1)?;
     let start = fix.clock.now_ms();
     let committed = client.put_object(

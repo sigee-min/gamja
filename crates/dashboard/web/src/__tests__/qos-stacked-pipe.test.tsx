@@ -23,8 +23,9 @@ describe('QosStackedPipe', () => {
     },
   ])('renders consistent geometry and legend for $name', ({ counts, widths, percentages }) => {
     const [p0, p1, p2] = counts;
-    render(<QosStackedPipe qos={{ p0, p1, p2, quic_pct: 0, credit_stalls: 0 }} />);
+    render(<QosStackedPipe qos={{ p0, p1, p2, credit_stalls: 0 }} />);
 
+    expect(screen.queryByText(/^\d+(\.\d+)?%$/)).toBeNull();
     const [background, ...lanes] = screen.getByRole('img').querySelectorAll('rect');
     expect(background).toHaveAttribute('class', 'fill-soft');
     expect(background).toHaveAttribute('width', '320');

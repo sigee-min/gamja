@@ -20,7 +20,6 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
-quinn = { workspace = true, features = ["runtime-tokio", "rustls-ring"] }
 rustls-webpki = { workspace = true, features = ["std", "ring"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-stream.workspace = true

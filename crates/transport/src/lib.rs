@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Authenticated, bounded `GJRPC01` QUIC TLS 1.3 + TCP Mux adapters (`:7000`),
+//! Authenticated, bounded `GJRPC01` TCP Mux mTLS adapters (`:7000`),
 //! `:7443` HTTPS mTLS controller API, and `:9090` zero-dep Prometheus metrics.
 
 pub mod bootstrap;
@@ -79,7 +79,6 @@ pub use rpc::http_json::{
     self, BoxHttpBody, JSON_CONTENT_TYPE, apply_default_security_headers, encode_json_bytes,
     json_response, parse_json_body, parse_optional_json_body, read_bounded_body, read_bounded_json,
 };
-pub use rpc::quic::{QuicMemoryBudget, QuicProfile};
 pub use rpc::runtime::scope_rpc_lifetime;
 pub use server::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControlPlaneServices,

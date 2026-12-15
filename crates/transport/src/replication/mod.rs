@@ -33,6 +33,5 @@ pub fn start_replication_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = pki::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    let quic_tls = pki::tls::server_rpc_config(certificate_pem, key_pem, client_ca_pem, false)?;
-    crate::server::start_replication_server(config, quorum, Some((tls, quic_tls)))
+    crate::server::start_replication_server(config, quorum, Some(tls))
 }

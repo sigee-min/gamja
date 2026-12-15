@@ -7,7 +7,7 @@ Traditional infrastructure splits object, block, file, container registry, NoSQL
 
 ## How it works
 
-Every binary compiles with strict compile-time dependency boundaries enforced on every build. Control (`gamja-controller` on `:7443`) manages Raft quorum metadata, `k=32` hierarchical placement (supporting up to `32,768` nodes across 3 levels), built-in ECDSA P-256 CA, and the BLAKE3 audit chain, while data (`gamja-agent` on `:7000`) runs one independent copy-on-write engine per physical NVMe drive over QUIC TLS 1.3 and multiplexed TCP mTLS with `P0`/`P1`/`P2` QoS preemption.
+Every binary compiles with strict compile-time dependency boundaries enforced on every build. Control (`gamja-controller` on `:7443`) manages Raft quorum metadata, `k=32` hierarchical placement (supporting up to `32,768` nodes across 3 levels), built-in ECDSA P-256 CA, and the BLAKE3 audit chain, while data (`gamja-agent` on `:7000`) runs one independent copy-on-write engine per physical NVMe drive over multiplexed TCP mTLS with `P0`/`P1`/`P2` QoS preemption.
 
 - **Control outage isolation:** If 2 of 3 controllers go down, new enrollments and topology mutations fail closed (`503`), while active S3, NFS, Registry, WebDAV, Table, and CSI Block I/O continue uninterrupted over `:7000` using cached topology.
 - **Zero-knob `ErasurePolicy::Auto`:** Tier 1 hot writes replicate across `1..=3` quorum nodes before `ACK`, while Tier 2 cold `64 MiB` segments automatically scale erasure coding from `RS(2,1)` (3-5 nodes) to `RS(4,2)` (6-9), `RS(8,2)` (10-15), and `LRC(12,2,2)` (16+ nodes) while blocking silent durability downgrades fail-closed.

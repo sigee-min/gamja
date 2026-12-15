@@ -311,6 +311,12 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
     );
     expect(clusterTelemetrySummary.nodes[0].samples[0].labels).toEqual({ rack: 'rack-a' });
     expect(clusterTelemetrySummary.latency_histogram).toHaveLength(64);
+    expect(clusterTelemetrySummary.qos_pipe).toEqual({
+      p0: 256,
+      p1: 128,
+      p2: 32,
+      credit_stalls: 0,
+    });
 
     expect(autopilotStatusUnconfigured.configured).toBe(false);
     expect(autopilotStatusUnconfigured.standalone).toBe(true);
