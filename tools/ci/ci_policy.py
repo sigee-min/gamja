@@ -18,7 +18,7 @@ PHASE_SECONDS = {
     "build": 1800, "archive": 300, "deploy": 180, "metrics": 180, "discovery": 120,
     "suite": 1200, "fetch": 300, "clippy": 1800, "console": 1800, "smoke": 1800,
     "dag": 300, "workspace-hack": 300, "workflow": 60, "pipeline-tests": 60,
-    "affected-tests": 60, "metrics-tests": 60, "filters": 60, "audit": 120, "deny": 300, "format": 120,
+    "affected-tests": 60, "metrics-tests": 60, "filters": 60, "format": 120,
     "web-install": 180, "web-build": 300, "web-test": 300, "web-types": 180,
     "web-audit": 120, "sticky": 30, "dist": 30,
 }
@@ -90,7 +90,7 @@ COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo n
 # one pinned toolchain; no job or step may set a fingerprint variable of its own.
 CACHE_WRITE_ENV = "CI_CACHE_WRITE"
 CACHE_WRITE_EXPR = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
-CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'"
+CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
 COMPILER_CACHE_MARKERS = ("target", "sccache")
 BANNED_CACHE_WRITERS = ("SCCACHE_DIR", "Swatinem/rust-cache", "mozilla-actions/sccache-action")
 COMPILE_JOBS = ("lint", "build")

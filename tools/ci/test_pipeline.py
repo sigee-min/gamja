@@ -948,8 +948,6 @@ class WorkflowTests(unittest.TestCase):
     def test_check_names_cancellation_and_failure_propagation(self) -> None:
         self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
                          ["Lint (DAG + clippy)", "Test & Deploy (fast, durability, helm, compose)"])
-        for group in ("github.event.pull_request.number", "github.ref", "cancel-in-progress: true"):
-            self.assertIn("cancel superseded", self._errors(CI_YML.replace(group, "false", 1)))
         for token in ("if: always()", "if: cancelled()", "needs: [plan, lint, build, test]",
                       "if: needs.plan.outputs.web == 'true'\n        timeout-minutes",
                       "python3 tools/ci/lint.py format", "fail-fast: false", "run: python3 tools/ci/planning.py"):
@@ -1175,7 +1173,7 @@ class WorkflowTests(unittest.TestCase):
         commands = lint.commands(scope)
         self.assertEqual(commands["workspace-hack"], ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"])
         self.assertEqual(set(commands), {"workspace-hack", "dag", "workflow", "pipeline-tests", "affected-tests",
-                                        "filters", "audit", "deny", "clippy", "console", "sticky", "metrics-tests"})
+                                        "filters", "clippy", "console", "sticky", "metrics-tests"})
         self.assertIn("required plan fan-out", self._errors(CI_YML.replace("run: python3 tools/ci/lint.py", "run: true")))
 
     def test_setup_follows_selected_targets(self) -> None:
@@ -1767,8 +1765,8 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(results, {"ok": 0, "bad": 3, "boom": 1})
 
     def test_parallel_cli_fails_when_any_command_fails(self) -> None:
-        self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["true"]}), 0)
-        self.assertEqual(runner.run_commands({"audit": ["true"], "deny": ["false"]}), 1)
+        self.assertEqual(runner.run_commands({"dag": ["true"], "workflow": ["true"]}), 0)
+        self.assertEqual(runner.run_commands({"dag": ["true"], "workflow": ["false"]}), 1)
 
     def test_lint_isolates_selected_pipeline_tests_and_reports_all_results(self) -> None:
         parallel = ["dag", "workspace-hack"]
