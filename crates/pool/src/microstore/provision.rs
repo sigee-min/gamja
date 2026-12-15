@@ -2,7 +2,7 @@
 
 use super::{MicroStoreConfig, MicroStoreShard, health};
 use crate::{Pool, approval::Owner};
-use contracts::{branch::BranchFrameFormatSource, replication::ReplicaId};
+use contracts::replication::ReplicaId;
 use model::{Error, Result};
 use placement::MediaClass;
 use replication::slab::SlabFabric;
@@ -33,7 +33,6 @@ pub struct PrimaryMicroStoreSpec {
     pub extra_disks: Vec<DiskSpec>,
     pub image_capacity: u64,
     pub fabric: Option<Arc<SlabFabric>>,
-    pub branch_frame_format: BranchFrameFormatSource,
 }
 
 /// Parameters for opening a unified [`super::MicroStoreRouter`] anchored on Shard `0`'s
@@ -48,7 +47,6 @@ pub struct PrimaryDiskMicroStoreSpec {
     pub image_capacity: u64,
     pub fabric: Option<Arc<SlabFabric>>,
     pub memory_budget: Arc<MemoryBudget>,
-    pub branch_frame_format: BranchFrameFormatSource,
 }
 
 /// Open (for `count == 1 && !auto_create_single`, fail-closed without implicit formatting) or
@@ -90,28 +88,19 @@ pub fn open_primary_shard_store(
 pub(super) struct OpenDiskMode<'a> {
     pub skip_first: bool,
     pub catalog: Option<&'a Store>,
-    pub branch_frame_format: contracts::branch::BranchFrameFormatSource,
 }
 impl<'a> OpenDiskMode<'a> {
-    pub(super) fn for_format(
-        branch_frame_format: contracts::branch::BranchFrameFormatSource,
-    ) -> Self {
+    pub(super) fn standalone() -> Self {
         Self {
             skip_first: false,
             catalog: None,
-            branch_frame_format,
         }
     }
 
-    pub(super) fn anchored(
-        catalog: &'a Store,
-        skip_first: bool,
-        branch_frame_format: contracts::branch::BranchFrameFormatSource,
-    ) -> Self {
+    pub(super) fn anchored(catalog: &'a Store, skip_first: bool) -> Self {
         Self {
             catalog: Some(catalog),
             skip_first,
-            branch_frame_format,
         }
     }
 }
@@ -167,7 +156,6 @@ pub(super) fn open_disk_shards(
             slab_region,
             store,
             owner,
-            branch_frame_format: mode.branch_frame_format.clone(),
             health: health::ShardHealthState::new(),
         });
     }

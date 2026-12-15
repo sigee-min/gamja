@@ -82,15 +82,11 @@ pub(super) fn build_agent_status(
 }
 
 pub(super) fn resolve_effective_state(
-    gate: &contracts::ops::ClusterFeatureGate,
     desired_state: Option<NodeState>,
     status: &AgentStatus,
     existing_group: Option<&ReplicaGroupRecord>,
     leader_is_follower: bool,
 ) -> NodeState {
-    if crate::store::feature_gate::excludes_reader(gate, &status.version) {
-        return NodeState::Fenced;
-    }
     if let Some(grp) = existing_group
         && ReplicaTermPolicy::evaluate_primary_claim(
             grp,

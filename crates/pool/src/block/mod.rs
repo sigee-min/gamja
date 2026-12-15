@@ -161,7 +161,7 @@ pub struct NativeBlockShard {
     pairing: Option<CoalescePairing>,
     cold: Option<tier::Runtime>,
     standalone_attachment_recovery: CachePadded<AtomicBool>,
-    frame_format: contracts::branch::BranchFrameFormatSource,
+    writer: crate::microstore::BranchWriter,
 }
 
 impl NativeBlockShard {
@@ -169,7 +169,6 @@ impl NativeBlockShard {
         store: Arc<Store>,
         shard: ShardId,
         slab: Arc<dyn contracts::slab::SlabPort>,
-        frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Self {
         let pin_cache = crate::branch::pin_cache_for_store(store.id());
         let volume_locks = volume_locks_for_store(store.id());
@@ -183,27 +182,19 @@ impl NativeBlockShard {
             pairing: None,
             cold: None,
             standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
-            frame_format,
+            writer: Arc::default(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(store: Arc<Store>, shard: ShardId) -> Self {
-        Self::new_for_test_with_format(
-            store,
-            shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
+        let slab = tier::test_slab_port_for_store(&store);
+        Self::new(store, shard, slab)
     }
 
-    #[cfg(test)]
-    pub(crate) fn new_for_test_with_format(
-        store: Arc<Store>,
-        shard: ShardId,
-        frame_format: contracts::branch::BranchFrameFormatSource,
-    ) -> Self {
-        let slab = tier::test_slab_port_for_store(&store);
-        Self::new(store, shard, slab, frame_format)
+    pub(crate) fn with_writer(mut self, writer: crate::microstore::BranchWriter) -> Self {
+        self.writer = writer;
+        self
     }
 
     pub fn with_slab_port(mut self, slab: Arc<dyn contracts::slab::SlabPort>) -> Self {

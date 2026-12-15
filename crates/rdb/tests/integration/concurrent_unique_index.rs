@@ -136,22 +136,11 @@ fn open_k4_engine(
         Group::open(&[cat_path]).unwrap()
     };
     let cat_store = Arc::new(Store::new(cat_dev, Limits::default()).unwrap());
-    let table_engine = Arc::new(TableEngine::new(
-        cat_store,
-        cat_slab as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    ));
+    let table_engine = Arc::new(TableEngine::new(cat_store, cat_slab as Arc<dyn SlabPort>));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table_engine.clone();
     let pt_client = PlatformTableClient::new(table_engine as Arc<dyn TablePort>, ensure);
     let _ = shard_key_for_database(1);
-    RdbEngine::open(
-        router,
-        slab,
-        pt_client,
-        None,
-        RdbConfig::default(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
+    RdbEngine::open(router, slab, pt_client, None, RdbConfig::default())
 }
 
 fn default_session() -> RdbSessionContext {

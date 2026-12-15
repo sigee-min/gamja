@@ -155,11 +155,7 @@ mod durability {
         let geom = layout();
         let (mut owners, mut listeners) = (vec![], vec![]);
         for (i, &id) in ids.iter().enumerate() {
-            let owner =
-                Arc::new(mk_pool(&paths[i]).offline_block_owner(
-                    id,
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                ));
+            let owner = Arc::new(mk_pool(&paths[i]).offline_block_owner(id));
             owner
                 .create_volume(vol, epoch, geom.shard_bytes(id).unwrap())
                 .unwrap();
@@ -205,7 +201,7 @@ mod durability {
             let mut local = vec![0; SECTOR_BYTES * 2];
             Pool::open(&[paths[i].clone()], volume::Limits::default())
                 .unwrap()
-                .offline_block_owner(id, contracts::branch::BranchFrameFormatSource::new_gjbr02())
+                .offline_block_owner(id)
                 .read(
                     Access {
                         volume: vol,

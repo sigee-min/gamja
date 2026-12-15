@@ -10,7 +10,7 @@ use crate::{
 };
 use branch::view::OverlayWrite;
 use contracts::{
-    branch::{BranchFrameFormat, BranchId, BranchSelector},
+    branch::{BranchId, BranchSelector},
     table::{Item, TableConflict, TableKey, TableSchema},
 };
 use model::{Error, Result};
@@ -33,7 +33,6 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
 
 pub(crate) struct BranchTransition<'a> {
     pub branch_id: &'a BranchId,
-    pub frame_format: BranchFrameFormat,
 }
 
 pub(crate) fn apply_branch_transition(
@@ -44,10 +43,7 @@ pub(crate) fn apply_branch_transition(
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    let BranchTransition {
-        branch_id,
-        frame_format,
-    } = transition;
+    let BranchTransition { branch_id } = transition;
     validate_gsi_key_types(schema, new_item)?;
     let encoded = if let Some(item) = new_item {
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
@@ -63,7 +59,7 @@ pub(crate) fn apply_branch_transition(
     let snap = tx
         .snapshot_ref()
         .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
-    let mut write = OverlayWrite::open(snap, branch_id, frame_format, || {
+    let mut write = OverlayWrite::open(snap, branch_id, || {
         contracts::table::branch_not_active(branch_id)
     })?;
     if encoded.is_some() || old_item.is_some() {

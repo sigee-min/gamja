@@ -244,11 +244,7 @@ async fn open_test_vault_tuned(
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
     let vol = Arc::new(Store::new(group, Limits::default())?);
-    let engine = Arc::new(TableEngine::new(
-        vol,
-        TestMemSlab::shared(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    ));
+    let engine = Arc::new(TableEngine::new(vol, TestMemSlab::shared()));
     test_vault_on_engine(Some(dir), engine, unseal, password_guard_cfg, tune_auth).await
 }
 

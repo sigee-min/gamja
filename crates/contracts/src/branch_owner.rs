@@ -1,23 +1,15 @@
-//! Canonical branch ownership identity (`BranchOwner`) and process-wide `GJBR01`/`GJBR02`
-//! branch frame format latch (`BranchFrameFormatSource`).
+//! Canonical branch ownership identity.
 
 use crate::authz::Principal;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    str::FromStr,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-};
+use std::{fmt, str::FromStr};
 
 /// Maximum UTF-8 byte length of a validated [`BranchOwner`] canonical principal string.
 pub const MAX_BRANCH_OWNER_BYTES: usize = 512;
 
 /// A qualified owner has two bounded identity tokens, an IAM namespace,
-/// a subject discriminator and a version. Legacy frames keep their old bound.
+/// a subject discriminator and a version.
 pub const MAX_QUALIFIED_OWNER_BYTES: usize = MAX_BRANCH_OWNER_BYTES * 2 + 63 + 24;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -26,11 +18,8 @@ enum SubjectKind {
     Session,
     User,
     LocalAdmin,
-    Legacy,
 }
 
-/// Legacy evidence is retained for inspection and can never match a caller.
-/// A legacy subject cannot contain spaces, including the version delimiter.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BranchOwner {
     issuer: String,
@@ -62,20 +51,6 @@ impl BranchOwner {
         }
     }
 
-    /// Decode only when the containing record explicitly denotes legacy data.
-    pub fn legacy(raw: &str) -> Result<Self> {
-        Self::validate_str(raw)?;
-        Ok(Self {
-            issuer: String::new(),
-            account_id: String::new(),
-            subject_kind: SubjectKind::Legacy,
-            subject_id: raw.into(),
-        })
-    }
-
-    pub fn is_qualified(&self) -> bool {
-        self.subject_kind != SubjectKind::Legacy
-    }
     pub fn subject_id(&self) -> &str {
         &self.subject_id
     }
@@ -83,7 +58,7 @@ impl BranchOwner {
         &self.account_id
     }
     pub fn owns(&self, actor: &Self) -> bool {
-        self.is_qualified() && self == actor
+        self == actor
     }
 
     pub fn parse(input: impl AsRef<str>) -> Result<Self> {
@@ -117,7 +92,6 @@ impl BranchOwner {
             SubjectKind::Session => "session",
             SubjectKind::User => "user",
             SubjectKind::LocalAdmin => "admin",
-            SubjectKind::Legacy => return format!("legacy {}", self.subject_id),
         };
         format!(
             "v1 {} {} {kind} {}",
@@ -165,11 +139,7 @@ impl<'de> Deserialize<'de> for BranchOwner {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let raw = String::deserialize(deserializer)?;
-        match raw.strip_prefix("legacy ") {
-            Some(id) => Self::legacy(id),
-            None => Self::parse(&raw),
-        }
-        .map_err(serde::de::Error::custom)
+        Self::parse(raw).map_err(serde::de::Error::custom)
     }
 }
 
@@ -204,149 +174,6 @@ impl fmt::Display for BranchOwner {
     }
 }
 
-/// Active on-disk encoding format for `BranchRef` catalog frames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BranchFrameFormat {
-    /// Legacy `GJBR01` frame (no `owner` field).
-    Gjbr01,
-    /// `GJBR02` frame carrying optional [`BranchOwner`].
-    Gjbr02,
-}
-
-impl BranchFrameFormat {
-    const TAG_GJBR01: u8 = 1;
-    const TAG_GJBR02: u8 = 2;
-    const QUALIFIED: u8 = 3;
-
-    const fn from_tag(tag: u8) -> Self {
-        match tag {
-            Self::TAG_GJBR02 | Self::QUALIFIED => Self::Gjbr02,
-            _ => Self::Gjbr01,
-        }
-    }
-}
-
-/// Process-wide monotonic one-way latch governing `BranchRef` encoding (`GJBR01` -> `GJBR02`).
-///
-/// Intentionally does NOT implement `Default`: every process creates exactly one instance at
-/// its entry point (latched to `GJBR02` in single-node/standalone modes, or starting at `GJBR01`
-/// in cluster mode) and passes clones of that handle down its owner chain.
-#[derive(Clone, Debug)]
-pub struct BranchFrameFormatSource {
-    format: Arc<AtomicU8>,
-    writer: Arc<std::sync::OnceLock<std::sync::Weak<dyn crate::table::decision::BranchWriterPort>>>,
-}
-
-impl BranchFrameFormatSource {
-    /// Construct a process latch starting at `GJBR01` (pre-activation cluster mode).
-    pub fn new_gjbr01() -> Self {
-        Self {
-            writer: Arc::default(),
-            format: Arc::new(AtomicU8::new(BranchFrameFormat::TAG_GJBR01)),
-        }
-    }
-
-    /// Construct a process latch with qualified `GJBR02` owners enabled (single-node / standalone mode).
-    pub fn new_gjbr02() -> Self {
-        Self {
-            writer: Arc::default(),
-            format: Arc::new(AtomicU8::new(BranchFrameFormat::QUALIFIED)),
-        }
-    }
-
-    /// All handles derived from this mount, including pre-activation handles,
-    /// share one authority. A stopped Agent cannot turn back into a standalone store.
-    pub fn mount_writer(
-        &self,
-        port: Arc<dyn crate::table::decision::BranchWriterPort>,
-    ) -> Result<()> {
-        self.writer
-            .set(Arc::downgrade(&port))
-            .map_err(|_| Error::conflict("branch writer already mounted"))
-    }
-
-    pub fn mounted_writer(
-        &self,
-    ) -> Result<Option<Arc<dyn crate::table::decision::BranchWriterPort>>> {
-        self.writer
-            .get()
-            .map(|weak| {
-                weak.upgrade()
-                    .ok_or_else(|| Error::conflict("branch authority stopped"))
-            })
-            .transpose()
-    }
-
-    pub fn check_admission(
-        &self,
-        hold: Option<&crate::table::decision::BranchReservation>,
-    ) -> Result<()> {
-        if hold.is_none() && self.qualified_owners() && self.writer.get().is_some() {
-            return Err(Error::conflict("branch reservation required"));
-        }
-        Ok(())
-    }
-
-    /// Read the active frame format at write time.
-    #[inline]
-    pub fn current(&self) -> BranchFrameFormat {
-        BranchFrameFormat::from_tag(self.format.load(Ordering::Acquire))
-    }
-
-    /// Returns `true` once the latch has been raised to `GJBR02`.
-    #[inline]
-    pub fn is_gjbr02(&self) -> bool {
-        self.current() == BranchFrameFormat::Gjbr02
-    }
-
-    /// Both formats use GJBR02, but only upgraded readers understand owner tag 2.
-    pub fn qualified_owners(&self) -> bool {
-        self.format.load(Ordering::Acquire) == BranchFrameFormat::QUALIFIED
-    }
-
-    /// SQL templates may remain ownerless even on a pre-V2 fleet.
-    pub fn write_format(&self, owner: Option<&BranchOwner>) -> Result<BranchFrameFormat> {
-        if owner.is_some_and(BranchOwner::is_qualified) && !self.qualified_owners() {
-            return Err(Error::FeatureNotActive);
-        }
-        Ok(self.current())
-    }
-
-    /// New Pool branches require V2 even when ownerless.
-    pub fn create_format(&self, owner: Option<&BranchOwner>) -> Result<BranchFrameFormat> {
-        if !self.is_gjbr02() {
-            return Err(Error::FeatureNotActive);
-        }
-        self.write_format(owner)
-    }
-
-    /// Missing or suppressed watch updates cannot undo an observed activation.
-    pub fn observe_features(&self, features: &[String]) {
-        if features
-            .iter()
-            .any(|name| name == crate::controller::BRANCH_FRAME_V2)
-        {
-            if features
-                .iter()
-                .any(|name| name == crate::controller::BRANCH_QUALIFIED_OWNER_V1)
-            {
-                self.format
-                    .store(BranchFrameFormat::QUALIFIED, Ordering::Release);
-            } else {
-                self.latch_gjbr02();
-            }
-        }
-    }
-
-    /// Monotonically raise the latch from `GJBR01` to `GJBR02` (one-way, never lowered).
-    #[inline]
-    pub fn latch_gjbr02(&self) {
-        self.format
-            .fetch_max(BranchFrameFormat::TAG_GJBR02, Ordering::Release);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,14 +200,15 @@ mod tests {
 
     #[test]
     fn branch_owner_validation() -> Result<()> {
-        for raw in ["alice", "arn:gamja:iam::root:user/alice"] {
+        for raw in ["alice", "legacy alice", "arn:gamja:iam::root:user/alice"] {
             assert!(BranchOwner::parse(raw).is_err());
-            let legacy = BranchOwner::legacy(raw)?;
-            assert_eq!(legacy.subject_id(), raw);
-            assert!(!legacy.owns(&legacy));
+            let json = serde_json::to_vec(raw).unwrap();
+            assert!(serde_json::from_slice::<BranchOwner>(&json).is_err());
+            let magic = model::binary::Magic::BranchRpcWire;
+            let wire = crate::rpc_wire::encode_rpc_wire(magic, &raw)?;
+            assert!(crate::rpc_wire::decode_rpc_wire::<BranchOwner>(magic, &wire).is_err());
         }
         let max_valid = "u".repeat(MAX_BRANCH_OWNER_BYTES);
-        assert!(BranchOwner::legacy(&max_valid).is_ok());
         assert!(BranchOwner::parse(format!("v1 https://issuer.test root sub {max_valid}")).is_ok());
 
         let too_long = "u".repeat(MAX_BRANCH_OWNER_BYTES + 1);
@@ -451,17 +279,6 @@ mod tests {
             let json = serde_json::to_vec(&owner).unwrap();
             assert_eq!(json, serde_json::to_vec(&owner.encode()).unwrap());
             assert_eq!(serde_json::from_slice::<BranchOwner>(&json).unwrap(), owner);
-            #[cfg(feature = "block")]
-            {
-                use crate::branch_rpc::{
-                    BranchRpcReq, decode_branch_rpc_req, encode_branch_rpc_req,
-                };
-                let req = BranchRpcReq::AdoptLegacyOwner {
-                    branch_id: crate::branch::BranchId::parse("feature")?,
-                    owner,
-                };
-                assert_eq!(decode_branch_rpc_req(&encode_branch_rpc_req(&req)?)?, req);
-            }
         }
         Ok(())
     }
@@ -483,8 +300,6 @@ mod tests {
             assert!(!owner.owns(&other));
             assert!(!other.owns(&owner));
         }
-        assert!(!owner.owns(&BranchOwner::legacy("sub-alice")?));
-        assert!(BranchOwner::legacy(raw).is_err());
         let missing = Principal::authenticated(AuthenticatedPrincipalSpec {
             issuer: None,
             ..role_spec()
@@ -522,17 +337,6 @@ mod tests {
             }
             let json = serde_json::to_vec(bad).unwrap();
             assert!(serde_json::from_slice::<BranchOwner>(&json).is_err());
-            #[cfg(feature = "block")]
-            {
-                let raw =
-                    serde_json::json!({"AdoptLegacyOwner":{"branch_id":"feature","owner":bad}});
-                let wire =
-                    crate::rpc_wire::encode_rpc_wire(model::binary::Magic::BranchRpcWire, &raw)?;
-                assert!(matches!(
-                    crate::branch_rpc::decode_branch_rpc_req(&wire),
-                    Err(Error::Corruption(_))
-                ));
-            }
         }
         for bad in ["AnOnYmOuS", " alice", "alice ", "ali ce"] {
             let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
@@ -544,20 +348,5 @@ mod tests {
             assert!(BranchOwner::try_from(&principal).is_err());
         }
         Ok(())
-    }
-
-    #[test]
-    fn frame_format_source_latches_monotonically_across_clones() {
-        let src = BranchFrameFormatSource::new_gjbr01();
-        let peer = src.clone();
-        assert_eq!(src.current(), BranchFrameFormat::Gjbr01);
-        assert!(!peer.is_gjbr02());
-        src.latch_gjbr02();
-        assert_eq!(peer.current(), BranchFrameFormat::Gjbr02);
-        assert!(peer.is_gjbr02());
-        assert_eq!(
-            BranchFrameFormatSource::new_gjbr02().current(),
-            BranchFrameFormat::Gjbr02
-        );
     }
 }

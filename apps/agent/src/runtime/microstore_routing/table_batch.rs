@@ -60,11 +60,6 @@ impl DecisionPort for MicroStoreTx2pcResolver<'_> {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
         }
-        if matches!(request, DecisionRequest::Branch { .. })
-            && !self.0.router.branch_frame_format().qualified_owners()
-        {
-            return Err(Error::FeatureNotActive);
-        }
         if let DecisionRequest::Branch {
             authority: Some(bound),
             request,
@@ -366,7 +361,6 @@ impl MicroStoreTableRouter {
         if self.config.enrolled
             || self.config.platform_authority.is_some()
             || self.decision_routes.has_peers()
-            || !self.router.branch_frame_format().qualified_owners()
         {
             return Err(Error::FeatureNotActive);
         }
@@ -693,8 +687,7 @@ impl MicroStoreTableRouter {
         store_id: [u8; 16],
         lineage: &[u8],
         fork: Option<&TableForkBinding>,
-        existing: Option<&contracts::branch::BranchRef>,
-    ) -> Result<Option<BranchReservation>> {
+    ) -> Result<BranchReservation> {
         use BranchPhase::*;
         req.validate()?;
         let owner = self
@@ -704,9 +697,6 @@ impl MicroStoreTableRouter {
             .find(|s| s.store_id() == store_id)
             .cloned()
             .ok_or_else(|| Error::conflict("unmounted branch store"))?;
-        if !self.router.branch_frame_format().qualified_owners() {
-            return Ok(None);
-        }
         let cover = self
             .config
             .enrolled
@@ -720,21 +710,22 @@ impl MicroStoreTableRouter {
             None => self.direct_branch_placement(owner.shard_id)?,
         };
         let store = owner.branch_store();
-        // Reject an incomplete mount before even attempting table bootstrap.
-        for shard in self.router.shards().iter() {
-            shard.check_healthy()?;
-        }
+        // Decode every local copy before acquiring a durable hold. Repeat
+        // inventory under the hold to fence concurrent installations.
+        rdb::storage::branch_io::RdbBranchAdapter::inspect_local(
+            &crate::runtime::rdb::MicroStoreRdbRouter {
+                router: self.router.clone(),
+            },
+            None,
+            &req.branch_id,
+        )?;
         let port = self;
         let identity = if fork.is_some() {
             placement.participant.group.0
         } else {
             store_id
         };
-        let bytes = match existing {
-            Some(frame) => serde_json::to_vec(frame),
-            None => serde_json::to_vec(req),
-        }
-        .map_err(|_| Error::corruption("branch request"))?;
+        let bytes = serde_json::to_vec(req).map_err(|_| Error::corruption("branch request"))?;
         let inspect = |revision: u64| {
             let operation = Self::install_digest(identity, revision, lineage, &bytes);
             BranchReservation {
@@ -744,7 +735,6 @@ impl MicroStoreTableRouter {
                 operation,
                 placement,
                 phase: Inspect,
-                retirement: None,
                 fork: fork.cloned().map(Box::new),
             }
         };
@@ -794,11 +784,9 @@ impl MicroStoreTableRouter {
                     row
                 };
                 match row.phase {
-                    Vacant => BranchReservation {
-                        retirement: row.retirement,
-                        ..inspect(row.successor(Inspect)?.revision)
+                    Vacant => {
+                        inspect(row.successor(Inspect)?.revision).publish(port, Some(&row))?
                     }
-                    .publish(port, Some(&row))?,
                     Inspect | Creating
                         if row.operation == inspect(row.incarnation).operation
                             && row.placement.participant.group == placement.participant.group
@@ -826,7 +814,7 @@ impl MicroStoreTableRouter {
                                     return Err(Error::conflict("branch placement changed"));
                                 }
                             }
-                            return Ok(Some(row));
+                            return Ok(row);
                         }
                         row
                     }
@@ -837,22 +825,13 @@ impl MicroStoreTableRouter {
         };
         // Check all physical mounts under the hold, then repeat under the
         // catalog lock at installation. No decision I/O inside that lock.
-        if let Some(frame) = existing {
-            self.verify_origin_slot(&hold)?;
-            if store.get_branch(&req.branch_id)? != *frame {
-                return Err(Error::conflict("legacy lineage changed"));
-            }
-        } else {
-            crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)?;
-            if let Some(cover) = &cover
-                && !self.discover_branch(&hold, cover)?.is_empty()
-            {
-                return Err(Error::conflict("branch already exists"));
-            }
+        crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)?;
+        if let Some(cover) = &cover
+            && !self.discover_branch(&hold, cover)?.is_empty()
+        {
+            return Err(Error::conflict("branch already exists"));
         }
-        hold.successor(Creating)?
-            .publish(port, Some(&hold))
-            .map(Some)
+        hold.successor(Creating)?.publish(port, Some(&hold))
     }
 }
 
@@ -862,25 +841,10 @@ impl BranchWriterPort for MicroStoreTableRouter {
         req: &contracts::branch::CreateBranchReq,
         store_id: [u8; 16],
         lineage: &[u8],
-    ) -> Result<Option<BranchReservation>> {
-        self.reserve_bound_install(req, store_id, lineage, None, None)
+    ) -> Result<BranchReservation> {
+        self.reserve_bound_install(req, store_id, lineage, None)
     }
 
-    fn reserve_existing(
-        &self,
-        observed: &contracts::branch::BranchRef,
-        store_id: [u8; 16],
-        lineage: &[u8],
-    ) -> Result<Option<BranchReservation>> {
-        let request = contracts::branch::CreateBranchReq {
-            branch_id: observed.branch_id.clone(),
-            parent_branch: observed.parent_branch.clone(),
-            scope: observed.scope.clone(),
-            as_of: None,
-            owner: observed.owner.clone(),
-        };
-        self.reserve_bound_install(&request, store_id, lineage, None, Some(observed))
-    }
     fn reserve_release(
         &self,
         install: &BranchReservation,
@@ -931,6 +895,8 @@ impl BranchWriterPort for MicroStoreTableRouter {
             {
                 return Err(Error::conflict("branch membership changed"));
             }
+        } else {
+            self.verify_origin_slot(&current)?;
         }
         if current == *install {
             if install.fork.is_some() {
@@ -1031,200 +997,8 @@ impl BranchCover {
 }
 
 impl MicroStoreTableRouter {
-    /// An Inspect record is exclusive, but not proof of absence. A takeover
-    /// repeats discovery against the current topology under the same record.
-    pub(crate) fn inspect_orphan(
-        &self,
-        observation: contracts::branch::LegacyObservation,
-    ) -> Result<Option<contracts::branch::OrphanHold>> {
-        use BranchPhase::*;
-        let id = &observation.id;
-        if id.is_main() || observation.digest == [0; 32] {
-            return Err(Error::Unauthorized);
-        }
-        let placement = self.projection_placement(self.router.primary_shard().shard_id)?;
-        let candidate = |revision| BranchReservation {
-            branch: id.as_str().into(),
-            revision,
-            incarnation: revision,
-            operation: observation.operation(revision),
-            placement,
-            retirement: None,
-            fork: None,
-            phase: Inspect,
-        };
-        let hold = match candidate(1).publish(self, None) {
-            Ok(created) => created,
-            Err(Error::Conflict(_)) => {
-                let current = self
-                    .branch_decision(BranchDecision::Read(id.as_str().into()))?
-                    .ok_or_else(|| Error::conflict("missing orphan hold"))?;
-                match current.phase {
-                    Inspect if current.operation == observation.operation(current.incarnation) => {
-                        current
-                    }
-                    Vacant
-                        if current.retirement.is_none()
-                            && current.operation != observation.operation(current.incarnation) =>
-                    {
-                        candidate(current.successor(Inspect)?.revision)
-                            .publish(self, Some(&current))?
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            Err(err) => return Err(err),
-        };
-        let proof = contracts::branch::OrphanHold {
-            observation,
-            reservation: hold,
-        };
-        proof.validate()?;
-        if let Some(placement) = self.legacy_location(&proof)? {
-            let hold = &proof.reservation;
-            if hold.revision == hold.incarnation {
-                let mut bound = hold.successor(Inspect)?;
-                bound.placement = placement;
-                bound.publish(self, Some(hold))?;
-            } else if hold.placement.participant.group != placement.participant.group
-                || hold.placement.shard != placement.shard
-            {
-                return Err(Error::conflict("legacy placement changed"));
-            }
-            return Ok(None);
-        }
-        Ok(Some(proof))
-    }
-
-    fn legacy_location(
-        &self,
-        proof: &contracts::branch::OrphanHold,
-    ) -> Result<Option<BranchPlacement>> {
-        let hold = &proof.reservation;
-        let (coverage, _) = self.owner_coverage()?;
-        if coverage.epoch < hold.placement.epoch
-            || coverage.revision < hold.placement.revision
-            || !coverage.groups.iter().any(|a| {
-                a.group == hold.placement.participant.group
-                    && a.term >= hold.placement.participant.term
-            })
-        {
-            return Err(Error::conflict("orphan coordinator unavailable"));
-        }
-        if self.config.enrolled {
-            // Row-only table splits do not transfer catalog frames. Probe the
-            // entire source and destination roster under the retained hold.
-            let cover = self.branch_cover()?;
-            if (cover.epoch, cover.revision) != (coverage.epoch, coverage.revision) {
-                return Err(Error::conflict("orphan topology changed"));
-            }
-            let found = self.discover_branch(hold, &cover)?;
-            if found.len() > 1 {
-                return Err(Error::conflict("ambiguous legacy branch"));
-            }
-            return found
-                .into_iter()
-                .next()
-                .map(|(group, shard)| {
-                    let participant = coverage
-                        .groups
-                        .iter()
-                        .find(|a| a.group == group)
-                        .ok_or_else(|| Error::conflict("legacy owner missing from coverage"))?;
-                    Ok(cover.placement(*participant, shard))
-                })
-                .transpose();
-        }
-        let router = crate::runtime::rdb::MicroStoreRdbRouter {
-            router: self.router.clone(),
-        };
-        let _writer = self
-            .router
-            .branch_frame_format()
-            .mounted_writer()?
-            .ok_or(model::Error::FeatureNotActive)?;
-        let found = rdb::storage::branch_io::RdbBranchAdapter::inspect_quiescent(
-            &router,
-            &proof.observation.id,
-        )?;
-        if self.owner_coverage()?.0 != coverage
-            || !self.current_hold(&InventoryHold::Branch(hold.clone()))?
-        {
-            return Err(Error::conflict("orphan discovery lost authority"));
-        }
-        found
-            .map(|(store, _)| {
-                let shard = self
-                    .router
-                    .shards()
-                    .iter()
-                    .find(|s| s.store_id() == store.id())
-                    .ok_or_else(|| Error::conflict("legacy mount changed"))?
-                    .shard_id;
-                self.direct_branch_placement(shard)
-            })
-            .transpose()
-    }
-
-    /// Only authenticated Console can attest the retained consumed ticket.
-    /// Full-record CAS makes identical retries safe and rejects stale finalizers.
-    pub(crate) fn finalize_orphan(&self, proof: &contracts::branch::OrphanHold) -> Result<()> {
-        proof.validate()?;
-        let hold = &proof.reservation;
-        let released = hold.successor(BranchPhase::Vacant)?;
-        let current = self
-            .branch_decision(BranchDecision::Read(hold.branch.clone()))?
-            .ok_or(Error::NotFound)?;
-        if current == released {
-            return Ok(());
-        }
-        if current != *hold || self.legacy_location(proof)?.is_some() {
-            return Err(Error::conflict("orphan reservation changed"));
-        }
-        released.publish(self, Some(hold)).map(drop)
-    }
-
-    pub(crate) fn owner_coverage(
-        &self,
-    ) -> Result<(contracts::branch_rpc::OwnerCoverage, DecisionAuthority)> {
-        use contracts::branch_rpc::OwnerCoverage;
-        if !self.router.branch_frame_format().qualified_owners() {
-            return Err(Error::FeatureNotActive);
-        }
-        if !self.config.enrolled {
-            let p = self.direct_branch_placement(0)?;
-            return Ok((
-                OwnerCoverage {
-                    epoch: p.epoch,
-                    revision: p.revision,
-                    groups: vec![p.participant],
-                },
-                p.participant,
-            ));
-        }
-        let local = self.decision_authority()?.ok_or(Error::FeatureNotActive)?;
-        let cover = self.branch_cover()?;
-        if cover.groups.get(&local.group).map(|v| v.1) != Some(local.term) {
-            return Err(Error::conflict("inventory primary changed"));
-        }
-        Ok((
-            OwnerCoverage {
-                epoch: cover.epoch,
-                revision: cover.revision,
-                groups: cover
-                    .groups
-                    .into_iter()
-                    .map(|(group, (_, term))| DecisionAuthority { group, term })
-                    .collect(),
-            },
-            local,
-        ))
-    }
-
     pub(crate) fn branch_cover(&self) -> Result<BranchCover> {
-        use contracts::controller::{
-            BRANCH_FRAME_V2, BRANCH_QUALIFIED_OWNER_V1, WatchTopologyDeltaRequest,
-        };
+        use contracts::controller::WatchTopologyDeltaRequest;
         let (controller, replica) = self
             .config
             .platform_authority
@@ -1236,13 +1010,6 @@ impl MicroStoreTableRouter {
             max_delta_entries: None,
             snapshot_cursor: None,
         })?;
-        let gates = reply.active_features.ok_or(Error::FeatureNotActive)?;
-        if ![BRANCH_FRAME_V2, BRANCH_QUALIFIED_OWNER_V1]
-            .iter()
-            .all(|gate| gates.iter().any(|s| s == gate))
-        {
-            return Err(Error::FeatureNotActive);
-        }
         let map = reply
             .full_snapshot
             .ok_or_else(|| Error::conflict("missing branch topology"))?;
@@ -1423,7 +1190,6 @@ impl MicroStoreTableRouter {
                 let id = contracts::branch::BranchId::parse(&row.branch)?;
                 let _writer = self
                     .router
-                    .branch_frame_format()
                     .mounted_writer()?
                     .ok_or(model::Error::FeatureNotActive)?;
                 let found = rdb::storage::branch_io::RdbBranchAdapter::inspect_quiescent(

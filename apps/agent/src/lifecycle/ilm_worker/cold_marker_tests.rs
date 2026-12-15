@@ -57,7 +57,6 @@ impl Fixture {
                     .collect(),
                 image_capacity: 32 << 20,
                 fabric: None,
-                branch_frame_format: contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             },
         )?);
         assert_eq!(router.shards().len(), 4);

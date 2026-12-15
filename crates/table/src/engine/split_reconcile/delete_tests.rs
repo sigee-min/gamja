@@ -58,12 +58,7 @@ pub(super) fn traced_engine(
         ),
         events: Default::default(),
     });
-    let engine = TableEngine::with_bridge(
-        store.clone(),
-        trace.clone(),
-        cluster.slab.clone(),
-        cluster.primary_engines[shard].branch_frame_format.clone(),
-    );
+    let engine = TableEngine::with_bridge(store.clone(), trace.clone(), cluster.slab.clone());
     (engine, trace)
 }
 

@@ -544,7 +544,6 @@ fn assert_outbox_burst<const TOTAL_PUTS: usize>() -> Result<()> {
         cfg.storage.build_microstore_config(limits, profile),
         disks,
         1 << 30,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?);
     let node = AgentNode::start(cfg)?;
     let dispatcher = node.s3_event_dispatcher().unwrap();

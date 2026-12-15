@@ -44,8 +44,6 @@ mod uploads;
 mod user;
 #[cfg(feature = "user")]
 mod user_ops;
-#[cfg(feature = "test-support")]
-pub use user::branch_migration::BranchMigrationFixture;
 #[cfg(feature = "user")]
 mod user_table_codec;
 #[cfg(feature = "user")]

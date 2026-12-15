@@ -6,7 +6,6 @@ use super::{
 };
 use crate::client::Connection;
 use contracts::{
-    branch::BranchFrameFormat,
     branch_rpc::{
         BranchRpcReq, BranchRpcResp, PATH_BRANCH_CALL, PATH_BRANCH_STACK, StackBranchRpcReq,
         StackBranchRpcResp, decode_branch_rpc_resp, decode_stack_branch_rpc_resp,
@@ -18,33 +17,9 @@ use contracts::{
         RollbackReport, RollbackReq, StackAuthContext, StackBranchError, StackBranchPort,
         StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
     },
-    rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
 use model::{Error, Result};
-use std::{borrow::Cow, collections::BTreeMap};
-
-fn probe_branch_frame_format(connection: &Connection, body: Vec<u8>) -> Result<BranchFrameFormat> {
-    let reply = match connection.raw_binary(PATH_BRANCH_CALL, body, MAX_EXT_RPC_WIRE_BYTES) {
-        Ok(reply) => reply,
-        Err(err) if is_legacy_frame_probe_rejection(&err) => return Ok(BranchFrameFormat::Gjbr01),
-        Err(err) => return Err(err),
-    };
-    match decode_branch_rpc_resp(&reply)? {
-        BranchRpcResp::FrameFormat(format) => Ok(format),
-        _ => Err(unexpected_rpc_reply("FrameFormat")),
-    }
-}
-
-fn is_legacy_frame_probe_rejection(err: &Error) -> bool {
-    let message = match err {
-        // Released agents reject the unknown request enum variant during wire deserialization.
-        Error::Corruption(message) => return message == "invalid RPC wire payload",
-        Error::InvalidArgument(message) => Cow::Borrowed(message.as_ref()),
-        Error::Backend(cause) => Cow::Owned(cause.to_string()),
-        _ => return false,
-    };
-    message.eq_ignore_ascii_case("unimplemented") || message.eq_ignore_ascii_case("unknown method")
-}
+use std::collections::BTreeMap;
 
 /// Keep-alive binary RPC client for `/v1/branch/call`.
 #[derive(Clone)]
@@ -71,40 +46,6 @@ impl BranchClient {
 
     pub fn call(&self, req: &BranchRpcReq) -> Result<BranchRpcResp> {
         match req {
-            BranchRpcReq::OwnerInventory => {
-                let pages = fanout_binary_call(
-                    &self.target,
-                    PATH_BRANCH_CALL,
-                    req,
-                    encode_branch_rpc_req,
-                    decode_branch_rpc_resp,
-                )?;
-                let mut expected = None;
-                let mut seen = BTreeMap::new();
-                let mut result = contracts::branch_rpc::UnresolvedOwners::default();
-                for page in pages {
-                    let BranchRpcResp::InventoryPart {
-                        coverage,
-                        local,
-                        unresolved,
-                    } = page
-                    else {
-                        return Err(unexpected_rpc_reply("InventoryPart"));
-                    };
-                    if expected.as_ref().is_some_and(|prior| *prior != coverage)
-                        || seen.insert(local.group, local).is_some()
-                    {
-                        return Err(Error::conflict("inconsistent branch inventory"));
-                    }
-                    expected = Some(coverage);
-                    result.frames.extend(unresolved.frames);
-                    result.stacks.extend(unresolved.stacks);
-                }
-                if expected.is_none_or(|e| seen.is_empty() || seen.into_values().ne(e.groups)) {
-                    return Err(Error::conflict("incomplete branch inventory"));
-                }
-                Ok(BranchRpcResp::Inventory(result))
-            }
             BranchRpcReq::ListBranches { .. } => {
                 let pages = fanout_binary_call(
                     &self.target,
@@ -173,7 +114,6 @@ impl BranchClient {
                 encode_branch_rpc_req,
                 decode_branch_rpc_resp,
             ),
-            BranchRpcReq::GetFrameFormat => self.frame_format().map(BranchRpcResp::FrameFormat),
             other => {
                 let key = branch_shard_key(other);
                 binary_call_keyed(
@@ -186,27 +126,6 @@ impl BranchClient {
                 )
             }
         }
-    }
-
-    fn frame_format(&self) -> Result<BranchFrameFormat> {
-        let mut connections = self.target.all_connections()?;
-        let body = encode_branch_rpc_req(&BranchRpcReq::GetFrameFormat)?;
-        if connections.len() <= 1 {
-            let connection = connections.pop().ok_or_else(|| {
-                Error::ResourceExhausted("no gamja-agent endpoints available".into())
-            })?;
-            return probe_branch_frame_format(&connection, body);
-        }
-        let formats = model::exec::global_fanout_pool().map(connections, move |connection| {
-            probe_branch_frame_format(&connection, body.clone())
-        })?;
-        let mut fleet_format = BranchFrameFormat::Gjbr02;
-        for format in formats {
-            if format? == BranchFrameFormat::Gjbr01 {
-                fleet_format = BranchFrameFormat::Gjbr01;
-            }
-        }
-        Ok(fleet_format)
     }
 
     pub fn stack_call(&self, req: &StackBranchRpcReq) -> Result<StackBranchRpcResp> {
@@ -312,18 +231,11 @@ impl StackBranchPort for BranchClient {
 
 fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
     match req {
-        BranchRpcReq::InspectOrphan(row) => keyed_bytes(b"branch\0", row.id.as_bytes()),
-        BranchRpcReq::FinalizeOrphan(hold) | BranchRpcReq::ConfirmRetirement(hold) => {
-            keyed_bytes(b"branch\0", hold.observation.id.as_bytes())
-        }
         BranchRpcReq::GetBranch(id) => keyed_bytes(b"branch\0", id.as_bytes()),
         BranchRpcReq::CreateBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
         BranchRpcReq::DiffBranches(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
         BranchRpcReq::MergeBranch(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
         BranchRpcReq::DeleteBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
-        BranchRpcReq::AdoptLegacyOwner { branch_id, .. } => {
-            keyed_bytes(b"branch\0", branch_id.as_bytes())
-        }
         BranchRpcReq::GetBlockVolume(vol) => keyed_bytes(b"block\0", vol.to_hex().as_bytes()),
         BranchRpcReq::CreateBlockSnapshot(r) => {
             keyed_bytes(b"block\0", r.source_volume.to_hex().as_bytes())
@@ -331,8 +243,6 @@ fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
         BranchRpcReq::RestoreBlockSnapshot(r) => keyed_bytes(b"block\0", r.volume_id.as_bytes()),
         BranchRpcReq::ListBranches { .. }
         | BranchRpcReq::ListBlockVolumes
-        | BranchRpcReq::ResolveAsOf(_)
-        | BranchRpcReq::OwnerInventory
-        | BranchRpcReq::GetFrameFormat => Vec::new(),
+        | BranchRpcReq::ResolveAsOf(_) => Vec::new(),
     }
 }

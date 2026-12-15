@@ -599,12 +599,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     let replica =
         ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[2].clone());
     let bridge = RecordingBridge::new(CommitTarget::Replica(replica));
-    let engine = TableEngine::with_bridge(
-        store,
-        bridge.clone(),
-        cluster.slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::with_bridge(store, bridge.clone(), cluster.slab.clone());
     let pol = mk_pol(
         "rag-bridge-1",
         "corpus",

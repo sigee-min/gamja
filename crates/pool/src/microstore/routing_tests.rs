@@ -120,7 +120,6 @@ fn cold_expansion_recovers_legacy_inline_objects_in_both_constructors() -> Resul
             ],
             32 << 20,
             None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         let owner_shard = router.shard_for_dataset_healthy(legacy_ds)?;
         assert_eq!(owner_shard.shard_id, 0);
@@ -183,7 +182,6 @@ fn cold_expansion_recovers_legacy_inline_objects_in_both_constructors() -> Resul
             image_capacity: 32 << 20,
             fabric: None,
             memory_budget: budget,
-            branch_frame_format: contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         })?;
         let owner_shard = router.shard_for_dataset_healthy(legacy_ds)?;
         assert_eq!(owner_shard.shard_id, 0);
@@ -223,7 +221,6 @@ fn inserting_disk_before_secondary_preserves_persisted_shard_ids_and_pins() -> R
             ],
             32 << 20,
             None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         // Pick a dataset that hashes to shard 1 (`disk-1`).
         let mut target_ds = None;
@@ -270,7 +267,6 @@ fn inserting_disk_before_secondary_preserves_persisted_shard_ids_and_pins() -> R
         ],
         32 << 20,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
 
     let s1 = reopened.shard_for_dataset_healthy(pinned_ds)?;
@@ -301,7 +297,6 @@ fn backfill_counts_only_new_pins_and_rejects_when_capacity_exceeded() -> Result<
         }],
         32 << 20,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let s0 = router.primary_shard();
 
@@ -352,7 +347,6 @@ fn backfill_enumerates_more_than_1024_block_volumes_without_truncation() -> Resu
         }],
         64 << 20,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let s0 = router.primary_shard();
     let w = DispatchWorkers::start(s0.runtime(), 1);
@@ -414,7 +408,6 @@ fn fencing_shard_zero_still_allows_unpinned_writes_on_healthy_siblings() -> Resu
             ],
             32 << 20,
             None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
 
         // Pin one dataset on shard 0 before fencing.
@@ -472,7 +465,6 @@ fn fencing_shard_zero_still_allows_unpinned_writes_on_healthy_siblings() -> Resu
         ],
         32 << 20,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     assert_eq!(
         reopened.shard_for_dataset_healthy(pinned_on_zero)?.shard_id,
@@ -526,9 +518,7 @@ fn interrupted_migration_persists_identities_before_pins_and_survives_reordered_
                 None,
                 &budget,
                 &mut next,
-                super::provision::OpenDiskMode::for_format(
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                ),
+                super::provision::OpenDiskMode::standalone(),
             )?);
         }
         write_inline_object(&shards[1], ds1, "k1", b"legacy-on-disk-1")?;
@@ -553,7 +543,6 @@ fn interrupted_migration_persists_identities_before_pins_and_survives_reordered_
         ],
         cap,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
     let s1 = reopened.shard_for_dataset_healthy(ds1)?;
     let s2 = reopened.shard_for_dataset_healthy(ds2)?;
@@ -595,7 +584,6 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
             ],
             cap,
             None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         let ds1 = (1u64..10_000)
             .map(DatasetId)
@@ -624,7 +612,6 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
         ],
         cap,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     assert!(matches!(reordered, Err(Error::Corruption(_))));
 
@@ -638,7 +625,6 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
         ],
         cap,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     assert!(matches!(same_order, Err(Error::Corruption(_))));
 
@@ -654,9 +640,7 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
             None,
             &budget,
             &mut next,
-            super::provision::OpenDiskMode::for_format(
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            ),
+            super::provision::OpenDiskMode::standalone(),
         )?
         .pop()
         .unwrap();
@@ -667,9 +651,7 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
             None,
             &budget,
             &mut next,
-            super::provision::OpenDiskMode::for_format(
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            ),
+            super::provision::OpenDiskMode::standalone(),
         )?
         .pop()
         .unwrap();
@@ -698,7 +680,6 @@ fn load_persisted_routes_rejects_mismatched_pin_ownership_and_unmarked_pinned_sh
         ],
         cap,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     assert!(matches!(forged, Err(Error::Corruption(_))));
     Ok(())
@@ -725,7 +706,6 @@ fn backfill_skips_confirmed_reclaimed_projections_even_with_zero_spare_capacity(
         (0..4).map(make_disk).collect(),
         32 << 20,
         None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?;
 
     let make_req = |id: &str| {

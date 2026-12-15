@@ -203,7 +203,6 @@ impl BranchStore {
         check_local: impl FnOnce() -> Result<()>,
     ) -> Result<BranchRef> {
         req.validate()?;
-        let frame_format = self.frame_format.create_format(req.owner.as_ref())?;
         let _ = validate_stack_id(stack_id)?;
         if req.parent_branch.is_some() {
             return Err(Error::InvalidArgument(
@@ -264,7 +263,7 @@ impl BranchStore {
             ));
         }
 
-        self.frame_format.check_admission(hold)?;
+        self.check_admission(hold)?;
         BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold)?;
         check_local()?;
         let initialize_children = branch::view::initialize_child_index(&snap)?;
@@ -284,7 +283,7 @@ impl BranchStore {
             status: BranchStatus::Active,
             owner: req.owner.clone(),
         };
-        let encoded_ref = encode_branch_ref(&branch_ref, frame_format)?;
+        let encoded_ref = encode_branch_ref(&branch_ref)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen: 0,
@@ -423,9 +422,7 @@ impl BranchStore {
             AnchorPhase::Active | AnchorPhase::Released | AnchorPhase::Sampling => unreachable!(),
         }
         let meta_key = keys::branch_meta_key(&req.branch_id);
-        let Some((branch_ref, stored)) =
-            snap.get_with(&meta_key, branch::codec::decode_ref_with_format)?
-        else {
+        let Some(branch_ref) = snap.get_with(&meta_key, branch::codec::decode_ref)? else {
             return Ok(());
         };
         keys::verify_member(&snap, stack_id, &branch_ref)?;
@@ -456,12 +453,7 @@ impl BranchStore {
                 Some(raw) => KvGuard::Equal(&key, raw),
                 None => KvGuard::Absent(&key),
             };
-            self.mark_deleted(
-                &branch_ref,
-                stored,
-                Some(guard),
-                previous.as_ref().zip(hold),
-            )?;
+            self.mark_deleted(&branch_ref, Some(guard), previous.as_ref().zip(hold))?;
         }
         self.finalize_fenced_branch_delete(&branch_ref)
     }

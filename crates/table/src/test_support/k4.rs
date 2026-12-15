@@ -1,9 +1,6 @@
 //! Shared by table and downstream tests without linking replication into table.
 use super::TableEngine;
-use contracts::{
-    branch::BranchFrameFormatSource,
-    storage::{KvCommitStatus, KvDurabilityPort},
-};
+use contracts::storage::{KvCommitStatus, KvDurabilityPort};
 use model::Result;
 use std::{path::Path, sync::Arc, time::Duration};
 use volume::{
@@ -352,18 +349,16 @@ impl Fixture for TableImages {
             let f_bridge =
                 ReplicatedTableKvBridge::follower(Arc::clone(&p_store), Arc::clone(&f_store));
             let slab_port = Arc::clone(&self.slab) as Arc<dyn contracts::slab::SlabPort>;
-            let fmt = BranchFrameFormatSource::new_gjbr02();
+
             live.primary_engines.push(TableEngine::with_bridge(
                 Arc::clone(&p_store),
                 p_bridge,
                 Arc::clone(&slab_port),
-                fmt.clone(),
             ));
             live.follower_engines.push(TableEngine::with_bridge(
                 Arc::clone(&f_store),
                 f_bridge,
                 slab_port,
-                fmt,
             ));
             live.primary_stores.push(p_store);
             live.follower_stores.push(f_store);

@@ -85,9 +85,7 @@ pub(super) fn init_data_services(
     let replica_id = storage.slab_plane.local_replica();
     let opened_tables = open_table_services(config, storage, replica_id)?;
     let table_router = opened_tables.table_router;
-    router
-        .branch_frame_format()
-        .mount_writer(table_router.clone())?;
+    router.mount_writer(table_router.clone())?;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.directory_port),

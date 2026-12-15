@@ -62,7 +62,6 @@ pub(super) fn handle_agent_heartbeat_batch(
 
     let now_ms = now_ms();
     let store = state.consensus.store();
-    let gate = store.feature_gate();
     let reporter = peer.node_id();
     let agents_snapshot = store.agents_snapshot();
     let mut relay_subtree: Option<Option<BTreeSet<String>>> = None;
@@ -193,7 +192,6 @@ pub(super) fn handle_agent_heartbeat_batch(
         });
         let desired_state = existing.as_ref().map(|a| a.node_state);
         let effective_state = resolve_effective_state(
-            &gate,
             desired_state,
             &status,
             existing_group.as_ref(),
@@ -381,19 +379,15 @@ pub(super) fn handle_agent_heartbeat_batch(
     }
     commit_ephemeral_entries(state, &prepared, None, now_ms);
 
-    // A concurrent activation can fence even a first heartbeat at apply time.
-    let committed_gate = store.feature_gate();
     let desired_states: Vec<DesiredNodeState> = prepared
         .iter()
         .filter_map(|entry| {
-            let incompatible =
-                crate::store::feature_gate::excludes_reader(&committed_gate, &entry.status.version);
-            (entry.desired_state.is_some() || incompatible).then_some(DesiredNodeState {
+            entry.desired_state.is_some().then_some(DesiredNodeState {
                 replica_id: entry.replica_id,
-                desired_state: if incompatible {
-                    NodeState::Fenced
-                } else if entry.cmd_idx.is_some() && entry.effective_state != NodeState::Fenced {
-                    // Apply may restore an operator restriction hidden by the reader fence.
+                desired_state: if entry.cmd_idx.is_some()
+                    && entry.effective_state != NodeState::Fenced
+                {
+                    // Apply may restore an operator restriction hidden by the fence.
                     store
                         .find_agent_by_replica_id(entry.replica_id)
                         .ok()
@@ -537,23 +531,23 @@ mod tests {
         ));
     }
 
-    fn upgrade_request(
+    fn heartbeat_request(
         replica_id: ReplicaId,
-        version: &str,
+        reported: NodeState,
         count: usize,
     ) -> HeartbeatBatchRequest {
         let descriptor = NodeDescriptor {
             node_id: "reader".into(),
             pool_id: "11".repeat(16),
             rpc_addr: "127.0.0.1:7000".into(),
-            version: version.into(),
+            version: "0.1.0".into(),
             ..Default::default()
         };
         let item = contracts::controller::HeartbeatItem {
             replica_id,
             descriptor_hash: descriptor.descriptor_hash().unwrap(),
             descriptor: Some(descriptor),
-            node_state: NodeState::Active,
+            node_state: reported,
             role: ReplicaRole::Standalone,
             last_term: 1,
             durable_order: 1,
@@ -615,17 +609,12 @@ mod tests {
             node_id: "reader".into(),
             fingerprint: [1; 16],
         };
-        let admin = PeerPrincipal {
-            role: PeerRole::CliAdmin,
-            node_id: "admin".into(),
-            fingerprint: [2; 16],
-        };
         let replica_id = ReplicaId([2; 16]);
-        let send = |version, count| {
+        let send = |reported, count| {
             handle_agent_heartbeat_batch(
                 &state,
                 peer.clone(),
-                upgrade_request(replica_id, version, count),
+                heartbeat_request(replica_id, reported, count),
                 |command| state.consensus.propose(command),
             )
         };
@@ -643,12 +632,7 @@ mod tests {
                 ]
             );
         };
-        assert_eq!(send("0.1.2", 1).status, 200);
-        assert!(
-            crate::svc::ops::verify_and_activate_upgrade(&state.consensus, &admin, "0.1.2")
-                .unwrap()
-                .verified
-        );
+        assert_eq!(send(NodeState::Active, 1).status, 200);
         state
             .consensus
             .propose(ControllerCommand::SetAgentsState {
@@ -657,7 +641,7 @@ mod tests {
             })
             .unwrap()
             .into_result()?;
-        check(send("0.1.1", 1), NodeState::Fenced, 1);
+        check(send(NodeState::Fenced, 1), NodeState::Fenced, 1);
         let before = state.consensus.store().raft_meta().revision;
         if overlap {
             // Commit the second request after the first has prepared its command,
@@ -665,22 +649,25 @@ mod tests {
             let response = handle_agent_heartbeat_batch(
                 &state,
                 peer.clone(),
-                upgrade_request(replica_id, "0.1.2", 1),
+                heartbeat_request(replica_id, NodeState::Active, 1),
                 |command| {
-                    check(send("0.1.2", 1), restriction, 1);
+                    check(send(NodeState::Active, 1), restriction, 1);
                     state.consensus.propose(command)
                 },
             );
             check(response, restriction, 1);
         } else {
-            check(send("0.1.2", 2), restriction, 2);
+            check(send(NodeState::Active, 2), restriction, 2);
         }
         assert_eq!(state.consensus.store().raft_meta().revision, before + 2);
         drop(state);
         let reopened = ControllerStore::open(dir.path(), gid, controller)?;
         let agent = reopened.find_agent_by_replica_id(replica_id)?.unwrap();
         assert_eq!(agent.node_state, restriction);
-        assert_eq!(agent.last_status.as_ref().unwrap().version, "0.1.2");
+        assert_eq!(
+            agent.last_status.as_ref().unwrap().node_state,
+            NodeState::Active
+        );
         Ok(())
     }
 }

@@ -2599,7 +2599,6 @@ fn metadata_cas_interruptions_resolve_from_durable_state_once() -> Result<()> {
                 cluster.primary_stores[2].clone(),
                 bridge.clone(),
                 cluster.slab.clone(),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             );
             let result =
                 AutoRagIndexer::new(&engine, None, FastCdcParams::default()).index_object(req);
@@ -2957,7 +2956,6 @@ fn cancelled_pending_ordinal_fences_delayed_pin_across_engines() -> Result<()> {
                 cluster.follower_stores[2].clone(),
             ),
             cluster.slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         let worker = AutoRagWorker::zero_egress(other);
         let saved = unrelated.clone();

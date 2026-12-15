@@ -118,7 +118,7 @@ impl KvDurabilityPort for FaultyDurability {
 fn faulty_store(pool: &Pool, fault: Fault) -> (ProjectionStore, Arc<FaultyDurability>) {
     let durability = FaultyDurability::new(pool.raw_store(), fault);
     let proj = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .projection_store()
         .with_durability(Arc::clone(&durability) as Arc<dyn KvDurabilityPort>);
     (proj, durability)
 }
@@ -147,17 +147,13 @@ fn staged_rows(pool: &Pool, pid: &ProjectionId) -> Result<usize> {
 
 /// The invariant under test: a visible projection always opens its branch and root tree.
 fn assert_visible_implies_usable(pool: &Pool, pid: &ProjectionId) -> Result<bool> {
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     match proj.get_projection(pid) {
         Err(Error::NotFound) => Ok(false),
         Err(err) => Err(err),
         Ok(record) => {
             if let ProjectionMode::CowBranchOverlay { branch_id } = &record.mode {
-                let branch = BranchStore::new(
-                    pool.raw_store(),
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                )
-                .get_branch(branch_id)?;
+                let branch = BranchStore::new(pool.raw_store()).get_branch(branch_id)?;
                 assert_eq!(branch.status, BranchStatus::Active);
             }
             proj.readdir(pid, 1, "alice", &[])?;
@@ -213,11 +209,7 @@ fn branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_res
             "nothing is staged before the branch is usable"
         );
         assert!(matches!(
-            BranchStore::new(
-                pool.raw_store(),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02()
-            )
-            .get_branch(&branch_id),
+            BranchStore::new(pool.raw_store(),).get_branch(&branch_id),
             Err(Error::NotFound)
         ));
     }
@@ -228,23 +220,17 @@ fn branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_res
         "proj/branch-fail",
         multi_batch_entries(&pool),
     );
-    let created = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .create_projection(&req)?;
+    let created = pool.projection_store().create_projection(&req)?;
     assert!(assert_visible_implies_usable(&pool, &pid)?);
     let rows = staged_rows(&pool, &pid)?;
     assert!(rows > pool.raw_store().limits().max_write_operations);
 
     // A repeated create of a published projection is a Conflict and leaves it unchanged.
     assert!(matches!(
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()).create_projection(&req),
+        pool.projection_store().create_projection(&req),
         Err(Error::Conflict(ref m)) if m.contains("already exists")
     ));
-    assert_eq!(
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .get_projection(&pid)?,
-        created
-    );
+    assert_eq!(pool.projection_store().get_projection(&pid)?, created);
     assert_eq!(staged_rows(&pool, &pid)?, rows);
 
     // A different spec under the same id conflicts too.
@@ -254,7 +240,7 @@ fn branch_create_failure_publishes_nothing_and_same_id_retry_converges_after_res
         vec![entry("x.bin", 0, Vec::new())],
     );
     assert!(matches!(
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()).create_projection(&other),
+        pool.projection_store().create_projection(&other),
         Err(Error::Conflict(ref m)) if m.contains("already exists")
     ));
     Ok(())
@@ -282,11 +268,7 @@ fn lost_catalog_publish_retains_staging_and_same_id_retry_converges_after_restar
         );
         assert!(!assert_visible_implies_usable(&pool, &pid)?);
         // The branch was made usable before the tree was staged.
-        let branch = BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
-        .get_branch(&branch_id)?;
+        let branch = BranchStore::new(pool.raw_store()).get_branch(&branch_id)?;
         assert_eq!(branch.status, BranchStatus::Active);
         // An uncertain publish never triggers unconditional staging cleanup.
         retained = staged_rows(&pool, &pid)?;
@@ -302,9 +284,7 @@ fn lost_catalog_publish_retains_staging_and_same_id_retry_converges_after_restar
             "proj/publish-lost",
             multi_batch_entries(&pool),
         );
-        let created = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .create_projection(&req)?;
+        let created = pool.projection_store().create_projection(&req)?;
         assert!(assert_visible_implies_usable(&pool, &pid)?);
         assert_eq!(
             staged_rows(&pool, &pid)?,
@@ -312,25 +292,18 @@ fn lost_catalog_publish_retains_staging_and_same_id_retry_converges_after_restar
             "retry rebuilds exactly one tree"
         );
         let tree = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .projection_store()
             .lookup(&pid, 1, "tree", "alice", &[])?;
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        pool.projection_store()
             .lookup(&pid, tree.inode, "f00000.bin", "alice", &[])?;
         (created, req)
     };
 
     let restarted = reopen(&img)?;
     assert!(assert_visible_implies_usable(&restarted, &pid)?);
-    assert_eq!(
-        restarted
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .get_projection(&pid)?,
-        created
-    );
+    assert_eq!(restarted.projection_store().get_projection(&pid)?, created);
     assert!(matches!(
-        restarted
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .create_projection(&req),
+        restarted.projection_store().create_projection(&req),
         Err(Error::Conflict(_))
     ));
     Ok(())
@@ -357,9 +330,7 @@ fn landed_catalog_publish_with_unknown_ack_is_usable_and_retry_conflicts() -> Re
 
     let pool = reopen(&img)?;
     assert!(assert_visible_implies_usable(&pool, &pid)?);
-    let published = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .get_projection(&pid)?;
+    let published = pool.projection_store().get_projection(&pid)?;
     let rows = staged_rows(&pool, &pid)?;
     let req = cow_req(
         "publish-landed",
@@ -368,15 +339,10 @@ fn landed_catalog_publish_with_unknown_ack_is_usable_and_retry_conflicts() -> Re
     );
     // The landed row is the existence authority: a retry reports Conflict, never a rebuild.
     assert!(matches!(
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .create_projection(&req),
+        pool.projection_store().create_projection(&req),
         Err(Error::Conflict(_))
     ));
-    assert_eq!(
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .get_projection(&pid)?,
-        published
-    );
+    assert_eq!(pool.projection_store().get_projection(&pid)?, published);
     assert_eq!(staged_rows(&pool, &pid)?, rows);
     Ok(())
 }
@@ -387,11 +353,7 @@ fn rejected_atomic_publish_discards_staging_and_retry_converges() -> Result<()> 
     let pool = Pool::create_image(dir.path().join("reject.img"), 128 << 20, Limits::default())?;
     let pid = ProjectionId::parse("publish-rejected")?;
     let branch_id = BranchId::parse("proj/publish-rejected")?;
-    BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .create_branch(&CreateBranchReq {
+    BranchStore::new(pool.raw_store()).create_branch(&CreateBranchReq {
         branch_id,
         parent_branch: None,
         scope: BranchScope::Namespace("projection:publish-rejected".into()),
@@ -429,7 +391,7 @@ fn rejected_atomic_publish_discards_staging_and_retry_converges() -> Result<()> 
 fn duplicate_create_conflicts_for_every_published_mode_without_mutating_state() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("dup.img"), 128 << 20, Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let cow = cow_req(
         "dup-cow",
         "proj/dup-cow",
@@ -489,10 +451,7 @@ impl KvDurabilityPort for MidStagingBranchHook {
         } else if stages {
             let batch_no = self.staging_batches.fetch_add(1, Ordering::SeqCst) + 1;
             if batch_no == self.trigger_on_batch && !self.triggered.swap(true, Ordering::SeqCst) {
-                let branches = BranchStore::new(
-                    Arc::clone(&self.store),
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                );
+                let branches = BranchStore::new(Arc::clone(&self.store));
                 match self.action {
                     MidStagingAction::DeleteBranch => branches.delete_branch(&DeleteBranchReq {
                         branch_id: self.branch_id.clone(),
@@ -532,7 +491,7 @@ fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging()
             triggered: AtomicBool::new(false),
         });
         let proj = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .projection_store()
             .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
         let req = cow_req("mid-del", "proj/mid-del", multi_batch_entries(&pool));
         let err = proj.create_projection(&req).unwrap_err();
@@ -550,11 +509,7 @@ fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging()
         assert!(!assert_visible_implies_usable(&pool, &pid)?);
         assert_eq!(staged_rows(&pool, &pid)?, 0);
         assert!(matches!(
-            BranchStore::new(
-                pool.raw_store(),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02()
-            )
-            .get_branch(&branch_id),
+            BranchStore::new(pool.raw_store(),).get_branch(&branch_id),
             Err(Error::NotFound)
         ));
     }
@@ -564,8 +519,7 @@ fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging()
     assert!(!assert_visible_implies_usable(&pool, &pid)?);
     assert_eq!(staged_rows(&pool, &pid)?, 0);
     let retry_req = cow_req("mid-del", "proj/mid-del", multi_batch_entries(&pool));
-    pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .create_projection(&retry_req)?;
+    pool.projection_store().create_projection(&retry_req)?;
     assert!(assert_visible_implies_usable(&pool, &pid)?);
 
     // Subcase 2: branch transitions to Merged (non-Active) mid-staging.
@@ -581,7 +535,7 @@ fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging()
         triggered: AtomicBool::new(false),
     });
     let proj = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .projection_store()
         .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
     let merge_req = cow_req("mid-merge", "proj/mid-merge", multi_batch_entries(&pool));
     let err = proj.create_projection(&merge_req).unwrap_err();
@@ -594,12 +548,9 @@ fn branch_removed_or_merged_during_staging_aborts_publish_and_discards_staging()
     assert!(!assert_visible_implies_usable(&pool, &merge_pid)?);
     assert_eq!(staged_rows(&pool, &merge_pid)?, 0);
     assert_eq!(
-        BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02()
-        )
-        .get_branch(&merge_branch_id)?
-        .status,
+        BranchStore::new(pool.raw_store(),)
+            .get_branch(&merge_branch_id)?
+            .status,
         BranchStatus::Merged
     );
     Ok(())
@@ -630,22 +581,13 @@ fn concurrent_branch_delete_during_staged_create_never_publishes_unusable_projec
             );
             if publishes {
                 self.publish_attempts.fetch_add(1, Ordering::SeqCst);
-                let meta = BranchStore::new(
-                    Arc::clone(&self.store),
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                )
-                .get_branch(&self.branch_id)?;
+                let meta = BranchStore::new(Arc::clone(&self.store)).get_branch(&self.branch_id)?;
                 assert_eq!(
                     meta.status,
                     BranchStatus::Active,
                     "branch must still be Active at exact catalog publish commit time"
                 );
-                BranchOverlayView::open(
-                    Arc::clone(&self.store),
-                    &self.branch_id,
-                    None,
-                    contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-                )?;
+                BranchOverlayView::open(Arc::clone(&self.store), &self.branch_id, None)?;
                 self.publish_saw_usable_branch.store(true, Ordering::SeqCst);
             } else if stages {
                 let batch_no = self.staging_batches.fetch_add(1, Ordering::SeqCst) + 1;
@@ -682,7 +624,7 @@ fn concurrent_branch_delete_during_staged_create_never_publishes_unusable_projec
             publish_saw_usable_branch: AtomicBool::new(false),
         });
         let proj = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .projection_store()
             .with_durability(Arc::clone(&hook) as Arc<dyn KvDurabilityPort>);
         let req = cow_req(&pid_str, &branch_str, multi_batch_entries(&pool));
 
@@ -691,11 +633,7 @@ fn concurrent_branch_delete_during_staged_create_never_publishes_unusable_projec
         let del_barrier = Arc::clone(&barrier);
         let del_handle = std::thread::spawn(move || {
             del_barrier.wait();
-            BranchStore::new(
-                del_store,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            )
-            .delete_branch(&DeleteBranchReq {
+            BranchStore::new(del_store).delete_branch(&DeleteBranchReq {
                 branch_id: del_branch_id,
             })
         });
@@ -950,11 +888,7 @@ fn branch_and_projection_share_ordered_durability_routes_and_recovery() -> Resul
         {
             let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
             let store = pool.raw_store();
-            BranchStore::new(
-                Arc::clone(&store),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            )
-            .create_branch(&CreateBranchReq {
+            BranchStore::new(Arc::clone(&store)).create_branch(&CreateBranchReq {
                 branch_id: overlay_id.clone(),
                 parent_branch: None,
                 scope: BranchScope::Namespace("route".into()),
@@ -966,11 +900,10 @@ fn branch_and_projection_share_ordered_durability_routes_and_recovery() -> Resul
             let branches = BranchStore::with_bridge(
                 Arc::clone(&store),
                 Arc::clone(&probe) as Arc<dyn KvDurabilityPort>,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             );
             let overlay = branches.open_view(&overlay_id, None)?;
             let proj = pool
-                .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+                .projection_store()
                 .with_durability(Arc::clone(&probe) as Arc<dyn KvDurabilityPort>);
 
             // Run the CoW catalog first so the standalone overlay and projection batches
@@ -1022,10 +955,7 @@ fn branch_and_projection_share_ordered_durability_routes_and_recovery() -> Resul
         }
 
         let pool = reopen(&img)?;
-        let branches = BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let branches = BranchStore::new(pool.raw_store());
         assert_eq!(branches.get_branch(&catalog_id).is_ok(), outcome.landed());
         assert_eq!(
             branches.open_view(&overlay_id, None)?.get(b"route/key")?,
@@ -1092,7 +1022,6 @@ fn shared_kv_route_preserves_empty_rejected_and_local_only_boundaries() -> Resul
     let branches = BranchStore::with_bridge(
         Arc::clone(&store),
         Arc::clone(&probe) as Arc<dyn KvDurabilityPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let generation = store.generation()?;
     branches.put_main(b"route/main", b"local")?;

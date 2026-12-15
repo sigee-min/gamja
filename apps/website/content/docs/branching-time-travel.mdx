@@ -27,7 +27,7 @@ Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_K
 
 ### 1. Fork, diff, and merge via `gamja branch`
 
-Branch creation requires `BranchFrameV2`. On a fresh Compose cluster, have the operator complete the upgrade procedure before creating a fork. After checking fleet compatibility with `gamja upgrade plan --target-version <agent-version>`, use `gamja upgrade verify --target-version <agent-version>` to activate compatible features. Activation is irreversible. Confirm that `verified` is true and `feature_gate.active_features` includes `BranchFrameV2`.
+Upgrade all Controllers, Agents, gateways, Console instances and clients together. Stop writes and take a backup before the cutover. Check the stored branch catalog offline before starting the new fleet. Only GJBR02 frames with either an explicit absent owner or a qualified owner (issuer, account, subject kind and ID) are readable. GJBR01, bare subject IDs and legacy owner tags are rejected. If incompatible records exist, keep the fleet stopped and resolve them separately using verified historical ownership evidence. No branch records or Console ownership rows are automatically rewritten or deleted. A current login cannot establish historical ownership.
 
 ```sh
 # 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)

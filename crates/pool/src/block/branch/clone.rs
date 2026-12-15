@@ -42,7 +42,7 @@ pub fn clone_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
-    let writer = branch_store.frame_format_source().mounted_writer()?;
+    let writer = branch_store.mounted_writer()?;
     BlockBranchVolume::clone_routed(
         branch_store,
         shard,
@@ -76,8 +76,7 @@ impl BlockBranchVolume {
             .map(|port| {
                 port.reserve_install(&req, branch_store.store().id(), &shard.0.to_be_bytes())
             })
-            .transpose()?
-            .flatten();
+            .transpose()?;
         branch_store.bridge().before_write(0)?;
         let store = branch_store.store();
         let volume_locks = crate::block::volume_locks_for_store(store.id());
@@ -124,7 +123,7 @@ pub fn open_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
-    let writer = branch_store.frame_format_source().mounted_writer()?;
+    let writer = branch_store.mounted_writer()?;
     BlockBranchVolume::open_routed(branch_store, shard, volume, branch_id, as_of, slab, writer)
 }
 
@@ -181,7 +180,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         clone_volume_cow_branch(
-            BranchStore::new(Arc::clone(&self.store), self.frame_format.clone()),
+            BranchStore::new(Arc::clone(&self.store)).with_writer(self.writer.clone()),
             self.shard,
             source_volume,
             branch_id,
@@ -198,7 +197,7 @@ impl NativeBlockShard {
         as_of: Option<AsOfPoint>,
     ) -> Result<BlockBranchVolume> {
         open_volume_cow_branch(
-            BranchStore::new(Arc::clone(&self.store), self.frame_format.clone()),
+            BranchStore::new(Arc::clone(&self.store)).with_writer(self.writer.clone()),
             self.shard,
             volume,
             branch_id,

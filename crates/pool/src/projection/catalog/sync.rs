@@ -186,12 +186,8 @@ impl ProjectionStore {
         let ProjectionMode::CowBranchOverlay { branch_id } = &spec.mode else {
             return overlay::verify_readable(&self.store, &spec.mode);
         };
-        let branches = BranchStore::with_clock(
-            Arc::clone(&self.store),
-            Arc::clone(&self.clock_ms),
-            self.frame_format.clone(),
-        )
-        .with_durability(Arc::clone(&self.durability));
+        let branches = BranchStore::with_clock(Arc::clone(&self.store), Arc::clone(&self.clock_ms))
+            .with_durability(Arc::clone(&self.durability));
         match branches.get_branch(branch_id) {
             Ok(existing) if existing.status != BranchStatus::Active => {
                 return Err(Error::Conflict(

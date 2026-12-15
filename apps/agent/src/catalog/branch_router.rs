@@ -9,9 +9,8 @@ use contracts::{
     ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchPort, BranchRef, BranchScope, BranchSelector,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
-        TableMergePort,
+        AsOfPoint, BranchId, BranchPort, BranchRef, BranchScope, BranchSelector, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport, TableMergePort,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
     table::{
@@ -266,7 +265,7 @@ impl MicroStoreBranchRouter {
                 return Err(Error::conflict("stack member replaced"));
             }
             port.verify_origin_slot(&row)?;
-            Some(stamp)
+            stamp
         } else {
             port.reserve_install(
                 req,
@@ -274,11 +273,9 @@ impl MicroStoreBranchRouter {
                 stack.unwrap_or_default().as_bytes(),
             )?
         };
-        let created = install(&store, hold.as_ref())?;
-        if let Some(hold) = hold {
-            hold.successor(BranchPhase::Live)?
-                .publish(port, Some(&hold))?;
-        }
+        let created = install(&store, Some(&hold))?;
+        hold.successor(BranchPhase::Live)?
+            .publish(port, Some(&hold))?;
         self.branch_shards
             .insert(created.branch_id.as_str().to_owned(), owner.shard_id);
         Ok(created)
@@ -581,10 +578,6 @@ impl MicroStoreBranchRouter {
         }
         self.branch_shards.remove(req.branch_id.as_str());
         Ok(())
-    }
-
-    pub fn branch_frame_format(&self) -> BranchFrameFormat {
-        self.router.branch_frame_format().current()
     }
 }
 

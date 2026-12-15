@@ -58,12 +58,7 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
     });
     let generation = primary.generation()?;
     let floor = keys::history_floor(&primary.snapshot()?, keys::TABLE_FLOOR)?;
-    let engine = TableEngine::with_bridge(
-        primary.clone(),
-        port.clone(),
-        cluster.slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::with_bridge(primary.clone(), port.clone(), cluster.slab.clone());
     assert_eq!(primary.generation()?, generation);
     for store in [primary, follower] {
         let snap = store.snapshot()?;
@@ -107,12 +102,7 @@ fn exercise_retry(cluster: &K4TableCluster, shard: usize, key: &[u8]) -> Result<
         ]
     );
     let ready = primary.generation()?;
-    let reopened = TableEngine::with_bridge(
-        primary.clone(),
-        port.clone(),
-        cluster.slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let reopened = TableEngine::with_bridge(primary.clone(), port.clone(), cluster.slab.clone());
     assert!(reopened.branch_history_backfill_error().is_none());
     assert!(
         reopened

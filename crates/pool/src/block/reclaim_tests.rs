@@ -121,10 +121,7 @@ fn tiered_stripes(pool: &Pool, slab: &Arc<RefCountingSlab>) -> Result<Vec<Native
     let mut owners = Vec::new();
     for stripe in 0..STRIPES {
         let owner = pool
-            .block_owner(
-                ShardId(stripe),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            )
+            .block_owner(ShardId(stripe))
             .with_slab_port(Arc::clone(slab) as Arc<dyn SlabPort>)
             .with_cold_storage(ColdConfig::new(FRAME, 0)?)?;
         let vol = volume(stripe);
@@ -193,10 +190,7 @@ fn unbranched_delete_releases_every_cold_extent_despite_unrelated_dataset_branch
     assert_eq!(slab.live(), i64::from(STRIPES) * FRAMES_PER_VOLUME as i64);
 
     // Unrelated S3 bucket and table branches pin store generations on the very same shard.
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     for (name, scope) in [
         ("bucket-feat", BranchScope::Bucket("photos".into())),
         ("table-feat", BranchScope::Table("orders".into())),
@@ -330,12 +324,9 @@ fn interrupted_cold_frame_reclamation_replays_durable_release_intent_after_resta
         attachment: ATTACHMENT,
     };
     let open_owner = || -> Result<NativeBlockShard> {
-        pool.block_owner(
-            shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
-        .with_slab_port(Arc::clone(&slab) as Arc<dyn SlabPort>)
-        .with_cold_storage(ColdConfig::new(FRAME, 0)?)
+        pool.block_owner(shard)
+            .with_slab_port(Arc::clone(&slab) as Arc<dyn SlabPort>)
+            .with_cold_storage(ColdConfig::new(FRAME, 0)?)
     };
     let owner = open_owner()?;
     owner.create_volume(vol, EPOCH, (FRAME * FRAMES_PER_VOLUME) as u64)?;

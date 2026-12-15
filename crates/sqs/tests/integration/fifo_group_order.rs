@@ -116,11 +116,7 @@ impl Harness {
             .unwrap(),
         );
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let engine = Arc::new(TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let engine = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
         Self {
             _dir: dir,
             store,

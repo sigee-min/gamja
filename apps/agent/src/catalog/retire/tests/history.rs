@@ -36,7 +36,6 @@ impl RetireFixture {
             }],
             32 << 20,
             Some(Arc::clone(&slab)),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards = router.shards();
         assert_eq!(shards.len(), 4);

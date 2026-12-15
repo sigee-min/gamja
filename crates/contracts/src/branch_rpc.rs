@@ -6,8 +6,8 @@ use crate::{
         BlockVolumeRestoreResp, VolumeId,
     },
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::{
         CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult, StackRef,
@@ -23,40 +23,20 @@ pub const PATH_BRANCH_CALL: &str = "/v1/branch/call";
 /// Canonical `:7000` multiplexed RPC path for multi-resource stack branch operations.
 pub const PATH_BRANCH_STACK: &str = "/v1/branch/stack";
 
-pub use crate::branch::UnresolvedOwners;
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OwnerCoverage {
-    pub epoch: u64,
-    pub revision: u64,
-    pub groups: Vec<crate::table::decision::DecisionAuthority>,
-}
-
 /// Typed binary-framed request routed to `/v1/branch/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchRpcReq {
-    ListBranches {
-        scope: Option<BranchScope>,
-    },
+    ListBranches { scope: Option<BranchScope> },
     GetBranch(BranchId),
     ResolveAsOf(AsOfPoint),
     CreateBranch(CreateBranchReq),
     DiffBranches(DiffBranchReq),
     MergeBranch(MergeBranchReq),
     DeleteBranch(DeleteBranchReq),
-    AdoptLegacyOwner {
-        branch_id: BranchId,
-        owner: BranchOwner,
-    },
-    GetFrameFormat,
     ListBlockVolumes,
     GetBlockVolume(VolumeId),
     CreateBlockSnapshot(BlockBranchCloneReq),
     RestoreBlockSnapshot(BlockVolumeRestoreReq),
-    OwnerInventory,
-    InspectOrphan(crate::branch::LegacyObservation),
-    FinalizeOrphan(Box<crate::branch::OrphanHold>),
-    ConfirmRetirement(Box<crate::branch::OrphanHold>),
 }
 
 /// Typed binary-framed reply returned by `/v1/branch/call`.
@@ -69,18 +49,10 @@ pub enum BranchRpcResp {
     Diff(DiffPage),
     Merge(MergeReport),
     Unit,
-    FrameFormat(BranchFrameFormat),
     BlockVolumes(Vec<BlockVolumeInfo>),
     BlockVolume(Option<BlockVolumeInfo>),
     BlockSnapshot(BlockBranchCloneResp),
     BlockRestore(BlockVolumeRestoreResp),
-    InventoryPart {
-        coverage: OwnerCoverage,
-        local: crate::table::decision::DecisionAuthority,
-        unresolved: UnresolvedOwners,
-    },
-    Inventory(UnresolvedOwners),
-    Orphan(Option<Box<crate::branch::OrphanHold>>),
 }
 
 pub fn encode_branch_rpc_req(req: &BranchRpcReq) -> Result<Vec<u8>> {
@@ -171,27 +143,11 @@ mod tests {
         let resp = BranchRpcResp::ResolvedGen(42);
         assert_codec_contract(&req, encode_branch_rpc_req, decode_branch_rpc_req);
         assert_codec_contract(&resp, encode_branch_rpc_resp, decode_branch_rpc_resp);
-
-        let adopt_req = BranchRpcReq::AdoptLegacyOwner {
-            branch_id: BranchId::parse("feat-1").unwrap(),
-            owner: BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
-        };
-        assert_codec_contract(&adopt_req, encode_branch_rpc_req, decode_branch_rpc_req);
-        assert_codec_contract(
-            &BranchRpcReq::GetFrameFormat,
-            encode_branch_rpc_req,
-            decode_branch_rpc_req,
-        );
-        assert_codec_contract(
-            &BranchRpcResp::FrameFormat(BranchFrameFormat::Gjbr02),
-            encode_branch_rpc_resp,
-            decode_branch_rpc_resp,
-        );
     }
 
     #[test]
     fn branch_rpc_resp_owner_roundtrip_and_invalid_owner_rejected() {
-        use crate::branch::BranchStatus;
+        use crate::branch::{BranchOwner, BranchStatus};
 
         for owner in [
             None,
@@ -237,7 +193,14 @@ mod tests {
             decode_branch_rpc_resp(&empty_bytes).unwrap(),
             BranchRpcResp::Branches(Vec::new())
         );
-        for bad_owner in ["", "bad space", "anonymous", "ctl\0byte"] {
+        for bad_owner in [
+            "alice",
+            "legacy alice",
+            "",
+            "bad space",
+            "anonymous",
+            "ctl\0byte",
+        ] {
             let raw = RawBranchRpcResp::Branch(Some(RawBranchRef {
                 branch_id: "feat-bad",
                 parent_branch: None,

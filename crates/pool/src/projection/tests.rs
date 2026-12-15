@@ -151,7 +151,7 @@ impl BlobPort for SpyBlob {
 fn zero_copy_mount_is_o1_with_virtual_posix_tree() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("mount.img"), 128 << 20, Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let (pa, pb) = (
         pattern_bytes(1024 * 1024, 11),
         pattern_bytes(1024 * 1024, 22),
@@ -241,12 +241,7 @@ fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
         calls: Arc::clone(&calls),
     });
     let alloc: Arc<dyn OperationAllocator + Send + Sync> = pool.blob();
-    let proj = ProjectionStore::with_blob_port(
-        pool.raw_store(),
-        spy,
-        alloc,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let proj = ProjectionStore::with_blob_port(pool.raw_store(), spy, alloc);
 
     let pid = ProjectionId::parse("oci-model-weights")?;
     proj.create_projection(&mount_spec(
@@ -304,10 +299,7 @@ fn log_chunks_random_range_seek_reads_only_intersecting_chunks() -> Result<()> {
 fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("cow.img"), 128 << 20, Limits::default())?;
-    let (proj, objects) = (
-        pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02()),
-        pool.user_objects(),
-    );
+    let (proj, objects) = (pool.projection_store(), pool.user_objects());
     let src_bytes = pattern_bytes(16 * 1024, 777);
     let src_obj = objects
         .put_object(
@@ -471,12 +463,9 @@ fn cow_branch_overlay_isolates_mutations_and_readonly_fails_closed() -> Result<(
     objects.get_range(&src_obj, 0, src_obj.size, &mut out)?;
     assert_eq!(out, src_bytes);
     assert!(
-        BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02()
-        )
-        .get_branch(&branch_id)?
-        .overlay_key_count
+        BranchStore::new(pool.raw_store(),)
+            .get_branch(&branch_id)?
+            .overlay_key_count
             > 0
     );
     Ok(())
@@ -510,7 +499,7 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
         };
         let span = ProjectedChunkSpan::from_receipt(0, file_bytes.len() as u64, &receipt);
         let proj = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+            .projection_store()
             .with_clock(Arc::new(move || clock_c.load(Ordering::Relaxed)));
         proj.create_projection(&mount_spec(
             "durable-proj",
@@ -563,7 +552,7 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
     }
 
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let pref = proj.get_projection(&pid)?;
     assert_eq!(
         (pref.created_at_ms, pref.copied_bytes),
@@ -587,11 +576,7 @@ fn rbac_reopen_durability_and_online_gc_root_protection() -> Result<()> {
         projection_id: pid.clone(),
     })?;
     assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
-    BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .delete_branch(&contracts::DeleteBranchReq { branch_id })?;
+    BranchStore::new(pool.raw_store()).delete_branch(&contracts::DeleteBranchReq { branch_id })?;
     let reclaimed = OnlineGcEngine::for_pool(&pool, OnlineGcConfig::default())?
         .run_once(OnlineGcRequest::default())?;
     assert!(reclaimed.ran && reclaimed.reclaimed_bytes >= volume::SEGMENT_BYTES);
@@ -606,7 +591,7 @@ fn readdir_page_readonly_empty_exact_mid_cursor_and_multipage() -> Result<()> {
         128 << 20,
         Limits::default(),
     )?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let payload = pattern_bytes(1024, 31337);
     let span = prepare_span(&pool, DatasetId(1), 5001, 0, &payload)?;
 
@@ -713,7 +698,7 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
         128 << 20,
         Limits::default(),
     )?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let payload = pattern_bytes(1024, 424242);
     let span = prepare_span(&pool, DatasetId(1), 6001, 0, &payload)?;
 
@@ -878,7 +863,7 @@ fn projected_posix_outcomes_reach_files_port_as_typed_errors() -> Result<()> {
 
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("posix.img"), 128 << 20, Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let src_span = prepare_span(&pool, DatasetId(11), 0x51, 0, b"payload")?;
     let id = ProjectionId::parse("posix-view")?;
     proj.create_projection(&mount_spec(
@@ -957,11 +942,8 @@ fn cow_mount_on_inactive_branch_fails_closed_before_staging() -> Result<()> {
         128 << 20,
         Limits::default(),
     )?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let proj = pool.projection_store();
+    let branches = BranchStore::new(pool.raw_store());
     let branch_id = BranchId::parse("exp/merged-branch")?;
     branches.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -1017,7 +999,7 @@ fn projection_catalog_create_and_delete_commit_via_wal_zero_cow_gen_bump_and_rec
         pool.raw_store().flush_delta_overlay()?;
         gen_before_create = pool.raw_store().generation()?;
 
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let proj = pool.projection_store();
         let created = proj.create_projection(&mount_spec(
             "wal-proj",
             "/wal-proj",
@@ -1035,7 +1017,7 @@ fn projection_catalog_create_and_delete_commit_via_wal_zero_cow_gen_bump_and_rec
     {
         let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
         assert_eq!(pool.raw_store().generation()?, gen_before_create);
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let proj = pool.projection_store();
         assert_eq!(proj.get_projection(&pid)?.file_count, 1);
         let dir_node = proj.lookup(&pid, 1, "docs", "alice", &[])?;
         let file_node = proj.lookup(&pid, dir_node.inode, "readme.txt", "alice", &[])?;
@@ -1061,9 +1043,7 @@ fn projection_catalog_create_and_delete_commit_via_wal_zero_cow_gen_bump_and_rec
     let reopened = Pool::open(std::slice::from_ref(&img), Limits::default())?;
     assert_eq!(reopened.raw_store().generation()?, gen_before_delete);
     assert!(matches!(
-        reopened
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .get_projection(&pid),
+        reopened.projection_store().get_projection(&pid),
         Err(Error::NotFound)
     ));
     Ok(())
@@ -1168,7 +1148,7 @@ fn projection_tree_builder_deep_tree_is_linear_and_materializes_exact_paths() ->
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("deep-proj.img");
     let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let created = proj.create_projection(&req)?;
     assert_eq!(created.dir_count, (DEPTH + 1) as u64);
     assert_eq!(created.file_count, 2);
@@ -1214,7 +1194,7 @@ fn projection_late_encode_failure_cleans_staged_rows_and_retry_is_clean() -> Res
         delete_batches: AtomicUsize::new(0),
     });
     let proj = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
+        .projection_store()
         .with_durability(Arc::clone(&durability) as Arc<dyn KvDurabilityPort>);
 
     // Exceed max_write_operations so at least one staged inode batch flushes to KV before
@@ -1339,11 +1319,8 @@ fn mounted_path_components_match_lookup_byte_limit() -> Result<()> {
 
     {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
-        let branches = BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let proj = pool.projection_store();
+        let branches = BranchStore::new(pool.raw_store());
         let mode = ProjectionMode::CowBranchOverlay {
             branch_id: branch_id.clone(),
         };
@@ -1393,14 +1370,10 @@ fn mounted_path_components_match_lookup_byte_limit() -> Result<()> {
     // Reopen after rejection: no catalog/route or tree state survived. A corrected
     // same-id mount succeeds, including exactly 255 UTF-8 bytes in every component.
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     assert!(proj.list_projections()?.is_empty());
     assert!(matches!(
-        BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02()
-        )
-        .get_branch(&branch_id),
+        BranchStore::new(pool.raw_store(),).get_branch(&branch_id),
         Err(Error::NotFound)
     ));
     assert!(
@@ -1465,7 +1438,7 @@ fn mounted_path_legacy_invalid_names_fail_closed_but_can_be_unmounted() -> Resul
     let invalid = "é".repeat(128);
     {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let proj = pool.projection_store();
         proj.create_projection(&mount_spec(
             pid.as_str(),
             "/legacy-component",
@@ -1501,7 +1474,7 @@ fn mounted_path_legacy_invalid_names_fail_closed_but_can_be_unmounted() -> Resul
     }
 
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     // Fail closed when listing an invalid persisted dentry, not by silently hiding it.
     assert!(matches!(
         proj.readdir(&pid, 1, "alice", &[]),
@@ -1544,7 +1517,7 @@ fn mounted_path_legacy_invalid_export_fails_closed_but_can_be_unmounted() -> Res
         Limits::default(),
     )?;
     let pid = ProjectionId::parse("legacy-export")?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let mut record = proj.create_projection(&mount_spec(
         pid.as_str(),
         "/legacy-export",
@@ -1601,10 +1574,7 @@ fn remount_onto_retained_branch_isolates_overlay_state_and_preserves_unrelated_b
 
     {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
-        let branches = BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let branches = BranchStore::new(pool.raw_store());
         branches.create_branch(&CreateBranchReq {
             branch_id: branch_id.clone(),
             parent_branch: None,
@@ -1614,17 +1584,12 @@ fn remount_onto_retained_branch_isolates_overlay_state_and_preserves_unrelated_b
         })?;
 
         // Write unrelated KV data directly into the retained branch overlay.
-        let view = BranchOverlayView::open(
-            pool.raw_store(),
-            &branch_id,
-            None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?;
+        let view = BranchOverlayView::open(pool.raw_store(), &branch_id, None)?;
         view.write_batch(&[(unrelated_key.as_slice(), Some(unrelated_val.as_slice()))])?;
 
         // Mount a sibling projection on the same branch and mutate it.
         let sibling_span = prepare_span(&pool, DatasetId(91), 0x100, 0, b"sibling-base")?;
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let proj = pool.projection_store();
         proj.create_projection(&mount_spec(
             sibling_pid.as_str(),
             "/sibling",
@@ -1729,7 +1694,7 @@ fn remount_onto_retained_branch_isolates_overlay_state_and_preserves_unrelated_b
 
     // Reopen from disk and confirm the remounted incarnation and unrelated branch data survive restart.
     let reopened = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = reopened.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = reopened.projection_store();
     let names: Vec<String> = proj
         .readdir(&pid, 1, "alice", &[])?
         .into_iter()
@@ -1742,12 +1707,7 @@ fn remount_onto_retained_branch_isolates_overlay_state_and_preserves_unrelated_b
     proj.read_range(&pid, mount2.inode, 0, 64, actor, &mut m2_buf)?;
     assert_eq!(m2_buf, b"mount2-data");
 
-    let view = BranchOverlayView::open(
-        reopened.raw_store(),
-        &branch_id,
-        None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?;
+    let view = BranchOverlayView::open(reopened.raw_store(), &branch_id, None)?;
     assert_eq!(view.get(unrelated_key)?, Some(unrelated_val.to_vec()));
     let sib_file = proj.lookup(&sibling_pid, 1, "keep.txt", "alice", &[])?;
     let mut sib_buf = Vec::new();
@@ -1774,10 +1734,7 @@ fn remount_onto_child_branch_isolates_ancestor_overlay_state() -> Result<()> {
     let parent_kv_key = b"app/parent/state";
     let parent_kv_val = b"inherited-value";
 
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     branches.create_branch(&CreateBranchReq {
         branch_id: parent_branch.clone(),
         parent_branch: None,
@@ -1785,15 +1742,10 @@ fn remount_onto_child_branch_isolates_ancestor_overlay_state() -> Result<()> {
         as_of: None,
         owner: None,
     })?;
-    BranchOverlayView::open(
-        pool.raw_store(),
-        &parent_branch,
-        None,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?
-    .write_batch(&[(parent_kv_key.as_slice(), Some(parent_kv_val.as_slice()))])?;
+    BranchOverlayView::open(pool.raw_store(), &parent_branch, None)?
+        .write_batch(&[(parent_kv_key.as_slice(), Some(parent_kv_val.as_slice()))])?;
 
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let old_a = prepare_span(&pool, DatasetId(92), 0x301, 0, b"old-a")?;
     let old_b = prepare_span(&pool, DatasetId(92), 0x302, 0, b"old-b")?;
     proj.create_projection(&mount_spec(
@@ -1857,13 +1809,7 @@ fn remount_onto_child_branch_isolates_ancestor_overlay_state() -> Result<()> {
 
     // Unrelated parent branch data remains visible through the child branch.
     assert_eq!(
-        BranchOverlayView::open(
-            pool.raw_store(),
-            &child_branch,
-            None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02()
-        )?
-        .get(parent_kv_key)?,
+        BranchOverlayView::open(pool.raw_store(), &child_branch, None,)?.get(parent_kv_key)?,
         Some(parent_kv_val.to_vec())
     );
     Ok(())
@@ -1938,7 +1884,7 @@ fn online_gc_refuses_pre_incarnation_projection_roots_without_reclaiming_data() 
         panic!("expected blob reference")
     };
     let span = ProjectedChunkSpan::from_receipt(0, file_bytes.len() as u64, &receipt);
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     proj.create_projection(&mount_spec(
         pid.as_str(),
         "/legacy-roots",

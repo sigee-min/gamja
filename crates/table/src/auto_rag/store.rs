@@ -429,11 +429,7 @@ mod tests {
             store.block_container(),
             None,
         )?);
-        let engine = TableEngine::new(
-            store.clone(),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(store.clone(), slab.clone());
         Ok((slab, engine))
     }
 
@@ -720,11 +716,7 @@ mod tests {
             bytes: AtomicUsize::new(0),
             failed_read: parking_lot::Mutex::new(None),
         });
-        let engine = TableEngine::new(
-            store.clone(),
-            counted.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(store.clone(), counted.clone());
         let worker = AutoRagWorker::zero_egress(engine.clone());
         install_dlq_policy(&worker)?;
 
@@ -800,11 +792,7 @@ mod tests {
             bytes: AtomicUsize::new(0),
             failed_read: parking_lot::Mutex::new(None),
         });
-        let worker = AutoRagWorker::zero_egress(TableEngine::new(
-            store.clone(),
-            counted.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let worker = AutoRagWorker::zero_egress(TableEngine::new(store.clone(), counted.clone()));
         install_dlq_policy(&worker)?;
         let mut inline = dlq_record_at_size(512, 10)?;
         let mut spilled = dlq_record_at_size(256 * 1024 + 1, 10)?;

@@ -45,10 +45,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         }
     }
     let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
-    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
-        owner.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
     let catalog = Catalog::open(owner.clone(), Arc::clone(&router), &cfg, None, uploads)?;
@@ -95,10 +92,7 @@ fn shield_state_worm_e2e_pins_gc_and_branch_blocks_early_delete_and_restores_byt
         }
     }
 
-    let branches = BranchStore::new(
-        owner.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(owner.raw_store());
     let branch_id = BranchId::parse("exp/protected")?;
     branches.create_branch(&CreateBranchReq {
         branch_id: branch_id.clone(),
@@ -313,10 +307,7 @@ fn worm_seal_fails_closed_on_catalog_error_allows_retry_and_preserves_valid_empt
         }
     }
     let uploads: Arc<dyn UploadActivity> = Arc::new(NoUploads);
-    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
-        owner.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
     let catalog = Catalog::open(owner.clone(), Arc::clone(&router), &cfg, None, uploads)?;
@@ -471,10 +462,9 @@ fn two_agent_worm_seal_retry_succeeds_after_second_agent_catalog_recovery_and_re
             volume::Limits::default(),
         )?);
         let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
-            Arc::clone(&owner),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
+            &owner,
+        ))?);
         let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
         cfg.datasets.buckets_enabled = true;
         let catalog = Catalog::open(

@@ -605,12 +605,10 @@ fn status_for(rep: ReplicaId, node: &str, order: u64, maint: Vec<MaintenanceKind
 }
 
 #[test]
-fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
-    use crate::svc::ops::{build_upgrade_plan, verify_and_activate_upgrade};
-    use contracts::controller::BRANCH_FRAME_V2;
+fn stale_lease_cannot_authorize_upgrade() -> Result<()> {
+    use crate::svc::ops::verify_and_activate_upgrade;
 
     let (_dir, engine, peer) = upgrade_fixture()?;
-    let store = engine.store();
     let mut agent = mk_agent(mk_rep(10), "agent-10");
     let mut status = status_for(agent.replica_id, &agent.node_id, 1, vec![]);
     status.version = "0.1.1".into();
@@ -632,10 +630,8 @@ fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
         Some(status),
         false,
     );
-    let before = store.raft_meta().revision;
     let verify = || verify_and_activate_upgrade(&engine, &peer, "0.1.0").unwrap();
     assert!(verify().verified);
-    let activation = store.raft_meta().revision;
 
     // Stop between the Raft commit and the matching lease refresh.
     agent.last_status.as_mut().unwrap().version.clear();
@@ -643,29 +639,6 @@ fn stale_compatible_lease_cannot_authorize_branch_frames() -> Result<()> {
     let blocked = verify();
     assert!(!blocked.verified);
     assert_eq!(blocked.nodes_remaining, 1);
-    let inactive = |gate: &contracts::ops::ClusterFeatureGate| {
-        assert!(!gate.active_features.iter().any(|f| f == BRANCH_FRAME_V2));
-    };
-    inactive(&blocked.feature_gate);
-    inactive(&build_upgrade_plan(&engine, "0.1.0")?.feature_gate);
-    let watch = |since, cap| {
-        store.watch_topology_delta(since, cap, |agents| engine.ephemeral().merge_agents(agents))
-    };
-    let (_, _, _, full, gate) = watch(0, None);
-    assert_eq!(
-        full.unwrap().agents[0]
-            .last_status
-            .as_ref()
-            .unwrap()
-            .version,
-        "0.1.1"
-    );
-    inactive(&gate.unwrap());
-    // Even a bounded watch ending at activation must respect the latest evidence.
-    let (rev, _, _, full, gate) = watch(before, Some(1));
-    assert_eq!(rev, activation);
-    assert!(full.is_none());
-    inactive(&gate.unwrap());
     Ok(())
 }
 
@@ -821,13 +794,13 @@ fn upgrade_apply_rechecks_staged_heartbeat_before_audit_and_event() -> Result<()
         })
         .unwrap()
         .into_result()?;
-    // Both activations are audited. The subsequent downgrade also quarantines agent a.
+    // Both activations are audited.
     let after = store.raft_meta();
     assert_eq!(after.audit_head_seq, before.audit_head_seq + 2);
-    assert_eq!(after.outbox_head_seq, before.outbox_head_seq + 3);
+    assert_eq!(after.outbox_head_seq, before.outbox_head_seq + 2);
     let events = store.list_outbox_events(before.outbox_head_seq, 3)?;
-    let [first, second, quarantine] = events.as_slice() else {
-        panic!("expected two activations followed by a quarantine");
+    let [first, second] = events.as_slice() else {
+        panic!("expected two activations");
     };
     for activation in [first, second] {
         assert_eq!(
@@ -835,18 +808,6 @@ fn upgrade_apply_rechecks_staged_heartbeat_before_audit_and_event() -> Result<()
             "io.gamja.upgrade.feature_gate_activated"
         );
     }
-    assert_eq!(quarantine.event.event_type, "io.gamja.node.quarantined");
-    assert_eq!(quarantine.event.subject, "a");
-    assert_eq!(quarantine.event.data["from"], NodeState::Active.as_str());
-    assert_eq!(quarantine.event.data["to"], NodeState::Fenced.as_str());
     assert_eq!(store.feature_gate().min_node_version, "0.2.0");
-    assert!(
-        !store
-            .upgrade_snapshot()
-            .1
-            .active_features
-            .iter()
-            .any(|f| f == contracts::controller::BRANCH_FRAME_V2)
-    );
     Ok(())
 }

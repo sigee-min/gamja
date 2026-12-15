@@ -1011,7 +1011,9 @@ fn sql_commit_before_stack_checkpoint_survives_promotion() -> Result<()> {
         .enable_all()
         .build()?;
     let mut pair = K4ReplicatedAgentPair::start("stack-sql", 93)?;
-    let clock = FakeClock::new(model::time::now_ms());
+    // The live pair also runs a wall-clock reconciler. Give the test its own
+    // epoch (2100-01-01) so only explicit clock advances expire saga leases.
+    let clock = FakeClock::new(4_102_444_800_000);
     let open = |node: &crate::AgentNode| {
         sql_stack(
             node.microstore_router(),

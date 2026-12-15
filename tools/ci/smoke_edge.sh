@@ -721,12 +721,6 @@ assert_website_guides() {
   # while retaining Function, SQS and IdP until the live pipeline has completed.
   compose stop gamja-gw-webdav gamja-gw-rdb gamja-gw-kvstore
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
-  # Activate the branch format before provisioning the guide data.
-  local agent_version
-  agent_version="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "${ROOT}/apps/agent/Cargo.toml")"
-  guide_operator upgrade verify --target-version "${agent_version}" >"${WORK}/guide-upgrade.json"
-  jq -e '.verified and (.feature_gate.active_features | index("BranchFrameV2") != null)' \
-    "${WORK}/guide-upgrade.json" >/dev/null || fail "branch activation failed: $(cat "${WORK}/guide-upgrade.json")"
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
     '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'

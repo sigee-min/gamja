@@ -6,7 +6,6 @@
 
 mod apply;
 mod commands;
-pub(crate) mod feature_gate;
 mod hook_progress;
 pub mod publication;
 pub use hook_progress::{HookRegistration, HookTarget, PinnedEvent};
@@ -49,6 +48,7 @@ use crate::{
 use ::replication::CatchupLog;
 use arc_swap::ArcSwap;
 use contracts::{
+    agent::NodeState,
     controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
     events::{HookDlqEntry, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
@@ -71,6 +71,48 @@ use std::{
 };
 use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 use volume::{Limits, Store, device::Group};
+
+pub(crate) fn agent_version(agent: &AgentRecord) -> &str {
+    agent.last_status.as_ref().map_or("", |s| &s.version)
+}
+
+// Version's total ordering also compares build metadata, which is not precedence.
+pub(crate) fn meets(version: Option<&semver::Version>, floor: &semver::Version) -> bool {
+    version.is_some_and(|v| !v.cmp_precedence(floor).is_lt())
+}
+
+pub(crate) fn operator_restricted(state: NodeState) -> bool {
+    matches!(
+        state,
+        NodeState::Maintenance | NodeState::Cordoned | NodeState::Draining
+    )
+}
+
+pub(crate) fn pending_fence(agent: &AgentRecord) -> bool {
+    operator_restricted(agent.node_state)
+        && agent
+            .last_status
+            .as_ref()
+            .is_some_and(|status| status.node_state == NodeState::Fenced)
+}
+
+pub(crate) fn healthy(agent: &AgentRecord) -> bool {
+    matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) && !pending_fence(agent)
+}
+
+pub(crate) fn group_health(
+    group: &ReplicaGroupRecord,
+    healthy: &std::collections::HashSet<ReplicaId>,
+) -> (usize, usize) {
+    (
+        group
+            .members
+            .iter()
+            .filter(|id| healthy.contains(id))
+            .count(),
+        contracts::replication::quorum_size(group.members.len()),
+    )
+}
 
 /// KV database namespace for `gamja-controller` state.
 pub const NAMESPACE: &[u8] = b"gamja-controller";

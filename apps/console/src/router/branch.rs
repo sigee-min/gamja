@@ -26,23 +26,6 @@ impl AdminRouterState {
         match (is_get, is_post, path) {
             (true, false, "/console/api/admin/branches") => {
                 let params = parse_query(query)?;
-                if params.get("unresolved").is_some_and(|v| v == "true") {
-                    let inventory = branches.unresolved_owners()?;
-                    let mut legacy = Vec::new();
-                    let mut cursor = None;
-                    loop {
-                        let page = self.catalogs.owners.legacy_branch_page(cursor)?;
-                        legacy.extend(page.rows.into_iter().map(|row| row.ok().map(|(id, _)| id)));
-                        cursor = page.next;
-                        if cursor.is_none() {
-                            break;
-                        }
-                    }
-                    return Ok(serde_json::json!({
-                        "count": legacy.len() + inventory.frames.len() + inventory.stacks.len(),
-                        "legacy": legacy, "frames":inventory.frames, "stacks":inventory.stacks
-                    }));
-                }
                 let scope = parse_scope_query(&params)?;
                 let list = branches.list_branches(scope.as_ref())?;
                 Ok(serde_json::json!({ "branches": list }))
@@ -79,7 +62,6 @@ impl AdminRouterState {
             }
             (false, true, "/console/api/admin/branches/delete") => {
                 let req: DeleteBranchReq = parse_json(body_bytes)?;
-                self.catalogs.owners.record_branch_delete(&req.branch_id)?;
                 branches.delete_branch(&req)?;
                 Ok(serde_json::json!({
                     "deleted": true,

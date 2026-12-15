@@ -264,11 +264,7 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
     let store = open_store(&dir.path().join("cdc-zero.img"));
     let shard_tx = open_cluster_block_transport(dir.path(), "slabs")?;
     let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>);
 
     // 1. User table with TTL (no GSI, stream disabled) across every write path.
     let user_tid = TableId(1601);
@@ -411,12 +407,8 @@ fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
     let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
     let clock_ms = Arc::new(AtomicU64::new(1_700_000_000_000));
     let clock_ref = Arc::clone(&clock_ms);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
 
     let tid = TableId(1603);
     let mut schema = simple_schema(tid, "orders-gsi-stream", "pk", true);
@@ -596,12 +588,7 @@ fn ordered_page(mixed: bool) -> Result<()> {
     let spy = RefCountSpySlab::wrap(c.slab.clone());
     let primary = c.primary_stores[1].clone();
     let bridge = ReplicatedTableKvBridge::primary(primary.clone(), c.follower_stores[1].clone());
-    let dst = TableEngine::with_bridge(
-        primary,
-        Arc::new(FailThird(bridge, 0.into())),
-        spy.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let dst = TableEngine::with_bridge(primary, Arc::new(FailThird(bridge, 0.into())), spy.clone());
     let import = |op| dst.import_range_snapshot_for_op(&page, op);
     assert!(matches!(import(7), Err(Error::Io(_))));
     let batch = crate::engine::split_reconcile::purge_page_rows(dst.store().limits());
@@ -662,11 +649,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     let dst_spy = RefCountSpySlab::wrap(dst_fabric);
 
     let engine = |name: &str, slab: Arc<dyn SlabPort>| {
-        TableEngine::new(
-            open_store(&dir.path().join(name)),
-            slab,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
+        TableEngine::new(open_store(&dir.path().join(name)), slab)
     };
     let src = engine("split-sec-src.img", src_spy.clone());
     let dst = engine("split-sec-dst.img", dst_spy.clone());
@@ -775,7 +758,6 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         open_store(&dir.path().join("split-fail-dst.img")),
         fail_bridge.clone(),
         Arc::clone(&dst2_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     // Create table + fence first, then inject commit failure for the row import tx!
     dst2.create_table(src.get_table_schema(tid)?.as_ref())?;
@@ -847,12 +829,8 @@ fn wave16b_nonmonotonic_cdc_clock_regression_reclaims_expired_tail_behind_live_h
     let base_ms = 1_700_000_000_000u64;
     let clock_ms = Arc::new(AtomicU64::new(base_ms + 60_000));
     let clock_ref = Arc::clone(&clock_ms);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
 
     let tid = TableId(1605);
     let mut schema = simple_schema(tid, "orders-nonmono-clock", "pk", true);
@@ -948,12 +926,8 @@ fn wave16b_reclaim_cursor_advances_across_large_live_prefix_with_bounded_scan() 
     let base_ms = 1_700_000_000_000u64;
     let clock_ms = Arc::new(AtomicU64::new(base_ms + 60_000));
     let clock_ref = Arc::clone(&clock_ms);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
 
     let tid = TableId(1606);
     let mut schema = simple_schema(tid, "orders-cursor-advance", "pk", true);
@@ -1018,13 +992,9 @@ fn wave16b_reclaim_fixed_sweeps_revisit_expired_head_under_sustained_writes() ->
     let base = 1_700_000_000_000u64;
     let clock = Arc::new(AtomicU64::new(base));
     let clock_ref = Arc::clone(&clock);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)))
-    .with_cdc_retention_ms(3000);
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)))
+        .with_cdc_retention_ms(3000);
     let tid = TableId(1608);
     let mut schema = simple_schema(tid, "cdc-sustained", "pk", false);
     schema.stream_specification = Some(contracts::table::StreamSpecification {
@@ -1103,17 +1073,14 @@ fn wave16b_split_import_advances_older_target_schema_and_rejects_stale_snapshot(
     let src = TableEngine::new(
         open_store(&dir.path().join("split-schema-src.img")),
         Arc::clone(&src_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let dst = TableEngine::new(
         open_store(&dir.path().join("split-schema-dst.img")),
         Arc::clone(&dst_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let stale_src = TableEngine::new(
         open_store(&dir.path().join("split-schema-stale.img")),
         Arc::clone(&stale_spy) as Arc<dyn SlabPort>,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
 
     let tid = TableId(1607);

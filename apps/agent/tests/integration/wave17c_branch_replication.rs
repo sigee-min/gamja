@@ -684,7 +684,6 @@ fn cross_publication(node: &AgentNode, standalone: bool) -> Result<Vec<CutWrite>
                 store.store().clone(),
                 durability,
                 node.slab_fabric().clone(),
-                store.frame_format_source().clone(),
             );
             table.create_table(&k4_table_spec(id.into()).into_schema(table_id))?;
             let key = table::keys::row_key(
@@ -949,7 +948,6 @@ mod competing_writers {
             store.store().clone(),
             durability,
             node.slab_fabric().clone(),
-            store.frame_format_source().clone(),
         );
         for (id, name) in [(A, "writer-a"), (B, "writer-b")] {
             table.create_table(&k4_table_spec(name.into()).into_schema(id))?;
@@ -1088,7 +1086,7 @@ mod competing_writers {
 mod owned_pins {
     use super::*;
     use contracts::{
-        branch::{AsOfPoint, BranchFrameFormatSource, DeleteBranchReq},
+        branch::{AsOfPoint, DeleteBranchReq},
         branch_cow::pins::{self, HistoryPinKind as Kind},
         branch_stack::stack_anchor_branch_id,
         table::decision::BranchPhase,
@@ -1112,10 +1110,8 @@ mod owned_pins {
             owner: None,
         };
         let dataset = Some(DatasetId(i as u64 + 1));
-        if let Some(port) = store.frame_format_source().mounted_writer()? {
-            let hold = port
-                .reserve_install(&req, store.store().id(), STACK.as_bytes())?
-                .unwrap();
+        if let Some(port) = store.mounted_writer()? {
+            let hold = port.reserve_install(&req, store.store().id(), STACK.as_bytes())?;
             store.install_member(&req, STACK, 1, dataset, Some(&hold), || Ok(()))?;
             hold.successor(BranchPhase::Live)?
                 .publish(port.as_ref(), Some(&hold))?;
@@ -1129,7 +1125,7 @@ mod owned_pins {
         let req = DeleteBranchReq {
             branch_id: member(i)?,
         };
-        let Some(port) = store.frame_format_source().mounted_writer()? else {
+        let Some(port) = store.mounted_writer()? else {
             return store.fenced_delete_branch(&req, STACK, 2, phase);
         };
         let stamp = store.member_stamp(STACK, &req.branch_id)?.unwrap();
@@ -1162,8 +1158,8 @@ mod owned_pins {
             volume::device::Group::create_image(&image, 64 << 20)?,
             Limits::default(),
         )?);
-        let format = BranchFrameFormatSource::new_gjbr02();
-        let store = BranchStore::new(raw.clone(), format.clone());
+
+        let store = BranchStore::new(raw.clone());
         let ids: Vec<_> = (1..=n as u64).map(DatasetId).collect();
         let anchor = stack_anchor_branch_id(STACK)?;
         let old = store.resolve_as_of(AsOfPoint::Latest)?;
@@ -1215,7 +1211,7 @@ mod owned_pins {
         let first = raw.logical_key_reads() - start;
         drop((store, raw));
         let raw = Arc::new(Store::open(&[image], Limits::default())?);
-        let store = BranchStore::new(raw.clone(), format);
+        let store = BranchStore::new(raw.clone());
         assert_eq!(remaining(&store)?, expected);
         assert!(store.release_snapshot_anchor(STACK, 1).is_err());
         let start = raw.logical_key_reads();
@@ -1267,7 +1263,7 @@ mod owned_pins {
             volume::device::Group::create_image(&image, 64 << 20)?,
             Limits::default(),
         )?);
-        let store = BranchStore::new(raw.clone(), BranchFrameFormatSource::new_gjbr02());
+        let store = BranchStore::new(raw.clone());
         let anchor = stack_anchor_branch_id(STACK)?;
         let foreign = pins::key(0, DatasetId(9), Kind::PitSaga, &BranchId::parse("other")?);
         raw.transaction(|tx| {

@@ -56,15 +56,20 @@ impl MicroStoreRouter {
             self.shared_fabric.as_ref(),
             &self.memory_budget,
             &mut candidate_next_id,
-            OpenDiskMode::anchored(
-                &self.primary_shard().store,
-                false,
-                self.branch_frame_format.clone(),
-            ),
+            OpenDiskMode::anchored(&self.primary_shard().store, false),
         )?
         .into_iter()
         .map(Arc::new)
         .collect();
+        if let Some(writer) = self.primary_shard().runtime().branch_writer.get() {
+            for shard in &new_shards {
+                shard
+                    .runtime()
+                    .branch_writer
+                    .set(writer.clone())
+                    .map_err(|_| Error::conflict("branch writer already mounted"))?;
+            }
+        }
         if let Some(lookup) = self.s3_event_subscribers.get() {
             for shard in &new_shards {
                 shard.attach_s3_event_subscribers(Arc::clone(lookup));

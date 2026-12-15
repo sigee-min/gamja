@@ -32,22 +32,15 @@ impl Clock for FixedClock {
 }
 
 /// Open the single-queue metrics fixture in a fresh directory.
-pub fn open_sqs_fixture(
-    dir: &std::path::Path,
-    branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<Arc<SqsEngine>> {
+pub fn open_sqs_fixture(dir: &std::path::Path) -> Result<Arc<SqsEngine>> {
     let store = StoreFixture::Sqs.open(dir)?;
     let slab: Arc<dyn SlabPort> = Arc::new(replication::slab::SlabFabric::open_embedded_container(
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
     let table = Arc::new(
-        TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab),
-            branch_frame_format.clone(),
-        )
-        .with_clock(Arc::new(|| FIXED_CLOCK_MS)),
+        TableEngine::new(Arc::clone(&store), Arc::clone(&slab))
+            .with_clock(Arc::new(|| FIXED_CLOCK_MS)),
     );
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
@@ -69,11 +62,9 @@ pub fn open_sqs_fixture(
     ))
 }
 
-pub(super) fn run_sqs(
-    branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<u64> {
+pub(super) fn run_sqs() -> Result<u64> {
     let dir = tempfile::tempdir()?;
-    let engine = open_sqs_fixture(dir.path(), branch_frame_format)?;
+    let engine = open_sqs_fixture(dir.path())?;
     let rt = build_current_thread_rt()?;
 
     rt.block_on(async {
@@ -127,9 +118,7 @@ pub(super) fn run_sqs(
     })
 }
 
-pub(super) fn run_rdb(
-    branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<u64> {
+pub(super) fn run_rdb() -> Result<u64> {
     let mut ops = 0u64;
     let sample_sql =
         "SELECT id, name, score FROM metrics_items WHERE score >= $1 ORDER BY id ASC LIMIT 10";
@@ -145,23 +134,12 @@ pub(super) fn run_rdb(
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let table = Arc::new(TableEngine::new(
-        Arc::clone(&store),
-        Arc::clone(&slab),
-        branch_frame_format.clone(),
-    ));
+    let table = Arc::new(TableEngine::new(Arc::clone(&store), Arc::clone(&slab)));
     let ensure: Arc<dyn PlatformTableEnsurePort> = table.clone();
     let table_port: Arc<dyn TablePort> = table;
     let platform = PlatformTableClient::new(table_port, ensure);
     let router = Arc::new(SingleStoreRouter::new(store));
-    let engine = RdbEngine::open(
-        router,
-        slab,
-        platform,
-        None,
-        RdbConfig::default(),
-        branch_frame_format.clone(),
-    );
+    let engine = RdbEngine::open(router, slab, platform, None, RdbConfig::default());
     let rt = build_current_thread_rt()?;
 
     rt.block_on(async {

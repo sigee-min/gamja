@@ -86,10 +86,7 @@ impl Node {
 
     /// Mount the router and catalog over an already opened (and possibly replicated) owner.
     pub(super) fn serve(owner: Arc<Owner>) -> Result<Self> {
-        let router = Arc::new(MicroStoreRouter::for_primary_owner(
-            owner.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?);
+        let router = Arc::new(MicroStoreRouter::for_primary_owner(owner.clone())?);
         let catalog = Catalog::open(
             owner.clone(),
             Arc::clone(&router),

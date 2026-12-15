@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "gamja-agent"
-version = "0.1.2"
+version = "0.1.0"
 dependencies = [
  "allocation-counter",
  "arc-swap",

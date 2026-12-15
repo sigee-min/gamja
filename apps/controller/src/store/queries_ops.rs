@@ -228,7 +228,7 @@ impl ControllerStore {
         let snap = self.snapshot.load();
         (
             super::AgentsSnapshot::new(snap.topology.agents_sorted.clone()),
-            snap.topology.effective_gate(),
+            snap.topology.feature_gate.clone(),
         )
     }
 

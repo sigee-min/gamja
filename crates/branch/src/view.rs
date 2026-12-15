@@ -551,7 +551,7 @@ impl OverlaySnapshot<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::codec::encode_ref;
+    use crate::codec::encode_branch_ref;
     use contracts::branch::{BranchRef, BranchScope};
     use std::time::Duration;
     use volume::{KvOp, Limits, device::Group};
@@ -584,7 +584,7 @@ mod tests {
             status: BranchStatus::Active,
             owner: None,
         };
-        let encoded_meta = encode_ref(&meta).expect("encode meta");
+        let encoded_meta = encode_branch_ref(&meta).expect("encode meta");
         let meta_key = keys::branch_meta_key(&bid);
         let corrupt_bid = BranchId::parse("exp/corrupt-meta").expect("corrupt branch id");
         let corrupt_meta_key = keys::branch_meta_key(&corrupt_bid);
@@ -596,7 +596,7 @@ mod tests {
                     KvOp::Put(b"k/base", b"wal-overwritten"),
                     KvOp::Delete(b"k/to-delete"),
                     KvOp::Put(&meta_key, &encoded_meta),
-                    KvOp::Put(&corrupt_meta_key, b"not-gjbr01"),
+                    KvOp::Put(&corrupt_meta_key, b"not-a-branch"),
                 ],
                 Duration::from_secs(5),
             )
@@ -651,7 +651,7 @@ mod tests {
             owner: None,
         };
         let meta_key = keys::branch_meta_key(&bid);
-        let encoded_meta = encode_ref(&meta).expect("encode meta");
+        let encoded_meta = encode_branch_ref(&meta).expect("encode meta");
 
         let dentry_a = keys::branch_overlay_key(&bid, b"d/a").expect("dentry a");
         let dentry_b = keys::branch_overlay_key(&bid, b"d/b").expect("dentry b");

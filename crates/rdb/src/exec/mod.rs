@@ -81,7 +81,7 @@ pub struct RdbEngine {
     pub(crate) vector_indexes: Arc<VectorIndexRegistry>,
     pub(crate) outbox: Option<Arc<OutboxDelivery>>,
     pub(crate) config: Arc<RdbConfig>,
-    pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
+
     pub(crate) database_lifecycle: Arc<parking_lot::RwLock<()>>,
     pub(crate) schema_guard: Arc<parking_lot::ReentrantMutex<()>>,
     pub(crate) rows_scanned: Arc<AtomicU64>,
@@ -97,7 +97,6 @@ impl RdbEngine {
         platform_tables: PlatformTableClient,
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
-        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Arc<Self> {
         Self::open_with_clock(
             store_router,
@@ -106,7 +105,6 @@ impl RdbEngine {
             sqs,
             config,
             Arc::new(SystemClock),
-            branch_frame_format,
         )
     }
 
@@ -117,7 +115,6 @@ impl RdbEngine {
         sqs: Option<Arc<dyn SqsPort>>,
         config: RdbConfig,
         clock: Arc<dyn Clock>,
-        branch_frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> Arc<Self> {
         // Keep `open` strictly lazy w.r.t. `_gamja.rdb.*` platform-table creation so idle
         // `gamja-agent` nodes do not allocate local `TableId`s before `gamja-controller`
@@ -144,7 +141,7 @@ impl RdbEngine {
             vector_indexes,
             outbox: outbox.map(Arc::new),
             config: Arc::new(config),
-            branch_frame_format,
+
             database_lifecycle: Default::default(),
             schema_guard: Default::default(),
             rows_scanned: Arc::new(AtomicU64::new(0)),

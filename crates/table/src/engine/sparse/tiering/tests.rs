@@ -263,7 +263,6 @@ fn large_sparse_seal_restart_failover_thaw_and_drop() -> Result<()> {
             follower.clone(),
             ReplicatedTableKvBridge::primary(follower, primary),
             cluster.slab.clone(),
-            cluster.follower_engines[s].branch_frame_format.clone(),
         );
         let slab = engine.slab_port().as_ref();
         let snap = engine.store.snapshot()?;
@@ -335,12 +334,8 @@ fn lost_seal_receipt_keeps_published_chunks_readable() -> Result<()> {
         let store = cluster.primary_stores[s].clone();
         let bridge =
             ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[s].clone());
-        let engine = TableEngine::with_bridge(
-            store,
-            Arc::new(LostReceipt(bridge)),
-            cluster.slab.clone(),
-            cluster.primary_engines[s].branch_frame_format.clone(),
-        );
+        let engine =
+            TableEngine::with_bridge(store, Arc::new(LostReceipt(bridge)), cluster.slab.clone());
         assert!(matches!(
             engine.seal_cold_sparse_lists(TABLE, INDEX, None),
             Err(Error::OutcomeUnknown(_))
@@ -402,7 +397,6 @@ fn reopen_single_pointer_sparse_manifest_enumerate_thaw_and_drop() -> Result<()>
             follower.clone(),
             ReplicatedTableKvBridge::primary(follower, cluster.primary_stores[s].clone()),
             cluster.slab.clone(),
-            cluster.follower_engines[s].branch_frame_format.clone(),
         );
         check_postings(&engine, &[1.], true)?;
         let snap = engine.store.snapshot()?;

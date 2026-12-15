@@ -274,10 +274,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
                     replica_groups,
                     unavailable_replicas: vec![],
                 }),
-                active_features: Some(vec![
-                    BRANCH_FRAME_V2.into(),
-                    BRANCH_QUALIFIED_OWNER_V1.into(),
-                ]),
+                active_features: None,
                 next_snapshot_cursor: None,
             };
             return Box::pin(async move {
@@ -347,7 +344,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
             )
             .with_table_id_authority(Arc::new(controller.clone())),
         );
-        router.branch_frame_format().mount_writer(tables.clone())?;
+        router.mount_writer(tables.clone())?;
         let srv = start_multiplex_tls(
             config(),
             MultiplexServices::default().with_table(
@@ -591,22 +588,9 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         assert!(b.discover_branch(&hold, &cover)?.is_empty());
         let stale = hold.successor(BranchPhase::Creating)?;
         assert!(b.discover_branch(&stale, &cover).is_err());
-        let observation = contracts::branch::LegacyObservation::new(
-            contracts::branch::BranchId::parse("cluster-orphan")?,
-            b"alice",
-        );
-        let ticket = b
-            .inspect_orphan(observation.clone())?
-            .ok_or(Error::NotFound)?;
-        assert_eq!(a.inspect_orphan(observation.clone())?, Some(ticket.clone()));
         topology.write()[0].term = AuthorityTerm(2);
-        assert!(b.inspect_orphan(observation.clone()).is_err());
-        assert!(b.finalize_orphan(&ticket).is_err());
         assert!(b.discover_branch(&hold, &cover).is_err());
         topology.write()[0] = left.record();
-        assert_eq!(b.inspect_orphan(observation)?, Some(ticket.clone()));
-        a.finalize_orphan(&ticket)?;
-        b.finalize_orphan(&ticket)?;
         let bound = |term| DecisionRequest::Branch {
             authority: Some(DecisionAuthority {
                 group: left.quorum.group(),

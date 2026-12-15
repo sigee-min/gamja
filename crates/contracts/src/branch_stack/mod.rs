@@ -237,7 +237,7 @@ impl StackRef {
     pub fn qualified_owner(&self) -> StackBranchResult<&BranchOwner> {
         self.owner
             .as_ref()
-            .filter(|owner| owner.is_qualified() && owner.account_id() == self.account)
+            .filter(|owner| owner.account_id() == self.account)
             .ok_or_else(|| StackBranchError::Unauthorized("unresolved stack owner".into()))
     }
 }
@@ -266,10 +266,7 @@ impl StackAuthContext {
     }
 
     pub fn validate(&self) -> StackBranchResult<()> {
-        if self.principal.is_empty()
-            || !self.owner.is_qualified()
-            || self.owner.account_id() != self.account
-        {
+        if self.principal.is_empty() || self.owner.account_id() != self.account {
             return Err(StackBranchError::Unauthorized(
                 "invalid caller identity or account".into(),
             ));
@@ -393,7 +390,6 @@ pub enum StackBranchError {
     Unauthorized(String),
     InvalidArgument(String),
     UnsupportedService(MemberService),
-    FeatureNotActive,
     Internal(String),
 }
 
@@ -420,7 +416,6 @@ impl fmt::Display for StackBranchError {
             Self::UnsupportedService(svc) => {
                 write!(f, "stack branch service '{svc}' is not supported yet")
             }
-            Self::FeatureNotActive => f.write_str("branch feature not active"),
             Self::Internal(msg) => write!(f, "internal stack branch error: {msg}"),
         }
     }
@@ -453,7 +448,6 @@ impl From<StackBranchError> for Error {
             StackBranchError::UnsupportedService(svc) => Error::InvalidArgument(
                 format!("stack branch service '{svc}' is not supported").into(),
             ),
-            StackBranchError::FeatureNotActive => Error::FeatureNotActive,
             StackBranchError::Internal(msg) => Error::backend_message(msg),
         }
     }

@@ -712,10 +712,30 @@ impl RpcServiceExtension for GroupMockExtension {
             Arc::new(SyncFnHandler(move |body: &[u8]| {
                 let req = decode_projection_rpc_req(body)?;
                 let resp = match req {
-                    ProjectionRpcReq::Origin(_)
-                    | ProjectionRpcReq::CreateOverlay(..)
-                    | ProjectionRpcReq::Inspect(_)
-                    | ProjectionRpcReq::DeleteBound(..) => return Err(model::Error::Unauthorized),
+                    ProjectionRpcReq::Origin(_) | ProjectionRpcReq::CreateOverlay(..) => {
+                        return Err(model::Error::Unauthorized);
+                    }
+                    ProjectionRpcReq::Inspect(id) => {
+                        ProjectionRpcResp::Inspect(st_pr.projections.lock().get(&id).cloned().map(
+                            |projection| {
+                                Box::new(contracts::projection_rpc::MountedProjection {
+                                    projection,
+                                    incarnation: 1,
+                                })
+                            },
+                        ))
+                    }
+                    ProjectionRpcReq::DeleteBound(r, 1) => {
+                        st_pr
+                            .projections
+                            .lock()
+                            .remove(&r.projection_id)
+                            .ok_or(model::Error::NotFound)?;
+                        ProjectionRpcResp::Unit
+                    }
+                    ProjectionRpcReq::Delete(_) | ProjectionRpcReq::DeleteBound(..) => {
+                        return Err(model::Error::conflict("stale incarnation"));
+                    }
                     ProjectionRpcReq::Create(r) => {
                         let pref = ProjectionRef {
                             projection_id: r.spec.projection_id.clone(),
@@ -741,10 +761,6 @@ impl RpcServiceExtension for GroupMockExtension {
                     ProjectionRpcReq::List => ProjectionRpcResp::List(
                         st_pr.projections.lock().values().cloned().collect(),
                     ),
-                    ProjectionRpcReq::Delete(r) => {
-                        st_pr.projections.lock().remove(&r.projection_id);
-                        ProjectionRpcResp::Unit
-                    }
                 };
                 encode_projection_rpc_resp(&resp)
             }));
@@ -1206,21 +1222,20 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         panic!("expected ProjectionList");
     };
     assert_eq!(all_projs.len(), 16);
-    // The mock implements the 0.1.1 wire and rejects all new variants.
     let id = all_projs[0].projection_id.clone();
     let ProjectionRpcResp::Inspect(Some(mount)) =
         proj_cli.call(&ProjectionRpcReq::Inspect(id.clone()))?
     else {
-        panic!("missing legacy projection")
+        panic!("missing projection")
     };
     assert_eq!(mount.projection, all_projs[0]);
-    assert_eq!(mount.incarnation, 0);
+    assert_eq!(mount.incarnation, 1);
     let delete = contracts::projection::DeleteProjectionReq {
         projection_id: id.clone(),
     };
     assert!(matches!(
-        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete.clone(), 1)),
-        Err(model::Error::FeatureNotActive)
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete.clone(), 2)),
+        Err(model::Error::Conflict(_))
     ));
     assert_eq!(
         proj_cli.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?,

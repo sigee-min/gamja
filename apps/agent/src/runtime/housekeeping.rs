@@ -238,7 +238,6 @@ mod tests {
             disks,
             16 << 20,
             Some(Arc::clone(&fabric)),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), 4);
 

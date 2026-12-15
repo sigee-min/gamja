@@ -506,11 +506,7 @@ mod tests {
             inner: local_slab,
             reads: Default::default(),
         });
-        let ceng = TableEngine::new(
-            store,
-            tier.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let ceng = TableEngine::new(store, tier.clone());
         let hot = mk_sparse(None);
         let read = || hot.get_or_load_posting_list(&ceng, &snap, tid, sidx_id, term_id);
         let first = read()?.unwrap();

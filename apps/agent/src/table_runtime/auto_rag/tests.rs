@@ -281,12 +281,7 @@ fn open_test_runtime_at(
         group_id: ReplicaGroupId([9; 16]),
         ..TableRuntimeConfig::default()
     };
-    let tr = TableRuntime::open(
-        owner.raw_store(),
-        owner.runtime().clone(),
-        cfg,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?;
+    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
     Ok((owner, tr))
 }
 
@@ -1537,7 +1532,6 @@ fn publication_runtime(tr: &TableRuntime) -> (AutoRagRuntime, Arc<FaultBridge>) 
         tr.engine().store().clone(),
         bridge.clone(),
         Arc::clone(tr.engine().slab_port()),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     (AutoRagRuntime::new(engine, 2), bridge)
 }

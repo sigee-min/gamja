@@ -12,7 +12,7 @@ use contracts::{
     },
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionMode, ProjectionRef,
-        ProjectionSource, ValidatedMountProjectionSpec,
+        ProjectionSource,
     },
 };
 use model::{Error, Result};
@@ -88,7 +88,6 @@ impl AgentProjectionRpc {
         if stamp.phase != BranchPhase::Creating
             || stamp.successor(BranchPhase::Live)? != row
             || branch.status != contracts::branch::BranchStatus::Active
-            || branch.owner.as_ref().is_some_and(|o| !o.is_qualified())
         {
             return Err(Error::conflict("unproven projection origin"));
         }
@@ -230,42 +229,10 @@ impl AgentProjectionRpc {
         Ok(mounted)
     }
 
-    // Zero is excluded by ProjectionClaim::validate. After activation every
-    // new mount requires a claim, so a legacy delete cannot remove a reuse.
-    // Neither an unpublished Inspect nor a Vacant decision owns a mount.
-    fn legacy_mount(&self, id: &ProjectionId) -> Result<Option<Box<MountedProjection>>> {
-        let shard = self.shard_for_projection(id)?;
-        let store = shard.projection_store();
-        let projection = match store.get_projection(id) {
-            Ok(p) => p,
-            Err(Error::NotFound) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        if !self.router.is_key_pinned(&Self::route_key(id))
-            || store.projection_stamp(id)?.is_some()
-            || ProjectionClaim::lookup(self.authority()?, id)?
-                .is_some_and(|c| !matches!(c.phase, BranchPhase::Inspect | BranchPhase::Vacant))
-        {
-            return Err(Error::conflict("unproven legacy projection"));
-        }
-        Ok(Some(Box::new(MountedProjection {
-            projection,
-            incarnation: 0,
-        })))
-    }
-
-    fn delete_legacy(
-        &self,
-        req: DeleteProjectionReq,
-        inspected: bool,
-    ) -> Result<ProjectionRpcResp> {
+    #[cfg(test)]
+    fn delete_unbound(&self, req: DeleteProjectionReq) -> Result<ProjectionRpcResp> {
         req.validate()?;
         let _guard = self.mutation_lock.lock();
-        if self.qualified_owners()
-            && (!inspected || self.legacy_mount(&req.projection_id)?.is_none())
-        {
-            return Err(Error::conflict("projection delete requires incarnation"));
-        }
         let route_key = Self::route_key(&req.projection_id);
         let shard = self.router.shard_for_key_healthy(&route_key)?;
         // `NotFound` also discards unpublished staging, so the unpin cannot strand
@@ -283,13 +250,10 @@ impl AgentProjectionRpc {
     fn inspect(&self, id: &ProjectionId) -> Result<Option<Box<MountedProjection>>> {
         let tables = self.authority()?;
         let Some(pin) = ProjectionClaim::lookup(tables, id)? else {
-            return self.legacy_mount(id);
+            return Ok(None);
         };
-        if matches!(pin.phase, BranchPhase::Vacant | BranchPhase::Inspect) {
-            let mount = self.legacy_mount(id)?;
-            if mount.is_some() || pin.phase == BranchPhase::Vacant {
-                return Ok(mount);
-            }
+        if pin.phase == BranchPhase::Vacant {
+            return Ok(None);
         }
         let placement = tables.projection_placement(pin.placement.shard)?;
         if placement.participant.group != pin.placement.participant.group {
@@ -384,7 +348,10 @@ impl AgentProjectionRpc {
     fn store_for_shard(shard: &MicroStoreShard) -> ProjectionStore {
         shard.projection_store()
     }
+}
 
+#[cfg(test)]
+impl AgentProjectionRpc {
     fn is_definite_create_rejection(err: &Error) -> bool {
         matches!(
             err,
@@ -490,7 +457,10 @@ impl AgentProjectionRpc {
         create_on_shard: F,
     ) -> Result<ProjectionRef>
     where
-        F: FnOnce(&MicroStoreShard, ValidatedMountProjectionSpec<'_>) -> Result<ProjectionRef>,
+        F: FnOnce(
+            &MicroStoreShard,
+            contracts::unified_view::ValidatedMountProjectionSpec<'_>,
+        ) -> Result<ProjectionRef>,
     {
         let validated = req.spec.validated()?;
         self.validate_source(&req.spec.source)?;
@@ -511,22 +481,8 @@ impl AgentProjectionRpc {
 }
 
 impl ProjectionRpcHandler for AgentProjectionRpc {
-    fn qualified_owners(&self) -> bool {
-        self.decisions.is_some() && self.router.branch_frame_format().qualified_owners()
-    }
-
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
-        let active = self.qualified_owners();
         match req {
-            ProjectionRpcReq::Origin(_)
-            | ProjectionRpcReq::CreateOverlay(..)
-            | ProjectionRpcReq::Inspect(_)
-            | ProjectionRpcReq::DeleteBound(..)
-                if !active =>
-            {
-                Err(Error::FeatureNotActive)
-            }
-            ProjectionRpcReq::DeleteBound(req, 0) => self.delete_legacy(req, true),
             ProjectionRpcReq::Origin(id) => Ok(ProjectionRpcResp::Origin(
                 self.origin(&id)?.map(|(p, _)| Box::new(p)),
             )),
@@ -551,10 +507,30 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::CreateOverlay(req, proof) => self
                 .create_claimed(&req, Some(&proof))
                 .map(ProjectionRpcResp::Create),
-            ProjectionRpcReq::Create(req) if active => self
+            #[cfg(test)]
+            ProjectionRpcReq::Get(id) if self.decisions.is_none() => {
+                let shard = self.shard_for_projection(&id)?;
+                match Self::store_for_shard(&shard).get_projection(&id) {
+                    Ok(proj) => Ok(ProjectionRpcResp::Get(Some(proj))),
+                    Err(Error::NotFound) => {
+                        self.reconcile_reclaimed_route(&shard, &id);
+                        Ok(ProjectionRpcResp::Get(None))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            #[cfg(test)]
+            ProjectionRpcReq::Create(req) if self.decisions.is_none() => {
+                let proj = self.create_projection_with(&req, |shard, validated| {
+                    let store = Self::store_for_shard(shard);
+                    store.create_validated_projection(validated)
+                })?;
+                Ok(ProjectionRpcResp::Create(proj))
+            }
+            ProjectionRpcReq::Create(req) => self
                 .create_claimed(&req, None)
                 .map(ProjectionRpcResp::Create),
-            ProjectionRpcReq::Get(id) if active => Ok(ProjectionRpcResp::Get(
+            ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
                 self.inspect(&id)?.map(|m| m.projection),
             )),
             ProjectionRpcReq::List => {
@@ -563,7 +539,7 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                     let (mounted, reclaimed) =
                         Self::store_for_shard(&shard).list_projections_with_reclaimed()?;
                     for proj in mounted {
-                        if active
+                        if self.decisions.is_some()
                             && self
                                 .inspect(&proj.projection_id)?
                                 .is_none_or(|m| m.projection != proj)
@@ -578,39 +554,21 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
                         }
                     }
                     for id in reclaimed {
-                        if active {
-                            self.inspect(&id)?;
-                        } else {
+                        #[cfg(test)]
+                        if self.decisions.is_none() {
                             self.reconcile_reclaimed_route(&shard, &id);
+                            continue;
                         }
+                        self.inspect(&id)?;
                     }
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
-            ProjectionRpcReq::Get(id) => {
-                let shard = self.shard_for_projection(&id)?;
-                match Self::store_for_shard(&shard).get_projection(&id) {
-                    Ok(proj) => Ok(ProjectionRpcResp::Get(Some(proj))),
-                    Err(Error::NotFound) => {
-                        self.reconcile_reclaimed_route(&shard, &id);
-                        Ok(ProjectionRpcResp::Get(None))
-                    }
-                    Err(err) => Err(err),
-                }
+            #[cfg(test)]
+            ProjectionRpcReq::Delete(req) if self.decisions.is_none() => self.delete_unbound(req),
+            ProjectionRpcReq::Delete(_) => {
+                Err(Error::conflict("projection delete requires incarnation"))
             }
-            ProjectionRpcReq::Create(req) => {
-                let proj = self.create_projection_with(&req, |shard, validated| {
-                    let store = Self::store_for_shard(shard);
-                    if self.qualified_owners()
-                        || (self.decisions.is_some() && !req.spec.mode.is_read_only())
-                    {
-                        return Err(Error::FeatureNotActive);
-                    }
-                    store.create_validated_projection(validated)
-                })?;
-                Ok(ProjectionRpcResp::Create(proj))
-            }
-            ProjectionRpcReq::Delete(req) => self.delete_legacy(req, false),
         }
     }
 }
@@ -716,7 +674,6 @@ mod tests {
                 Self::disk_specs(dir.path(), shard_count),
                 16 << 20,
                 None,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             let shards_guard = router.shards();
             let mut specs: Vec<(&pool::approval::Owner, usize)> =
@@ -768,7 +725,6 @@ mod tests {
                 Self::disk_specs(dir.path(), shard_count),
                 16 << 20,
                 None,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             Ok((dir, reopened))
         }
@@ -1394,7 +1350,6 @@ mod tests {
                 TestEnv::disk_specs(&node_root, 4),
                 16 << 20,
                 None,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?);
             assert_eq!(router.shards().len(), 4);
             router.project_secondary_tails()?;
@@ -2213,7 +2168,7 @@ mod tests {
         };
         fn lose_publish(
             shard: &MicroStoreShard,
-            validated: ValidatedMountProjectionSpec<'_>,
+            validated: contracts::unified_view::ValidatedMountProjectionSpec<'_>,
         ) -> Result<ProjectionRef> {
             AgentProjectionRpc::store_for_shard(shard)
                 .with_durability(CatalogFault::on(shard, CommitFault::PublishLost))

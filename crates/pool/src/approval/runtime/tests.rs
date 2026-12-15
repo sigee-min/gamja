@@ -115,10 +115,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
     };
 
     let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
-    let owner = rt.block_owner(
-        access.shard,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let owner = rt.block_owner(access.shard);
     let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
 
     let warmup = owner
@@ -206,10 +203,7 @@ fn group_commit_batches_mixed_block_files_and_s3_with_single_proof_barrier() -> 
 
     for ckpt in [false, true] {
         let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
-        let owner = rt.block_owner(
-            access.shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let owner = rt.block_owner(access.shard);
         let (mut b_buf, mut f_buf, mut s_buf) =
             ([0u8; SECTOR_BYTES], [0u8; BLOCK_BYTES], Vec::new());
         owner.read(access, 0, &mut b_buf)?;
@@ -254,10 +248,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
     };
 
     let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
-    let owner = rt.block_owner(
-        access.shard,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let owner = rt.block_owner(access.shard);
     let credits = Credits::new(8, limits.memory_bytes, limits.max_transfer_bytes, [true; 3])?;
 
     let i0 = owner
@@ -412,10 +403,7 @@ fn group_commit_rejects_stale_item_and_orders_preparing_barriers_and_partial_fil
 
     for ckpt in [false, true] {
         let rt = Runtime::open(std::slice::from_ref(&path), limits.clone())?;
-        let owner = rt.block_owner(
-            access.shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let owner = rt.block_owner(access.shard);
         if !ckpt {
             assert!(matches!(
                 rt.head_object(BUCKET, "stale-key"),

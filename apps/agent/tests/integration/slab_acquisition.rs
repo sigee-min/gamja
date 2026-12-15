@@ -819,7 +819,6 @@ fn spilled_migration_lost_reply_across_promotion() -> Result<()> {
                 applied,
             }),
             rt.engine().slab_port().clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         let before = rt.pool_runtime().last_order();
         let error = engine
@@ -1775,7 +1774,6 @@ fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
             PlatformTableClient::new(catalog.clone(), catalog),
             None,
             RdbConfig::default(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         let session = RdbSessionContext::default();
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1945,7 +1943,6 @@ fn reclaim_pages(ddl: &str, target: &str) -> Result<()> {
         PlatformTableClient::new(catalog.clone(), catalog),
         None,
         RdbConfig::default(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

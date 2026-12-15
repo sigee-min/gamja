@@ -13,7 +13,7 @@ use crate::{
 };
 use branch::{
     MAX_BRANCH_DEPTH,
-    codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
+    codec::{State, decode_ref, encode_branch_ref},
     keys::{self, HistoryChangeKind},
     view::{catalog_timestamp, get_branch_from_snapshot, resolve_as_of_snapshot},
 };
@@ -131,12 +131,11 @@ impl BranchStore {
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
         keys::require_unmanaged(&req.branch_id)?;
-        let writer = self.frame_format.mounted_writer()?;
+        let writer = self.mounted_writer()?;
         let hold = writer
             .as_ref()
             .map(|port| port.reserve_install(req, self.store.id(), &[]))
-            .transpose()?
-            .flatten();
+            .transpose()?;
         let branch = self.create_routed_branch(req, dataset, hold.as_ref(), || Ok(()))?;
         if let Some((port, install)) = writer.zip(hold) {
             install
@@ -270,7 +269,6 @@ impl BranchStore {
                 "database branches require the RDB owner".into(),
             ));
         }
-        let frame_format = self.frame_format.create_format(req.owner.as_ref())?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.
@@ -280,11 +278,7 @@ impl BranchStore {
             return Err(err);
         }
         let _catalog_guard = lock_catalog();
-        if let Err(err) = self
-            .frame_format
-            .check_admission(hold)
-            .and_then(|()| check_local())
-        {
+        if let Err(err) = self.check_admission(hold).and_then(|()| check_local()) {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
@@ -368,7 +362,7 @@ impl BranchStore {
             status: BranchStatus::Active,
             owner: req.owner.clone(),
         };
-        let encoded_ref = encode_branch_ref(&branch_ref, frame_format)?;
+        let encoded_ref = encode_branch_ref(&branch_ref)?;
         let state = State {
             base_main_write_gen,
             base_target_overlay_gen,
@@ -459,7 +453,7 @@ impl BranchStore {
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         keys::require_unmanaged(&req.branch_id)?;
-        if let Some(port) = self.frame_format.mounted_writer()?
+        if let Some(port) = self.mounted_writer()?
             && let Some(stamp) = self.store.snapshot()?.get_with(
                 &BranchReservation::stamp_key(&req.branch_id),
                 BranchReservation::decode,
@@ -531,7 +525,7 @@ impl BranchStore {
         let stamp = snap_check.get_with(&stamp_key, BranchReservation::decode)?;
         // Cleanup removes the frame but retains its release stamp. Only
         // that exact deletion can acknowledge a missing frame.
-        let (branch_ref, stored) =
+        let branch_ref =
             match branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id) {
                 Err(Error::NotFound)
                     if stack.is_none()
@@ -584,7 +578,7 @@ impl BranchStore {
                 ));
             }
             drop(snap_check);
-            self.mark_deleted(&branch_ref, stored, None, stamp.as_ref().zip(hold))?;
+            self.mark_deleted(&branch_ref, None, stamp.as_ref().zip(hold))?;
         }
 
         self.finalize_fenced_branch_delete(&branch_ref)
@@ -593,19 +587,14 @@ impl BranchStore {
     pub(super) fn mark_deleted(
         &self,
         branch_ref: &BranchRef,
-        stored: contracts::branch::BranchFrameFormat,
         anchor: Option<KvGuard<'_>>,
         transition: Option<(&BranchReservation, &BranchReservation)>,
     ) -> Result<()> {
         let key = keys::branch_meta_key(&branch_ref.branch_id);
-        let prior = encode_branch_ref(branch_ref, stored)?;
+        let prior = encode_branch_ref(branch_ref)?;
         let mut fenced = branch_ref.clone();
         fenced.status = BranchStatus::Deleted;
-        let encoded = encode_branch_rewrite(
-            &fenced,
-            stored,
-            self.frame_format.write_format(fenced.owner.as_ref())?,
-        )?;
+        let encoded = encode_branch_ref(&fenced)?;
         let mut guards = vec![KvGuard::Equal(&key, &prior)];
         guards.extend(anchor);
         let fork = keys::fork_timestamp_key(branch_ref);

@@ -26,28 +26,16 @@ pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 use super::overlay::BranchOverlayView;
 use super::registry::MergeApplierRegistry;
 use crate::approval::Runtime;
-#[cfg(test)]
-use crate::branch::commit::{lock_catalog, lock_overlay};
-#[cfg(test)]
-use branch::{
-    codec::{decode_ref_with_format, encode_branch_rewrite},
-    keys,
-};
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchFrameFormatSource, BranchId, BranchPort, BranchRef,
-        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq,
-        MergeReport,
+        AsOfPoint, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
 use model::{Result, time::now_ms};
 use std::sync::Arc;
 use volume::Store;
-#[cfg(test)]
-use volume::{KvGuard, KvOp};
-#[cfg(test)]
-use {contracts::branch::BranchOwner, model::Error};
 
 /// Embedded O(1) COW branch catalog and transaction coordinator.
 #[derive(Clone)]
@@ -57,42 +45,61 @@ pub struct BranchStore {
     bridge: Arc<dyn KvDurabilityPort>,
     runtime: Option<Arc<Runtime>>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-    frame_format: BranchFrameFormatSource,
+    writer: crate::microstore::BranchWriter,
     registry: Arc<MergeApplierRegistry>,
 }
 
 impl BranchStore {
+    pub(crate) fn with_writer(mut self, writer: crate::microstore::BranchWriter) -> Self {
+        self.writer = writer;
+        self
+    }
+
+    pub fn mounted_writer(
+        &self,
+    ) -> Result<Option<Arc<dyn contracts::table::decision::BranchWriterPort>>> {
+        self.writer
+            .get()
+            .map(|port| {
+                port.upgrade()
+                    .ok_or_else(|| model::Error::conflict("branch authority stopped"))
+            })
+            .transpose()
+    }
+
+    fn check_admission(
+        &self,
+        hold: Option<&contracts::table::decision::BranchReservation>,
+    ) -> Result<()> {
+        if hold.is_none() && self.writer.get().is_some() {
+            return Err(model::Error::conflict("branch reservation required"));
+        }
+        Ok(())
+    }
+
     /// Open a branch store over an existing `volume::Store` using system wall-clock milliseconds.
-    pub fn new(store: Arc<Store>, frame_format: BranchFrameFormatSource) -> Self {
-        Self::with_bridge(store, Arc::new(NoopKvDurabilityPort), frame_format)
+    pub fn new(store: Arc<Store>) -> Self {
+        Self::with_bridge(store, Arc::new(NoopKvDurabilityPort))
     }
 
     /// Open a branch store wired to `pool::approval::Runtime` for Tier-1 fencing, replication,
     /// and pre-snapshot approval-journal settlement.
-    pub fn with_runtime(
-        store: Arc<Store>,
-        runtime: Arc<Runtime>,
-        frame_format: BranchFrameFormatSource,
-    ) -> Self {
+    pub fn with_runtime(store: Arc<Store>, runtime: Arc<Runtime>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
         let bridge: Arc<dyn KvDurabilityPort> = Arc::clone(&runtime) as Arc<dyn KvDurabilityPort>;
         Self {
             store,
             pin_cache,
             bridge,
-            runtime: Some(runtime),
+            runtime: Some(runtime.clone()),
             registry: Arc::new(MergeApplierRegistry::new()),
             clock_ms: Arc::new(now_ms),
-            frame_format,
+            writer: runtime.branch_writer.clone(),
         }
     }
 
     /// Open a branch store with an explicit [`KvDurabilityPort`].
-    pub fn with_bridge(
-        store: Arc<Store>,
-        bridge: Arc<dyn KvDurabilityPort>,
-        frame_format: BranchFrameFormatSource,
-    ) -> Self {
+    pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
         let this = Self {
             store,
@@ -100,7 +107,7 @@ impl BranchStore {
             bridge,
             runtime: None,
             clock_ms: Arc::new(now_ms),
-            frame_format,
+            writer: Arc::default(),
             registry: Arc::new(MergeApplierRegistry::new()),
         };
         let _ = this.backfill_history_index_if_needed();
@@ -108,11 +115,7 @@ impl BranchStore {
     }
 
     /// Open a branch store with an explicit deterministic millisecond clock (useful for tests).
-    pub fn with_clock(
-        store: Arc<Store>,
-        clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
-        frame_format: BranchFrameFormatSource,
-    ) -> Self {
+    pub fn with_clock(store: Arc<Store>, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
         let this = Self {
             store,
@@ -120,7 +123,7 @@ impl BranchStore {
             bridge: Arc::new(NoopKvDurabilityPort),
             runtime: None,
             clock_ms,
-            frame_format,
+            writer: Arc::default(),
             registry: Arc::new(MergeApplierRegistry::new()),
         };
         let _ = this.backfill_history_index_if_needed();
@@ -169,61 +172,6 @@ impl BranchStore {
         (self.clock_ms)()
     }
 
-    /// Borrow the process-wide [`BranchFrameFormatSource`] handle.
-    pub fn frame_format_source(&self) -> &BranchFrameFormatSource {
-        &self.frame_format
-    }
-
-    /// Report the active [`BranchFrameFormat`] for this store.
-    pub fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
-        Ok(self.frame_format.current())
-    }
-
-    // Only tests seed historical, independently verified fixture identities.
-    #[cfg(test)]
-    pub(crate) fn seed_fixture_owner(
-        &self,
-        branch_id: &BranchId,
-        owner: &BranchOwner,
-    ) -> Result<()> {
-        if branch_id.is_main() {
-            return Err(Error::InvalidArgument(
-                "cannot adopt owner on reserved 'main' branch".into(),
-            ));
-        }
-        let frame_format = self.frame_format.create_format(Some(owner))?;
-        let _catalog_guard = lock_catalog();
-        let _overlay_guard = lock_overlay(branch_id);
-        let snap = self.store.snapshot()?;
-        let key = keys::branch_meta_key(branch_id);
-        let frame = snap.get(&key)?.ok_or(Error::NotFound)?;
-        let (mut meta, stored) = decode_ref_with_format(frame.as_slice())?;
-        if meta.branch_id != *branch_id || meta.status != contracts::branch::BranchStatus::Active {
-            return Err(Error::conflict("cannot adopt inactive or misplaced branch"));
-        }
-        drop(snap);
-        match meta.owner.as_ref() {
-            Some(existing) if existing == owner => return Ok(()),
-            Some(_) => {
-                return Err(Error::Conflict(
-                    format!("branch '{branch_id}' already has a different owner").into(),
-                ));
-            }
-            None if stored == BranchFrameFormat::Gjbr02 => {
-                return Err(Error::Conflict(
-                    format!("branch '{branch_id}' is not a legacy branch").into(),
-                ));
-            }
-            None => {}
-        }
-        meta.owner = Some(owner.clone());
-        let encoded = encode_branch_rewrite(&meta, stored, frame_format)?;
-        self.commit_catalog_changes(
-            &[],
-            &[KvGuard::Equal(&key, frame.as_slice())],
-            &[KvOp::Put(&key, &encoded)],
-        )
-    }
     /// Attach a [`MergeApplierRegistry`] for typed diff decoding and per-service write-path merge.
     pub fn with_merge_registry(mut self, registry: Arc<MergeApplierRegistry>) -> Self {
         self.registry = registry;
@@ -241,13 +189,10 @@ impl BranchStore {
         branch_id: &BranchId,
         as_of: Option<AsOfPoint>,
     ) -> Result<BranchOverlayView> {
-        Ok(BranchOverlayView::open(
-            Arc::clone(&self.store),
-            branch_id,
-            as_of,
-            self.frame_format.clone(),
-        )?
-        .with_bridge(Arc::clone(&self.bridge)))
+        Ok(
+            BranchOverlayView::open(Arc::clone(&self.store), branch_id, as_of)?
+                .with_bridge(Arc::clone(&self.bridge)),
+        )
     }
 }
 
@@ -278,9 +223,5 @@ impl BranchPort for BranchStore {
 
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
         Self::resolve_as_of(self, as_of)
-    }
-
-    fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
-        Self::branch_frame_format(self)
     }
 }

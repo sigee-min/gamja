@@ -761,11 +761,7 @@ mod real_storage {
             source_gate: Default::default(),
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let tables = Arc::new(TableEngine::new(
-            router.stores[0].clone(),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
         let engine = SqsEngine::open_with_router_and_clock(
             router.clone(),
             slab,
@@ -1549,11 +1545,7 @@ mod real_storage {
         });
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let catalog = Arc::new(TableEngine::new(
-            open_store("catalog.img"),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
         let clock = Arc::new(ManualClock(AtomicU64::new(5_000_000)));
         let engine_for = |replica| {
             SqsEngine::open_with_router_and_clock(
@@ -1796,11 +1788,7 @@ mod real_storage {
             )
             .unwrap(),
         );
-        let catalog = Arc::new(TableEngine::new(
-            catalog_store,
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let catalog = Arc::new(TableEngine::new(catalog_store, slab.clone()));
         let owners = Arc::new(Mutex::new(HashMap::new()));
         let locked_owners = Arc::new(AtomicBool::new(false));
         let foreign_writes = Arc::new(AtomicUsize::new(0));
@@ -2487,11 +2475,7 @@ mod real_storage {
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dest_gate = Arc::new(WriteGate::default());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let catalog = Arc::new(TableEngine::new(
-            open_store("catalog.img"),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let catalog = Arc::new(TableEngine::new(open_store("catalog.img"), slab.clone()));
         let clock = Arc::new(ManualClock(AtomicU64::new(8_000_000)));
         let engine_for = |replica, gate: Option<Arc<WriteGate>>| {
             SqsEngine::open_with_router_and_clock(

@@ -32,19 +32,6 @@ impl BranchStore {
     }
 
     /// Include retiring frames that a user-visible branch listing omits.
-    pub fn unresolved_owners(&self) -> Result<Vec<String>> {
-        let snap = self.store.snapshot()?;
-        let mut ids = Vec::new();
-        crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
-            let frame = decode_ref(value)?;
-            if frame.owner.is_some_and(|o| !o.is_qualified()) {
-                ids.push(frame.branch_id.as_str().to_owned());
-            }
-            Ok(())
-        })?;
-        Ok(ids)
-    }
-
     /// List all branches in the catalog, optionally filtered by [`BranchScope`].
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         let snap = self.store.snapshot()?;

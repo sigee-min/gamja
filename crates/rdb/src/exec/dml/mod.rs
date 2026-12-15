@@ -474,7 +474,8 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         db: &DatabaseMeta,
     ) -> RdbResult<(RdbTxId, bool)> {
-        crate::storage::branch_io::RdbBranchAdapter::new(self, session).upgrade_database(db)?;
+        crate::storage::branch_io::RdbBranchAdapter::new(self, session)
+            .validate_database_branch(db)?;
         if let Some(tx_id) = session.tx_id {
             self.check_transaction_database(tx_id, db)?;
             Ok((tx_id, false))

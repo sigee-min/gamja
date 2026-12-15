@@ -8,7 +8,6 @@ use crate::store::{
         events::{FeatureGateActivatedPayload, encode_event_data},
     },
     commands::{ApplyOutcome, RaftMeta, RejectedKind, RotateScimTokenCmd},
-    feature_gate,
     snapshot::{SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -22,27 +21,13 @@ fn validate_activation(
     tx: &kv::WriteTransaction<'_>,
     gate: &ClusterFeatureGate,
 ) -> ApplyResult<()> {
-    let floor = feature_gate::parse_version(&gate.min_node_version)
-        .ok_or_else(|| ApplyRejection::invalid_arg("invalid feature gate version"))?;
-    if feature_gate::qualified_active(gate) && !feature_gate::branch_active(gate) {
-        return Err(ApplyRejection::invalid_arg("qualified owners require BranchFrameV2").into());
-    }
-    if floor
-        .cmp_precedence(&feature_gate::reader_floor(gate))
-        .is_lt()
-    {
-        return Err(ApplyRejection::invalid_arg("feature gate below branch reader minimum").into());
-    }
+    let floor = semver::Version::parse(&gate.min_node_version)
+        .map_err(|_| ApplyRejection::invalid_arg("invalid feature gate version"))?;
     if let Some(current) =
         FEATURE_GATE_CODEC.get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?
     {
-        if (feature_gate::branch_active(&current) && !feature_gate::branch_active(gate))
-            || (feature_gate::qualified_active(&current) && !feature_gate::qualified_active(gate))
-        {
-            return Err(ApplyRejection::conflict("branch frame activation is irreversible").into());
-        }
-        let previous = feature_gate::parse_version(&current.min_node_version)
-            .ok_or_else(|| ApplyRejection::conflict("invalid persisted feature gate floor"))?;
+        let previous = semver::Version::parse(&current.min_node_version)
+            .map_err(|_| ApplyRejection::conflict("invalid persisted feature gate floor"))?;
         if floor.cmp_precedence(&previous).is_lt() {
             return Err(
                 ApplyRejection::conflict("feature gate advanced, retry verification").into(),
@@ -54,8 +39,8 @@ fn validate_activation(
     for row in agents.iter()? {
         let (_, value) = row?;
         let agent = AGENTS_TABLE.codec().decode(value.value())?;
-        let version = feature_gate::parse_version(feature_gate::agent_version(&agent));
-        if !feature_gate::healthy(&agent) || !feature_gate::meets(version.as_ref(), &floor) {
+        let version = semver::Version::parse(crate::store::agent_version(&agent)).ok();
+        if !crate::store::healthy(&agent) || !crate::store::meets(version.as_ref(), &floor) {
             return Err(ApplyRejection::conflict(format!(
                 "agent {} no longer eligible, retry verification",
                 agent.node_id
@@ -71,7 +56,7 @@ fn validate_activation(
     for row in groups.iter()? {
         let (_, value) = row?;
         let group = REPLICA_GROUPS_TABLE.codec().decode(value.value())?;
-        let (count, quorum) = feature_gate::group_health(&group, &healthy);
+        let (count, quorum) = crate::store::group_health(&group, &healthy);
         if group.sub_quorum_fail_closed || count < quorum {
             return Err(ApplyRejection::conflict("group lost quorum, retry verification").into());
         }

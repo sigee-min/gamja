@@ -159,13 +159,7 @@ impl ControllerStore {
                 if let Ok(hash) = delta.compute_delta_hash() {
                     delta.delta_hash = hash;
                 }
-                return (
-                    to_revision,
-                    last_epoch,
-                    Some(delta),
-                    None,
-                    gate.map(|g| snap.topology.filter_gate(g)),
-                );
+                return (to_revision, last_epoch, Some(delta), None, gate);
             }
         }
 
@@ -204,7 +198,7 @@ impl ControllerStore {
             epoch,
             Some(overflow_delta),
             Some(full),
-            Some(snap.topology.effective_gate()),
+            Some(snap.topology.feature_gate.clone()),
         )
     }
 }

@@ -229,10 +229,8 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
     let worm = pool.worm_lock_store();
     let base_gen = worm.capture_baseline_snapshot().unwrap();
 
-    let branch_store = BranchStore::new(
-        pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branch_store =
+        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()));
     let recovery_branch = BranchId::parse("worm/pre-attack").unwrap();
     branch_store
         .create_branch(&CreateBranchReq {
@@ -303,10 +301,7 @@ fn worm_lock_protects_receipts_and_branches_from_offline_and_online_gc_until_exp
 
     let (worm, branch_store) = (
         pool.worm_lock_store(),
-        BranchStore::new(
-            pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire()),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ),
+        BranchStore::new(pool.raw_store_with_cap(volume::RawStoreTestCapability::acquire())),
     );
     assert!(matches!(
         worm.delete_or_expire_worm_lock("worm-gc-1", 69_999),

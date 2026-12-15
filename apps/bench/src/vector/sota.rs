@@ -327,7 +327,6 @@ pub fn bench_multi_partition_pushdown(
     args: &Args,
     corpus: &DenseCorpus,
     truth: &[HashSet<usize>],
-    branch_frame_format: contracts::branch::BranchFrameFormatSource,
 ) -> Result<MultiPartitionPushdownReport> {
     let partitions = 4usize;
     let shard_dir = args.directory.join("pushdown_shards");
@@ -345,7 +344,7 @@ pub fn bench_multi_partition_pushdown(
             store.block_container(),
             Some(Arc::clone(&store)),
         )?);
-        let eng = Arc::new(TableEngine::new(store, slab, branch_frame_format.clone()));
+        let eng = Arc::new(TableEngine::new(store, slab));
         eng.create_table(&schema)?;
         shards.push(eng);
     }
