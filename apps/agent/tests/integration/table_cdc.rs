@@ -1,6 +1,5 @@
 use super::k4_harness::{
-    DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_kv,
-    assert_zero_residual_storage,
+    DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_storage,
 };
 use contracts::table::{
     AttributeType, AttributeValue, CdcEventKind, DeleteItemReq, GetItemReq, Item, KeyAttribute,
@@ -140,38 +139,54 @@ fn write_transition(node: &AgentNode, table_id: TableId, sequence: usize) -> Res
 }
 
 #[test]
-fn cdc_images_survive_four_shard_failover() -> Result<()> {
-    exercise_recovery(false)?;
-    exercise_recovery(true)
+fn cdc_images_survive_four_shard_restart() -> Result<()> {
+    exercise_recovery(&[false])
 }
 
-fn exercise_recovery(swap_roles: bool) -> Result<()> {
+#[test]
+fn cdc_images_survive_four_shard_failover() -> Result<()> {
+    exercise_recovery(&[true])
+}
+
+#[test]
+fn cdc_images_survive_four_shard_failback() -> Result<()> {
+    exercise_recovery(&[true, true])
+}
+
+fn exercise_recovery(swap_on_restart: &[bool]) -> Result<()> {
     const GROUP: u8 = 59;
     let mut pair = K4ReplicatedAgentPair::start("cdc-recovery", GROUP)?;
     let ids = streamed_tables(pair.primary())?;
-    for &id in &ids {
-        for sequence in 1..=2 {
-            write_transition(pair.primary(), id, sequence)?;
-            check_stream(pair.follower(), id, sequence)?;
+    for (stage, end) in [2, 4, 6].into_iter().enumerate() {
+        for &id in &ids {
+            for sequence in end - 1..=end {
+                write_transition(pair.primary(), id, sequence)?;
+                check_stream(pair.follower(), id, sequence)?;
+            }
+        }
+        if let Some(&swap_roles) = swap_on_restart.get(stage) {
+            pair.restart(swap_roles)?;
+            for &id in &ids {
+                check_stream(pair.primary(), id, end)?;
+                check_stream(pair.follower(), id, end)?;
+            }
         }
     }
-    pair.restart(swap_roles)?;
+
     let node = pair.primary();
-    for &id in &ids {
-        check_stream(node, id, 2)?;
-    }
     let mut prefixes = Vec::new();
     for id in ids {
-        for sequence in 3..=6 {
-            write_transition(node, id, sequence)?;
-            check_stream(pair.follower(), id, sequence)?;
-        }
         let shard = node.microstore_shard_for_key(&id.0.to_be_bytes());
         node.table_router().unwrap().delete_table(id)?;
         shard.runtime().read_fence()?;
         prefixes.push(table::keys::table_prefix(id)?);
     }
     let refs: Vec<_> = prefixes.iter().map(Vec::as_slice).collect();
+    let assert_clean = |pair: &K4ReplicatedAgentPair| {
+        assert_zero_residual_storage(pair.primary(), &refs)?;
+        assert_zero_residual_storage(pair.follower(), &refs)
+    };
+    assert_clean(&pair)?;
     for replica in [node, pair.follower()] {
         let slab = replica.slab_fabric();
         super::test_pki()
@@ -180,15 +195,9 @@ fn exercise_recovery(swap_roles: bool) -> Result<()> {
         slab.seal_active_slab()?;
         slab.compact()?;
     }
-    assert_zero_residual_storage(node, &refs)?;
+    assert_clean(&pair)?;
     // Reopen both nodes to verify that cleanup survives replay.
     pair.restart(false)?;
-    assert_zero_residual_storage(pair.primary(), &refs)?;
-    if swap_roles {
-        // The former primary retains local slab references after failover (#1732).
-        assert_zero_residual_kv(pair.follower(), &refs)?;
-    } else {
-        assert_zero_residual_storage(pair.follower(), &refs)?;
-    }
+    assert_clean(&pair)?;
     pair.shutdown()
 }
