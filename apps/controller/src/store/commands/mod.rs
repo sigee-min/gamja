@@ -238,10 +238,11 @@ mod tests {
                 r#"{{"cmd":"create_generation_table","schema":{schema},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{dir}}}"#
             ),
             r#"{"cmd":"swap_table_generation","table_name":"docs","expected_old_table_id":42,"new_table_id":43}"#.into(),
+            format!(r#"{{"cmd":"drop_bound_rag_generation","policy_id":"bucket.docs","generation":1,"audit":{audit}}}"#),
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 57);
+        assert_eq!(ControllerCommand::METADATA.len(), 58);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

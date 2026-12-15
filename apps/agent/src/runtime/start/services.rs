@@ -548,13 +548,11 @@ pub(super) fn init_replication_and_shield(
         data.block_router.clone(),
         Arc::clone(&data.stack_branch),
     ));
-    if storage.bootstrap_handle.is_none() {
-        let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
-        auto_rag_rpc
-            .authority_engine()?
-            .auto_rag()
-            .attach_branch_reader(Arc::downgrade(&branch_reader));
-    }
+    let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
+    auto_rag_rpc
+        .authority_engine()?
+        .auto_rag()
+        .attach_branch_reader(Arc::downgrade(&branch_reader));
     let http_invoker = config
         .network
         .s3_function_endpoint

@@ -233,6 +233,21 @@ pub(super) fn handle_describe_table(
         Ok(None) => return error_response(Error::NotFound),
         Err(err) => return error_response(err),
     };
+    if matches!(peer_role, PeerRole::Agent | PeerRole::Controller) {
+        return match consensus.store().rag_description(schema.id) {
+            Ok(reply)
+                if req.table_id.is_none()
+                    && reply
+                        .binding
+                        .as_ref()
+                        .is_some_and(|r| r.active.table_id != schema.id) =>
+            {
+                error_response(Error::conflict("generation changed during describe"))
+            }
+            Ok(reply) => ok_json(&reply),
+            Err(err) => error_response(err),
+        };
+    }
     ok_json(&DescribeTableReply { schema, directory })
 }
 

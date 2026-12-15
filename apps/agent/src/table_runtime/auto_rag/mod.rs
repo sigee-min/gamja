@@ -9,6 +9,7 @@ mod bucket_policy;
 mod bucket_tests;
 mod bucket_toggle;
 mod catalog_port;
+mod cluster;
 mod event_queue;
 mod generation;
 mod reader;

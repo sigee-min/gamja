@@ -9,7 +9,7 @@ use super::{backfill::BucketBinding, reader::AutoRagListedObject, runtime::AutoR
 use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, ReconcileBucketAutoIndexResp,
-        auto_index_unsupported_topology, bucket_auto_index_policy_id,
+        bucket_auto_index_policy_id,
     },
     table::TableName,
     validation::validate_bucket_name,
@@ -27,9 +27,6 @@ impl AutoRagRuntime {
         &self,
         bucket: &str,
     ) -> Result<ReconcileBucketAutoIndexResp> {
-        if self.enrolled {
-            return Err(auto_index_unsupported_topology());
-        }
         validate_bucket_name(bucket)?;
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
@@ -55,6 +52,11 @@ impl AutoRagRuntime {
                 ));
             }
             let worker = self.zero_egress_worker();
+            if self.enrolled
+                && let Some(intent) = worker.get_bucket_creation_intent(bucket)?
+            {
+                self.finish_initial_create(&policy, &intent)?;
+            }
             let job = match worker.get_bucket_job(bucket)? {
                 Some(job) => job,
                 None => {

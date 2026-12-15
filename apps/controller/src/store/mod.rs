@@ -105,6 +105,8 @@ pub(crate) const AUDIT_LOG_TABLE: TypedStoreTable<AuditEntry> =
 pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = AUDIT_LOG_TABLE.def();
 pub(super) const TABLE_CATALOG_TABLE: TypedStoreTable<TableSchema> =
     TypedStoreTable::new("table_catalog", "corrupt table_catalog record");
+pub(super) const RAG_BINDINGS: TypedStoreTable<contracts::table::RagBinding> =
+    TypedStoreTable::new("rag_binding", "corrupt rag_binding record");
 pub(super) const TABLE_GENERATIONS_TABLE: TypedStoreTable<StoredGenerationTable> =
     TypedStoreTable::new("table_generations", "corrupt table_generations record");
 pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectorySnapshot> =
@@ -236,6 +238,7 @@ impl ControllerStore {
         tx.open_table(JOIN_TOKENS_TABLE.def())?;
         tx.open_table(AUDIT_LOG_TABLE.def())?;
         tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        tx.open_table(RAG_BINDINGS.def())?;
         tx.open_table(TABLE_GENERATIONS_TABLE.def())?;
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
         tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;

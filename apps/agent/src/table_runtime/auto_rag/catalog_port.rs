@@ -30,6 +30,19 @@ impl From<Result<Option<TableGeneration>>> for GenerationActivation {
 
 /// Table catalog operations invoked strictly by the Auto-RAG generation owner.
 pub trait AutoRagCatalogPort: Send + Sync {
+    fn read_bound(&self, _policy: &str, _name: &TableName) -> Result<transport::RagTableReply> {
+        Err(Error::Unauthorized)
+    }
+    fn create_generation(
+        &self,
+        _req: &transport::CreateBoundRagGeneration,
+    ) -> Result<transport::RagTableReply> {
+        Err(Error::Unauthorized)
+    }
+    fn drop_generation(&self, _policy: &str, _generation: u64) -> Result<()> {
+        Err(Error::Unauthorized)
+    }
+
     fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema>;
 
     fn get_table_by_id(&self, id: TableId) -> Result<TableSchema>;

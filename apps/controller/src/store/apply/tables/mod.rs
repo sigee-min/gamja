@@ -227,6 +227,18 @@ pub(super) fn apply_tables_command(
     cmd: ControllerCommand,
 ) -> ApplyResult {
     publication::check_conflicts(tx, &cmd)?;
+    match &cmd {
+        ControllerCommand::DeleteTable { table_name, .. }
+            if super::rag::by_name(tx, table_name)?.is_some() =>
+        {
+            return Err(ApplyRejection::conflict("use bound generation drop").into());
+        }
+        ControllerCommand::DropGenerationTable { table_id, .. }
+        | ControllerCommand::UpdateTableSchema { table_id, .. } => {
+            super::rag::refuse_bound_id(tx, *table_id)?
+        }
+        _ => {}
+    }
     match cmd {
         ControllerCommand::TablePublication { step } => publication::apply(tx, meta, step),
         ControllerCommand::CreateTable {
@@ -300,17 +312,12 @@ pub(super) fn apply_tables_command(
                 audit: audit.map(|a| *a),
             },
         ),
-        ControllerCommand::CreateGenerationTable(cmd) => {
-            super::table_generations::apply_create_generation_table(
-                tx,
-                meta,
-                cmd.schema,
-                cmd.generation,
-                cmd.directory,
-                cmd.replica_groups,
-                cmd.audit,
-            )
-        }
+        ControllerCommand::CreateGenerationTable(cmd) => super::rag::create(tx, meta, *cmd),
+        ControllerCommand::DropBoundRagGeneration {
+            policy_id,
+            generation,
+            audit,
+        } => super::rag::drop_bound(tx, meta, policy_id, generation, *audit),
         ControllerCommand::SwapTableGeneration {
             table_name,
             expected_old_table_id,

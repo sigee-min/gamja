@@ -36,13 +36,14 @@ impl AutoRagRuntime {
     }
 
     pub(super) fn step_bucket_jobs_locked(&self, page_limit: usize) -> Result<usize> {
-        if self.enrolled {
-            return Ok(0);
-        }
         io::with_class(io::Class::Background, || {
+            let mut first_error = if self.enrolled {
+                self.resume_creations().err()
+            } else {
+                None
+            };
             let jobs = self.zero_egress_worker().list_bucket_jobs()?;
             let mut work_done = 0usize;
-            let mut first_error = None;
             for job in jobs {
                 match self.advance_single_job(job, page_limit) {
                     Ok(work) => work_done = work_done.saturating_add(work),
@@ -77,6 +78,10 @@ impl AutoRagRuntime {
 
         let expected_epoch = *self.policy_gate.read();
         let Some(policy) = self.get_policy(&job.policy_id)? else {
+            if self.enrolled && job.owned {
+                self.finish_deletion(&job)?;
+                return Ok(1);
+            }
             return Ok(work);
         };
         self.check_binding(&policy)?;
@@ -151,13 +156,25 @@ impl AutoRagRuntime {
             }
 
             let table_name = TableName::parse(&job.target_table)?;
+            if self.enrolled && self.controller_binding(&job)?.retiring.is_some() {
+                return Ok(work);
+            }
             self.catalog_port().swap_table_generation(
                 &table_name,
                 job.active_table_id,
                 pending.table_id,
                 &|| self.generation_activation_time().max(job.activated_at),
             )?;
-            self.checkpoint_generation_swap(&mut job, pending)?;
+            if self.enrolled {
+                if !matches!(
+                    self.recover_bucket_binding(&policy, &mut job)?,
+                    BucketBinding::Recovered
+                ) {
+                    return Err(Error::conflict("swap did not activate expected generation"));
+                }
+            } else {
+                self.checkpoint_generation_swap(&mut job, pending)?;
+            }
             return Ok(work.max(1));
         }
 
@@ -230,6 +247,40 @@ impl AutoRagRuntime {
             )));
         }
         let name = TableName::parse(&job.target_table)?;
+        if self.enrolled && job.owned {
+            let row = self.controller_binding(job)?;
+            if let Some(pending) = job.pending_generation.clone() {
+                let matches = |s: &contracts::table::RagGeneration| {
+                    s.table_id == pending.table_id
+                        && s.generation == pending.generation
+                        && s.provider_fingerprint == pending.provider_fingerprint
+                };
+                if matches(&row.active)
+                    && row.retiring.as_ref().is_some_and(|r| {
+                        r.table_id == job.active_table_id && r.generation == job.active_generation
+                    })
+                {
+                    let at = row
+                        .active
+                        .activated_at_ms
+                        .ok_or_else(|| Error::corruption("missing activation after swap"))?;
+                    self.record_activation(job, pending, at)?;
+                    return Ok(BucketBinding::Recovered);
+                }
+                if !row.pending.as_ref().is_some_and(matches) {
+                    return Err(Error::conflict("pending generation changed"));
+                }
+            }
+            if row.active.table_id != job.active_table_id
+                || row.active.generation != job.active_generation
+                || row.active.provider_fingerprint != job.active_provider_fingerprint
+                || row.active.activated_at_ms != Some(job.activated_at)
+            {
+                return Err(Error::conflict("active generation changed"));
+            }
+            self.prepare_pending(policy, job)?;
+            return Ok(BucketBinding::Active);
+        }
         let binding = match self.catalog_port().get_table_by_name(&name) {
             Ok(binding) => binding,
             Err(Error::NotFound) => return Ok(BucketBinding::Broken(Error::NotFound)),
@@ -289,6 +340,15 @@ impl AutoRagRuntime {
             job.active_table_id,
             pending.table_id,
         )?;
+        self.record_activation(job, pending, activated_at)
+    }
+
+    fn record_activation(
+        &self,
+        job: &mut BucketAutoIndexJobRecord,
+        pending: PendingGeneration,
+        activated_at: u64,
+    ) -> Result<()> {
         let checkpoint_at = now_ms();
         let drain_until_ms = checkpoint_at.saturating_add(self.generation_drain_ms());
         job.retiring_generations.push(RetiringGeneration {

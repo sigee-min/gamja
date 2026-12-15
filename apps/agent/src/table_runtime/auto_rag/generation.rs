@@ -69,12 +69,19 @@ impl AutoRagRuntime {
                         );
                         continue;
                     }
+                    if self.enrolled {
+                        catalog.drop_generation(&job.policy_id, generation.generation)?;
+                    }
                     match catalog.delete_hidden_generation_table(generation.table_id) {
                         Ok(()) | Err(Error::NotFound) => {}
                         Err(err) => return Err(err),
                     }
                 }
-                Err(Error::NotFound) => {}
+                Err(Error::NotFound) => {
+                    if self.enrolled {
+                        catalog.drop_generation(&job.policy_id, generation.generation)?;
+                    }
+                }
                 Err(err) => return Err(err),
             }
             worker.delete_generation_manifests(&job.policy_id, generation.generation)?;
@@ -121,11 +128,6 @@ impl AutoRagRuntime {
         as_of: Option<u64>,
         create: impl FnOnce(Option<TableId>) -> Result<T>,
     ) -> Result<T> {
-        // Enrolled deployments have no local generation binding. Never hold
-        // the worker lock across remote reservation or participant calls.
-        if self.enrolled {
-            return create(None);
-        }
         let _process_guard = self.process_lock.lock();
         let table_id = scope.parse::<u64>().ok().map(TableId);
         let binding = self.branch_generation(
@@ -144,9 +146,6 @@ impl AutoRagRuntime {
         fork_as_of: u64,
         named: Option<(&BranchRef, &dyn AutoRagBranchReader)>,
     ) -> Result<Option<BranchGeneration>> {
-        if self.enrolled {
-            return Ok(None);
-        }
         for job in self.zero_egress_worker().list_bucket_jobs()? {
             if !job.owned
                 || named.is_some_and(|(branch, _)| !generation_scope_matches(&job, &branch.scope))

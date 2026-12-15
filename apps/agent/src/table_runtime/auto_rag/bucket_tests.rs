@@ -19,7 +19,7 @@ use contracts::{
     auto_rag::{
         AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, EmbedEndpointConfig,
         GenerationRetirement, PutBucketAutoIndexReq, is_auto_index_id_conflict,
-        is_auto_index_table_conflict, is_auto_index_unsupported_topology,
+        is_auto_index_table_conflict,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     branch::{
@@ -2391,17 +2391,10 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
             .with_table_id_authority(Arc::new(UnreachableTableIdAuthority)),
         );
         let rpc = AgentAutoRagRpc::new(Arc::clone(&enrolled));
-        for request in [
-            AutoRagRpcReq::PutBucketAutoIndex(put_req("enrolled", true)),
-            AutoRagRpcReq::PutBucketAutoIndex(put_req("enrolled", false)),
-            AutoRagRpcReq::ReconcileBucketAutoIndex {
-                bucket: "enrolled".into(),
-            },
-        ] {
-            assert!(is_auto_index_unsupported_topology(
-                &rpc.handle(request).unwrap_err()
-            ));
-        }
+        assert!(matches!(
+            rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(put_req("enrolled", true))),
+            Err(Error::OutcomeUnknown(_))
+        ));
         let rt = enrolled.metadata_authority_engine()?;
         assert!(rt.auto_rag().list_policies_masked()?.is_empty());
         assert!(
@@ -3179,3 +3172,4 @@ fn reindex_repairs_acknowledged_changes_across_restart_before_binding() -> Resul
     fixture.workers.shutdown()?;
     Ok(())
 }
+mod enrolled;

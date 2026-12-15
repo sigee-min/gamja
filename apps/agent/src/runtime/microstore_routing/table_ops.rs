@@ -105,6 +105,85 @@ impl MicroStoreTableRouter {
             .map(|schema| (*schema).clone())
     }
 
+    /// Project a linearizable controller read. The name is always resolved at
+    /// the controller on enrolled agents, including during a partial projection.
+    pub(crate) fn project_rag(
+        &self,
+        policy: &str,
+        request: &transport::DescribeTableRequest,
+    ) -> Result<transport::RagTableReply> {
+        let _ddl = self.ddl_lock.lock();
+        let reply = self.publication_client()?.describe_rag_table(request)?;
+        let Some(row) = &reply.binding else {
+            return Ok(reply);
+        };
+        if row.policy_id != policy {
+            return Err(Error::conflict("generation belongs to a different policy"));
+        }
+        let schema = &reply.schema;
+        let slot = row
+            .slots()
+            .find(|g| g.table_id == schema.id)
+            .ok_or_else(|| Error::conflict("generation no longer bound"))?;
+        if schema.name != row.table_name || schema.is_platform_managed() {
+            return Err(Error::conflict("invalid generation schema"));
+        }
+        let name = TableName::parse(&schema.name)?;
+        let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
+        let runtime = self.resolve_shard_engine(&shard)?;
+        let engine = runtime.engine();
+        match runtime.get_table_schema(schema.id) {
+            Err(Error::NotFound) => {
+                let mut meta = slot.metadata();
+                meta.activated_at_ms = None;
+                engine.create_hidden_generation_table(schema, &meta)?;
+            }
+            Ok(local) if local == *schema => {}
+            Ok(_) => return Err(Error::conflict("generation schema changed")),
+            Err(err) => return Err(err),
+        }
+        if row.active.table_id == schema.id {
+            if engine
+                .get_table_generation(schema.id)?
+                .is_some_and(|meta| meta == slot.metadata() && meta.activated_at_ms.is_some())
+            {
+                return Ok(reply);
+            }
+            let timestamp = slot
+                .activated_at_ms
+                .ok_or_else(|| Error::corruption("missing generation activation"))?;
+            if let Some(old) = &row.retiring {
+                let source = self.shard_for_table(old.table_id)?;
+                if source.shard_id == shard.shard_id {
+                    match runtime.get_table_schema_by_name(&name) {
+                        Ok(current) if current.id == old.table_id => {
+                            engine.swap_table_name_binding(
+                                &name,
+                                old.table_id,
+                                schema.id,
+                                &|| timestamp,
+                            )?;
+                        }
+                        Ok(_) | Err(Error::NotFound) => {}
+                        Err(err) => return Err(err),
+                    }
+                } else {
+                    self.resolve_shard_engine(&source)?
+                        .engine()
+                        .unbind_table_name_if(&name, old.table_id)?;
+                }
+            }
+            if engine
+                .get_table_generation(schema.id)?
+                .and_then(|g| g.activated_at_ms)
+                .is_none()
+            {
+                engine.bind_table_name_for_generation(&name, schema.id, &|| timestamp)?;
+            }
+        }
+        Ok(reply)
+    }
+
     /// Creates a name-bound table from `spec` with initial catalog [`TableGeneration`] metadata.
     pub fn create_table_with_generation(
         &self,
@@ -154,6 +233,16 @@ impl MicroStoreTableRouter {
         &self,
         table_id: TableId,
     ) -> Result<Option<TableGeneration>> {
+        if self.config.enrolled {
+            let reply = self
+                .publication_client()?
+                .describe_rag_table(&transport::DescribeTableRequest::by_id(table_id))?;
+            return Ok(reply.binding.and_then(|row| {
+                row.slots()
+                    .find(|s| s.table_id == table_id)
+                    .map(|s| s.metadata())
+            }));
+        }
         self.engine_for_table(table_id)?
             .engine()
             .get_table_generation(table_id)
@@ -169,6 +258,16 @@ impl MicroStoreTableRouter {
         new_id: TableId,
         clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
+        if self.config.enrolled {
+            return Ok(self
+                .publication_client()?
+                .swap_table_generation(&transport::SwapTableGenerationRequest {
+                    table_name: name.as_str().into(),
+                    expected_old_table_id: expected_old_id,
+                    new_table_id: new_id,
+                })?
+                .schema);
+        }
         expected_old_id.validate()?;
         new_id.validate()?;
         let _ddl = self.ddl_lock.lock();

@@ -190,6 +190,26 @@ pub(crate) async fn handle_request(
             )
             .await
         }
+        transport::CREATE_BOUND_RAG_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                generations::GENERATION_OWNER_ROLES,
+                "bound generation create failed",
+                generations::create_bound,
+            )
+            .await
+        }
+        transport::DROP_BOUND_RAG_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                generations::GENERATION_OWNER_ROLES,
+                "bound generation drop failed",
+                generations::drop_bound,
+            )
+            .await
+        }
         transport::CREATE_GENERATION_TABLE_PATH => {
             dispatch_write(
                 consensus,

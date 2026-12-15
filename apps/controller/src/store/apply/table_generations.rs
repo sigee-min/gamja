@@ -163,14 +163,38 @@ pub(super) fn apply_swap_table_generation(
         .into());
     }
 
+    let mut row = super::rag::by_name(tx, &table_name)?;
+    let retired = if let Some(row) = &mut row {
+        let mut pending = row
+            .pending
+            .take()
+            .ok_or_else(|| ApplyRejection::conflict("no pending generation"))?;
+        if row.active.table_id != expected_old_table_id
+            || pending.table_id != new_table_id
+            || row.retiring.is_some()
+        {
+            return Err(ApplyRejection::conflict("binding swap CAS mismatch").into());
+        }
+        let actor = audit
+            .as_ref()
+            .ok_or_else(|| ApplyRejection::invalid_arg("missing activation time"))?;
+        super::rag::require_owner(tx, actor, expected_old_table_id)?;
+        let ts = actor.timestamp_ms;
+        pending.activated_at_ms = Some(ts.max(row.active.activated_at_ms.unwrap_or_default()));
+        let retired = row.active.metadata();
+        row.retiring = Some(std::mem::replace(&mut row.active, pending));
+        Some(retired)
+    } else {
+        None
+    };
     // Move active schema into TABLE_GENERATIONS_TABLE for draining, and promote new_entry into TABLE_CATALOG_TABLE.
     let retired_entry = StoredGenerationTable {
         schema: old_schema.clone(),
-        generation: TableGeneration {
+        generation: retired.unwrap_or_else(|| TableGeneration {
             n: new_entry.generation.n.saturating_sub(1),
             provider_fingerprint: format!("retired-{}", old_schema.id.get()),
             activated_at_ms: None,
-        },
+        }),
     };
     let old_key = old_schema.id.get().to_be_bytes();
     gen_tbl.remove(new_key.as_slice())?;
@@ -195,8 +219,9 @@ pub(super) fn apply_swap_table_generation(
     meta.revision = meta.revision.saturating_add(1);
     meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
 
-    let delta = SnapshotDelta {
+    let mut delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
+            delete_tables: vec![(expected_old_table_id, table_name)],
             upsert_tables: vec![new_entry.schema],
             upsert_generation_tables: vec![retired_entry],
             delete_generation_tables: vec![new_table_id],
@@ -204,6 +229,9 @@ pub(super) fn apply_swap_table_generation(
         },
         ..SnapshotDelta::default()
     };
+    if let Some(row) = row {
+        super::rag::commit(tx, &mut delta, row)?;
+    }
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,

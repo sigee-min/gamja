@@ -6,6 +6,7 @@ mod events;
 pub(in crate::store) mod ops;
 mod pki;
 mod platform_ids;
+mod rag;
 pub(in crate::store) mod shield;
 mod table_generations;
 mod tables;

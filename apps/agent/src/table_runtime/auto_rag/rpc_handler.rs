@@ -147,6 +147,34 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
 }
 
 impl AutoRagCatalogPort for WeakRouterTableTarget {
+    fn read_bound(&self, policy: &str, name: &TableName) -> Result<transport::RagTableReply> {
+        self.router()?.project_rag(
+            policy,
+            &transport::DescribeTableRequest::by_name(name.as_str()),
+        )
+    }
+    fn create_generation(
+        &self,
+        req: &transport::CreateBoundRagGeneration,
+    ) -> Result<transport::RagTableReply> {
+        let router = self.router()?;
+        let reply = router
+            .publication_client()?
+            .create_bound_rag_generation(req)?;
+        router.project_rag(
+            &req.policy_id,
+            &transport::DescribeTableRequest::by_id(reply.schema.id),
+        )
+    }
+    fn drop_generation(&self, policy: &str, generation: u64) -> Result<()> {
+        self.router()?
+            .publication_client()?
+            .drop_bound_rag_generation(&transport::DropBoundRagGeneration {
+                policy_id: policy.into(),
+                generation,
+            })
+    }
+
     fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.router()?.get_table_schema_by_name(name)
     }

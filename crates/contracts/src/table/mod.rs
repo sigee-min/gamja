@@ -4,6 +4,8 @@
 //! ports, and compact `GJTB01` binary wire codecs. Zero `volume`, `pool`, or HTTP runtime
 //! dependencies cross this boundary.
 
+mod rag_binding;
+pub use rag_binding::{RagBinding, RagGeneration};
 pub mod batch_read;
 #[cfg(feature = "object")]
 pub mod branch_rpc;

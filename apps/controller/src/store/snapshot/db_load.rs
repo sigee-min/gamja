@@ -148,6 +148,9 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
         table_catalog.table_ids.insert(schema.id, Arc::clone(&name));
         table_catalog.tables.insert(name, Arc::new(schema));
     }
+    for row in crate::store::RAG_BINDINGS.scan_read(tx)? {
+        table_catalog.insert_binding(row);
+    }
     for gen_table in TABLE_GENERATIONS_TABLE.scan_read(tx)? {
         table_catalog
             .generation_tables
