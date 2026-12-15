@@ -34,6 +34,9 @@ fn unknown(_: StateError) -> Error {
 impl From<super::PublicationFailure> for Error {
     fn from(failure: super::PublicationFailure) -> Self {
         match failure {
+            super::PublicationFailure::FunctionRejected => {
+                Error::conflict("function publication rejected")
+            }
             // Same public denial as the authorization deadline recheck.
             super::PublicationFailure::Expired => Error::Unauthorized,
             super::PublicationFailure::Unconfirmed(error) => unknown(error),
@@ -725,7 +728,14 @@ impl Owners {
                 let arn =
                     contracts::authz::Arn::function(scope.region, &c.target.account, &c.name, None)
                         .to_gamja_arn();
+                use contracts::stack_rpc::function::CodeBinding;
+                let code_sha256 = match c.function_code()? {
+                    CodeBinding::Pinned(digest) => Some(digest.to_owned()),
+                    CodeBinding::InlineOrAbsent => None,
+                    CodeBinding::Inspect => return Err(Error::Unauthorized),
+                };
                 return Ok(ServiceReply::RecoveredFunction {
+                    code_sha256,
                     incarnation: id.0,
                     arn,
                     revision_id: revision_id.clone(),

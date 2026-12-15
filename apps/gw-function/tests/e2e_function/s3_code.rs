@@ -704,3 +704,177 @@ async fn signed_session_and_code_lookup_read_current_bucket_owner() {
     );
     assert_eq!(fixture.s3_get_count(), 0);
 }
+
+#[tokio::test]
+async fn signed_artifacts_are_pinned_before_staging_and_replayed_without_refetch() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use contracts::stack_rpc::{
+        self,
+        function::{CODE_SHA256, INSPECT},
+        mutation::{Action, Kind, ServiceReply},
+    };
+    use gateway_kit::http::test_support::stack::{Change, context};
+
+    let mut fixture =
+        Fixture::start_with_s3_access(PassRole::Lambda, &["arn:aws:s3:::deploy-bucket/releases/*"])
+            .await;
+    let (_server, owner) = fixture.connect_stack().await;
+    let f = &fixture;
+    super::bind_execution_role(f);
+    let bucket = "deploy-bucket";
+    f.register_bucket_owner(bucket, "root");
+    let path = format!("{FUNCTIONS}/orders");
+    let update_path = format!("{path}/code");
+    let send = async |key: &str, pin: Option<&str>, update: Option<(&str, &str)>, op: u8| {
+        let (method, target, kind, action, body) = match update {
+            None => (
+                Method::POST,
+                FUNCTIONS,
+                Kind::Function,
+                Action::Create,
+                json!({
+                    "FunctionName":"orders","Role":ROLE,"Runtime":"nodejs22.x","Handler":"index.handler",
+                    "Code":{"S3Bucket":bucket,"S3Key":key}
+                }),
+            ),
+            Some((id, revision)) => (
+                Method::PUT,
+                update_path.as_str(),
+                Kind::FunctionCode,
+                Action::Update(id.into()),
+                json!({"S3Bucket":bucket,"S3Key":key,"RevisionId":revision}),
+            ),
+        };
+        let mut req = f.prepare(method, target, Some(body));
+        let mut c = context(kind, action, &req.body);
+        c.operation_id = format!("{op:064x}");
+        c.expected_revision = None;
+        c.dependencies.insert(ROLE.into(), format!("{ROLE}/1"));
+        if let Some((_, revision)) = update {
+            c.dependencies.insert("RevisionId".into(), revision.into());
+        }
+        if let Some(digest) = pin {
+            c.dependencies.insert(CODE_SHA256.into(), digest.into());
+        }
+        req.headers.insert(
+            contracts::headers::STACK_MUTATION,
+            c.encode(&req.body).unwrap().parse().unwrap(),
+        );
+        f.sign(&mut req, target);
+        f.send(req).await
+    };
+
+    let direct = "releases/current.zip";
+    let a = zip_bytes(&[("index.js", "exports.handler = () => 1;")]);
+    let b = zip_bytes(&[("index.js", "exports.handler = () => 2;")]);
+    let first = STANDARD.encode(model::crypto::sha256(&a));
+    let second = STANDARD.encode(model::crypto::sha256(&b));
+    let packaged = format!(
+        "releases/{}.zip",
+        model::hex::encode(&model::crypto::sha256(&b))
+    );
+    for pin in [INSPECT, &first] {
+        assert_status(
+            &send("private.zip", Some(pin), None, 1).await,
+            StatusCode::FORBIDDEN,
+        );
+    }
+    assert_eq!(f.s3_get_count(), 0);
+    f.put_s3_object(bucket, direct, crate::support::MockS3Object::DecryptDenied)
+        .await;
+    assert_status(
+        &send(direct, Some(INSPECT), None, 1).await,
+        StatusCode::FORBIDDEN,
+    );
+    assert_status(
+        &send(direct, Some(&first), None, 1).await,
+        StatusCode::FORBIDDEN,
+    );
+    f.put_s3_plaintext(bucket, direct, a.clone()).await;
+    let plan = send(direct, Some(INSPECT), None, 1).await;
+    assert_status(&plan, StatusCode::OK);
+    assert!(
+        matches!(stack_rpc::decode(&plan.body).unwrap(),ServiceReply::FunctionCodeDigest(d) if d==first)
+    );
+    assert_status(&send(direct, None, None, 1).await, StatusCode::BAD_REQUEST);
+    f.put_s3_plaintext(bucket, direct, b.clone()).await;
+    assert_status(
+        &send(direct, Some(&first), None, 1).await,
+        StatusCode::PRECONDITION_FAILED,
+    );
+    f.put_s3_plaintext(bucket, direct, a.clone()).await;
+    owner.arm(Change::Policy);
+    assert_status(
+        &send(direct, Some(&first), None, 1).await,
+        StatusCode::CONFLICT,
+    );
+    owner.deny(false).unwrap();
+    f.assert_no_lambda_rows_or_blobs();
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 0);
+
+    let stored = async |digest: &str| {
+        let resp = f.request(Method::GET, &path, None, &[]).await;
+        assert_status(&resp, StatusCode::OK);
+        let row = &json_body(&resp)["Configuration"];
+        assert_eq!(row["CodeSha256"], digest);
+        row["RevisionId"].as_str().unwrap().to_owned()
+    };
+    let created = send(direct, Some(&first), None, 1).await;
+    assert_status(&created, StatusCode::OK);
+    let rev = stored(&first).await;
+    f.put_s3_plaintext(bucket, direct, b.clone()).await;
+    let gets = f.s3_get_count();
+    let retry = send(direct, Some(&first), None, 1).await;
+    assert_eq!(retry.body, created.body);
+    let ServiceReply::PublishedFunction {
+        incarnation: id,
+        code_sha256,
+    } = stack_rpc::decode(&retry.body).unwrap()
+    else {
+        panic!("missing create receipt")
+    };
+    assert_eq!(code_sha256, first);
+    assert_eq!(stored(&first).await, rev);
+    assert_eq!(f.s3_get_count(), gets);
+    assert_status(
+        &send(direct, Some(&second), None, 1).await,
+        StatusCode::CONFLICT,
+    );
+    assert_status(
+        &send(&packaged, Some(&first), None, 1).await,
+        StatusCode::CONFLICT,
+    );
+
+    let update = Some((id.as_str(), rev.as_str()));
+    f.put_s3_plaintext(bucket, &packaged, a.clone()).await;
+    assert_status(
+        &send(&packaged, Some(&second), Some((&id, "stale")), 2).await,
+        StatusCode::PRECONDITION_FAILED,
+    );
+    assert_status(
+        &send(&packaged, Some(&second), update, 2).await,
+        StatusCode::PRECONDITION_FAILED,
+    );
+    assert_eq!(stored(&first).await, rev);
+    f.put_s3_sse_kms(bucket, &packaged, b).await;
+    let changed = send(&packaged, Some(&second), update, 2).await;
+    assert_status(&changed, StatusCode::OK);
+    let next = stored(&second).await;
+    assert_ne!(next, rev);
+    f.put_s3_plaintext(bucket, &packaged, a).await;
+    let gets = f.s3_get_count();
+    let retry = send(&packaged, Some(&second), update, 2).await;
+    assert_eq!(changed.body, retry.body);
+    assert!(
+        matches!(stack_rpc::decode(&retry.body).unwrap(),ServiceReply::PublishedFunction{incarnation,code_sha256} if incarnation==id && code_sha256==second)
+    );
+    assert_eq!(f.s3_get_count(), gets);
+    assert_eq!(stored(&second).await, next);
+    assert_eq!(owner.committed.load(Ordering::SeqCst), 2);
+    assert_status(
+        &f.request(Method::DELETE, &path, None, &[]).await,
+        StatusCode::NO_CONTENT,
+    );
+    f.service.reconcile_pending_cleanups().await.unwrap();
+    f.assert_no_lambda_rows_or_blobs();
+}

@@ -566,7 +566,16 @@ pub enum ServiceReply {
         revision: Option<u64>,
         applied: Option<super::rdb::PasswordVersion>,
     },
+    /// Read-only planning result. No publication or receipt was attempted.
+    FunctionCodeDigest(String),
+    PublishedFunction {
+        incarnation: String,
+        code_sha256: String,
+    },
     RecoveredFunction {
+        /// Original S3 create pin confirmed by the receipt. The live
+        /// revision below can have advanced since that publication.
+        code_sha256: Option<String>,
         incarnation: String,
         arn: String,
         revision_id: String,

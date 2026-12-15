@@ -44,22 +44,11 @@ const OK: StatusCode = StatusCode::OK;
 const CREATED: StatusCode = StatusCode::CREATED;
 const NO_CONTENT: StatusCode = StatusCode::NO_CONTENT;
 
-#[tokio::test]
-async fn signed_function_publication_checks_revision_and_cleans_up() {
-    use contracts::{
-        headers::STACK_MUTATION,
-        stack_rpc::{
-            self,
-            mutation::{Action, Kind, ServiceReply},
-        },
-        table::{
-            AttributeValue::S, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq,
-            ReturnValues, TableKey, TablePort, platform_specs::auth_policies_spec,
-        },
+fn bind_execution_role(f: &Fixture) {
+    use contracts::table::{
+        AttributeValue::S, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
+        TableKey, TablePort, platform_specs::auth_policies_spec,
     };
-    let mut fixture = Fixture::start(PassRole::Lambda).await;
-    let _server = fixture.connect_stack().await;
-    let f = &fixture;
     let table_id = PlatformTableClient::from_unified(f.table().clone())
         .ensure_table(&auth_policies_spec())
         .unwrap();
@@ -87,6 +76,21 @@ async fn signed_function_publication_checks_revision_and_cleans_up() {
             return_values: ReturnValues::None,
         })
         .unwrap();
+}
+
+#[tokio::test]
+async fn signed_function_publication_checks_revision_and_cleans_up() {
+    use contracts::{
+        headers::STACK_MUTATION,
+        stack_rpc::{
+            self,
+            mutation::{Action, Kind, ServiceReply},
+        },
+    };
+    let mut fixture = Fixture::start(PassRole::Lambda).await;
+    let _server = fixture.connect_stack().await;
+    let f = &fixture;
+    bind_execution_role(f);
     let send = async |method: Method,
                       path: &str,
                       body: Option<serde_json::Value>,

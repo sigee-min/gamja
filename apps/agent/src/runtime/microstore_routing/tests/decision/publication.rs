@@ -953,8 +953,14 @@ fn enrolled_auto_index_rejects_writes_without_touching_any_shard() -> Result<()>
 
 const EXECUTION: &str = "arn:gamja:iam::acme:role/execution";
 
+const ZIP_DIGEST: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const OTHER_DIGEST: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
 fn function_call(lease: &Lease) -> wire::Evaluated {
     let mut e = evaluation(lease, wire::Kind::Function);
+    e.context
+        .dependencies
+        .insert("CodeSha256".into(), ZIP_DIGEST.into());
     e.context
         .dependencies
         .insert(EXECUTION.into(), format!("{EXECUTION}/1"));
@@ -978,7 +984,8 @@ fn publish_function_create(t: &MicroStoreTableRouter) -> Result<Lease> {
                 revision: "revision".into(),
                 payload: serde_json::json!({
                     "namespace":"acme","name":"orders","settings":{"role_arn":EXECUTION},
-                    "instance_id":"original","revision_id":"revision"
+                    "instance_id":"original","revision_id":"revision",
+                    "code":{"blob_key":"code/acme/orders/revision","sha256_base64":ZIP_DIGEST}
                 })
                 .to_string(),
             }),
@@ -1007,6 +1014,24 @@ fn publish_function_create(t: &MicroStoreTableRouter) -> Result<Lease> {
         condition: None,
         return_values: ReturnValues::None,
     })?;
+    let mut wrong = function_call(&lease);
+    wrong
+        .context
+        .dependencies
+        .insert("CodeSha256".into(), OTHER_DIGEST.into());
+    assert!(forward(t, wrong, create()).is_err());
+    for stale in stale_scopes(&principal()) {
+        let mut revoked = function_call(&lease);
+        revoked.guards = stale.guards;
+        assert!(matches!(
+            forward(t, revoked, create()),
+            Err(model::Error::Conflict(_))
+        ));
+        assert!(matches!(
+            recover_create(t, function_call(&lease))?,
+            wire::ServiceReply::Missing
+        ));
+    }
     let stale = function_call(&lease);
     assert!(release(t, &lease));
     let next = acquire(t, "fresh");
@@ -1025,12 +1050,106 @@ fn recover_function(t: &MicroStoreTableRouter, lease: Lease) -> Result<()> {
     assert!(release(t, &lease));
     let next = acquire(t, "takeover");
     assert!(recover_create(t, function_call(&lease)).is_err());
+    let mut changed = function_call(&next);
+    changed
+        .context
+        .dependencies
+        .insert("CodeSha256".into(), OTHER_DIGEST.into());
+    assert!(recover_create(t, changed).is_err());
     let mut mismatch = function_call(&next);
     mismatch.context.payload = [2; 32];
     assert!(recover_create(t, mismatch).is_err());
     assert!(
-        matches!(recover_create(t,function_call(&next))?,wire::ServiceReply::RecoveredFunction{incarnation,revision_id,arn} if incarnation=="original" && revision_id=="revision" && arn=="arn:gamja:function:east:acme:function:orders")
+        matches!(recover_create(t,function_call(&next))?,wire::ServiceReply::RecoveredFunction{incarnation,revision_id,arn,code_sha256:Some(pin)} if pin==ZIP_DIGEST && incarnation=="original" && revision_id=="revision" && arn=="arn:gamja:function:east:acme:function:orders")
     );
+    Ok(())
+}
+
+#[test]
+fn function_code_receipt_binds_source_revision_and_digest_across_takeover() -> Result<()> {
+    use contracts::stack_rpc::function::{Projection, Row};
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = publish_function_create(t)?;
+    let versions = platform_specs::function_versions_spec();
+    t.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![versions.clone()],
+    })?;
+    let call = |lease: &Lease| {
+        let mut e = function_call(lease);
+        let c = &mut e.context;
+        c.kind = wire::Kind::FunctionCode;
+        c.action = wire::Action::Update("original".into());
+        c.operation_id = "ac".repeat(32);
+        c.dependencies
+            .insert("RevisionId".into(), "revision".into());
+        c.dependencies
+            .insert("CodeSha256".into(), OTHER_DIGEST.into());
+        c.payload = model::ChunkId::from_bytes(
+            br#"{"S3Bucket":"deploy","S3Key":"release.zip","RevisionId":"revision"}"#,
+        )
+        .0;
+        e
+    };
+    let update = || {
+        wire::Effect::Function(Box::new(Projection {
+            instance: "original".into(),
+            previous_etag: Some("first".into()),
+            children: vec![],
+            next: Some(Row {
+                revision: "updated".into(),
+                etag: "second".into(),
+                payload: serde_json::json!({
+                    "namespace":"acme","name":"orders","settings":{"role_arn":EXECUTION},
+                    "instance_id":"original","revision_id":"updated",
+                    "code":{"blob_key":"code/acme/orders/updated","sha256_base64":OTHER_DIGEST}
+                })
+                .to_string(),
+            }),
+            cleanup: Some(Row {
+                revision: "updated".into(),
+                etag: "cleanup".into(),
+                payload: serde_json::json!({
+                    "id":"updated","namespace":"acme","function_name":"orders",
+                    "deleted_blob_keys":["code/acme/orders/revision"],"versions":[]
+                })
+                .to_string(),
+            }),
+        }))
+    };
+    let inspect = |e| forward(t, e, wire::Effect::InspectReceipt);
+    let old = call(&lease);
+    assert!(matches!(
+        inspect(call(&lease))?,
+        wire::ServiceReply::Missing
+    ));
+    assert!(release(t, &lease));
+    let next = acquire(t, "takeover");
+    assert!(matches!(
+        forward(t, old, update()),
+        Err(model::Error::Unauthorized)
+    ));
+    let table = t
+        .get_table_schema_by_name(&TableName::parse(&versions.name)?)?
+        .id;
+    assert_eq!(t.table_metrics(table)?.item_count, 0);
+    assert!(matches!(inspect(call(&next))?, wire::ServiceReply::Missing));
+    // Drop the reply, then use only the receipt to confirm this exact update.
+    drop(forward(t, call(&next), update())?);
+    let mut source = call(&next);
+    source.context.payload = [3; 32];
+    assert!(inspect(source).is_err());
+    for (key, value) in [("RevisionId", "updated"), ("CodeSha256", ZIP_DIGEST)] {
+        let mut changed = call(&next);
+        changed
+            .context
+            .dependencies
+            .insert(key.into(), value.into());
+        assert!(inspect(changed).is_err());
+    }
+    assert!(matches!(inspect(call(&next))?, wire::ServiceReply::Published(id) if id=="original"));
+    assert_eq!(t.table_metrics(table)?.item_count, 1);
     Ok(())
 }
 
@@ -1059,6 +1178,7 @@ fn function_parent_cas_fences_stale_updates_and_cleanup() -> Result<()> {
     ] {
         let call = || {
             let mut e = function_call(&lease);
+            e.context.dependencies.remove("CodeSha256");
             e.context.operation_id = format!("{op:064x}");
             e.context.action = if delete {
                 e.context.dependencies.clear();

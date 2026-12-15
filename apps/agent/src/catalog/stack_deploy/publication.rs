@@ -89,6 +89,7 @@ fn receipt_key(intent: &Intent, region: &str) -> String {
 
 #[derive(Debug)]
 pub(crate) enum PublicationFailure {
+    FunctionRejected,
     Expired,
     Unconfirmed(StateError),
 }
@@ -419,6 +420,7 @@ impl Publications {
     ) -> Result<PhysicalId> {
         self.attempt(scope, lease, descriptor, owner)
             .map_err(|failure| match failure {
+                PublicationFailure::FunctionRejected => storage("function publication rejected"),
                 PublicationFailure::Expired => storage("publication authorization expired"),
                 PublicationFailure::Unconfirmed(error) => error,
             })
@@ -440,10 +442,19 @@ impl Publications {
             return Err(storage("invalid publication scope or incarnation").into());
         }
         let mut h = self.header(&db)?;
-        let deadline = h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
+        let function = intent.address.kind == stack::engine::ResourceKind::Function;
+        let deadline = match h.check_publication(lease, self.0.router.decision_clock.now_ms()) {
+            Err(StateError::LeaseLost { .. }) if function => {
+                return Err(PublicationFailure::FunctionRejected);
+            }
+            result => result?,
+        };
         let binding = digest(descriptor)?;
         if let Some(r) = self.receipt(&db, &h, scope.region, intent)? {
             if r.binding != binding || r.incarnation != descriptor.incarnation {
+                if function {
+                    return Err(PublicationFailure::FunctionRejected);
+                }
                 return Err(storage("publication descriptor conflict").into());
             }
             let current = self.header(&db)?;
@@ -577,8 +588,15 @@ impl Publications {
                 return Err(PublicationFailure::Expired);
             }
             if outcome != Outcome::Commit {
+                if function && evidence.settled() {
+                    return Err(PublicationFailure::FunctionRejected);
+                }
                 return Err(storage("publication aborted").into());
             }
+        } else if function && matches!(result, Err(model::Error::Conflict(_))) {
+            // A failed predicate before the owner vote cannot publish this
+            // fresh bundle. Preserve unknown outcomes on ambiguous delivery.
+            return Err(PublicationFailure::FunctionRejected);
         }
         result.map_err(storage)?;
         Ok(receipt.incarnation)

@@ -141,7 +141,7 @@ async fn stack_delete_reserves_epochs_receipt_and_header_before_publication() {
         payload: [0; 32],
     };
     let err = service
-        .publish_stack(request(), &context, |_| async {
+        .publish_stack(request(), &context, None, |_| async {
             panic!("oversized delete reached publication")
         })
         .await
@@ -154,7 +154,7 @@ async fn stack_delete_reserves_epochs_receipt_and_header_before_publication() {
     assert!(err.detail().contains("92 children"));
     store.delete_alias(NS, "limit", "blue").await.unwrap();
     service
-        .publish_stack(request(), &context, |image| async {
+        .publish_stack(request(), &context, None, |image| async {
             let actions = image.publication(&context, |_| Ok(TableId(1))).unwrap();
             let guards = EpochGuards::new(None, None, None, None, 100).unwrap();
             let mut id = 1;
