@@ -20,18 +20,7 @@ MAIN_ONLY = {
 # Nonstandard module trees whose names differ from the Cargo target.
 FIXTURES = {
     ("gamja-gw-s3", "suite"): {"lib"},
-    ("stack", "fixtures"): {"test:spec"},
-    ("stack", "support"): {"test:reconcile_engine"},
-    ("stack", "performance"): {"test:reconcile_engine"},
-    ("function", "support"): {"test:esm_hardening", "test:esm_integration"},
-    (CONSOLE_PACKAGE, "common"): {"test:integration"},
-    ("gamja-gw-kvstore", "common"): {"test:e2e_control_api", "test:e2e_kvstore",
-                                      "test:e2e_kvstore_session", "test:e2e_plane_isolation"},
-    ("gamja-gw-rdb", "common"): {"test:rdb_browser_typed_seek", "test:data_api_result_cap",
-                                 "test:console_rdb_cookie", "test:data_api_bounds_and_tx_iam",
-                                 "test:branch_projection_migration", "test:e2e_conformance"},
-    ("gamja-edge", "common"): {"test:upstream_tls_parity", "test:h2c_and_sse", "test:mtls_and_rotation",
-                               "test:tcp_frontdoor", "test:security_and_lifecycle"},
+    ("function", "support"): {"test:integration"},
 }
 CONTRACTS = {"contracts": {"test:architecture", "test:decision_evidence"}}
 
@@ -121,14 +110,14 @@ def binary_ids(targets):
 
 def cargo_groups(scope):
     """Cargo applies each target switch to every selected package. Keep unit
-    consumers apart from roots with homonymous integration targets. A fixture
-    subset gets its own group to avoid selecting a sibling's namesake."""
+    consumers apart from roots with homonymous integration targets. Subsets
+    can share a build exactly when they select the same switches."""
     if scope["full"]:
         return [(scope["test_packages"], ["--workspace"])]
     groups = {}
     for pkg, keys in sorted(scope["targets"].items()):
-        group = ("@libs" if keys == ["lib"] else "@owners"
-                 if pkg in scope["standard_packages"] and pkg not in MAIN_ONLY else pkg)
+        group = ("@owners" if keys != ["lib"] and pkg in scope["standard_packages"]
+                 and pkg not in MAIN_ONLY else tuple(keys))
         groups.setdefault(group, []).append(pkg)
     result = []
     for packages in groups.values():
@@ -138,7 +127,7 @@ def cargo_groups(scope):
             flags.append("--" + kind)
             if name:
                 flags.append(name)
-        if "auth" in packages and any(k.startswith("test:") for k in scope["targets"]["auth"]):
+        if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
             flags.extend(["--features", "auth/scim-admin"])
         result.append((packages, flags))
     return result

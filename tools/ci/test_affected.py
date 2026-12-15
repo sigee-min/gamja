@@ -106,7 +106,8 @@ class CiScopeTest(unittest.TestCase):
         crate = next(p for p in new["packages"] if p["name"] == "core")
         target = next(t for t in crate["targets"] if t["name"] == "only")
         target.update(name="renamed", src_path=target["src_path"].replace("only.rs", "renamed.rs"))
-        scope = affected.ci_scope(["crates/core/tests/only.rs", "crates/core/tests/renamed.rs"],
+        scope = affected.ci_scope(["crates/core/tests/only.rs", "crates/core/tests/only/child.rs",
+                                   "crates/core/tests/renamed.rs"],
                                   new, base_metadata=old)
         self.assertEqual(scope["targets"], {"core": ["test:renamed"]})
         self.assertEqual(scope["consumers"], [])
@@ -261,8 +262,31 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(set(affected.ci_scope([fixture], old)["test_packages"]), broad)
 
     def test_directory_entry_point_owns_its_sibling_modules(self):
-        scope = affected.ci_scope(["crates/sqs/tests/catalog_delete_race/support.rs"], self.metadata)
-        self.assertEqual(scope["targets"], {"sqs": ["test:catalog_delete_race"]})
+        scope = affected.ci_scope(["crates/sqs/tests/integration/catalog_delete_race/support.rs"], self.metadata)
+        self.assertEqual(scope["targets"], {"sqs": ["test:integration"]})
+
+    def test_shared_integration_flags_do_not_select_isolated_siblings(self):
+        scope = affected.ci_scope([
+            "apps/console/tests/integration/ts_wire_contract.rs",
+            "apps/gw-rdb/tests/common/mod.rs",
+            "crates/auth/tests/integration/identity_flow.rs",
+            "crates/function/tests/integration/aws_contract.rs",
+            "crates/sqs/tests/integration/engine.rs",
+        ], self.metadata)
+        packages = ["auth", "function", "gamja-console", "gamja-gw-rdb", "sqs"]
+        self.assertEqual(scope["targets"], {p: ["test:integration"] for p in packages})
+        self.assertEqual(targets.cargo_groups(scope), [
+            (packages, [arg for p in packages + ["workspace-hack"] for arg in ("-p", p)]
+             + ["--test", "integration"])
+        ])
+        self.assertFalse(targets.needs_sandbox(scope, packages))
+
+    def test_feature_gated_auth_fixture(self):
+        for path, keys in (("scim/scim_revocation.rs", ["test:scim"]),
+                           ("common/mod.rs", ["test:integration", "test:scim"])):
+            scope = affected.ci_scope(["crates/auth/tests/" + path], self.metadata)
+            self.assertEqual(scope["targets"], {"auth": keys})
+            self.assertEqual(targets.cargo_groups(scope)[0][1][-2:], ["--features", "auth/scim-admin"])
 
     def test_tree_faults_owns_fast_integration_target(self):
         scope = affected.ci_scope(["crates/volume/tests/integration/tree_faults.rs"], self.metadata)
@@ -327,7 +351,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             ("tools/deploy/components.json", ["docker", "helm"]),
             ("crates/function/src/lib.rs", ["sandbox"]),
             ("apps/gw-function/src/main.rs", ["sandbox"]),
-            ("crates/function/tests/aws_contract.rs", []),
+            ("crates/function/tests/integration/aws_contract.rs", []),
             ("tools/ci/setup-function-sandbox.sh", ["sandbox"]),
             ("crates/volume/src/lib.rs", []),
             ("Cargo.lock", []),
@@ -358,14 +382,14 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertFalse(targets.needs_sandbox(scope, ["function", "gamja-gw-function"]))
 
     def test_global_plus_non_sandbox_fixture_keeps_sandbox_off(self):
-        scope = affected.ci_scope(["Cargo.lock", "crates/function/tests/aws_contract.rs"], self.metadata)
+        scope = affected.ci_scope(["Cargo.lock", "crates/function/tests/integration/aws_contract.rs"], self.metadata)
         self.assertFalse(targets.needs_sandbox(scope, scope["test_packages"]))
 
     def test_fixture_mappings(self):
         for path, expected in (
             ("apps/gw-s3/tests/suite/edge.rs", ["lib"]),
-            ("crates/stack/tests/fixtures/shop.toml", ["test:spec"]),
-            ("crates/function/tests/support/esm_tables.rs", ["test:esm_hardening", "test:esm_integration"]),
+            ("crates/stack/tests/fixtures/shop.toml", ["test:integration"]),
+            ("crates/function/tests/support/esm_tables.rs", ["test:integration"]),
             ("crates/contracts/tests/architecture/parity_guards.rs", ["test:architecture"]),
         ):
             scope = affected.ci_scope([path], self.metadata)

@@ -1643,7 +1643,7 @@ class TierTests(unittest.TestCase):
         metadata = _metadata()
         for path, count in (
             ("crates/kv/tests/integration.rs", 1),
-            ("crates/auth/tests/identity_flow.rs", 1),
+            ("crates/auth/tests/integration/identity_flow.rs", 1),
             ("apps/csi/src/main.rs", 1),
             ("README.md", 0),
         ):

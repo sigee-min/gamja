@@ -6,10 +6,14 @@
 #[path = "integration/access_denials.rs"]
 mod access_denials;
 mod common;
+#[path = "integration/console_http_handlers.rs"]
+mod console_http_handlers;
 #[path = "integration/sse_edge.rs"]
 mod sse_edge;
 #[path = "integration/sse_h2.rs"]
 mod sse_h2;
+#[path = "integration/ts_wire_contract.rs"]
+mod ts_wire_contract;
 
 use common::{
     DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
