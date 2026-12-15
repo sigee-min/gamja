@@ -545,7 +545,15 @@ fn bounded_bucket_pages_and_scope_isolation() -> Result<()> {
     let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
     let resolver = MicroStoreTx2pcResolver(&tables);
     let first = reservation("tundra-river");
-    let bucket = first.id.bucket();
+    // The sparse index must paginate ordinary transactions even when an
+    // unrelated branch holds this same bucket indefinitely.
+    let hold = BranchDecision::CompareExchange {
+        expected: None,
+        next: inspect_branch(1),
+    };
+    let bucket = hold.bucket();
+    assert_ne!(hold.key().len(), first.id.key().len());
+    assert!(resolver.branch_decision(hold)?.is_some());
     let mut cursor = DecisionCursor {
         bucket,
         after: None,
@@ -879,3 +887,201 @@ fn expire(tables: &MicroStoreTableRouter, r: &Reservation, index: usize) -> Resu
 mod expiry;
 
 mod publication;
+
+pub(super) fn inspect_branch(operation: u8) -> BranchReservation {
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId};
+    BranchReservation {
+        branch: "release/candidate".into(),
+        revision: 1,
+        incarnation: 1,
+        operation: [operation; 16],
+        placement: BranchPlacement {
+            participant: DecisionAuthority {
+                group: ReplicaGroupId([57; 16]),
+                term: AuthorityTerm(1),
+            },
+            shard: 3,
+            epoch: 1,
+            revision: 7,
+        },
+        retirement: None,
+        fork: None,
+        phase: BranchPhase::Inspect,
+    }
+}
+
+#[test]
+fn branch_reservation_survives_four_shard_promotion_and_fences_recreation() -> Result<()> {
+    let first = inspect_branch(1);
+    let acquire = BranchDecision::CompareExchange {
+        expected: None,
+        next: first.clone(),
+    };
+    let lookup = BranchDecision::Read(first.branch.clone());
+    with_promotion(
+        |primary| {
+            assert_eq!(
+                primary.branch_decision(acquire.clone())?,
+                Some(first.clone())
+            );
+            Ok(())
+        },
+        |old, ()| {
+            assert!(
+                old.branch_decision(BranchDecision::CompareExchange {
+                    expected: Some(Box::new(first.clone())),
+                    next: BranchReservation {
+                        revision: 2,
+                        phase: BranchPhase::Creating,
+                        ..first.clone()
+                    },
+                })
+                .is_err()
+            );
+            Ok(())
+        },
+        |promoted, ()| {
+            assert_eq!(
+                promoted.branch_decision(lookup.clone())?,
+                Some(first.clone())
+            );
+            assert_eq!(
+                promoted.branch_decision(acquire.clone())?,
+                Some(first.clone())
+            );
+            let mut old = first.clone();
+            for (phase, op, incarnation) in [
+                (BranchPhase::Creating, 1, 1),
+                (BranchPhase::Live, 1, 1),
+                (BranchPhase::Deleting, 2, 1),
+                (BranchPhase::Vacant, 2, 1),
+                (BranchPhase::Inspect, 3, 6),
+            ] {
+                let next = BranchReservation {
+                    phase,
+                    operation: [op; 16],
+                    incarnation,
+                    revision: old.revision + 1,
+                    ..first.clone()
+                };
+                let change = BranchDecision::CompareExchange {
+                    expected: Some(Box::new(old)),
+                    next: next.clone(),
+                };
+                assert_eq!(promoted.branch_decision(change)?, Some(next.clone()));
+                old = next;
+            }
+            assert!(matches!(
+                promoted.branch_decision(acquire.clone()),
+                Err(Error::Conflict(_))
+            ));
+            assert_eq!(promoted.branch_decision(lookup.clone())?, Some(old));
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn branch_reservation_is_exclusive_and_agent_only() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let tables = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let a = inspect_branch(1);
+    let b = inspect_branch(2);
+    let acquire = |next| BranchDecision::CompareExchange {
+        expected: None,
+        next,
+    };
+    let read = BranchDecision::Read(a.branch.clone());
+    let other = tables.clone();
+    let (left, right) = model::exec::global_fanout_pool().join(
+        || tables.branch_decision(acquire(a.clone())),
+        move || other.branch_decision(acquire(b)),
+    )?;
+    let winner = match (left, right) {
+        (Ok(Some(row)), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(Some(row))) => row,
+        results => panic!("expected one inspection hold: {results:?}"),
+    };
+    assert_eq!(tables.branch_decision(read.clone())?, Some(winner.clone()));
+    let change = BranchDecision::CompareExchange {
+        expected: Some(Box::new(winner.clone())),
+        next: BranchReservation {
+            revision: 2,
+            phase: BranchPhase::Creating,
+            ..winner.clone()
+        },
+    };
+    let (pool, server, _) = rpc_fixture(pki::PeerRole::GatewayTable, tables.clone())?;
+    for authority in [Some(a.placement.participant), None] {
+        let request = DecisionRequest::Branch {
+            authority,
+            request: Box::new(change.clone()),
+        };
+        let wire = TableRpcRequest::Decision(request.clone());
+        assert_eq!(decode_rpc_request(&encode_rpc_request(&wire)?)?, wire);
+        // DecisionPort maps any RPC rejection to an ambiguous outcome.
+        assert!(matches!(
+            pool.table_client()?.decision(&request),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(tables.branch_decision(read.clone())?, Some(winner.clone()));
+    }
+    server.shutdown()?;
+    let reply = TableRpcResponse::Decision(DecisionReply::Branch(Some(winner)));
+    assert_eq!(decode_rpc_response(&encode_rpc_response(&reply)?)?, reply);
+    assert!(tables.branch_decision(change)?.is_some());
+    Ok(())
+}
+
+#[test]
+fn branch_reservation_recovers_ambiguous_hold_by_id_after_restart() -> Result<()> {
+    let dir = TempDir::new()?;
+    let first = inspect_branch(1);
+    {
+        let node = Node::open(dir.path())?;
+        let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        tables.branch_decision(BranchDecision::CompareExchange {
+            expected: None,
+            next: first.clone(),
+        })?;
+    }
+    let node = Node::open(dir.path())?;
+    let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let mut wrong = first.clone();
+    wrong.operation = [2; 16];
+    assert!(matches!(
+        tables.branch_decision(BranchDecision::CompareExchange {
+            expected: Some(Box::new(wrong.clone())),
+            next: BranchReservation {
+                phase: BranchPhase::Vacant,
+                revision: 2,
+                ..wrong
+            },
+        }),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        tables.branch_decision(BranchDecision::Read(first.branch.clone()))?,
+        Some(first)
+    );
+    Ok(())
+}
+
+#[test]
+fn branch_reservation_extension_preserves_ordinary_lookup_wire() -> Result<()> {
+    use contracts::table::codec::TABLE_WIRE_MAGIC;
+    let id = reservation("ordinary").id;
+    let request = TableRpcRequest::Decision(DecisionRequest::Lookup(id));
+    let mut original = TABLE_WIRE_MAGIC.to_vec();
+    original.extend_from_slice(&[5, 32, 1]);
+    original.extend_from_slice(&id.scope);
+    original.extend_from_slice(&id.transaction.0);
+    original.extend_from_slice(&[0; 24]);
+    assert_eq!(encode_rpc_request(&request)?, original);
+    assert_eq!(decode_rpc_request(&original)?, request);
+    let reply = TableRpcResponse::Decision(DecisionReply::Absent);
+    let original = [TABLE_WIRE_MAGIC.as_slice(), &[6, 26, 0]].concat();
+    assert_eq!(encode_rpc_response(&reply)?, original);
+    assert_eq!(decode_rpc_response(&original)?, reply);
+    Ok(())
+}

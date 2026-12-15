@@ -121,6 +121,11 @@ impl AutoRagRuntime {
         as_of: Option<u64>,
         create: impl FnOnce(Option<TableId>) -> Result<T>,
     ) -> Result<T> {
+        // Enrolled deployments have no local generation binding. Never hold
+        // the worker lock across remote reservation or participant calls.
+        if self.enrolled {
+            return create(None);
+        }
         let _process_guard = self.process_lock.lock();
         let table_id = scope.parse::<u64>().ok().map(TableId);
         let binding = self.branch_generation(

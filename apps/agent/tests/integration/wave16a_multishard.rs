@@ -662,9 +662,19 @@ fn wave16a_k4_projection_fail_closed_and_o1_routing_plus_replicated_ops() -> Res
         ProjectionRpcResp::Get(Some(p)) => assert_eq!(p.projection_id, proj_id),
         other => panic!("unexpected GetProjection resp: {other:?}"),
     }
-    proj_client.call(&ProjectionRpcReq::Delete(DeleteProjectionReq {
+    let delete = DeleteProjectionReq {
         projection_id: proj_id,
-    }))?;
+    };
+    assert!(matches!(
+        proj_client.call(&ProjectionRpcReq::Delete(delete.clone())),
+        Err(model::Error::Conflict(_))
+    ));
+    let ProjectionRpcResp::Inspect(Some(mount)) =
+        proj_client.call(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?
+    else {
+        panic!("missing projection incarnation")
+    };
+    proj_client.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?;
     for shard in router.shards().iter() {
         assert!(shard.projection_store().list_projections()?.is_empty());
     }

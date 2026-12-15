@@ -13,6 +13,7 @@ use contracts::{
     block::{SECTOR_BYTES, VolumeId, checked_end},
     branch::{AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
     routing::ShardId,
+    table::decision::{BranchPhase, BranchReservation, BranchWriterPort},
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -28,6 +29,7 @@ pub struct BlockBranchVolume {
     bytes: u64,
     base_generation: u64,
     overlay: BranchOverlayView,
+    reservation: Option<(Arc<dyn BranchWriterPort>, BranchReservation)>,
 }
 
 /// Create an O(1) zero-copy COW branch clone of `source_volume` without copying sectors,
@@ -40,40 +42,77 @@ pub fn clone_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
-    branch_store.bridge().before_write(0)?;
-    let store = branch_store.store();
-    let volume_locks = crate::block::volume_locks_for_store(store.id());
-    let _volume_guard = volume_locks.write(source_volume);
-    let scope = Scope::new(shard, source_volume)?;
-    let snap = store.snapshot()?;
-    let state = load(snap.get(scope.key())?)?;
-    if !matches!(state.status, Status::Detached | Status::Attached) {
-        return Err(Error::Conflict(
-            "cannot clone staging, retired, or relocating block volume".into(),
-        ));
-    }
-    drop(snap);
-
-    let branch_ref = branch_store.create_branch(&CreateBranchReq {
-        branch_id: branch_id.clone(),
-        parent_branch: None,
-        scope: BranchScope::Volume(model::hex::encode(&source_volume.0)),
-        as_of,
-        owner: None,
-    })?;
-    let overlay = branch_store.open_view(&branch_id, as_of)?;
-    Ok(BlockBranchVolume {
+    BlockBranchVolume::clone_routed(
         branch_store,
-        slab,
         shard,
-        volume: source_volume,
+        source_volume,
         branch_id,
-        bytes: state.bytes,
-        base_generation: branch_ref.base_generation,
-        overlay,
-    })
+        as_of,
+        slab,
+        None,
+    )
 }
 
+impl BlockBranchVolume {
+    pub fn clone_routed(
+        branch_store: BranchStore,
+        shard: ShardId,
+        source_volume: VolumeId,
+        branch_id: BranchId,
+        as_of: Option<AsOfPoint>,
+        slab: Arc<dyn contracts::slab::SlabPort>,
+        writer: Option<Arc<dyn BranchWriterPort>>,
+    ) -> Result<Self> {
+        let req = CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Volume(model::hex::encode(&source_volume.0)),
+            as_of,
+            owner: None,
+        };
+        let hold = writer
+            .as_ref()
+            .map(|port| {
+                port.reserve_install(&req, branch_store.store().id(), &shard.0.to_be_bytes())
+            })
+            .transpose()?
+            .flatten();
+        branch_store.bridge().before_write(0)?;
+        let store = branch_store.store();
+        let volume_locks = crate::block::volume_locks_for_store(store.id());
+        let _volume_guard = volume_locks.write(source_volume);
+        let scope = Scope::new(shard, source_volume)?;
+        let snap = store.snapshot()?;
+        let state = load(snap.get(scope.key())?)?;
+        if !matches!(state.status, Status::Detached | Status::Attached) {
+            return Err(Error::Conflict(
+                "cannot clone staging, retired, or relocating block volume".into(),
+            ));
+        }
+        drop(snap);
+
+        let branch_ref = branch_store.create_routed_branch(&req, None, hold.as_ref(), || Ok(()))?;
+        drop(_volume_guard);
+        let reservation = writer.zip(hold);
+        if let Some((port, install)) = &reservation {
+            install
+                .successor(BranchPhase::Live)?
+                .publish(port.as_ref(), Some(install))?;
+        }
+        let overlay = branch_store.open_view(&branch_id, as_of)?;
+        Ok(BlockBranchVolume {
+            branch_store,
+            slab,
+            shard,
+            volume: source_volume,
+            branch_id,
+            bytes: state.bytes,
+            base_generation: branch_ref.base_generation,
+            overlay,
+            reservation,
+        })
+    }
+}
 /// Open an existing COW block branch volume after creation or reopen, wiring overlay and
 /// lifecycle mutations through `branch_store`'s [`contracts::storage::KvDurabilityPort`].
 pub fn open_volume_cow_branch(
@@ -84,22 +123,51 @@ pub fn open_volume_cow_branch(
     as_of: Option<AsOfPoint>,
     slab: Arc<dyn contracts::slab::SlabPort>,
 ) -> Result<BlockBranchVolume> {
-    let scope = Scope::new(shard, volume)?;
-    let snap = branch_store.store().snapshot()?;
-    let state = load(snap.get(scope.key())?)?;
-    drop(snap);
-    let branch_ref = branch_store.get_branch(&branch_id)?;
-    let overlay = branch_store.open_view(&branch_id, as_of)?;
-    Ok(BlockBranchVolume {
-        branch_store,
-        slab,
-        shard,
-        volume,
-        branch_id,
-        bytes: state.bytes,
-        base_generation: branch_ref.base_generation,
-        overlay,
-    })
+    BlockBranchVolume::open_routed(branch_store, shard, volume, branch_id, as_of, slab, None)
+}
+
+impl BlockBranchVolume {
+    pub fn open_routed(
+        branch_store: BranchStore,
+        shard: ShardId,
+        volume: VolumeId,
+        branch_id: BranchId,
+        as_of: Option<AsOfPoint>,
+        slab: Arc<dyn contracts::slab::SlabPort>,
+        writer: Option<Arc<dyn BranchWriterPort>>,
+    ) -> Result<Self> {
+        let scope = Scope::new(shard, volume)?;
+        let snap = branch_store.store().snapshot()?;
+        let state = load(snap.get(scope.key())?)?;
+        let branch_ref = branch::view::get_branch_from_snapshot(&snap, &branch_id)?;
+        if branch_ref.scope != BranchScope::Volume(model::hex::encode(&volume.0)) {
+            return Err(Error::conflict("block origin changed"));
+        }
+        let stamp = snap.get_with(
+            &BranchReservation::stamp_key(&branch_id),
+            BranchReservation::decode,
+        )?;
+        drop(snap);
+        let overlay = branch_store.open_view(&branch_id, as_of)?;
+        if let Some(install) = &stamp
+            && (install.phase != BranchPhase::Creating
+                || install.branch != branch_id.as_str()
+                || branch_store.stamped_branch(&branch_id)?.1 != *install)
+        {
+            return Err(Error::conflict("block branch changed"));
+        }
+        Ok(Self {
+            branch_store,
+            slab,
+            shard,
+            volume,
+            branch_id,
+            bytes: state.bytes,
+            base_generation: branch_ref.base_generation,
+            overlay,
+            reservation: writer.zip(stamp),
+        })
+    }
 }
 
 impl NativeBlockShard {
@@ -249,8 +317,18 @@ impl BlockBranchVolume {
 
     /// Delete this COW block branch and release its GC pins and modified sector overlays.
     pub fn delete(&self) -> Result<()> {
-        self.branch_store.delete_branch(&DeleteBranchReq {
+        let req = DeleteBranchReq {
             branch_id: self.branch_id.clone(),
-        })
+        };
+        let Some((port, install)) = &self.reservation else {
+            return self.branch_store.delete_branch(&req);
+        };
+        let release = port.reserve_release(install, self.branch_store.store().id())?;
+        self.branch_store
+            .delete_routed_branch(&req, Some(&release))?;
+        release
+            .successor(BranchPhase::Vacant)?
+            .publish(port.as_ref(), Some(&release))?;
+        Ok(())
     }
 }

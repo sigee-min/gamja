@@ -17,6 +17,443 @@ pub struct DecisionAuthority {
     pub term: AuthorityTerm,
 }
 
+/// A durable branch ID has exactly one decision row across all storage engines.
+/// Revisions are never reset, including after deletion. No clock releases a hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchPhase {
+    Inspect,
+    Creating,
+    Live,
+    Deleting,
+    Vacant,
+}
+
+/// Physical participant and the topology under which it was selected.
+/// During Inspect this is the coordinator, never evidence of historic location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchPlacement {
+    pub participant: DecisionAuthority,
+    pub shard: u32,
+    pub epoch: u64,
+    pub revision: u64,
+}
+
+/// Original partition ownership is part of the durable decision, independent
+/// of the currently reachable leaders. Retain every range for reconciliation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableForkBinding {
+    pub created_ms: u64,
+    pub schema: u64,
+    pub directory: super::PartitionDirectorySnapshot,
+}
+
+impl TableForkBinding {
+    pub fn owners(&self) -> Result<std::collections::BTreeSet<ReplicaGroupId>> {
+        self.directory.validate()?;
+        Ok(self
+            .directory
+            .partitions
+            .iter()
+            .map(|range| range.group_id)
+            .collect())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchReservation {
+    pub branch: String,
+    pub revision: u64,
+    pub incarnation: u64,
+    pub operation: [u8; 16],
+    pub placement: BranchPlacement,
+    /// None for a single physical owner. The coordinator group remains
+    /// stable across leadership changes for a distributed table fork.
+    pub fork: Option<Box<TableForkBinding>>,
+    /// One legacy row per canonical ID. Its release remains provable even
+    /// after a later writer has acquired the slot and changed the operation.
+    pub retirement: Option<[u8; 32]>,
+    pub phase: BranchPhase,
+}
+
+impl BranchReservation {
+    /// Physical high water survives frame removal. A delayed install must never
+    /// observe the same empty slot twice, even on the same shard.
+    #[cfg(feature = "object")]
+    pub fn stamp_key(id: &crate::branch::BranchId) -> Vec<u8> {
+        [
+            crate::branch_cow::BRANCH_STATE_PREFIX,
+            b"\0reservation/",
+            id.as_bytes(),
+        ]
+        .concat()
+    }
+
+    #[cfg(feature = "object")]
+    pub fn check_install(
+        id: &crate::branch::BranchId,
+        previous: Option<&Self>,
+        hold: Option<&Self>,
+    ) -> Result<()> {
+        if previous
+            .is_some_and(|old| old.branch != id.as_str() || old.phase != BranchPhase::Deleting)
+            || hold.is_some_and(|h| {
+                h.branch != id.as_str()
+                    || h.phase != BranchPhase::Creating
+                    || h.validate().is_err()
+                    || previous.is_some_and(|old| old.revision >= h.incarnation)
+            })
+        {
+            return Err(Error::conflict("stale branch installation"));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "object")]
+    pub fn check_release(
+        id: &crate::branch::BranchId,
+        stamp: Option<&Self>,
+        hold: Option<&Self>,
+        deleting: bool,
+    ) -> Result<()> {
+        match (stamp, hold) {
+            (Some(old), Some(next))
+                if next.branch == id.as_str()
+                    && next.phase == BranchPhase::Deleting
+                    && (if deleting {
+                        old == next
+                    } else {
+                        old.phase == BranchPhase::Creating
+                            && next.follows(Some(&old.successor(BranchPhase::Live)?))
+                    }) =>
+            {
+                Ok(())
+            }
+            (None, None) => Ok(()),
+            (Some(old), None)
+                if old.phase == BranchPhase::Deleting && old.branch == id.as_str() =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::conflict("stale branch release")),
+        }
+    }
+
+    pub fn retirement_digest(&self) -> Result<[u8; 32]> {
+        Ok(model::ChunkId::from_parts([b"branch/retired/v1".as_slice(), &self.encode()?]).0)
+    }
+
+    pub fn successor(&self, phase: BranchPhase) -> Result<Self> {
+        Ok(Self {
+            revision: self
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::conflict("branch revision exhausted"))?,
+            phase,
+            retirement: if self.phase == BranchPhase::Inspect && phase == BranchPhase::Vacant {
+                Some(self.retirement_digest()?)
+            } else {
+                self.retirement
+            },
+            ..self.clone()
+        })
+    }
+
+    pub fn publish(self, port: &dyn BranchReservationPort, prior: Option<&Self>) -> Result<Self> {
+        if !self.follows(prior) {
+            return Err(Error::conflict("invalid branch transition"));
+        }
+        let committed = port.branch_decision(BranchDecision::CompareExchange {
+            expected: prior.cloned().map(Box::new),
+            next: self.clone(),
+        })?;
+        if committed.as_ref() != Some(&self) {
+            return Err(Error::outcome_unknown("branch transition unresolved"));
+        }
+        Ok(self)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        crate::validation::validate_branch_id(&self.branch)?;
+        self.placement.participant.group.validate()?;
+        self.placement.participant.term.validate()?;
+        if let Some(fork) = &self.fork {
+            let owners = fork.owners()?;
+            if fork.created_ms == 0
+                || owners.len() < 2
+                || !owners.contains(&self.placement.participant.group)
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid table fork coordinator".into(),
+                ));
+            }
+        }
+        if self.branch == "main"
+            || self.incarnation == 0
+            || self.incarnation > self.revision
+            || self.operation == [0; 16]
+            || self.placement.epoch == 0
+            || self.placement.revision == 0
+        {
+            return Err(Error::InvalidArgument("invalid branch reservation".into()));
+        }
+        Ok(())
+    }
+
+    /// A previously unseen ID must be held during inventory before a writer
+    /// can claim it. A tombstone preserves the revision high-water mark.
+    pub fn follows(&self, prior: Option<&Self>) -> bool {
+        use BranchPhase::*;
+        if self.validate().is_err() {
+            return false;
+        }
+        let Some(old) = prior else {
+            return self.phase == Inspect
+                && self.revision == 1
+                && self.incarnation == 1
+                && self.retirement.is_none();
+        };
+        if old.validate().is_err()
+            || self.branch != old.branch
+            || if (old.phase, self.phase) == (Inspect, Vacant) {
+                old.retirement.is_some()
+                    || self.retirement.is_none()
+                    || self.retirement != old.retirement_digest().ok()
+            } else {
+                self.retirement != old.retirement
+            }
+            || (old.phase != Vacant && self.fork != old.fork)
+            || (old.phase != Vacant
+                && old.fork.is_some()
+                && (self.placement.participant.group != old.placement.participant.group
+                    || self.placement.shard != old.placement.shard
+                    || self.placement.participant.term < old.placement.participant.term))
+            || old.revision.checked_add(1) != Some(self.revision)
+            || self.placement.epoch < old.placement.epoch
+            || self.placement.revision < old.placement.revision
+        {
+            return false;
+        }
+        match (old.phase, self.phase) {
+            (Vacant, Inspect) => {
+                self.incarnation == self.revision && self.operation != old.operation
+            }
+            // A unique legacy match binds the inspection once. This does
+            // not confer ownership or permit an install at a new location.
+            (Inspect, Inspect) => {
+                old.revision == old.incarnation
+                    && old.fork.is_none()
+                    && self.operation == old.operation
+                    && self.incarnation == old.incarnation
+            }
+            (Inspect, Creating | Live) => {
+                self.operation == old.operation
+                    && self.incarnation == old.incarnation
+                    && self.placement.epoch == old.placement.epoch
+                    && self.placement.revision == old.placement.revision
+            }
+            (Live, Deleting) => {
+                self.incarnation == old.incarnation
+                    && self.operation != old.operation
+                    && self.placement.shard == old.placement.shard
+                    && self.placement.participant.group == old.placement.participant.group
+                    && self.placement.participant.term >= old.placement.participant.term
+            }
+            (Creating, Live) | (Deleting, Vacant) | (Inspect, Vacant) => {
+                self.operation == old.operation
+                    && self.incarnation == old.incarnation
+                    && self.placement == old.placement
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A projection ID has one claim regardless of requested mode or origin.
+/// A vacant row remains as the high water mark for delayed deletes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionClaim {
+    pub id: crate::projection_id::ProjectionId,
+    pub revision: u64,
+    pub incarnation: u64,
+    pub operation: [u8; 16],
+    pub fingerprint: [u8; 32],
+    pub placement: BranchPlacement,
+    pub origin: Option<Box<BranchReservation>>,
+    pub phase: BranchPhase,
+}
+
+impl ProjectionClaim {
+    pub fn lookup(
+        port: &dyn DecisionPort,
+        id: &crate::projection_id::ProjectionId,
+    ) -> Result<Option<Self>> {
+        match port.decision(&DecisionRequest::Branch {
+            authority: None,
+            request: Box::new(BranchDecision::ProjectionRead(id.clone())),
+        })? {
+            DecisionReply::Projection(row)
+                if row
+                    .as_ref()
+                    .is_none_or(|p| p.id == *id && p.validate().is_ok()) =>
+            {
+                Ok(row.map(|p| *p))
+            }
+            _ => Err(Error::outcome_unknown("unresolved projection placement")),
+        }
+    }
+
+    pub fn publish(self, port: &dyn DecisionPort, prior: Option<&Self>) -> Result<Self> {
+        if !self.follows(prior) {
+            return Err(Error::conflict("invalid projection transition"));
+        }
+        let request = BranchDecision::ProjectionCas {
+            expected: prior.cloned().map(Box::new),
+            next: Box::new(self.clone()),
+        };
+        match port.decision(&DecisionRequest::Branch {
+            authority: None,
+            request: Box::new(request),
+        })? {
+            DecisionReply::Projection(Some(row)) if *row == self => Ok(self),
+            DecisionReply::Rejected => Err(Error::conflict("projection placement changed")),
+            _ => Err(Error::outcome_unknown("projection transition unresolved")),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        let p = self.placement;
+        p.participant.group.validate()?;
+        p.participant.term.validate()?;
+        if self.incarnation == 0
+            || self.revision < self.incarnation
+            || p.epoch == 0
+            || p.revision == 0
+            || self.operation == [0; 16]
+            || self.fingerprint == [0; 32]
+        {
+            return Err(Error::InvalidArgument("invalid projection claim".into()));
+        }
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
+            if origin.phase != BranchPhase::Live
+                || origin.fork.is_some()
+                || origin.placement.participant.group != p.participant.group
+                || origin.placement.shard != p.shard
+                || origin.placement.participant.term > p.participant.term
+                || origin.placement.epoch > p.epoch
+                || origin.placement.revision > p.revision
+            {
+                return Err(Error::conflict("projection origin placement mismatch"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn follows(&self, prior: Option<&Self>) -> bool {
+        use BranchPhase::*;
+        if self.validate().is_err() {
+            return false;
+        }
+        let Some(old) = prior else {
+            return self.phase == Inspect && self.revision == 1;
+        };
+        if old.validate().is_err()
+            || self.id != old.id
+            || old.revision.checked_add(1) != Some(self.revision)
+            || self.placement.epoch < old.placement.epoch
+            || self.placement.revision < old.placement.revision
+        {
+            return false;
+        }
+        if old.phase == Vacant {
+            return self.phase == Inspect
+                && self.incarnation == self.revision
+                && self.operation != old.operation;
+        }
+        self.incarnation == old.incarnation
+            && self.origin == old.origin
+            && self.fingerprint == old.fingerprint
+            && self.placement.shard == old.placement.shard
+            && self.placement.participant.group == old.placement.participant.group
+            && self.placement.participant.term >= old.placement.participant.term
+            && match (old.phase, self.phase) {
+                (Inspect, Creating | Vacant) | (Creating, Live | Vacant) | (Deleting, Vacant) => {
+                    self.operation == old.operation
+                }
+                (Live, Deleting) => self.operation != old.operation,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InventoryHold {
+    Branch(BranchReservation),
+    Projection(ProjectionClaim),
+}
+
+impl InventoryHold {
+    fn valid_at(&self, epoch: u64, revision: u64) -> bool {
+        let (phase, p) = match self {
+            Self::Branch(b) if b.validate().is_ok() => (b.phase, b.placement),
+            Self::Projection(p) if p.validate().is_ok() => (p.phase, p.placement),
+            _ => return false,
+        };
+        phase != BranchPhase::Vacant && epoch >= p.epoch && revision >= p.revision
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchDecision {
+    ProjectionRead(crate::projection_id::ProjectionId),
+    ProjectionCas {
+        expected: Option<Box<ProjectionClaim>>,
+        next: Box<ProjectionClaim>,
+    },
+    /// Address the physical participant directly, never the decision bucket.
+    Probe {
+        hold: Box<InventoryHold>,
+        epoch: u64,
+        revision: u64,
+    },
+    Read(String),
+    CompareExchange {
+        expected: Option<Box<BranchReservation>>,
+        next: BranchReservation,
+    },
+}
+
+impl BranchDecision {
+    pub fn logical_id(&self) -> &str {
+        match self {
+            Self::ProjectionRead(id) => id.as_str(),
+            Self::ProjectionCas { next, .. } => next.id.as_str(),
+            Self::Probe { hold, .. } => match hold.as_ref() {
+                InventoryHold::Branch(b) => &b.branch,
+                InventoryHold::Projection(p) => p.id.as_str(),
+            },
+            Self::Read(id) => id,
+            Self::CompareExchange { next, .. } => &next.branch,
+        }
+    }
+
+    /// A version byte plus the full digest is disjoint from all 48-byte 2PC keys.
+    pub fn key(&self) -> Vec<u8> {
+        let (version, domain) = match self {
+            Self::ProjectionRead(_) | Self::ProjectionCas { .. } => {
+                (2, b"gamja/projection/reservation/v1".as_slice())
+            }
+            _ => (1, b"gamja/branch/reservation/v1".as_slice()),
+        };
+        let digest = model::ChunkId::from_parts([domain, self.logical_id().as_bytes()]);
+        [&[version][..], &digest.0].concat()
+    }
+
+    pub fn bucket(&self) -> u8 {
+        self.key()[1]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DecisionId {
     /// Assigned by the reserving primary. Never part of the logical token key.
@@ -395,16 +832,26 @@ pub enum DecisionRequest {
         cursor: DecisionCursor,
         limit: usize,
     },
+    /// Unbound only inside the routing Agent. Agent peers require exact authority.
+    Branch {
+        authority: Option<DecisionAuthority>,
+        request: Box<BranchDecision>,
+    },
 }
 
 impl DecisionRequest {
+    pub fn provisions_table(&self) -> bool {
+        matches!(self, Self::Reserve(_))
+            || matches!(self, Self::Branch { request, .. } if matches!(request.as_ref(), BranchDecision::CompareExchange {expected: None, ..}|BranchDecision::ProjectionCas{expected:None,..}))
+    }
+
     pub fn id(&self) -> Option<DecisionId> {
         match self {
             Self::Lookup(id) => Some(*id),
             Self::Reserve(r)
             | Self::Decide { reservation: r, .. }
             | Self::Ack { reservation: r, .. } => Some(r.id),
-            Self::Unresolved { .. } => None,
+            Self::Unresolved { .. } | Self::Branch { .. } => None,
         }
     }
 
@@ -412,6 +859,26 @@ impl DecisionRequest {
     pub fn is_valid(&self) -> bool {
         use DecisionRequest::*;
         match self {
+            Branch { authority, request } => {
+                authority.is_none_or(|a| a.group.validate().is_ok() && a.term.validate().is_ok())
+                    && match request.as_ref() {
+                        BranchDecision::ProjectionRead(_) => true,
+                        BranchDecision::ProjectionCas { expected, next } => {
+                            next.follows(expected.as_deref())
+                        }
+                        BranchDecision::Probe {
+                            hold,
+                            epoch,
+                            revision,
+                        } => authority.is_some() && hold.valid_at(*epoch, *revision),
+                        BranchDecision::Read(id) => {
+                            id != "main" && crate::validation::validate_branch_id(id).is_ok()
+                        }
+                        BranchDecision::CompareExchange { expected, next } => {
+                            next.follows(expected.as_deref())
+                        }
+                    }
+            }
             Lookup(id) => id.validate().is_ok(),
             Unresolved { cursor, limit } => {
                 (1..=MAX_DECISION_PAGE).contains(limit) && cursor.is_valid()
@@ -451,6 +918,75 @@ pub enum DecisionReply {
         records: Vec<DecisionRecord>,
         next: Option<DecisionCursor>,
     },
+    Branch(Option<BranchReservation>),
+    Projection(Option<Box<ProjectionClaim>>),
+    /// A matching frame includes tombstones and pending clones. The mount
+    /// digest covers every participating shard, not just the matching store.
+    BranchInventory {
+        authority: DecisionAuthority,
+        epoch: u64,
+        revision: u64,
+        evidence: [u8; 32],
+        location: Option<u32>,
+    },
+}
+
+/// Narrow port for branch writers. Routing and peer authority are never
+/// chosen by a SQL, projection or Console caller.
+pub trait BranchReservationPort: Send + Sync {
+    fn branch_decision(&self, request: BranchDecision) -> Result<Option<BranchReservation>>;
+}
+
+/// Agent-owned coordination. Physical writers call this outside catalog,
+/// schema and store locks. Only embedded mounts have complete local coverage.
+#[cfg(feature = "object")]
+pub trait BranchWriterPort: BranchReservationPort {
+    fn reserve_install(
+        &self,
+        request: &crate::branch::CreateBranchReq,
+        store_id: [u8; 16],
+        lineage: &[u8],
+    ) -> Result<Option<BranchReservation>>;
+    /// Seal a pre-gate physical frame without deriving or changing its owner.
+    fn reserve_existing(
+        &self,
+        observed: &crate::branch::BranchRef,
+        store_id: [u8; 16],
+        lineage: &[u8],
+    ) -> Result<Option<BranchReservation>>;
+    fn reserve_release(
+        &self,
+        install: &BranchReservation,
+        store_id: [u8; 16],
+    ) -> Result<BranchReservation>;
+}
+
+impl<T: DecisionPort + ?Sized> BranchReservationPort for T {
+    fn branch_decision(&self, request: BranchDecision) -> Result<Option<BranchReservation>> {
+        let reply = self.decision(&DecisionRequest::Branch {
+            authority: None,
+            request: Box::new(request.clone()),
+        })?;
+        match reply {
+            DecisionReply::Branch(row)
+                if match &request {
+                    BranchDecision::ProjectionRead(_)
+                    | BranchDecision::ProjectionCas { .. }
+                    | BranchDecision::Probe { .. } => false,
+                    BranchDecision::Read(id) => row
+                        .as_ref()
+                        .is_none_or(|r| r.branch == *id && r.validate().is_ok()),
+                    BranchDecision::CompareExchange { next, .. } => row.as_ref() == Some(next),
+                } =>
+            {
+                Ok(row)
+            }
+            DecisionReply::Rejected => Err(Error::conflict("branch reservation changed")),
+            _ => Err(Error::outcome_unknown(
+                "unexpected branch reservation reply",
+            )),
+        }
+    }
 }
 
 /// An ambiguous result must retain all participant fences until an authoritative lookup.
@@ -478,7 +1014,9 @@ impl DecisionPort for TestDecisions {
             DecisionRequest::Reserve(r)
             | DecisionRequest::Decide { reservation: r, .. }
             | DecisionRequest::Ack { reservation: r, .. } => r.id,
-            DecisionRequest::Unresolved { .. } => panic!("unexpected test scan"),
+            DecisionRequest::Branch { .. } | DecisionRequest::Unresolved { .. } => {
+                panic!("unexpected test request")
+            }
         };
         let row = rows.iter_mut().find(|r| r.reservation.id == id);
         let now = model::time::now_ms();

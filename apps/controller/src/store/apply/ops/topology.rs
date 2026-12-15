@@ -24,8 +24,11 @@ fn validate_activation(
 ) -> ApplyResult<()> {
     let floor = feature_gate::parse_version(&gate.min_node_version)
         .ok_or_else(|| ApplyRejection::invalid_arg("invalid feature gate version"))?;
+    if feature_gate::qualified_active(gate) && !feature_gate::branch_active(gate) {
+        return Err(ApplyRejection::invalid_arg("qualified owners require BranchFrameV2").into());
+    }
     if floor
-        .cmp_precedence(&feature_gate::MIN_BRANCH_READER)
+        .cmp_precedence(&feature_gate::reader_floor(gate))
         .is_lt()
     {
         return Err(ApplyRejection::invalid_arg("feature gate below branch reader minimum").into());
@@ -33,7 +36,9 @@ fn validate_activation(
     if let Some(current) =
         FEATURE_GATE_CODEC.get_from(&tx.open_table(OPS_STATE)?, OPS_FEATURE_GATE_KEY)?
     {
-        if feature_gate::branch_active(&current) && !feature_gate::branch_active(gate) {
+        if (feature_gate::branch_active(&current) && !feature_gate::branch_active(gate))
+            || (feature_gate::qualified_active(&current) && !feature_gate::qualified_active(gate))
+        {
             return Err(ApplyRejection::conflict("branch frame activation is irreversible").into());
         }
         let previous = feature_gate::parse_version(&current.min_node_version)

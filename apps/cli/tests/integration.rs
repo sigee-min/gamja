@@ -245,7 +245,23 @@ impl ProjectionRpcHandler for MockClusterRpc {
             ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
                 self.projections.lock().get(id.as_str()).cloned(),
             )),
-            ProjectionRpcReq::Delete(r) => {
+            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::CreateOverlay(..) => {
+                Err(model::Error::Unauthorized)
+            }
+            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
+                self.projections
+                    .lock()
+                    .get(id.as_str())
+                    .cloned()
+                    .map(|projection| {
+                        Box::new(contracts::projection_rpc::MountedProjection {
+                            projection,
+                            incarnation: 1,
+                        })
+                    }),
+            )),
+            ProjectionRpcReq::DeleteBound(_, n) if n != 1 => Err(model::Error::Unauthorized),
+            ProjectionRpcReq::Delete(r) | ProjectionRpcReq::DeleteBound(r, _) => {
                 self.projections.lock().remove(r.projection_id.as_str());
                 Ok(ProjectionRpcResp::Unit)
             }
@@ -967,6 +983,9 @@ fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
         created_at_ms: 123,
         updated_at_ms: 124,
         owner_principal: "alice".into(),
+        owner: Some(
+            contracts::branch::BranchOwner::parse("v1 https://issuer.test demo sub alice").unwrap(),
+        ),
         error: None,
     };
     let mut step = 0;

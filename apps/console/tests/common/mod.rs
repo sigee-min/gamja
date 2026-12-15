@@ -579,21 +579,32 @@ impl MockBranchStateHandler {
                     },
                 ))
             }
-            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
-                let b = g
-                    .branches
-                    .get_mut(branch_id.as_str())
-                    .ok_or(Error::NotFound)?;
-                match &b.owner {
-                    None => {
-                        b.owner = Some(owner);
-                        Ok(BranchRpcResp::Unit)
-                    }
-                    Some(existing) if existing == &owner => Ok(BranchRpcResp::Unit),
-                    Some(_) => Err(Error::Conflict(
-                        "branch already has a different owner".into(),
-                    )),
-                }
+            BranchRpcReq::AdoptLegacyOwner { .. } => Err(Error::Unauthorized),
+            BranchRpcReq::InspectOrphan(_)
+            | BranchRpcReq::FinalizeOrphan(_)
+            | BranchRpcReq::ConfirmRetirement(_) => Err(Error::FeatureNotActive),
+            BranchRpcReq::OwnerInventory => {
+                use contracts::{
+                    branch_rpc::{OwnerCoverage, UnresolvedOwners},
+                    replication::{AuthorityTerm, ReplicaGroupId},
+                    table::decision::DecisionAuthority,
+                };
+                let local = DecisionAuthority {
+                    group: ReplicaGroupId([1; 16]),
+                    term: AuthorityTerm(1),
+                };
+                Ok(BranchRpcResp::InventoryPart {
+                    coverage: OwnerCoverage {
+                        epoch: 1,
+                        revision: 1,
+                        groups: vec![local],
+                    },
+                    local,
+                    unresolved: UnresolvedOwners {
+                        frames: vec!["unresolved/frame".into()],
+                        stacks: vec!["unresolved-stack".into()],
+                    },
+                })
             }
             BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
                 contracts::branch::BranchFrameFormat::Gjbr02,
@@ -602,8 +613,8 @@ impl MockBranchStateHandler {
     }
 }
 
-#[derive(Default)]
 pub struct MockProjectionStateHandler {
+    branches: Arc<MockBranchStateHandler>,
     projections: Mutex<BTreeMap<String, contracts::projection::ProjectionRef>>,
 }
 
@@ -619,7 +630,50 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
                 let g = self.projections.lock().unwrap();
                 Ok(ProjectionRpcResp::Get(g.get(id.as_str()).cloned()))
             }
-            ProjectionRpcReq::Create(req) => {
+            ProjectionRpcReq::Origin(id) => {
+                use contracts::{
+                    projection_rpc::ProjectionOrigin,
+                    replication::{AuthorityTerm, ReplicaGroupId},
+                    table::decision::{BranchPlacement, DecisionAuthority},
+                };
+                let branch = self
+                    .branches
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .branches
+                    .get(id.as_str())
+                    .cloned();
+                Ok(ProjectionRpcResp::Origin(branch.map(|branch| {
+                    Box::new(ProjectionOrigin {
+                        branch,
+                        incarnation: 1,
+                        placement: BranchPlacement {
+                            participant: DecisionAuthority {
+                                group: ReplicaGroupId([1; 16]),
+                                term: AuthorityTerm(1),
+                            },
+                            shard: 0,
+                            epoch: 1,
+                            revision: 1,
+                        },
+                    })
+                })))
+            }
+            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
+                self.projections
+                    .lock()
+                    .unwrap()
+                    .get(id.as_str())
+                    .cloned()
+                    .map(|projection| {
+                        Box::new(contracts::projection_rpc::MountedProjection {
+                            projection,
+                            incarnation: 1,
+                        })
+                    }),
+            )),
+            ProjectionRpcReq::Create(req) | ProjectionRpcReq::CreateOverlay(req, _) => {
                 req.validate()?;
                 let mut g = self.projections.lock().unwrap();
                 if g.contains_key(req.spec.projection_id.as_str()) {
@@ -640,7 +694,8 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
                 g.insert(pref.projection_id.as_str().to_owned(), pref.clone());
                 Ok(ProjectionRpcResp::Create(pref))
             }
-            ProjectionRpcReq::Delete(req) => self
+            ProjectionRpcReq::DeleteBound(_, n) if n != 1 => Err(Error::Unauthorized),
+            ProjectionRpcReq::Delete(req) | ProjectionRpcReq::DeleteBound(req, _) => self
                 .projections
                 .lock()
                 .unwrap()
@@ -1071,7 +1126,7 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
             }
             let branch_id =
                 stack_member_branch_id(&stack_id, spec.service, idx).map_err(Error::from)?;
-            let owner = contracts::branch::BranchOwner::parse(&ctx.principal)?;
+            let owner = ctx.owner.clone();
             let resp = self
                 .branch
                 .handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
@@ -1107,6 +1162,7 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
             created_at_ms: now,
             updated_at_ms: now,
             owner_principal: ctx.principal,
+            owner: Some(ctx.owner),
             error: None,
         })))
     }
@@ -2356,7 +2412,10 @@ impl TlsClusterHarness {
             },
         )));
         let proj_ext = Arc::new(ProjectionRpcExtension::new(Arc::new(
-            MockProjectionStateHandler::default(),
+            MockProjectionStateHandler {
+                branches: branch_state.clone(),
+                projections: Default::default(),
+            },
         )));
         let combined = CombinedTableService::new(Some(tsvc), platform_tables.clone());
         let tbls = TableServices::new(combined.clone())

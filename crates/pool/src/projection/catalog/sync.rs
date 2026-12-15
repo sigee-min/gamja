@@ -8,6 +8,7 @@ use super::state::{CatalogState, DELETING_VALUE, ProjectionStore, RECLAIMED_VALU
 use crate::{Pool, SCAN_PAGE, branch::BranchStore};
 use contracts::{
     branch::{BranchScope, BranchStatus, CreateBranchReq},
+    table::decision::{BranchPhase, ProjectionClaim},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
         ProjectionMode, ProjectionRef, ValidatedMountProjectionSpec,
@@ -79,8 +80,50 @@ impl ProjectionStore {
         &self,
         validated: ValidatedMountProjectionSpec<'_>,
     ) -> Result<ProjectionRef> {
+        self.mount(validated, None)
+    }
+
+    /// Routed mounts always refer to an existing, colocated origin.
+    pub fn create_routed_projection(
+        &self,
+        validated: ValidatedMountProjectionSpec<'_>,
+        claim: &ProjectionClaim,
+    ) -> Result<ProjectionRef> {
+        claim.validate()?;
+        if claim.phase != BranchPhase::Creating || claim.id != validated.spec().projection_id {
+            return Err(Error::conflict("wrong projection claim"));
+        }
+        self.mount(validated, Some(claim))
+    }
+
+    fn mount(
+        &self,
+        validated: ValidatedMountProjectionSpec<'_>,
+        claim: Option<&ProjectionClaim>,
+    ) -> Result<ProjectionRef> {
         let spec = validated.spec();
         let _catalog_guard = catalog_lock(&spec.projection_id).write();
+        if let Some(old) = self.projection_stamp(&spec.projection_id)? {
+            if Some(&old) == claim {
+                let snap = self.store.snapshot()?;
+                keys::check_origin(&snap, &spec.mode, claim)?;
+                return snap
+                    .get_with(
+                        &keys::proj_meta_key(&spec.projection_id),
+                        keys::decode_catalog_record,
+                    )?
+                    .map(|r| r.record)
+                    .ok_or(Error::NotFound);
+            }
+            if old.phase != BranchPhase::Deleting
+                || claim.is_none_or(|p| p.incarnation <= old.revision)
+            {
+                return Err(Error::conflict("stale projection installation"));
+            }
+        }
+        if claim.is_some() {
+            keys::check_origin(&self.store.snapshot()?, &spec.mode, claim)?;
+        }
         let now_ms = self.now_ms();
         let now_secs = now_ms / 1000;
         let built = build_virtual_tree(spec, now_secs)?;
@@ -111,7 +154,11 @@ impl ProjectionStore {
             // never erases the evidence that routed callers reconcile the route pin from.
             Some(CatalogState::Reclaimed) | None => self.delete_inode_keys(&spec.projection_id)?,
         }
-        self.ensure_projection_branch(spec)?;
+        if claim.is_none() {
+            self.ensure_projection_branch(spec)?;
+        } else {
+            overlay::verify_readable(&self.store, &spec.mode)?;
+        }
 
         let incarnation = allocate_mount_incarnation()?;
         let catalog_record = keys::ProjectionCatalogRecord {
@@ -119,7 +166,7 @@ impl ProjectionStore {
             incarnation,
         };
         let encoded_ref = keys::encode_catalog_record(&catalog_record)?;
-        match self.stage_and_publish(spec, incarnation, &built, &meta_key, &encoded_ref) {
+        match self.stage_and_publish(spec, incarnation, &built, &meta_key, &encoded_ref,claim) {
             Ok(()) => Ok(projection_ref),
             Err(PublishFailure::BeforePublish(err)) => {
                 Err(self.discard_staged_tree(&spec.projection_id, err))
@@ -153,13 +200,18 @@ impl ProjectionStore {
             }
             Ok(_) => {}
             Err(Error::NotFound) => {
-                branches.create_branch(&CreateBranchReq {
-                    branch_id: branch_id.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Namespace(format!("projection:{}", spec.projection_id)),
-                    as_of: None,
-                    owner: None,
-                })?;
+                branches.create_routed_branch(
+                    &CreateBranchReq {
+                        branch_id: branch_id.clone(),
+                        parent_branch: None,
+                        scope: BranchScope::Namespace(format!("projection:{}", spec.projection_id)),
+                        as_of: None,
+                        owner: None,
+                    },
+                    None,
+                    None,
+                    || Ok(()),
+                )?;
             }
             Err(err) => return Err(err),
         }
@@ -191,6 +243,7 @@ impl ProjectionStore {
         built: &BuiltTree,
         meta_key: &[u8],
         encoded_ref: &[u8],
+        claim: Option<&ProjectionClaim>,
     ) -> std::result::Result<(), PublishFailure> {
         let limits = self.store.limits();
         let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
@@ -214,7 +267,7 @@ impl ProjectionStore {
                     .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice())),
             );
             ops.push(KvOp::Put(meta_key, encoded_ref));
-            return self.commit_publish(spec, &ops);
+            return self.commit_publish(spec, ops, claim);
         }
 
         loop {
@@ -233,13 +286,14 @@ impl ProjectionStore {
                 .next_batch(max_ops, max_bytes, &mut batch)
                 .map_err(PublishFailure::BeforePublish)?;
         }
-        self.commit_publish(spec, &[KvOp::Put(meta_key, encoded_ref)])
+        self.commit_publish(spec, vec![KvOp::Put(meta_key, encoded_ref)], claim)
     }
 
     fn commit_publish(
         &self,
         spec: &MountProjectionSpec,
-        ops: &[KvOp<'_>],
+        ops: Vec<KvOp<'_>>,
+        claim: Option<&ProjectionClaim>,
     ) -> std::result::Result<(), PublishFailure> {
         // Serialize COW catalog publication with branch lifecycle mutations (`lock_catalog` ->
         // `lock_overlay`, matching `BranchStore::delete_branch`, `BranchStore::merge_branch`,
@@ -257,7 +311,25 @@ impl ProjectionStore {
                 Some((catalog_guard, overlay_guard))
             }
         };
-        Pool::commit_pure_kv_ops(&self.store, self.durability.as_ref(), ops).map_err(|failure| {
+        let key = keys::claim_key(&spec.projection_id);
+        let bytes = claim
+            .map(ProjectionClaim::encode)
+            .transpose()
+            .map_err(PublishFailure::BeforePublish)?;
+        let mut ops = ops;
+        if let Some(data) = &bytes {
+            ops.push(KvOp::Put(&key, data));
+        }
+        keys::check_origin(
+            &self
+                .store
+                .snapshot()
+                .map_err(PublishFailure::BeforePublish)?,
+            &spec.mode,
+            claim,
+        )
+        .map_err(PublishFailure::BeforePublish)?;
+        Pool::commit_pure_kv_ops(&self.store, self.durability.as_ref(), &ops).map_err(|failure| {
             if failure.may_be_durable() {
                 PublishFailure::Uncertain(failure.into_error())
             } else {
@@ -297,8 +369,47 @@ impl ProjectionStore {
     /// With no mounted or deleting row the result is `NotFound`, after discarding any
     /// unpublished staging (an indeterminate create) so no inode rows outlive the request.
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+        self.delete_bound(req, None)
+    }
+
+    pub fn delete_bound(
+        &self,
+        req: &DeleteProjectionReq,
+        claim: Option<&ProjectionClaim>,
+    ) -> Result<()> {
         req.validate()?;
         let _catalog_guard = catalog_lock(&req.projection_id).write();
+        let old = self.projection_stamp(&req.projection_id)?;
+        match (&old, claim) {
+            (None, None) => {}
+            (Some(old), Some(next)) if next.phase == BranchPhase::Deleting => {
+                if old == next {
+                    if matches!(
+                        self.catalog_state(&req.projection_id)?,
+                        Some(CatalogState::Deleting)
+                    ) {
+                        return self.finish_deletion(&req.projection_id);
+                    }
+                    if !matches!(
+                        self.catalog_state(&req.projection_id)?,
+                        Some(CatalogState::Mounted)
+                    ) {
+                        return Ok(());
+                    }
+                    return Err(Error::conflict("projection reappeared"));
+                }
+                let mut live = old.clone();
+                live.phase = BranchPhase::Live;
+                live.revision = live
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| Error::conflict("projection revision exhausted"))?;
+                if old.phase != BranchPhase::Creating || !next.follows(Some(&live)) {
+                    return Err(Error::conflict("projection replaced"));
+                }
+            }
+            _ => return Err(Error::conflict("unbound projection removal")),
+        }
         let meta_key = keys::proj_meta_key(&req.projection_id);
         match self.catalog_state(&req.projection_id)? {
             None | Some(CatalogState::Reclaimed) => {
@@ -308,7 +419,15 @@ impl ProjectionStore {
             Some(CatalogState::Mounted) => {
                 // If this commit fails or its outcome is unknown, do not touch any inodes.
                 // A landed marker is replayed by the next access or delete retry.
-                self.commit_kv(&[KvOp::Put(&meta_key, DELETING_VALUE)])?;
+                let marker = KvOp::Put(&meta_key, DELETING_VALUE);
+                if let Some(row) = claim {
+                    self.commit_kv(&[
+                        marker,
+                        KvOp::Put(&keys::claim_key(&req.projection_id), &row.encode()?),
+                    ])?;
+                } else {
+                    self.commit_kv(&[marker])?;
+                }
             }
             Some(CatalogState::Deleting) => {}
         }

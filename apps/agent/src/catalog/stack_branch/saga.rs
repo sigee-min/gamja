@@ -28,12 +28,11 @@ impl StackBranchService {
             .branch_router
             .router()
             .branch_frame_format()
-            .is_gjbr02()
+            .qualified_owners()
         {
             return Err(StackBranchError::FeatureNotActive);
         }
-        BranchOwner::parse(&ctx.principal)
-            .map_err(|err| StackBranchError::InvalidArgument(err.to_string()))?;
+        ctx.validate()?;
 
         // Canonicalize member ordering so steps and branch IDs are deterministic.
         let mut sorted_specs = req.members;
@@ -81,6 +80,7 @@ impl StackBranchService {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             owner_principal: ctx.principal.clone(),
+            owner: Some(ctx.owner.clone()),
             error: None,
         };
 
@@ -175,8 +175,7 @@ impl StackBranchService {
         } else {
             Self::validate_cut_vector(&row)?;
         }
-        let owner = BranchOwner::parse(&row.stack.owner_principal)
-            .map_err(|err| StackBranchError::InvalidArgument(err.to_string()))?;
+        let owner = row.stack.qualified_owner()?.clone();
         let total = row.stack.members.len();
         let start = (row.stack.step as usize).min(total);
 
@@ -541,16 +540,18 @@ impl StackBranchService {
             .map_err(|e| MemberMutationErr::Failed(e.to_string()))?;
             return Ok((created.base_generation, created.base_timestamp_ms));
         }
-        let _admission = dataset
-            .map(|dataset| self.catalog.enter(dataset))
-            .transpose()
-            .map_err(|err| MemberMutationErr::Failed(err.to_string()))?;
-        match shard.branch_store().fenced_create_branch_for_dataset(
-            &req,
-            stack_id,
-            lease_epoch,
-            dataset,
-        ) {
+        match self
+            .branch_router
+            .install_local(&req, &shard, Some(stack_id), |store, hold| {
+                let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
+                store.install_member(&req, stack_id, lease_epoch, dataset, hold, || {
+                    crate::runtime::rdb::branch_inventory(
+                        self.branch_router.router(),
+                        store.store(),
+                        &req.branch_id,
+                    )
+                })
+            }) {
             Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
             Err(Error::FeatureNotActive) => Err(MemberMutationErr::FeatureNotActive),
             Err(Error::Conflict(_)) => Err(MemberMutationErr::Fenced),
@@ -583,14 +584,14 @@ impl StackBranchService {
                 Err(e) => Err(StackBranchError::Internal(e.to_string())),
             };
         }
-        match shard.branch_store().fenced_delete_branch(
-            &DeleteBranchReq {
-                branch_id: member.branch_id.clone(),
-            },
-            stack_id,
-            lease_epoch,
-            phase,
-        ) {
+        let req = DeleteBranchReq {
+            branch_id: member.branch_id.clone(),
+        };
+        match self
+            .branch_router
+            .release_local(&req, &shard, Some(stack_id), |store, hold| {
+                store.release_member(&req, stack_id, lease_epoch, phase, hold)
+            }) {
             Ok(()) => Ok(()),
             Err(Error::Conflict(_)) => Err(StackBranchError::StackBusy {
                 state: match phase {

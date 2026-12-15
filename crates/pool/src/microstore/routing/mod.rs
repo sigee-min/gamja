@@ -471,17 +471,43 @@ impl MicroStoreRouter {
     /// Fast path is wait-free (`ArcSwap` load + `HashMap` lookup, zero locks, zero disk I/O) once
     /// `key` is pinned.
     pub fn pin_key_healthy_with_status(&self, key: &[u8]) -> Result<(Arc<MicroStoreShard>, bool)> {
+        self.pin_key_at(key, None)
+    }
+
+    /// A durable projection decision overrides rendezvous only on first pin.
+    pub fn pin_projection_at(
+        &self,
+        id: &contracts::unified_view::ProjectionId,
+        shard: u32,
+    ) -> Result<(Arc<MicroStoreShard>, bool)> {
+        self.pin_key_at(&projection_route_key(id.as_bytes()), Some(shard))
+    }
+
+    fn pin_key_at(
+        &self,
+        key: &[u8],
+        required: Option<u32>,
+    ) -> Result<(Arc<MicroStoreShard>, bool)> {
+        let existing = |current: &RouterTopology| {
+            if required.is_some_and(|id| current.key_routes.get(key) != Some(&id)) {
+                return Err(Error::conflict("projection already pinned elsewhere"));
+            }
+            current.resolve_key_healthy(key).map(|shard| (shard, false))
+        };
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key).map(|shard| (shard, false));
+            return existing(&current);
         }
         let kv_key = key_route_kv_key(key)?;
         let _route_guard = self.lock_routes()?;
         let current = self.topology.load();
         if current.key_routes.contains_key(key) {
-            return current.resolve_key_healthy(key).map(|shard| (shard, false));
+            return existing(&current);
         }
-        let target = current.resolve_key_healthy(key)?;
+        let target = match required {
+            Some(id) => current.resolve_pinned_healthy(id)?,
+            None => current.resolve_key_healthy(key)?,
+        };
         if current.total_pins() >= MAX_PINNED_ROUTES {
             return Err(Error::ResourceExhausted(
                 "microstore route table capacity exceeded".into(),
@@ -535,6 +561,18 @@ impl MicroStoreRouter {
 
     /// Remove a durable key route pin (e.g. after table/volume/queue drop) with zero residual KV.
     pub fn unpin_key(&self, key: &[u8]) -> Result<()> {
+        self.unpin_at(key, None)
+    }
+
+    pub fn unpin_projection_at(
+        &self,
+        id: &contracts::unified_view::ProjectionId,
+        shard: u32,
+    ) -> Result<()> {
+        self.unpin_at(&projection_route_key(id.as_bytes()), Some(shard))
+    }
+
+    fn unpin_at(&self, key: &[u8], required: Option<u32>) -> Result<()> {
         if !self.topology.load().key_routes.contains_key(key) {
             return Ok(());
         }
@@ -544,6 +582,9 @@ impl MicroStoreRouter {
         let Some(&shard_id) = current.key_routes.get(key) else {
             return Ok(());
         };
+        if required.is_some_and(|id| id != shard_id) {
+            return Err(Error::conflict("projection pin changed"));
+        }
         let owner = current.shard_by_id(shard_id).ok_or_else(|| {
             Error::Conflict(format!("pinned micro-store shard {shard_id} is not mounted").into())
         })?;

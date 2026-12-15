@@ -85,6 +85,9 @@ pub(super) fn init_data_services(
     let replica_id = storage.slab_plane.local_replica();
     let opened_tables = open_table_services(config, storage, replica_id)?;
     let table_router = opened_tables.table_router;
+    router
+        .branch_frame_format()
+        .mount_writer(table_router.clone())?;
     let uploads: Arc<dyn UploadActivity> = Arc::new(TableUploadActivity::new(
         Arc::clone(&opened_tables.table_port),
         Arc::clone(&opened_tables.directory_port),
@@ -175,13 +178,18 @@ pub(super) fn init_data_services(
     );
     let (rdb_extension, rdb_engine) =
         crate::runtime::rdb::build_rdb_extension(crate::runtime::rdb::RdbExtensionDeps {
+            branch_writer: table_router.clone(),
             microstore_router: Arc::clone(router),
             slab: Arc::clone(&storage.slab_plane.fabric) as Arc<dyn contracts::slab::SlabPort>,
             table: Arc::clone(&opened_tables.table_port),
             ensure: Arc::clone(&opened_tables.ensure_port),
             sqs: Arc::clone(sqs_extension.engine()) as Arc<dyn contracts::sqs::SqsPort>,
         });
-    let projection_rpc = Arc::new(AgentProjectionRpc::new(Arc::clone(router), catalog.clone()));
+    let projection_rpc = Arc::new(AgentProjectionRpc::routed(
+        Arc::clone(router),
+        catalog.clone(),
+        table_router.clone(),
+    ));
     let live_events_rpc = Arc::new(AgentLiveEventsRpc::new());
     let live_events_ring = Arc::clone(live_events_rpc.ring());
 

@@ -41,6 +41,38 @@ impl ProjectionClient {
         }
     }
 
+    /// The ready set is a transport optimization only. A positive reply
+    /// requires durable placement at the receiver. Never send a mutation
+    /// while searching for the unique endpoint.
+    fn locate(&self, request: &ProjectionRpcReq) -> Result<(Connection, ProjectionRpcResp)> {
+        let bytes = encode_projection_rpc_req(request)?;
+        let mut result = None;
+        for conn in self.target.all_connections()? {
+            let response = binary_call_on(
+                &conn,
+                PATH_PROJECTION_READ,
+                bytes.clone(),
+                decode_projection_rpc_resp,
+            )?;
+            match (request, &response) {
+                (ProjectionRpcReq::Origin(_), ProjectionRpcResp::Origin(None))
+                | (ProjectionRpcReq::Inspect(_), ProjectionRpcResp::Inspect(None))
+                | (ProjectionRpcReq::Get(_), ProjectionRpcResp::Get(None)) => continue,
+                (ProjectionRpcReq::Origin(id), ProjectionRpcResp::Origin(Some(o)))
+                    if &o.branch.branch_id == id => {}
+                (ProjectionRpcReq::Get(id), ProjectionRpcResp::Get(Some(p)))
+                    if &p.projection_id == id => {}
+                (ProjectionRpcReq::Inspect(id), ProjectionRpcResp::Inspect(Some(p)))
+                    if &p.projection.projection_id == id => {}
+                _ => return Err(unexpected_rpc_reply("projection owner")),
+            }
+            if result.replace((conn, response)).is_some() {
+                return Err(model::Error::conflict("ambiguous projection owner"));
+            }
+        }
+        result.ok_or(model::Error::NotFound)
+    }
+
     pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         match req {
             ProjectionRpcReq::List => {
@@ -56,13 +88,54 @@ impl ProjectionClient {
                     match page {
                         ProjectionRpcResp::List(items) => {
                             for item in items {
-                                by_id.entry(item.projection_id.clone()).or_insert(item);
+                                if by_id.insert(item.projection_id.clone(), item).is_some() {
+                                    return Err(model::Error::conflict(
+                                        "multiple projection owners",
+                                    ));
+                                }
                             }
                         }
                         _ => return Err(unexpected_rpc_reply("ProjectionList")),
                     }
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
+            }
+            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
+                self.locate(req).map(|(_, v)| v)
+            }
+            ProjectionRpcReq::Get(_) if matches!(&self.target,RpcTarget::Pooled(p) if p.is_multi_group()) => {
+                match self.locate(req) {
+                    Ok((_, v)) => Ok(v),
+                    Err(model::Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
+                    Err(e) => Err(e),
+                }
+            }
+            ProjectionRpcReq::CreateOverlay(_, proof) => {
+                let (conn, observed) =
+                    self.locate(&ProjectionRpcReq::Origin(proof.branch.branch_id.clone()))?;
+                if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
+                    return Err(model::Error::conflict("projection origin changed"));
+                }
+                binary_call_on(
+                    &conn,
+                    PATH_PROJECTION_WRITE,
+                    encode_projection_rpc_req(req)?,
+                    decode_projection_rpc_resp,
+                )
+            }
+            ProjectionRpcReq::DeleteBound(delete, expected) => {
+                let (conn, observed) =
+                    self.locate(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?;
+                if !matches!(observed,ProjectionRpcResp::Inspect(Some(mount)) if mount.incarnation==*expected)
+                {
+                    return Err(model::Error::conflict("projection replaced"));
+                }
+                binary_call_on(
+                    &conn,
+                    PATH_PROJECTION_WRITE,
+                    encode_projection_rpc_req(req)?,
+                    decode_projection_rpc_resp,
+                )
             }
             ProjectionRpcReq::Get(id) => binary_call_keyed(
                 &self.target,

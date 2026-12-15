@@ -73,6 +73,7 @@ impl Default for RdbConfig {
 /// tuples, `crates/branch` 0ms COW branching, `crates/vector` `pgvector`, and `SqsPort` outbox.
 #[derive(Clone)]
 pub struct RdbEngine {
+    pub(crate) branch_writer: Option<Arc<dyn contracts::table::decision::BranchWriterPort>>,
     pub(crate) store_router: Arc<dyn RdbStoreRouter>,
     pub(crate) slab: Arc<dyn SlabPort>,
     pub(crate) catalog: Arc<RdbCatalog>,
@@ -134,6 +135,7 @@ impl RdbEngine {
         ));
         let vector_indexes = Arc::new(VectorIndexRegistry::with_router(Arc::clone(&store_router)));
         Arc::new(Self {
+            branch_writer: None,
             store_router,
             slab,
             catalog,
@@ -145,6 +147,14 @@ impl RdbEngine {
             schema_guard: Default::default(),
             rows_scanned: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn with_branch_writer(
+        mut self: Arc<Self>,
+        writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
+    ) -> Arc<Self> {
+        Arc::make_mut(&mut self).branch_writer = Some(writer);
+        self
     }
 
     pub fn tx_manager(&self) -> &Arc<TxManager> {

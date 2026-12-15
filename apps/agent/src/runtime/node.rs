@@ -350,6 +350,7 @@ impl AgentNode {
     ) -> Result<pool::block::BlockBranchVolume> {
         let (router, admin) = self.block_plane()?;
         router.clone_volume_cow_branch(
+            self.table_router().ok_or(model::Error::FeatureNotActive)?,
             volume,
             contracts::block::BlockAdmin::shard(admin),
             branch_id,
@@ -365,6 +366,7 @@ impl AgentNode {
     ) -> Result<pool::block::BlockBranchVolume> {
         let (router, admin) = self.block_plane()?;
         router.open_volume_cow_branch(
+            self.table_router().ok_or(model::Error::FeatureNotActive)?,
             volume,
             contracts::block::BlockAdmin::shard(admin),
             branch_id,

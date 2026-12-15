@@ -3,8 +3,8 @@
 use super::{Recovery, StackBranchService, registry::StackRow, saga::member_scope};
 use contracts::{
     branch::{
-        AsOfPoint, BranchId, BranchOwner, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-        MergeBranchReq, MergePass, MergeStrategy,
+        AsOfPoint, BranchId, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+        MergePass, MergeStrategy,
     },
     branch_stack::*,
     containers::Directory,
@@ -198,7 +198,6 @@ impl StackBranchPort for StackBranchService {
         scope.validate_restore()?;
         validate_stack_name(&request.point)?;
         validate_stack_name(&request.destination)?;
-        BranchOwner::parse(&ctx.principal).map_err(internal)?;
         let point =
             self.registry
                 .load_point(&ctx, &scope.name, &request.point, self.now_ms() / 1000)?;
@@ -212,7 +211,6 @@ impl StackBranchPort for StackBranchService {
         let binding = Some((point.stack.clone(), point.stack_id.clone()));
         if let Some(existing) = self.registry.get(&ctx, &request.destination)? {
             if existing.source != binding
-                || existing.stack.owner_principal != ctx.principal
                 || StackScope::from_stack(&existing.stack).members != scope.members
             {
                 return Err(StackBranchError::StackExists(request.destination));
@@ -545,18 +543,25 @@ impl StackBranchService {
             self.verify_member_identity(&member).map_err(internal)?;
             member.branch_id = op.restore_pin(i)?;
             let (req, present) = self.restore_pin_request(row, &member)?;
-            if !present {
-                let dataset = row.index.identities[i].dataset();
-                let _admission = dataset
-                    .map(|id| self.catalog.enter(id))
-                    .transpose()
-                    .map_err(internal)?;
-                self.healthy_shard_by_id(member.shard_id)
-                    .map_err(internal)?
-                    .branch_store()
-                    .create_restore_pin(&req, dataset, &row.stack.stack_id)
-                    .map_err(internal)?;
-            }
+            let dataset = row.index.identities[i].dataset();
+            let shard = self
+                .healthy_shard_by_id(member.shard_id)
+                .map_err(internal)?;
+            self.branch_router
+                .install_local(&req, &shard, Some(&row.stack.stack_id), |store, hold| {
+                    if present {
+                        return store.get_branch(&req.branch_id);
+                    }
+                    let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
+                    store.create_restore_pin(&req, dataset, &row.stack.stack_id, hold, || {
+                        crate::runtime::rdb::branch_inventory(
+                            self.branch_router.router(),
+                            store.store(),
+                            &req.branch_id,
+                        )
+                    })
+                })
+                .map_err(internal)?;
         }
         Ok(member)
     }
@@ -571,7 +576,7 @@ impl StackBranchService {
             scope: member_scope(member.service, &member.resource),
             as_of: Some(AsOfPoint::Generation(member.base_generation)),
             parent_branch: None,
-            owner: Some(BranchOwner::parse(&row.stack.owner_principal).map_err(internal)?),
+            owner: Some(row.stack.qualified_owner()?.clone()),
         };
         let pin = self
             .branch_router
@@ -621,16 +626,16 @@ impl StackBranchService {
                     pool::branch::AnchorPhase::Deleting,
                 )?;
             } else {
-                match self
-                    .healthy_shard_by_id(pin.shard_id)
-                    .map_err(internal)?
-                    .branch_store()
-                    .release_restore_pin(
-                        &DeleteBranchReq {
-                            branch_id: pin.branch_id,
-                        },
-                        &row.stack.stack_id,
-                    ) {
+                let req = DeleteBranchReq {
+                    branch_id: pin.branch_id,
+                };
+                let shard = self.healthy_shard_by_id(pin.shard_id).map_err(internal)?;
+                match self.branch_router.release_local(
+                    &req,
+                    &shard,
+                    Some(&row.stack.stack_id),
+                    |store, hold| store.release_restore_pin(&req, &row.stack.stack_id, hold),
+                ) {
                     Ok(()) | Err(model::Error::NotFound) => {}
                     Err(e) => return Err(internal(e)),
                 }
@@ -654,7 +659,7 @@ impl StackBranchService {
         let safety = if op.restore {
             let ctx = StackAuthContext::new(
                 &row.stack.owner_principal,
-                &row.stack.account,
+                row.stack.qualified_owner()?.clone(),
                 &row.stack.region,
             );
             let safety = self.checked_row(&ctx, &StackScope::from_stack(&row.stack), &op.safety)?;

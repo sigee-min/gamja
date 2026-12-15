@@ -1,7 +1,9 @@
 //! Typed `:7000` RPC wire contract for `/v1/projection/*` (promoting `__gamja_projection`).
 
 use crate::{
+    branch::{BranchId, BranchRef},
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
+    table::decision::BranchPlacement,
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
 use model::{Result, binary::Magic};
@@ -11,6 +13,21 @@ use serde::{Deserialize, Serialize};
 pub const PATH_PROJECTION_READ: &str = "/v1/projection/read";
 pub const PATH_PROJECTION_WRITE: &str = "/v1/projection/write";
 
+/// Returned by the physical owner under a live branch reservation. Never
+/// deserialize this from a user mount specification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectionOrigin {
+    pub branch: BranchRef,
+    pub incarnation: u64,
+    pub placement: BranchPlacement,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountedProjection {
+    pub projection: ProjectionRef,
+    pub incarnation: u64,
+}
+
 /// Typed binary-framed request routed to `/v1/projection/read` or `/v1/projection/write`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ProjectionRpcReq {
@@ -18,6 +35,10 @@ pub enum ProjectionRpcReq {
     Get(ProjectionId),
     Create(Box<CreateProjectionReq>),
     Delete(DeleteProjectionReq),
+    Origin(BranchId),
+    CreateOverlay(Box<CreateProjectionReq>, Box<ProjectionOrigin>),
+    Inspect(ProjectionId),
+    DeleteBound(DeleteProjectionReq, u64),
 }
 
 /// Typed binary-framed reply returned by `/v1/projection/*`.
@@ -27,6 +48,8 @@ pub enum ProjectionRpcResp {
     Get(Option<ProjectionRef>),
     Create(ProjectionRef),
     Unit,
+    Origin(Option<Box<ProjectionOrigin>>),
+    Inspect(Option<Box<MountedProjection>>),
 }
 
 pub fn encode_projection_rpc_req(req: &ProjectionRpcReq) -> Result<Vec<u8>> {

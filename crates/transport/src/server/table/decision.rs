@@ -13,6 +13,18 @@ pub(super) fn dispatch(
     if allow_platform || !matches!(role, Some(PeerRole::GatewayTable | PeerRole::Agent)) {
         return Err(Error::Unauthorized);
     }
+    if let DecisionRequest::Branch { authority, .. } = request {
+        // Only a routed Agent can address a branch reservation. The receiver
+        // rechecks bucket placement and term and cannot forward a bound request.
+        if role != Some(PeerRole::Agent) || authority.is_none() {
+            return Err(Error::Unauthorized);
+        }
+        return services
+            .gateway_decisions
+            .as_ref()
+            .ok_or_else(|| Error::outcome_unknown("branch decision router unavailable"))?
+            .decision(request);
+    }
     // The gateway bootstrap group need not own the decision bucket.
     // Only unbound gateway requests may forward. Agent RPCs terminate locally.
     if role == Some(PeerRole::GatewayTable) && request.id().is_some_and(|id| id.authority.is_none())

@@ -1,11 +1,9 @@
 //! Convert pre-Database SQL TEMPLATE references on first writable access.
 //! Engine open must remain lazy until the controller assigns catalog table IDs.
 use super::{RdbBranchAdapter, State, bkeys, store_commit_lock};
-use branch::{
-    codec::encode_branch_rewrite,
-    view::{get_branch_from_snapshot, stored_branch_from_snapshot},
-};
+use branch::{codec::encode_branch_rewrite, view::get_branch_from_snapshot};
 use contracts::branch::{BranchId, BranchScope, BranchStatus};
+use contracts::table::decision::BranchPhase;
 use model::{Error, Result};
 use volume::{KvOp, Store};
 
@@ -75,12 +73,40 @@ impl RdbBranchAdapter<'_> {
         if sources.next().is_some() {
             return Err(mismatch());
         }
+        // The child and source come from the checked catalog. No session
+        // identity becomes a branch owner. Release schema before the RPC.
+        let authority = self.engine.branch_writer.as_deref();
+        drop(_schema);
+        let hold = if let Some(port) = authority {
+            use crate::catalog::codec::{CatalogRecord, encode_catalog_record};
+            let mut lineage = encode_catalog_record(&CatalogRecord::Database(child.clone()))?;
+            lineage.extend(encode_catalog_record(&CatalogRecord::Database(
+                source.clone(),
+            ))?);
+            port.reserve_existing(&prior, store.id(), &lineage)?
+        } else {
+            None
+        };
+        let schema = self.engine.schema_guard.lock();
+        if self.database(destination)? != child
+            || &self.database(&source.name)? != source
+            || self
+                .engine
+                .pin_store_for_database(root)
+                .map_err(Error::backend)?
+                .id()
+                != store.id()
+        {
+            return Err(mismatch());
+        }
         let lock = store_commit_lock(store);
         let _writer = lock.lock();
         let _catalog = bkeys::lock_catalog();
         let _overlay = bkeys::lock_overlay(&id);
         let snap = store.snapshot()?;
-        let (mut meta, format) = stored_branch_from_snapshot(&snap, &id)?;
+        let key = bkeys::branch_meta_key(&id);
+        let frame = snap.get(&key)?.ok_or(Error::NotFound)?;
+        let (mut meta, format) = branch::codec::decode_ref_with_format(frame.as_slice())?;
         if meta.scope == BranchScope::Database(source.name.clone()) {
             return Ok(());
         }
@@ -97,9 +123,31 @@ impl RdbBranchAdapter<'_> {
         {
             return Err(mismatch());
         }
+        self.engine
+            .branch_frame_format
+            .check_admission(hold.as_ref())?;
         meta.scope = BranchScope::Database(source.name.clone());
-        let encoded =
-            encode_branch_rewrite(&meta, format, self.engine.branch_frame_format.current())?;
-        self.commit(store, &[KvOp::Put(&bkeys::branch_meta_key(&id), &encoded)])
+        let encoded = encode_branch_rewrite(
+            &meta,
+            format,
+            self.engine
+                .branch_frame_format
+                .write_format(meta.owner.as_ref())?,
+        )?;
+        self.commit(
+            store,
+            &id,
+            Some(frame.as_slice()),
+            None,
+            hold.as_ref(),
+            &[KvOp::Put(&key, &encoded)],
+        )?;
+        drop((_overlay, _catalog, _writer, schema));
+        if let Some((install, port)) = hold.as_ref().zip(authority) {
+            install
+                .successor(BranchPhase::Live)?
+                .publish(port, Some(install))?;
+        }
+        Ok(())
     }
 }

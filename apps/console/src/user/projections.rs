@@ -156,12 +156,26 @@ impl UserOpsService {
         self.authorize_projection_source(auth, &req.spec.source, is_write)
             .await?;
 
-        if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode {
-            self.validate_user_branch_selector(auth, Some(branch_id.as_str()))
-                .await?;
-        }
-
-        Ok(self.catalogs.projections.create_projection(&req)?)
+        let proof = match &req.spec.mode {
+            ProjectionMode::ReadOnly => None,
+            ProjectionMode::CowBranchOverlay { branch_id } => {
+                let (caller, is_admin) = self
+                    .authorize_branch_action(
+                        auth,
+                        branch_id,
+                        contracts::iam_actions::branch::GET_BRANCH,
+                    )
+                    .await?;
+                let proof = self.catalogs.projections.origin(branch_id)?;
+                if &proof.branch.branch_id != branch_id {
+                    return Err(model::Error::conflict("projection origin changed").into());
+                }
+                self.authorize_persisted_branch(auth, &proof.branch, &caller, is_admin, false)
+                    .await?;
+                Some(proof)
+            }
+        };
+        Ok(self.catalogs.projections.mount(&req, proof)?)
     }
 
     pub async fn user_delete_projection(
@@ -169,7 +183,8 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         projection_id: &ProjectionId,
     ) -> ApiResult<()> {
-        let proj = self.catalogs.projections.get_projection(projection_id)?;
+        let mounted = self.catalogs.projections.inspect(projection_id)?;
+        let proj = mounted.projection;
         self.require_authz(
             auth,
             "storage:ProjectionManage",
@@ -188,11 +203,11 @@ impl UserOpsService {
         }
         self.authorize_projection_source(auth, &proj.source, false)
             .await?;
-        Ok(self
-            .catalogs
-            .projections
-            .delete_projection(&DeleteProjectionReq {
+        Ok(self.catalogs.projections.delete_bound(
+            &DeleteProjectionReq {
                 projection_id: projection_id.clone(),
-            })?)
+            },
+            mounted.incarnation,
+        )?)
     }
 }

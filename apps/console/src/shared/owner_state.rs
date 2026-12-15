@@ -5,20 +5,23 @@
 use crate::shared::controller_unavailable;
 #[cfg(feature = "user")]
 use crate::user_volumes_hooks::VolumeOwnerMeta;
-#[cfg(feature = "user")]
-use contracts::table::GetItemReq;
 use contracts::table::{
-    AttributeValue, DeleteItemReq, Item, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
-    TableKey, platform_specs::console_owners_spec,
+    AttributeValue, Item, KeyScalar, PlatformTableClient, TableKey,
+    platform_specs::console_owners_spec,
 };
-#[cfg(any(test, feature = "user"))]
 use contracts::table::{KeyCondition, MAX_QUERY_LIMIT, QueryReq};
-#[cfg(any(test, feature = "user"))]
+#[cfg(feature = "user")]
+use contracts::{
+    branch::OrphanHold,
+    table::{DeleteItemReq, PutItemReq, ReturnValues},
+};
+use contracts::{
+    branch::{BranchId, LegacyObservation},
+    table::{ConditionExpr, GetItemReq, TransactWriteAction, TransactWriteReq},
+};
 use model::Error;
 use model::Result;
-#[cfg(any(test, feature = "user"))]
 use std::collections::BTreeMap;
-#[cfg(any(test, feature = "user"))]
 pub(crate) struct OwnerPage {
     pub rows: Vec<Result<(String, Vec<u8>)>>,
     pub next: Option<TableKey>,
@@ -29,14 +32,49 @@ const KIND_TABLE_OWNER: &str = "table";
 
 #[cfg(feature = "user")]
 const KIND_VOLUME_OWNER: &str = "volume";
-#[cfg(feature = "user")]
+const DELETE_INTENTS: &str = "branch_delete_intent_v1";
 const KIND_LEGACY_BRANCH_OWNER: &str = "branch";
 #[cfg(feature = "user")]
 const KIND_BRANCH_OWNER_MIGRATION: &str = "branch_owner_migration";
 #[cfg(feature = "user")]
-const BRANCH_OWNER_MIGRATION_MARKER_ID: &str = "v2_gjbr02_done";
-#[cfg(any(test, feature = "user"))]
+const QUALIFIED_INVENTORY: &[u8] = b"v1:rows,frames,stacks";
+#[cfg(feature = "user")]
+const BRANCH_OWNER_MIGRATION_MARKER_ID: &str = "qualified_owner_v1_done";
+#[cfg(feature = "user")]
 const MAX_OWNER_SCAN_PAGES: usize = 32;
+
+#[cfg(feature = "user")]
+const RETIREMENTS: &str = "branch_retirement_v1";
+
+#[cfg(feature = "user")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetirementState {
+    Pending,
+    Consumed,
+    Released,
+}
+
+#[cfg(feature = "user")]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Retirement {
+    pub hold: OrphanHold,
+    pub state: RetirementState,
+}
+
+#[cfg(feature = "user")]
+impl Retirement {
+    pub fn decode(id: &str, raw: &[u8]) -> Result<Self> {
+        let receipt: Self = serde_json::from_slice(raw).map_err(Error::backend)?;
+        receipt.hold.validate()?;
+        if receipt.hold.observation.id.as_str() != id {
+            return Err(Error::corruption("wrong retirement key"));
+        }
+        Ok(receipt)
+    }
+    fn bytes(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(Error::backend)
+    }
+}
 
 /// Persistence port for table/branch/volume ownership metadata.
 ///
@@ -59,23 +97,34 @@ pub(crate) trait OwnerStateBackend: Send + Sync {
     /// non-UTF-8 or non-canonical values fail closed in `BranchOwner::parse`).
     #[cfg(all(test, feature = "user"))]
     fn load_legacy_branch_owners(&self) -> Result<BTreeMap<String, Vec<u8>>>;
-    #[cfg(feature = "user")]
+    /// Evidence for retiring this exact legacy value, never authority to delete a branch.
+    fn record_branch_delete(&self, id: &BranchId) -> Result<()>;
     fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage>;
-    /// Migration-only point lookup of a single legacy `"branch"` row for pre-activation GJBR01
-    /// read-only authorization.
-    #[cfg(feature = "user")]
+    /// Inspect a retained row in migration tests.
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>>;
-    /// Delete a legacy `"branch"` row AFTER `adopt_legacy_owner` has durably succeeded.
-    #[cfg(feature = "user")]
-    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()>;
     #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn save_legacy_branch_owner(&self, branch_id: &str, raw_owner: &[u8]) -> Result<()>;
     /// Returns `true` once the one-shot legacy branch owner migration marker has been persisted.
     #[cfg(feature = "user")]
     fn branch_owner_migration_done(&self) -> Result<bool>;
-    /// Persists the one-shot legacy branch owner migration completion marker.
     #[cfg(feature = "user")]
-    fn mark_branch_owner_migration_done(&self) -> Result<()>;
+    fn certify_branch_owners(&self) -> Result<()>;
+    #[cfg(feature = "user")]
+    fn retirement_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage>;
+    #[cfg(feature = "user")]
+    fn consume_legacy_row(
+        &self,
+        _: &OrphanHold,
+        _: &[u8],
+        _: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
+    #[cfg(feature = "user")]
+    fn confirm_release(&self, _: &OrphanHold) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
 }
 
 /// Durable `_gamja.console.owners`-backed User Space metadata backend.
@@ -131,18 +180,41 @@ impl TableOwnerStateBackend {
         }
     }
 
+    fn record(kind: &str, id: &str, bytes: Vec<u8>) -> Item {
+        Item::from([
+            ("resource_kind".into(), AttributeValue::S(kind.into())),
+            ("resource_id".into(), AttributeValue::S(id.into())),
+            ("val".into(), AttributeValue::B(bytes)),
+        ])
+    }
+
+    #[cfg(feature = "user")]
+    fn ticket(&self, id: &str) -> Result<Option<Retirement>> {
+        self.get_record(RETIREMENTS, id)?
+            .map(|item| Retirement::decode(id, &Self::record_value(item)?))
+            .transpose()
+    }
+
+    fn absent_or_matches(value: Vec<u8>) -> ConditionExpr {
+        let mut guard = Self::matches_value(value);
+        guard
+            .expression
+            .insert_str(0, "attribute_not_exists(resource_id) OR ");
+        guard
+    }
+
+    fn matches_value(value: Vec<u8>) -> ConditionExpr {
+        ConditionExpr {
+            expression: "val = :observed".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":observed".into(), AttributeValue::B(value))]),
+        }
+    }
+
+    #[cfg(feature = "user")]
     fn put_record(&self, kind: &str, resource_id: &str, bytes: &[u8]) -> Result<()> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
-        let mut item = Item::new();
-        item.insert(
-            "resource_kind".to_owned(),
-            AttributeValue::S(kind.to_owned()),
-        );
-        item.insert(
-            "resource_id".to_owned(),
-            AttributeValue::S(resource_id.to_owned()),
-        );
-        item.insert("val".to_owned(), AttributeValue::B(bytes.to_vec()));
+        let item = Self::record(kind, resource_id, bytes.to_vec());
         self.tables.tables().put_item(&PutItemReq {
             table_id,
             item,
@@ -152,6 +224,7 @@ impl TableOwnerStateBackend {
         Ok(())
     }
 
+    #[cfg(feature = "user")]
     fn delete_record(&self, kind: &str, resource_id: &str) -> Result<()> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         self.tables.tables().delete_item(&DeleteItemReq {
@@ -163,7 +236,6 @@ impl TableOwnerStateBackend {
         Ok(())
     }
 
-    #[cfg(feature = "user")]
     fn get_record(&self, kind: &str, resource_id: &str) -> Result<Option<Item>> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let resp = self.tables.tables().get_item(&GetItemReq {
@@ -176,7 +248,6 @@ impl TableOwnerStateBackend {
         Ok(resp.item)
     }
 
-    #[cfg(any(test, feature = "user"))]
     fn record_value(mut item: Item) -> Result<Vec<u8>> {
         match item.remove("val") {
             Some(AttributeValue::B(raw)) => Ok(raw),
@@ -184,7 +255,6 @@ impl TableOwnerStateBackend {
         }
     }
 
-    #[cfg(any(test, feature = "user"))]
     fn record_page(&self, kind: &str, cursor: Option<TableKey>) -> Result<OwnerPage> {
         let table_id = self.tables.ensure_table(&console_owners_spec())?;
         let request = QueryReq {
@@ -234,7 +304,7 @@ impl TableOwnerStateBackend {
         })
     }
 
-    #[cfg(any(test, feature = "user"))]
+    #[cfg(feature = "user")]
     fn list_records(&self, kind: &str) -> Result<Vec<(String, Vec<u8>)>> {
         let mut out = Vec::new();
         let mut cursor = None;
@@ -254,7 +324,7 @@ impl TableOwnerStateBackend {
         ))
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "user"))]
     fn load_str_owners(&self, kind: &str) -> Result<BTreeMap<String, String>> {
         let mut map = BTreeMap::new();
         for (sk, raw) in self.list_records(kind)? {
@@ -320,20 +390,148 @@ impl OwnerStateBackend for TableOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
+    fn retirement_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage> {
+        self.record_page(RETIREMENTS, cursor)
+    }
+
+    #[cfg(feature = "user")]
+    fn consume_legacy_row(
+        &self,
+        hold: &OrphanHold,
+        raw: &[u8],
+        revalidate: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        use RetirementState::*;
+        hold.validate()?;
+        let id = hold.observation.id.as_str();
+        if LegacyObservation::new(hold.observation.id.clone(), raw) != hold.observation {
+            return Err(Error::conflict("legacy observation changed"));
+        }
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
+        let pending = Retirement {
+            hold: hold.clone(),
+            state: Pending,
+        };
+        let consumed = Retirement {
+            state: Consumed,
+            ..pending.clone()
+        };
+        if self.ticket(id)?.is_none() {
+            let result = self.tables.tables().put_item(&PutItemReq {
+                table_id,
+                item: Self::record(RETIREMENTS, id, pending.bytes()?),
+                condition: Some(ConditionExpr {
+                    expression: "attribute_not_exists(resource_id)".into(),
+                    expr_attr_names: BTreeMap::new(),
+                    expr_attr_values: BTreeMap::new(),
+                }),
+                return_values: ReturnValues::None,
+            });
+            if result.is_err() && self.ticket(id)?.is_none() {
+                return result.map(drop);
+            }
+        }
+        let current = self
+            .ticket(id)?
+            .ok_or_else(|| Error::conflict("missing retirement ticket"))?;
+        if current != pending {
+            if current.hold == *hold && matches!(current.state, Consumed | Released) {
+                return Ok(());
+            }
+            return Err(Error::conflict("retirement ticket changed"));
+        }
+        // A takeover may have crossed a placement change since the pending
+        // ticket was created. Only the same exclusive hold can authorize the CAS.
+        revalidate()?;
+        let result = self
+            .tables
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(vec![
+                TransactWriteAction::Delete {
+                    table_id,
+                    key: Self::key(DELETE_INTENTS, id),
+                    condition: Some(Self::absent_or_matches(hold.observation.digest.to_vec())),
+                },
+                TransactWriteAction::Delete {
+                    table_id,
+                    key: Self::key(KIND_LEGACY_BRANCH_OWNER, id),
+                    condition: Some(Self::matches_value(raw.to_vec())),
+                },
+                TransactWriteAction::Put {
+                    table_id,
+                    item: Self::record(RETIREMENTS, id, consumed.bytes()?),
+                    condition: Some(Self::matches_value(pending.bytes()?)),
+                },
+            ]));
+        // Neither a timeout nor a missing legacy key proves that our CAS won.
+        if self
+            .ticket(id)?
+            .is_some_and(|t| t.hold == *hold && matches!(t.state, Consumed | Released))
+        {
+            return Ok(());
+        }
+        result?;
+        Err(Error::outcome_unknown("missing consumption receipt"))
+    }
+
+    #[cfg(feature = "user")]
+    fn confirm_release(&self, hold: &OrphanHold) -> Result<()> {
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
+        let id = hold.observation.id.as_str();
+        let consumed = Retirement {
+            hold: hold.clone(),
+            state: RetirementState::Consumed,
+        };
+        let released = Retirement {
+            state: RetirementState::Released,
+            ..consumed.clone()
+        };
+        let result = self.tables.tables().put_item(&PutItemReq {
+            table_id,
+            item: Self::record(RETIREMENTS, id, released.bytes()?),
+            condition: Some(Self::matches_value(consumed.bytes()?)),
+            return_values: ReturnValues::None,
+        });
+        if result.is_err() && self.ticket(id)?.as_ref() == Some(&released) {
+            return Ok(());
+        }
+        result.map(drop)
+    }
+
+    fn record_branch_delete(&self, branch: &BranchId) -> Result<()> {
+        let id = branch.as_str();
+        let Some(row) = self.get_record(KIND_LEGACY_BRANCH_OWNER, id)? else {
+            return Ok(());
+        };
+        let raw = Self::record_value(row)?;
+        let digest = LegacyObservation::new(branch.clone(), &raw).digest.to_vec();
+        let table_id = self.tables.ensure_table(&console_owners_spec())?;
+        self.tables
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(vec![
+                TransactWriteAction::ConditionCheck {
+                    table_id,
+                    key: Self::key(KIND_LEGACY_BRANCH_OWNER, id),
+                    condition: Self::matches_value(raw),
+                },
+                TransactWriteAction::Put {
+                    table_id,
+                    item: Self::record(DELETE_INTENTS, id, digest.clone()),
+                    condition: Some(Self::absent_or_matches(digest)),
+                },
+            ]))
+            .map(drop)
+    }
+
     fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage> {
         self.record_page(KIND_LEGACY_BRANCH_OWNER, cursor)
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
         self.get_record(KIND_LEGACY_BRANCH_OWNER, branch_id)?
             .map(Self::record_value)
             .transpose()
-    }
-
-    #[cfg(feature = "user")]
-    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()> {
-        self.delete_record(KIND_LEGACY_BRANCH_OWNER, branch_id)
     }
 
     #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
@@ -348,15 +546,18 @@ impl OwnerStateBackend for TableOwnerStateBackend {
                 KIND_BRANCH_OWNER_MIGRATION,
                 BRANCH_OWNER_MIGRATION_MARKER_ID,
             )?
-            .is_some())
+            .map(Self::record_value)
+            .transpose()?
+            .as_deref()
+            == Some(QUALIFIED_INVENTORY))
     }
 
     #[cfg(feature = "user")]
-    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+    fn certify_branch_owners(&self) -> Result<()> {
         self.put_record(
             KIND_BRANCH_OWNER_MIGRATION,
             BRANCH_OWNER_MIGRATION_MARKER_ID,
-            b"done",
+            QUALIFIED_INVENTORY,
         )
     }
 }
@@ -404,17 +605,18 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
+    fn retirement_page(&self, _: Option<TableKey>) -> Result<OwnerPage> {
+        Err(controller_unavailable())
+    }
+    fn record_branch_delete(&self, _: &BranchId) -> Result<()> {
+        Err(controller_unavailable())
+    }
     fn legacy_branch_page(&self, _cursor: Option<TableKey>) -> Result<OwnerPage> {
         Err(controller_unavailable())
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn find_legacy_branch_owner(&self, _branch_id: &str) -> Result<Option<Vec<u8>>> {
-        Err(controller_unavailable())
-    }
-
-    #[cfg(feature = "user")]
-    fn remove_legacy_branch_owner(&self, _branch_id: &str) -> Result<()> {
         Err(controller_unavailable())
     }
 
@@ -424,12 +626,11 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
-    fn branch_owner_migration_done(&self) -> Result<bool> {
+    fn certify_branch_owners(&self) -> Result<()> {
         Err(controller_unavailable())
     }
-
     #[cfg(feature = "user")]
-    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+    fn branch_owner_migration_done(&self) -> Result<bool> {
         Err(controller_unavailable())
     }
 }
@@ -442,12 +643,9 @@ struct InMemoryOwnerState {
 
     #[cfg(feature = "user")]
     volume_meta: BTreeMap<String, VolumeOwnerMeta>,
-    #[cfg(feature = "user")]
     legacy_branch_owners: BTreeMap<String, Vec<u8>>,
     #[cfg(feature = "user")]
     branch_migration_done: bool,
-    #[cfg(feature = "user")]
-    fail_legacy_branch_owner_removal: bool,
 }
 
 /// Test-only in-memory User Space metadata backend.
@@ -457,15 +655,6 @@ pub(crate) struct InMemoryOwnerStateBackend {
     state: parking_lot::Mutex<InMemoryOwnerState>,
     #[cfg(feature = "user")]
     pub(crate) legacy_reads: parking_lot::Mutex<Vec<String>>,
-    #[cfg(feature = "user")]
-    pub(crate) before_legacy_read: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
-}
-
-#[cfg(all(test, feature = "user"))]
-impl InMemoryOwnerStateBackend {
-    pub(crate) fn fail_legacy_branch_owner_removal(&self) {
-        self.state.lock().fail_legacy_branch_owner_removal = true;
-    }
 }
 
 #[cfg(test)]
@@ -515,11 +704,23 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
+    fn retirement_page(&self, _: Option<TableKey>) -> Result<OwnerPage> {
+        Ok(OwnerPage {
+            rows: Vec::new(),
+            next: None,
+        })
+    }
+    fn record_branch_delete(&self, _: &BranchId) -> Result<()> {
+        Ok(())
+    }
     fn legacy_branch_page(&self, cursor: Option<TableKey>) -> Result<OwnerPage> {
         assert!(cursor.is_none());
         Ok(OwnerPage {
             rows: self
-                .load_legacy_branch_owners()?
+                .state
+                .lock()
+                .legacy_branch_owners
+                .clone()
                 .into_iter()
                 .map(Ok)
                 .collect(),
@@ -527,31 +728,15 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
         })
     }
 
-    #[cfg(feature = "user")]
+    #[cfg(all(any(test, feature = "test-support"), feature = "user"))]
     fn find_legacy_branch_owner(&self, branch_id: &str) -> Result<Option<Vec<u8>>> {
         self.legacy_reads.lock().push(branch_id.to_owned());
-        let hook = self.before_legacy_read.lock().take();
-        if let Some(hook) = hook {
-            hook();
-        }
         Ok(self
             .state
             .lock()
             .legacy_branch_owners
             .get(branch_id)
             .cloned())
-    }
-
-    #[cfg(feature = "user")]
-    fn remove_legacy_branch_owner(&self, branch_id: &str) -> Result<()> {
-        let mut state = self.state.lock();
-        if state.fail_legacy_branch_owner_removal {
-            return Err(Error::Io(std::io::Error::other(
-                "injected legacy branch owner removal failure",
-            )));
-        }
-        state.legacy_branch_owners.remove(branch_id);
-        Ok(())
     }
 
     #[cfg(feature = "user")]
@@ -564,14 +749,13 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
     }
 
     #[cfg(feature = "user")]
-    fn branch_owner_migration_done(&self) -> Result<bool> {
-        Ok(self.state.lock().branch_migration_done)
-    }
-
-    #[cfg(feature = "user")]
-    fn mark_branch_owner_migration_done(&self) -> Result<()> {
+    fn certify_branch_owners(&self) -> Result<()> {
         self.state.lock().branch_migration_done = true;
         Ok(())
+    }
+    #[cfg(feature = "user")]
+    fn branch_owner_migration_done(&self) -> Result<bool> {
+        Ok(self.state.lock().branch_migration_done)
     }
 }
 
@@ -587,6 +771,97 @@ pub(crate) mod tests {
         atomic::{AtomicUsize, Ordering},
     };
 
+    #[test]
+    #[cfg(feature = "user")]
+    fn retirement_consumes_the_observed_row_once_and_preserves_changed_values() -> Result<()> {
+        use contracts::branch::BranchId;
+        use contracts::replication::{AuthorityTerm, ReplicaGroupId};
+        use contracts::table::decision::{
+            BranchPhase, BranchPlacement, BranchReservation, DecisionAuthority,
+        };
+        let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+        let owners = TableOwnerStateBackend::new(tables.clone());
+        let id = BranchId::parse("retired")?;
+        let observation = LegacyObservation::new(id.clone(), b"alice");
+        let hold = OrphanHold {
+            reservation: BranchReservation {
+                branch: id.as_str().into(),
+                revision: 7,
+                incarnation: 7,
+                operation: observation.operation(7),
+                placement: BranchPlacement {
+                    participant: DecisionAuthority {
+                        group: ReplicaGroupId([57; 16]),
+                        term: AuthorityTerm(1),
+                    },
+                    shard: 3,
+                    epoch: 1,
+                    revision: 9,
+                },
+                retirement: None,
+                fork: None,
+                phase: BranchPhase::Inspect,
+            },
+            observation,
+        };
+        owners.save_legacy_branch_owner(id.as_str(), b"alice")?;
+        owners.record_branch_delete(&id)?;
+        owners.record_branch_delete(&id)?;
+        assert!(owners.get_record(DELETE_INTENTS, id.as_str())?.is_some());
+        assert!(
+            owners
+                .consume_legacy_row(&hold, b"alice", &|| Err(Error::conflict(
+                    "placement changed"
+                )))
+                .is_err()
+        );
+        assert_eq!(
+            owners.find_legacy_branch_owner(id.as_str())?,
+            Some(b"alice".to_vec())
+        );
+        assert_eq!(
+            owners.ticket(id.as_str())?.unwrap().state,
+            RetirementState::Pending
+        );
+        owners.save_legacy_branch_owner(id.as_str(), b"bob")?;
+        assert!(owners.record_branch_delete(&id).is_err());
+        assert!(
+            owners
+                .consume_legacy_row(&hold, b"alice", &|| Ok(()))
+                .is_err()
+        );
+        assert_eq!(
+            owners.find_legacy_branch_owner(id.as_str())?,
+            Some(b"bob".to_vec())
+        );
+        assert_eq!(
+            owners.ticket(id.as_str())?.unwrap().state,
+            RetirementState::Pending
+        );
+        assert!(owners.confirm_release(&hold).is_err());
+        owners.save_legacy_branch_owner(id.as_str(), b"alice")?;
+        owners.consume_legacy_row(&hold, b"alice", &|| Ok(()))?;
+        drop(owners);
+        let recovered = TableOwnerStateBackend::new(tables);
+        assert!(recovered.get_record(DELETE_INTENTS, id.as_str())?.is_none());
+        assert_eq!(recovered.find_legacy_branch_owner(id.as_str())?, None);
+        recovered.consume_legacy_row(&hold, b"alice", &|| Ok(()))?;
+        let receipt = recovered.retirement_page(None)?.rows.pop().unwrap()?;
+        assert_eq!(
+            Retirement::decode(&receipt.0, &receipt.1)?,
+            Retirement {
+                hold: hold.clone(),
+                state: RetirementState::Consumed
+            }
+        );
+        recovered.confirm_release(&hold)?;
+        recovered.confirm_release(&hold)?;
+        assert_eq!(
+            recovered.ticket(id.as_str())?.unwrap().state,
+            RetirementState::Released
+        );
+        Ok(())
+    }
     struct PaginatedOwnerTable {
         inner: MemTable,
         pages: usize,
@@ -601,11 +876,15 @@ pub(crate) mod tests {
             Some(&self.inner)
         }
         fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-            let page_idx = self.queries.fetch_add(1, Ordering::SeqCst);
             let kind = match req.key_condition.expr_attr_values.get(":k") {
                 Some(AttributeValue::S(k)) => k.as_str(),
                 _ => "unknown",
             };
+            #[cfg(feature = "user")]
+            if kind == RETIREMENTS {
+                return self.inner.query(req);
+            }
+            let page_idx = self.queries.fetch_add(1, Ordering::SeqCst);
             #[cfg(feature = "user")]
             if kind == KIND_LEGACY_BRANCH_OWNER {
                 // Exercise the real in-memory table's exclusive cursor with a small

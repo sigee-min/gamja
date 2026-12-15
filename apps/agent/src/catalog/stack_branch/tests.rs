@@ -383,6 +383,16 @@ impl K4Fixture {
         }
     }
 
+    fn provision_decisions(&self) -> contracts::table::TableId {
+        self.table_router
+            .ensure_platform_tables(&contracts::table::EnsurePlatformTablesRequest {
+                tables: vec![contracts::table::platform_specs::tx_decisions_spec()],
+            })
+            .unwrap()
+            .tables[0]
+            .table_id
+    }
+
     fn kv_key_set_across_all_shards(&self) -> BTreeSet<(u32, Vec<u8>)> {
         let mut keys = BTreeSet::new();
         for shard in self.router.shards().iter() {
@@ -472,7 +482,15 @@ fn branch_row_decoders_share_classification_and_snapshot_scope() -> Result<()> {
 }
 
 fn alice_ctx() -> StackAuthContext {
-    StackAuthContext::new("alice", "root", "us-east-1")
+    alice_in("https://issuer.test", "root", "us-east-1")
+}
+
+fn alice_in(issuer: &str, account: &str, region: &str) -> StackAuthContext {
+    StackAuthContext::new(
+        "alice",
+        contracts::branch::BranchOwner::parse(format!("v1 {issuer} {account} sub alice")).unwrap(),
+        region,
+    )
 }
 
 #[test]
@@ -1075,7 +1093,7 @@ fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
 
 #[test]
 fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
-    let measure = |items_per_member: usize| -> (usize, usize, usize, usize, usize) {
+    let measure = |items_per_member: usize| {
         let fx = K4Fixture::open_new(1_700_000_040_000);
         let b1 = fx.create_bucket("bucket-1");
         let b2 = fx.create_bucket("bucket-2");
@@ -1111,6 +1129,8 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             .unwrap()
             .id;
 
+        let decisions = fx.provision_decisions();
+        let p_decisions = table::keys::table_prefix(decisions).unwrap();
         let p_stacks = table::keys::table_prefix(stacks_tid).unwrap();
         let p_t1 = table::keys::table_prefix(t1).unwrap();
         let p_t2 = table::keys::table_prefix(t2).unwrap();
@@ -1147,8 +1167,122 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
         let mut branch_meta = 0usize;
         let mut stack_rows = 0usize;
         let mut branch_hist = 0usize;
+        use contracts::table::decision::{
+            BranchDecision, BranchPhase, BranchReservation, BranchReservationPort,
+        };
+        let home = fx
+            .router
+            .shard_for_key_healthy(&decisions.0.to_be_bytes())
+            .unwrap();
+        let snap = home.snapshot().unwrap();
+        let mut stamps = BTreeSet::new();
+        let mut rows = BTreeSet::new();
+        let mut generations = BTreeSet::new();
+        let mut history = BTreeSet::new();
+        let counters = table::keys::meta_key(decisions, b"counters").unwrap();
+        for member in &created.members {
+            let id = &member.branch_id;
+            let key = BranchReservation::stamp_key(id);
+            let stamp = fx
+                .router
+                .shard_by_id(member.shard_id)
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .get_with(&key, BranchReservation::decode)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stamp.branch, id.as_str());
+            assert_eq!(stamp.phase, BranchPhase::Creating);
+            assert_eq!(stamp.placement.shard, member.shard_id);
+            assert!(stamps.insert((member.shard_id, key)));
+            let query = BranchDecision::Read(id.as_str().to_owned());
+            let row = table::keys::row_key(
+                decisions,
+                &TableKey {
+                    pk: KeyScalar::Binary(vec![query.bucket()]),
+                    sk: Some(KeyScalar::Binary(query.key())),
+                },
+            )
+            .unwrap();
+            let live = fx.tables().branch_decision(query).unwrap().unwrap();
+            assert_eq!(stamp.successor(BranchPhase::Live).unwrap(), live);
+            // Each generation has its own preimage. Verify the transitions
+            // before attributing any timestamp to the reservation protocol.
+            let prefix = contracts::branch_cow::branch_hist_prefix(&row).unwrap();
+            let page = snap.scan_prefix(&prefix, None, 4).unwrap();
+            assert_eq!(page.entries.len(), 3);
+            assert!(page.next_cursor.is_none());
+            let mut previous = None;
+            for ((key, value), phase) in page.entries.iter().zip([
+                None,
+                Some(BranchPhase::Inspect),
+                Some(BranchPhase::Creating),
+            ]) {
+                let generation = u64::from_be_bytes(
+                    key.strip_prefix(prefix.as_slice())
+                        .unwrap()
+                        .try_into()
+                        .unwrap(),
+                );
+                assert!(generations.insert(generation));
+                history.insert(key.clone());
+                history
+                    .insert(contracts::branch_cow::branch_hist_key(&counters, generation).unwrap());
+                match value.as_slice() {
+                    [contracts::branch_cow::OVERLAY_TOMBSTONE] => assert!(phase.is_none()),
+                    [contracts::branch_cow::OVERLAY_LIVE, raw @ ..] => {
+                        let item = table::engine::codec::decode_row_from_snapshot(
+                            &snap,
+                            fx.slab.as_ref(),
+                            raw,
+                        )
+                        .unwrap();
+                        let AttributeValue::B(bytes) = &item["evidence"] else {
+                            panic!("missing decision evidence")
+                        };
+                        let record = BranchReservation::decode(bytes).unwrap();
+                        assert_eq!(Some(record.phase), phase);
+                        assert!(record.follows(previous.as_ref()));
+                        previous = Some(record);
+                    }
+                    _ => panic!("invalid decision preimage"),
+                }
+            }
+            assert_eq!(previous, Some(stamp));
+            assert!(rows.insert(row));
+        }
+        let cost = (stamps.len(), generations.len(), rows.len(), history.len());
+        assert_eq!(cost, (5, 15, 5, 30));
         let mut member_data_copies = 0usize;
-        for (_, k) in after.difference(&before) {
+        let mut timestamps = BTreeSet::new();
+        for entry @ (shard, k) in after.difference(&before) {
+            if stamps.remove(entry) {
+                continue;
+            }
+            if *shard == home.shard_id {
+                if let Some(cut) = k.strip_prefix(BRANCH_TS_PREFIX) {
+                    let (time, encoded) = cut.split_at(8);
+                    let generation = u64::from_be_bytes(encoded.try_into().unwrap());
+                    if generations.contains(&generation) {
+                        assert!(timestamps.insert(generation));
+                        assert_eq!(
+                            k,
+                            &contracts::branch_cow::branch_ts_key(
+                                u64::from_be_bytes(time.try_into().unwrap()),
+                                generation
+                            )
+                        );
+                        assert_eq!(snap.get(k).unwrap().unwrap().as_slice(), encoded);
+                        continue;
+                    }
+                }
+                if history.remove(k) || rows.remove(k) {
+                    continue;
+                }
+            }
+            assert!(!k.starts_with(&p_decisions));
+            assert!(!k.starts_with(&[BRANCH_STATE_PREFIX, b"\0reservation/"].concat()));
             if k.starts_with(BRANCH_META_PREFIX)
                 || k.starts_with(BRANCH_PIN_PREFIX)
                 || k.starts_with(BRANCH_STATE_PREFIX)
@@ -1173,6 +1307,13 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
                 member_data_copies += 1;
             }
         }
+        assert_eq!(timestamps, generations);
+        assert!(stamps.is_empty() && rows.is_empty() && history.is_empty());
+        eprintln!(
+            "items={items_per_member} raw_meta={} raw_history={} reservation={cost:?}",
+            branch_meta + cost.0 + cost.1,
+            branch_hist + cost.3
+        );
         let branch_core = after
             .difference(&before)
             .filter(|(_, k)| k.starts_with(BRANCH_META_PREFIX))
@@ -1183,13 +1324,15 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
             stack_rows,
             branch_hist,
             member_data_copies,
+            cost,
         )
     };
 
     // Compare 2 items/member (10 items) vs 40 items/member (200 items, 20x data):
     // stack creation must copy 0 data keys and touch only O(members) metadata keys.
-    let (core_s, meta_s, rows_s, hist_s, copies_s) = measure(2);
-    let (core_l, meta_l, rows_l, hist_l, copies_l) = measure(40);
+    let (core_s, meta_s, rows_s, hist_s, copies_s, costs_s) = measure(2);
+    let (core_l, meta_l, rows_l, hist_l, copies_l, costs_l) = measure(40);
+    assert_eq!(costs_s, costs_l);
     assert_eq!(core_s, 5, "expected exactly 1 branch meta key per member");
     assert_eq!(core_l, 5, "expected exactly 1 branch meta key per member");
     assert_eq!(
@@ -1927,7 +2070,7 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
     // Simulate process restart, advance lease, and run `reconcile_once()`.
     fx.reopen_clean();
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1_000);
-    let west = StackAuthContext::new("alice", &ctx.account, "us-west-2");
+    let west = StackAuthContext::new("alice", ctx.owner.clone(), "us-west-2");
     let missing = StackBranchError::StackNotFound(mid.name.clone());
     assert_eq!(fx.stack.get(&west, &mid.name), Err(missing.clone()));
     assert_eq!(fx.stack.delete(&west, &mid.name), Err(missing));
@@ -2474,8 +2617,9 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("scope-photos");
     let east = alice_ctx();
-    let west = StackAuthContext::new("alice", "root", "us-west-2");
-    let other = StackAuthContext::new("alice", "other", "us-east-1");
+    let west = alice_in("https://issuer.test", "root", "us-west-2");
+    let other = alice_in("https://issuer.test", "other", "us-east-1");
+    let foreign = alice_in("https://foreign.test", "root", "us-east-1");
     let name = "scope-crash";
     // Provision the persistent registry and history-index markers before measuring.
     let reg = &fx.stack.registry;
@@ -2483,6 +2627,12 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     for shard in fx.router.shards().iter() {
         shard.branch_store().backfill_history_index().unwrap();
     }
+    let decisions = fx.provision_decisions();
+    let decision_shard = fx
+        .router
+        .shard_for_key_healthy(&decisions.0.to_be_bytes())
+        .unwrap()
+        .shard_id;
     let mut expected_keys = fx.kv_key_set_across_all_shards();
     fx.assert_empty_cas();
     let mut check_cleanup = |stack: &contracts::branch_stack::StackRef| {
@@ -2519,6 +2669,30 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
             snap.get(watermark).unwrap().as_deref(),
             Some(member.base_generation.to_be_bytes().as_slice())
         );
+        use contracts::table::decision::{
+            BranchDecision, BranchPhase, BranchReservation, BranchReservationPort,
+        };
+        let query = BranchDecision::Read(member.branch_id.as_str().to_owned());
+        let key = table::keys::row_key(
+            decisions,
+            &TableKey {
+                pk: KeyScalar::Binary(vec![query.bucket()]),
+                sk: Some(KeyScalar::Binary(query.key())),
+            },
+        )
+        .unwrap();
+        assert!(expected_keys.insert((decision_shard, key)));
+        let key = BranchReservation::stamp_key(&member.branch_id);
+        let fence = snap
+            .get_with(&key, BranchReservation::decode)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fence.phase, BranchPhase::Deleting);
+        assert_eq!(
+            fx.tables().branch_decision(query).unwrap(),
+            Some(fence.successor(BranchPhase::Vacant).unwrap())
+        );
+        assert!(expected_keys.insert((member.shard_id, key)));
         assert_eq!(fx.kv_key_set_across_all_shards(), expected_keys);
         fx.assert_empty_cas();
     };
@@ -2527,7 +2701,8 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let before = reg.get(&east, name).unwrap().unwrap();
     assert_eq!(before.stack.state, StackState::Creating);
     fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
-    for denied in [&west, &other] {
+    assert_eq!(before.stack.qualified_owner().unwrap(), &east.owner);
+    for denied in [&west, &other, &foreign] {
         let absent = StackBranchError::StackNotFound(name.into());
         assert_eq!(fx.stack.get(denied, name), Err(absent.clone()));
         assert_eq!(fx.stack.delete(denied, name), Err(absent));
@@ -2845,8 +3020,9 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
     let fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("scope-photos");
     let east = alice_ctx();
-    let west = StackAuthContext::new("alice", "root", "us-west-2");
-    let other = StackAuthContext::new("alice", "other", "us-east-1");
+    let west = alice_in("https://issuer.test", "root", "us-west-2");
+    let other = alice_in("https://issuer.test", "other", "us-east-1");
+    let foreign = alice_in("https://foreign.test", "root", "us-east-1");
     for (ctx, name) in [
         (&west, "snap-a"),
         (&east, "snap-b"),
@@ -2883,7 +3059,12 @@ fn scoped_pages_follow_interleaved_index_rows_and_reject_cursor_reuse() {
     assert_eq!(first.items.len(), 1);
     assert_eq!(first.items[0].name, "snap-b");
     let token = first.next_cursor.unwrap();
-    for (ctx, prefix) in [(&west, "snap-"), (&other, "snap-"), (&east, "snap")] {
+    for (ctx, prefix) in [
+        (&west, "snap-"),
+        (&other, "snap-"),
+        (&foreign, "snap-"),
+        (&east, "snap"),
+    ] {
         assert!(matches!(
             list(ctx, prefix, Some(token.clone())),
             Err(StackBranchError::InvalidArgument(_))
@@ -2909,7 +3090,7 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
     use contracts::table::platform_specs::{branch_stack_attrs as attrs, branch_stack_pk};
     let fx = K4Fixture::open_new(1_700_000_100_000);
     fx.create_bucket("scope-photos");
-    let ctx = StackAuthContext::new("alice", "root", "");
+    let ctx = alice_in("https://issuer.test", "root", "");
     let name = "empty-region";
     let created = fx.stack.create(&ctx, scoped_req(name)).unwrap();
     assert_eq!(fx.stack.get(&ctx, name).unwrap(), created);
@@ -2986,12 +3167,28 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
         put(clean);
     }
     for (field, value) in [
+        (super::registry::QUALIFIED_OWNER, None),
+        (
+            super::registry::QUALIFIED_OWNER,
+            Some(AttributeValue::S("alice".into())),
+        ),
+        (
+            super::registry::QUALIFIED_OWNER,
+            Some(AttributeValue::S(
+                "v1 https://foreign.test root sub alice".into(),
+            )),
+        ),
         (attrs::REGION, None),
         (attrs::REGION, Some(AttributeValue::N("1".into()))),
         (attrs::ACCOUNT, Some(AttributeValue::S("other".into()))),
     ] {
         let mut item = original.clone();
         item.remove(field);
+        // The audit label is never a fallback, even when it looks qualified.
+        item.insert(
+            attrs::OWNER_PRINCIPAL.into(),
+            AttributeValue::S(ctx.owner.encode()),
+        );
         if let Some(v) = value {
             item.insert(field.into(), v);
         }
@@ -3422,4 +3619,846 @@ fn delete_between_checkpoint_and_plan_reads_skips_only_stale_incarnations() {
     assert!(
         matches!(fx.stack.get(&ctx, "beta"), Err(StackBranchError::Internal(msg)) if msg.contains("missing stack plan"))
     );
+}
+
+#[test]
+fn branch_slot_pool_and_sql_share_local_inventory_across_restart() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchPort, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::PlatformTableClient,
+    };
+    use rdb::storage::branch_io::RdbBranchAdapter;
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let engine = |fx: &K4Fixture| {
+        rdb::RdbEngine::open(
+            Arc::new(crate::runtime::rdb::MicroStoreRdbRouter {
+                router: fx.router.clone(),
+            }),
+            fx.slab.clone(),
+            PlatformTableClient::new(fx.tables(), fx.tables()),
+            None,
+            Default::default(),
+            fx.router.branch_frame_format().clone(),
+        )
+        .with_branch_writer(fx.tables())
+    };
+    let session = contracts::rdb::RdbSessionContext::default();
+    let branch_id = BranchId::parse("rdb/inventory")?;
+    let sql = CreateBranchReq {
+        branch_id: branch_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Database("postgres".into()),
+        as_of: None,
+        owner: None,
+    };
+    let pool = CreateBranchReq {
+        scope: BranchScope::Table("inventory".into()),
+        ..sql.clone()
+    };
+    let delete = DeleteBranchReq {
+        branch_id: branch_id.clone(),
+    };
+    {
+        let db = engine(&fx);
+        let adapter = RdbBranchAdapter::new(&db, &session);
+        let start = Barrier::new(2);
+        let (left, right) = thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                start.wait();
+                adapter.create_branch(&sql)
+            });
+            start.wait();
+            let other = fx.branch_router.create_branch(&pool);
+            (worker.join().unwrap(), other)
+        });
+        match (left, right) {
+            (Ok(created), Err(Error::Conflict(_))) => {
+                assert_eq!(created.scope, sql.scope);
+                assert!(created.owner.is_none());
+            }
+            (Err(Error::Conflict(_)), Ok(created)) => {
+                assert_eq!(created.scope, pool.scope);
+                fx.branch_router.delete_branch(&delete)?;
+                assert!(adapter.create_branch(&sql)?.owner.is_none());
+            }
+            result => panic!("expected exactly one branch writer: {result:?}"),
+        }
+    }
+    fx.reopen_clean();
+    let db = engine(&fx);
+    let adapter = RdbBranchAdapter::new(&db, &session);
+    assert_eq!(adapter.get_branch(&branch_id)?.scope, sql.scope);
+    assert!(matches!(
+        fx.branch_router.create_branch(&pool),
+        Err(Error::Conflict(_))
+    ));
+    adapter.delete_branch(&delete)?;
+    assert_eq!(fx.branch_router.create_branch(&pool)?.scope, pool.scope);
+    assert!(matches!(
+        adapter.create_branch(&sql),
+        Err(Error::Conflict(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_does_not_infer_absence_from_healthy_shards() -> Result<()> {
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse("inventory")?,
+        parent_branch: None,
+        scope: BranchScope::Table("visible".into()),
+        as_of: None,
+        owner: None,
+    };
+    let target = fx.branch_router.shard_for_scope(&req.scope)?;
+    let shards = fx.router.shards();
+    let hidden = shards
+        .iter()
+        .find(|s| s.shard_id != target.shard_id)
+        .unwrap();
+    hidden.branch_store().create_branch(&req)?;
+    hidden.fence("inventory unavailable");
+    assert!(matches!(
+        fx.branch_router.create_branch(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        target.branch_store().get_branch(&req.branch_id),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
+    use contracts::{
+        replication::{AuthorityTerm, ReplicaGroupId},
+        table::{
+            PartitionDirectorySnapshot, PartitionId, PartitionRange,
+            decision::{
+                BranchDecision, BranchPhase, BranchPlacement, BranchReservation,
+                BranchReservationPort, DecisionAuthority, TableForkBinding,
+            },
+        },
+    };
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let table_id = fx.create_kv_table("inventory");
+    let schema = fx.tables().get_table_schema(table_id)?;
+    let local = ReplicaGroupId([1; 16]);
+    let remote = ReplicaGroupId([2; 16]);
+    let directory = PartitionDirectorySnapshot {
+        table_id,
+        epoch: 4,
+        partitions: [local, remote, local]
+            .into_iter()
+            .enumerate()
+            .map(|(i, group_id)| PartitionRange {
+                id: PartitionId(i as u64 + 1),
+                table_id,
+                start_key: if i == 0 { vec![] } else { vec![i as u8] },
+                end_key: (i < 2).then(|| vec![i as u8 + 1]),
+                group_id,
+                epoch: 4,
+            })
+            .collect(),
+    };
+    let binding = TableForkBinding {
+        created_ms: 1_700_000_000_000,
+        schema: schema.incarnation_fingerprint(),
+        directory,
+    };
+    assert_eq!(binding.owners()?, BTreeSet::from([local, remote]));
+    let hold = BranchReservation {
+        branch: "inventory-fork".into(),
+        revision: 1,
+        incarnation: 1,
+        operation: [3; 16],
+        placement: BranchPlacement {
+            participant: DecisionAuthority {
+                group: local,
+                term: AuthorityTerm(1),
+            },
+            shard: 2,
+            epoch: 1,
+            revision: 1,
+        },
+        retirement: None,
+        fork: Some(Box::new(binding)),
+        phase: BranchPhase::Inspect,
+    };
+    let mut invalid = hold.clone();
+    invalid.placement.participant.group = ReplicaGroupId([4; 16]);
+    assert!(invalid.validate().is_err());
+    let acquire = BranchDecision::CompareExchange {
+        expected: None,
+        next: hold.clone(),
+    };
+    fx.tables().branch_decision(acquire)?;
+    fx.reopen_clean();
+    let lookup = BranchDecision::Read(hold.branch.clone());
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(hold.clone())
+    );
+    let mut changed = BranchReservation {
+        revision: 2,
+        phase: BranchPhase::Creating,
+        ..hold.clone()
+    };
+    let fork = changed.fork.as_mut().unwrap();
+    fork.directory.epoch += 1;
+    fork.directory.partitions[2].group_id = remote;
+    assert!(changed.validate().is_ok());
+    assert!(matches!(
+        fx.tables()
+            .branch_decision(BranchDecision::CompareExchange {
+                expected: Some(Box::new(hold.clone())),
+                next: changed,
+            }),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(hold.clone())
+    );
+    // Lose a successful participant reply, then restart the coordinator.
+    // The same cut must be verified before publishing to either owner.
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq};
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse(&hold.branch)?,
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: None,
+    };
+    let delete = DeleteBranchReq {
+        branch_id: req.branch_id.clone(),
+    };
+    let installing = hold
+        .successor(BranchPhase::Creating)?
+        .publish(fx.tables().as_ref(), Some(&hold))?;
+    let mut peer = K4Fixture::open_new(1_700_000_000_000);
+    peer.create_kv_table("inventory");
+    let mount = |group: &K4Fixture| group.router.shard_by_id(2).unwrap().branch_store();
+    let first = mount(&fx).create_table_fork(&req, &installing, || Ok(()))?;
+    fx.reopen_clean();
+    assert_eq!(
+        fx.tables().branch_decision(lookup)?,
+        Some(installing.clone())
+    );
+    assert_eq!(
+        mount(&fx).create_table_fork(&req, &installing, || panic!("duplicate install"))?,
+        first
+    );
+    assert!(mount(&peer).verify_table_fork(&req, &installing).is_err());
+    mount(&peer).create_table_fork(&req, &installing, || Ok(()))?;
+    peer.reopen_clean();
+    for group in [&fx, &peer] {
+        mount(group).verify_table_fork(&req, &installing)?;
+    }
+    let live = installing
+        .successor(BranchPhase::Live)?
+        .publish(fx.tables().as_ref(), Some(&installing))?;
+    let mut removing = live.successor(BranchPhase::Deleting)?;
+    removing.operation = [9; 16];
+    removing
+        .clone()
+        .publish(fx.tables().as_ref(), Some(&live))?;
+    mount(&peer).release_table_fork(&delete, "inventory", &removing)?;
+    peer.reopen_clean();
+    mount(&peer).release_table_fork(&delete, "inventory", &removing)?;
+    assert_eq!(mount(&fx).get_branch(&req.branch_id)?, first);
+    mount(&fx).release_table_fork(&delete, "inventory", &removing)?;
+    let vacant = removing
+        .successor(BranchPhase::Vacant)?
+        .publish(fx.tables().as_ref(), Some(&removing))?;
+    let mut inspect = vacant.successor(BranchPhase::Inspect)?;
+    inspect.incarnation = inspect.revision;
+    inspect.operation = [10; 16];
+    inspect
+        .clone()
+        .publish(fx.tables().as_ref(), Some(&vacant))?;
+    let replacement = inspect
+        .successor(BranchPhase::Creating)?
+        .publish(fx.tables().as_ref(), Some(&inspect))?;
+    for group in [&fx, &peer] {
+        let store = mount(group);
+        store.create_table_fork(&req, &replacement, || Ok(()))?;
+        assert!(
+            store
+                .release_table_fork(&delete, "inventory", &removing)
+                .is_err()
+        );
+        store.verify_table_fork(&req, &replacement)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn branch_slot_recreation_rejects_delayed_install_and_release() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::decision::{BranchDecision, BranchPhase, BranchReservation, BranchReservationPort},
+    };
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse("same-slot")?,
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: None,
+    };
+    let delete = DeleteBranchReq {
+        branch_id: req.branch_id.clone(),
+    };
+    let lookup = BranchDecision::Read(req.branch_id.as_str().into());
+    let key = BranchReservation::stamp_key(&req.branch_id);
+    let physical = |fx: &K4Fixture| -> Result<BranchReservation> {
+        fx.branch_router
+            .shard_for_scope(&req.scope)?
+            .branch_store()
+            .store()
+            .snapshot()?
+            .get_with(&key, BranchReservation::decode)?
+            .ok_or(Error::NotFound)
+    };
+    fx.branch_router.create_branch(&req)?;
+    let first = physical(&fx)?;
+    assert_eq!(first.phase, BranchPhase::Creating);
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(first.successor(BranchPhase::Live)?)
+    );
+    fx.reopen_clean();
+    fx.branch_router.delete_branch(&delete)?;
+    let release = physical(&fx)?;
+    assert_eq!(release.phase, BranchPhase::Deleting);
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(release.successor(BranchPhase::Vacant)?)
+    );
+    fx.reopen_clean();
+    let store = fx.branch_router.shard_for_scope(&req.scope)?.branch_store();
+    assert!(matches!(
+        store.create_routed_branch(&req, None, Some(&first), || Ok(())),
+        Err(Error::Conflict(_))
+    ));
+    let next = fx.branch_router.create_branch(&req)?;
+    let second = physical(&fx)?;
+    assert!(second.incarnation > release.revision);
+    assert_ne!(second.operation, first.operation);
+    assert!(matches!(
+        store.delete_routed_branch(&delete, Some(&release)),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.delete_branch(&delete),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(store.get_branch(&req.branch_id)?, next);
+    assert_eq!(
+        fx.tables().branch_decision(lookup)?,
+        Some(second.successor(BranchPhase::Live)?)
+    );
+    Ok(())
+}
+
+#[test]
+fn branch_slot_recovery_requires_physical_release_before_reuse() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::decision::{BranchDecision, BranchPhase, BranchReservationPort, BranchWriterPort},
+    };
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse("lost-release")?,
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: None,
+    };
+    let lookup = BranchDecision::Read(req.branch_id.as_str().into());
+    let store_id = fx.branch_router.shard_for_scope(&req.scope)?.store_id();
+    let first = fx.tables().reserve_install(&req, store_id, &[])?.unwrap();
+    fx.reopen_clean();
+    // Restart before installation must resume the exact request.
+    let mut changed = req.clone();
+    changed.scope = BranchScope::Table("different".into());
+    assert!(matches!(
+        fx.branch_router.create_branch(&changed),
+        Err(Error::Conflict(_))
+    ));
+    fx.branch_router.create_branch(&req)?;
+    let deleting = fx.tables().reserve_release(&first, store_id)?;
+    fx.reopen_clean();
+    assert!(matches!(
+        fx.branch_router.create_branch(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(deleting.clone())
+    );
+    fx.branch_router
+        .shard_for_scope(&req.scope)?
+        .branch_store()
+        .delete_routed_branch(
+            &DeleteBranchReq {
+                branch_id: req.branch_id.clone(),
+            },
+            Some(&deleting),
+        )?;
+    fx.reopen_clean();
+    assert_eq!(
+        fx.tables().branch_decision(lookup.clone())?,
+        Some(deleting.clone())
+    );
+    fx.branch_router.create_branch(&req)?;
+    let next = fx.tables().branch_decision(lookup)?.unwrap();
+    assert_eq!(next.phase, BranchPhase::Live);
+    assert!(next.incarnation > deleting.revision);
+    assert!(matches!(
+        fx.tables().reserve_release(&first, store_id),
+        Err(Error::Conflict(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_projection_requires_the_same_origin_across_restart_and_reuse() -> Result<()> {
+    use crate::runtime::AgentProjectionRpc;
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        projection_rpc::{ProjectionRpcReq as Req, ProjectionRpcResp as Resp},
+        unified_view::{
+            CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+            ProjectionMode, ProjectionPort, ProjectionRbacScope, ProjectionSource,
+        },
+    };
+    use transport::ProjectionRpcHandler;
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let rpc = |fx: &K4Fixture| {
+        AgentProjectionRpc::routed(fx.router.clone(), fx.catalog.clone(), fx.tables())
+    };
+    let branch_id = BranchId::parse("origin")?;
+    let mut create = CreateBranchReq {
+        branch_id: branch_id.clone(),
+        scope: BranchScope::Table("inventory".into()),
+        owner: None,
+        parent_branch: None,
+        as_of: None,
+    };
+    let origin = fx.branch_router.create_branch(&create)?;
+    let shard = fx.branch_router.shard_for_branch(&branch_id)?.shard_id;
+    let id = (0..256)
+        .map(|n| ProjectionId::parse(format!("view-{n}")).unwrap())
+        .find(|id| rpc(&fx).shard_for_projection(id).unwrap().shard_id != shard)
+        .unwrap();
+    let req = Box::new(CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: id.clone(),
+        export_path: "/views/app".into(),
+        source: ProjectionSource::OciRepositoryTag {
+            repository: "repo/app".into(),
+            reference: "v1".into(),
+        },
+        mode: ProjectionMode::CowBranchOverlay {
+            branch_id: branch_id.clone(),
+        },
+        rbac: ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: vec![],
+            allow_read_roles: vec![],
+            allow_write_roles: vec![],
+            read_only_for_non_owners: true,
+        },
+        entries: vec![],
+    }));
+    let Resp::Origin(Some(proof)) = rpc(&fx).handle(Req::Origin(branch_id.clone()))? else {
+        panic!("missing origin")
+    };
+    assert_eq!(proof.branch, origin);
+    assert!(rpc(&fx).handle(Req::Create(req.clone())).is_err());
+    let mount = Req::CreateOverlay(req.clone(), proof);
+    rpc(&fx).handle(mount.clone())?;
+    let mut read_only = req.clone();
+    read_only.spec.mode = ProjectionMode::ReadOnly;
+    assert!(rpc(&fx).handle(Req::Create(read_only)).is_err());
+    fx.reopen_clean();
+    let Resp::Inspect(Some(first)) = rpc(&fx).handle(Req::Inspect(id.clone()))? else {
+        panic!("missing mount")
+    };
+    let delete = DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    assert!(rpc(&fx).handle(Req::Delete(delete.clone())).is_err());
+    {
+        let owner = rpc(&fx).shard_for_projection(&id)?;
+        assert_eq!(owner.shard_id, shard);
+        owner
+            .projection_store()
+            .create_overlay_file(&id, 1, "test", 0o644, "alice", &[])?;
+        assert_eq!(
+            fx.branch_router
+                .list_branches(None)?
+                .iter()
+                .filter(|b| b.branch_id == branch_id)
+                .count(),
+            1
+        );
+    }
+    let unmount = Req::DeleteBound(delete.clone(), first.incarnation);
+    // Simulate loss of the delete decision reply before any local effects.
+    // A fresh Inspect must finish the exact deletion after restart.
+    use contracts::table::decision::{BranchPhase, ProjectionClaim};
+    let live = ProjectionClaim::lookup(fx.tables().as_ref(), &id)?.ok_or(Error::NotFound)?;
+    let mut deleting = live.clone();
+    deleting.phase = BranchPhase::Deleting;
+    deleting.revision += 1;
+    deleting.operation[0] ^= 1;
+    deleting.publish(fx.tables().as_ref(), Some(&live))?;
+    fx.reopen_clean();
+    assert!(matches!(
+        rpc(&fx).handle(Req::Inspect(id.clone()))?,
+        Resp::Inspect(None)
+    ));
+    assert_eq!(
+        ProjectionClaim::lookup(fx.tables().as_ref(), &id)?
+            .ok_or(Error::NotFound)?
+            .phase,
+        BranchPhase::Vacant
+    );
+    // The overlay write changed the frame. Reauthorize that exact frame.
+    assert!(rpc(&fx).handle(mount).is_err());
+    let Resp::Origin(Some(refreshed)) = rpc(&fx).handle(Req::Origin(branch_id.clone()))? else {
+        panic!("lost origin during recovery")
+    };
+    let mount = Req::CreateOverlay(req.clone(), refreshed);
+    rpc(&fx).handle(mount.clone())?;
+    let Resp::Inspect(Some(second)) = rpc(&fx).handle(Req::Inspect(id.clone()))? else {
+        panic!("missing remount")
+    };
+    assert!(second.incarnation > first.incarnation);
+    assert!(rpc(&fx).handle(unmount.clone()).is_err());
+    rpc(&fx).handle(Req::DeleteBound(delete.clone(), second.incarnation))?;
+    assert!(fx.branch_router.get_branch(&branch_id)?.is_some());
+    fx.branch_router.delete_branch(&DeleteBranchReq {
+        branch_id: branch_id.clone(),
+    })?;
+    assert!(rpc(&fx).handle(mount.clone()).is_err());
+    create.owner = Some(contracts::branch::BranchOwner::parse(
+        "v1 https://issuer.test root sub alice",
+    )?);
+    fx.branch_router.create_branch(&create)?;
+    assert!(rpc(&fx).handle(mount).is_err());
+    let Resp::Origin(Some(proof)) = rpc(&fx).handle(Req::Origin(branch_id.clone()))? else {
+        panic!("missing replacement")
+    };
+    assert_eq!(proof.branch.owner, create.owner);
+    rpc(&fx).handle(Req::CreateOverlay(req, proof))?;
+    assert!(rpc(&fx).handle(unmount).is_err());
+    fx.branch_router.delete_branch(&DeleteBranchReq {
+        branch_id: branch_id.clone(),
+    })?;
+    fx.branch_router.create_branch(&create)?;
+    let store = rpc(&fx).shard_for_projection(&id)?.projection_store();
+    assert!(store.get_projection(&id).is_err());
+    assert!(
+        store
+            .create_overlay_file(&id, 1, "stale", 0o644, "alice", &[])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn branch_slot_stack_inventory_rescans_all_mounts_and_retains_legacy_after_restart() -> Result<()> {
+    use super::registry::{QUALIFIED_OWNER, encode_checkpoint};
+    use contracts::table::platform_specs::branch_stack_pk;
+    let mut fx = K4Fixture::open_new(1_700_000_100_000);
+    let ctx = alice_ctx();
+    fx.create_bucket("scope-photos");
+    assert!(fx.stack.unresolved_stack_owners()?.is_empty());
+    fx.stack.create(&ctx, scoped_req("seed")).unwrap();
+    let row = fx.stack.registry.get(&ctx, "seed").unwrap().unwrap();
+    assert!(fx.stack.unresolved_stack_owners()?.is_empty());
+    let mut item = encode_checkpoint(&row, row.row_etag);
+    assert!(item.remove(QUALIFIED_OWNER).is_some());
+    fx.table_router.put_item(&PutItemReq {
+        table_id: fx.stack.registry.existing_table_id().unwrap().unwrap(),
+        item,
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let expected = vec![branch_stack_pk(&ctx.account, "seed")];
+    assert_eq!(fx.stack.unresolved_stack_owners()?, expected);
+    fx.reopen_clean();
+    assert_eq!(fx.stack.unresolved_stack_owners()?, expected);
+    Ok(())
+}
+
+#[test]
+fn branch_slot_orphan_fences_raw_writers_and_replays_only_the_confirmed_incarnation() -> Result<()>
+{
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation};
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let id = BranchId::parse("retirement")?;
+    let observed = LegacyObservation::new(id.clone(), b"alice");
+    let req = CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        owner: None,
+        as_of: None,
+    };
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    let proof = fx
+        .tables()
+        .inspect_orphan(observed.clone())?
+        .ok_or(Error::NotFound)?;
+    for shard in fx.router.shards().iter() {
+        assert!(shard.branch_store().create_branch(&req).is_err());
+        assert!(
+            shard
+                .branch_store()
+                .create_routed_branch(&req, None, None, || Ok(()))
+                .is_err()
+        );
+    }
+    fx.reopen_clean();
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    assert_eq!(
+        fx.tables().inspect_orphan(observed.clone())?,
+        Some(proof.clone())
+    );
+    assert!(
+        fx.tables()
+            .inspect_orphan(LegacyObservation::new(id.clone(), b"bob"))?
+            .is_none()
+    );
+    let mut stale = proof.clone();
+    stale.observation.digest[0] ^= 1;
+    assert!(fx.tables().finalize_orphan(&stale).is_err());
+    fx.tables().finalize_orphan(&proof)?;
+    fx.reopen_clean();
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    fx.tables().finalize_orphan(&proof)?;
+    let replacement = fx.branch_router.create_branch(&req)?;
+    assert!(fx.tables().finalize_orphan(&proof).is_err());
+    assert!(fx.tables().inspect_orphan(observed)?.is_none());
+    assert_eq!(fx.branch_router.get_branch(&id)?, Some(replacement));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_split_import_rollback_and_purge_preserve_frames_and_fence_stale_writes() -> Result<()>
+{
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation},
+        table::{
+            PlatformTableClient, SplitPurgeReq, SplitSealReq, TransactWriteAction,
+            TransactWriteReq,
+            decision::BranchDecision,
+            platform_specs::{console_owners_spec, tx_decisions_spec},
+        },
+    };
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    let tables = PlatformTableClient::new(fx.tables(), fx.tables());
+    let id = BranchId::parse("split-orphan")?;
+    let observation = LegacyObservation::new(id.clone(), b"alice");
+    let hold = fx.tables().inspect_orphan(observation.clone())?.unwrap();
+    let tid = tables.ensure_table(&console_owners_spec())?;
+    let source = fx.tables().engine_for_table(tid)?;
+    let src = source.engine();
+    let row = |kind: &str| {
+        Item::from([
+            ("resource_kind".into(), AttributeValue::S(kind.into())),
+            ("resource_id".into(), AttributeValue::S(id.as_str().into())),
+            ("val".into(), AttributeValue::B(b"alice".to_vec())),
+        ])
+    };
+    let legacy = row("branch");
+    let write = PutItemReq {
+        table_id: tid,
+        item: legacy.clone(),
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    src.put_item(&write)?;
+    let retire = TransactWriteReq::untokenized(vec![
+        TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("branch".into()),
+                sk: Some(KeyScalar::String(id.as_str().into())),
+            },
+            condition: None,
+        },
+        TransactWriteAction::Put {
+            table_id: tid,
+            item: row("branch_retirement_v1"),
+            condition: None,
+        },
+    ]);
+    let cut = KeyScalar::String("b".into()).encode_order_key()?;
+    let frame = source.branch_store().create_branch(&CreateBranchReq {
+        branch_id: BranchId::parse("split-preserved")?,
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: None,
+    })?;
+    for op in [11, 12] {
+        let peer = K4Fixture::open_new(1_700_000_000_000);
+        let destination = peer.tables().engine_for_table(tid)?;
+        let dst = destination.engine();
+        let (page, next) =
+            src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
+        assert!(next.is_none());
+        assert_eq!(dst.import_range_snapshot_for_op(&page, op)?, 1);
+        assert!(matches!(
+            destination.branch_store().get_branch(&frame.branch_id),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            fx.tables().inspect_orphan(observation.clone())?,
+            Some(hold.clone())
+        );
+        src.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], Some(cut.clone()), 0, op).with_op_id(op),
+        )?;
+        assert!(src.put_item(&write).is_err());
+        assert!(src.transact_write(&retire).is_err());
+        if op == 11 {
+            dst.seal_split_range(&SplitSealReq::target_abort(tid, cut.clone(), None, op))?;
+            src.seal_split_range(&SplitSealReq::source_abort(tid, vec![], None, op, op))?;
+            src.put_item(&write)?;
+        } else {
+            let (final_page, _) =
+                src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
+            dst.import_range_snapshot_for_op(&final_page, op)?;
+            dst.seal_split_range(&SplitSealReq::target_seal(tid, cut.clone(), None, op))?;
+            assert!(
+                src.purge_fenced_out_split_range(&SplitPurgeReq {
+                    table_id: tid,
+                    keep_start_pk: vec![],
+                    keep_end_pk: Some(cut.clone()),
+                    after_row_key: None,
+                    op_id: op
+                })?
+                .complete
+            );
+            assert!(src.transact_write(&retire).is_err());
+            dst.transact_write(&retire)?;
+        }
+        assert_eq!(source.branch_store().get_branch(&frame.branch_id)?, frame);
+        assert!(matches!(
+            destination.branch_store().get_branch(&frame.branch_id),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            fx.tables().inspect_orphan(observation.clone())?,
+            Some(hold.clone())
+        );
+    }
+    let decision = tables.ensure_table(&tx_decisions_spec())?;
+    let home = fx.tables().engine_for_table(decision)?;
+    let bucket = BranchDecision::Read(id.as_str().into()).bucket();
+    let fence = KeyScalar::Binary(vec![bucket]).encode_order_key()?;
+    home.engine().seal_split_range(
+        &SplitSealReq::conditional(decision, vec![], Some(fence), 0, 13).with_op_id(13),
+    )?;
+    assert!(fx.tables().finalize_orphan(&hold).is_err());
+    home.engine()
+        .seal_split_range(&SplitSealReq::source_abort(decision, vec![], None, 13, 13))?;
+    assert_eq!(fx.tables().inspect_orphan(observation)?, Some(hold));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_lazy_upgrade_binds_the_existing_frame_and_database_lineage() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq},
+        table::decision::BranchWriterPort,
+    };
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse("rdb/lazy")?,
+        parent_branch: None,
+        scope: BranchScope::Namespace("lazy".into()),
+        as_of: None,
+        owner: None,
+    };
+    let (frame, store_id) = {
+        let mount = fx.router.shard_by_id(2).unwrap();
+        (mount.branch_store().create_branch(&req)?, mount.store_id())
+    };
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    let lineage = b"cluster-a/database-42";
+    let hold = fx
+        .tables()
+        .reserve_existing(&frame, store_id, lineage)?
+        .ok_or(Error::NotFound)?;
+    assert_eq!(hold.placement.shard, 2);
+    fx.reopen_clean();
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    let other = fx.router.shard_by_id(1).unwrap().store_id();
+    assert!(
+        fx.tables()
+            .reserve_existing(&frame, other, lineage)
+            .is_err()
+    );
+    assert!(
+        fx.tables()
+            .reserve_existing(&frame, store_id, b"cluster-b/database-42")
+            .is_err()
+    );
+    assert!(fx.tables().reserve_install(&req, other, &[]).is_err());
+    assert_eq!(
+        fx.tables().reserve_existing(&frame, store_id, lineage)?,
+        Some(hold)
+    );
+    assert_eq!(fx.branch_router.get_branch(&req.branch_id)?, Some(frame));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_legacy_inventory_binds_the_physical_shard_once() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation},
+        table::decision::{BranchDecision, BranchPhase, BranchReservationPort},
+    };
+    let mut fx = K4Fixture::open_new(1_700_000_000_000);
+    let id = BranchId::parse("legacy-location")?;
+    let observed = LegacyObservation::new(id.clone(), b"alice");
+    let frame = fx
+        .router
+        .shard_by_id(2)
+        .unwrap()
+        .branch_store()
+        .create_branch(&CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("inventory".into()),
+            as_of: None,
+            owner: None,
+        })?;
+    let lookup = || BranchDecision::Read(id.as_str().into());
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    assert!(fx.tables().inspect_orphan(observed.clone())?.is_none());
+    let bound = fx
+        .tables()
+        .branch_decision(lookup())?
+        .ok_or(Error::NotFound)?;
+    assert_eq!(bound.phase, BranchPhase::Inspect);
+    assert_eq!(bound.placement.shard, 2);
+    assert_eq!(bound.revision, bound.incarnation + 1);
+    fx.reopen_clean();
+    fx.router.branch_frame_format().mount_writer(fx.tables())?;
+    assert!(fx.tables().inspect_orphan(observed)?.is_none());
+    assert_eq!(fx.tables().branch_decision(lookup())?, Some(bound));
+    assert_eq!(fx.branch_router.get_branch(&id)?, Some(frame));
+    Ok(())
 }

@@ -250,9 +250,45 @@ impl BranchRpcHandler for AgentBranchRpc {
                 self.release_branch(&req)?;
                 Ok(BranchRpcResp::Unit)
             }
-            BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
-                self.branch_router.adopt_legacy_owner(&branch_id, &owner)?;
+            // No creation-time evidence exists for the former adoption request.
+            BranchRpcReq::AdoptLegacyOwner { .. } => Err(Error::Unauthorized),
+            BranchRpcReq::InspectOrphan(observation) => Ok(BranchRpcResp::Orphan(
+                self.table_router.inspect_orphan(observation)?.map(Box::new),
+            )),
+            BranchRpcReq::ConfirmRetirement(hold) => {
+                use contracts::table::decision::{BranchDecision, BranchReservationPort};
+                hold.validate()?;
+                let retired = hold.reservation.retirement_digest()?;
+                let current = self
+                    .table_router
+                    .branch_decision(BranchDecision::Read(hold.reservation.branch))?;
+                if !current.is_some_and(|r| r.retirement == Some(retired)) {
+                    return Err(Error::conflict("unconfirmed orphan release"));
+                }
                 Ok(BranchRpcResp::Unit)
+            }
+            BranchRpcReq::FinalizeOrphan(hold) => {
+                self.table_router.finalize_orphan(&hold)?;
+                Ok(BranchRpcResp::Unit)
+            }
+            BranchRpcReq::OwnerInventory => {
+                let (coverage, local) = self.table_router.owner_coverage()?;
+                let mut frames = Vec::new();
+                for shard in self.branch_router.router().shards().iter() {
+                    shard.check_healthy()?;
+                    frames.extend(shard.branch_store().unresolved_owners()?);
+                }
+                let stacks = self.stack_service.unresolved_stack_owners()?;
+                if !self.all_shards_healthy()
+                    || self.table_router.owner_coverage()? != (coverage.clone(), local)
+                {
+                    return Err(Error::conflict("branch inventory changed"));
+                }
+                Ok(BranchRpcResp::InventoryPart {
+                    coverage,
+                    local,
+                    unresolved: contracts::branch_rpc::UnresolvedOwners { frames, stacks },
+                })
             }
             BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
                 self.branch_router.branch_frame_format(),
@@ -295,12 +331,14 @@ impl BranchRpcHandler for AgentBranchRpc {
                 let branch_id = BranchId::parse(branch_name)?;
                 let as_of = req.as_of_ms.map(AsOfPoint::TimestampMs);
                 let shard = self.shard_for_volume(req.source_volume)?;
-                let cloned = shard.clone_volume_cow_branch(
+                let cloned = pool::block::BlockBranchVolume::clone_routed(
+                    shard.branch_store(),
                     req.shard,
                     req.source_volume,
                     branch_id,
                     as_of,
                     Arc::clone(&self.slab),
+                    Some(self.table_router.clone()),
                 )?;
                 Ok(BranchRpcResp::BlockSnapshot(BlockBranchCloneResp {
                     branch_id: cloned.branch_id().as_str().to_owned(),

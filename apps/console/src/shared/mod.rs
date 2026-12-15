@@ -5,7 +5,6 @@ pub(crate) mod auth_gate;
 pub(crate) mod error_mapper;
 pub(crate) mod hooks_client;
 pub(crate) mod http;
-#[cfg(feature = "user")]
 pub(crate) mod owner_state;
 pub(crate) mod proxy_transport;
 pub(crate) mod resource_catalogs;

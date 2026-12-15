@@ -2,7 +2,7 @@
 
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, BRANCH_FRAME_V2, ReplicaGroupRecord},
+    controller::{AgentRecord, BRANCH_FRAME_V2, BRANCH_QUALIFIED_OWNER_V1, ReplicaGroupRecord},
     ops::ClusterFeatureGate,
     replication::{ReplicaId, quorum_size},
 };
@@ -11,6 +11,8 @@ use std::{collections::HashSet, sync::Arc};
 
 // Both GJBR01-only and dual-reader builds shipped as 0.1.0.
 pub(crate) const MIN_BRANCH_READER: Version = Version::new(0, 1, 1);
+
+pub(crate) const MIN_QUALIFIED_READER: Version = Version::new(0, 1, 2);
 
 pub(crate) fn parse_version(raw: &str) -> Option<Version> {
     Version::parse(raw).ok()
@@ -25,11 +27,18 @@ pub(crate) fn meets(version: Option<&Version>, floor: &Version) -> bool {
     version.is_some_and(|v| !v.cmp_precedence(floor).is_lt())
 }
 
-pub(super) fn supports_branch_frame(agent: &AgentRecord) -> bool {
-    meets(
-        parse_version(agent_version(agent)).as_ref(),
-        &MIN_BRANCH_READER,
-    )
+pub(super) fn qualified_active(gate: &ClusterFeatureGate) -> bool {
+    gate.active_features
+        .iter()
+        .any(|f| f == BRANCH_QUALIFIED_OWNER_V1)
+}
+
+pub(super) fn reader_floor(gate: &ClusterFeatureGate) -> Version {
+    if qualified_active(gate) {
+        MIN_QUALIFIED_READER
+    } else {
+        MIN_BRANCH_READER
+    }
 }
 
 pub(super) fn branch_active(gate: &ClusterFeatureGate) -> bool {
@@ -42,7 +51,7 @@ pub(crate) fn excludes_reader(gate: &ClusterFeatureGate, raw: &str) -> bool {
         return false;
     }
     let version = parse_version(raw);
-    !meets(version.as_ref(), &MIN_BRANCH_READER)
+    !meets(version.as_ref(), &reader_floor(gate))
         || !parse_version(&gate.min_node_version)
             .is_some_and(|floor| meets(version.as_ref(), &floor))
 }
@@ -100,7 +109,7 @@ pub(super) fn for_fleet(
     if branch_active(&gate) && !compatible {
         Arc::make_mut(&mut gate)
             .active_features
-            .retain(|f| f != BRANCH_FRAME_V2);
+            .retain(|f| f != BRANCH_FRAME_V2 && f != BRANCH_QUALIFIED_OWNER_V1);
     }
     gate
 }

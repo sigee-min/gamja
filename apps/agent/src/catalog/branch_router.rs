@@ -9,13 +9,16 @@ use contracts::{
     ObjectService,
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchPort, BranchRef, BranchScope,
-        BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq,
-        MergeReport, TableMergePort,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchPort, BranchRef, BranchScope, BranchSelector,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
+        TableMergePort,
     },
     containers::{Directory, Kind as ContainerKind, RetireKind},
     table::{
         BranchRpcError, BranchTableRpcResp, TableBranchContext, TableId, TableName, TableSchema,
+        decision::{
+            BranchDecision, BranchPhase, BranchReservation, BranchReservationPort, BranchWriterPort,
+        },
     },
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
@@ -204,12 +207,7 @@ impl MicroStoreBranchRouter {
         if matches!(req.scope, BranchScope::Database(_)) {
             return self.database_port(&Default::default())?.create_branch(req);
         }
-        if self.get_branch(&req.branch_id)?.is_some() {
-            return Err(Error::conflict(format!(
-                "branch '{}' already exists",
-                req.branch_id
-            )));
-        }
+
         let owner = self
             .router
             .shard_for_key_healthy(&table_id.0.to_be_bytes())?;
@@ -223,7 +221,64 @@ impl MicroStoreBranchRouter {
                 "fork generation and parent branch occupy different shards",
             ));
         }
-        let created = owner.branch_store().create_branch(req)?;
+        self.create_on_shard(req, &owner, None)
+    }
+
+    fn create_on_shard(
+        &self,
+        req: &CreateBranchReq,
+        owner: &MicroStoreShard,
+        dataset: Option<DatasetId>,
+    ) -> Result<BranchRef> {
+        self.install_local(req, owner, None, |store, hold| {
+            let _admission = dataset.map(|id| self.catalog.enter(id)).transpose()?;
+            store.create_routed_branch(req, dataset, hold, || {
+                crate::runtime::rdb::branch_inventory(&self.router, store.store(), &req.branch_id)
+            })
+        })
+    }
+
+    pub(super) fn install_local(
+        &self,
+        req: &CreateBranchReq,
+        owner: &MicroStoreShard,
+        stack: Option<&str>,
+        install: impl FnOnce(
+            &pool::branch::BranchStore,
+            Option<&BranchReservation>,
+        ) -> Result<BranchRef>,
+    ) -> Result<BranchRef> {
+        let store = owner.branch_store();
+        let port = self.table_router.as_ref();
+        let prior = stack
+            .map(|name| store.member_stamp(name, &req.branch_id))
+            .transpose()?
+            .flatten();
+        let hold = if let Some(stamp) = prior.filter(|s| s.phase == BranchPhase::Creating) {
+            let live = stamp.successor(BranchPhase::Live)?;
+            let row = port
+                .branch_decision(BranchDecision::Read(stamp.branch.clone()))?
+                .ok_or(Error::NotFound)?;
+            if (row != stamp && row != live)
+                || stamp.placement.shard != owner.shard_id
+                || stamp.branch != req.branch_id.as_str()
+            {
+                return Err(Error::conflict("stack member replaced"));
+            }
+            port.verify_origin_slot(&row)?;
+            Some(stamp)
+        } else {
+            port.reserve_install(
+                req,
+                store.store().id(),
+                stack.unwrap_or_default().as_bytes(),
+            )?
+        };
+        let created = install(&store, hold.as_ref())?;
+        if let Some(hold) = hold {
+            hold.successor(BranchPhase::Live)?
+                .publish(port, Some(&hold))?;
+        }
         self.branch_shards
             .insert(created.branch_id.as_str().to_owned(), owner.shard_id);
         Ok(created)
@@ -235,7 +290,12 @@ impl MicroStoreBranchRouter {
             for branch in shard.branch_store().list_branches(scope)? {
                 self.branch_shards
                     .insert(branch.branch_id.as_str().to_owned(), shard.shard_id);
-                by_id.insert(branch.branch_id.as_str().to_owned(), branch);
+                if by_id
+                    .insert(branch.branch_id.as_str().to_owned(), branch)
+                    .is_some()
+                {
+                    return Err(Error::conflict("duplicate local branch placement"));
+                }
             }
         }
         Ok(by_id.into_values().collect())
@@ -379,27 +439,13 @@ impl MicroStoreBranchRouter {
 
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
-        if self.get_branch(&req.branch_id)?.is_some() {
-            return Err(Error::Conflict(
-                format!("branch '{}' already exists", req.branch_id).into(),
-            ));
-        }
+
         let dataset = self.dataset_for_branch_create(&req.scope)?;
-        let _admission = dataset
-            .map(|dataset| self.catalog.enter(dataset))
-            .transpose()?;
         let target_shard = match req.parent_branch.as_ref() {
             Some(parent) if !parent.is_main() => self.shard_for_branch(parent)?,
             _ => self.shard_for_scope(&req.scope)?,
         };
-        let store = target_shard.branch_store();
-        let created = match dataset {
-            Some(dataset) => store.create_branch_for_dataset(req, dataset)?,
-            None => store.create_branch(req)?,
-        };
-        self.branch_shards
-            .insert(created.branch_id.as_str().to_owned(), target_shard.shard_id);
-        Ok(created)
+        self.create_on_shard(req, &target_shard, dataset)
     }
 
     // Only diff can have a main source. Its target determines placement,
@@ -486,14 +532,57 @@ impl MicroStoreBranchRouter {
         let Destination::Shard(shard) = self.destination(Operation::Delete(req))? else {
             return self.database_port(&Default::default())?.delete_branch(req);
         };
-        shard.branch_store().delete_branch(req)?;
-        self.branch_shards.remove(req.branch_id.as_str());
-        Ok(())
+        self.release_local(req, &shard, None, |store, hold| {
+            store.delete_routed_branch(req, hold)
+        })
     }
 
-    pub fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
-        let shard = self.shard_for_branch(branch_id)?;
-        shard.branch_store().adopt_legacy_owner(branch_id, owner)
+    pub(super) fn release_local(
+        &self,
+        req: &DeleteBranchReq,
+        shard: &MicroStoreShard,
+        stack: Option<&str>,
+        remove: impl FnOnce(&pool::branch::BranchStore, Option<&BranchReservation>) -> Result<()>,
+    ) -> Result<()> {
+        let store = shard.branch_store();
+        let stamp = match stack {
+            Some(name) => store.member_stamp(name, &req.branch_id)?,
+            None => store.store().snapshot()?.get_with(
+                &BranchReservation::stamp_key(&req.branch_id),
+                BranchReservation::decode,
+            )?,
+        };
+        let port = self.table_router.as_ref();
+        let hold = match stamp {
+            Some(s) if s.branch != req.branch_id.as_str() || s.fork.is_some() => {
+                return Err(Error::conflict("branch identity changed"));
+            }
+            Some(s) if s.phase == BranchPhase::Creating => {
+                Some(port.reserve_release(&s, store.store().id())?)
+            }
+            Some(s) if s.phase == BranchPhase::Deleting => {
+                let current = port
+                    .branch_decision(BranchDecision::Read(s.branch.clone()))?
+                    .ok_or(Error::NotFound)?;
+                if current == s.successor(BranchPhase::Vacant)? {
+                    return Ok(());
+                }
+                if current != s {
+                    return Err(Error::conflict("branch release changed"));
+                }
+                Some(s)
+            }
+            Some(_) => return Err(Error::conflict("invalid physical branch state")),
+            None => None,
+        };
+        remove(&store, hold.as_ref())?;
+        if let Some(deleting) = hold {
+            deleting
+                .successor(BranchPhase::Vacant)?
+                .publish(port, Some(&deleting))?;
+        }
+        self.branch_shards.remove(req.branch_id.as_str());
+        Ok(())
     }
 
     pub fn branch_frame_format(&self) -> BranchFrameFormat {

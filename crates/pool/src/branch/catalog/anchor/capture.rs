@@ -285,6 +285,6 @@ impl BranchStore {
             return commit_branch_ops(&self.store, self.bridge(), ops, true);
         }
         let ops: Vec<_> = ops.iter().map(OwnedKvOp::as_kv_op).collect();
-        self.commit_history_pins(datasets, &ops)
+        self.commit_catalog_changes(datasets, &[], &ops)
     }
 }

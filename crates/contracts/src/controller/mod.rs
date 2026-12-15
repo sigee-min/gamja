@@ -31,6 +31,8 @@ pub use consensus::{
 /// Watch clients advertise reply codec revision 2 without changing the sealed request.
 pub const WATCH_BINARY_CONTENT_TYPE: &str = "application/vnd.gamja.ctrl+bin; watch-revision=2";
 pub const BRANCH_FRAME_V2: &str = "BranchFrameV2";
+/// Qualified owner tag in GJBR02 frames, after fleet-wide reader activation.
+pub const BRANCH_QUALIFIED_OWNER_V1: &str = "BranchQualifiedOwnerV1";
 
 pub use delta_wire::{
     CTRL_BINARY_CONTENT_TYPE, DesiredNodeState, HeartbeatBatchReply, HeartbeatBatchRequest,

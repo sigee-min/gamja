@@ -8,7 +8,7 @@
 use crate::shared::controller_unavailable;
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchPort, BranchRef, BranchScope,
+        AsOfPoint, BranchFrameFormat, BranchId, BranchPort, BranchRef, BranchScope,
         CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
@@ -92,30 +92,41 @@ impl BranchPort for RpcBranchBackend {
         }
     }
 
-    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
-        match self.client.call(&BranchRpcReq::AdoptLegacyOwner {
-            branch_id: branch_id.clone(),
-            owner: owner.clone(),
-        }) {
-            Ok(BranchRpcResp::Unit) => Ok(()),
-            Ok(_) => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
-            // Released agents reject unknown request variants during wire decoding.
-            Err(err) => {
-                let unknown_method = |message: &str| {
-                    message.eq_ignore_ascii_case("unimplemented")
-                        || message.eq_ignore_ascii_case("unknown method")
-                };
-                let unsupported = match &err {
-                    Error::Corruption(message) => message == "invalid RPC wire payload",
-                    Error::InvalidArgument(message) => unknown_method(message),
-                    Error::Backend(cause) => unknown_method(&cause.to_string()),
-                    _ => false,
-                };
-                if unsupported && self.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
-                    return Err(Error::FeatureNotActive);
-                }
-                Err(err)
+    fn inspect_orphan(
+        &self,
+        row: &contracts::branch::LegacyObservation,
+    ) -> Result<Option<contracts::branch::OrphanHold>> {
+        match self
+            .client
+            .call(&BranchRpcReq::InspectOrphan(row.clone()))?
+        {
+            BranchRpcResp::Orphan(None) => Ok(None),
+            BranchRpcResp::Orphan(Some(proof)) if proof.observation == *row => {
+                proof.validate()?;
+                Ok(Some(*proof))
             }
+            _ => Err(unexpected_rpc_reply("Orphan")),
+        }
+    }
+    fn finalize_orphan(&self, hold: &contracts::branch::OrphanHold) -> Result<()> {
+        hold.validate()?;
+        match self
+            .client
+            .call(&BranchRpcReq::FinalizeOrphan(Box::new(hold.clone())))
+            .or_else(|original| {
+                self.client
+                    .call(&BranchRpcReq::ConfirmRetirement(Box::new(hold.clone())))
+                    .map_err(|_| original)
+            })? {
+            BranchRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("orphan release")),
+        }
+    }
+
+    fn unresolved_owners(&self) -> Result<contracts::branch_rpc::UnresolvedOwners> {
+        match self.client.call(&BranchRpcReq::OwnerInventory)? {
+            BranchRpcResp::Inventory(rows) => Ok(rows),
+            _ => Err(unexpected_rpc_reply("Inventory")),
         }
     }
 
@@ -157,10 +168,6 @@ impl BranchPort for UnavailableBranchBackend {
     }
 
     fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
-        Err(controller_unavailable())
-    }
-
-    fn adopt_legacy_owner(&self, _branch_id: &BranchId, _owner: &BranchOwner) -> Result<()> {
         Err(controller_unavailable())
     }
 
@@ -223,6 +230,19 @@ impl Default for InMemoryBranchBackend {
 
 #[cfg(test)]
 impl BranchPort for InMemoryBranchBackend {
+    fn unresolved_owners(&self) -> Result<contracts::branch_rpc::UnresolvedOwners> {
+        let frames = self
+            .list_branches(None)?
+            .into_iter()
+            .filter(|b| b.owner.as_ref().is_some_and(|o| !o.is_qualified()))
+            .map(|b| b.branch_id.as_str().to_owned())
+            .collect();
+        Ok(contracts::branch_rpc::UnresolvedOwners {
+            frames,
+            stacks: vec![],
+        })
+    }
+
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         let mut guard = self.state.lock();
@@ -399,7 +419,11 @@ impl BranchPort for InMemoryBranchBackend {
         }
     }
 
-    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+    fn adopt_legacy_owner(
+        &self,
+        branch_id: &BranchId,
+        owner: &contracts::branch::BranchOwner,
+    ) -> Result<()> {
         let mut guard = self.state.lock();
         if guard.frame_format == BranchFrameFormat::Gjbr01 {
             return Err(Error::FeatureNotActive);
@@ -443,6 +467,21 @@ impl BranchCatalogService {
         Self { backend }
     }
 
+    #[cfg(feature = "user")]
+    pub(crate) fn inspect_orphan(
+        &self,
+        row: &contracts::branch::LegacyObservation,
+    ) -> Result<Option<contracts::branch::OrphanHold>> {
+        self.backend.inspect_orphan(row)
+    }
+    #[cfg(feature = "user")]
+    pub(crate) fn finalize_orphan(&self, hold: &contracts::branch::OrphanHold) -> Result<()> {
+        self.backend.finalize_orphan(hold)
+    }
+    pub fn unresolved_owners(&self) -> Result<contracts::branch_rpc::UnresolvedOwners> {
+        self.backend.unresolved_owners()
+    }
+
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         if let Some(s) = scope {
             s.validate()?;
@@ -478,11 +517,6 @@ impl BranchCatalogService {
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
         self.backend.delete_branch(req)
-    }
-
-    #[cfg(feature = "user")]
-    pub fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
-        self.backend.adopt_legacy_owner(branch_id, owner)
     }
 
     #[cfg(feature = "user")]

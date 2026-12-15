@@ -5,7 +5,7 @@
 use crate::{
     Ulid,
     authz::Arn,
-    branch::{AsOfPoint, BranchId},
+    branch::{AsOfPoint, BranchId, BranchOwner},
     iam_actions::{branch as branch_act, dynamodb, gamjavector, kvstore, rds_data, s3},
 };
 use model::Error;
@@ -225,13 +225,26 @@ pub struct StackRef {
     pub members: Vec<StackMember>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+    /// Audit label only. Legacy checkpoints have no qualified owner.
     pub owner_principal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<BranchOwner>,
     pub error: Option<String>,
+}
+
+impl StackRef {
+    pub fn qualified_owner(&self) -> StackBranchResult<&BranchOwner> {
+        self.owner
+            .as_ref()
+            .filter(|owner| owner.is_qualified() && owner.account_id() == self.account)
+            .ok_or_else(|| StackBranchError::Unauthorized("unresolved stack owner".into()))
+    }
 }
 
 /// Caller identity for audit metadata and account and region for IAM and registry scoping.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackAuthContext {
+    pub owner: BranchOwner,
     pub principal: String,
     pub account: String,
     pub region: String,
@@ -240,20 +253,24 @@ pub struct StackAuthContext {
 impl StackAuthContext {
     pub fn new(
         principal: impl Into<String>,
-        account: impl Into<String>,
+        owner: BranchOwner,
         region: impl Into<String>,
     ) -> Self {
         Self {
             principal: principal.into(),
-            account: account.into(),
+            account: owner.account_id().to_owned(),
+            owner,
             region: region.into(),
         }
     }
 
     pub fn validate(&self) -> StackBranchResult<()> {
-        if self.principal.is_empty() || self.account.is_empty() {
+        if self.principal.is_empty()
+            || !self.owner.is_qualified()
+            || self.owner.account_id() != self.account
+        {
             return Err(StackBranchError::Unauthorized(
-                "missing caller principal or account".into(),
+                "invalid caller identity or account".into(),
             ));
         }
         if self.account.contains('/') || self.account.chars().any(char::is_control) {

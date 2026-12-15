@@ -46,7 +46,7 @@ impl BranchStore {
         let _catalog = lock_catalog();
         let key = pins::key(generation, dataset, kind, id);
         let value = kind.value();
-        self.commit_history_pins(&[dataset], &[KvOp::Put(&key, &value)])
+        self.commit_catalog_changes(&[dataset], &[], &[KvOp::Put(&key, &value)])
     }
 
     pub fn unpin_history(
@@ -75,9 +75,10 @@ impl BranchStore {
         Ok(())
     }
 
-    pub(super) fn commit_history_pins(
+    pub(super) fn commit_catalog_changes(
         &self,
         datasets: &[DatasetId],
+        expected: &[KvGuard<'_>],
         ops: &[KvOp<'_>],
     ) -> Result<()> {
         let fences: Vec<_> = datasets
@@ -85,9 +86,19 @@ impl BranchStore {
             .copied()
             .flat_map(pins::retire_fence_keys)
             .collect();
-        let guards: Vec<_> = fences.iter().map(|key| KvGuard::Absent(key)).collect();
+        let mut guards = expected.to_vec();
+        guards.extend(fences.iter().map(|key| KvGuard::Absent(key)));
         if !commit_conditional_branch_ops(&self.store, self.bridge(), &guards, ops)? {
-            return Err(Error::DatasetRetiring);
+            if expected.is_empty() {
+                return Err(Error::DatasetRetiring);
+            }
+            let snap = self.store.snapshot()?;
+            for dataset in datasets {
+                if branch::history_pins::dataset_is_retiring(&snap, *dataset)? {
+                    return Err(Error::DatasetRetiring);
+                }
+            }
+            return Err(Error::conflict("branch catalog changed"));
         }
         Ok(())
     }

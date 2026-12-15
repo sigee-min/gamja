@@ -36,6 +36,7 @@ pub fn default_cluster_feature_gate() -> ClusterFeatureGate {
             "zero_knob_v1".into(),
             "telemetry_ring_v1".into(),
             contracts::controller::BRANCH_FRAME_V2.into(),
+            contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
         ],
         active_features: vec!["cluster_map_epoch_v1".into()],
     }

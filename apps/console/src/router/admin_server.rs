@@ -388,7 +388,11 @@ impl AdminRouterState {
         {
             let owner = match &session.authz_principal {
                 Some(principal) => contracts::branch::BranchOwner::try_from(principal),
-                None => contracts::branch::BranchOwner::parse(&session.principal),
+                None => self
+                    .authority
+                    .checked_branch_owner(&session.cookie)
+                    .await
+                    .map(|(owner, _)| owner),
             }
             .map_err(|_| {
                 crate::shared::error_mapper::UserApiError::Forbidden(

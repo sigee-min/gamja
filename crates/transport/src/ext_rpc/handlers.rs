@@ -117,7 +117,15 @@ impl RpcServiceExtension for BranchRpcExtension {
             decode_branch_rpc_req,
             encode_branch_rpc_resp,
             move |role, req| {
-                if matches!(req, BranchRpcReq::AdoptLegacyOwner { .. })
+                if (matches!(&req, BranchRpcReq::CreateBranch(create) if create.owner.is_some())
+                    || matches!(
+                        req,
+                        BranchRpcReq::AdoptLegacyOwner { .. }
+                            | BranchRpcReq::OwnerInventory
+                            | BranchRpcReq::InspectOrphan(_)
+                            | BranchRpcReq::FinalizeOrphan(_)
+                            | BranchRpcReq::ConfirmRetirement(_)
+                    ))
                     && role != Some(PeerRole::Console)
                 {
                     return Err(Error::Unauthorized);
@@ -199,7 +207,25 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |_, req| match req {
+            move |role, req| match req {
+                ProjectionRpcReq::Origin(_)
+                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
+                {
+                    hr.handle(req)
+                }
+                ProjectionRpcReq::Inspect(_)
+                    if matches!(
+                        role,
+                        Some(
+                            PeerRole::Console
+                                | PeerRole::CliAdmin
+                                | PeerRole::Agent
+                                | PeerRole::Controller
+                        )
+                    ) =>
+                {
+                    hr.handle(req)
+                }
                 ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -218,8 +244,15 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |_, req| match req {
-                ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => hw.handle(req),
+            move |role, req| match req {
+                ProjectionRpcReq::CreateOverlay(..)
+                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
+                {
+                    hw.handle(req)
+                }
+                ProjectionRpcReq::Create(_)
+                | ProjectionRpcReq::Delete(_)
+                | ProjectionRpcReq::DeleteBound(..) => hw.handle(req),
                 _ => Err(Error::Unauthorized),
             },
         ))?;

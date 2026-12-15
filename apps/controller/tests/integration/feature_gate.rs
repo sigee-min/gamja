@@ -104,11 +104,13 @@ fn mixed_fleet_blocks_branch_frames_even_when_every_agent_meets_target() -> Resu
     let writer = contracts::BranchFrameFormatSource::new_gjbr01();
     writer.observe_features(&observer.active_features());
     assert!(writer.is_gjbr02());
+    assert!(!writer.qualified_owners());
     let (late, mut joining) = enroll(4, "late", "0.1.0")?;
     assert!(observer.sync(&admin, 0)?);
     assert_routes(&observer, &[4]);
     writer.observe_features(&observer.active_features());
     assert!(writer.is_gjbr02());
+    assert!(!writer.qualified_owners());
 
     // Suppression for the late join must not let a second downgraded reader through.
     status.version.clear();
@@ -201,10 +203,20 @@ fn bootstrap_skips_legacy_followers_and_upgrades_preserve_operator_state() -> Re
         Ok::<_, model::Error>((client, status, reply.desired_state))
     };
     let _seed = enroll(2, "seed", ReplicaRole::Standalone, "0.1.2")?;
-    assert!(admin.upgrade_verify("0.1.2")?.verified);
+    let verified = admin.upgrade_verify("0.1.2")?;
+    assert!(verified.verified);
+    let qualified = |features: &[String]| {
+        features
+            .iter()
+            .any(|name| name == contracts::controller::BRANCH_QUALIFIED_OWNER_V1)
+    };
+    assert!(qualified(&verified.feature_gate.active_features));
     // This follower supports the frame format but falls below the raised floor.
     let (client, mut follower, desired) = enroll(3, "early", ReplicaRole::Follower, "0.1.1")?;
     assert_eq!(desired, Some(NodeState::Fenced));
+    let watch = SharedClusterMap::default();
+    watch.sync(&admin, 0)?;
+    assert!(!qualified(&watch.active_features()));
     assert!(node.store().find_replica_group(group_id(9))?.is_none());
     let _primary = enroll(4, "primary", ReplicaRole::Primary, "0.1.2")?;
     let group = || {
@@ -222,6 +234,8 @@ fn bootstrap_skips_legacy_followers_and_upgrades_preserve_operator_state() -> Re
         Some(NodeState::Active)
     );
     assert_eq!(group().members, vec![replica_id(3), replica_id(4)]);
+    watch.sync(&admin, 0)?;
+    assert!(qualified(&watch.active_features()));
 
     for restriction in [NodeState::Maintenance, NodeState::Cordoned] {
         node.consensus()

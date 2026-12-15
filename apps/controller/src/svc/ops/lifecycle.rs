@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::{
     agent::NodeState,
-    controller::BRANCH_FRAME_V2,
+    controller::{BRANCH_FRAME_V2, BRANCH_QUALIFIED_OWNER_V1},
     ops::{ClusterFeatureGate, UpgradePlanReport, UpgradeVerifyReport},
     replication::ReplicaRole,
 };
@@ -225,14 +225,19 @@ fn activate_gate(
     gate: &mut ClusterFeatureGate,
 ) -> std::result::Result<(), ProposeError> {
     // Persisted gates can predate controller support for new formats.
-    if !gate
-        .supported_features
-        .iter()
-        .any(|name| name == BRANCH_FRAME_V2)
-    {
-        gate.supported_features.push(BRANCH_FRAME_V2.into());
+    for name in [BRANCH_FRAME_V2, BRANCH_QUALIFIED_OWNER_V1] {
+        if !gate.supported_features.iter().any(|f| f == name) {
+            gate.supported_features.push(name.into());
+        }
     }
     gate.active_features = gate.supported_features.clone();
+    if !feature_gate::meets(
+        feature_gate::parse_version(&gate.min_node_version).as_ref(),
+        &feature_gate::MIN_QUALIFIED_READER,
+    ) {
+        gate.active_features
+            .retain(|f| f != BRANCH_QUALIFIED_OWNER_V1);
+    }
     let now_ms = now_ms();
     let audit = AuditInput {
         timestamp_ms: now_ms,

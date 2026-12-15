@@ -1,4 +1,4 @@
-//! GJBR01/GJBR02 format-latch, owner-preservation, and `adopt_legacy_owner` coverage across
+//! GJBR01/GJBR02 format-latch, owner-preservation, and `seed_fixture_owner` coverage across
 //! all Pool branch encoders: overlay write + receipt retirement, create/delete, fenced stack
 //! create/delete, merge (source + target), block COW clone/open/write, and projection overlay
 //! write + receipt retirement.
@@ -86,7 +86,8 @@ fn assert_gjbr02_frame(raw: &[u8], expected_id: &BranchId, expected_owner: Optio
 }
 
 fn owner(s: &str) -> BranchOwner {
-    BranchOwner::parse(s).expect("valid test BranchOwner")
+    BranchOwner::parse(format!("v1 https://issuer.test root sub {s}"))
+        .expect("valid test BranchOwner")
 }
 
 fn make_projection_req(id: &str, branch: &BranchId) -> Result<CreateProjectionReq> {
@@ -112,7 +113,7 @@ fn make_projection_req(id: &str, branch: &BranchId) -> Result<CreateProjectionRe
 }
 
 #[test]
-fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
+fn seed_fixture_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("adopt.img"), 64 << 20);
     let source = BranchFrameFormatSource::new_gjbr01();
@@ -147,7 +148,7 @@ fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
     assert_eq!(created.owner, None);
     assert_gjbr01_frame(&raw_ref_bytes(&store, &id)?, &id);
     assert!(matches!(
-        branches.adopt_legacy_owner(&id, &alice),
+        branches.seed_fixture_owner(&id, &alice),
         Err(Error::FeatureNotActive)
     ));
 
@@ -155,19 +156,28 @@ fn adopt_legacy_owner_is_cas_idempotent_and_gated_by_gjbr02() -> Result<()> {
     source.latch_gjbr02();
     assert_eq!(branches.branch_frame_format()?, BranchFrameFormat::Gjbr02);
 
-    branches.adopt_legacy_owner(&id, &alice)?;
+    assert!(matches!(
+        branches.seed_fixture_owner(&id, &alice),
+        Err(Error::FeatureNotActive)
+    ));
+    assert_gjbr01_frame(&raw_ref_bytes(&store, &id)?, &id);
+    source.observe_features(&[
+        contracts::controller::BRANCH_FRAME_V2.into(),
+        contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
+    ]);
+    branches.seed_fixture_owner(&id, &alice)?;
     assert_eq!(branches.get_branch(&id)?.owner.as_ref(), Some(&alice));
     assert_gjbr02_frame(&raw_ref_bytes(&store, &id)?, &id, Some(&alice));
 
-    branches.adopt_legacy_owner(&id, &alice)?;
+    branches.seed_fixture_owner(&id, &alice)?;
     assert_eq!(branches.get_branch(&id)?.owner.as_ref(), Some(&alice));
 
-    let conflict = branches.adopt_legacy_owner(&id, &bob);
+    let conflict = branches.seed_fixture_owner(&id, &bob);
     assert!(matches!(conflict, Err(Error::Conflict(_))));
     assert_gjbr02_frame(&raw_ref_bytes(&store, &id)?, &id, Some(&alice));
 
     assert!(matches!(
-        branches.adopt_legacy_owner(&BranchId::parse("missing/branch")?, &alice),
+        branches.seed_fixture_owner(&BranchId::parse("missing/branch")?, &alice),
         Err(Error::NotFound)
     ));
     Ok(())
@@ -391,10 +401,13 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     }
 
     // Latch GJBR02 via the single shared source handle.
-    source.latch_gjbr02();
-    branches.adopt_legacy_owner(&b_ov, &alice)?;
-    branches.adopt_legacy_owner(&b_tgt, &bob)?;
-    branches.adopt_legacy_owner(&b_src, &alice)?;
+    source.observe_features(&[
+        contracts::controller::BRANCH_FRAME_V2.into(),
+        contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
+    ]);
+    branches.seed_fixture_owner(&b_ov, &alice)?;
+    branches.seed_fixture_owner(&b_tgt, &bob)?;
+    branches.seed_fixture_owner(&b_src, &alice)?;
 
     // 1. Overlay write + receipt retirement preserves adopted owner as GJBR02.
     let ds = DatasetId(502);
@@ -527,7 +540,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_blk)?, &b_blk, None);
     let before = raw_ref_bytes(&store, &b_blk)?;
     assert!(matches!(
-        branches.adopt_legacy_owner(&b_blk, &alice),
+        branches.seed_fixture_owner(&b_blk, &alice),
         Err(Error::Conflict(_))
     ));
     assert_eq!(raw_ref_bytes(&store, &b_blk)?, before);
@@ -543,7 +556,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, None);
     let before = raw_ref_bytes(&store, &b_proj)?;
     assert!(matches!(
-        branches.adopt_legacy_owner(&b_proj, &alice),
+        branches.seed_fixture_owner(&b_proj, &alice),
         Err(Error::Conflict(_))
     ));
     assert_eq!(raw_ref_bytes(&store, &b_proj)?, before);
@@ -569,7 +582,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
 }
 
 #[test]
-fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
+fn v2_rewrites_retain_legacy_frames_until_qualified_activation() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("pending.img"), 64 << 20, Limits::default())?;
     let store = pool.raw_store();
@@ -615,7 +628,7 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
     bridge
         .after
         .arm(|| Err(Error::backend_message("interrupt after durable fence")));
-    let interrupted = BranchStore::with_bridge(store.clone(), bridge, source);
+    let interrupted = BranchStore::with_bridge(store.clone(), bridge, source.clone());
     let delete = |id: &BranchId| DeleteBranchReq {
         branch_id: id.clone(),
     };
@@ -629,11 +642,26 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
         assert_eq!(branches.get_branch(id)?.status, BranchStatus::Deleted);
     }
     let alice = owner("alice");
-    for id in [&child, &target, &plain, &member] {
-        assert_gjbr01_frame(&raw_ref_bytes(&store, id)?, id);
-        branches.adopt_legacy_owner(id, &alice)?;
-        assert_gjbr02_frame(&raw_ref_bytes(&store, id)?, id, Some(&alice));
+    assert!(matches!(
+        branches.seed_fixture_owner(&target, &alice),
+        Err(Error::FeatureNotActive)
+    ));
+    source.observe_features(&[
+        contracts::controller::BRANCH_FRAME_V2.into(),
+        contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
+    ]);
+    for id in [&child, &plain, &member] {
+        let before = raw_ref_bytes(&store, id)?;
+        assert_gjbr01_frame(&before, id);
+        assert!(matches!(
+            branches.seed_fixture_owner(id, &alice),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(raw_ref_bytes(&store, id)?, before);
     }
+    assert_gjbr01_frame(&raw_ref_bytes(&store, &target)?, &target);
+    branches.seed_fixture_owner(&target, &alice)?;
+    assert_gjbr02_frame(&raw_ref_bytes(&store, &target)?, &target, Some(&alice));
     branches.open_view(&target, None)?.put(b"key", b"new")?;
     assert_gjbr02_frame(&raw_ref_bytes(&store, &target)?, &target, Some(&alice));
     branches.delete_branch(&delete(&plain))?;

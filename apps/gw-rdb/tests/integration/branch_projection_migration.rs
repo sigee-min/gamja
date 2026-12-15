@@ -5,7 +5,7 @@ use common::LiveRdbStack;
 use contracts::{
     branch::{BranchFrameFormat, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_rpc::BranchRpcReq,
-    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
+    projection_rpc::ProjectionRpcReq,
     unified_view::{
         CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
         ProjectionRbacScope, ProjectionSource,
@@ -48,7 +48,7 @@ async fn exercise_recreation(stack: &LiveRdbStack) -> Result<()> {
         encoded.len(),
     )?;
     let owner = console.seed_owner(&id).await?;
-    assert_eq!(branches.get_branch(&id)?.owner.as_ref(), Some(&owner));
+    assert_eq!(branches.get_branch(&id)?, legacy);
     // Delete on the owning shard so both the Console row and Agent route survive.
     branches.delete_branch(&DeleteBranchReq {
         branch_id: id.clone(),
@@ -89,12 +89,21 @@ async fn exercise_recreation(stack: &LiveRdbStack) -> Result<()> {
         stack
             .console_pool
             .projection_client()?
-            .call(&ProjectionRpcReq::Create(Box::new(req)))?,
-        ProjectionRpcResp::Create(_)
+            .call(&ProjectionRpcReq::Create(Box::new(req))),
+        Err(Error::Unauthorized)
     ));
     let projected = target.branch_store();
     assert_eq!(projected.branch_frame_format()?, BranchFrameFormat::Gjbr02);
-    let frame = projected.get_branch(&id)?;
+    assert!(matches!(projected.get_branch(&id), Err(Error::NotFound)));
+    assert!(matches!(branches.get_branch(&id), Err(Error::NotFound)));
+    // A later, independent ownerless creation must not inherit the stranded row.
+    let frame = projected.create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: legacy.scope,
+        as_of: None,
+        owner: None,
+    })?;
     assert_eq!(frame.owner, None);
 
     // Probe adoption before a routed Get or List can repair the stale cache.
@@ -106,7 +115,7 @@ async fn exercise_recreation(stack: &LiveRdbStack) -> Result<()> {
                 branch_id: id.clone(),
                 owner,
             }),
-        Err(Error::Conflict(_))
+        Err(Error::Unauthorized)
     ));
     for migrated in [false, true] {
         if migrated {
@@ -117,4 +126,48 @@ async fn exercise_recreation(stack: &LiveRdbStack) -> Result<()> {
         assert!(matches!(branches.get_branch(&id), Err(Error::NotFound)));
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn orphan_receipt_recovers_after_console_restart() -> Result<()> {
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let result = async {
+        let open =
+            || BranchMigrationFixture::new(stack.id_authority.clone(), stack.console_pool.clone());
+        let id = BranchId::parse("lost-console-reply")?;
+        let hold = open()?.interrupt_retirement(&id)?;
+        let branches = stack
+            .agent
+            .microstore_router()
+            .primary_shard()
+            .branch_store();
+        let req = CreateBranchReq {
+            branch_id: id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: None,
+            owner: None,
+        };
+        assert!(branches.create_branch(&req).is_err());
+        // Agent commits but Console loses the finalize reply. A new writer
+        // advances the slot before the consumed ticket is recovered.
+        stack
+            .console_pool
+            .branch_client()?
+            .call(&BranchRpcReq::FinalizeOrphan(Box::new(hold.clone())))?;
+        let live = branches.create_branch(&req)?;
+        open()?.recover_retirement().await?;
+        assert!(
+            stack
+                .console_pool
+                .branch_client()?
+                .call(&BranchRpcReq::FinalizeOrphan(Box::new(hold)))
+                .is_err()
+        );
+        assert_eq!(branches.get_branch(&id)?, live);
+        Ok(())
+    }
+    .await;
+    stack.shutdown().await;
+    result
 }

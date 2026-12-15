@@ -37,6 +37,12 @@ pub trait RdbStoreRouter: Send + Sync {
         Ok(Arc::new(NoopKvDurabilityPort))
     }
 
+    /// A complete local mount set for branch creation, including the target.
+    /// A router with independent disk fencing must reject incomplete coverage.
+    fn branch_stores(&self) -> Result<Vec<Arc<Store>>> {
+        Ok(self.all_stores())
+    }
+
     /// Return all locally mounted healthy shard stores for startup recovery
     /// (`commit_seq` monotonic hydration and persisted SQS outbox drain).
     fn all_stores(&self) -> Vec<Arc<Store>> {

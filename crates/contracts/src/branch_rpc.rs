@@ -23,6 +23,15 @@ pub const PATH_BRANCH_CALL: &str = "/v1/branch/call";
 /// Canonical `:7000` multiplexed RPC path for multi-resource stack branch operations.
 pub const PATH_BRANCH_STACK: &str = "/v1/branch/stack";
 
+pub use crate::branch::UnresolvedOwners;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnerCoverage {
+    pub epoch: u64,
+    pub revision: u64,
+    pub groups: Vec<crate::table::decision::DecisionAuthority>,
+}
+
 /// Typed binary-framed request routed to `/v1/branch/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum BranchRpcReq {
@@ -44,6 +53,10 @@ pub enum BranchRpcReq {
     GetBlockVolume(VolumeId),
     CreateBlockSnapshot(BlockBranchCloneReq),
     RestoreBlockSnapshot(BlockVolumeRestoreReq),
+    OwnerInventory,
+    InspectOrphan(crate::branch::LegacyObservation),
+    FinalizeOrphan(Box<crate::branch::OrphanHold>),
+    ConfirmRetirement(Box<crate::branch::OrphanHold>),
 }
 
 /// Typed binary-framed reply returned by `/v1/branch/call`.
@@ -61,6 +74,13 @@ pub enum BranchRpcResp {
     BlockVolume(Option<BlockVolumeInfo>),
     BlockSnapshot(BlockBranchCloneResp),
     BlockRestore(BlockVolumeRestoreResp),
+    InventoryPart {
+        coverage: OwnerCoverage,
+        local: crate::table::decision::DecisionAuthority,
+        unresolved: UnresolvedOwners,
+    },
+    Inventory(UnresolvedOwners),
+    Orphan(Option<Box<crate::branch::OrphanHold>>),
 }
 
 pub fn encode_branch_rpc_req(req: &BranchRpcReq) -> Result<Vec<u8>> {
@@ -152,7 +172,7 @@ mod tests {
 
         let adopt_req = BranchRpcReq::AdoptLegacyOwner {
             branch_id: BranchId::parse("feat-1").unwrap(),
-            owner: BranchOwner::parse("alice").unwrap(),
+            owner: BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
         };
         assert_codec_contract(&adopt_req, encode_branch_rpc_req, decode_branch_rpc_req);
         assert_codec_contract(
@@ -171,7 +191,10 @@ mod tests {
     fn branch_rpc_resp_owner_roundtrip_and_invalid_owner_rejected() {
         use crate::branch::BranchStatus;
 
-        for owner in [None, Some(BranchOwner::parse("user:alice").unwrap())] {
+        for owner in [
+            None,
+            Some(BranchOwner::parse("v1 https://issuer.test root sub user:alice").unwrap()),
+        ] {
             let meta = BranchRef {
                 branch_id: BranchId::parse("feat-owner").unwrap(),
                 parent_branch: None,
@@ -236,7 +259,11 @@ mod tests {
     #[test]
     fn stack_branch_rpc_wire_codec_contract() {
         let req = StackBranchRpcReq::Create {
-            ctx: StackAuthContext::new("alice", "root", "us-east-1"),
+            ctx: StackAuthContext::new(
+                "alice",
+                crate::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
+                "us-east-1",
+            ),
             req: CreateStackReq {
                 name: "s1".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],

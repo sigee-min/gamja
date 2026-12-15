@@ -62,11 +62,10 @@ pub enum BranchGsiData {
 /// Agent-only catalog operations for the physical owners of a table fork.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TableForkRequest {
-    pub table: super::TableId,
-    pub schema: u64,
+    pub hold: super::decision::BranchReservation,
+    pub target: super::decision::DecisionAuthority,
     pub epoch: u64,
-    pub group: super::ReplicaGroupId,
-    pub created_ms: u64,
+    pub revision: u64,
     pub op: TableForkOp,
 }
 
