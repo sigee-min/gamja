@@ -196,7 +196,8 @@ impl AutoRagRuntime {
             };
             if !policy.matches_object(&full_evt.bucket, &full_evt.object_key)
                 || (policy.source_owner.is_none() && self.zero_egress_worker().has_source())
-                || policy.needs_adoption()
+                || (!contracts::auto_rag::is_bucket_auto_index_policy_id(policy_id)
+                    && policy.binding.is_none())
             {
                 return Ok(None);
             }

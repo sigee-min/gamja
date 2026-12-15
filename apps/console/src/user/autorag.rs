@@ -75,9 +75,6 @@ impl UserOpsService {
             .as_ref()
             .ok_or(UserApiError::Forbidden("Auto-RAG ownership unavailable"))?;
         binding.validate()?;
-        if matches!(binding.owner, PolicyOwner::Staged(_)) {
-            return Err(UserApiError::Forbidden("Auto-RAG ownership unavailable"));
-        }
         if !matches!(&binding.owner,PolicyOwner::User(owner) if owner==&auth.principal) {
             self.require_authz(
                 auth,
@@ -469,8 +466,7 @@ mod tests {
         assert_eq!(page.next_cursor.as_deref(), Some("rag-1/failure-2"));
     }
 
-    use crate::{autorag_ops::InMemoryAutoRagBackend, shared::owner_state::TableOwnerStateBackend};
-    use contracts::auto_rag::codec::{decode_policy, encode_policy};
+    use crate::autorag_ops::InMemoryAutoRagBackend;
     use std::cell::Cell;
     tokio::task_local! {
         static SEAM: Box<dyn Fn()>;
@@ -622,67 +618,6 @@ mod tests {
     #[tokio::test]
     async fn replay_recreation() {
         race(Route::Replay).await
-    }
-
-    #[test]
-    fn interrupted_migration_is_one_way_and_preserves_incarnation() -> Result<()> {
-        let source = TableOwnerStateBackend::new(test_tables());
-        let backend = Arc::new(InMemoryAutoRagBackend::default());
-        let catalog = AutoRagCatalogService::with_backend(backend.clone());
-        let mut old = record(OWNER);
-        old.policy.binding = None;
-        let mut isolated = old.clone();
-        isolated.policy.policy_id = "isolated".into();
-        backend
-            .records
-            .lock()
-            .insert("isolated".into(), isolated.clone());
-        source.seed_rag_row("isolated", "carol")?;
-        catalog.migrate_owners(&source)?;
-        assert_eq!(catalog.get_status("isolated")?, isolated);
-        old.policy.source_owner = Some(contracts::auto_rag::SourceOwner {
-            account_id: "team-a".into(),
-            dataset: 3,
-            revision: 1,
-            owner_generation: 7,
-        });
-        old.policy = decode_policy(&encode_policy(&old.policy)?)?;
-        backend.records.lock().insert(POLICY_ID.into(), old.clone());
-        assert!(catalog.migrate_owners(&source).is_err());
-        assert_eq!(catalog.get_status(POLICY_ID)?, old);
-        source.seed_rag_row(POLICY_ID, OWNER)?;
-        let mut other = old.clone();
-        other.policy.policy_id = "rag-2".into();
-        backend.records.lock().insert("rag-2".into(), other);
-        assert!(catalog.migrate_owners(&source).is_err());
-        assert_eq!(catalog.get_status(POLICY_ID)?, old);
-        let staged = PolicyBinding::new(PolicyOwner::Staged(OWNER.into()))?;
-        old.policy.binding = Some(staged.clone());
-        old.policy = decode_policy(&encode_policy(&old.policy)?)?;
-        backend.records.lock().insert(POLICY_ID.into(), old.clone());
-        source.seed_rag_row(POLICY_ID, "bob")?;
-        assert!(catalog.migrate_owners(&source).is_err());
-        assert_eq!(catalog.get_status(POLICY_ID)?, old);
-        source.seed_rag_row(POLICY_ID, OWNER)?;
-        source.seed_rag_row("rag-2", "bob")?;
-        source.retire_rag_row(POLICY_ID)?;
-        catalog.migrate_owners(&source)?;
-        old.policy.binding = Some(staged.activate()?);
-        assert_eq!(catalog.get_status(POLICY_ID)?, old);
-        assert_eq!(
-            source.legacy_rag_rows()?,
-            std::collections::BTreeMap::from([("isolated".into(), "carol".into())])
-        );
-        assert_eq!(catalog.get_status("isolated")?, isolated);
-        source.retire_rag_row("isolated")?;
-        assert!(source.legacy_rag_rows()?.is_empty());
-        let second = catalog.get_status("rag-2")?.policy.binding.unwrap();
-        assert_eq!(second.owner, PolicyOwner::User("bob".into()));
-        assert_eq!(second.revision, 2);
-        source.seed_rag_row(POLICY_ID, "bob")?;
-        catalog.migrate_owners(&source)?;
-        assert_eq!(catalog.get_status(POLICY_ID)?, old);
-        Ok(())
     }
 
     #[tokio::test]

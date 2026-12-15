@@ -31,7 +31,7 @@ pub use indexer::{
     ensure_rag_table, object_partition_key,
 };
 pub use schema::validate_rag_target;
-pub use worker::{AutoRagProcessOutcome, AutoRagWorker, RecoverySnapshot, ReplayDlqReport};
+pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};
 pub use worker_backfill::StagedBackfillChunk;
 
 /// Stable lowercase BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).

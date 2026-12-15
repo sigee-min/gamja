@@ -1744,334 +1744,6 @@ fn policy_binding_rejects_stale_console_operations_on_the_authority() -> Result<
 }
 
 #[test]
-fn keyless_recovery_requires_exact_review_and_current_instance() -> Result<()> {
-    use contracts::auto_rag::{
-        PolicyBinding, PolicyOwner, SourceOwner,
-        rpc::{PolicyMutation, RecoveryWrite},
-    };
-    let fx = TestFixture::open(4)?;
-    let router = fx.table_router();
-    let rpc = AgentAutoRagRpc::new(router.clone());
-    let engine = rpc.authority_engine()?;
-    let rt = engine.auto_rag();
-    let reader = Arc::new(CountingObjectReader::new(b""));
-    let policy = mk_policy("keyless", "docs/", "old_chunks", None);
-    rt.zero_egress_worker().replace_policy(&policy, None)?;
-    let call = |change| {
-        rpc.handle(AutoRagRpcReq::Mutate {
-            policy_id: policy.policy_id.clone(),
-            change,
-        })
-    };
-    let scan = || match call(PolicyMutation::Preflight)? {
-        AutoRagRpcResp::Preflight(records) => Ok(records),
-        _ => Err(Error::Unauthorized),
-    };
-    let original = scan()?.pop().unwrap();
-    let mut write = RecoveryWrite {
-        review: original,
-        credentials: None,
-        target_table: "fresh_chunks".into(),
-        source: SourceOwner {
-            account_id: "team-a".into(),
-            dataset: 3,
-            revision: 1,
-            owner_generation: 7,
-        },
-        binding: Some(PolicyBinding::new(PolicyOwner::Staged("alice".into()))?),
-    };
-    let replace = |w: &RecoveryWrite| call(PolicyMutation::Rebind(Box::new(w.clone())));
-    assert!(replace(&write).is_err());
-    rt.attach_object_reader(reader.clone());
-    write.review = scan()?.pop().unwrap();
-    write.source.owner_generation += 1;
-    assert!(replace(&write).is_err());
-    write.source.owner_generation -= 1;
-    assert!(replace(&write).is_err());
-    assert_eq!(rt.get_policy("keyless")?, Some(policy.clone()));
-    write.review = scan()?.pop().unwrap();
-    assert!(matches!(replace(&write)?, AutoRagRpcResp::Unit));
-    assert!(scan()?.is_empty());
-    assert!(replace(&write).is_err());
-    let next = rt.get_policy("keyless")?.unwrap();
-    assert_eq!(next.source_owner, Some(write.source));
-    assert!(next.needs_adoption());
-    assert_eq!(next.target_table, "fresh_chunks");
-    assert_eq!(reader.read_count(), 0);
-    Ok(())
-}
-
-#[test]
-fn reserved_recovery_fences_borrowed_job_and_rebuilds_without_inheriting_progress() -> Result<()> {
-    use contracts::auto_rag::{
-        bucket_auto_index_policy_id,
-        rpc::{PolicyMutation, RecoveryWrite},
-    };
-    let fx = TestFixture::open(4)?;
-    let router = fx.table_router();
-    let rpc = AgentAutoRagRpc::new(router.clone());
-    let engine = rpc.authority_engine()?;
-    let rt = engine.auto_rag();
-    rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
-    let id = bucket_auto_index_policy_id("kb")?;
-    let mut old = mk_policy("legacy", "", "borrowed_chunks", None);
-    old.policy_id = id.clone();
-    let borrowed = router.create_table(&default_rag_table_schema(TableId(1), &old)?.into())?;
-    let mut job = AutoRagRuntime::fresh_job(&old, borrowed.id, 10, 10);
-    job.owned = false;
-    job.backfill_done = true;
-    job.backfill_indexed = 42;
-    let worker = rt.zero_egress_worker();
-    worker.put_bucket_policy_and_job(&old, &job, None)?;
-    assert!(rpc.enabled_policy_filters()?.is_empty());
-    let call = |change| {
-        rpc.handle(AutoRagRpcReq::Mutate {
-            policy_id: id.clone(),
-            change,
-        })
-    };
-    let scan = || {
-        let AutoRagRpcResp::Preflight(mut rows) = call(PolicyMutation::Preflight)? else {
-            return Err(Error::Unauthorized);
-        };
-        Ok(RecoveryWrite {
-            review: rows.pop().unwrap(),
-            source: rt.live_owner("kb")?,
-            credentials: None,
-            binding: None,
-            target_table: "fresh_index".into(),
-        })
-    };
-    let stale = scan()?;
-    job.updated_at_ms += 1;
-    worker.put_bucket_policy_and_job(&old, &job, Some(&old))?;
-    assert!(call(PolicyMutation::Rebind(Box::new(stale))).is_err());
-    assert_eq!(worker.get_bucket_job("kb")?, Some(job.clone()));
-    assert!(
-        call(PolicyMutation::Adopt {
-            principal: "alice".into()
-        })
-        .is_err()
-    );
-    let mut collision = scan()?;
-    collision.target_table = old.target_table.clone();
-    assert!(call(PolicyMutation::Rebind(Box::new(collision))).is_err());
-    call(PolicyMutation::Rebind(Box::new(scan()?)))?;
-    let fresh = worker.get_bucket_job("kb")?.unwrap();
-    assert!(fresh.owned && !fresh.backfill_done && fresh.backfill_cursor_after_key.is_none());
-    assert_eq!(fresh.backfill_indexed, 0);
-    assert_ne!(fresh.active_table_id, borrowed.id);
-    assert_eq!(router.get_table_schema(borrowed.id)?.name, old.target_table);
-    assert!(worker.credential_preflight()?.is_empty());
-    Ok(())
-}
-
-fn legacy_inline_frame(old: &AutoRagPolicy) -> Result<Vec<u8>> {
-    use contracts::auto_rag::codec::{AUTO_RAG_POLICY_MAGIC, inline_fixture};
-    use model::binary::seal_blake3_frame;
-    let mut body = inline_fixture(old, 2)?;
-    let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
-    body.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
-    Ok(seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body))
-}
-
-#[test]
-fn recovered_reserved_secret_can_only_be_retained_on_disable() -> Result<()> {
-    use contracts::auto_rag::{
-        AUTO_RAG_POLICY_PREFIX, bucket_auto_index_policy_id,
-        rpc::{PolicyMutation, RecoveryWrite},
-    };
-    let fx = TestFixture::open(4)?;
-    let id = bucket_auto_index_policy_id("kb")?;
-    let mut old = mk_policy("legacy", "", "old_index", None);
-    old.policy_id = id.clone();
-    let raw = legacy_inline_frame(&old)?;
-    let key = [AUTO_RAG_POLICY_PREFIX, id.as_bytes()].concat();
-    let credentials = Some(contracts::auto_rag::SecretRef {
-        secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
-        role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-    });
-    let rpc = AgentAutoRagRpc::new(fx.table_router_with_config(
-        crate::table_runtime::TableRuntimeConfig {
-            ..Default::default()
-        },
-    ));
-    let engine = rpc.authority_engine()?;
-    let rt = engine.auto_rag();
-    rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
-    engine
-        .engine()
-        .store()
-        .transaction(|tx| tx.put(&key, &raw))?;
-    let call = |change| {
-        rpc.handle(AutoRagRpcReq::Mutate {
-            policy_id: id.clone(),
-            change,
-        })
-    };
-    let AutoRagRpcResp::Preflight(mut rows) = call(PolicyMutation::Preflight)? else {
-        panic!("expected preflight")
-    };
-    call(PolicyMutation::Rebind(Box::new(RecoveryWrite {
-        review: rows.pop().unwrap(),
-        source: rt.live_owner("kb")?,
-        credentials: credentials.clone(),
-        binding: None,
-        target_table: "fresh_index".into(),
-    })))?;
-    let worker = rt.zero_egress_worker();
-    let bound = worker.get_policy(&id)?.unwrap();
-    assert!(bound.enabled);
-    assert_eq!(
-        rt.provider("team-a", bound.provider_id.as_deref().unwrap())?
-            .credentials(),
-        credentials.as_ref()
-    );
-    let mut toggle: contracts::auto_rag::PutBucketAutoIndexReq =
-        serde_json::from_str(r#"{"bucket":"kb","enabled":false}"#).unwrap();
-    assert!(!rt.put_bucket_auto_index(&toggle)?.enabled);
-    let disabled = worker.get_policy(&id)?.unwrap();
-    assert_eq!(disabled.provider_id, bound.provider_id);
-    toggle.enabled = true;
-    assert!(matches!(
-        rt.put_bucket_auto_index(&toggle),
-        Err(Error::Unauthorized)
-    ));
-    toggle.enabled = false;
-    toggle.provider_id = Some("other".into());
-    assert!(matches!(
-        rt.put_bucket_auto_index(&toggle),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(worker.get_policy(&id)?, Some(disabled));
-    Ok(())
-}
-
-#[test]
-fn legacy_replacement_uses_only_resolved_credential_after_activation() -> Result<()> {
-    use contracts::auto_rag::{
-        AUTO_RAG_POLICY_PREFIX, PolicyBinding, PolicyOwner, SecretRef,
-        rpc::{PolicyMutation, RecoveryWrite},
-    };
-    let fixture = TestFixture::open(4)?;
-    let rpc = AgentAutoRagRpc::new(fixture.table_router());
-    let engine = rpc.authority_engine()?;
-    let rt = engine.auto_rag();
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-    rt.attach_tokio_handle(runtime.handle().clone());
-    let srv = MockEmbedServer::start(vec![0.5; 4], false);
-    let old = mk_policy("legacy", "docs/", "old_index", None);
-    let raw = legacy_inline_frame(&old)?;
-    let mut body = model::binary::verify_blake3_frame(
-        &raw,
-        contracts::auto_rag::codec::AUTO_RAG_POLICY_MAGIC,
-        2,
-    )?
-    .to_vec();
-    let url = srv.url();
-    let old_url = b"https://example.com/embed";
-    let pos = body
-        .windows(old_url.len())
-        .position(|w| w == old_url)
-        .unwrap();
-    body.splice(
-        pos - 2..pos + old_url.len(),
-        (url.len() as u16)
-            .to_be_bytes()
-            .into_iter()
-            .chain(url.bytes()),
-    );
-    let raw =
-        model::binary::seal_blake3_frame(contracts::auto_rag::codec::AUTO_RAG_POLICY_MAGIC, &body);
-    let key = [AUTO_RAG_POLICY_PREFIX, b"legacy"].concat();
-    engine
-        .engine()
-        .store()
-        .transaction(|tx| tx.put(&key, &raw))?;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let fetched = calls.clone();
-    rt.secrets
-        .store(Some(crate::table_runtime::EmbeddingSecrets::fixture(
-            move |req| {
-                assert_eq!(req.account_id, "team-a");
-                assert_eq!(req.role_arn, "arn:gamja:iam::team-a:role/embed");
-                fetched.fetch_add(1, Ordering::Relaxed);
-                Ok(transport::id_vault_rpc::ResolvedServiceSecret {
-                    value: zeroize::Zeroizing::new(br#"{"api_key":"replacement"}"#.to_vec()),
-                })
-            },
-        )));
-    assert!(rpc.enabled_policy_filters()?.is_empty());
-    assert!(rpc.handle(AutoRagRpcReq::ListPolicies).is_err());
-    let call = |change| {
-        rpc.handle(AutoRagRpcReq::Mutate {
-            policy_id: "legacy".into(),
-            change,
-        })
-    };
-    let scan = || match call(PolicyMutation::Preflight)? {
-        AutoRagRpcResp::Preflight(rows) => Ok(rows),
-        _ => Err(Error::Unauthorized),
-    };
-    let staged = PolicyBinding::new(PolicyOwner::Staged("alice".into()))?;
-    let replace = || {
-        call(PolicyMutation::Rebind(Box::new(RecoveryWrite {
-            review: scan()?.pop().unwrap(),
-            source: contracts::auto_rag::SourceOwner {
-                account_id: "team-a".into(),
-                dataset: 3,
-                revision: 1,
-                owner_generation: 7,
-            },
-            credentials: Some(SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            target_table: "recovered_index".into(),
-            binding: Some(staged.clone()),
-        })))
-    };
-    assert!(replace().is_err());
-    assert_eq!(
-        &engine.engine().store().snapshot()?.get(&key)?.unwrap()[..],
-        raw
-    );
-    rt.attach_object_reader(Arc::new(CountingObjectReader::new(
-        b"verified replacement document",
-    )));
-    replace()?;
-    assert!(scan()?.is_empty());
-    assert!(rpc.enabled_policy_filters()?.is_empty());
-    assert_eq!(calls.load(Ordering::Relaxed), 0);
-    assert!(srv.recorded().is_empty());
-    call(PolicyMutation::Activate {
-        expected: staged.clone(),
-    })?;
-    assert_eq!(
-        rt.get_policy("legacy")?.unwrap().binding,
-        Some(staged.activate()?)
-    );
-    assert!(rpc.enabled_policy_filters()?.contains_key("kb"));
-    rt.process_outbox_event(mk_event(
-        "after-recovery",
-        "io.gamja.storage.object.put",
-        1_700_000_001_000,
-        "docs/current.md",
-    ))?;
-    assert_eq!(calls.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        srv.recorded()[0].auth_header.as_deref(),
-        Some("Bearer replacement")
-    );
-    assert_eq!(rt.stats("legacy")?.indexed_objects, 1);
-    Ok(())
-}
-
-#[test]
 fn registry_is_account_scoped_and_blocks_delete_until_detached() -> Result<()> {
     use contracts::embedding::{EmbeddingProviderSpec as Spec, ProviderRequest::*};
     let fx = TestFixture::open(4)?;
@@ -2163,57 +1835,79 @@ fn registry_is_account_scoped_and_blocks_delete_until_detached() -> Result<()> {
 }
 
 #[test]
-fn bound_inline_migration_is_idempotent_and_preserves_secret_scope() -> Result<()> {
-    use contracts::auto_rag::{
-        AUTO_RAG_POLICY_PREFIX,
-        codec::{AUTO_RAG_POLICY_MAGIC, decode_policy, inline_fixture},
-    };
+fn incompatible_catalog_blocks_publication_before_any_write() -> Result<()> {
+    use contracts::auto_rag::{AUTO_RAG_POLICY_PREFIX, codec::AUTO_RAG_POLICY_MAGIC};
     let fx = TestFixture::open(4)?;
     let router = fx.table_router();
     let authority = router.metadata_authority_engine()?;
+    authority
+        .auto_rag()
+        .attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
+    let store = authority.engine().store();
+    let key = [AUTO_RAG_POLICY_PREFIX, b"old"].concat();
+    let rpc = AgentAutoRagRpc::new(router);
+    let logs = model::log::LogCapture::new(model::log::LogLevel::Debug);
+    for version in 1..=4u16 {
+        let payload = [&version.to_be_bytes()[..], b"plaintext-canary"].concat();
+        let raw = model::binary::seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &payload);
+        store.transaction(|tx| tx.put(&key, &raw))?;
+        let before = store.generation()?;
+        let policy = mk_policy("new", "", "new_target", None);
+        for req in [
+            AutoRagRpcReq::ListPolicies,
+            AutoRagRpcReq::UpsertPolicy(policy.clone()),
+            AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                table_id: TableId(2000),
+                policy,
+            },
+        ] {
+            let error = rpc.handle(req).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unsupported version {version}"))
+            );
+            assert!(!format!("{error:?}").contains("plaintext-canary"));
+        }
+        assert_eq!(store.generation()?, before);
+        assert_eq!(
+            store.snapshot()?.get(&key)?.as_deref(),
+            Some(raw.as_slice())
+        );
+        assert!(authority.auto_rag().get_policy("new")?.is_none());
+        assert_eq!(rpc.matcher_refresh_count(), 0);
+        assert!(!logs.snapshot().contains("plaintext-canary"));
+    }
+    Ok(())
+}
+
+#[test]
+fn console_policy_rejects_stale_source_before_publication() -> Result<()> {
+    use contracts::auto_rag::rpc::PolicyMutation;
+    let fx = TestFixture::open(4)?;
+    let rpc = AgentAutoRagRpc::new(fx.table_router());
+    let authority = rpc.authority_engine()?;
     let rt = authority.auto_rag();
     rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
-    let mut old = mk_policy("existing", "docs/", "existing_docs", None);
-    old.source_owner = Some(rt.live_owner("kb")?);
-    let mut body = inline_fixture(&old, 4)?;
-    let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
-    let secret = "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed";
-    let role = "arn:gamja:iam::team-a:role/embed";
-    let mut field = vec![1];
-    for s in [secret, role] {
-        field.extend_from_slice(&(s.len() as u16).to_be_bytes());
-        field.extend_from_slice(s.as_bytes());
+    let current = rt.live_owner("kb")?;
+    let mut stale = current.clone();
+    stale.owner_generation += 1;
+    let mut foreign = current;
+    foreign.account_id = "team-b".into();
+    for source in [stale, foreign] {
+        let mut policy = mk_policy("guarded", "", "guarded_docs", None);
+        policy.source_owner = Some(source);
+        let result = rpc.handle(AutoRagRpcReq::Mutate {
+            policy_id: policy.policy_id.clone(),
+            change: PolicyMutation::Upsert {
+                policy: Box::new(policy),
+                provider_etag: None,
+                principal: "alice".into(),
+                expected: None,
+            },
+        });
+        assert!(matches!(result, Err(Error::Unauthorized)), "{result:?}");
+        assert!(rt.get_policy("guarded")?.is_none());
     }
-    body.splice(pos..=pos, field);
-    let raw = model::binary::seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
-    assert!(decode_policy(&raw).is_err());
-    let key = [AUTO_RAG_POLICY_PREFIX, b"existing"].concat();
-    let store = authority.engine().store();
-    store.transaction(|tx| tx.put(&key, &raw))?;
-    let rpc = AgentAutoRagRpc::new(router);
-    rpc.authority_engine()?;
-    let migrated = store.snapshot()?.get(&key)?.unwrap();
-    let policy = decode_policy(&migrated)?;
-    assert_eq!(policy.provider_id.as_deref(), Some("policy-existing"));
-    assert_eq!(policy.provider_dims, Some(4));
-    assert!(
-        !migrated
-            .windows(secret.len())
-            .any(|w| w == secret.as_bytes())
-    );
-    let spec = rt.provider("team-a", "policy-existing")?;
-    assert_eq!(spec.credentials().unwrap().role_arn, role);
-    assert!(rt.providers_for("team-b")?.is_empty());
-    let convert = || {
-        rt.zero_egress_worker()
-            .migrate_providers(|account, spec| rt.install_provider(account, spec).map(drop))
-    };
-    convert()?;
-    assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], &migrated[..]);
-    // Simulate interruption after conditional provider creation, before policy CAS.
-    store.transaction(|tx| tx.put(&key, &raw))?;
-    convert()?;
-    assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], &migrated[..]);
-    assert_eq!(rt.providers_for("team-a")?, [spec]);
     Ok(())
 }

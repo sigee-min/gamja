@@ -23,10 +23,7 @@ pub use job::{
     AUTO_RAG_DOC_MAGIC, AUTO_RAG_JOB_MAGIC, decode_bucket_creation_intent, decode_bucket_job,
     decode_doc_meta, encode_bucket_creation_intent, encode_bucket_job, encode_doc_meta,
 };
-pub use policy::{
-    AUTO_RAG_POLICY_MAGIC, RecoveryReason, RecoveryRecord, decode_policy, encode_policy,
-    inspect_policy_credentials, provider_migration, rebind_policy,
-};
+pub use policy::{AUTO_RAG_POLICY_MAGIC, decode_policy, encode_policy};
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
 
 use model::{
@@ -99,51 +96,6 @@ fn read_opt_str_u32(
     }
 }
 
-/// Build a retired frame for migration tests only. The common prefix ends
-/// immediately after the sparse flag, before the four-byte dimensions field.
-#[cfg(any(test, feature = "test-support"))]
-pub fn inline_fixture(policy: &crate::auto_rag::AutoRagPolicy, version: u16) -> Result<Vec<u8>> {
-    let mut copy = policy.clone();
-    copy.provider_id = None;
-    let raw = encode_policy(&copy)?;
-    let mut body = model::binary::verify_blake3_frame(&raw, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-    let offset = 2
-        + [
-            &copy.policy_id,
-            &copy.source_bucket,
-            &copy.prefix_filter,
-            &copy.target_table,
-        ]
-        .iter()
-        .map(|s| 2 + s.len())
-        .sum::<usize>()
-        + 2
-        + [&copy.vector_index_name, &copy.sparse_index_name]
-            .iter()
-            .filter_map(|s| s.as_ref())
-            .map(|s| 2 + s.len())
-            .sum::<usize>()
-        + 9;
-    let owner = offset + 4 + 25 + 9;
-    if version < 4 {
-        body.drain(owner..owner + 2);
-    } else {
-        body.remove(owner);
-    }
-    if version == 1 {
-        body.truncate(owner - 9);
-    }
-    let mut config = vec![1];
-    for s in ["https://example.com/embed", "bge-m3"] {
-        config.extend_from_slice(&(s.len() as u16).to_be_bytes());
-        config.extend_from_slice(s.as_bytes());
-    }
-    config.extend_from_slice(&[0, 0, 0, 0, 4, 0]);
-    body.splice(offset..offset + 4, config);
-    body[..2].copy_from_slice(&version.to_be_bytes());
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,53 +121,6 @@ mod tests {
         }
         .into_policy(1_700_000_000_000)
         .unwrap()
-    }
-
-    #[test]
-    fn preflight_blocks_legacy_credentials_without_mutating_or_exposing_them() -> Result<()> {
-        use crate::auto_rag::{PolicyBinding, PolicyOwner};
-        use model::binary::seal_blake3_frame;
-        const MARKER: &str = "old-key-never-copy";
-        for version in [1u16, 2, 3] {
-            let mut policy = sample_policy(Some("offline"));
-            if version == 3 {
-                policy.binding = Some(PolicyBinding::new(PolicyOwner::Operator)?);
-            }
-            let mut body = inline_fixture(&policy, version)?;
-            let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
-            assert_eq!(body[pos], 0);
-            let mut field = vec![1];
-            field.extend_from_slice(&(MARKER.len() as u16).to_be_bytes());
-            field.extend_from_slice(MARKER.as_bytes());
-            body.splice(pos..=pos, field);
-            let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
-            let before = model::ChunkId::from_bytes(&raw);
-            for _ in 0..2 {
-                let blocked = inspect_policy_credentials(&raw)?.ok_or(Error::NotFound)?;
-                assert_eq!(blocked.policy_id, policy.policy_id);
-                assert_eq!(blocked.source_bucket, policy.source_bucket);
-                assert_eq!(
-                    blocked.binding.as_ref().map(|b| b.revision),
-                    (version == 3).then_some(1)
-                );
-                assert_eq!(blocked.reason, RecoveryReason::CredentialMigrationRequired);
-                assert!(!format!("{blocked:?}").contains(MARKER));
-                assert!(decode_policy(&raw).is_err());
-                assert_eq!(before, model::ChunkId::from_bytes(&raw));
-            }
-            assert!(inspect_policy_credentials(&raw[..raw.len() - 1]).is_err());
-            assert!(provider_migration(&raw, None).is_err());
-            let (_, spec) = provider_migration(
-                &raw,
-                Some(crate::auto_rag::SecretRef {
-                    secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
-                    role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                }),
-            )?
-            .unwrap();
-            assert_eq!(spec.unwrap().provider_id, "policy-docs-hybrid");
-        }
-        Ok(())
     }
 
     fn assert_versioned_sealed_contract<T: PartialEq + std::fmt::Debug>(

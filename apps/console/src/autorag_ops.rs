@@ -19,9 +19,6 @@ use serde::Serialize;
 use std::sync::Arc;
 use transport::{AutoRagClient, unexpected_rpc_reply};
 
-#[cfg(feature = "user")]
-mod migration;
-
 const MAX_AUTORAG_POLICIES: usize = 1024;
 const DEFAULT_REPLAY_LIMIT: usize = 64;
 
@@ -300,28 +297,6 @@ pub struct AutoRagCatalogService {
 }
 
 impl AutoRagCatalogService {
-    #[cfg(feature = "admin")]
-    pub(crate) fn preflight(&self) -> Result<Vec<contracts::auto_rag::rpc::RecoveryReview>> {
-        match self
-            .backend
-            .mutate("preflight", PolicyMutation::Preflight)?
-        {
-            AutoRagRpcResp::Preflight(reviews) => Ok(reviews),
-            _ => Err(unexpected_rpc_reply("Auto-RAG preflight")),
-        }
-    }
-    #[cfg(feature = "admin")]
-    pub(crate) fn rebind(&self, write: contracts::auto_rag::rpc::RecoveryWrite) -> Result<()> {
-        let id = write.review.record.policy_id.clone();
-        match self
-            .backend
-            .mutate(&id, PolicyMutation::Rebind(Box::new(write)))?
-        {
-            AutoRagRpcResp::Unit => Ok(()),
-            _ => Err(unexpected_rpc_reply("Auto-RAG rebind")),
-        }
-    }
-
     pub fn new(client: Option<AutoRagClient>) -> Self {
         let backend: Arc<dyn AutoRagBackend> = match client {
             Some(c) => Arc::new(RpcAutoRagBackend::new(c)),

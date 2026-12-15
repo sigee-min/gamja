@@ -572,8 +572,8 @@ mod tests {
         }
     }
 
-    fn install_dlq_policy(worker: &AutoRagWorker) -> Result<()> {
-        let policy = CreateAutoRagPolicyReq {
+    fn keyless_policy() -> Result<AutoRagPolicy> {
+        CreateAutoRagPolicyReq {
             policy_id: "policy".into(),
             source_bucket: "bucket".into(),
             prefix_filter: String::new(),
@@ -587,98 +587,84 @@ mod tests {
             max_object_bytes: 4 * 1024 * 1024,
             enabled: true,
         }
-        .into_policy(1)?;
-        worker.upsert_policy(&policy)
+        .into_policy(1)
+    }
+
+    fn install_dlq_policy(worker: &AutoRagWorker) -> Result<()> {
+        worker.upsert_policy(&keyless_policy()?)
     }
 
     #[test]
-    fn credential_preflight_preserves_legacy_bytes_until_exact_replacement() -> Result<()> {
+    fn current_policy_crud_and_retired_frames_fail_closed_after_restart() -> Result<()> {
         use contracts::auto_rag::{
-            PolicyBinding, PolicyOwner, SecretRef, SourceOwner, codec::AUTO_RAG_POLICY_MAGIC,
+            PolicyBinding, PolicyOwner, SourceOwner, codec::AUTO_RAG_POLICY_MAGIC,
         };
-        use model::binary::seal_blake3_frame;
-        for version in 1..=3u16 {
-            let (_dir, store, _, engine) = fixture("credential-preflight.img")?;
-            let worker = AutoRagWorker::zero_egress(engine.clone());
-            install_dlq_policy(&worker)?;
-            let mut policy = worker.get_policy("policy")?.unwrap();
-            let binding = PolicyBinding::new(PolicyOwner::User("operator".into()))?;
-            if version == 3 {
-                policy.binding = Some(binding.clone());
-            }
-            let mut body = contracts::auto_rag::codec::inline_fixture(&policy, version)?;
-            let offset = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
-            body.splice(offset..=offset, [1, 0, 1, b'a']);
-            let key = policy_key("policy");
-            let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
-            engine.commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, raw.clone()))?;
-            let (record, stale, _) = worker.credential_preflight()?.pop().unwrap();
-            for _ in 0..2 {
-                assert_eq!(worker.credential_preflight()?.len(), 1);
-                assert!(worker.get_policy("policy").is_err());
-                assert!(worker.subscribed_policies()?.is_empty());
-                assert!(worker.list_policies().is_err());
-                assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], raw);
-            }
-            drop(worker);
-            drop(engine);
-            let (_slab, engine) = open_engine(&store)?;
-            let worker = AutoRagWorker::zero_egress(engine.clone());
-            assert_eq!(worker.credential_preflight()?.len(), 1);
-            assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], raw);
-            body[offset + 3] = b'b';
-            let changed = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
-            engine.commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, changed.clone()))?;
-            let reference = SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            };
-            let source = SourceOwner {
-                account_id: "team-a".into(),
-                dataset: 3,
-                revision: 1,
-                owner_generation: 7,
-            };
-            let next = if version == 3 {
-                binding.next_revision()?
+        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+
+        let name = "policy-cutover.img";
+        let (dir, store, slab, engine) = fixture(name)?;
+        let worker = AutoRagWorker::zero_egress(engine);
+        let mut policy = keyless_policy()?;
+        policy.source_owner = Some(SourceOwner {
+            account_id: "team-a".into(),
+            dataset: 7,
+            revision: 2,
+            owner_generation: 1,
+        });
+        let binding = PolicyBinding::new(PolicyOwner::User("alice".into()))?;
+        policy.binding = Some(binding.clone());
+        worker.replace_policy(&policy, None)?;
+        let mut next = policy.clone();
+        next.binding = Some(binding.next_revision()?);
+        next.chunk_tokens += 1;
+        worker.replace_policy(&next, Some(&policy))?;
+        assert!(worker.delete_observed("policy", Some(&policy)).is_err());
+        drop((worker, slab, store));
+        let store = open_store(&dir.path().join(name));
+        let (_slab, engine) = open_engine(&store)?;
+        let worker = AutoRagWorker::zero_egress(engine);
+        assert_eq!(worker.get_policy("policy")?.as_ref(), Some(&next));
+        assert_eq!(worker.subscribed_policies()?, [next.clone()]);
+        worker.delete_observed("policy", Some(&next))?;
+        assert!(worker.list_policies()?.is_empty());
+        assert!(store.snapshot()?.get(&stats_key("policy"))?.is_none());
+
+        let key = policy_key("policy");
+        let encoded = encode_policy_inline(&next)?;
+        let body = verify_blake3_frame(&encoded, AUTO_RAG_POLICY_MAGIC, 2)?;
+        assert_eq!(&body[..2], &5u16.to_be_bytes());
+        let logs = model::log::LogCapture::new(model::log::LogLevel::Debug);
+        for version in 1..=5u16 {
+            let mut payload = body.to_vec();
+            let expected = if version == 5 {
+                // The retired flag precedes the optional owner tag and its u16 length.
+                let owner = payload.windows(5).position(|w| w == b"alice").unwrap();
+                assert_eq!(payload[owner - 4], 0);
+                payload[owner - 4] = 1;
+                "unsupported staged Auto-RAG owner".to_string()
             } else {
-                PolicyBinding::new(PolicyOwner::Staged("operator".into()))?
+                payload[..2].copy_from_slice(&version.to_be_bytes());
+                payload.extend_from_slice(b"plaintext-canary");
+                format!("unsupported version {version}")
             };
-            use contracts::auto_rag::rpc::{RecoveryReview, RecoveryWrite};
-            let review = RecoveryReview {
-                record,
-                ticket: contracts::Ulid::try_new().map_err(Error::backend)?,
-            };
-            let replace = |digest, owner| {
-                let write = RecoveryWrite {
-                    review: review.clone(),
-                    source: owner,
-                    credentials: Some(reference.clone()),
-                    binding: Some(next.clone()),
-                    target_table: "new_embedding".into(),
-                };
-                let (plan, _) = worker.plan_rebind("policy", digest, &write)?;
-                worker.commit_rebind(digest, &plan, Some(reference.clone()), None, None)
-            };
-            assert!(replace(stale, source.clone()).is_err());
-            let fresh = worker.credential_preflight()?.pop().unwrap().1;
-            assert!(
-                replace(
-                    fresh,
-                    SourceOwner {
-                        account_id: "team-b".into(),
-                        ..source.clone()
-                    }
-                )
-                .is_err()
-            );
-            assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], changed);
-            replace(fresh, source.clone())?;
-            assert!(worker.credential_preflight()?.is_empty());
-            assert!(replace(fresh, source).is_err());
+            let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &payload);
+            store.transaction(|tx| tx.put(&key, &raw))?;
+            let generation = store.generation()?;
+            for error in [
+                worker.get_policy("policy").unwrap_err(),
+                worker.list_policies().unwrap_err(),
+                worker.subscribed_policies().unwrap_err(),
+                worker.replace_policy(&policy, None).unwrap_err(),
+                worker.delete_policy("policy").unwrap_err(),
+            ] {
+                assert!(error.to_string().contains(&expected), "{error}");
+                assert!(!format!("{error:?}").contains("plaintext-canary"));
+            }
+            assert!(!logs.snapshot().contains("plaintext-canary"));
+            assert_eq!(store.generation()?, generation);
             assert_eq!(
-                worker.get_policy("policy")?.unwrap().provider_id.as_deref(),
-                Some("policy-policy")
+                store.snapshot()?.get(&key)?.as_deref(),
+                Some(raw.as_slice())
             );
         }
         Ok(())

@@ -2189,102 +2189,15 @@ async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> R
 }
 
 #[tokio::test]
-async fn autorag_admin_recovery_blocks_user_until_checked_replacement() -> Result<()> {
-    use contracts::auto_rag::{CreateAutoRagPolicyReq, PolicyBinding, PolicyOwner, codec::*};
-    use model::binary::seal_blake3_frame;
-    let pw = "console-recovery-123";
-    let mut h = DirectHarness::start(pw, None, None, None, None).await?;
-    let cfg = (*h.node.user_config).clone();
-    h.node.user.shutdown().await?;
-    let mut old = serde_json::from_value::<CreateAutoRagPolicyReq>(serde_json::json!({
-        "policy_id":"legacy","source_bucket":"photos","target_table":"old_index",
-        "provider_id":"offline"
-    }))
-    .unwrap()
-    .into_policy(1)?;
-    let binding = PolicyBinding::new(PolicyOwner::User("alice".into()))?;
-    old.binding = Some(binding.clone());
-    let mut raw = inline_fixture(&old, 3)?;
-    let pos = raw.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
-    raw.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
-    let original = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &raw);
-    *h.autorag.legacy.lock().unwrap() =
-        Some((contracts::Ulid::try_new().unwrap(), original.clone()));
-    assert!(
-        gamja_console::ConsoleUserNode::start(cfg.clone())
-            .await
-            .is_err()
-    );
+async fn retired_autorag_admin_routes_are_unreachable() -> Result<()> {
+    let pw = "console-routes-123";
+    let h = DirectHarness::start(pw, None, None, None, None).await?;
     let admin = Session::login_local(&h.origin, pw).await;
-    let preflight = "/console/api/admin/autorag/preflight";
-    let rebind = "/console/api/admin/autorag/rebind";
-    let report = admin.post_j(preflight, "{}").await;
-    assert_eq!(report[0]["record"]["reason"], "CredentialMigrationRequired");
-    assert!(!report.to_string().contains("account_id"));
-    let role = "arn:gamja:iam::team-a:role/embed";
-    let body = serde_json::json!({"review":report[0],"target_table":"recovered_index","credentials":{
-        "secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh","role_arn":role
-    }});
-    assert_ne!(admin.post(rebind, &body.to_string()).await.status, 200);
-    let store = h.node.admin.authority().unwrap().authz_store();
-    store.record_bucket_owner("photos", "team-a", "10:1")?;
-    let mut forged = body.clone();
-    forged["approved"] = true.into();
-    assert_eq!(admin.post(rebind, &forged.to_string()).await.status, 400);
-    assert_ne!(
-        admin
-            .post_raw(rebind, Some(&h.origin), None, &body.to_string())
-            .await,
-        200
-    );
-    let set_pass = |condition: bool| -> Result<()> {
-        let old = store.get_role("root", "Administrator")?.unwrap();
-        let mut pass =
-            serde_json::json!({"Effect":"Allow","Action":"iam:PassRole","Resource":role});
-        if condition {
-            pass["Condition"] =
-                serde_json::json!({"StringEquals":{"iam:PassedToService":"bedrock.amazonaws.com"}});
-        }
-        let policy = serde_json::json!({"Version":"2012-10-17","Statement":[
-            {"Effect":"Allow","Action":["system:*","storage:*","s3:*","tables-console:*","iam:SimulatePrincipalPolicy"],"Resource":"*"},pass
-        ]});
-        store.upsert_role(
-            &auth::authz::ActorAuthority::root(),
-            auth::authz::UpsertRoleInput {
-                namespace: old.namespace,
-                name: old.name,
-                description: old.description,
-                trust_policy_json: old.trust_policy_json,
-                attached_policies: vec![],
-                inline_policy_json: Some(policy.to_string()),
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: true,
-                enabled: true,
-            },
-        )?;
-        Ok(())
-    };
-    set_pass(true)?;
-    assert!(matches!(
-        admin.post(rebind, &body.to_string()).await.status.as_u16(),
-        401 | 403
-    ));
-    assert_eq!(
-        h.autorag.legacy.lock().unwrap().as_ref().unwrap().1,
-        original
-    );
-    set_pass(false)?;
-    let response = admin.post(rebind, &body.to_string()).await;
-    assert_eq!(response.status, 200, "{:?}", response.text());
-    assert_eq!(admin.post_j(preflight, "{}").await, serde_json::json!([]));
-    let status = admin.get_j("/console/api/admin/autorag/legacy").await;
-    assert_eq!(
-        status["policy"]["binding"],
-        serde_json::to_value(binding.next_revision()?).unwrap()
-    );
-    assert_eq!(status["policy"]["source_owner"]["account_id"], "team-a");
-    assert!(!status.to_string().contains(role));
-    h.node.user = gamja_console::ConsoleUserNode::start(cfg).await?;
+    for path in [
+        "/console/api/admin/autorag/preflight",
+        "/console/api/admin/autorag/rebind",
+    ] {
+        assert_eq!(admin.post(path, "{}").await.status.as_u16(), 404);
+    }
     h.shutdown().await
 }

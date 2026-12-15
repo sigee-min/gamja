@@ -116,7 +116,6 @@ pub struct AutoRagRuntime {
     catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
     pub(super) enrolled: bool,
     pub(super) providers: ArcSwap<contracts::table::PlatformTableClient>,
-    pub(super) migrated: std::sync::OnceLock<()>,
     #[cfg(test)]
     pub(super) calls: ArcSwapOption<AtomicUsize>,
     pub(crate) secrets: ArcSwapOption<crate::table_runtime::EmbeddingSecrets>,
@@ -151,7 +150,6 @@ impl AutoRagRuntime {
             table_target: ArcSwapOption::empty(),
             catalog_port: ArcSwapOption::empty(),
             enrolled: false,
-            migrated: Default::default(),
             #[cfg(test)]
             calls: ArcSwapOption::empty(),
             secrets: ArcSwapOption::empty(),
@@ -371,7 +369,6 @@ impl AutoRagRuntime {
         caller: Option<(String, Option<PolicyBinding>, Option<String>)>,
     ) -> Result<PolicyBinding> {
         let mut epoch_guard = self.policy_gate.write();
-        self.require_migrated()?;
         let prev = self.get_policy(&policy.policy_id)?;
         if matches!(precondition, UpsertPrecondition::MustExist) && prev.is_none() {
             return Err(Error::Conflict(
@@ -451,7 +448,6 @@ impl AutoRagRuntime {
         expected: Option<&PolicyBinding>,
     ) -> Result<()> {
         let mut epoch_guard = self.policy_gate.write();
-        self.require_migrated()?;
         let current = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
         self.check_binding(&current)?;
         if let Some(binding) = expected {
@@ -501,7 +497,6 @@ impl AutoRagRuntime {
                         "replay_dlq limit must be >= 1".into(),
                     ));
                 }
-                self.require_migrated()?;
                 let _guard = self.process_lock.lock();
                 io::with_class(io::Class::Background, || {
                     self.replay_all_dlq_policies(limit)
@@ -527,7 +522,6 @@ impl AutoRagRuntime {
         limit: usize,
         expected: Option<&PolicyBinding>,
     ) -> Result<ReplayDlqReport> {
-        self.require_migrated()?;
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
