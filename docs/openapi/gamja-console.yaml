@@ -501,23 +501,67 @@ components:
                 revision: {type: integer, minimum: 1}
     AutoRagUpsertReq:
       type: object
-      required: [policy_id, bucket, target_table]
+      required: [policy_id, source_bucket, target_table]
       properties:
-        policy_id:
-          type: string
-        bucket:
-          type: string
-        prefix:
-          type: string
-        target_table:
-          type: string
-        enabled:
-          type: boolean
-        chunk_max_chars:
-          type: integer
-        embed_endpoint:
+        policy_id: {type: string}
+        source_bucket: {type: string}
+        prefix_filter: {type: string}
+        target_table: {type: string}
+        vector_index_name: {type: [string, 'null']}
+        sparse_index_name: {type: [string, 'null']}
+        chunk_tokens: {type: integer}
+        chunk_overlap: {type: integer}
+        sparse_bm25: {type: boolean}
+        provider_id: {type: [string, 'null']}
+        max_object_bytes: {type: integer}
+        enabled: {type: boolean}
+    EmbeddingProviderRef:
+      type: object
+      additionalProperties: false
+      required: [provider_id]
+      properties:
+        provider_id: {type: string}
+    EmbeddingProvider:
+      type: object
+      additionalProperties: false
+      required: [provider_id, kind, dims, max_input_tokens]
+      properties:
+        provider_id: {type: string}
+        dims: {type: integer, minimum: 1}
+        max_input_tokens: {type: integer, minimum: 1}
+        created_at_ms: {type: integer, readOnly: true}
+        row_etag: {type: string, readOnly: true}
+        kind:
           type: object
-          additionalProperties: true
+          additionalProperties: false
+          minProperties: 1
+          maxProperties: 1
+          properties:
+            Deterministic:
+              type: object
+              additionalProperties: false
+              required: [version, seed]
+              properties:
+                version: {type: string, enum: [V1]}
+                seed: {type: integer, minimum: 0, maximum: 18446744073709551615}
+            OpenAiCompatible:
+              type: object
+              additionalProperties: false
+              required: [endpoint_url, model, credentials]
+              properties:
+                endpoint_url: {type: string, format: uri}
+                model: {type: string}
+                credentials:
+                  description: Required on creation. Previously keyless providers may return null.
+                  type: [object, 'null']
+                  required: [secret_arn, role_arn]
+                  properties:
+                    secret_arn: {type: string}
+                    role_arn: {type: string, writeOnly: true}
+    EmbeddingProviders:
+      type: array
+      items:
+        $ref: '#/components/schemas/EmbeddingProvider'
     HookUpsertRequest:
       type: object
       required: [id, url, events]
@@ -3085,6 +3129,102 @@ paths:
       responses:
         '200':
           description: Saved policy
+  /console/api/user/autorag/provider/create:
+    post:
+      tags: [User Space]
+      summary: Register an immutable embedding provider for the caller’s account
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [CreateEmbeddingProvider]
+              properties:
+                CreateEmbeddingProvider:
+                  $ref: '#/components/schemas/EmbeddingProvider'
+      responses:
+        '200':
+          description: The registered provider in a one-element array
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingProviders'
+  /console/api/user/autorag/provider/get:
+    post:
+      tags: [User Space]
+      summary: Get an embedding provider by ID
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [GetEmbeddingProvider]
+              properties:
+                GetEmbeddingProvider:
+                  $ref: '#/components/schemas/EmbeddingProviderRef'
+      responses:
+        '200':
+          description: The requested provider in a one-element array
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingProviders'
+  /console/api/user/autorag/provider/list:
+    post:
+      tags: [User Space]
+      summary: List embedding providers in the caller’s account
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: string
+              enum: [ListEmbeddingProviders]
+      responses:
+        '200':
+          description: Registered providers
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingProviders'
+  /console/api/user/autorag/provider/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an unused embedding provider
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [DeleteEmbeddingProvider]
+              properties:
+                DeleteEmbeddingProvider:
+                  $ref: '#/components/schemas/EmbeddingProviderRef'
+      responses:
+        '200':
+          description: Empty array after deletion
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EmbeddingProviders'
   /console/api/user/autorag/create:
     post:
       tags: [User Space]

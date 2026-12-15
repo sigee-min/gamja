@@ -445,6 +445,7 @@
         "registry",
         "webdav",
         "autorag",
+        "rag",
         "shield",
         "autopilot",
         "sqs",
