@@ -146,10 +146,21 @@ mod tests {
     };
     use std::sync::Arc;
 
-    #[test]
-    fn both_formats_encode_ten_maximum_size_messages() {
+    mod scale {
+        use super::*;
+        #[test]
+        fn both_formats_encode_ten_messages() {
+            encode_ten(4096);
+        }
+        #[test]
+        #[ignore = "heavy: ten maximum-size messages"]
+        fn both_formats_encode_ten_maximum_size_messages() {
+            encode_ten(EXTENDED_MAX_MESSAGE_SIZE);
+        }
+    }
+    fn encode_ten(size: usize) {
         let suffix = "é<>&\"'";
-        let plain_len = EXTENDED_MAX_MESSAGE_SIZE - suffix.len();
+        let plain_len = size - suffix.len();
         for (fmt, delimiter, encoded_suffix) in [
             (SqsWireFormat::Json10, "\"Body\":\"", "é<>&\\\"'\""),
             (
@@ -161,7 +172,7 @@ mod tests {
             let response = SqsRpcResponse::ReceiveMessage(ReceiveMessageResp {
                 messages: (0..10)
                     .map(|id| {
-                        let mut body = vec![b'x'; EXTENDED_MAX_MESSAGE_SIZE];
+                        let mut body = vec![b'x'; size];
                         body[plain_len..].copy_from_slice(suffix.as_bytes());
                         SqsMessage {
                             body: String::from_utf8(body).unwrap(),
@@ -171,7 +182,7 @@ mod tests {
                     })
                     .collect(),
             });
-            let source_bytes = 10 * EXTENDED_MAX_MESSAGE_SIZE;
+            let source_bytes = 10 * size;
             let budget = Arc::new(BodyByteBudget::new(2 * source_bytes + 4096));
             let lease = budget.try_reserve(source_bytes).unwrap();
             let bytes = encode_response(

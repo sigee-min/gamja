@@ -981,8 +981,19 @@ mod real_storage {
         engine.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn filtered_redrive_resumes_beyond_10000_unrelated_real_messages() {
+    mod scale {
+        #[tokio::test]
+        async fn filtered_redrive_resumes_after_capped_scan() {
+            super::filtered_redrive(2_415, Some(2)).await;
+        }
+        #[tokio::test]
+        #[ignore = "heavy: full filtered scan budget"]
+        async fn filtered_redrive_resumes_beyond_10000_unrelated_real_messages() {
+            super::filtered_redrive(10_415, None).await;
+        }
+    }
+    #[cfg(test)]
+    async fn filtered_redrive(noise: usize, limit: Option<usize>) {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock(AtomicU64::new(2_000_000)));
         let (engine, router) = open(dir.path(), clock);
@@ -991,9 +1002,9 @@ mod real_storage {
             .unwrap();
         let ns = "long-prefix";
         let (url, _) = queue.ensure_account_dlq(ns).await.unwrap();
-        // Round-robin writes put the target in cell 15, behind all 10,415 unrelated
-        // entries in cursor order. The target is outside the bounded resident index.
-        for i in 0..10_415 {
+        // Round-robin writes put the target in cell 15, behind all unrelated
+        // entries in cursor order. Both prefixes exceed their scan budget.
+        for i in 0..noise {
             queue
                 .enqueue_dead_letter(ns, failed(ns, "noise", &format!("noise-{i}")))
                 .await
@@ -1004,7 +1015,7 @@ mod real_storage {
             .await
             .unwrap();
         let first = queue
-            .redrive_dead_letters(ns, Some("target"), None, None)
+            .redrive_dead_letters(ns, Some("target"), limit, None)
             .await
             .unwrap();
         assert_eq!(first.redriven_count, Some(0));
@@ -1012,7 +1023,7 @@ mod real_storage {
             .next_page
             .expect("scan budget must return a continuation");
         let second = queue
-            .redrive_dead_letters(ns, Some("target"), None, Some(&continuation))
+            .redrive_dead_letters(ns, Some("target"), limit, Some(&continuation))
             .await
             .unwrap();
         assert_eq!(second.redriven_count, Some(1));

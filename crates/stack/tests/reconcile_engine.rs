@@ -1565,11 +1565,21 @@ async fn plan_500_nodes_5ms_latency_concurrency_16_under_1s_bounded_parallelism(
     );
 }
 
-#[tokio::test]
-async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
-    support::property::converge(InMemoryStackState::new)
-        .await
-        .unwrap();
+mod scale {
+    use super::*;
+    #[tokio::test]
+    async fn convergence() {
+        support::property::run(InMemoryStackState::new, 10)
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "heavy: 1000 in-memory graphs"]
+    async fn property_1000_random_graphs_up_to_200_nodes_converge_idempotently() {
+        support::property::converge(InMemoryStackState::new)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

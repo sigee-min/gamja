@@ -169,7 +169,10 @@ all() - (
     | test(/^integration::pki_quorum::/)
   ))
   | (package(gamja-agent) & binary(integration) & (
-      test(/^asymmetric_replication::/)
+      test(/^table_cdc::/)
+    | test(/^slab_acquisition::/)
+    | test(/^table_decision::/)
+    | test(/^asymmetric_replication::/)
     | test(/^auto_rag_multishard::durability::/)
     | test(/^shared_approval::/)
     | test(/^online_gc::/)
@@ -179,6 +182,12 @@ all() - (
   | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
   | (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))
   | (package(rdb) & binary(commit_seq_order_522) & test(/^branch_port::/))
+  | (package(gamja-agent) & kind(lib) & (
+      test(/^catalog::stack_branch::tests::failover::/)
+    | test(/^catalog::retire::/)
+    | test(/^runtime::quota::durability_tests::/)
+  ))
+  | (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))
 )
 """
 # END GENERATED: fast.default-filter
@@ -256,7 +265,10 @@ default-filter = """
   | test(/^integration::pki_quorum::/)
 ))
 | (package(gamja-agent) & binary(integration) & (
-    test(/^asymmetric_replication::/)
+    test(/^table_cdc::/)
+  | test(/^slab_acquisition::/)
+  | test(/^table_decision::/)
+  | test(/^asymmetric_replication::/)
   | test(/^auto_rag_multishard::durability::/)
   | test(/^shared_approval::/)
   | test(/^online_gc::/)
@@ -266,6 +278,12 @@ default-filter = """
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 | (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))
 | (package(rdb) & binary(commit_seq_order_522) & test(/^branch_port::/))
+| (package(gamja-agent) & kind(lib) & (
+    test(/^catalog::stack_branch::tests::failover::/)
+  | test(/^catalog::retire::/)
+  | test(/^runtime::quota::durability_tests::/)
+))
+| (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))
 """
 # END GENERATED: durability.default-filter
 
@@ -279,6 +297,14 @@ default-filter = """
 | (binary_id(=gamja-agent) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
 | (binary_id(=gamja-gw-rdb::data_api_result_cap) & test(/^scale::/))
 | (binary_id(=volume::integration) & test(/^transaction_store::scale::/))
+| (binary_id(=id-vault) & test(/^http::aws_compat::registry::tests::scale::/))
+| (binary_id(=gamja-agent) & test(/^catalog::stack_deploy::scale::/))
+| (binary_id(=gamja-agent::integration) & test(/^branch_typed_merge::scale::/))
+| (binary_id(=stack::reconcile_engine) & test(/^scale::/))
+| (binary_id(=rdb::pk_pushdown_and_result_cap) & test(/^scale::/))
+| (binary_id(=function::sqs_dlq) & test(/^real_storage::scale::/))
+| (binary_id(=function::esm_integration) & test(/^schedule::scale::/))
+| (binary_id(=gamja-gw-sqs) & test(/^gateway::response::tests::scale::/))
 """
 
 # Explicit opt-in benchmarks and child processes. Never scheduled.

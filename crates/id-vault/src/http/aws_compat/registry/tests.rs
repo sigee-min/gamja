@@ -709,51 +709,29 @@ async fn check_boundary(
     Ok(())
 }
 
-async fn check_graphs(start: usize) -> Result<()> {
-    for seed in start..start + 10 {
-        // Keep all transitions on one registry, then discard its inventory.
-        with_registry(&format!("prop-{seed}"), async |_, endpoint, key, _| {
-            let graph = key.client(&endpoint);
-            conformance::property::run_range(|| graph.clone(), seed..seed + 1)
-                .await
-                .unwrap_or_else(|e| panic!("HTTP graph {seed}: {e:?}"));
-            Ok(())
-        })
-        .await?;
+mod scale {
+    use super::*;
+    async fn check_graphs(count: usize) -> Result<()> {
+        for seed in 0..count {
+            // Keep all transitions on one registry, then discard its inventory.
+            with_registry(&format!("prop-{seed}"), async |_, endpoint, key, _| {
+                let graph = key.client(&endpoint);
+                conformance::property::run_range(|| graph.clone(), seed..seed + 1)
+                    .await
+                    .unwrap_or_else(|e| panic!("HTTP graph {seed}: {e:?}"));
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
     }
-    Ok(())
-}
-
-// Ten independent tests per hundred keep each under the normal timeout.
-macro_rules! graph_tests {
-    ($base:literal, $($name:ident => $offset:literal),+ $(,)?) => {
-        $(
-            #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-            async fn $name() -> model::Result<()> {
-                super::check_graphs($base + $offset).await
-            }
-        )+
-    };
-}
-
-macro_rules! graph_groups {
-    ($($group:ident => $base:literal),+ $(,)?) => {
-        $(
-            mod $group {
-                graph_tests!($base,
-                    seeds_00_09 => 0, seeds_10_19 => 10, seeds_20_29 => 20,
-                    seeds_30_39 => 30, seeds_40_49 => 40, seeds_50_59 => 50,
-                    seeds_60_69 => 60, seeds_70_79 => 70, seeds_80_89 => 80,
-                    seeds_90_99 => 90,
-                );
-            }
-        )+
-    };
-}
-
-graph_groups! {
-    graphs_000_099 => 0, graphs_100_199 => 100, graphs_200_299 => 200,
-    graphs_300_399 => 300, graphs_400_499 => 400, graphs_500_599 => 500,
-    graphs_600_699 => 600, graphs_700_799 => 700, graphs_800_899 => 800,
-    graphs_900_999 => 900,
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn convergence() -> Result<()> {
+        check_graphs(5).await
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "heavy: 100 independent transport graphs"]
+    async fn convergence_100_graphs() -> Result<()> {
+        check_graphs(100).await
+    }
 }

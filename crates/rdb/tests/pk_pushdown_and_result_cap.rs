@@ -441,9 +441,30 @@ fn int8(v: &RdbValue) -> i64 {
     }
 }
 
-#[tokio::test]
-async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
-    const TOTAL_ROWS: usize = 1_000_000;
+mod scale {
+    use super::*;
+    #[tokio::test]
+    async fn single_pk_restart() {
+        single(4000).await
+    }
+    #[tokio::test]
+    #[ignore = "heavy: million-row single key"]
+    async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
+        single(1_000_000).await
+    }
+    #[tokio::test]
+    async fn composite_pk_seek() {
+        composite(40).await
+    }
+    #[tokio::test]
+    #[ignore = "heavy: million-row composite key"]
+    async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
+        composite(10_000).await
+    }
+}
+#[cfg(test)]
+async fn single(rows: usize) {
+    let end = rows as i64;
     let fix = FourShardFixture::new(RdbConfig::default(), 512 << 20);
     let s = sess();
     fix.engine
@@ -454,7 +475,7 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         )
         .await
         .unwrap();
-    fix.seed_rows("postgres", "items", TOTAL_ROWS, |i| {
+    fix.seed_rows("postgres", "items", rows, |i| {
         let pk = (i + 1) as i64;
         let bucket = (i % 4) as i32;
         (
@@ -487,21 +508,21 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         "expected <= 200 rows scanned on first page, got {scanned1}"
     );
 
-    // Cursor near the end of the table: seeks directly to pk > 999_700 (no full scan).
+    // Seek directly to the final page without scanning the table.
     let before = fix.engine.rows_scanned();
     let tail = fix
         .engine
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk > $1 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(999_700)],
+            &[RdbValue::Int8(end - 300)],
         )
         .await
         .unwrap();
     let scanned_tail = fix.engine.rows_scanned() - before;
     assert_eq!(tail.rows.len(), 200);
-    assert_eq!(int8(&tail.rows[0].values[0]), 999_701);
-    assert_eq!(int8(&tail.rows[199].values[0]), 999_900);
+    assert_eq!(int8(&tail.rows[0].values[0]), end - 299);
+    assert_eq!(int8(&tail.rows[199].values[0]), end - 100);
     assert!(
         scanned_tail <= 200,
         "expected <= 200 rows scanned near end of table, got {scanned_tail}"
@@ -514,13 +535,13 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk >= $1 AND bucket = 0 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(998_001)],
+            &[RdbValue::Int8(end - 1999)],
         )
         .await
         .unwrap();
     let scanned_filtered = fix.engine.rows_scanned() - before;
     assert_eq!(filtered.rows.len(), 200);
-    assert_eq!(int8(&filtered.rows[0].values[0]), 998_001);
+    assert_eq!(int8(&filtered.rows[0].values[0]), end - 1999);
     assert!(
         scanned_filtered <= 800,
         "expected <= 800 rows scanned (200 matched + 600 rejected), got {scanned_filtered}"
@@ -534,21 +555,20 @@ async fn single_pk_order_pushdown_keyset_seek_and_restart_survival() {
         .execute_statement(
             &s,
             "SELECT * FROM items WHERE pk > $1 ORDER BY pk LIMIT 200",
-            &[RdbValue::Int8(999_850)],
+            &[RdbValue::Int8(end - 150)],
         )
         .await
         .unwrap();
     let scanned_restart = fix.engine.rows_scanned() - before;
     assert_eq!(after_restart.rows.len(), 150);
-    assert_eq!(int8(&after_restart.rows[0].values[0]), 999_851);
-    assert_eq!(int8(&after_restart.rows[149].values[0]), 1_000_000);
+    assert_eq!(int8(&after_restart.rows[0].values[0]), end - 149);
+    assert_eq!(int8(&after_restart.rows[149].values[0]), end);
     assert!(scanned_restart <= 150);
 }
 
-#[tokio::test]
-async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
-    // 10,000 tenants * 100 items = 1,000,000 rows with composite PK (a, b).
-    const TENANTS: usize = 10_000;
+#[cfg(test)]
+async fn composite(tenants: usize) {
+    let end = tenants as i64;
     const PER_TENANT: usize = 100;
     let fix = FourShardFixture::new(RdbConfig::default(), 512 << 20);
     let s = sess();
@@ -560,7 +580,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
         )
         .await
         .unwrap();
-    fix.seed_rows("postgres", "events", TENANTS * PER_TENANT, |i| {
+    fix.seed_rows("postgres", "events", tenants * PER_TENANT, |i| {
         let a = (i / PER_TENANT) as i64;
         let b = (i % PER_TENANT) as i64;
         (
@@ -596,14 +616,14 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
     );
     assert!(scanned1 <= 200, "first page scanned {scanned1} > 200");
 
-    // Cursor near end of table: (a, b) > (9_997, 50) crosses tenant boundary cleanly.
+    // Cursor near end of table: (a, b) > (end - 3, 50) crosses tenant boundary cleanly.
     let before = fix.engine.rows_scanned();
     let tail = fix
         .engine
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE (a, b) > ($1, $2) ORDER BY a, b LIMIT 200",
-            &[RdbValue::Int8(9_997), RdbValue::Int8(50)],
+            &[RdbValue::Int8(end - 3), RdbValue::Int8(50)],
         )
         .await
         .unwrap();
@@ -611,21 +631,21 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
     assert_eq!(tail.rows.len(), 200);
     assert_eq!(
         (int8(&tail.rows[0].values[0]), int8(&tail.rows[0].values[1])),
-        (9_997, 51)
+        (end - 3, 51)
     );
     assert_eq!(
         (
             int8(&tail.rows[49].values[0]),
             int8(&tail.rows[49].values[1])
         ),
-        (9_998, 0)
+        (end - 2, 0)
     );
     assert_eq!(
         (
             int8(&tail.rows[199].values[0]),
             int8(&tail.rows[199].values[1])
         ),
-        (9_999, 50)
+        (end - 1, 50)
     );
     assert!(
         scanned_tail <= 200,
@@ -639,7 +659,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE (a, b) = ($1, $2)",
-            &[RdbValue::Int8(9_999), RdbValue::Int8(99)],
+            &[RdbValue::Int8(end - 1), RdbValue::Int8(99)],
         )
         .await
         .unwrap();
@@ -652,7 +672,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
         .execute_statement(
             &s,
             "SELECT a, b FROM events WHERE ($1, $2) < (a, b) ORDER BY a, b LIMIT 5",
-            &[RdbValue::Int8(9_999), RdbValue::Int8(94)],
+            &[RdbValue::Int8(end - 1), RdbValue::Int8(94)],
         )
         .await
         .unwrap();
@@ -662,7 +682,7 @@ async fn composite_pk_row_value_keyset_seek_and_sql_null_semantics() {
             int8(&flipped.rows[0].values[0]),
             int8(&flipped.rows[0].values[1])
         ),
-        (9_999, 95)
+        (end - 1, 95)
     );
     assert!(fix.engine.rows_scanned() - before <= 5);
 
