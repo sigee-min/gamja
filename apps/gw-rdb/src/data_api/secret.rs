@@ -13,7 +13,7 @@ use model::{
     time::{format_amz_date_utc, now_secs},
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{future::Future, pin::Pin, time::Duration};
 use zeroize::Zeroizing;
 
@@ -28,21 +28,57 @@ pub struct SecretLookupCreds {
 }
 
 /// Database credentials decoded from a Secrets Manager `{ "username", "password" }` payload.
-#[derive(Clone)]
+#[derive(Clone, Deserialize)]
 pub struct ResolvedDbSecret {
     pub username: String,
+    #[serde(deserialize_with = "read_password")]
     pub password: Zeroizing<String>,
 }
 
+fn read_password<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
+}
+
+/// The planning path receives only a version. Applying always requires the reviewed version.
+pub enum RolePasswordRequest<'a> {
+    Observe,
+    Apply { expected_version: &'a str },
+}
+
+pub enum RolePassword {
+    Current(String),
+    Verified {
+        version: String,
+        verifier: Zeroizing<String>,
+    },
+}
+
+type Lookup<'a, T> =
+    Pin<Box<dyn Future<Output = std::result::Result<T, DataApiError>> + Send + 'a>>;
+
 /// DIP port resolving a Secrets Manager `secretArn` into database role credentials.
 pub trait SecretResolver: Send + Sync {
+    fn resolve_role_password<'a>(
+        &'a self,
+        _arn: &'a str,
+        _role: &'a str,
+        _request: RolePasswordRequest<'a>,
+        _creds: &'a SecretLookupCreds,
+    ) -> Lookup<'a, RolePassword> {
+        Box::pin(async {
+            Err(DataApiError::access_denied(
+                "role password resolution unavailable",
+            ))
+        })
+    }
+
     fn resolve_db_secret<'a>(
         &'a self,
         secret_arn: &'a str,
         creds: &'a SecretLookupCreds,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
-    >;
+    ) -> Lookup<'a, ResolvedDbSecret>;
 }
 
 /// Validate that `secretArn` is a non-empty AWS or Gamja Secrets Manager secret ARN.
@@ -109,9 +145,73 @@ pub async fn resolve_and_verify_db_user(
 }
 
 #[derive(Deserialize)]
-struct DbSecretPayload {
-    username: String,
-    password: String,
+struct SecretValue {
+    #[serde(rename = "ARN")]
+    arn: Option<String>,
+    #[serde(rename = "VersionId")]
+    version: Option<String>,
+    #[serde(rename = "SecretString")]
+    payload: contracts::SecretString,
+}
+
+impl SecretValue {
+    fn decode(status: u16, body: Bytes) -> std::result::Result<Self, DataApiError> {
+        let raw = Zeroizing::new(Vec::<u8>::from(body));
+        match status {
+            401 | 403 => Err(DataApiError::access_denied(
+                "Secrets Manager denied GetSecretValue",
+            )),
+            404 => Err(DataApiError::not_found("secret not found")),
+            200..=299 => serde_json::from_slice(&raw)
+                .map_err(|_| DataApiError::bad_request("invalid Secrets Manager response")),
+            _ => Err(DataApiError::bad_request(
+                "Secrets Manager returned an error",
+            )),
+        }
+    }
+
+    fn credentials(&self) -> std::result::Result<ResolvedDbSecret, DataApiError> {
+        let parsed: ResolvedDbSecret = serde_json::from_str(self.payload.expose_secret())
+            .map_err(|_| DataApiError::bad_request("invalid database secret payload"))?;
+        if parsed.username.trim().is_empty() || parsed.password.is_empty() {
+            return Err(DataApiError::bad_request(
+                "database credentials must be non-empty",
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn role_password(
+        self,
+        arn: &str,
+        role: &str,
+        request: RolePasswordRequest<'_>,
+    ) -> std::result::Result<RolePassword, DataApiError> {
+        let secret = self.credentials()?;
+        if self.arn.as_deref() != Some(arn) || secret.username != role {
+            return Err(DataApiError::access_denied(
+                "role password binding mismatch",
+            ));
+        }
+        let version = self
+            .version
+            .filter(|v| !v.is_empty() && v.len() <= 256)
+            .ok_or_else(|| DataApiError::bad_request("missing or invalid password version"))?;
+        match request {
+            RolePasswordRequest::Observe => Ok(RolePassword::Current(version)),
+            RolePasswordRequest::Apply { expected_version } if version == expected_version => {
+                let verifier = contracts::rdb::hash_scram_sha256(secret.password.as_str())
+                    .map_err(|_| DataApiError::bad_request("could not derive role verifier"))?;
+                Ok(RolePassword::Verified {
+                    version,
+                    verifier: Zeroizing::new(verifier),
+                })
+            }
+            _ => Err(DataApiError::bad_request(
+                "password version changed, replan",
+            )),
+        }
+    }
 }
 
 /// Secrets Manager resolver calling `gamja-id` (`secretsmanager.GetSecretValue`) over the shared
@@ -151,7 +251,7 @@ impl HttpSecretsManagerResolver {
         &self,
         secret_arn: &str,
         creds: &SecretLookupCreds,
-    ) -> std::result::Result<ResolvedDbSecret, DataApiError> {
+    ) -> std::result::Result<SecretValue, DataApiError> {
         let body_bytes = serde_json::to_vec(&json!({ "SecretId": secret_arn })).map_err(|e| {
             DataApiError::bad_request(format!("failed to encode secret request: {e}"))
         })?;
@@ -198,64 +298,123 @@ impl HttpSecretsManagerResolver {
             .body(Full::new(Bytes::from(body_bytes)))
             .map_err(|e| DataApiError::bad_request(e.to_string()))?;
 
-        let resp = self.client.send(req).await.map_err(|e| {
-            DataApiError::access_denied(format!("secretsmanager lookup failed: {e}"))
-        })?;
-        let (parts, body) = resp.into_parts();
-        let status = parts.status.as_u16();
-        let val: Value = serde_json::from_slice(&body).map_err(|_| {
-            DataApiError::bad_request("invalid JSON response from Secrets Manager endpoint")
-        })?;
-        if status == 401 || status == 403 {
-            return Err(DataApiError::access_denied(
-                "Secrets Manager denied GetSecretValue for secretArn",
-            ));
-        }
-        if status == 404 {
-            return Err(DataApiError::not_found(format!(
-                "secretArn '{secret_arn}' not found"
-            )));
-        }
-        if !(200..300).contains(&status) {
-            let msg = val
-                .get("message")
-                .or_else(|| val.get("Message"))
-                .and_then(Value::as_str)
-                .unwrap_or("Secrets Manager returned an error");
-            return Err(DataApiError::bad_request(msg));
-        }
-
-        let secret_str = val
-            .get("SecretString")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                DataApiError::bad_request("secretArn payload missing SecretString JSON")
-            })?;
-        let parsed: DbSecretPayload = serde_json::from_str(secret_str).map_err(|_| {
-            DataApiError::bad_request(
-                "secretArn SecretString must be JSON with 'username' and 'password'",
-            )
-        })?;
-        if parsed.username.trim().is_empty() || parsed.password.is_empty() {
-            return Err(DataApiError::bad_request(
-                "secretArn SecretString 'username' and 'password' must be non-empty",
-            ));
-        }
-        Ok(ResolvedDbSecret {
-            username: parsed.username,
-            password: Zeroizing::new(parsed.password),
-        })
+        let resp = self
+            .client
+            .send(req)
+            .await
+            .map_err(|_| DataApiError::access_denied("Secrets Manager lookup failed"))?;
+        SecretValue::decode(resp.status().as_u16(), resp.into_body())
     }
 }
 
 impl SecretResolver for HttpSecretsManagerResolver {
+    fn resolve_role_password<'a>(
+        &'a self,
+        arn: &'a str,
+        role: &'a str,
+        request: RolePasswordRequest<'a>,
+        creds: &'a SecretLookupCreds,
+    ) -> Lookup<'a, RolePassword> {
+        Box::pin(async move {
+            if validate_secret_arn(Some(arn))? != arn {
+                return Err(DataApiError::bad_request("invalid role password ARN"));
+            }
+            self.fetch_secret(arn, creds)
+                .await?
+                .role_password(arn, role, request)
+        })
+    }
+
     fn resolve_db_secret<'a>(
         &'a self,
         secret_arn: &'a str,
         creds: &'a SecretLookupCreds,
-    ) -> Pin<
-        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
-    > {
-        Box::pin(async move { self.fetch_secret(secret_arn, creds).await })
+    ) -> Lookup<'a, ResolvedDbSecret> {
+        Box::pin(async move { self.fetch_secret(secret_arn, creds).await?.credentials() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use RolePasswordRequest::{Apply, Observe};
+
+    const ARN: &str = "arn:aws:secretsmanager:us-east-1:acme:secret:db";
+    fn sample(version: Option<&str>, password: &str) -> Bytes {
+        json!({"ARN":ARN,"VersionId":version,"SecretString":json!({"username":"App","password":password}).to_string()}).to_string().into()
+    }
+
+    #[test]
+    fn password_version_is_checked_against_the_verified_payload()
+    -> std::result::Result<(), DataApiError> {
+        let value = |version, password| SecretValue::decode(200, sample(Some(version), password));
+        assert!(
+            matches!(value("01","old")?.role_password(ARN,"App",Observe)?,RolePassword::Current(v) if v=="01")
+        );
+        for (version, password, other) in [("01", "old", "new"), ("1", "new", "old")] {
+            let RolePassword::Verified {
+                version: actual,
+                verifier,
+            } = value(version, password)?.role_password(
+                ARN,
+                "App",
+                Apply {
+                    expected_version: version,
+                },
+            )?
+            else {
+                panic!("missing verifier")
+            };
+            assert_eq!(actual, version);
+            let parsed = ScramVerifier::parse(&verifier)
+                .map_err(|_| DataApiError::bad_request("invalid verifier"))?;
+            assert!(parsed.verify_cleartext(password));
+            assert!(!parsed.verify_cleartext(other));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn password_failures_are_closed_and_redacted() {
+        let marker = "do-not-export";
+        let attempt = |status, body, arn, role| {
+            SecretValue::decode(status, body).and_then(|v| {
+                v.role_password(
+                    arn,
+                    role,
+                    Apply {
+                        expected_version: "01",
+                    },
+                )
+            })
+        };
+        let good = sample(Some("01"), marker);
+        for result in [
+            attempt(403, good.clone(), ARN, "App"),
+            attempt(
+                500,
+                json!({"message":marker}).to_string().into(),
+                ARN,
+                "App",
+            ),
+            attempt(200, good.clone(), ARN, "app"),
+            attempt(200, good, "wrong", "App"),
+            attempt(200, sample(None, marker), ARN, "App"),
+            attempt(200, sample(Some("1"), marker), ARN, "App"),
+            attempt(200, sample(Some("01"), ""), ARN, "App"),
+            attempt(
+                200,
+                json!({"ARN":ARN,"VersionId":"01","SecretString":marker})
+                    .to_string()
+                    .into(),
+                ARN,
+                "App",
+            ),
+        ] {
+            let Err(e) = result else {
+                panic!("accepted invalid role password")
+            };
+            assert!(!format!("{e:?}").contains(marker));
+        }
     }
 }

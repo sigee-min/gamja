@@ -2,10 +2,7 @@
 
 use super::super::{RdbEngine, empty_result, transaction::StatementSession};
 use crate::{
-    catalog::{
-        DatabaseMeta, ExtensionMeta, IndexMeta, IndexMethod, TableConstraint, TableMeta,
-        VectorOpClass,
-    },
+    catalog::{DatabaseMeta, IndexMeta, IndexMethod, TableConstraint, TableMeta, VectorOpClass},
     storage::{
         branch_io::LogicalMutation,
         keys::{encode_order_key, index_entry_key, table_row_prefix},
@@ -324,16 +321,7 @@ impl RdbEngine {
         if_not_exists: bool,
     ) -> RdbResult<RdbQueryResult> {
         let lname = name.to_ascii_lowercase();
-        let version = match lname.as_str() {
-            "vector" => "0.7.4",
-            "aws_commons" => "1.2",
-            "aws_sqs" => "1.1",
-            _ => {
-                return Err(RdbError::feature_not_supported(format!(
-                    "extension \"{name}\" is not available"
-                )));
-            }
-        };
+        let extension = crate::catalog::ExtensionMeta::supported(&lname)?;
         let mut db = self
             .catalog
             .require_database(&session.cluster, &session.database)?;
@@ -349,11 +337,7 @@ impl RdbEngine {
                 "extension \"{name}\" already exists"
             )));
         }
-        db.extensions.push(ExtensionMeta {
-            name: lname,
-            version: version.into(),
-            schema: "public".into(),
-        });
+        db.extensions.push(extension);
         self.catalog.put_database(&db)?;
         Ok(empty_result(RdbCommandTag::CreateExtension, session.tx_id))
     }

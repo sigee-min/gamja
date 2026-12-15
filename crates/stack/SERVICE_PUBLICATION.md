@@ -32,3 +32,56 @@ live incarnation. `Recovered` returns the IAM ARN and row epoch. `RecoveredFunct
 returns the function ARN and revision ID. Both include the physical incarnation.
 `Missing` supplies no ownership evidence. A conflicting intent, stale lease or replaced
 incarnation fails recovery. Never adopt a resource by name or infer absence from an error.
+
+## Database and cluster publication for S7
+
+Use a current main-target lease and an operation ID unique to the intended change.
+A retry keeps the signed caller, target, logical and physical names, dependency map,
+operation ID and body digest. A new lease requires fresh authorization. The agent
+checks the receipt before planning an effect. A reused ID with a different intent
+fails. Recovery always checks the live incarnation against the creation receipt.
+
+### KV clusters
+
+Sign the native cluster collection POST or item PATCH, DELETE or GET with service
+`kvstore` and kind `kvCluster`. Supply no dependencies. Use the native JSON
+body with explicit TLS on create, and sign an empty body for delete. The response
+is a framed `ServiceReply`. Use the returned incarnation and current revision for
+updates and deletes. An empty recovery GET keeps the original create digest.
+
+### RDB catalog
+
+Use service `rds-data` and POST to `/Execute` with a single dependency named
+`cluster`. Use lowercase physical names and `database:role` for logical role
+addresses. The signed JSON body contains `adminSecretArn` and one typed `plan`.
+Use canonical same-account Gamja Secrets Manager ARNs. The administrator must
+already have a login-enabled superuser on that cluster with a SCRAM verifier.
+The gateway fetches credentials as the caller and proves possession against the
+owner's read-only challenge. Never send SQL or plaintext credentials.
+
+| Plan type | Fields | Action |
+| --- | --- | --- |
+| `database` | `extensions` lists the desired supported extensions | Create or update |
+| `role` | `login`, `memberOf` mapping up to 32 role names to stack incarnation IDs, optional `password` | Create or update |
+| `dropRole` | None | Delete |
+| `observe` | Optional role `passwordSecretArn` | Recover with a distinct read ID |
+
+Each write returns `incarnation`. For create recovery, resend the exact original
+body with the original operation ID and action Recover. A missing receipt returns
+`missing: true`. The observe plan reads live metadata and supplies no creation
+evidence. It returns `incarnation`, `revision`, `currentVersionId` and `applied`.
+A null incarnation means there is no live row. Foreign or unbound rows fail closed.
+
+For a password-bearing role, set `password` to an object with `passwordSecretArn`
+and the reviewed opaque `versionId`. Omitting the password clears the verifier.
+The SecretString must contain a matching username and nonempty password.
+A version mismatch requires replanning. Compare the current version with the
+applied binding for that ARN to detect rotation.
+
+The owner plans all supported steps before writing. Database creation includes
+the public schema and extensions. Role changes include membership predicates and
+the applied version. OID allocation, epoch advance, catalog effects, authorization
+conditions, lease CAS and receipt share a single Table decision. After a crash
+the decision settles before recovery, so there is no independently committed
+DDL prefix to resume. Unsupported compound operations and signed database
+deletion are rejected before publication. Database deletion belongs to #2491.

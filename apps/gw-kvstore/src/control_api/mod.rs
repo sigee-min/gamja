@@ -59,6 +59,7 @@ pub(crate) const fn freshness_for_mutation(is_write: bool) -> VerificationFreshn
 
 /// Configuration parameters for [`ControlApiApp`].
 pub struct ControlApiConfig {
+    pub pool: transport::AgentPool,
     pub region: String,
     pub role_claim: String,
     pub max_clock_skew_secs: u64,
@@ -123,13 +124,14 @@ impl ControlApiApp {
         executors: Arc<PlaneExecutors>,
         cfg: ControlApiConfig,
     ) -> Arc<Self> {
-        let sigv4 = GatewaySigV4Authorizer::new(
+        let mut sigv4 = GatewaySigV4Authorizer::new(
             cfg.region.clone(),
             ALLOWED_SIGV4_SERVICES,
             cfg.max_clock_skew_secs,
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
+        sigv4.stack_pool = Some(cfg.pool);
         let roles = RoleLookup::new(Arc::clone(&authority), cfg.role_claim);
         Arc::new(Self {
             store,
@@ -215,6 +217,12 @@ impl ControlApiApp {
                 transport,
                 req_id: &req_id,
             };
+            if parts
+                .headers
+                .contains_key(contracts::headers::STACK_MUTATION)
+            {
+                return native::signed_cluster(&self, &req_ctx, preauth).await;
+            }
             if path == "/v1/kvstore/clusters" || path.starts_with("/v1/kvstore/clusters/") {
                 return native::handle_native(Arc::clone(&self), &req_ctx, preauth).await;
             }

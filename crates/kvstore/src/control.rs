@@ -16,6 +16,27 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateClusterPayload {
+    pub cluster_id: String,
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub tls_enabled: Option<bool>,
+    #[serde(default)]
+    pub tags: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchClusterPayload {
+    #[serde(default)]
+    pub tls_enabled: Option<bool>,
+    #[serde(default)]
+    pub tags: Option<BTreeMap<String, String>>,
+}
+
 pub const DEFAULT_KVSTORE_PORT: u16 = 6379;
 pub const CLUSTER_STATUS_AVAILABLE: &str = "available";
 pub const CANONICAL_ENGINE: &str = "kvstore";
@@ -174,7 +195,7 @@ impl KvstoreControlStore {
         cluster_id: &str,
     ) -> Result<Option<KvstoreClusterRecord>> {
         self.read_cluster(namespace, cluster_id)?
-            .map(|item| item_to_record(item, &self.endpoint))
+            .map(|item| item_to_record(&item, &self.endpoint))
             .transpose()
     }
 
@@ -246,7 +267,7 @@ impl KvstoreControlStore {
             records: resp
                 .items
                 .into_iter()
-                .map(|item| item_to_record(item, &self.endpoint))
+                .map(|item| item_to_record(&item, &self.endpoint))
                 .collect::<Result<_>>()?,
             next_token,
         })
@@ -287,7 +308,7 @@ impl KvstoreControlStore {
                     err
                 }
             })?;
-        item_to_record(resp.attributes.ok_or(Error::NotFound)?, &self.endpoint)
+        item_to_record(&resp.attributes.ok_or(Error::NotFound)?, &self.endpoint)
     }
 
     pub fn add_tags(
@@ -346,9 +367,13 @@ impl KvstoreControlStore {
                 .get(ATTR_VERSION)
                 .cloned()
                 .ok_or_else(|| Error::corruption("missing cluster record version"))?;
-            let mut record = item_to_record(old, &self.endpoint)?;
+            let mut record = item_to_record(&old, &self.endpoint)?;
             mutate(&mut record)?;
-            let item = record_to_item(&record, &new_version());
+            let mut item = record_to_item(&record, &new_version());
+            if old.contains_key(STACK_ID) {
+                let (id, scope, revision) = stack_binding(&old)?;
+                bind(&mut item, id, scope, revision)?;
+            }
             validate_item(&item)?;
             let mut condition = cond_expr(&format!("{ATTR_VERSION} = :version"));
             condition
@@ -523,7 +548,7 @@ fn record_to_item(r: &KvstoreClusterRecord, version: &str) -> Item {
     ])
 }
 
-fn item_to_record(item: Item, endpoint: &ClusterEndpoint) -> Result<KvstoreClusterRecord> {
+fn item_to_record(item: &Item, endpoint: &ClusterEndpoint) -> Result<KvstoreClusterRecord> {
     let get_s = |k: &str| match item.get(k) {
         Some(AttributeValue::S(v)) => Ok(v.clone()),
         _ => Err(Error::Corruption(
@@ -568,4 +593,173 @@ fn item_to_record(item: Item, endpoint: &ClusterEndpoint) -> Result<KvstoreClust
         created_at_secs: get_u64(ATTR_CREATED_AT_SECS)?,
         tags,
     })
+}
+
+const STACK_ID: &str = "stack_id";
+const STACK_SCOPE: &str = "stack_scope";
+const STACK_REV: &str = "stack_revision";
+
+fn stack_binding(item: &Item) -> Result<(&str, &str, u64)> {
+    match (
+        item.get(STACK_ID),
+        item.get(STACK_SCOPE),
+        item.get(STACK_REV),
+    ) {
+        (
+            Some(AttributeValue::S(id)),
+            Some(AttributeValue::S(scope)),
+            Some(AttributeValue::N(rev)),
+        ) => Ok((
+            id,
+            scope,
+            rev.parse()
+                .map_err(|_| Error::corruption("invalid stack revision"))?,
+        )),
+        _ => Err(Error::conflict("cluster has no stack binding")),
+    }
+}
+
+fn bind(item: &mut Item, id: &str, scope: &str, previous: u64) -> Result<()> {
+    let next = previous
+        .checked_add(1)
+        .ok_or_else(|| Error::conflict("cluster revision exhausted"))?;
+    item.insert(STACK_ID.into(), AttributeValue::S(id.into()));
+    item.insert(STACK_SCOPE.into(), AttributeValue::S(scope.into()));
+    item.insert(STACK_REV.into(), AttributeValue::N(next.to_string()));
+    validate_item(item)
+}
+
+use contracts::{
+    stack_rpc::mutation::{Action, MutationContext},
+    table::TransactWriteAction as Write,
+};
+
+/// Reads only the existing cluster table. The publication owner commits this
+/// conditional image together with the lease, epoch checks and receipt.
+pub struct ClusterPublication<'a> {
+    pub table: &'a dyn TablePort,
+    pub table_id: TableId,
+    pub context: &'a MutationContext,
+    pub scope: &'a str,
+}
+
+impl ClusterPublication<'_> {
+    fn live(&self, id: &str) -> Result<(Item, u64)> {
+        let c = self.context;
+        let item = self
+            .table
+            .get_item(&GetItemReq {
+                table_id: self.table_id,
+                key: cluster_key(&c.target.account, &c.name),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item
+            .ok_or_else(|| Error::conflict("cluster removed"))?;
+        let (owner, scope, revision) = stack_binding(&item)?;
+        if owner != id || self.scope != scope || revision == 0 {
+            return Err(Error::conflict("cluster incarnation changed"));
+        }
+        Ok((item, revision))
+    }
+
+    pub fn recover(&self, id: &str) -> Result<u64> {
+        Ok(self.live(id)?.1)
+    }
+
+    pub fn plan(&self, body: &[u8]) -> Result<(String, Write)> {
+        let c = self.context;
+        let table_id = self.table_id;
+        let invalid = || Error::InvalidArgument("invalid signed cluster operation".into());
+        validate_namespace(&c.target.account)?;
+        validate_cluster_id(&c.name)?;
+        if model::ChunkId::from_bytes(body).0 != c.payload {
+            return Err(Error::Unauthorized);
+        }
+        let (id, mut item, condition, revision) = match &c.action {
+            Action::Create => {
+                let input: CreateClusterPayload =
+                    serde_json::from_slice(body).map_err(|_| invalid())?;
+                if input.cluster_id != c.name {
+                    return Err(Error::Unauthorized);
+                }
+                validate_tags(&input.tags)?;
+                let record = KvstoreClusterRecord {
+                    namespace: c.target.account.clone(),
+                    cluster_id: input.cluster_id,
+                    status: CLUSTER_STATUS_AVAILABLE.into(),
+                    engine: normalize_engine(input.engine.as_deref())?,
+                    endpoint_host: String::new(),
+                    endpoint_port: 0,
+                    tls_enabled: input.tls_enabled.ok_or_else(invalid)?,
+                    created_at_secs: model::time::now_secs(),
+                    tags: input.tags,
+                };
+                (
+                    new_version(),
+                    record_to_item(&record, &new_version()),
+                    cond_expr("attribute_not_exists(pk)"),
+                    0,
+                )
+            }
+            Action::Update(id) | Action::Delete(id) => {
+                let (mut item, revision) = self.live(id)?;
+                if c.expected_revision != Some(revision) {
+                    return Err(Error::conflict("stale cluster revision"));
+                }
+                let Some(AttributeValue::S(version)) = item.get(ATTR_VERSION) else {
+                    return Err(Error::corruption("missing cluster record version"));
+                };
+                let mut condition = cond_expr("record_version = :version");
+                condition
+                    .expr_attr_values
+                    .insert(":version".into(), AttributeValue::S(version.clone()));
+                if matches!(c.action, Action::Delete(_)) {
+                    if !body.is_empty() {
+                        return Err(invalid());
+                    }
+                    return Ok((
+                        id.clone(),
+                        Write::Delete {
+                            table_id,
+                            key: cluster_key(&c.target.account, &c.name),
+                            condition: Some(condition),
+                        },
+                    ));
+                }
+                let patch: PatchClusterPayload =
+                    serde_json::from_slice(body).map_err(|_| invalid())?;
+                if patch.tls_enabled.is_none() && patch.tags.is_none() {
+                    return Err(invalid());
+                }
+                if let Some(tls) = patch.tls_enabled {
+                    item.insert(ATTR_TLS_ENABLED.into(), AttributeValue::Bool(tls));
+                }
+                if let Some(tags) = patch.tags {
+                    validate_tags(&tags)?;
+                    item.insert(
+                        ATTR_TAGS.into(),
+                        AttributeValue::M(
+                            tags.into_iter()
+                                .map(|(k, v)| (k, AttributeValue::S(v)))
+                                .collect(),
+                        ),
+                    );
+                }
+                item.insert(ATTR_VERSION.into(), AttributeValue::S(new_version()));
+                (id.clone(), item, condition, revision)
+            }
+            Action::Recover => return Err(Error::Unauthorized),
+        };
+        bind(&mut item, &id, self.scope, revision)?;
+        Ok((
+            id,
+            Write::Put {
+                table_id,
+                item,
+                condition: Some(condition),
+            },
+        ))
+    }
 }

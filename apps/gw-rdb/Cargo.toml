@@ -33,6 +33,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+stack = { path = "../../crates/stack" }
 branch = { path = "../../crates/branch" }
 gamja-console = { path = "../console", default-features = false, features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }

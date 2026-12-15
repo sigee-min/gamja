@@ -8,7 +8,10 @@ use gamja_gw_rdb::{
     auth::RdsDataVerifier,
     data_api::{
         DataApiOptions, RdsDataApiApp,
-        secret::{HttpSecretsManagerResolver, SecretResolver},
+        secret::{
+            HttpSecretsManagerResolver, RolePassword, RolePasswordRequest, SecretLookupCreds,
+            SecretResolver,
+        },
         serve_data_api,
     },
 };
@@ -32,6 +35,7 @@ async fn mock_id_vault(
     pki: &ClusterTestPki,
     roles: Arc<Mutex<Vec<PeerRole>>>,
     stopping: watch::Receiver<bool>,
+    response: &'static str,
 ) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -41,7 +45,7 @@ async fn mock_id_vault(
             if let Some(peer) = verified_peer(req.extensions()) {
                 roles.lock().push(peer.role);
             }
-            Response::new(Full::new(Bytes::from_static(SECRET_JSON.as_bytes())))
+            Response::new(Full::new(Bytes::from_static(response.as_bytes())))
         }
     };
     tokio::spawn(serve_api_http(
@@ -64,7 +68,8 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
     let pki = ClusterTestPki::new();
     let (stop_tx, stop_rx) = watch::channel(false);
     let vault_roles = Arc::new(Mutex::new(Vec::new()));
-    let vault_port = mock_id_vault(&pki, Arc::clone(&vault_roles), stop_rx.clone()).await;
+    let vault_port =
+        mock_id_vault(&pki, Arc::clone(&vault_roles), stop_rx.clone(), SECRET_JSON).await;
     let resolver: Arc<dyn SecretResolver> = Arc::new(
         HttpSecretsManagerResolver::new(
             &format!("https://localhost:{vault_port}"),
@@ -136,4 +141,48 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
     );
     stop_tx.send(true).unwrap();
     server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn role_password_uses_one_gateway_lookup_per_attempt() {
+    const ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/app";
+    let pki = ClusterTestPki::new();
+    let (stop, rx) = watch::channel(false);
+    let roles = Arc::new(Mutex::new(Vec::new()));
+    let port=mock_id_vault(&pki,roles.clone(),rx,r#"{"ARN":"arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/app","VersionId":"v2","SecretString":"{\"username\":\"app\",\"password\":\"rotated\"}"}"#).await;
+    let resolver = HttpSecretsManagerResolver::new(
+        &format!("https://localhost:{port}"),
+        "us-east-1",
+        Some(pki.slot(PeerRole::GatewayRdb, "gw-rdb-0")),
+    )
+    .unwrap();
+    let creds = SecretLookupCreds {
+        access_key: "test".into(),
+        secret_key: Zeroizing::new("test-secret".into()),
+        session_token: None,
+    };
+    let lookup = |req| resolver.resolve_role_password(ARN, "app", req, &creds);
+    assert!(
+        matches!(lookup(RolePasswordRequest::Observe).await.unwrap(),RolePassword::Current(version) if version=="v2")
+    );
+    assert!(
+        lookup(RolePasswordRequest::Apply {
+            expected_version: "v1"
+        })
+        .await
+        .is_err()
+    );
+    let RolePassword::Verified { version, verifier } = lookup(RolePasswordRequest::Apply {
+        expected_version: "v2",
+    })
+    .await
+    .unwrap() else {
+        panic!("missing verifier")
+    };
+    assert_eq!(version, "v2");
+    let scram = contracts::rdb::ScramVerifier::parse(&verifier).unwrap();
+    assert!(scram.verify_cleartext("rotated"));
+    assert!(!scram.verify_cleartext("old"));
+    assert_eq!(roles.lock().as_slice(), &[PeerRole::GatewayRdb; 3]);
+    stop.send(true).unwrap();
 }

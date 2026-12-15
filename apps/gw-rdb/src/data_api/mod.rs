@@ -11,6 +11,7 @@ pub(crate) mod plane;
 mod result_cap;
 mod rollback;
 pub mod secret;
+mod stack;
 pub mod tx_token;
 pub mod types;
 
@@ -160,6 +161,12 @@ impl RdsDataApiApp {
 
             let mut truncated = false;
             let result = match path {
+                _ if parts
+                    .headers
+                    .contains_key(contracts::headers::STACK_MUTATION) =>
+                {
+                    self.handle_stack(preauth, sig_req, transport).await
+                }
                 "/Execute" => self
                     .handle_execute(preauth, sig_req, body_bytes.as_bytes(), transport)
                     .await

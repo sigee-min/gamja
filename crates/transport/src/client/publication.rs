@@ -15,6 +15,8 @@ pub(crate) fn destination(call: &ServiceCall) -> (PeerRole, &'static str) {
         Kind::Function | Kind::FunctionCode => {
             (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC)
         }
+        Kind::KvCluster => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
+        Kind::RdbDatabase | Kind::RdbRole => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
         Kind::Table => (PeerRole::GatewayTable, wire::table::PATH_OP),
         Kind::Queue => (
             PeerRole::GatewaySqs,

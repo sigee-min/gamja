@@ -65,6 +65,7 @@ impl RdbGatewayNode {
                 config.max_clock_skew_seconds,
                 Some(Arc::clone(&authority)),
             )
+            .with_stack_pool(pool.clone())
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
 

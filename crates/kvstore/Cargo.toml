@@ -10,6 +10,7 @@ description = "Stateless RESP2/RESP3 streaming codec and TablePort DDB command e
 bytes = { workspace = true }
 contracts = { path = "../contracts", features = ["table"] }
 model = { path = "../model" }
+serde_json.workspace = true
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 

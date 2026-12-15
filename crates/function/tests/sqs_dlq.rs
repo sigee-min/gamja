@@ -1680,7 +1680,11 @@ mod real_storage {
                 clock.clone(),
             )
         };
+        // Join each replica's background driver before advancing their manual
+        // clock. A concurrent tick can dequeue a timer before it makes the
+        // message visible, leaving our synchronous tick with nothing to drive.
         let primary = engine_for(0);
+        primary.shutdown().await;
         let before = SqsAsyncInvocationQueue::ensure(primary.clone(), REGION)
             .await
             .unwrap();
@@ -1713,7 +1717,6 @@ mod real_storage {
                 .ordinal,
             2
         );
-        primary.shutdown().await;
         active.store(1, Ordering::SeqCst);
         assert!(
             before
@@ -1723,6 +1726,7 @@ mod real_storage {
         );
 
         let promoted = engine_for(1);
+        promoted.shutdown().await;
         let after = SqsAsyncInvocationQueue::ensure(promoted.clone(), REGION)
             .await
             .unwrap();
@@ -1800,7 +1804,6 @@ mod real_storage {
                 assert_eq!(count, 0, "replica {replica}, queue {name}");
             }
         }
-        promoted.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
