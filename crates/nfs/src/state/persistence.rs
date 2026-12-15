@@ -22,14 +22,13 @@ const MAX_RECOVERY_CLIENTS: usize = 2048;
 const EPOCH_CAS_ATTEMPTS: usize = 8;
 
 /// Expired client identity paired with the specific incarnation (`clientid`) being retired.
-/// `None` represents a legacy row that lacked an `"incarnation"` attribute at recovery load time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExpiredClient {
     pub identity: [u8; 32],
-    pub incarnation: Option<u64>,
+    pub incarnation: u64,
 }
 
-pub(crate) type ClientIncarnations = HashMap<[u8; 32], Option<u64>>;
+pub(crate) type ClientIncarnations = HashMap<[u8; 32], u64>;
 
 /// Stateless, `Sync` persistence adapter over `_gamja.nfs.leases`.
 ///
@@ -180,23 +179,16 @@ impl Persistence {
         &self,
         partition_key: &str,
         record_key: &str,
-        incarnation: Option<u64>,
+        incarnation: u64,
     ) -> Result<()> {
         let tid = self.table_id()?;
-        let condition = match incarnation {
-            Some(inc) => ConditionExpr {
-                expression: "incarnation = :inc".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::from([(
-                    ":inc".to_owned(),
-                    AttributeValue::B(inc.to_be_bytes().to_vec()),
-                )]),
-            },
-            None => ConditionExpr {
-                expression: "attribute_not_exists(incarnation)".to_owned(),
-                expr_attr_names: BTreeMap::new(),
-                expr_attr_values: BTreeMap::new(),
-            },
+        let condition = ConditionExpr {
+            expression: "incarnation = :inc".to_owned(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":inc".to_owned(),
+                AttributeValue::B(incarnation.to_be_bytes().to_vec()),
+            )]),
         };
         match self.tables.tables().delete_item(&DeleteItemReq {
             table_id: tid,
@@ -221,9 +213,9 @@ impl Persistence {
         Ok(Some((control, rev)))
     }
 
-    fn query_client_records(&self) -> Result<BTreeMap<[u8; 32], Option<u64>>> {
+    fn query_client_records(&self) -> Result<ClientIncarnations> {
         let tid = self.table_id()?;
-        let mut clients = BTreeMap::new();
+        let mut clients = ClientIncarnations::new();
         let mut cursor = None;
         loop {
             let resp = self
@@ -266,15 +258,11 @@ impl Persistence {
                 if record_key.as_str() != client_record_key(&id) {
                     return Err(NfsError(SERVERFAULT));
                 }
-                let incarnation = match item.get("incarnation") {
-                    None => None,
-                    Some(AttributeValue::B(b)) if b.len() == 8 => {
-                        let mut arr = [0u8; 8];
-                        arr.copy_from_slice(b);
-                        Some(u64::from_be_bytes(arr))
-                    }
-                    Some(_) => return Err(NfsError(SERVERFAULT)),
+                let Some(AttributeValue::B(bytes)) = item.get("incarnation") else {
+                    return Err(NfsError(SERVERFAULT));
                 };
+                let incarnation =
+                    model::binary::read_u64_be(bytes).map_err(|_| NfsError(SERVERFAULT))?;
                 if clients.insert(id, incarnation).is_some() || clients.len() > MAX_RECOVERY_CLIENTS
                 {
                     return Err(NfsError(SERVERFAULT));
@@ -302,8 +290,7 @@ impl Persistence {
         };
         let records = self.query_client_records()?;
         control.identities = records.keys().copied().collect();
-        let incarnations = records.into_iter().collect();
-        Ok(Some((Bytes::from(control.encode()?), incarnations)))
+        Ok(Some((Bytes::from(control.encode()?), records)))
     }
 
     /// Persist per-client recovery rows (`client/<id_hex>`) and update `meta/epoch` using
@@ -314,23 +301,20 @@ impl Persistence {
             check_monotonic(&existing, &target)?;
         }
 
-        let current_clients: BTreeSet<[u8; 32]> =
-            self.query_client_records()?.into_keys().collect();
-        for id in target.identities.difference(&current_clients) {
-            let framed = seal_framed(id);
-            let _ = self
-                .put_bytes_with_incarnation(
-                    &self.export_hex,
-                    &client_record_key(id),
-                    &framed,
-                    None,
-                    Some(0),
-                    None,
-                )
-                .map_err(error)?;
+        let records = self.query_client_records()?;
+        for id in &target.identities {
+            if !records.contains_key(id) {
+                self.put_client_record(*id, 0)?;
+            }
         }
-        for id in current_clients.difference(&target.identities) {
-            self.delete_row(&self.export_hex, &client_record_key(id))?;
+        for (id, incarnation) in records {
+            if !target.identities.contains(&id) {
+                self.delete_row_if_incarnation(
+                    &self.export_hex,
+                    &client_record_key(&id),
+                    incarnation,
+                )?;
+            }
         }
 
         let meta_only = Control {
@@ -410,7 +394,7 @@ impl Persistence {
 
     pub fn remove_client_lease(&self, identity: [u8; 32], incarnation: u64) -> Result<()> {
         let pk = format!("{}:{}", self.export_hex, model::hex::encode(&identity));
-        self.delete_row_if_incarnation(&pk, "lease", Some(incarnation))
+        self.delete_row_if_incarnation(&pk, "lease", incarnation)
     }
 
     /// Delete per-client recovery (`client/<id_hex>`) and lease rows for expired clients

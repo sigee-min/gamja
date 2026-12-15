@@ -17,22 +17,15 @@ pub use contracts::table::decision::TX_TOKEN_TTL_MS;
 /// Retention window for `2pc_done/` commit/abort decision markers (10 minutes, matching `TX_TOKEN_TTL_MS`).
 pub const TX_DONE_TTL_MS: u64 = TX_TOKEN_TTL_MS;
 
-const DONE_MARKER_BYTES: usize = 9;
-const BOUND_MARKER_BYTES: usize = DONE_MARKER_BYTES + 8 + 32;
+const DONE_PREFIX_BYTES: usize = 9;
+const BOUND_MARKER_BYTES: usize = DONE_PREFIX_BYTES + 8 + 32;
 const TOKEN_RECORD_BYTES: usize = 40;
 const GC_KIND_PREPARE: u8 = b'p';
 const GC_KIND_DONE: u8 = b'd';
 const GC_KIND_TOKEN: u8 = b't';
 
-pub(super) fn encode_done_marker(committed: bool, decided_at_ms: u64) -> [u8; DONE_MARKER_BYTES] {
-    let mut out = [0u8; DONE_MARKER_BYTES];
-    out[0] = u8::from(committed);
-    out[1..9].copy_from_slice(&decided_at_ms.to_be_bytes());
-    out
-}
-
 pub(super) fn decode_done_marker(done: &[u8]) -> Result<(bool, u64)> {
-    if done.len() != DONE_MARKER_BYTES && done.len() != BOUND_MARKER_BYTES {
+    if done.len() != BOUND_MARKER_BYTES {
         return Err(Error::corruption("invalid 2pc_done marker length"));
     }
     let committed = match done[0] {
@@ -132,19 +125,14 @@ fn owner_digest(id: DecisionId, incarnation: u64) -> [u8; 32] {
 }
 
 // The table namespace and absent authority are implicit for local decisions.
-// All other decisions retain their full scope and authority. Legacy evidence
-// has the full decision but no incarnation. Each form has a distinct length.
-fn decode_owner(mut owner: model::binary::ByteCursor<'_>) -> Result<(DecisionId, Option<u64>)> {
+// All other decisions retain their full scope and authority.
+fn decode_owner(mut owner: model::binary::ByteCursor<'_>) -> Result<(DecisionId, u64)> {
     let id = if owner.remaining().len() == 16 + 8 {
         DecisionId::table(TransactId(owner.read_bytes()?))
     } else {
         DecisionId::decode_from(&mut owner)?
     };
-    let incarnation = if owner.is_empty() {
-        None
-    } else {
-        Some(owner.read_u64_be()?)
-    };
+    let incarnation = owner.read_u64_be()?;
     owner.finish()?;
     Ok((id, incarnation))
 }
@@ -153,17 +141,14 @@ pub(super) fn replay(
     raw: &[u8],
     table: TableId,
     id: DecisionId,
-    incarnation: Option<u64>,
+    incarnation: u64,
 ) -> Result<(bool, u64)> {
     let result = decode_done_marker(raw)?;
-    let owner = &raw[DONE_MARKER_BYTES..];
-    let matches = match incarnation {
-        None => owner.is_empty(),
-        Some(i) => owner
-            .strip_prefix(&table.get().to_be_bytes())
-            .is_some_and(|digest| digest == owner_digest(id, i)),
-    };
-    if !matches {
+    let owner = &raw[DONE_PREFIX_BYTES..];
+    if owner
+        .strip_prefix(&table.get().to_be_bytes())
+        .is_none_or(|digest| digest != owner_digest(id, incarnation))
+    {
         return Err(contracts::table::TableConflict::PreparedItemChanged.into());
     }
     Ok(result)
@@ -210,7 +195,8 @@ pub(super) fn write_done_marker_tx(
     let expires_at_ms = decided_at_ms.saturating_add(TX_DONE_TTL_MS);
     let gc_key = gc_done_key(expires_at_ms, action, partition)?;
     let mut marker = Vec::with_capacity(BOUND_MARKER_BYTES);
-    marker.extend_from_slice(&encode_done_marker(committed, decided_at_ms));
+    marker.push(u8::from(committed));
+    marker.extend_from_slice(&decided_at_ms.to_be_bytes());
     marker.extend_from_slice(&table.get().to_be_bytes());
     marker.extend_from_slice(&owner_digest(decision_id, incarnation));
     tx.put(&done_key, &marker)?;
@@ -233,7 +219,7 @@ enum GcEntry {
         table_id: TableId,
     },
     Done {
-        incarnation: Option<u64>,
+        incarnation: u64,
         decision_id: DecisionId,
         expires_at_ms: u64,
         tx_id: TransactId,
@@ -448,13 +434,16 @@ fn sweep_one_gc_entry(engine: &TableEngine, entry: GcEntry) -> Result<bool> {
                     return Ok(false);
                 }
                 let done_key = tx_done_key(*tx_id, *partition_id)?;
-                tx.delete(gc_key)?;
-                if let Some((_, decided_at_ms)) = tx.with_value(&done_key, |raw| {
-                    replay(raw, table_id, *decision_id, *incarnation)
-                })? && *expires_at_ms == decided_at_ms.saturating_add(TX_DONE_TTL_MS)
-                {
-                    tx.delete(&done_key)?;
+                let (_, decided_at_ms) = tx
+                    .with_value(&done_key, |raw| {
+                        replay(raw, table_id, *decision_id, *incarnation)
+                    })?
+                    .ok_or_else(|| Error::corruption("missing 2pc_done marker"))?;
+                if *expires_at_ms != decided_at_ms.saturating_add(TX_DONE_TTL_MS) {
+                    return Err(Error::corruption("2pc_done expiry mismatch"));
                 }
+                tx.delete(gc_key)?;
+                tx.delete(&done_key)?;
                 Ok(true)
             }
             GcEntry::Token {

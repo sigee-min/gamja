@@ -215,10 +215,7 @@ impl TableEngine {
             check_name(snap, &s.name)?;
             self.ensure_no_prepared_rows(s.id)?;
             let name = snap.get(&global_table_name_key(&s.name)?)?;
-            let current = snap.get_with(
-                &keys::meta_key(s.id, b"schema")?,
-                decode_persisted_table_schema,
-            )?;
+            let current = snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?;
             if plan.change.creates() {
                 let watermark = snap
                     .get_with(&table_id_watermark_key()?, decode_table_id_watermark)?
@@ -277,10 +274,7 @@ impl TableEngine {
                 return Ok(());
             }
             a.verify(snap, s)?;
-            let current = snap.get_with(
-                &keys::meta_key(s.id, b"schema")?,
-                decode_persisted_table_schema,
-            )?;
+            let current = snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?;
             if current != plan.target()? {
                 self.project_ddl(tx, plan)?;
             }
@@ -306,10 +300,8 @@ impl TableEngine {
                 return Ok(());
             }
             a.verify(snap, s)?;
-            if snap.get_with(
-                &keys::meta_key(s.id, b"schema")?,
-                decode_persisted_table_schema,
-            )? != plan.target()?
+            if snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?
+                != plan.target()?
             {
                 return Err(Error::conflict("partition not installed"));
             }

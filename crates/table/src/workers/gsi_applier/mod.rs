@@ -43,8 +43,10 @@ impl<'a> GsiApplier<'a> {
     /// Polls ordered `/cdc/` records strictly after `req.after_sequence` up to `req.limit`.
     pub fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         req.validate()?;
-        let schema = self.engine.get_table_schema(req.table_id)?;
         let snap = self.engine.store.snapshot()?;
+        let schema = self
+            .engine
+            .get_table_schema_from_snap(&snap, req.table_id)?;
         let high_watermark = read_u64_meta_snap(&snap, req.table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
         let stream_generations = load_stream_gens_for_poll(&snap, &schema)?;
         let records = scan_cdc_after_snap(

@@ -60,15 +60,9 @@ impl LockWitness<'_> {
 }
 
 fn verify_prepared_lock(tx: &TableWriteTx, rec: &PreparedTxRecord, incarnation: u64) -> Result<()> {
-    let mut expected = rec.row_lock();
-    let actual = tx
-        .with_value(&rec.lock_key, RowLock::decode)?
-        .ok_or(TableConflict::PreparedItemChanged)?;
-    // A legacy lock can only be released alongside its exact, incarnation-checked prepare.
-    if actual.incarnation.is_none() {
-        expected.incarnation = None;
-    }
-    if actual != expected || rec.incarnation != incarnation {
+    if rec.incarnation != incarnation
+        || tx.with_value(&rec.lock_key, RowLock::decode)? != Some(rec.row_lock())
+    {
         return Err(TableConflict::PreparedItemChanged.into());
     }
     Ok(())
@@ -301,8 +295,7 @@ impl TableEngine {
         let table_id = req.action.table_id();
         let incarnation = self.get_table_schema(table_id)?.incarnation_fingerprint();
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
-        let check_marker =
-            |raw: &[u8]| gc::replay(raw, table_id, req.decision_id, Some(incarnation));
+        let check_marker = |raw: &[u8]| gc::replay(raw, table_id, req.decision_id, incarnation);
         if let Some(resp) = self.resolve_prepare(req)? {
             // A terminal decision may outlive its table. A retained local
             // marker must belong to this incarnation before replaying a vote.

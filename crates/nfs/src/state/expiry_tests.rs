@@ -198,6 +198,7 @@ fn expiry_scan_amortization_grace_deadline_and_handoff_hint_invalidation() {
     rest.lease = Duration::from_secs(60);
 
     rest.recovery.insert([9; 32]);
+    rest.recovery_incarnations.insert([9; 32], 9);
     rest.grace_until = Instant::now() + Duration::from_secs(10);
     rest.expire_if_due(&fs).unwrap();
     assert!(
@@ -473,7 +474,7 @@ fn deferred_expiry_does_not_delete_reconfirmed_client_incarnation() {
 }
 
 #[test]
-fn legacy_recovery_expiry_fences_reconfirmation_and_rejects_malformed_incarnation() {
+fn restart_fences_reconfirmation_and_rejects_missing_or_malformed_incarnation() {
     use contracts::table::{
         AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey,
         platform_specs::nfs_leases_spec,
@@ -486,17 +487,15 @@ fn legacy_recovery_expiry_fences_reconfirmation_and_rejects_malformed_incarnatio
     let mut initial =
         State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
 
-    // 1. Confirm two clients so valid framed recovery & lease rows exist.
-    let (c_exp, k_exp) = initial.set_client(b"legacy-expire", [1; 8], 0).unwrap();
+    // Confirm two clients so valid framed recovery and lease rows exist.
+    let (c_exp, k_exp) = initial.set_client(b"restart-expire", [1; 8], 0).unwrap();
     initial.confirm(c_exp, k_exp, 0, &fs).unwrap();
     let id_expire = initial.clients.get(&c_exp).unwrap().identity;
 
-    let (c_rec, k_rec) = initial.set_client(b"legacy-reconfirm", [2; 8], 0).unwrap();
+    let (c_rec, k_rec) = initial.set_client(b"restart-reconfirm", [2; 8], 0).unwrap();
     initial.confirm(c_rec, k_rec, 0, &fs).unwrap();
     let id_reconfirm = initial.clients.get(&c_rec).unwrap().identity;
 
-    // Strip the `incarnation` attribute from both client recovery & lease rows to simulate
-    // legacy rows persisted before incarnation metadata existed.
     let client = store.client();
     let tid = client.ensure_table(&nfs_leases_spec()).unwrap();
     let mutate_row = |pk: &str, sk: &str, f: &dyn Fn(&mut BTreeMap<String, AttributeValue>)| {
@@ -526,46 +525,35 @@ fn legacy_recovery_expiry_fences_reconfirmation_and_rejects_malformed_incarnatio
             })
             .unwrap();
     };
-    for id in [id_expire, id_reconfirm] {
-        let id_hex = model::hex::encode(&id);
-        mutate_row(&export_hex, &format!("client/{id_hex}"), &|item| {
-            assert!(item.remove("incarnation").is_some());
-        });
-        mutate_row(&format!("{export_hex}:{id_hex}"), "lease", &|item| {
-            assert!(item.remove("incarnation").is_some());
-        });
-    }
-
-    // 2. Restart: both legacy rows load with missing (`None`) incarnation metadata.
     let mut restarted =
         State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)).unwrap();
     assert!(restarted.recovery.contains(&id_expire));
     assert!(restarted.recovery.contains(&id_reconfirm));
-    assert_eq!(restarted.recovery_incarnations.get(&id_expire), Some(&None));
+    assert_eq!(
+        restarted.recovery_incarnations.get(&id_expire),
+        Some(&c_exp)
+    );
     assert_eq!(
         restarted.recovery_incarnations.get(&id_reconfirm),
-        Some(&None)
+        Some(&c_rec)
     );
 
-    // 3. Expire the grace window in memory; hold PendingExpiryPersist to simulate a paused worker.
+    // Hold the expired recovery records to simulate a paused worker.
     restarted.grace_until = Instant::now() - Duration::from_secs(1);
     restarted.next_expiry = None;
-    let paused_legacy_expiry = restarted
+    let paused_expiry = restarted
         .reap_expired_in_memory(&fs)
         .unwrap()
-        .expect("expired legacy recovery clients must produce deferred persistence");
-    assert_eq!(paused_legacy_expiry.removed_count(), 2);
+        .expect("expired recovery clients must produce deferred persistence");
+    assert_eq!(paused_expiry.removed_count(), 2);
 
-    // 4. Before persistence runs, `legacy-reconfirm` concurrently re-registers and confirms,
-    //    writing an explicit non-zero `incarnation` attribute.
+    // Reconfirm one identity before the paused worker persists expiry.
     let (c_new, k_new) = restarted
-        .set_client(b"legacy-reconfirm", [2; 8], 0)
+        .set_client(b"restart-reconfirm", [2; 8], 0)
         .unwrap();
     restarted.confirm(c_new, k_new, 0, &fs).unwrap();
 
-    // 5. Paused worker flushes legacy expiry: `legacy-expire` (attribute still absent) must be
-    //    deleted, while `legacy-reconfirm` (explicit incarnation present) must survive.
-    paused_legacy_expiry.persist().unwrap();
+    paused_expiry.persist().unwrap();
     assert!(!restarted.persistence.has_client_lease(id_expire).unwrap());
     assert!(
         restarted
@@ -579,8 +567,24 @@ fn legacy_recovery_expiry_fences_reconfirmation_and_rejects_malformed_incarnatio
     assert!(!reloaded.recovery.contains(&id_expire));
     assert!(reloaded.recovery.contains(&id_reconfirm));
 
-    // 6. Malformed (non-8-byte) `incarnation` metadata must fail closed on recovery load.
+    // Neither a missing nor a short incarnation permits recovery.
     let sk = format!("client/{}", model::hex::encode(&id_reconfirm));
+    mutate_row(&export_hex, &sk, &|item| {
+        assert_eq!(
+            item.remove("incarnation"),
+            Some(AttributeValue::B(c_new.to_be_bytes().to_vec()))
+        );
+    });
+    assert!(matches!(
+        State::load_tables(store.client(), export, 16, 64, Duration::from_secs(10)),
+        Err(NfsError(SERVERFAULT))
+    ));
+    assert!(
+        restarted
+            .persistence
+            .has_client_lease(id_reconfirm)
+            .unwrap()
+    );
     mutate_row(&export_hex, &sk, &|item| {
         item.insert("incarnation".to_owned(), AttributeValue::B(vec![1, 2, 3]));
     });

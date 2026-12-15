@@ -1584,27 +1584,24 @@ fn current_schema_and_create_frames_reject_retired_tags() {
         decode_rpc_response(&encode_rpc_response(&list).unwrap()).unwrap(),
         list
     );
-    let mut standalone = encode_table_schema(&schema).unwrap();
+    let standalone = encode_table_schema(&schema).unwrap();
     assert_eq!(standalone[6], 11);
-    assert_eq!(decode_persisted_table_schema(&standalone).unwrap(), schema);
+    assert_eq!(decode_table_schema(&standalone).unwrap(), schema);
     // Older stored schemas omitted revision and stream metadata, and kind 2 also omitted incarnation.
     let len = standalone.len();
+    for end in 0..len {
+        assert!(decode_table_schema(&standalone[..end]).is_err());
+    }
     for (tag, missing) in [(10, 9), (2, 17)] {
-        standalone.truncate(len - missing);
+        let mut standalone = standalone.clone();
         standalone[6] = tag;
         assert!(decode_table_schema(&standalone).is_err());
-        let mut expected = schema.clone();
-        if tag == 2 {
-            expected.incarnation = 0;
-        }
-        assert_eq!(
-            decode_persisted_table_schema(&standalone).unwrap(),
-            expected
-        );
-        assert!(decode_persisted_table_schema(&standalone[..standalone.len() - 1]).is_err());
+        standalone.truncate(len - missing);
+        assert!(decode_table_schema(&standalone).is_err());
+        assert!(decode_table_schema(&standalone[..standalone.len() - 1]).is_err());
         let mut trailing = standalone.clone();
         trailing.push(0);
-        assert!(decode_persisted_table_schema(&trailing).is_err());
+        assert!(decode_table_schema(&trailing).is_err());
     }
     let create = TableRpcRequest::CreateTable(Box::new(schema.into()));
     let mut bytes = encode_rpc_request(&create).unwrap();

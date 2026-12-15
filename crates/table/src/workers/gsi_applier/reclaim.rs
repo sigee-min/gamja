@@ -11,7 +11,9 @@ use crate::{
         codec::{decode_cdc_from_snapshot_with_limit, release_slab_blob_tx},
         projection::{load_counters_tx, save_counters_tx},
         store_io::scan_snapshot_range,
-        stream_gen::{find_prunable_stream_gen_labels, prune_stream_gens_tx},
+        stream_gen::{
+            find_prunable_stream_gen_labels, load_stored_stream_gens_tx, prune_stream_gens_tx,
+        },
     },
     keys,
 };
@@ -170,6 +172,7 @@ impl GsiApplier<'_> {
             if current.incarnation_fingerprint() != incarnation_fp {
                 return Ok(0);
             }
+            load_stored_stream_gens_tx(tx, table_id, current.stream_specification.as_ref())?;
             let upper = if has_async_gsi(&current) {
                 read_u64_meta_tx(tx, table_id, GSI_CURSOR_META, INVALID_GSI_ACK)?
             } else {
@@ -236,7 +239,7 @@ impl GsiApplier<'_> {
             if current.incarnation_fingerprint() != incarnation_fp {
                 return Ok(false);
             }
-            prune_stream_gens_tx(tx, table_id, &prunable)
+            prune_stream_gens_tx(tx, &current, &prunable)
         })?;
         if pruned {
             self.engine

@@ -183,14 +183,15 @@ impl State {
         config: &Config,
         token: &HandoffToken,
     ) -> Result<(Self, ReplayLog)> {
-        let current = persistence
-            .load_control()?
+        let (current, incarnations) = persistence
+            .load_control_with_incarnations()?
             .ok_or(NfsError(STALE_CLIENTID))?;
         let bytes = persistence.load_handoff(token.id)?.ok_or(NfsError(NOENT))?;
         let mut decoded = decode(persistence, fs.export_id(), config, token, &bytes)?;
         if current != decoded.control {
             return Err(NfsError(STALE_CLIENTID));
         }
+        decoded.state.recovery_incarnations = incarnations;
         let mut opened = Vec::with_capacity(decoded.state.opens.len());
         for open in decoded.state.opens.values() {
             let attrs = match fs.getattr(open.inode) {

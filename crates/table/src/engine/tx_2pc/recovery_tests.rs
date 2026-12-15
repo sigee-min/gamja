@@ -245,7 +245,7 @@ fn check_clean(cluster: &mut K4TableCluster) -> Result<()> {
 }
 
 #[test]
-fn direct_commit_checks_the_lock_and_can_drain_a_legacy_prepare() -> Result<()> {
+fn direct_commit_requires_matching_lock_incarnation() -> Result<()> {
     let (_dir, store, engine) = crate::test_support::temp_engine("direct-prepare.img")?;
     let clock = Arc::new(AtomicU64::new(1_000));
     let authority = Arc::new(Authority::default());
@@ -266,19 +266,20 @@ fn direct_commit_checks_the_lock_and_can_drain_a_legacy_prepare() -> Result<()> 
         .get_with(&lock_key, RowLock::decode)?
         .unwrap();
     let id = engine.get_table_schema(TABLE)?.incarnation_fingerprint();
-    assert_eq!(lock.incarnation, Some(id));
-    let mut replace = |incarnation| {
-        lock.incarnation = incarnation;
+    assert_eq!(lock.incarnation, id);
+    let original = lock.encode()?;
+    let replace = |bytes: &[u8]| {
         engine.execute_write_tx(
             TABLE,
             &WriteContext {
                 table_id: TABLE,
                 kind: WriteOpKind::PrepareTransact,
             },
-            |tx| tx.put(&lock_key, &lock.encode()?),
+            |tx| tx.put(&lock_key, bytes),
         )
     };
-    replace(Some(id ^ 1))?;
+    lock.incarnation ^= 1;
+    replace(&lock.encode()?)?;
     authority.records.finish(req.tx_id, Outcome::Commit);
     let commit = CommitTransactReq {
         decision_id: req.decision_id,
@@ -291,7 +292,18 @@ fn direct_commit_checks_the_lock_and_can_drain_a_legacy_prepare() -> Result<()> 
         Some(TableConflict::PreparedItemChanged)
     );
     assert!(store.snapshot()?.get(&lock_key)?.is_some());
-    replace(None)?;
+    let magic = model::binary::Magic::TableLockRecord.as_bytes();
+    let body = model::binary::verify_blake3_frame(&original, magic, 8)?;
+    for missing in [1, 8] {
+        let short = model::binary::seal_blake3_frame(magic, &body[..body.len() - missing]);
+        replace(&short)?;
+        assert!(engine.commit_transact(&commit).is_err());
+        assert_eq!(
+            store.snapshot()?.get(&lock_key)?.unwrap().as_ref(),
+            short.as_slice()
+        );
+    }
+    replace(&original)?;
     engine.commit_transact(&commit)?;
     assert_eq!(get(&engine, TABLE, tkey("4", None), true)?, Some(row("4")));
     engine.delete_table(TABLE)?;
@@ -302,6 +314,34 @@ fn direct_commit_checks_the_lock_and_can_drain_a_legacy_prepare() -> Result<()> 
     assert!(get(&engine, TABLE, tkey("4", None), true)?.is_none());
     engine.delete_table(TABLE)?;
     clock.store(u64::MAX, Ordering::SeqCst);
+    let gc_key = gc::gc_done_key(1_000 + TX_DONE_TTL_MS, req.tx_id, partition_id)?;
+    let done_key = tx_done_key(req.tx_id, partition_id)?;
+    let owner = store.snapshot()?.get(&gc_key)?.unwrap();
+    let marker = store.snapshot()?.get(&done_key)?.unwrap();
+    let overwrite = |key: &[u8], bytes: &[u8]| {
+        engine.execute_write_tx(
+            TABLE,
+            &WriteContext {
+                table_id: TABLE,
+                kind: WriteOpKind::AbortTransact,
+            },
+            |tx| tx.put(key, bytes),
+        )
+    };
+    let mut unbound = TABLE.get().to_be_bytes().to_vec();
+    req.decision_id.encode_into(&mut unbound);
+    for (key, bytes, invalid) in [
+        (&gc_key, &owner, unbound.as_slice()),
+        (&gc_key, &owner, &owner[..owner.len() - 8]),
+        (&gc_key, &owner, &owner[..owner.len() - 1]),
+        (&done_key, &marker, &marker[..9]),
+    ] {
+        overwrite(key, invalid)?;
+        let generation = store.generation()?;
+        assert!(engine.sweep_expired_2pc_state_once(16).is_err());
+        assert_eq!(store.generation()?, generation);
+        overwrite(key, bytes)?;
+    }
     assert_eq!(engine.sweep_expired_2pc_state_once(16)?, 1);
     Ok(())
 }
@@ -398,11 +438,8 @@ fn drop_and_recreate_fence_prepare_and_terminal_replay() -> Result<()> {
                     .snapshot()?
                     .get(&tx_done_key(old.tx_id, pid)?)?
                     .unwrap();
-                assert_eq!(
-                    gc::replay(&marker, TABLE, old.decision_id, Some(id))?.0,
-                    commit
-                );
-                assert!(gc::replay(&marker, TABLE, old.decision_id, Some(replacement)).is_err());
+                assert_eq!(gc::replay(&marker, TABLE, old.decision_id, id)?.0, commit);
+                assert!(gc::replay(&marker, TABLE, old.decision_id, replacement).is_err());
                 authority.records.reserve(new.tx_id, TABLE, pid);
                 engine.prepare_transact_item(&new)?;
             }
@@ -439,7 +476,7 @@ fn row_lock_is_a_sealed_bounded_header() {
         },
         decision: DecisionId::table(BLOCKED),
         expiry: 1234,
-        incarnation: Some(78),
+        incarnation: 78,
     };
     model::binary::assert_sealed_codec_contract(
         &lock,
@@ -490,10 +527,10 @@ fn compact_terminal_evidence_preserves_scope_authority_and_incarnation() -> Resu
             assert_eq!(marker.len() + owner.len() + 8, 9 + 80);
         }
         assert_eq!(gc::terminal_result(&snap, id, p)?, Some(true));
-        assert!(gc::replay(&marker, TABLE, id, Some(43)).is_err());
+        assert!(gc::replay(&marker, TABLE, id, 43).is_err());
         for other in ids.into_iter().filter(|other| *other != id) {
             assert!(gc::terminal_result(&snap, other, p).is_err());
-            assert!(gc::replay(&marker, TABLE, other, Some(42)).is_err());
+            assert!(gc::replay(&marker, TABLE, other, 42).is_err());
         }
     }
     Ok(())

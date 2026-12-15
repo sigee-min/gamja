@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::table::{
     MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType, TableId,
-    TableSchema, decode_persisted_table_schema,
+    TableSchema,
 };
 use model::{
     Error, Result,
@@ -162,47 +162,41 @@ pub(crate) fn load_stored_stream_gens_snap(
         .unwrap_or_default())
 }
 
-fn legacy_active_generation(spec: &StreamSpecification) -> Option<StreamGeneration> {
-    if !spec.enabled {
-        return None;
+fn validate_active(
+    entries: &[StoredStreamGeneration],
+    spec: Option<&StreamSpecification>,
+) -> Result<()> {
+    let mut active = entries.iter().map(|e| &e.generation).filter(|g| g.enabled);
+    let actual = active.next().map(|g| (g.label_ms, Some(g.view_type)));
+    let expected = spec
+        .filter(|s| s.enabled)
+        .map(|s| (s.label_ms, s.view_type));
+    if actual != expected || active.next().is_some() {
+        return Err(Error::corruption("stream generation disagrees with schema"));
     }
-    Some(StreamGeneration {
-        label_ms: spec.label_ms,
-        view_type: spec.view_type?,
-        enabled: true,
-        activation_seq: 1,
-        closure_seq: None,
-    })
+    Ok(())
 }
 
-/// Returns retained stream generations for `PollCdcResp`, falling back to the active schema spec
-/// only if a legacy table enabled streams before generation tracking existed.
 pub(crate) fn load_stream_gens_for_poll(
     snap: &Snapshot,
     schema: &TableSchema,
 ) -> Result<Vec<StreamGeneration>> {
     let stored = load_stored_stream_gens_snap(snap, schema.id)?;
-    if !stored.is_empty() {
-        return Ok(stored.into_iter().map(|e| e.generation).collect());
-    }
-    let schema_key = keys::meta_key(schema.id, b"schema")?;
-    let schema = snap.get_with(&schema_key, decode_persisted_table_schema)?;
-    Ok(schema
-        .as_ref()
-        .and_then(|s| s.stream_specification.as_ref())
-        .and_then(legacy_active_generation)
-        .into_iter()
-        .collect())
+    validate_active(&stored, schema.stream_specification.as_ref())?;
+    Ok(stored.into_iter().map(|e| e.generation).collect())
 }
 
-fn load_stored_stream_gens_tx(
+pub(crate) fn load_stored_stream_gens_tx(
     tx: &TableWriteTx,
     table_id: TableId,
+    spec: Option<&StreamSpecification>,
 ) -> Result<Vec<StoredStreamGeneration>> {
     let key = keys::meta_key(table_id, STREAM_GENS_META)?;
-    Ok(tx
+    let entries = tx
         .with_value(&key, decode_stream_generations)?
-        .unwrap_or_default())
+        .unwrap_or_default();
+    validate_active(&entries, spec)?;
+    Ok(entries)
 }
 
 pub(crate) fn save_stored_stream_gens_tx(
@@ -239,19 +233,8 @@ pub(crate) fn record_stream_transition_tx(
     now_ms: u64,
 ) -> Result<()> {
     let cur_seq = read_u64_meta_tx(tx, table_id, b"cdc_seq", INVALID_CDC_SEQ)?;
-    let mut entries = load_stored_stream_gens_tx(tx, table_id)?;
+    let mut entries = load_stored_stream_gens_tx(tx, table_id, prev_spec)?;
     let orig = entries.clone();
-
-    // Start from the same active range that polling exposed before this transition.
-    if entries.is_empty()
-        && let Some(generation) = prev_spec.and_then(legacy_active_generation)
-    {
-        entries.push(StoredStreamGeneration {
-            generation,
-            disabled_at_ms: None,
-        });
-    }
-
     match next_spec {
         Some(next) if next.enabled => {
             let view_type = next.view_type.ok_or_else(|| {
@@ -366,13 +349,15 @@ pub(crate) fn find_prunable_stream_gen_labels(
 /// Removes closed stream generations whose `label_ms` is in `prunable_labels`.
 pub(crate) fn prune_stream_gens_tx(
     tx: &mut TableWriteTx,
-    table_id: TableId,
+    schema: &TableSchema,
     prunable_labels: &[u64],
 ) -> Result<bool> {
     if prunable_labels.is_empty() {
         return Ok(false);
     }
-    let mut entries = load_stored_stream_gens_tx(tx, table_id)?;
+    let table_id = schema.id;
+    let mut entries =
+        load_stored_stream_gens_tx(tx, table_id, schema.stream_specification.as_ref())?;
     let before = entries.len();
     entries.retain(|e| e.generation.enabled || !prunable_labels.contains(&e.generation.label_ms));
     if entries.len() == before {
@@ -388,7 +373,7 @@ mod tests {
     use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
 
     #[test]
-    fn legacy_view_change_preserves_range_across_failover() -> Result<()> {
+    fn tracked_view_change_preserves_range_across_failover() -> Result<()> {
         use crate::{
             engine::{WriteContext, WriteOpKind},
             test_support::{
@@ -400,7 +385,7 @@ mod tests {
             AttributeValue, PartitionId, PollCdcReq, StreamConsumerPort, TableSchemaUpdate,
         };
 
-        let mut cluster = K4TableCluster::new("legacy-stream-view")?;
+        let mut cluster = K4TableCluster::new("tracked-stream-view")?;
         let table_id = TableId(1);
         let label = 1_700_000_000_000;
         let spec = |view_type: Option<StreamViewType>| StreamSpecification {
@@ -409,7 +394,7 @@ mod tests {
             label_ms: label,
         };
         let update = |view| TableSchemaUpdate::SetStreamSpecification(spec(view));
-        let mut schema = simple_schema(table_id, "legacy_stream", "pk", false);
+        let mut schema = simple_schema(table_id, "tracked_stream", "pk", false);
         schema.stream_specification = Some(spec(Some(StreamViewType::KeysOnly)));
         let req = PollCdcReq {
             table_id,
@@ -432,10 +417,6 @@ mod tests {
                 table_id,
                 [("pk".into(), AttributeValue::S(pk))].into(),
             )?;
-            // Reproduce an enabled table written before generation tracking.
-            engine.execute_write_tx(table_id, &ctx, |tx| {
-                save_stored_stream_gens_tx(tx, table_id, &[])
-            })?;
             let mut before = engine.poll_cdc(&req)?;
             assert_eq!(before.records.len(), 1);
             assert_eq!(before.records[0].sequence, 1);
@@ -491,6 +472,32 @@ mod tests {
             let mut tracked = new.clone();
             tracked.view_type = StreamViewType::KeysOnly;
             assert_eq!(changed.stream_generations[1], tracked);
+            engine.execute_write_tx(table_id, &ctx, |tx| {
+                save_stored_stream_gens_tx(
+                    tx,
+                    table_id,
+                    &[StoredStreamGeneration {
+                        generation: closed.clone(),
+                        disabled_at_ms: Some(1),
+                    }],
+                )
+            })?;
+            assert!(matches!(engine.poll_cdc(&req), Err(Error::Corruption(_))));
+            engine.execute_write_tx(table_id, &ctx, |tx| {
+                save_stored_stream_gens_tx(tx, table_id, &[])
+            })?;
+            assert!(matches!(engine.poll_cdc(&req), Err(Error::Corruption(_))));
+            let expired = engine.clone().with_clock(std::sync::Arc::new(|| u64::MAX));
+            let generation = cluster.primary_stores[shard].generation()?;
+            assert!(matches!(
+                crate::workers::GsiApplier::new(&expired).reclaim_expired_cdc(table_id, 4),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(cluster.primary_stores[shard].generation()?, generation);
+            assert!(matches!(
+                engine.update_table_schema(table_id, 4, &update(None)),
+                Err(Error::Corruption(_))
+            ));
             engine.delete_table(table_id)?;
         }
         assert_zero_residual_storage(&cluster.primary_stores, &[table_id], &cluster.slab)?;
