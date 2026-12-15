@@ -9,11 +9,11 @@
 
 use crate::keys;
 use model::{CachePadded, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, OnceLock, Weak,
+        Arc, LazyLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -278,59 +278,154 @@ impl BranchPinPresenceCache {
     }
 }
 
-type PinCacheShard = CachePadded<RwLock<BTreeMap<[u8; 16], Weak<BranchPinPresenceCache>>>>;
-
-struct PinCacheRegistry {
-    shards: [PinCacheShard; REGISTRY_SHARDS],
+// Each domain expires independently. Only a live commit lock retains the
+// pin cache whose frontier it must acquire.
+#[derive(Default)]
+struct Entry {
+    pins: Weak<BranchPinPresenceCache>,
+    commit: Weak<Domain<Arc<BranchPinPresenceCache>>>,
+    maintenance: Weak<Domain<()>>,
 }
 
-impl PinCacheRegistry {
-    fn new() -> Self {
+type Shard = CachePadded<RwLock<BTreeMap<[u8; 16], Entry>>>;
+static DIRECTORY: LazyLock<[Shard; REGISTRY_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))));
+
+fn shard(id: [u8; 16]) -> &'static Shard {
+    &DIRECTORY[usize::from(id[0] ^ id[15]) & REGISTRY_SHARD_MASK]
+}
+
+fn install<T>(slot: &mut Weak<T>, value: T) -> Arc<T> {
+    let owner = Arc::new(value);
+    *slot = Arc::downgrade(&owner);
+    owner
+}
+
+fn shared<T>(
+    id: [u8; 16],
+    slot: fn(&Entry) -> &Weak<T>,
+    create: impl FnOnce(&mut Entry) -> Arc<T>,
+) -> Arc<T> {
+    let directory = shard(id);
+    let lookup = |entry: &Entry| slot(entry).upgrade();
+    if let Some(live) = directory.read().get(&id).and_then(lookup) {
+        return live;
+    }
+    let mut entries = directory.write();
+    if let Some(live) = entries.get(&id).and_then(lookup) {
+        return live;
+    }
+    entries.retain(|_, e| {
+        e.pins.strong_count() > 0 || e.commit.strong_count() > 0 || e.maintenance.strong_count() > 0
+    });
+    create(entries.entry(id).or_default())
+}
+
+fn new_cache(entry: &mut Entry) -> Arc<BranchPinPresenceCache> {
+    install(&mut entry.pins, BranchPinPresenceCache::new())
+}
+
+/// Reopened stores start in [`STATE_UNKNOWN`].
+pub fn for_store(id: [u8; 16]) -> Arc<BranchPinPresenceCache> {
+    shared(id, |e| &e.pins, new_cache)
+}
+
+/// Never create a cache on a write path that should fall back to scanning pins.
+pub fn lookup_store(id: [u8; 16]) -> Option<Arc<BranchPinPresenceCache>> {
+    shard(id).read().get(&id)?.pins.upgrade()
+}
+
+struct Domain<T> {
+    id: [u8; 16],
+    mutex: Mutex<()>,
+    contention: AtomicU64,
+    frontier: T,
+}
+
+#[derive(Clone)]
+pub struct StoreLock<T>(Arc<Domain<T>>);
+
+pub struct StoreGuard<'a, F> {
+    id: [u8; 16],
+    // Fields drop in declaration order, reversing acquisition.
+    _frontier: F,
+    _mutex: MutexGuard<'a, ()>,
+}
+
+impl<F> StoreGuard<'_, F> {
+    pub fn store_id(&self) -> [u8; 16] {
+        self.id
+    }
+}
+
+impl<T> StoreLock<T> {
+    fn acquire<'a, F>(&'a self, frontier: impl FnOnce(&'a T) -> F) -> StoreGuard<'a, F> {
+        let mutex = self.0.mutex.try_lock().unwrap_or_else(|| {
+            self.0.contention.fetch_add(1, Ordering::Release);
+            self.0.mutex.lock()
+        });
+        StoreGuard {
+            id: self.0.id,
+            _frontier: frontier(&self.0.frontier),
+            _mutex: mutex,
+        }
+    }
+
+    /// Cumulative blocked acquisitions during this domain's lifetime.
+    pub fn contended_waiters(&self) -> u64 {
+        self.0.contention.load(Ordering::Acquire)
+    }
+}
+
+impl<T> Domain<T> {
+    fn new(id: [u8; 16], frontier: T) -> Self {
         Self {
-            shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
+            id,
+            frontier,
+            mutex: Mutex::new(()),
+            contention: AtomicU64::new(0),
         }
     }
 }
 
-static REGISTRY: OnceLock<PinCacheRegistry> = OnceLock::new();
+/// History backfill and GC take this after the catalog lock and before storage.
+pub type HistoryMaintenanceLock = StoreLock<()>;
+pub type HistoryMaintenanceGuard<'a> = StoreGuard<'a, ()>;
 
-#[inline]
-fn registry() -> &'static PinCacheRegistry {
-    REGISTRY.get_or_init(PinCacheRegistry::new)
+pub fn history_maintenance_lock(store: &volume::Store) -> HistoryMaintenanceLock {
+    let id = store.id();
+    StoreLock(shared(
+        id,
+        |e| &e.maintenance,
+        |e| install(&mut e.maintenance, Domain::new(id, ())),
+    ))
 }
-
-#[inline]
-fn shard_index(store_id: [u8; 16]) -> usize {
-    (usize::from(store_id[0]) ^ usize::from(store_id[15])) & REGISTRY_SHARD_MASK
-}
-
-/// Obtain (or initialize) the shared [`BranchPinPresenceCache`] for `store_id`.
-///
-/// Live owners (`BranchStore`, `NativeBlockShard`, `block::approval::View`, `RdbEngine`) hold an
-/// `Arc` to this instance so all pin mutations and writes on the same backing `volume::Store`
-/// coordinate through one cache. Expired `Weak` entries are pruned lazily on insert so closed
-/// stores do not leak memory and reopened stores start conservatively in [`STATE_UNKNOWN`].
-pub fn for_store(store_id: [u8; 16]) -> Arc<BranchPinPresenceCache> {
-    let shard = &registry().shards[shard_index(store_id)];
-    if let Some(existing) = shard.read().get(&store_id).and_then(Weak::upgrade) {
-        return existing;
+impl HistoryMaintenanceLock {
+    pub fn lock(&self) -> HistoryMaintenanceGuard<'_> {
+        self.acquire(|_| ())
     }
-    let mut guard = shard.write();
-    if let Some(existing) = guard.get(&store_id).and_then(Weak::upgrade) {
-        return existing;
-    }
-    guard.retain(|_, weak| weak.strong_count() > 0);
-    let cache = Arc::new(BranchPinPresenceCache::new());
-    guard.insert(store_id, Arc::downgrade(&cache));
-    cache
 }
 
-/// Look up an existing live [`BranchPinPresenceCache`] for `store_id` without creating one.
-pub fn lookup_store(store_id: [u8; 16]) -> Option<Arc<BranchPinPresenceCache>> {
-    registry().shards[shard_index(store_id)]
-        .read()
-        .get(&store_id)
-        .and_then(Weak::upgrade)
+/// RDB takes the commit mutex and writer frontier before TxManager and storage.
+pub type StoreCommitLock = StoreLock<Arc<BranchPinPresenceCache>>;
+pub type StoreCommitGuard<'a> = StoreGuard<'a, RwLockWriteGuard<'a, ()>>;
+
+pub fn store_commit_lock(store: &volume::Store) -> StoreCommitLock {
+    let id = store.id();
+    StoreLock(shared(
+        id,
+        |e| &e.commit,
+        |e| {
+            // Already under the shard write lock. Never re-enter for_store.
+            let pins = e.pins.upgrade().unwrap_or_else(|| new_cache(e));
+            install(&mut e.commit, Domain::new(id, pins))
+        },
+    ))
+}
+impl StoreCommitLock {
+    pub fn lock(&self) -> StoreCommitGuard<'_> {
+        self.acquire(|pins| pins.history_writer())
+    }
 }
 
 /// Check `\x82branch_pin/` presence for `tx` using its store's shared cache when present,
@@ -347,6 +442,7 @@ pub fn has_any_pins_cached_tx(tx: &mut Transaction<'_>) -> Result<bool> {
 mod tests {
     use super::*;
     use std::sync::Barrier;
+    use volume::{Limits, Store, device::Group};
 
     #[test]
     fn fast_path_skips_scans_after_single_absent_warmup() -> Result<()> {
@@ -441,6 +537,161 @@ mod tests {
         cache.settle_after_scan(before, false);
         assert_eq!(cache.state(), STATE_UNKNOWN);
         assert_eq!(cache.mutation_epoch(), 3);
+    }
+
+    fn store(dir: &tempfile::TempDir, index: usize) -> Store {
+        let group = Group::create_image(dir.path().join(format!("{index}.img")), 16 << 20).unwrap();
+        Store::new(group, Limits::default()).unwrap()
+    }
+
+    #[test]
+    fn history_only_lookup_scans_pins_without_creating_a_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = store(&dir, 0);
+        let _history = history_maintenance_lock(&store);
+        let key = keys::branch_pin_key(1, &contracts::branch::BranchId::parse("orders")?);
+        store.transaction(|tx| {
+            assert!(!has_any_pins_cached_tx(tx)?);
+            tx.put(&key, b"pin")?;
+            assert!(has_any_pins_cached_tx(tx)?);
+            Ok(())
+        })?;
+        assert!(lookup_store(store.id()).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn registry_shares_mutex_while_live_and_cleans_up_after_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(&dir, 0);
+        let id = store.id();
+        let history = history_maintenance_lock(&store);
+        assert!(lookup_store(id).is_none());
+        let a = store_commit_lock(&store);
+        let b = store_commit_lock(&store);
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        let pins = for_store(id);
+        assert!(Arc::ptr_eq(&a.0.frontier, &pins));
+        #[cfg(feature = "test-frontier")]
+        {
+            let observer = b.clone();
+            before_next_history_write(move || {
+                assert!(observer.0.mutex.is_locked());
+                assert!(lookup_store(id).unwrap().frontier.try_read().is_some());
+            });
+        }
+        let held = a.lock();
+        #[cfg(feature = "test-frontier")]
+        assert!(BEFORE_WRITE.take().is_none());
+        assert_eq!(held.store_id(), id);
+        assert!(pins.frontier.try_read().is_none());
+        drop(held);
+        assert!(pins.frontier.try_read().is_some());
+        pins.note_pin_created();
+        drop((a, pins));
+        assert!(lookup_store(id).unwrap().is_present());
+        let old = Arc::downgrade(&b.0);
+        drop(b);
+        assert!(old.upgrade().is_none());
+        assert!(lookup_store(id).is_none());
+        assert!(Arc::ptr_eq(&history.0, &history_maintenance_lock(&store).0));
+        let reopened = for_store(id);
+        assert_eq!(reopened.state(), STATE_UNKNOWN);
+        let weak = Arc::downgrade(&history.0);
+        drop(history);
+        assert!(weak.upgrade().is_none());
+        let new = store_commit_lock(&store);
+        assert!(Arc::ptr_eq(&new.0.frontier, &reopened));
+        drop(new);
+        assert!(shard(id).read()[&id].commit.upgrade().is_none());
+        drop(reopened);
+        let mut other = id;
+        other[1] ^= 1;
+        let _owner = for_store(other);
+        assert!(!shard(id).read().contains_key(&id));
+    }
+
+    #[test]
+    fn simultaneous_first_lookup_shares_both_domains_and_the_frontier() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = &store(&dir, 0);
+        let start = &Barrier::new(3);
+        std::thread::scope(|scope| {
+            let commit = scope.spawn(|| {
+                start.wait();
+                store_commit_lock(store)
+            });
+            let history = scope.spawn(|| {
+                start.wait();
+                history_maintenance_lock(store)
+            });
+            start.wait();
+            let pins = for_store(store.id());
+            let a = history_maintenance_lock(store);
+            let b = store_commit_lock(store);
+            assert!(Arc::ptr_eq(&a.0, &history.join().unwrap().0));
+            assert!(Arc::ptr_eq(&b.0, &commit.join().unwrap().0));
+            assert!(Arc::ptr_eq(&b.0.frontier, &pins));
+        });
+    }
+
+    #[test]
+    fn contenders_serialize_only_within_one_store_and_domain() {
+        let dir = tempfile::tempdir().unwrap();
+        // One more real store than shards guarantees a collision.
+        let mut seen = BTreeMap::new();
+        let (a, b) = (0..=REGISTRY_SHARDS)
+            .find_map(|i| {
+                let s = store(&dir, i);
+                let key = std::ptr::from_ref(shard(s.id()));
+                if let Some(first) = seen.remove(&key) {
+                    return Some((first, s));
+                }
+                seen.insert(key, s);
+                None
+            })
+            .unwrap();
+        drop(seen);
+        assert_ne!(a.id(), b.id());
+        let commit = store_commit_lock(&a);
+        let history = history_maintenance_lock(&a);
+        let start = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let held = commit.lock();
+            let maintenance = history.lock();
+            let writer = scope.spawn(|| {
+                start.wait();
+                let lock = store_commit_lock(&a);
+                assert_eq!(lock.lock().store_id(), a.id());
+            });
+            let gc = scope.spawn(|| {
+                start.wait();
+                let lock = history_maintenance_lock(&a);
+                assert_eq!(lock.lock().store_id(), a.id());
+            });
+            start.wait();
+            while commit.contended_waiters() == 0 || history.contended_waiters() == 0 {
+                assert!(!writer.is_finished() && !gc.is_finished());
+                std::thread::yield_now();
+            }
+            // Both waiters are blocked. Neither can retain the directory shard.
+            let other_commit = store_commit_lock(&b);
+            let other_history = history_maintenance_lock(&b);
+            assert_eq!(other_commit.lock().store_id(), b.id());
+            assert_eq!(other_history.lock().store_id(), b.id());
+            assert_eq!(other_commit.contended_waiters(), 0);
+            assert_eq!(other_history.contended_waiters(), 0);
+            drop(maintenance);
+            gc.join().unwrap();
+            assert!(!writer.is_finished());
+            drop(held);
+            writer.join().unwrap();
+        });
+        assert_eq!(commit.contended_waiters(), 1);
+        assert_eq!(history.contended_waiters(), 1);
+        drop(commit);
+        assert_eq!(store_commit_lock(&a).contended_waiters(), 0);
+        assert_eq!(history.contended_waiters(), 1);
     }
 
     #[test]

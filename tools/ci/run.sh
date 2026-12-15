@@ -71,15 +71,15 @@ validate_target() {
   esac
 }
 
-ensure_console_web_dist() {
-  if [[ -f crates/dashboard/ui/dist-user/index.html && -f crates/dashboard/ui/dist-user/assets/console.js && -f crates/dashboard/ui/dist-user/assets/console.css && -f crates/dashboard/ui/dist-admin/index.html && -f crates/dashboard/ui/dist-admin/assets/console.js && -f crates/dashboard/ui/dist-admin/assets/console.css ]]; then
-    return 0
-  fi
-  if [[ ! -d crates/dashboard/web/node_modules ]]; then
-    npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
-  fi
-  npm --prefix crates/dashboard/web run build
-}
+ensure_console_web_dist() (
+  # Use Cargo's freshness decision without building the dashboard dependency tree.
+  cd crates/dashboard
+  local tmp
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  rustc --edition=2024 build.rs -o "$tmp/console-assets"
+  "$tmp/console-assets" --ensure-dist >/dev/null
+)
 
 msa_manifest_query() {
   python3 tools/ci/components.py "$@"

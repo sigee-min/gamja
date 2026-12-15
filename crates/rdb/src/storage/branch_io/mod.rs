@@ -8,12 +8,11 @@ pub(crate) use delta::DeltaCut;
 mod merge;
 mod upgrade;
 pub use adapter::RdbBranchAdapter;
-mod commit_lock;
 mod ops;
 pub(crate) mod preflight;
 mod toast;
 
-pub use commit_lock::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
+pub use branch::pin_cache::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub use ops::{
     BranchCommitRequest, CommitOutcome, LogicalMutation, RangeScanSpec,
     commit_branch_mutations_locked, read_key, scan_prefix_all, visit_prefix_stream,
