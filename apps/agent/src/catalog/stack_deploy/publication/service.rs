@@ -58,6 +58,9 @@ impl ServiceOwner for Owners {
         let kind = match c.kind {
             Kind::Table if !is_platform_table_name(&c.name) => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
+            Kind::KvCluster if c.dependencies.is_empty() => ResourceKind::KvCluster,
+            Kind::RdbDatabase => ResourceKind::RdbDatabase,
+            Kind::RdbRole => ResourceKind::RdbRole,
             Kind::IamPolicy => ResourceKind::IamPolicy,
             Kind::IamRole => ResourceKind::IamRole,
             Kind::Function | Kind::FunctionCode => ResourceKind::Function,
@@ -75,7 +78,11 @@ impl ServiceOwner for Owners {
                 Action::Delete(id) => Mutation::Delete(PhysicalId(id.clone())),
             },
             operation_id: Digest(c.operation_id.clone()),
-            digest: Digest(model::hex::encode(&c.intent_digest()?)),
+            digest: if matches!(c.kind, Kind::KvCluster | Kind::RdbDatabase | Kind::RdbRole) {
+                super::digest(&(&e.arn, &e.userid, c.intent_digest()?)).map_err(unknown)?
+            } else {
+                Digest(model::hex::encode(&c.intent_digest()?))
+            },
         };
         let svc = &self.registry;
         let prior = svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
@@ -86,9 +93,53 @@ impl ServiceOwner for Owners {
             return self.bucket(&scope, &c, &intent, request.effect, prior);
         }
         let prior = prior.map(|r| r.incarnation);
+        if matches!(c.kind, Kind::RdbDatabase | Kind::RdbRole) {
+            use rdb::catalog::publication::{Outcome, Publication};
+            let admin = match &request.effect {
+                Effect::RdbChallenge { admin } => admin,
+                Effect::Rdb(input) => &input.admin,
+                _ => return Err(Error::Unauthorized),
+            };
+            let publication = Publication {
+                port: svc.0.router.as_ref(),
+                context: &c,
+                region: scope.region,
+                cluster: c.dependencies.get("cluster").ok_or(Error::Unauthorized)?,
+                admin,
+            };
+            let Effect::Rdb(input) = &request.effect else {
+                return publication.challenge();
+            };
+            let owner_digest = model::ChunkId::from_bytes(&input.body).0;
+            let (id, actions) = match publication.plan(input, prior.map(|v| v.0))? {
+                Outcome::Read(reply) => {
+                    svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
+                    scope
+                        .guards
+                        .check_deadline(svc.0.router.decision_clock.as_ref())?;
+                    return Ok(reply);
+                }
+                Outcome::Publish(id, actions) => (id, actions),
+            };
+            let descriptor = stack::publication::Descriptor {
+                intent,
+                region: scope.region.into(),
+                incarnation: PhysicalId(id),
+                owner_digest,
+            };
+            return Ok(ServiceReply::Published(
+                svc.attempt(
+                    &scope,
+                    &c.lease,
+                    &descriptor,
+                    &super::TableParticipant(Some(actions)),
+                )?
+                .0,
+            ));
+        }
         if matches!(
             c.kind,
-            Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode
+            Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode | Kind::KvCluster
         ) {
             return self.platform(&scope, &c, &intent, request.effect, prior);
         }
@@ -363,6 +414,21 @@ impl Owners {
             }
             Ok(schema.id)
         };
+        let kv = if c.kind == Kind::KvCluster {
+            let table_id = resolve(contracts::table::platform_specs::kvstore_clusters_spec())?;
+            let binding = super::digest(&(scope.region, &c.target, &c.logical)).map_err(unknown)?;
+            Some((table_id, binding))
+        } else {
+            None
+        };
+        let cluster = kv
+            .as_ref()
+            .map(|(table_id, binding)| kvstore::control::ClusterPublication {
+                table: router.as_ref(),
+                table_id: *table_id,
+                context: c,
+                scope: binding.as_str(),
+            });
         let function = matches!(c.kind, Kind::Function | Kind::FunctionCode);
         if c.action == Action::Recover {
             if !matches!(effect, Effect::Recover) {
@@ -371,6 +437,27 @@ impl Owners {
             let Some(id) = prior else {
                 return Ok(ServiceReply::Missing);
             };
+            if let Some(cluster) = cluster {
+                let revision = cluster.recover(&id.0)?;
+                svc.replay(scope, &c.lease, intent)
+                    .map_err(unknown)?
+                    .ok_or(Error::Unauthorized)?;
+                scope
+                    .guards
+                    .check_deadline(router.decision_clock.as_ref())?;
+                return Ok(ServiceReply::Recovered {
+                    incarnation: id.0,
+                    revision,
+                    binding: LiveBinding::KvCluster {
+                        arn: contracts::authz::Arn::kvstore_cluster(
+                            scope.region,
+                            &c.target.account,
+                            &c.name,
+                        )
+                        .to_gamja_arn(),
+                    },
+                });
+            }
             let (table_id, key, attr) = if function {
                 (
                     resolve(function_functions_spec())?,
@@ -431,7 +518,17 @@ impl Owners {
             return Ok(prior.map_or(ServiceReply::Missing, |id| ServiceReply::Published(id.0)));
         }
         let (id, actions) = match &effect {
-            Effect::Iam(image) if !function => {
+            Effect::KvCluster(body) if cluster.is_some() => {
+                if model::ChunkId::from_bytes(body).0 != c.payload {
+                    return Err(Error::Unauthorized);
+                }
+                if let Some(id) = prior {
+                    return Ok(ServiceReply::Published(id.0));
+                }
+                let (id, action) = cluster.ok_or(Error::Unauthorized)?.plan(body)?;
+                (id, vec![action])
+            }
+            Effect::Iam(image) if !function && cluster.is_none() => {
                 image.publication(c, &scope.guards, resolve(auth_policies_spec())?)?
             }
             Effect::Function(image) if function => {

@@ -115,15 +115,7 @@ impl RdbCatalog {
 
     pub fn put_schema(&self, schema: &SchemaMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
-        let payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
-            .map_err(RdbError::from_model_error)?;
-        let mut item = BTreeMap::new();
-        item.insert("db_id".into(), AttributeValue::S(schema.db_id.to_string()));
-        item.insert(
-            "schema_name".into(),
-            AttributeValue::S(schema.name.to_ascii_lowercase()),
-        );
-        item.insert("payload".into(), AttributeValue::B(payload));
+        let item = build_schema_item(schema)?;
         self.put_raw(tables.schemas, item)
     }
 
@@ -351,7 +343,9 @@ impl RdbCatalog {
     }
 }
 
-fn build_database_item(db: &DatabaseMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+pub(super) fn build_database_item(
+    db: &DatabaseMeta,
+) -> RdbResult<BTreeMap<String, AttributeValue>> {
     let payload = encode_catalog_record(&CatalogRecord::Database(db.clone()))
         .map_err(RdbError::from_model_error)?;
     let mut item = BTreeMap::new();
@@ -367,7 +361,7 @@ fn build_database_item(db: &DatabaseMeta) -> RdbResult<BTreeMap<String, Attribut
     Ok(item)
 }
 
-fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
+pub(super) fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue>> {
     let payload = encode_catalog_record(&CatalogRecord::Role(role.clone()))
         .map_err(RdbError::from_model_error)?;
     let mut item = BTreeMap::new();
@@ -378,6 +372,21 @@ fn build_role_item(role: &RoleMeta) -> RdbResult<BTreeMap<String, AttributeValue
     item.insert(
         "role_name".into(),
         AttributeValue::S(role.name.to_ascii_lowercase()),
+    );
+    item.insert("payload".into(), AttributeValue::B(payload));
+    Ok(item)
+}
+
+pub(super) fn build_schema_item(
+    schema: &SchemaMeta,
+) -> RdbResult<BTreeMap<String, AttributeValue>> {
+    let payload = encode_catalog_record(&CatalogRecord::Schema(schema.clone()))
+        .map_err(RdbError::from_model_error)?;
+    let mut item = BTreeMap::new();
+    item.insert("db_id".into(), AttributeValue::S(schema.db_id.to_string()));
+    item.insert(
+        "schema_name".into(),
+        AttributeValue::S(schema.name.to_ascii_lowercase()),
     );
     item.insert("payload".into(), AttributeValue::B(payload));
     Ok(item)

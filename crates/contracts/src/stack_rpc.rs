@@ -3,6 +3,7 @@ pub mod bucket;
 pub mod function;
 pub mod iam;
 pub mod mutation;
+pub mod rdb;
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
 use model::binary::Magic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

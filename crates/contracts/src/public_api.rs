@@ -17,6 +17,7 @@ pub enum ServiceId {
     Ssh,
     Stack,
     Iam,
+    Kvstore,
 }
 
 pub const STACK_PATH: &str = "/stack/v1";
@@ -33,7 +34,7 @@ pub fn is_stack_path(path: &str) -> bool {
 pub const STS_PATH: &str = "/sts";
 
 impl ServiceId {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::S3,
         Self::Ecr,
         Self::Sqs,
@@ -48,6 +49,7 @@ impl ServiceId {
         Self::Ssh,
         Self::Stack,
         Self::Iam,
+        Self::Kvstore,
     ];
 
     pub const fn sigv4_name(self) -> &'static str {
@@ -66,6 +68,7 @@ impl ServiceId {
             Self::Ssh => "ssh",
             Self::Stack => "stack",
             Self::Iam => "iam",
+            Self::Kvstore => "kvstore",
         }
     }
 

@@ -161,7 +161,7 @@ impl Data {
             Kind::BucketPolicy => bucket_policy::describe(self, node).await,
             Kind::Table => table::describe(self, node).await,
             Kind::Queue => queue::describe(self, node).await,
-            Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::FunctionCode => Err(invalid()),
+            _ => Err(invalid()),
         }
     }
     fn request(&self, node: &ResourceNode, action: &Action, account: &str) -> Result<Wire> {
@@ -170,7 +170,7 @@ impl Data {
             Kind::BucketPolicy => bucket_policy::request(node, action),
             Kind::Table => table::request(node, action),
             Kind::Queue => queue::request(node, action, account),
-            Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::FunctionCode => Err(invalid()),
+            _ => Err(invalid()),
         }
     }
 
@@ -292,6 +292,9 @@ impl Driver for Data {
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
             Kind::Table => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
+            Kind::KvCluster => ResourceKind::KvCluster,
+            Kind::RdbRole => ResourceKind::RdbRole,
+            Kind::RdbDatabase => ResourceKind::RdbDatabase,
             Kind::IamRole => ResourceKind::IamRole,
             Kind::IamPolicy => ResourceKind::IamPolicy,
             Kind::Function | Kind::FunctionCode => ResourceKind::Function,
@@ -330,7 +333,7 @@ impl Driver for Data {
             Kind::BucketPolicy => bucket_policy::diff(node, live),
             Kind::Table => table::diff(node, live),
             Kind::Queue => queue::diff(node, live),
-            Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::FunctionCode => {
+            _ => {
                 unreachable!("not registered as a data driver")
             }
         };

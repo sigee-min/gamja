@@ -742,6 +742,8 @@ fn forward(
         wire::Kind::Bucket | wire::Kind::BucketPolicy => PeerRole::GatewayS3,
         wire::Kind::IamPolicy | wire::Kind::IamRole => PeerRole::Console,
         wire::Kind::Function | wire::Kind::FunctionCode => PeerRole::GatewayFunction,
+        wire::Kind::KvCluster => PeerRole::GatewayKvstore,
+        wire::Kind::RdbDatabase | wire::Kind::RdbRole => PeerRole::GatewayRdb,
         wire::Kind::Table => PeerRole::GatewayTable,
         wire::Kind::Queue => PeerRole::GatewaySqs,
     };
@@ -797,6 +799,57 @@ fn existing_service_recovery_routes_stay_read_only() -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn cluster_receipt_survives_promotion_and_rejects_stale_attempts() -> Result<()> {
+    use wire::{Effect, Kind, ServiceReply};
+    let body = br#"{"cluster_id":"orders","tls_enabled":true}"#;
+    let create = |lease: &Lease| {
+        let mut e = evaluation(lease, Kind::KvCluster);
+        e.context.payload = model::ChunkId::from_bytes(body).0;
+        e
+    };
+    with_promotion(
+        |t| {
+            let old = acquire(t, "admitted");
+            t.ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![platform_specs::kvstore_clusters_spec()],
+            })?;
+            let stale = create(&old);
+            assert!(release(t, &old));
+            let lease = acquire(t, "current");
+            assert!(forward(t, stale, Effect::KvCluster(body.to_vec())).is_err());
+            assert!(matches!(
+                recover_create(t, create(&lease))?,
+                ServiceReply::Missing
+            ));
+            let ServiceReply::Published(id) =
+                forward(t, create(&lease), Effect::KvCluster(body.to_vec()))?
+            else {
+                panic!("missing KV receipt")
+            };
+            Ok((lease, id))
+        },
+        |t, state| {
+            assert!(recover_create(t, create(&state.0)).is_err());
+            Ok(state)
+        },
+        |t, (lease, id)| {
+            assert!(release(t, &lease));
+            let next = acquire(t, "takeover");
+            let mut conflict = create(&next);
+            conflict.context.payload = [2; 32];
+            assert!(recover_create(t, conflict).is_err());
+            assert!(
+                matches!(recover_create(t,create(&next))?,ServiceReply::Recovered{incarnation,revision:1,..} if incarnation==id)
+            );
+            assert!(
+                matches!(forward(t,create(&next),Effect::KvCluster(body.to_vec()))?,ServiceReply::Published(existing) if existing==id)
+            );
+            Ok(())
+        },
+    )
 }
 
 const EXECUTION: &str = "arn:gamja:iam::acme:role/execution";
@@ -1724,5 +1777,155 @@ mod table_ddl {
         empty(&t, schema.id)?;
         zero_extents(&node);
         Ok(())
+    }
+}
+
+#[test]
+fn rdb_receipt_survives_promotion_with_atomic_schema_and_extensions() -> Result<()> {
+    rdb_recovery(false)
+}
+
+#[test]
+fn rdb_receipt_survives_restart_with_atomic_schema_and_extensions() -> Result<()> {
+    rdb_recovery(true)
+}
+
+fn rdb_recovery(restart: bool) -> Result<()> {
+    use contracts::{rdb::ScramVerifier, stack_rpc::rdb::Admission, table::PlatformTableClient};
+    use wire::{Effect, Kind, ServiceReply};
+    let body=br#"{"adminSecretArn":"arn:gamja:secretsmanager:east:acme:secret:admin","plan":{"type":"database","extensions":["vector","aws_sqs"]}}"#;
+    let request = |lease: &Lease, action| {
+        let mut e = evaluation(lease, Kind::RdbDatabase);
+        e.context
+            .dependencies
+            .insert("cluster".into(), "primary".into());
+        e.context.payload = model::ChunkId::from_bytes(body).0;
+        e.context.action = action;
+        e
+    };
+    let verifier = ScramVerifier::generate("catalog-test").unwrap();
+    let catalog = |t: &MicroStoreTableRouter| {
+        rdb::RdbCatalog::with_bootstrap_scram_verifier(
+            PlatformTableClient::from_unified(Arc::new(t.clone())),
+            Some(verifier.format()),
+        )
+    };
+    let challenge = |t: &MicroStoreTableRouter, lease: &Lease| {
+        forward(
+            t,
+            request(lease, wire::Action::Create),
+            Effect::RdbChallenge {
+                admin: "postgres".into(),
+            },
+        )
+    };
+    let admission = |t: &MicroStoreTableRouter, lease: &Lease, action: wire::Action| -> Result<_> {
+        let ServiceReply::RdbChallenge { nonce, .. } = forward(
+            t,
+            request(lease, action.clone()),
+            Effect::RdbChallenge {
+                admin: "postgres".into(),
+            },
+        )?
+        else {
+            panic!("missing challenge")
+        };
+        Ok(Effect::Rdb(Box::new(Admission {
+            body: body.into(),
+            admin: "postgres".into(),
+            proof: model::crypto::hmac_sha256(&verifier.server_key, &nonce),
+            role_verifier: None,
+        })))
+    };
+    let publish = |t: &MicroStoreTableRouter| -> Result<_> {
+        let old = acquire(t, "old");
+        let cat = catalog(t);
+        assert!(challenge(t, &old).is_err());
+        cat.ensure_bootstrap("primary").unwrap();
+        let stale = admission(t, &old, wire::Action::Create)?;
+        assert!(release(t, &old));
+        let lease = acquire(t, "new");
+        assert!(forward(t, request(&old, wire::Action::Create), stale).is_err());
+        let revoked = admission(t, &lease, wire::Action::Create)?;
+        let mut admin = cat.get_role("primary", "postgres").unwrap().unwrap();
+        admin.is_superuser = false;
+        cat.put_role(&admin).unwrap();
+        assert!(forward(t, request(&lease, wire::Action::Create), revoked).is_err());
+        admin.is_superuser = true;
+        admin.scram_verifier = None;
+        cat.put_role(&admin).unwrap();
+        assert!(challenge(t, &lease).is_err());
+        admin.scram_verifier = Some(verifier.format());
+        cat.put_role(&admin).unwrap();
+        let Effect::Rdb(mut bad) = admission(t, &lease, wire::Action::Create)? else {
+            unreachable!()
+        };
+        bad.proof[0] ^= 1;
+        assert!(forward(t, request(&lease, wire::Action::Create), Effect::Rdb(bad)).is_err());
+        assert!(cat.get_database("primary", "orders").unwrap().is_none());
+        assert!(matches!(
+            forward(
+                t,
+                request(&lease, wire::Action::Recover),
+                admission(t, &lease, wire::Action::Recover)?
+            )?,
+            ServiceReply::Missing
+        ));
+        let ServiceReply::Published(id) = forward(
+            t,
+            request(&lease, wire::Action::Create),
+            admission(t, &lease, wire::Action::Create)?,
+        )?
+        else {
+            panic!("no receipt")
+        };
+        Ok((lease, id))
+    };
+    let recover = |t: &MicroStoreTableRouter, (lease, id): (Lease, String)| -> Result<()> {
+        assert!(release(t, &lease));
+        let next = acquire(t, "takeover");
+        assert!(
+            matches!(forward(t,request(&next,wire::Action::Recover),admission(t,&next,wire::Action::Recover)?)?,ServiceReply::RdbState{incarnation:Some(recovered),revision:Some(1),..} if recovered==id)
+        );
+        assert!(
+            matches!(forward(t,request(&next,wire::Action::Create),admission(t,&next,wire::Action::Create)?)?,ServiceReply::Published(replayed) if replayed==id)
+        );
+        let cat = catalog(t);
+        let db = cat.get_database("primary", "orders").unwrap().unwrap();
+        assert_eq!(db.extensions.len(), 2);
+        assert!(cat.get_schema(db.db_id, "public").unwrap().is_some());
+
+        // Only the ordinary database owner can remove the DB until #2491.
+        cat.delete_schema(db.db_id, "public").unwrap();
+        cat.delete_database("primary", "orders").unwrap();
+        assert!(cat.list_schemas(db.db_id).unwrap().is_empty());
+        assert_eq!(cat.list_databases("primary").unwrap().len(), 1);
+        assert!(
+            forward(
+                t,
+                request(&next, wire::Action::Recover),
+                admission(t, &next, wire::Action::Recover)?
+            )
+            .is_err()
+        );
+        Ok(())
+    };
+    if restart {
+        let dir = TempDir::new()?;
+        let state = {
+            let node = Node::open(dir.path())?;
+            publish(&node.tables(Arc::new(EmbeddedTableIdCatalog)))?
+        };
+        let node = Node::open(dir.path())?;
+        recover(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)
+    } else {
+        with_promotion(
+            publish,
+            |t, state| {
+                assert!(challenge(t, &state.0).is_err());
+                Ok(state)
+            },
+            recover,
+        )
     }
 }

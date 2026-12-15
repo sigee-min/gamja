@@ -208,3 +208,23 @@ pub struct SnapshotMeta {
     pub snapshot_seq: u64,
     pub timestamp_ms: u64,
 }
+
+impl ExtensionMeta {
+    pub(crate) fn supported(name: &str) -> contracts::rdb::RdbResult<Self> {
+        let version = match name {
+            "vector" => "0.7.4",
+            "aws_commons" => "1.2",
+            "aws_sqs" => "1.1",
+            _ => {
+                return Err(contracts::rdb::RdbError::feature_not_supported(format!(
+                    "extension \"{name}\" is not available"
+                )));
+            }
+        };
+        Ok(Self {
+            name: name.into(),
+            version: version.into(),
+            schema: "public".into(),
+        })
+    }
+}

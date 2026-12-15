@@ -19,33 +19,14 @@ use kvstore::{
     ClusterPage, CreateClusterInput, KvstoreClusterRecord, ModifyClusterInput, validate_cluster_id,
 };
 use model::ErrorKind;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 const COLLECTION_PATH: &str = "/v1/kvstore/clusters";
 const ITEM_PREFIX: &str = "/v1/kvstore/clusters/";
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CreateClusterPayload {
-    cluster_id: String,
-    #[serde(default)]
-    engine: Option<String>,
-    #[serde(default)]
-    tls_enabled: Option<bool>,
-    #[serde(default)]
-    tags: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PatchClusterPayload {
-    #[serde(default)]
-    tls_enabled: Option<bool>,
-    #[serde(default)]
-    tags: Option<BTreeMap<String, String>>,
-}
+use kvstore::control::{CreateClusterPayload, PatchClusterPayload};
 
 #[derive(Serialize)]
 struct NativeClusterView {
@@ -76,6 +57,101 @@ impl NativeClusterView {
             created_at_secs: rec.created_at_secs,
             tags: rec.tags,
         }
+    }
+}
+
+pub(super) async fn signed_cluster(
+    app: &ControlApiApp,
+    req: &ControlHttpRequest<'_>,
+    preauth: PreAuthPermit,
+) -> Response<Full<Bytes>> {
+    use contracts::stack_rpc::mutation::{Action, Effect, Kind, MutationContext};
+    let denied = || {
+        json_error(
+            StatusCode::FORBIDDEN,
+            "AccessDenied",
+            "invalid signed cluster request",
+            req.req_id,
+        )
+    };
+    let Some(c) = req
+        .headers
+        .get(contracts::headers::STACK_MUTATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| MutationContext::decode(raw, req.body).ok())
+    else {
+        return denied();
+    };
+    if c.kind != Kind::KvCluster
+        || !c.dependencies.is_empty()
+        || validate_cluster_id(&c.name).is_err()
+    {
+        return denied();
+    }
+    let Ok(action) = c.permission() else {
+        return denied();
+    };
+    let arn = Arn::kvstore_cluster(&app.region, &c.target.account, &c.name).to_gamja_arn();
+    let mut check = auth::authz::AuthzRequest::new(action, &arn);
+    check.source_ip = req.transport.source_ip;
+    check.secure_transport = req.transport.secure_transport;
+    let request = auth::sigv4::SigV4Request {
+        method: req.method.as_str(),
+        path: req.path,
+        query: req.query,
+        headers: req.headers,
+        body: req.body,
+    };
+    let Ok(allow) = app
+        .sigv4
+        .authorize_stack(request, check, |_, _| async { Ok(None) })
+        .await
+    else {
+        return denied();
+    };
+    let _permit = match preauth.handoff(PlaneClass::Control) {
+        Ok(permit) => permit,
+        Err(rej) => return crate::plane::native_rejection_response(rej, req.req_id),
+    };
+    let Some(pool) = &app.sigv4.stack_pool else {
+        return denied();
+    };
+    let effect = if c.action == Action::Recover {
+        Effect::Recover
+    } else {
+        Effect::KvCluster(req.body.to_vec())
+    };
+    let call = contracts::stack_rpc::mutation::ServiceCall {
+        evaluation: allow.into_evaluation(),
+        effect,
+    };
+    match pool
+        .publish_stack_resource(&call)
+        .await
+        .and_then(|reply| contracts::stack_rpc::encode(&reply))
+    {
+        Ok(bytes) => build_response(
+            StatusCode::OK,
+            "application/octet-stream",
+            bytes,
+            req.req_id,
+        ),
+        Err(model::Error::Unauthorized) => denied(),
+        Err(err) if err.kind() == ErrorKind::Conflict => json_error(
+            StatusCode::CONFLICT,
+            "Conflict",
+            "cluster publication conflict",
+            req.req_id,
+        ),
+        Err(err) if err.kind() == ErrorKind::InvalidArgument => {
+            store_error_response(err, req.req_id)
+        }
+        Err(_) => json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Unavailable",
+            "unconfirmed cluster publication",
+            req.req_id,
+        ),
     }
 }
 

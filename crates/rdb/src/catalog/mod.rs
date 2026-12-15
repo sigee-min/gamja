@@ -4,6 +4,7 @@
 
 pub mod codec;
 mod ops;
+pub mod publication;
 pub mod scram;
 pub mod types;
 

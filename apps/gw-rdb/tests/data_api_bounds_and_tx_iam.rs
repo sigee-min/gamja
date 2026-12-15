@@ -733,15 +733,27 @@ fn signed_data_api_request(
     access_key: &str,
     secret_key: &str,
 ) -> Request<Full<Bytes>> {
+    signed_request(path, body_json, access_key, secret_key, None)
+}
+fn signed_request(
+    path: &str,
+    body_json: &serde_json::Value,
+    access_key: &str,
+    secret_key: &str,
+    stack_header: Option<&str>,
+) -> Request<Full<Bytes>> {
     let body = serde_json::to_vec(body_json).unwrap();
     let payload_hash = sha256_hex(&body);
     let host = "127.0.0.1:8086";
     let amz_date = format_amz_date(now_secs());
-    let headers = [
+    let mut headers = vec![
         ("host", host),
         ("x-amz-content-sha256", payload_hash.as_str()),
         ("x-amz-date", amz_date.as_str()),
     ];
+    if let Some(header) = stack_header {
+        headers.push((contracts::headers::STACK_MUTATION, header));
+    }
     let auth_header = auth::sigv4::sign_v4(
         SigV4Credentials {
             access_key,
@@ -756,7 +768,11 @@ fn signed_data_api_request(
         &amz_date,
         &payload_hash,
     );
-    Request::builder()
+    let mut builder = Request::builder();
+    if let Some(header) = stack_header {
+        builder = builder.header(contracts::headers::STACK_MUTATION, header);
+    }
+    builder
         .method(Method::POST)
         .uri(path)
         .header(header::HOST, host)
@@ -1661,5 +1677,239 @@ async fn live_gw_rdb_denied_rollback_aborts_owner_tx_preserves_other_principal_a
         "expected inactive tx after allowed rollback, got: {alice_after}"
     );
 
+    stack.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
+    use contracts::{
+        stack_rpc::{
+            Operation, Response, StackTarget,
+            mutation::{Action, Kind, MutationContext},
+        },
+        table::{PlatformTableClient, platform_specs::*},
+    };
+    use gamja_gw_rdb::data_api::secret::{RolePassword, RolePasswordRequest};
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+    const ADMIN: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:admin";
+    const ROLE: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:app";
+    struct Vault(AtomicUsize);
+    impl SecretResolver for Vault {
+        fn resolve_db_secret<'a>(
+            &'a self,
+            arn: &'a str,
+            _: &'a SecretLookupCreds,
+        ) -> Pin<Box<dyn Future<Output = Result<ResolvedDbSecret, DataApiError>> + Send + 'a>>
+        {
+            assert_eq!(arn, ADMIN);
+            Box::pin(async {
+                Ok(ResolvedDbSecret {
+                    username: "postgres".into(),
+                    password: Zeroizing::new("catalog-admin".into()),
+                })
+            })
+        }
+        fn resolve_role_password<'a>(
+            &'a self,
+            arn: &'a str,
+            role: &'a str,
+            req: RolePasswordRequest<'a>,
+            _: &'a SecretLookupCreds,
+        ) -> Pin<Box<dyn Future<Output = Result<RolePassword, DataApiError>> + Send + 'a>> {
+            assert_eq!((arn, role), (ROLE, "app"));
+            let n = self.0.load(Ordering::SeqCst);
+            let version = format!("version-{n}");
+            Box::pin(async move {
+                match req {
+                    RolePasswordRequest::Observe => Ok(RolePassword::Current(version)),
+                    RolePasswordRequest::Apply { expected_version }
+                        if expected_version == version =>
+                    {
+                        Ok(RolePassword::Verified {
+                            version,
+                            verifier: Zeroizing::new(
+                                contracts::rdb::hash_scram_sha256(&format!("private-login-{n}"))
+                                    .unwrap(),
+                            ),
+                        })
+                    }
+                    _ => Err(DataApiError::bad_request("replan")),
+                }
+            })
+        }
+    }
+    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let authority = stack.authority();
+    let (ak,sk)=mint_akia_key(&authority,"publisher",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#).await;
+    authority.authorizer().record_security_sync();
+    stack.sync_gw_authz();
+    let mut pg = stack.connect_postgres_iam("postgres").await;
+    assert_eq!(
+        pg.simple_query("ALTER ROLE postgres PASSWORD 'catalog-admin'")
+            .await
+            .error_sqlstate,
+        None
+    );
+    drop(pg);
+    PlatformTableClient::from_unified(stack.agent.table_router().unwrap())
+        .ensure_tables(&[
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            auth_sessions_spec(),
+            shield_quarantine_spec(),
+        ])
+        .unwrap();
+    let target = StackTarget::new("root", "shop", "main");
+    let Response::Lease(lease) =
+        transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
+            &stack.id_pool,
+            &contracts::stack_rpc::Request {
+                target: target.clone(),
+                op: Operation::AcquireLease {
+                    holder: "publisher".into(),
+                    manager: "cli".into(),
+                    takeover: true,
+                    ttl_ms: 60000,
+                    destroy: false,
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing lease")
+    };
+    let (cert, key) = stack.wrong_role_client_pems();
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(stack.agent.rpc_addr()),
+        AgentPoolConfig::mtls(&stack.ca_pem, &cert, &key).unwrap(),
+    )
+    .unwrap();
+    let vault = Arc::new(Vault(AtomicUsize::new(1)));
+    let app = RdsDataApiApp::new(
+        Arc::new(NoopRdbPort),
+        Arc::new(
+            RdsDataVerifier::new("us-east-1", 300, stack.gw.authority().cloned())
+                .with_stack_pool(pool),
+        ),
+        Some(vault.clone()),
+        DataApiOptions {
+            default_cluster: "default".into(),
+            tx_token_key: Zeroizing::new([0x44; 32]),
+            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
+            max_body_bytes: 65536,
+            max_inflight_body_bytes: 65536,
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+        },
+    );
+    let mut c = MutationContext {
+        target,
+        lease,
+        kind: Kind::RdbRole,
+        logical: "shop:app".into(),
+        name: "app".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id: "ab".repeat(32),
+        dependencies: [("cluster".into(), "default".into())].into(),
+        payload: [0; 32],
+    };
+    let send = async |mut c: MutationContext, plan: serde_json::Value, status: StatusCode| {
+        let body = json!({"adminSecretArn":ADMIN,"plan":plan});
+        let bytes = serde_json::to_vec(&body).unwrap();
+        c.payload = model::ChunkId::from_bytes(&bytes).0;
+        let response = app
+            .clone()
+            .handle_http_body(signed_request(
+                "/Execute",
+                &body,
+                &ak,
+                &sk,
+                Some(&c.encode(&bytes).unwrap()),
+            ))
+            .await;
+        let code = response.status();
+        let out = read_json_body(response).await;
+        for forbidden in ["private-login", "catalog-admin", "SCRAM-SHA-256"] {
+            assert!(!out.to_string().contains(forbidden));
+        }
+        assert_eq!(code, status, "{out}");
+        out
+    };
+    let login = async |pw: &str| {
+        common::PgTestClient::connect_tls(
+            stack.gw.pg_addr(),
+            &stack.ca_pem,
+            &stack.edge_cert_pem,
+            &stack.edge_key_pem,
+            "app",
+            "postgres",
+            Some(pw),
+        )
+        .await
+        .is_ok()
+    };
+    let plan = |n| json!({"type":"role","login":true,"memberOf":{},"password":{"passwordSecretArn":ROLE,"versionId":format!("version-{n}")}});
+    let mut unsupported = c.clone();
+    unsupported.kind = Kind::RdbDatabase;
+    unsupported.logical = "shop".into();
+    unsupported.action = Action::Delete("db".into());
+    unsupported.expected_revision = Some(1);
+    send(
+        unsupported,
+        json!({"type":"database","extensions":[]}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    send(
+        c.clone(),
+        json!({"type":"role","login":true,"memberOf":{},"sql":"DROP DATABASE shop"}),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let mut foreign = c.clone();
+    foreign.target.account = "foreign".into();
+    send(foreign, plan(1), StatusCode::FORBIDDEN).await;
+    let mut missing = plan(1);
+    missing["password"]["passwordSecretArn"] = json!(ADMIN);
+    send(c.clone(), missing, StatusCode::FORBIDDEN).await;
+    let mut member = plan(1);
+    member["memberOf"] = json!({"postgres":"forged"});
+    send(c.clone(), member, StatusCode::FORBIDDEN).await;
+    let created = send(c.clone(), plan(1), StatusCode::OK).await;
+    assert!(login("private-login-1").await);
+    let mut observe = c.clone();
+    observe.action = Action::Recover;
+    observe.operation_id = "cd".repeat(32);
+    let read = json!({"type":"observe","passwordSecretArn":ROLE});
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-1");
+    assert_eq!(state["currentVersionId"], "version-1");
+    vault.0.store(2, Ordering::SeqCst);
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-1");
+    assert_eq!(state["currentVersionId"], "version-2");
+    c.action = Action::Update(created["incarnation"].as_str().unwrap().into());
+    c.expected_revision = Some(1);
+    c.operation_id = "ef".repeat(32);
+    send(c.clone(), plan(1), StatusCode::BAD_REQUEST).await;
+    assert!(login("private-login-1").await);
+    send(c.clone(), plan(2), StatusCode::OK).await;
+    assert!(!login("private-login-1").await);
+    assert!(login("private-login-2").await);
+    let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+    assert_eq!(state["applied"]["versionId"], "version-2");
+    assert_eq!(state["revision"], 2);
+    c.action = Action::Delete(created["incarnation"].as_str().unwrap().into());
+    c.expected_revision = Some(2);
+    c.operation_id = "aa".repeat(32);
+    send(c, json!({"type":"dropRole"}), StatusCode::OK).await;
+    let state = send(observe, read, StatusCode::OK).await;
+    assert!(
+        state["incarnation"].is_null() && state["revision"].is_null() && state["applied"].is_null()
+    );
+    assert!(!login("private-login-2").await);
+    drop(app);
     stack.shutdown().await;
 }

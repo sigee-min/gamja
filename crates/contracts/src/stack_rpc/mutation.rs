@@ -2,7 +2,7 @@
 //! never the identity of a create. No policy conditions travel in this header.
 use super::{Lease, StackTarget};
 use crate::{
-    iam_actions::{dynamodb, lambda, s3, sqs},
+    iam_actions::{dynamodb, kvstore, lambda, rds_data, s3, sqs},
     public_api::ServiceId,
     validation::validate_segment_id,
 };
@@ -23,6 +23,9 @@ pub enum Kind {
     FunctionCode,
     IamPolicy,
     IamRole,
+    RdbDatabase,
+    RdbRole,
+    KvCluster,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,12 +61,19 @@ impl MutationContext {
             Kind::Queue => ServiceId::Sqs,
             Kind::Function | Kind::FunctionCode => ServiceId::Lambda,
             Kind::IamPolicy | Kind::IamRole => ServiceId::Iam,
+            Kind::RdbDatabase | Kind::RdbRole => ServiceId::RdsData,
+            Kind::KvCluster => ServiceId::Kvstore,
         }
     }
 
     pub fn permission(&self) -> Result<&'static str> {
         use Action::*;
         Ok(match (self.kind, &self.action) {
+            (Kind::RdbDatabase | Kind::RdbRole, _) => rds_data::EXECUTE_STATEMENT,
+            (Kind::KvCluster, Create) => kvstore::CREATE_CLUSTER,
+            (Kind::KvCluster, Update(_)) => kvstore::MODIFY_CLUSTER,
+            (Kind::KvCluster, Delete(_)) => kvstore::DELETE_CLUSTER,
+            (Kind::KvCluster, Recover) => kvstore::DESCRIBE_CLUSTERS,
             (Kind::Bucket, Create) => s3::CREATE_BUCKET,
             (Kind::Bucket, Delete(_)) => s3::DELETE_BUCKET,
             (Kind::Bucket, Recover) => s3::GET_BUCKET_LOCATION,
@@ -99,10 +109,30 @@ impl MutationContext {
     pub fn validate_shape(&self) -> Result<()> {
         self.permission()?;
         self.target.validate_target()?;
-        for part in [&self.target.account, &self.logical, &self.name] {
-            validate_segment_id(part)?;
+        if matches!(
+            self.kind,
+            Kind::RdbRole | Kind::RdbDatabase | Kind::KvCluster
+        ) && self.target.target != "main"
+        {
+            return Err(Error::Unauthorized);
+        }
+        validate_segment_id(&self.target.account)?;
+        validate_segment_id(&self.name)?;
+        if self.kind == Kind::RdbRole {
+            let (db, role) = self.logical.split_once(':').ok_or(Error::Unauthorized)?;
+            validate_segment_id(db)?;
+            validate_segment_id(role)?;
+        } else {
+            validate_segment_id(&self.logical)?;
         }
         model::hex::decode_array_lower::<32>(&self.operation_id, "invalid operation id")?;
+        if matches!(self.kind, Kind::RdbDatabase | Kind::RdbRole) {
+            validate_segment_id(
+                self.dependencies
+                    .get("cluster")
+                    .ok_or(Error::Unauthorized)?,
+            )?;
+        }
         let function = matches!(self.kind, Kind::Function | Kind::FunctionCode);
         if function
             && self.dependencies.contains_key("RevisionId")
@@ -202,6 +232,14 @@ impl EpochGuards {
     const EPOCH_ITEMS: usize = 3;
     /// Reserve all epoch predicates plus quarantine when no owner write covers an epoch.
     pub const MAX_CHECKS: usize = Self::EPOCH_ITEMS + 1;
+
+    /// A fresh publication deadline cannot authorize a lookup made under a different epoch.
+    pub fn same_authority(&self, other: &Self) -> bool {
+        self.policy == other.policy
+            && self.resource == other.resource
+            && self.credentials == other.credentials
+            && self.quarantine == other.quarantine
+    }
 
     pub fn policy_advance(&self) -> Result<u64> {
         self.policy
@@ -371,6 +409,11 @@ pub enum Effect {
     InspectReceipt,
     Iam(Box<super::iam::Projection>),
     Function(Box<super::function::Projection>),
+    KvCluster(Vec<u8>),
+    RdbChallenge {
+        admin: String,
+    },
+    Rdb(Box<super::rdb::Admission>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -391,6 +434,16 @@ pub enum ServiceReply {
         binding: LiveBinding,
     },
     BucketNotEmpty,
+    RdbChallenge {
+        salt: String,
+        iterations: u32,
+        nonce: [u8; 32],
+    },
+    RdbState {
+        incarnation: Option<String>,
+        revision: Option<u64>,
+        applied: Option<super::rdb::PasswordVersion>,
+    },
     RecoveredFunction {
         incarnation: String,
         arn: String,
@@ -404,6 +457,7 @@ pub enum LiveBinding {
     Queue { url: String, arn: String },
     Table(Box<crate::table::TableSchema>),
     Iam { arn: String },
+    KvCluster { arn: String },
 }
 
 pub trait ServiceOwner: Send + Sync {
@@ -444,5 +498,66 @@ fn serialized_deadline_resamples_the_verifying_clock() -> Result<()> {
         Err(Error::Unauthorized)
     ));
     assert_eq!(super::encode(&restored)?, bytes);
+    Ok(())
+}
+
+#[test]
+fn storage_stack_service_and_permission_are_kind_bound() -> Result<()> {
+    let mut c = MutationContext {
+        target: StackTarget {
+            account: "tenant".into(),
+            stack: "demo".into(),
+            target: "main".into(),
+        },
+        lease: Lease {
+            holder: "worker".into(),
+            token: "lease".into(),
+            expires_at_ms: 1,
+        },
+        kind: Kind::KvCluster,
+        logical: "cache".into(),
+        name: "cache".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id: "00".repeat(32),
+        dependencies: BTreeMap::new(),
+        payload: ChunkId::from_bytes(b"{}").0,
+    };
+    assert_eq!(c.service().sigv4_name(), "kvstore");
+    for (action, permission, revision) in [
+        (Action::Create, kvstore::CREATE_CLUSTER, None),
+        (Action::Recover, kvstore::DESCRIBE_CLUSTERS, None),
+        (
+            Action::Update("physical".into()),
+            kvstore::MODIFY_CLUSTER,
+            Some(1),
+        ),
+        (
+            Action::Delete("physical".into()),
+            kvstore::DELETE_CLUSTER,
+            Some(1),
+        ),
+    ] {
+        c.action = action;
+        c.expected_revision = revision;
+        c.validate_shape()?;
+        assert_eq!(c.permission()?, permission);
+    }
+    for kind in [Kind::RdbDatabase, Kind::RdbRole] {
+        c.kind = kind;
+        if kind == Kind::RdbRole {
+            c.logical = "db:app".into();
+        }
+        c.dependencies.clear();
+        assert!(c.validate_shape().is_err());
+        c.dependencies.insert("cluster".into(), "db".into());
+        assert_eq!(c.service(), ServiceId::RdsData);
+        assert_eq!(c.permission()?, rds_data::EXECUTE_STATEMENT);
+        let raw = c.encode(b"{}")?;
+        assert!(MutationContext::decode(&raw, b"[]").is_err());
+        let original = c.intent_digest()?;
+        c.dependencies.insert("cluster".into(), "other".into());
+        assert_ne!(original, c.intent_digest()?);
+    }
     Ok(())
 }

@@ -1108,3 +1108,123 @@ async fn native_page_allocations_do_not_scale_with_tag_count() {
         assert!(counts[1] <= counts[0] + 4, "{counts:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
+    use contracts::stack_rpc::{
+        self, Operation, Request, Response, StackTarget,
+        mutation::{Action, Kind, MutationContext, ServiceReply},
+    };
+    let stack = LiveKvStoreStack::start().await;
+    let (ak,sk)=mint_akia_key_in_ns(&stack.id_authority,"acme","writer",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:*","Resource":"arn:gamja:kvstore:us-east-1:acme:cluster:orders"}]}"#).await;
+    stack.sync_all_pods_authz();
+    use contracts::table::platform_specs::*;
+    contracts::table::PlatformTableClient::from_unified(stack.agent.table_router().unwrap())
+        .ensure_tables(&[
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            auth_sessions_spec(),
+            shield_quarantine_spec(),
+        ])
+        .unwrap();
+    let target = StackTarget::new("acme", "shop", "main");
+    let Response::Lease(lease) =
+        transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
+            &stack.id_pool,
+            &Request {
+                target: target.clone(),
+                op: Operation::AcquireLease {
+                    holder: "writer".into(),
+                    manager: "cli".into(),
+                    takeover: true,
+                    ttl_ms: 60000,
+                    destroy: false,
+                },
+            },
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("missing lease")
+    };
+    let api = stack.pod_a.api_addr();
+    let edge = MtlsMaterial {
+        ca_pem: &stack.ca_pem,
+        cert_pem: &stack.edge_cert_pem,
+        key_pem: &stack.edge_key_pem,
+    };
+    let creds = SigV4Creds {
+        service: "kvstore",
+        ak: &ak,
+        sk: &sk,
+    };
+    let create = br#"{"cluster_id":"orders","tls_enabled":true}"#;
+    let mut c = MutationContext {
+        target,
+        lease,
+        kind: Kind::KvCluster,
+        logical: "orders".into(),
+        name: "orders".into(),
+        action: Action::Create,
+        expected_revision: None,
+        operation_id: "ab".repeat(32),
+        dependencies: Default::default(),
+        payload: model::ChunkId::from_bytes(create).0,
+    };
+    let send = async |c: &MutationContext, method: Method, path: &str, body: &[u8]| {
+        let header = c.encode(body).unwrap();
+        let headers = sign_sigv4_headers(
+            method.as_str(),
+            path,
+            &api.to_string(),
+            body,
+            &creds,
+            &[(contracts::headers::STACK_MUTATION, &header)],
+        );
+        send_h2_mtls(api, &edge, method, path, headers, body.to_vec()).await
+    };
+    let collection = "/v1/kvstore/clusters";
+    let item = "/v1/kvstore/clusters/orders";
+    let mut wrong = c.clone();
+    wrong.name = "denied".into();
+    assert_eq!(
+        send(&wrong, Method::POST, collection, create).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, bytes) = send(&c, Method::POST, collection, create).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let ServiceReply::Published(id) = stack_rpc::decode(&bytes).unwrap() else {
+        panic!("missing receipt")
+    };
+    assert_eq!(send(&c, Method::POST, collection, create).await.1, bytes);
+    c.action = Action::Recover;
+    assert_eq!(
+        send(&c, Method::GET, "/v1/kvstore/clusters/other", b"")
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, bytes) = send(&c, Method::GET, item, b"").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        matches!(stack_rpc::decode(&bytes).unwrap(),ServiceReply::Recovered{incarnation,revision:1,..} if incarnation==id)
+    );
+    let patch = br#"{"tags":{"env":"test"}}"#;
+    c.action = Action::Update(id.clone());
+    c.operation_id = "cd".repeat(32);
+    c.expected_revision = Some(1);
+    c.payload = model::ChunkId::from_bytes(patch).0;
+    assert_eq!(send(&c, Method::PATCH, item, patch).await.0, StatusCode::OK);
+    c.action = Action::Delete(id);
+    c.operation_id = "ef".repeat(32);
+    c.payload = model::ChunkId::from_bytes(b"").0;
+    assert!(!send(&c, Method::DELETE, item, b"").await.0.is_success());
+    c.expected_revision = Some(2);
+    assert_eq!(send(&c, Method::DELETE, item, b"").await.0, StatusCode::OK);
+    stack.shutdown().await;
+}

@@ -64,19 +64,24 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     let context = MutationContext::decode(raw, request.body)?;
     let account = &context.target.account;
     let name = &context.name;
-    // S8 supports only unqualified functions and individual IAM resources.
+    // Only individual resources are supported.
     // In particular a signed collection GET must never authorize a list.
     let collection = match context.kind {
         Kind::IamRole => "/auth/v1/authz/roles",
         Kind::IamPolicy => "/auth/v1/authz/policies",
         Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
-        _ => return Ok(context),
+        Kind::KvCluster => "/v1/kvstore/clusters",
+        Kind::RdbRole | Kind::RdbDatabase => "/Execute",
+        Kind::Table | Kind::Queue | Kind::Bucket | Kind::BucketPolicy => return Ok(context),
     };
     let item = match context.kind {
         Kind::IamRole | Kind::IamPolicy => format!("{collection}/{account}/{name}"),
         _ => format!("{collection}/{name}"),
     };
+    let rdb = matches!(context.kind, Kind::RdbRole | Kind::RdbDatabase);
     let (method, path) = match &context.action {
+        _ if rdb => ("POST", collection.to_owned()),
+        Action::Update(_) if context.kind == Kind::KvCluster => ("PATCH", item),
         Action::Create => ("POST", collection.to_owned()),
         Action::Update(_) => (
             "PUT",
@@ -92,7 +97,10 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     if request.method != method
         || request.path != path
         || !request.query.is_empty()
-        || matches!(context.action, Action::Recover | Action::Delete(_)) && !request.body.is_empty()
+        || (!rdb
+            && matches!(context.action, Action::Recover | Action::Delete(_))
+            && !request.body.is_empty())
+        || (rdb && request.body.is_empty())
         || headers.contains_key(http::header::COOKIE)
         || headers.contains_key("x-csrf-token")
         || headers.contains_key(amz::TARGET)
@@ -209,6 +217,15 @@ impl Authority {
             Kind::IamRole => Arn::iam_role(caller.namespace(), &context.name),
             Kind::IamPolicy => Arn::iam_policy(caller.namespace(), &context.name),
             Kind::Table => Arn::table(region, caller.namespace(), &context.name),
+            Kind::KvCluster => Arn::kvstore_cluster(region, caller.namespace(), &context.name),
+            Kind::RdbDatabase | Kind::RdbRole => Arn::rdb_cluster(
+                region,
+                caller.namespace(),
+                context
+                    .dependencies
+                    .get("cluster")
+                    .ok_or(Error::Unauthorized)?,
+            ),
             Kind::Queue => Arn::sqs_queue(region, caller.namespace(), &context.name),
         };
         if contracts::authz::parse_arn(check.resource)?.to_gamja_arn() != arn.to_gamja_arn() {

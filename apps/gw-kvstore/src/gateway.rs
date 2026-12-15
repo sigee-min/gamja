@@ -165,6 +165,7 @@ impl KvGatewayNode {
             Arc::clone(&plane),
             Arc::clone(&executors),
             ControlApiConfig {
+                pool: pool.clone(),
                 region: config.region.clone(),
                 role_claim: config.authz.role_claim.clone(),
                 max_clock_skew_secs: config.max_clock_skew_seconds,

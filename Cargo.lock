@@ -1959,6 +1959,7 @@ dependencies = [
  "gateway-kit",
  "http",
  "http-body-util",
+ "kvstore",
  "metadata",
  "model",
  "objects",
@@ -2204,6 +2205,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stack",
  "streaming",
  "table",
  "tempfile",
@@ -2269,6 +2271,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "stack",
  "streaming",
  "tempfile",
  "tokio",
@@ -3524,6 +3527,7 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
