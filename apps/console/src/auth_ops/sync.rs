@@ -7,10 +7,9 @@ use super::backend::{
     AuthConfigBackend, AuthSecretCache, ControllerAuthConfigBackend, UnavailableAuthConfigBackend,
 };
 use auth::{Authority, ExternalAuthState, OidcConfig, ScimConfig, parse_saml_idp_metadata_xml};
-use contracts::ops::{
-    ControllerExternalAuthUpsertReq, ExternalAuthRuntimeConfig, ExternalAuthSection,
-    auth::PrimaryDecision,
-};
+use contracts::ops::ExternalAuthRuntimeConfig;
+#[cfg(feature = "admin")]
+use contracts::ops::{ControllerExternalAuthUpsertReq, ExternalAuthSection, auth::PrimaryDecision};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use transport::ControllerClient;
@@ -35,6 +34,7 @@ impl ExternalAuthSyncHandle {
 /// Live external-auth state synchronizer; the Admin Console's `ConsoleAuthService` mutates
 /// Controller state through the same gate so sync ticks never interleave with admin writes.
 pub struct ExternalAuthSync {
+    #[cfg(feature = "admin")]
     pub(super) admin: std::sync::OnceLock<()>,
     pub(super) authority: Arc<Authority>,
     pub(super) backend: Arc<dyn AuthConfigBackend>,
@@ -66,6 +66,7 @@ impl ExternalAuthSync {
         let oidc_secret = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
         let scim_token = active.scim.static_bearer_token.clone();
         Self {
+            #[cfg(feature = "admin")]
             admin: Default::default(),
             authority,
             backend,
@@ -83,7 +84,10 @@ impl ExternalAuthSync {
     /// has no persisted external-auth config yet or matches the last synced snapshot.
     pub async fn sync_from_backend(&self) -> Result<bool> {
         let _gate = self.sync_gate.lock().await;
+        #[cfg(feature = "admin")]
         let runtime = self.recover_primary().await?;
+        #[cfg(not(feature = "admin"))]
+        let runtime = self.backend.get_runtime_config().await?;
         if runtime.is_uninitialized() {
             return Ok(false);
         }
@@ -96,6 +100,7 @@ impl ExternalAuthSync {
 
     // The admin service installs the sole recovery writer. User Console
     // replicas only project the Controller's durable runtime.
+    #[cfg(feature = "admin")]
     pub(super) async fn recover_primary(&self) -> Result<ExternalAuthRuntimeConfig> {
         if self.admin.get().is_none() {
             return self.backend.get_runtime_config().await;
