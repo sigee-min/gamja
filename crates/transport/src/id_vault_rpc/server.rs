@@ -1,9 +1,9 @@
 //! Server-side dispatcher shared by id-vault and its test doubles.
 
 use super::{
-    AssumeRoleAsServiceRequest, AuthorizedIdVaultRpc, IdVaultRpc, ImportAutoRagSecretRequest,
-    ImportedAutoRagSecret, MAX_REQUEST_BYTES, ResolveServiceSecretRequest, ResolvedServiceSecret,
-    RevokeStsCredentialRequest, ServiceStsCredentials, service_principal,
+    AssumeRoleAsServiceRequest, AuthorizedIdVaultRpc, IdVaultRpc, MAX_REQUEST_BYTES,
+    ResolveServiceSecretRequest, ResolvedServiceSecret, RevokeStsCredentialRequest,
+    ServiceStsCredentials, service_principal,
 };
 use crate::rpc::http_json::{encode_domain_error, encode_json_bytes, parse_json_body};
 use model::{Error, Result};
@@ -40,12 +40,6 @@ pub trait IdVaultRpcHandler: Send + Sync {
         caller: &PeerPrincipal,
         request: ResolveServiceSecretRequest,
     ) -> impl Future<Output = Result<ResolvedServiceSecret>> + Send;
-
-    fn import_auto_rag_secret(
-        &self,
-        caller: &PeerPrincipal,
-        request: ImportAutoRagSecretRequest,
-    ) -> impl Future<Output = Result<ImportedAutoRagSecret>> + Send;
 }
 
 /// Decode, run, and encode one authorized peer RPC as `(HTTP status, JSON body)`. Failures use
@@ -97,10 +91,6 @@ async fn run<H: IdVaultRpcHandler>(
         IdVaultRpc::ResolveServiceSecret => {
             let request = parse_json_body(body)?;
             encode_json_bytes(&handler.resolve_service_secret(caller, request).await?)
-        }
-        IdVaultRpc::ImportAutoRagSecret => {
-            let request = parse_json_body(body)?;
-            encode_json_bytes(&handler.import_auto_rag_secret(caller, request).await?)
         }
     }
 }

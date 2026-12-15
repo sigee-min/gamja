@@ -1,11 +1,10 @@
-//! Auto-RAG peer RPCs: resolve as an execution role without issuing STS credentials, and
-//! import legacy keys into the single reserved secret-name prefix.
+//! Resolve Auto-RAG secrets as the execution role without issuing STS credentials.
 
 use super::*;
-use crate::authz_bridge::{RoleTrustCheck, account_for_ns};
+use crate::authz_bridge::RoleTrustCheck;
 use auth::{
     VerificationFreshness,
-    authz::{ActorAuthority, AuthzRequest, UpsertRoleInput, pure_eval::mint_principal},
+    authz::{AuthzRequest, pure_eval::mint_principal},
 };
 use contracts::{
     authz::{
@@ -13,18 +12,10 @@ use contracts::{
         PrincipalKind, canonical_role_key, normalize_account_to_namespace, parse_arn,
         validate_namespace,
     },
-    auto_rag::validate_policy_id,
     iam_actions::sts as sts_act,
-    table::{ConditionCheck, TableConflict},
-    validation::{MAX_OBJECT_KEY_BYTES, non_empty_text},
 };
-use transport::id_vault_rpc::{
-    ImportAutoRagSecretRequest, ImportedAutoRagSecret, ResolveServiceSecretRequest,
-    ResolvedServiceSecret, Service,
-};
+use transport::id_vault_rpc::{ResolveServiceSecretRequest, ResolvedServiceSecret, Service};
 
-const SECRET_PREFIX: &str = "_gamja/auto-rag/";
-const ROLE_NAME: &str = "gamja-auto-rag-service-role";
 const SESSION_NAME: &str = "auto-rag";
 
 impl SecretsManager {
@@ -154,76 +145,23 @@ impl SecretsManager {
         self.open_secret_version(&meta, &ver)
     }
 
-    pub(crate) fn import_auto_rag_secret(
+    #[cfg(test)]
+    pub(crate) fn seed_service_secret(
         &self,
-        request: ImportAutoRagSecretRequest,
-        actor: &str,
-    ) -> Result<ImportedAutoRagSecret> {
-        validate_policy_id(&request.policy_id)?;
-        let name = format!("{SECRET_PREFIX}{}", request.policy_id);
-        validate_secret_name(&name)?;
-        let tenant = normalize_account_to_namespace(&request.account_id);
-        validate_namespace(tenant)?;
-        non_empty_text(
-            request.api_key.expose_secret(),
-            MAX_OBJECT_KEY_BYTES,
-            "invalid Auto-RAG API key",
-        )?;
-        let account = account_for_ns(tenant);
-        // The existing role store owns namespace validation and role catalog mutation.
-        let store = self.authz.authority.authz_store();
-        if store.get_role(tenant, ROLE_NAME)?.is_none() {
-            store.upsert_role(&ActorAuthority::root(), UpsertRoleInput {
-                namespace: tenant.to_owned(), name: ROLE_NAME.to_owned(), description: None,
-                trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
-                    "Effect":"Allow", "Principal":{"Service":BEDROCK_SERVICE_PRINCIPAL}, "Action":sts_act::ASSUME_ROLE,
-                }]}).to_string(),
-                inline_policy_json: Some(json!({"Version":"2012-10-17","Statement":[{
-                    "Effect":"Allow", "Action":sm_act::GET_SECRET_VALUE,
-                    "Resource":self.secret_arn(&account, &format!("{SECRET_PREFIX}*")),
-                }]}).to_string()),
-                attached_policies: Vec::new(), permission_boundary: None, max_session_secs: 3600,
-                allow_console_admin: false, enabled: true,
-            })?;
-        }
-        let secret_arn = self.import_secret(
+        tenant: &str,
+        name: &str,
+        key: &[u8],
+    ) -> Result<String> {
+        let mut meta = self.new_meta(
             tenant,
-            &account,
-            &name,
-            request.api_key.expose_secret().as_bytes(),
-        )?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor,
-            action: sm_act::CREATE_SECRET,
-            target: &secret_arn,
-            outcome: "ok",
-        })?;
-        Ok(ImportedAutoRagSecret {
-            secret_arn,
-            role_arn: Arn::iam_role(tenant, ROLE_NAME).to_gamja_arn(),
-        })
-    }
-
-    fn import_secret(&self, tenant: &str, account: &str, name: &str, key: &[u8]) -> Result<String> {
-        if let Some(existing) = self.load_meta(tenant, DEFAULT_BRANCH, name)? {
-            return Ok(existing.arn);
-        }
-        let mut meta = self.new_meta(tenant, account, DEFAULT_BRANCH, name);
+            &crate::authz_bridge::account_for_ns(tenant),
+            DEFAULT_BRANCH,
+            name,
+        );
         let version =
-            self.prepare_secret_version(&mut meta, key, false, None, &["AWSCURRENT".to_owned()])?;
-        match self.commit_secret_creation(&meta, Some(&version)) {
-            Ok(()) => Ok(meta.arn),
-            Err(error)
-                if TableConflict::of(&error)
-                    == Some(TableConflict::Condition(ConditionCheck::TxPut)) =>
-            {
-                self.load_meta(tenant, DEFAULT_BRANCH, name)?
-                    .map(|existing| existing.arn)
-                    .ok_or(error)
-            }
-            Err(error) => Err(error),
-        }
+            self.prepare_secret_version(&mut meta, key, false, None, &["AWSCURRENT".into()])?;
+        self.commit_secret_creation(&meta, Some(&version))?;
+        Ok(meta.arn)
     }
 }
 

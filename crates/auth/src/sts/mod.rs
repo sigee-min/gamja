@@ -4,7 +4,6 @@ pub mod assume;
 mod cache;
 mod role_identity;
 mod service_rpc;
-pub(crate) use role_identity::migrate_persisted_sts_roles;
 mod token;
 pub(crate) mod trust;
 pub mod user;
@@ -154,13 +153,8 @@ fn resolve_stored_sts_session<B: AsRef<[u8]>>(
     let Some(raw) = lookup(key)? else {
         return Ok(None);
     };
-    let mut issued: Issued = records::decode(raw.as_ref())?;
-    issued.normalize_loaded_role()?;
+    let issued: Issued = records::decode(raw.as_ref())?;
     drop(raw);
-    issued
-        .identity
-        .validate()
-        .map_err(|_| Error::Corruption("invalid stored STS identity".into()))?;
     if issued.revoked || issued.expires <= crate::now()? {
         return Ok(None);
     }
@@ -415,19 +409,14 @@ impl Authority {
             .await?;
         self.persist_issued_credentials(Issued {
             operator_revision,
-            identity,
-            role_arn: validated.role_arn.to_owned(),
-            wire_role: None,
-            principal_id: None,
-            session_name: validated.role_session_name.to_owned(),
-            expires,
-            revoked: false,
-            inline_policy_json: None,
             session_policy_json: validated.policy_json.map(str::to_owned),
-            chain_depth: 0,
-            revocation_epoch: None,
-            user_revocation_gen: None,
             email_verified,
+            ..Issued::new(
+                identity,
+                validated.role_arn,
+                validated.role_session_name,
+                expires,
+            )?
         })
         .await
     }
@@ -497,13 +486,8 @@ impl Authority {
             None => build_inline_sts_principal(access, &issued)?,
         };
         let wire_caller_arn = issued.wire_caller_arn()?;
-        let account_id = issued
-            .wire_role
-            .as_ref()
-            .ok_or_else(|| Error::Corruption("missing STS wire identity".into()))?
-            .account
-            .clone();
-        let principal = issued.principal()?.to_owned();
+        let account_id = issued.wire_role.account;
+        let principal = issued.principal_id;
         let user_id = format!("{access}:{}", issued.session_name);
         Ok(Arc::new(CachedSigningSession {
             secret_key: contracts::SecretString::new(self.secret(access)),
@@ -573,17 +557,12 @@ impl Authority {
             return Ok(self.signing_session(access).await?.map(|s| s.credential));
         }
         let _permit = self.enter()?;
-        self.issued(access)
-            .await?
-            .map(|issued| {
-                Ok(SigningCredential {
-                    secret_key: contracts::SecretString::new(self.secret(access)),
-                    session_token: Some(self.token(access)),
-                    expires_at: Some(issued.expires),
-                    principal: issued.principal()?.to_owned(),
-                })
-            })
-            .transpose()
+        Ok(self.issued(access).await?.map(|issued| SigningCredential {
+            secret_key: contracts::SecretString::new(self.secret(access)),
+            session_token: Some(self.token(access)),
+            expires_at: Some(issued.expires),
+            principal: issued.principal_id,
+        }))
     }
 
     pub async fn authorize(
@@ -618,8 +597,7 @@ impl Authority {
         if !self.verify_signature("sts-token", access.as_bytes(), &tag) {
             return Ok(false);
         }
-        let principal = issued.principal()?.to_owned();
-        if (self.quarantine.is_quarantined(&principal)
+        if (self.quarantine.is_quarantined(&issued.principal_id)
             || self.quarantine.is_quarantined(&issued.identity.subject))
             && (!contracts::iam_actions::is_read_only_s3_action(action)
                 || self.quarantine.block_reads())
@@ -734,26 +712,17 @@ mod tests {
 
     fn seed_issued(auth: &Authority, idx: u8, sub: &str, expires: u64) -> String {
         let access = format!("ASIA{idx:016X}");
-        let issued = Issued {
-            operator_revision: None,
-            identity: Identity {
+        let issued = Issued::new(
+            Identity {
                 issuer: ISS.into(),
                 subject: sub.into(),
                 ..Default::default()
             },
-            role_arn: ROLE.into(),
-            wire_role: None,
-            principal_id: None,
-            session_name: "sess-1".into(),
+            ROLE,
+            "sess-1",
             expires,
-            revoked: false,
-            inline_policy_json: None,
-            session_policy_json: None,
-            chain_depth: 0,
-            revocation_epoch: None,
-            user_revocation_gen: None,
-            email_verified: None,
-        };
+        )
+        .unwrap();
         auth.records
             .save(&key(&access).unwrap(), &records::encode(&issued).unwrap())
             .unwrap();
@@ -889,25 +858,19 @@ mod tests {
         // Role-backed session with a large session policy and large principal claims.
         let role_ak = "ASIA00000000000000AA".to_owned();
         let role_issued = Issued {
-            operator_revision: None,
-            identity: Identity {
-                issuer: ISS.into(),
-                subject: "alice".into(),
-                claims: claims.clone(),
-                ..Default::default()
-            },
-            role_arn: ROLE.into(),
-            wire_role: None,
-            principal_id: None,
-            session_name: "sess-large".into(),
-            expires: crate::now()? + 600,
-            revoked: false,
-            inline_policy_json: None,
             session_policy_json: Some(session_policy),
-            chain_depth: 0,
-            revocation_epoch: None,
-            user_revocation_gen: None,
             email_verified: Some(true),
+            ..Issued::new(
+                Identity {
+                    issuer: ISS.into(),
+                    subject: "alice".into(),
+                    claims: claims.clone(),
+                    ..Default::default()
+                },
+                ROLE,
+                "sess-large",
+                crate::now()? + 600,
+            )?
         };
         auth.records
             .save(&key(&role_ak)?, &records::encode(&role_issued)?)?;
@@ -960,25 +923,18 @@ mod tests {
         // Inline-policy session shares inline_policy_json pointer identity on warm hits.
         let inline_ak = "ASIA00000000000000BB".to_owned();
         let inline_issued = Issued {
-            operator_revision: None,
-            identity: Identity {
-                issuer: ISS.into(),
-                subject: "bob".into(),
-                claims,
-                ..Default::default()
-            },
-            role_arn: ROLE.into(),
-            wire_role: None,
-            principal_id: None,
-            session_name: "sess-inline".into(),
-            expires: crate::now()? + 600,
-            revoked: false,
             inline_policy_json: Some(inline_policy),
-            session_policy_json: None,
-            chain_depth: 0,
-            revocation_epoch: None,
-            user_revocation_gen: None,
-            email_verified: None,
+            ..Issued::new(
+                Identity {
+                    issuer: ISS.into(),
+                    subject: "bob".into(),
+                    claims,
+                    ..Default::default()
+                },
+                ROLE,
+                "sess-inline",
+                crate::now()? + 600,
+            )?
         };
         auth.records
             .save(&key(&inline_ak)?, &records::encode(&inline_issued)?)?;

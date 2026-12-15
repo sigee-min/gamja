@@ -218,20 +218,13 @@ impl Authority {
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
         let credentials = self
             .persist_issued_credentials(Issued {
-                operator_revision: None,
-                identity: next_identity,
-                role_arn: validated.role_arn.to_owned(),
-                wire_role: None,
-                principal_id: None,
-                session_name: validated.role_session_name.to_owned(),
-                expires,
-                revoked: false,
-                inline_policy_json: None,
                 session_policy_json: validated.policy_json.map(str::to_owned),
-                chain_depth: 0,
-                revocation_epoch: None,
-                user_revocation_gen: None,
-                email_verified: None,
+                ..Issued::new(
+                    next_identity,
+                    validated.role_arn,
+                    validated.role_session_name,
+                    expires,
+                )?
             })
             .await?;
 
@@ -347,20 +340,16 @@ impl Authority {
         let next_depth = caller.chain_depth() + 1;
         let credentials = self
             .persist_issued_credentials(Issued {
-                operator_revision: None,
-                identity: next_identity,
-                role_arn: validated.role_arn.to_owned(),
-                wire_role: None,
-                principal_id: None,
-                session_name: validated.role_session_name.to_owned(),
-                expires,
-                revoked: false,
-                inline_policy_json: None,
                 session_policy_json: validated.policy_json.map(str::to_owned),
                 chain_depth: next_depth,
-                revocation_epoch: None,
                 user_revocation_gen: caller.payload.user_revocation_gen,
                 email_verified: caller.email_verified(),
+                ..Issued::new(
+                    next_identity,
+                    validated.role_arn,
+                    validated.role_session_name,
+                    expires,
+                )?
             })
             .await?;
 

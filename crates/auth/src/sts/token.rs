@@ -186,18 +186,14 @@ impl SigningSession {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub(crate) struct Issued {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) operator_revision: Option<String>,
     pub(crate) identity: Identity,
     pub(super) role_arn: String,
-    #[serde(default)]
-    pub(super) wire_role: Option<super::role_identity::WireRoleStyle>,
-    // Issued principal IDs must remain stable across role-key migrations: they
-    // identify existing quarantine entries and externally held identities.
-    #[serde(default)]
-    pub(super) principal_id: Option<String>,
+    pub(super) wire_role: super::role_identity::WireRoleStyle,
+    pub(super) principal_id: String,
     pub(super) session_name: String,
     pub(super) expires: u64,
     pub(crate) revoked: bool,
@@ -213,6 +209,30 @@ pub(crate) struct Issued {
     pub(crate) user_revocation_gen: Option<u64>,
     #[serde(default)]
     pub(super) email_verified: Option<bool>,
+}
+
+// Use one schema for validated reads, including direct revocation scans.
+impl<'de> Deserialize<'de> for Issued {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let issued = Self::deserialize(deserializer)?;
+        issued
+            .identity
+            .validate()
+            .map_err(serde::de::Error::custom)?;
+        issued.validate_role().map_err(serde::de::Error::custom)?;
+        Ok(issued)
+    }
+}
+
+impl Serialize for Issued {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
+    }
 }
 
 pub(crate) const CREDENTIAL_PREFIX: &str = "auth/v1/credential/";
@@ -232,21 +252,13 @@ pub(crate) fn key(access: &str) -> Result<String> {
 
 impl Authority {
     /// Persist an issued STS session under its canonical role key.
-    ///
-    /// `Issued.role_arn` is normalized here, the single STS issuance boundary, to
-    /// `arn:gamja:iam::{ns}:role/{name}` so role update/deletion invalidates every session
-    /// through one cache key regardless of the caller's partition/account spelling.
     pub(super) async fn persist_issued_credentials(
         &self,
         mut issued: Issued,
     ) -> Result<TemporaryCredentials> {
-        issued.canonicalize_role()?;
-        // Reject unparseable canonical or wire identities before creating the credential.
-        assume::build_assumed_role_arn(&issued.role_arn, &issued.session_name)?;
-        issued.wire_caller_arn()?;
+        issued.validate_role()?;
         let access = crate::access_key::AccessKey::generate(crate::access_key::AccessKeyKind::Sts)?;
-        let principal = issued.identity.principal(&issued.role_arn);
-        issued.principal_id = Some(principal.clone());
+        let principal = issued.principal_id.clone();
         self.check_write_allowed(&principal, Some(&issued.identity.subject))?;
         let non_local = issued.identity.provider != crate::identity::IdentityProvider::Local;
         let issued_gen = if non_local {
@@ -326,14 +338,9 @@ impl Authority {
             Err(Error::Unauthorized) => return Ok(None),
             Err(error) => return Err(error),
         };
-        let Some((mut issued, _)) = self.json::<Issued>(key).await? else {
+        let Some((issued, _)) = self.json::<Issued>(key).await? else {
             return Ok(None);
         };
-        issued.normalize_loaded_role()?;
-        issued
-            .identity
-            .validate()
-            .map_err(|_| Error::Corruption("invalid stored STS identity".into()))?;
         // Verification never writes: expired records are reclaimed by the credential authority's
         // bounded `prune_expired` maintenance.
         if issued.expires <= crate::now()? {

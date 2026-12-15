@@ -16,9 +16,8 @@ mod wire;
 
 pub use server::{IdVaultRpcHandler, dispatch};
 pub use wire::{
-    AssumeRoleAsServiceRequest, AssumeRoleWithWebIdentityRequest, ImportAutoRagSecretRequest,
-    ImportedAutoRagSecret, ResolveServiceSecretRequest, ResolvedServiceSecret,
-    RevokeStsCredentialRequest, Service, ServiceStsCredentials,
+    AssumeRoleAsServiceRequest, AssumeRoleWithWebIdentityRequest, ResolveServiceSecretRequest,
+    ResolvedServiceSecret, RevokeStsCredentialRequest, Service, ServiceStsCredentials,
 };
 
 use contracts::authz::{BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL};
@@ -33,7 +32,6 @@ pub const PATH_WEB_IDENTITY: &str = "/v1/internal/id-vault/sts/assume-role-with-
 pub const PATH_STS_REVOKE_CREDENTIAL: &str = "/v1/internal/id-vault/sts/revoke-credential";
 pub const PATH_RESOLVE_SERVICE_SECRET: &str =
     "/v1/internal/id-vault/auto-rag/resolve-service-secret";
-pub const PATH_IMPORT_AUTO_RAG_SECRET: &str = "/v1/internal/id-vault/auto-rag/import-secret";
 
 /// Upper bound for one peer RPC request body.
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -52,8 +50,6 @@ pub enum IdVaultRpc {
     RevokeStsCredential,
     /// Resolve one secret under the Auto-RAG execution role, without minting credentials.
     ResolveServiceSecret,
-    /// One-way migration of a legacy Auto-RAG embedding key.
-    ImportAutoRagSecret,
     AssumeRoleWithWebIdentity,
 }
 
@@ -66,11 +62,10 @@ pub trait WebIdentityPort: Send + Sync {
 }
 
 impl IdVaultRpc {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::AssumeRoleAsService,
         Self::RevokeStsCredential,
         Self::ResolveServiceSecret,
-        Self::ImportAutoRagSecret,
         Self::AssumeRoleWithWebIdentity,
     ];
 
@@ -80,7 +75,6 @@ impl IdVaultRpc {
             Self::RevokeStsCredential => PATH_STS_REVOKE_CREDENTIAL,
             Self::ResolveServiceSecret => PATH_RESOLVE_SERVICE_SECRET,
             Self::AssumeRoleWithWebIdentity => PATH_WEB_IDENTITY,
-            Self::ImportAutoRagSecret => PATH_IMPORT_AUTO_RAG_SECRET,
         }
     }
 
@@ -92,7 +86,7 @@ impl IdVaultRpc {
             Self::AssumeRoleWithWebIdentity => {
                 &[PeerRole::GatewayRegistry, PeerRole::GatewayWebdav]
             }
-            Self::ResolveServiceSecret | Self::ImportAutoRagSecret => ROLES_AGENT,
+            Self::ResolveServiceSecret => ROLES_AGENT,
         }
     }
 

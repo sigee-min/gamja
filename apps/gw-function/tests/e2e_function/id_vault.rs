@@ -24,10 +24,9 @@ use transport::{
     JSON_CONTENT_TYPE,
     http_json::encode_domain_error,
     id_vault_rpc::{
-        self, AssumeRoleAsServiceRequest, IdVaultRpcHandler, ImportAutoRagSecretRequest,
-        ImportedAutoRagSecret, MAX_REQUEST_BYTES, ResolveServiceSecretRequest,
-        ResolvedServiceSecret, RevokeStsCredentialRequest, ServiceStsCredentials,
-        service_principal,
+        self, AssumeRoleAsServiceRequest, IdVaultRpcHandler, MAX_REQUEST_BYTES,
+        ResolveServiceSecretRequest, ResolvedServiceSecret, RevokeStsCredentialRequest,
+        ServiceStsCredentials, service_principal,
     },
 };
 
@@ -58,14 +57,6 @@ impl IdVaultRpcHandler for AuthorityIdVault {
         _caller: &PeerPrincipal,
         _request: ResolveServiceSecretRequest,
     ) -> Result<ResolvedServiceSecret> {
-        Err(Error::Unauthorized)
-    }
-
-    async fn import_auto_rag_secret(
-        &self,
-        _caller: &PeerPrincipal,
-        _request: ImportAutoRagSecretRequest,
-    ) -> Result<ImportedAutoRagSecret> {
         Err(Error::Unauthorized)
     }
 

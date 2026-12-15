@@ -5,14 +5,14 @@
 
 use crate::{IdVaultService, audit::AuditInput};
 use contracts::iam_actions::sts as sts_act;
-use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
+use gateway_kit::runtime::spawn_blocking_read;
 use model::Result;
 use pki::PeerPrincipal;
 use std::sync::Arc;
 use transport::id_vault_rpc::{
-    AssumeRoleAsServiceRequest, IdVaultRpcHandler, ImportAutoRagSecretRequest,
-    ImportedAutoRagSecret, PATH_STS_REVOKE_CREDENTIAL, ResolveServiceSecretRequest,
-    ResolvedServiceSecret, RevokeStsCredentialRequest, ServiceStsCredentials, service_principal,
+    AssumeRoleAsServiceRequest, IdVaultRpcHandler, PATH_STS_REVOKE_CREDENTIAL,
+    ResolveServiceSecretRequest, ResolvedServiceSecret, RevokeStsCredentialRequest,
+    ServiceStsCredentials, service_principal,
 };
 
 impl IdVaultRpcHandler for IdVaultService {
@@ -121,19 +121,6 @@ impl IdVaultRpcHandler for IdVaultService {
         let secrets = Arc::clone(&self.secrets);
         spawn_blocking_read("resolve Auto-RAG secret", move || {
             secrets.resolve_service_secret(request, principal)
-        })
-        .await
-    }
-
-    async fn import_auto_rag_secret(
-        &self,
-        caller: &PeerPrincipal,
-        request: ImportAutoRagSecretRequest,
-    ) -> Result<ImportedAutoRagSecret> {
-        let secrets = Arc::clone(&self.secrets);
-        let actor = peer_actor(caller);
-        spawn_blocking_mutation("import Auto-RAG secret", move || {
-            secrets.import_auto_rag_secret(request, &actor)
         })
         .await
     }

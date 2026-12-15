@@ -15,9 +15,8 @@ use transport::{
     JSON_CONTENT_TYPE,
     http_json::{decode_domain_error, encode_json_bytes, parse_json_body},
     id_vault_rpc::{
-        AssumeRoleAsServiceRequest, IdVaultRpc, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
-        MAX_RESPONSE_BYTES, ResolveServiceSecretRequest, ResolvedServiceSecret,
-        RevokeStsCredentialRequest, ServiceStsCredentials,
+        AssumeRoleAsServiceRequest, IdVaultRpc, MAX_RESPONSE_BYTES, ResolveServiceSecretRequest,
+        ResolvedServiceSecret, RevokeStsCredentialRequest, ServiceStsCredentials,
     },
 };
 
@@ -91,13 +90,6 @@ impl IdVaultStsClient {
         request: &ResolveServiceSecretRequest,
     ) -> Result<ResolvedServiceSecret> {
         self.call(IdVaultRpc::ResolveServiceSecret, request).await
-    }
-
-    pub async fn import_auto_rag_secret(
-        &self,
-        request: &ImportAutoRagSecretRequest,
-    ) -> Result<ImportedAutoRagSecret> {
-        self.call(IdVaultRpc::ImportAutoRagSecret, request).await
     }
 
     async fn call<Req: Serialize, Resp: DeserializeOwned>(

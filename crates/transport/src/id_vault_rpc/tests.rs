@@ -159,41 +159,35 @@ impl IdVaultRpcHandler for Recorder {
             value: zeroize::Zeroizing::new(b"test-key".to_vec()),
         })
     }
+}
 
-    async fn import_auto_rag_secret(
-        &self,
-        _caller: &PeerPrincipal,
-        _request: ImportAutoRagSecretRequest,
-    ) -> Result<ImportedAutoRagSecret> {
-        Ok(ImportedAutoRagSecret {
-            secret_arn: "secret-arn".into(),
-            role_arn: "role-arn".into(),
-        })
+#[test]
+fn retired_import_is_unknown_and_has_no_peer_grant() {
+    let path = "/v1/internal/id-vault/auto-rag/import-secret";
+    assert_eq!(IdVaultRpc::from_path(path), None);
+    for role in ALL_ROLES {
+        let caller = peer(role);
+        assert!(matches!(
+            authorize(path, Some(&caller)),
+            Err(Error::NotFound)
+        ));
+        assert!(
+            matches!(
+                crate::server::rbac::authorize_peer_rpc_invoke(&caller, path),
+                Err(Error::Unauthorized)
+            ),
+            "{role}"
+        );
     }
 }
 
 #[tokio::test]
 async fn agent_rpc_dtos_round_trip_with_redacted_debug() {
     let handler = Recorder::default();
-    let request = ImportAutoRagSecretRequest {
-        account_id: "root".into(),
-        policy_id: "docs".into(),
-        api_key: "test-key".into(),
-    };
-    assert!(!format!("{request:?}").contains("test-key"));
-    let rpc = authorize(
-        IdVaultRpc::ImportAutoRagSecret.path(),
-        Some(&peer(PeerRole::Agent)),
-    )
-    .unwrap();
-    let (status, body) = dispatch(&handler, &rpc, &serde_json::to_vec(&request).unwrap()).await;
-    assert_eq!(status, 200);
-    let imported: ImportedAutoRagSecret = serde_json::from_slice(&body).unwrap();
-    assert_eq!(imported.secret_arn, "secret-arn");
     let request = ResolveServiceSecretRequest {
         account_id: "root".into(),
-        role_arn: imported.role_arn,
-        secret_arn: imported.secret_arn,
+        role_arn: "role-arn".into(),
+        secret_arn: "secret-arn".into(),
         service: Service::AutoRag,
     };
     let rpc = authorize(
