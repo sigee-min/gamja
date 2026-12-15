@@ -759,26 +759,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?,
         pki.table(node.rpc_addr())?,
     );
-    let push_evt = |id: &str, kind: &str, key: &str, etag: Option<&str>| -> Result<()> {
-        let mut d = json!({"bucket": "kbase", "key": key, "dataset_id": ds.0});
-        if let Some(e) = etag {
-            (d["etag"], d["content_type"]) = (json!(e), json!("text/markdown"));
-        }
-        let event = CloudEvent::new(
-            id,
-            "gamja/gw-s3",
-            kind,
-            1_700_000_001_000,
-            format!("kbase/{key}"),
-            EventSeverity::Info,
-            d,
-        );
-        rag_rpc.call(&AutoRagRpcReq::EnqueueEvent {
-            event,
-            dataset_hint_id: Some(ds.0),
-        })?;
-        Ok(())
-    };
+    // The object outbox delivers each mutation. A second, synthetic event
+    // can still be indexing the old version when the next write arrives.
 
     // Mode 1: BM25 put, search, and atomic delete.
     let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
@@ -792,12 +774,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         &[],
     )?
     .into_info();
-    push_evt(
-        "e1",
-        "io.gamja.storage.object.put",
-        "docs/seoul.md",
-        Some("et1"),
-    )?;
     assert!(wait_for(5, || rt
         .auto_rag_status("bm25")
         .is_ok_and(|s| s.stats.indexed_objects >= 1)));
@@ -815,12 +791,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         KeyScalar::String("rag#kbase#docs/seoul.md".into())
     );
     objs.delete_object(ds, "docs/seoul.md", ObjectCondition::Any)?;
-    push_evt(
-        "e2",
-        "io.gamja.storage.object.delete",
-        "docs/seoul.md",
-        None,
-    )?;
     assert!(wait_for(5, || rt
         .auto_rag_status("bm25")
         .is_ok_and(|s| s.stats.deleted_objects >= 1)));
@@ -866,12 +836,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         &[],
     )?
     .into_info();
-    push_evt(
-        "m1",
-        "io.gamja.storage.object.put",
-        "guides/m.md",
-        Some("v1"),
-    )?;
     assert!(wait_for(5, || rt
         .auto_rag_status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 1)));
@@ -887,12 +851,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         &[],
     )?
     .into_info();
-    push_evt(
-        "m2",
-        "io.gamja.storage.object.put",
-        "guides/m.md",
-        Some("v2"),
-    )?;
     assert!(wait_for(5, || rt
         .auto_rag_status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 2)));
@@ -930,7 +888,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         &[],
     )?
     .into_info();
-    // The real object outbox delivers this put once.
     assert!(wait_for(5, || rt
         .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)
         .is_ok_and(|page| !page.entries.is_empty())));
