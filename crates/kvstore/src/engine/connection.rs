@@ -58,6 +58,9 @@ impl KvEngine {
         if !(0..=i64::from(MAX_DB_INDEX)).contains(&idx) {
             return RespValue::error("ERR DB index is out of range");
         }
+        if session.sub_count > 0 && session.db != idx as u8 {
+            return RespValue::error("ERR unsubscribe before changing databases");
+        }
         session.db = idx as u8;
         RespValue::ok()
     }

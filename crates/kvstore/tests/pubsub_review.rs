@@ -122,7 +122,7 @@ async fn same_tick_publishers_keep_distinct_keys_and_symmetric_delivery() {
     let channel = b"rare.custom";
     let mut left = subscriber(&a, channel).await;
     let mut right = subscriber(&b, channel).await;
-    let pk = pubsub_pk("tenant-a", "default", channel_stripe(channel));
+    let pk = pubsub_pk("tenant-a", "default", 0, channel_stripe(channel));
     for (broker, name) in [(&a, "Ridge_7.w-9"), (&b, "ridge_7.w-9")] {
         assert_eq!(broker.pod_id(), name);
         publish_on_test_worker(broker, &scope, channel, name.as_bytes())
@@ -529,6 +529,7 @@ async fn item_limit_includes_variable_fanout_metadata() {
         let pk = pubsub_pk(
             &scope.namespace,
             &scope.cluster,
+            scope.db,
             channel_stripe(channel.as_bytes()),
         );
         let metadata = validated_item_bytes(&probe.rows_for_pk(&pk)[0].1, MAX_ITEM_BYTES).unwrap();
@@ -571,7 +572,12 @@ fn owned_query_buffers_transfer_and_compact() {
     use kvstore::pubsub::{ATTR_PAYLOAD, channel_stripe, poll_pubsub_stripe, pubsub_pk};
     let table = InMemoryTablePort::new();
     let scope = PubSubScope::new("canopy", "west");
-    let pk = pubsub_pk(&scope.namespace, &scope.cluster, channel_stripe(b"fir"));
+    let pk = pubsub_pk(
+        &scope.namespace,
+        &scope.cluster,
+        scope.db,
+        channel_stripe(b"fir"),
+    );
     for seq in 1..=3 {
         PubSubRow::build(&scope, "fir", &[], T0, seq, "peer")
             .unwrap()

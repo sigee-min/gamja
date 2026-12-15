@@ -1,5 +1,5 @@
 //! Unified KVStore `AUTH` verifier backed by `auth::Authority` (Presigned SigV4 + OIDC JWT)
-//! and `auth::Authorizer` (`kvstore:Connect` on `arn:gamja:kvstore:<region>:<ns>:user:<cluster>/<user>`).
+//! and `auth::Authorizer` (`kvstore:Connect` on `arn:gamja:kvstore:<region>:<ns>:cluster:<id>`).
 
 use auth::{
     authz::{Authorizer, AuthzRequest},
@@ -30,6 +30,7 @@ const MAX_USERNAME_BYTES: usize = 128;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvAuthIdentity {
     pub principal: String,
+    pub cluster: String,
     pub namespace: String,
     pub username: String,
 }
@@ -42,10 +43,13 @@ pub struct ParsedKvAuthToken {
     pub query: String,
 }
 
+/// Only authentication consults the cluster catalog. Deletion denies new connections
+/// while existing sessions keep their binding until reconnect. It does not purge data.
+///
 /// Parameters for constructing a [`KvAuthVerifier`].
 pub struct KvAuthVerifierConfig {
     pub region: String,
-    pub cluster: String,
+    pub store: Arc<kvstore::KvstoreControlStore>,
     pub role_claim: String,
     pub max_clock_skew_secs: u64,
     pub allow_loopback_plaintext_auth: bool,
@@ -54,7 +58,7 @@ pub struct KvAuthVerifierConfig {
 /// Fail-closed KVStore authentication and IAM authorization verifier.
 pub struct KvAuthVerifier {
     region: String,
-    cluster: String,
+    store: Arc<kvstore::KvstoreControlStore>,
     max_clock_skew_secs: u64,
     allow_loopback_plaintext_auth: bool,
     authority: Arc<auth::Authority>,
@@ -71,7 +75,7 @@ impl KvAuthVerifier {
         let roles = RoleLookup::new(Arc::clone(&authority), cfg.role_claim);
         Self {
             region: cfg.region,
-            cluster: cfg.cluster,
+            store: cfg.store,
             max_clock_skew_secs: cfg.max_clock_skew_secs,
             allow_loopback_plaintext_auth: cfg.allow_loopback_plaintext_auth,
             authority,
@@ -107,13 +111,27 @@ impl KvAuthVerifier {
             return Err("WRONGPASS invalid authentication token length".to_owned());
         }
 
-        if looks_like_kvstore_sigv4_token(password) {
+        let identity = if looks_like_kvstore_sigv4_token(password) {
             self.verify_presigned_sigv4(username, password, peer_ip, is_tls)
                 .await
         } else {
+            kvstore::validate_cluster_id(username)
+                .map_err(|_| "WRONGPASS invalid cluster".to_owned())?;
             self.verify_oidc_jwt(username, password, peer_ip, is_tls)
                 .await
-        }
+        }?;
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            match store.get_cluster(&identity.namespace, &identity.cluster) {
+                Ok(Some(record)) if record.status == kvstore::CLUSTER_STATUS_AVAILABLE => {
+                    Ok(identity)
+                }
+                Ok(_) => Err("WRONGPASS cluster unavailable".into()),
+                Err(_) => Err("ERR cluster lookup failed".into()),
+            }
+        })
+        .await
+        .map_err(|_| "ERR cluster lookup failed".to_owned())?
     }
 
     async fn verify_presigned_sigv4(
@@ -160,7 +178,7 @@ impl KvAuthVerifier {
             .authz_principal()
             .map_or_else(|| "root".to_owned(), |p| p.namespace().to_owned());
         let resource_arn =
-            Arn::kvstore_user(&self.region, &namespace, &self.cluster, username).to_gamja_arn();
+            Arn::kvstore_cluster(&self.region, &namespace, &parsed.host_header).to_gamja_arn();
 
         if let Some(principal) = session.authz_principal().cloned() {
             authorize_kvstore_connect(
@@ -186,6 +204,7 @@ impl KvAuthVerifier {
 
         Ok(KvAuthIdentity {
             principal: session.credential.principal,
+            cluster: parsed.host_header,
             namespace,
             username: username.to_owned(),
         })
@@ -203,18 +222,11 @@ impl KvAuthVerifier {
             .or_else(|| raw_token.strip_prefix("bearer "))
             .unwrap_or(raw_token);
 
-        let mut role_arn = self
+        let role_arn = self
             .roles
             .resolve_authz_role_arn(None, jwt)
             .await
             .map_err(|e| format!("WRONGPASS {e}"))?;
-        if role_arn.is_none() && username != "default" {
-            role_arn = self
-                .roles
-                .resolve_authz_role_arn(Some(username), jwt)
-                .await
-                .map_err(|e| format!("WRONGPASS {e}"))?;
-        }
         let Some(role_arn) = role_arn else {
             return Err("WRONGPASS invalid or unrecognized JWT role binding".to_owned());
         };
@@ -231,8 +243,7 @@ impl KvAuthVerifier {
             .check_write_allowed(&principal_arn, principal.sub())
             .map_err(|e| format!("NOPERM {e}"))?;
 
-        let resource_arn =
-            Arn::kvstore_user(&self.region, &namespace, &self.cluster, username).to_gamja_arn();
+        let resource_arn = Arn::kvstore_cluster(&self.region, &namespace, username).to_gamja_arn();
 
         authorize_kvstore_connect(
             Arc::clone(self.authority.authorizer()),
@@ -246,6 +257,7 @@ impl KvAuthVerifier {
 
         Ok(KvAuthIdentity {
             principal: principal_arn,
+            cluster: username.into(),
             namespace,
             username: username.to_owned(),
         })
@@ -262,33 +274,29 @@ pub fn parse_kvstore_auth_token(raw: &str) -> Result<ParsedKvAuthToken, String> 
     if raw.is_empty() || raw.len() > MAX_AUTH_TOKEN_BYTES {
         return Err("WRONGPASS invalid IAM auth token length".to_owned());
     }
-    let normalized = if raw.starts_with("https://") || raw.starts_with("http://") {
-        raw.to_owned()
-    } else {
-        format!("https://{raw}")
-    };
-    let parsed_url = url::Url::parse(&normalized)
-        .map_err(|_| "WRONGPASS malformed IAM auth token URL".to_owned())?;
-    let host = parsed_url
-        .host_str()
-        .ok_or_else(|| "WRONGPASS IAM auth token missing host".to_owned())?;
-    let host_header = match parsed_url.port() {
-        Some(port) => format!("{}:{}", host.to_ascii_lowercase(), port),
-        None => host.to_ascii_lowercase(),
-    };
-    if parsed_url.path() != "/" && !parsed_url.path().is_empty() {
-        return Err("WRONGPASS IAM auth token must target root path '/'".to_owned());
-    }
-    let query = parsed_url.query().unwrap_or("").to_owned();
+    // URL host normalization loses case and rewrites numeric cluster names as IPv4.
+    let target = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let (authority, query) = target
+        .split_once('?')
+        .filter(|_| !raw.contains('#'))
+        .ok_or_else(|| "WRONGPASS malformed IAM auth token URL".to_owned())?;
+    let host = authority.strip_suffix('/').unwrap_or(authority);
+    kvstore::validate_cluster_id(host).map_err(|_| "WRONGPASS invalid cluster".to_owned())?;
     let mut action: Option<String> = None;
     let mut user: Option<String> = None;
     let mut signed_headers: Option<String> = None;
-    for (k, v) in parsed_url.query_pairs() {
-        match k.as_ref() {
-            "Action" => action = Some(v.into_owned()),
-            "User" => user = Some(v.into_owned()),
-            "X-Amz-SignedHeaders" => signed_headers = Some(v.into_owned()),
-            _ => {}
+    for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
+        let field = match k.as_ref() {
+            "Action" => &mut action,
+            "User" => &mut user,
+            "X-Amz-SignedHeaders" => &mut signed_headers,
+            _ => continue,
+        };
+        if field.replace(v.into_owned()).is_some() {
+            return Err("WRONGPASS ambiguous IAM auth token".into());
         }
     }
     if action.as_deref() != Some("connect") {
@@ -301,9 +309,9 @@ pub fn parse_kvstore_auth_token(raw: &str) -> Result<ParsedKvAuthToken, String> 
         .filter(|u| !u.is_empty())
         .ok_or_else(|| "WRONGPASS IAM auth token missing User".to_owned())?;
     Ok(ParsedKvAuthToken {
-        host_header,
+        host_header: host.to_owned(),
         user,
-        query,
+        query: query.to_owned(),
     })
 }
 

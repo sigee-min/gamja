@@ -21,8 +21,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
     let stack = LiveKvStoreStack::start().await;
     let authority = Arc::clone(&stack.id_authority);
-    let pod_a_port = stack.pod_a.resp_addr().port();
-    let pod_b_port = stack.pod_b.resp_addr().port();
 
     // 1. `:9090` probes (/livez, /readyz, /metrics) serve 200 OK.
     let metrics_addr = stack.pod_a.metrics_addr().expect("pod_a metrics enabled");
@@ -58,8 +56,8 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
     assert!(unauth.wait_eof(Duration::from_secs(1)).await);
 
     // 3. Provision tenant-a (SigV4 elasticache AKIA + kvstore ASIA STS + OIDC JWT) & tenant-b (SigV4 AKIA).
-    let allow_a = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-a:user:default/*"}]}"#;
-    let allow_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-b:user:default/*"}]}"#;
+    let allow_a = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-a:cluster:default"}]}"#;
+    let allow_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-b:cluster:default"}]}"#;
     let deny_all = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"kvstore:Connect","Resource":"*"}]}"#;
 
     let (ak_a, sk_a) = mint_akia_key_in_ns(&authority, "tenant-a", "kv-a-akia", allow_a).await;
@@ -75,15 +73,15 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
         "alice-oidc",
         allow_a,
     );
+    stack.create_cluster("tenant-a", "default");
+    stack.create_cluster("tenant-b", "default");
     stack.sync_all_pods_authz();
 
     let now = now_secs();
-    let host_a = format!("127.0.0.1:{pod_a_port}");
-    let host_b = format!("127.0.0.1:{pod_b_port}");
 
     // 4a. Presigned SigV4 `elasticache` AKIA over ServerTls (Pod A).
     let tok_a = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "elasticache",
         user: "alice",
@@ -105,7 +103,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
 
     // 4b. Presigned SigV4 `kvstore` ASIA STS over EdgeMtls (Pod B) via `HELLO 3 AUTH`.
     let tok_sts = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_b,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "sts-user",
@@ -125,12 +123,20 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
         RespValue::bulk("from-tenant-a")
     );
 
-    // 4c. OIDC JWT Bearer Token auth (`AUTH oidc-user "Bearer <jwt>"`) binds to tenant-a!
+    // 4c. OIDC JWT Bearer Token auth (`AUTH default "Bearer <jwt>"`) binds to tenant-a!
     let jwt = stack.oidc.sign_jwt("alice-oidc", &oidc_role_arn);
     let bearer = format!("Bearer {jwt}");
     let mut client_oidc = stack.connect_pod_a_tls().await;
+    assert!(matches!(
+        client_oidc.cmd(&["AUTH", &bearer]).await,
+        RespValue::SimpleError(_)
+    ));
+    stack.create_cluster("tenant-a", "restricted");
+    assert!(
+        matches!(client_oidc.cmd(&["AUTH","restricted",&bearer]).await,RespValue::SimpleError(msg) if msg.starts_with(b"NOPERM"))
+    );
     assert_eq!(
-        client_oidc.cmd(&["AUTH", "alice", &bearer]).await,
+        client_oidc.cmd(&["AUTH", "default", &bearer]).await,
         RespValue::ok()
     );
     assert_eq!(
@@ -141,7 +147,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
     // 5. Strict cross-tenant isolation: tenant-b cannot read or scan tenant-a's key,
     //    and tenant-a cannot re-AUTH into tenant-b on the same connection!
     let tok_b = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "bob",
@@ -173,7 +179,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
 
     // 6. Fail-closed auth checks: expired token, expires > 900, user mismatch, denied policy, wrong Edge role.
     let expired_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "alice",
@@ -184,7 +190,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
         expires_secs: 60,
     });
     let too_long_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "alice",
@@ -195,7 +201,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
         expires_secs: 901,
     });
     let denied_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "alice",
@@ -244,13 +250,13 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
 async fn e2e_pipelined_data_types_ttl_del_zero_residual_k4() {
     let stack = LiveKvStoreStack::start().await;
     let authority = Arc::clone(&stack.id_authority);
-    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-pipe:user:default/*"}]}"#;
+    let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-pipe:cluster:default"}]}"#;
     let (ak, sk) = mint_akia_key_in_ns(&authority, "tenant-pipe", "pipe-user", policy).await;
+    stack.create_cluster("tenant-pipe", "default");
     stack.sync_all_pods_authz();
 
-    let host_a = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
     let tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "pipe",
@@ -378,11 +384,13 @@ async fn e2e_pipelined_data_types_ttl_del_zero_residual_k4() {
 async fn e2e_same_pod_and_cross_pod_pubsub_and_slow_subscriber_oom_guard() {
     let stack = LiveKvStoreStack::start().await;
     let authority = Arc::clone(&stack.id_authority);
-    let allow_a = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-ps-a:user:default/*"}]}"#;
-    let allow_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-ps-b:user:default/*"}]}"#;
+    let allow_a = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-ps-a:cluster:default"}]}"#;
+    let allow_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:tenant-ps-b:cluster:default"}]}"#;
 
     let (ak_a, sk_a) = mint_akia_key_in_ns(&authority, "tenant-ps-a", "ps-a", allow_a).await;
     let (ak_b, sk_b) = mint_akia_key_in_ns(&authority, "tenant-ps-b", "ps-b", allow_b).await;
+    stack.create_cluster("tenant-ps-a", "default");
+    stack.create_cluster("tenant-ps-b", "default");
     stack.sync_all_pods_authz();
 
     // 1. ZERO DDB polling while no subscribers exist on either pod.
@@ -393,10 +401,8 @@ async fn e2e_same_pod_and_cross_pod_pubsub_and_slow_subscriber_oom_guard() {
     assert_eq!(stack.pod_b.pubsub().ddb_poll_count(), 0);
 
     let now = now_secs();
-    let host_a = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
-    let host_b = format!("127.0.0.1:{}", stack.pod_b.resp_addr().port());
     let tok_a_on_a = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_a,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",
@@ -407,7 +413,7 @@ async fn e2e_same_pod_and_cross_pod_pubsub_and_slow_subscriber_oom_guard() {
         expires_secs: 900,
     });
     let tok_a_on_b = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_b,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",
@@ -418,7 +424,7 @@ async fn e2e_same_pod_and_cross_pod_pubsub_and_slow_subscriber_oom_guard() {
         expires_secs: 900,
     });
     let tok_b_on_b = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host_b,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",

@@ -10,28 +10,10 @@ use tokio::sync::{mpsc, watch};
 
 use super::ddb_fanout::{PUBSUB_STRIPES, channel_stripe};
 use super::poller::StripePollerHandle;
-use crate::engine::schema::validate_tenant;
+
 use crate::resp::{RespValue, RespVersion, encoded_len};
 
-/// Tenant & cluster isolation scope for Pub/Sub channels and patterns.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PubSubScope {
-    pub namespace: String,
-    pub cluster: String,
-}
-
-impl PubSubScope {
-    pub fn new(namespace: impl Into<String>, cluster: impl Into<String>) -> Self {
-        Self {
-            namespace: namespace.into(),
-            cluster: cluster.into(),
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), RespValue> {
-        validate_tenant(&self.namespace, &self.cluster)
-    }
-}
+pub use crate::engine::schema::Keyspace as PubSubScope;
 
 /// Exact conservative byte charge for one queued push frame: the larger of its RESP2 and
 /// RESP3 wire encodings (the bytes the session materializes when transferring it to the

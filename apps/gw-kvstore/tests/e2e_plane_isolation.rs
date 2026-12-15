@@ -147,11 +147,11 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         }]
     }"#;
     let (ak, sk) = mint_akia_key_in_ns(&stack.id_authority, "iso", "iso-user", policy).await;
+    stack.create_cluster("iso", "default");
     stack.sync_all_pods_authz();
 
-    let host = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
     let token = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",
@@ -667,11 +667,11 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
         }]
     }"#;
     let (ak, sk) = mint_akia_key_in_ns(&stack.id_authority, "wrk", "wrk-user", policy).await;
+    stack.create_cluster("wrk", "default");
     stack.sync_all_pods_authz();
 
-    let host = format!("127.0.0.1:{}", stack.pod_a.resp_addr().port());
     let auth = PresignTokenParams {
-        host_port: &host,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",
@@ -689,14 +689,9 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
     );
 
     let channel = "publish-worker-isolation";
-    let remote_host = format!("127.0.0.1:{}", stack.pod_b.resp_addr().port());
-    let remote_token = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &remote_host,
-        ..auth
-    });
     let mut local_sub = stack.connect_pod_a_tls().await;
     let mut remote_sub = stack.connect_pod_b_edge_mtls().await;
-    for (subscriber, token) in [(&mut local_sub, &token), (&mut remote_sub, &remote_token)] {
+    for (subscriber, token) in [(&mut local_sub, &token), (&mut remote_sub, &token)] {
         assert_eq!(subscriber.cmd(&["AUTH", "u", token]).await, RespValue::ok());
         // SUBSCRIBE acknowledges only after the stripe's baseline scan completes.
         assert_eq!(
@@ -915,12 +910,20 @@ async fn blocking_worker_isolation_between_control_and_data_planes() {
 /// Gate each real Pub/Sub PutItem at the table boundary, then forward it to the live agent.
 struct GatedPublishTable {
     inner: Arc<dyn TablePort>,
+    reads: std::sync::atomic::AtomicUsize,
     entered: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
 impl contracts::test_support::TestTablePort for GatedPublishTable {
     fn unexpected_call(&self) -> model::Error {
         unreachable!()
+    }
+    fn get_item(
+        &self,
+        req: &contracts::table::GetItemReq,
+    ) -> model::Result<contracts::table::GetItemResp> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.get_item(req)
     }
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         let (release, wait) = tokio::sync::oneshot::channel();
@@ -969,6 +972,7 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
             }"#;
             let (ak, sk) =
                 mint_akia_key_in_ns(&stack.id_authority, "pub-iso", "pub-iso-user", policy).await;
+            stack.create_cluster("pub-iso", "default");
             stack.sync_all_pods_authz();
 
             let (tables, data_id) = stack.kvstore_data_table();
@@ -982,29 +986,41 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
                 None,
             ));
             let (entered, mut writes) = tokio::sync::mpsc::unbounded_channel();
+            let gated = Arc::new(GatedPublishTable {
+                inner: table,
+                entered,
+                reads: Default::default(),
+            });
             let pubsub = PubSubBroker::new(
                 PubSubConfig::new(
                     "gated-publish".parse().expect("valid test origin"),
                     pubsub_id,
                 ),
-                Arc::new(GatedPublishTable {
-                    inner: table,
-                    entered,
-                }),
+                gated.clone(),
                 clock,
             );
             let config = KvGatewayConfig::default();
-            let verifier = Arc::new(KvAuthVerifier::new(
-                KvAuthVerifierConfig {
-                    region: config.region,
-                    cluster: config.cluster.clone(),
-                    role_claim: config.authz.role_claim,
-                    max_clock_skew_secs: config.max_clock_skew_seconds,
-                    allow_loopback_plaintext_auth: true,
-                },
-                Arc::clone(stack.pod_a.authority().unwrap()),
-                Arc::new(SecuritySyncTracker::default()),
-            ));
+            let verifier =
+                Arc::new(KvAuthVerifier::new(
+                    KvAuthVerifierConfig {
+                        region: config.region,
+                        store: Arc::new(kvstore::KvstoreControlStore::new(
+                            tables
+                                .ensure_table(
+                                    &contracts::table::platform_specs::kvstore_clusters_spec(),
+                                )
+                                .unwrap(),
+                            gated.clone(),
+                            Arc::new(SystemClock),
+                            kvstore::ClusterEndpoint::new("localhost", 6379).unwrap(),
+                        )),
+                        role_claim: config.authz.role_claim,
+                        max_clock_skew_secs: config.max_clock_skew_seconds,
+                        allow_loopback_plaintext_auth: true,
+                    },
+                    Arc::clone(stack.pod_a.authority().unwrap()),
+                    Arc::new(SecuritySyncTracker::default()),
+                ));
             let plane = stack.pod_a.plane();
             let executors = stack.pod_a.executors();
             assert_eq!(executors.data_workers(), PUBLISHES);
@@ -1013,7 +1029,6 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
                 pubsub,
                 verifier,
                 RespServerConfig {
-                    cluster: config.cluster,
                     tls: RespTlsAcceptor::PlaintextLoopback,
                     limits: RespServerLimits::new(
                         config.preauth_memory_budget_bytes,
@@ -1033,7 +1048,7 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
             let resp = tokio::spawn(serve_resp(listener, server, PUBLISHES + 1, bound, stopping));
 
             let token = generate_kvstore_auth_token(&PresignTokenParams {
-                host_port: &resp_addr.to_string(),
+                host_port: "default",
                 region: "us-east-1",
                 service: "kvstore",
                 user: "u",
@@ -1044,9 +1059,19 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
                 expires_secs: 600,
             });
             let mut clients = Vec::new();
-            for _ in 0..=PUBLISHES {
+            for i in 0..=PUBLISHES {
                 let mut client = RespTestClient::new(TcpStream::connect(resp_addr).await.unwrap());
-                assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+                if i == 0 {
+                    assert!(matches!(
+                        client.cmd(&["HELLO", "3", "AUTH", "u", &token]).await,
+                        RespValue::Map(_)
+                    ));
+                } else {
+                    assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
+                }
+                assert_eq!(gated.reads.load(std::sync::atomic::Ordering::SeqCst), i + 1);
+                assert_eq!(client.cmd(&["GET", "absent"]).await, RespValue::Null);
+                assert_eq!(gated.reads.load(std::sync::atomic::Ordering::SeqCst), i + 1);
                 clients.push(client);
             }
             let mut extra = clients.pop().unwrap();

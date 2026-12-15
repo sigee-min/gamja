@@ -62,7 +62,7 @@ fn classify_command(cmd: &[Bytes]) -> Option<CommandKind> {
 /// RESP2 subscribed connections are restricted to the Pub/Sub command subset; RESP3
 /// connections multiplex pushes with ordinary replies and keep the full command set.
 fn resp2_subscribed(conn: &ConnState) -> bool {
-    conn.sub_count > 0 && conn.session.resp_version == RespVersion::Resp2
+    conn.session.sub_count > 0 && conn.session.resp_version == RespVersion::Resp2
 }
 
 impl PipelineEntry {

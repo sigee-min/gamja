@@ -14,7 +14,7 @@ use contracts::table::{
 use super::state::PubSubScope;
 use crate::resp::RespValue;
 
-/// Number of partition stripes (`00..=15`) per `(namespace, cluster)` for Pub/Sub fan-out.
+/// Number of partition stripes (`00..=15`) per `(namespace, cluster, db)` for Pub/Sub fan-out.
 pub const PUBSUB_STRIPES: u8 = 16;
 
 /// Short TTL (seconds) for cross-pod Pub/Sub fan-out rows in `_gamja.kvstore.pubsub`.
@@ -74,9 +74,9 @@ fn fnv1a64(data: &[u8]) -> u64 {
     hash
 }
 
-/// Format the `_gamja.kvstore.pubsub` partition key: `P:{ns}:{cluster}:{stripe:02}`.
-pub fn pubsub_pk(namespace: &str, cluster: &str, stripe: u8) -> String {
-    format!("P:{namespace}:{cluster}:{stripe:02}")
+/// Format the `_gamja.kvstore.pubsub` partition key: `P:{ns}:{cluster}:{db}:{stripe:02}`.
+pub fn pubsub_pk(namespace: &str, cluster: &str, db: u8, stripe: u8) -> String {
+    format!("P:{namespace}:{cluster}:{db}:{stripe:02}")
 }
 
 /// Format the `_gamja.kvstore.pubsub` sort key: `{ts_ms_hex16}:{seq_hex8}:{pod_id}`.
@@ -138,7 +138,7 @@ impl PubSubRow {
         pod_id: &str,
     ) -> Result<Self, RespValue> {
         let stripe = channel_stripe(channel.as_bytes());
-        let pk = pubsub_pk(&scope.namespace, &scope.cluster, stripe);
+        let pk = pubsub_pk(&scope.namespace, &scope.cluster, scope.db, stripe);
         let sk = pubsub_sk(ts_ms, seq, pod_id);
         let ttl_secs = (ts_ms / 1_000).saturating_add(PUBSUB_TTL_SECS);
 

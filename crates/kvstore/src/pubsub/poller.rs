@@ -159,7 +159,12 @@ pub(crate) fn spawn_stripe_poller(spec: StripePollerSpec) -> StripePollerHandle 
     let started = Arc::new(AtomicU64::new(0));
     let run = PollerRun {
         started: Arc::clone(&started),
-        pk: pubsub_pk(&spec.scope.namespace, &spec.scope.cluster, spec.stripe),
+        pk: pubsub_pk(
+            &spec.scope.namespace,
+            &spec.scope.cluster,
+            spec.scope.db,
+            spec.stripe,
+        ),
         spec,
         stopped: Arc::clone(&stopped),
         stop_rx,

@@ -149,6 +149,8 @@ pub struct SessionState {
     pub cluster: String,
     /// Currently selected logical database (`0..=15`).
     pub db: u8,
+    /// Active channel and pattern subscriptions bound to this database.
+    pub sub_count: usize,
     /// Negotiated wire protocol version (`Resp2` default, `Resp3` via `HELLO 3`).
     pub resp_version: RespVersion,
     /// Whether the session has passed authentication.
@@ -175,6 +177,7 @@ impl SessionState {
             namespace: namespace.into(),
             cluster: cluster.into(),
             db: 0,
+            sub_count: 0,
             resp_version: RespVersion::Resp2,
             authenticated: !auth_required,
             client_name: None,

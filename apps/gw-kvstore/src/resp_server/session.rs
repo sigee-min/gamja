@@ -51,7 +51,6 @@ pub(super) struct ConnState {
     preauth_deadline: Instant,
     preauth_denied: Option<PreAuthDenied>,
     pub(super) sub_handle: Option<SubscriberHandle>,
-    pub(super) sub_count: usize,
     barrier: Option<PushBarrier>,
     pub(super) pending: VecDeque<PipelineEntry>,
     pub(super) write_buf: BytesMut,
@@ -69,7 +68,7 @@ impl ConnState {
     ) -> Result<Self, PreAuthDenied> {
         let (preauth, read_buf, write_buf) = PreAuthBuffers::open(server.preauth_budget())?;
         let preauth_deadline = Instant::now() + server.limits.handshake_timeout;
-        let session = SessionState::new(client_id, "", server.cluster.clone(), true);
+        let session = SessionState::new(client_id, "", "", true);
         let mut decoder = RespDecoder::new();
         decoder.set_max_frame_nodes(PREAUTH_MAX_FRAME_NODES);
         Ok(Self {
@@ -81,7 +80,6 @@ impl ConnState {
             preauth_deadline,
             preauth_denied: None,
             sub_handle: None,
-            sub_count: 0,
             barrier: None,
             pending: VecDeque::new(),
             streaming: Vec::new(),
@@ -194,7 +192,7 @@ impl ConnState {
     /// removed was evicted; its handle is kept so the session observes it and closes.
     pub(super) async fn sync_subscriptions(&mut self, sub_id: u64) {
         if let Some(count) = self.server.pubsub.subscription_count(sub_id).await {
-            self.sub_count = count;
+            self.session.sub_count = count;
         }
     }
 
@@ -208,7 +206,7 @@ impl ConnState {
     /// Drop the subscriber registration once the last subscription is gone. An eviction
     /// that raced the release stays observable: the handle is kept and the session closes.
     async fn release_idle_subscriber(&mut self) {
-        if self.sub_count != 0 || self.evicted() || self.barrier.is_some() {
+        if self.session.sub_count != 0 || self.evicted() || self.barrier.is_some() {
             return;
         }
         let Some(sub) = self.sub_handle.take() else {
@@ -335,7 +333,7 @@ impl ConnState {
         stopping: &mut watch::Receiver<bool>,
     ) -> SessionAction {
         let idle_deadline = self.write_deadline();
-        let read_timeout = self.preauth.is_some() || self.sub_count == 0;
+        let read_timeout = self.preauth.is_some() || self.session.sub_count == 0;
         let Self {
             sub_handle,
             read_buf,
@@ -395,7 +393,6 @@ impl ConnState {
             preauth_deadline: _,
             preauth_denied: _,
             sub_handle,
-            sub_count: _,
             barrier,
             streaming,
             pending,

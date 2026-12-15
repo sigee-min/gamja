@@ -406,6 +406,30 @@ impl LiveKvStoreStack {
         }
     }
 
+    pub fn catalog(&self) -> kvstore::KvstoreControlStore {
+        let pt = self.gw_pool.platform_tables();
+        let table_id = pt
+            .ensure_table(&contracts::table::platform_specs::kvstore_clusters_spec())
+            .unwrap();
+        kvstore::KvstoreControlStore::new(
+            table_id,
+            Arc::clone(pt.tables()),
+            Arc::new(model::time::SystemClock),
+            kvstore::ClusterEndpoint::new("localhost", 6379).unwrap(),
+        )
+    }
+    pub fn create_cluster(&self, namespace: &str, id: &str) {
+        self.catalog()
+            .create_cluster(kvstore::CreateClusterInput {
+                namespace: namespace.into(),
+                cluster_id: id.into(),
+                engine: None,
+                tls_enabled: true,
+                tags: Default::default(),
+            })
+            .unwrap();
+    }
+
     pub fn kvstore_data_table(&self) -> (PlatformTableClient, TableId) {
         let pt = self.gw_pool.platform_tables();
         let tid = pt.ensure_table(&kvstore_data_spec()).unwrap();
@@ -922,14 +946,13 @@ pub fn generate_kvstore_auth_token(p: &PresignTokenParams<'_>) -> String {
         .collect::<Vec<_>>()
         .join("&");
 
-    let host_lower = p.host_port.to_ascii_lowercase();
-    let canonical_req =
-        format!("GET\n/\n{canonical_query}\nhost:{host_lower}\n\nhost\n{EMPTY_SHA256}");
+    let host = p.host_port;
+    let canonical_req = format!("GET\n/\n{canonical_query}\nhost:{host}\n\nhost\n{EMPTY_SHA256}");
     let req_hash = model::hex::encode(&Sha256::digest(canonical_req.as_bytes()));
     let string_to_sign = format!("{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{req_hash}");
     let signing_key = derive_signing_key(p.secret_key, date_stamp, p.region, p.service);
     let mut mac = HmacSha256::new_from_slice(signing_key.as_slice()).unwrap();
     mac.update(string_to_sign.as_bytes());
     let sig = model::hex::encode(&mac.finalize().into_bytes());
-    format!("https://{host_lower}/?{canonical_query}&X-Amz-Signature={sig}")
+    format!("https://{host}/?{canonical_query}&X-Amz-Signature={sig}")
 }
