@@ -195,7 +195,14 @@ pub struct EpochGuards {
     deadline: u64,
 }
 
+/// A publication writes the operation receipt and the deployment header CAS.
+pub const PUBLICATION_REGISTRY_ITEMS: usize = 2;
+
 impl EpochGuards {
+    const EPOCH_ITEMS: usize = 3;
+    /// Reserve all epoch predicates plus quarantine when no owner write covers an epoch.
+    pub const MAX_CHECKS: usize = Self::EPOCH_ITEMS + 1;
+
     pub fn policy_advance(&self) -> Result<u64> {
         self.policy
             .unwrap_or_default()
@@ -251,11 +258,12 @@ impl EpochGuards {
         lease_deadline: u64,
         mut resolve: impl FnMut(EnsurePlatformTableSpec) -> Result<TableId>,
     ) -> Result<(Vec<Write>, u64)> {
-        for (spec, sort, value) in [
+        let epochs: [_; Self::EPOCH_ITEMS] = [
             (auth_policies_spec(), "epoch", self.policy),
             (auth_resource_policies_spec(), "epoch", self.resource),
             (auth_sessions_spec(), "revocation_epoch", self.credentials),
-        ] {
+        ];
+        for (spec, sort, value) in epochs {
             let table_id = resolve(spec)?;
             let key = TableKey {
                 pk: KeyScalar::String("meta".into()),

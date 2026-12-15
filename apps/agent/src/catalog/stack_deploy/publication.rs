@@ -377,6 +377,8 @@ impl Publications {
             }
         }
         let (mut actions, deadline) = self.guarded(scope, actions, deadline)?;
+        let publication_items =
+            actions.len() + contracts::stack_rpc::mutation::PUBLICATION_REGISTRY_ITEMS;
         actions.push(db.write(
             receipt_key(intent, scope.region),
             Some(pack(&receipt)?),
@@ -385,6 +387,7 @@ impl Publications {
         // Every registry writer rotates row_etag. The locked header CAS binds
         // the stored token, holder, deployment and expiry to this revision.
         let mut req = db.prepare(Some(previous.clone()), Some(&h), actions)?;
+        debug_assert_eq!(req.items.len(), publication_items);
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
         let mut rejected_expired = false;

@@ -12,6 +12,8 @@ Lambda and the other target services for that same region.
 | `lambda` | `/2015-03-31/functions` | `/{name}` | `lambda:CreateFunction`, `lambda:GetFunction`, `lambda:UpdateFunctionConfiguration`, `lambda:DeleteFunction` |
 
 POST the collection to create. GET the item to recover and DELETE it to remove it.
+Console applies `CsrfOriginGuard::verify_mutation_origin` to IAM POST, PUT and DELETE.
+Send an `Origin` matching the Console `public_origin` on these requests.
 PUT the IAM item to update. For Lambda, PUT the item with suffix `/configuration`
 or use kind `FunctionCode` with suffix `/code` and `lambda:UpdateFunctionCode`.
 Use unqualified names, no query, inline ZIP code and no version publication.

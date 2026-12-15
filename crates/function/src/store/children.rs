@@ -16,6 +16,9 @@ use crate::{
     },
 };
 
+// The parent delete and durable cleanup intent commit with the children.
+pub(super) const DELETE_CHILD_CAPACITY: usize = MAX_TRANSACT_WRITE_ITEMS - 2;
+
 pub(super) struct FunctionKey {
     pub namespace: String,
     pub name: String,
@@ -165,7 +168,7 @@ impl PlatformFunctionMetadataStore {
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
     ) -> FunctionResult<Option<CleanupIntent>> {
-        let (mut actions, intent) = self.delete_plan(key, parent)?;
+        let (mut actions, intent) = self.delete_plan(key, parent, DELETE_CHILD_CAPACITY)?;
         actions.push(self.enqueue_cleanup(&intent)?);
         let delete_parent = self.functions.delete(
             key.parent(self),
@@ -178,8 +181,8 @@ impl PlatformFunctionMetadataStore {
         &self,
         key: &FunctionKey,
         parent: &Row<FunctionRecord>,
+        capacity: usize,
     ) -> FunctionResult<(Vec<TransactWriteAction>, CleanupIntent)> {
-        let capacity = MAX_TRANSACT_WRITE_ITEMS - 2;
         let versions = self.versions.page::<FunctionVersionRecord>(
             &self.client,
             &key.child_partition,

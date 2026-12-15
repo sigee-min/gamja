@@ -197,6 +197,7 @@ services:
       # Edge-fronted (#647): only gamja-edge-control reaches this listener (cluster mTLS, PeerRole::Edge);
       # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-console-admin
+      GAMJA_ID_VAULT_REGION: ${GAMJA_ID_VAULT_REGION:-us-east-1}
       GAMJA_S3_ENDPOINT: ${GAMJA_PUBLIC_ORIGIN:-https://localhost}
       GAMJA_NFS_HOST: ${GAMJA_PUBLIC_HOST:-localhost}
       GAMJA_NFS_PORT: ${GAMJA_NFS_PORT:-2049}

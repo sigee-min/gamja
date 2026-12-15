@@ -632,7 +632,11 @@ impl PlatformFunctionMetadataStore {
                         });
                     }
                 } else {
-                    let (actions, intent) = store.delete_plan(&key, &previous)?;
+                    use contracts::stack_rpc::mutation::{EpochGuards, PUBLICATION_REGISTRY_ITEMS};
+                    const CAPACITY: usize = super::children::DELETE_CHILD_CAPACITY
+                        - EpochGuards::MAX_CHECKS
+                        - PUBLICATION_REGISTRY_ITEMS;
+                    let (actions, intent) = store.delete_plan(&key, &previous, CAPACITY)?;
                     cleanup = Some(intent);
                     for action in actions {
                         let TransactWriteAction::Delete { table_id, key, .. } = action else {
