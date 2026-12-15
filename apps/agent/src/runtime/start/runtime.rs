@@ -139,8 +139,6 @@ pub(super) fn start_rpc_and_metrics(
         data.table_router.attach_decision_cluster(repl)?;
         repl.attach_peer_pool(Arc::clone(&storage.peer_pool))?;
         repl.startup_follower_catchup()?;
-    } else {
-        storage.microstore_router.migrate_s3_descriptors_all()?;
     }
 
     if let Some(handle) = &storage.bootstrap_handle

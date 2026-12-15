@@ -17,10 +17,7 @@ use model::lock_order::OrderedMutex;
 use std::cell::RefCell;
 #[allow(clippy::disallowed_types)]
 // Deliberate fail-closed panic fence for journal shard writer serialization.
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64},
-};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 thread_local! {
     static HELD_EMBEDDED_INIT_LOCKS: RefCell<Vec<(usize, u16)>> = const { RefCell::new(Vec::new()) };
@@ -237,7 +234,6 @@ impl Shard {
                 first_failure: Arc::default(),
             },
             barriers: ShardBarriers::new(),
-            override_mask: AtomicU64::new(0),
             store,
         })
     }
@@ -287,7 +283,6 @@ impl Shard {
                 first_failure: Arc::default(),
             },
             barriers: ShardBarriers::new(),
-            override_mask: AtomicU64::new(0),
             store: Arc::clone(&store),
         };
         if repair {

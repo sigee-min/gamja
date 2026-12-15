@@ -77,8 +77,6 @@ pub(crate) enum ReplicationRoute {
     Fence,
     Fetch,
     Vote,
-    Supersede,
-    Stamp,
 }
 
 /// Exhaustive typed identifier for every built-in route in [`ROUTE_TABLE`].
@@ -136,8 +134,6 @@ impl RouteId {
             Self::TableAdmin => 22,
             Self::PlatformTableOp => 23,
             Self::PlatformTableEnsure => 24,
-            Self::Replication(ReplicationRoute::Supersede) => 25,
-            Self::Replication(ReplicationRoute::Stamp) => 26,
         }
     }
 }
@@ -201,22 +197,6 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         id: RouteId::Replication(ReplicationRoute::Vote),
         path: "/v1/repl/quorum/vote",
         opcode: opcode::QUORUM_VOTE,
-        qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::Supersede),
-        path: "/v1/repl/quorum/supersede",
-        opcode: opcode::QUORUM_SUPERSEDE,
-        qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Replication,
-    },
-    RpcRoute {
-        id: RouteId::Replication(ReplicationRoute::Stamp),
-        path: "/v1/repl/quorum/stamp",
-        opcode: opcode::QUORUM_STAMP,
         qos: QosTier::P0,
         rbac: RouteRbacPolicy::Rpc,
         target: DispatchTarget::Replication,
@@ -614,7 +594,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 27);
+        assert_eq!(ROUTE_TABLE.len(), 25);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -650,8 +630,6 @@ mod tests {
             opcode::QUORUM_FENCE,
             opcode::QUORUM_FETCH,
             opcode::QUORUM_VOTE,
-            opcode::QUORUM_SUPERSEDE,
-            opcode::QUORUM_STAMP,
             opcode::AGENT_STATUS,
             opcode::AGENT_ADMIN,
             opcode::CONTROL,
@@ -877,8 +855,6 @@ mod tests {
                 ReplicationRoute::Fence,
                 ReplicationRoute::Fetch,
                 ReplicationRoute::Vote,
-                ReplicationRoute::Supersede,
-                ReplicationRoute::Stamp,
             ])
         );
 

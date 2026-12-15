@@ -389,14 +389,7 @@ impl ObjectService for SharedObjects {
                 .objects
                 .has_pending_key(dataset, key)
         })?;
-        if dataset == DatasetId::SYSTEM {
-            return self.runtime.approve_delete(dataset, key, condition);
-        }
-        self.runtime
-            .bound
-            .pool
-            .objects
-            .delete_object(dataset, key, condition)
+        self.runtime.approve_delete(dataset, key, condition)
     }
 
     fn list_objects(

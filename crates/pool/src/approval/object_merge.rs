@@ -18,8 +18,9 @@ use bytes::Bytes;
 use contracts::{
     BlobPort,
     branch::ApplyReport,
-    branch_cow::{branch_obj_key, encode_object_preimage_bytes},
+    branch_cow::{BRANCH_OBJ_PREFIX, branch_obj_key, encode_object_preimage_bytes},
     branch_merge::ObjectMerge,
+    s3_events::{ObjectRemovedKind, S3EventPublicationSource, codec::MAX_SOURCE_BYTES},
 };
 use model::{CommittedObject, Error, ObjectInfo, OperationId, Result, binary};
 use objects::{BranchObjectEntry, decode_branch_entry, parse_dataset_obj_key};
@@ -101,7 +102,21 @@ impl Runtime {
             return Ok(());
         }
         let store = &self.bound.pool.store;
-        let payload = Bytes::from(branch_obj_key(dataset, key)?);
+        let cursor = branch_obj_key(dataset, key)?;
+        let source = self
+            .bound
+            .pool
+            .object_storage(dataset)
+            .metadata
+            .capture_s3_source(dataset, key, ObjectRemovedKind::Delete)?;
+        let payload = if let Some(source) = source {
+            let mut bytes = binary::BinaryWriter::with_capacity(MAX_SOURCE_BYTES + cursor.len());
+            source.write_identity(&mut bytes)?;
+            bytes.write_bytes(&cursor);
+            Bytes::from(bytes.into_bytes())
+        } else {
+            Bytes::from(cursor)
+        };
         let mut encoded = [0; HEADER + PREFIX + 16];
         encoded[HEADER..HEADER + PREFIX].copy_from_slice(DELETE);
         encoded[HEADER + PREFIX..].copy_from_slice(&blake3::hash(&payload).as_bytes()[..16]);
@@ -244,14 +259,18 @@ impl Runtime {
 
 enum Change {
     Merge(MergeProgress),
-    Delete(model::DatasetId, String),
+    Delete(
+        model::DatasetId,
+        String,
+        Option<S3EventPublicationSource<ObjectRemovedKind>>,
+    ),
 }
 
 impl Change {
     fn target(&self) -> Result<(model::DatasetId, &str)> {
         match self {
             Self::Merge(progress) => target(progress),
-            Self::Delete(dataset, key) => Ok((*dataset, key)),
+            Self::Delete(dataset, key, _) => Ok((*dataset, key)),
         }
     }
 }
@@ -352,13 +371,25 @@ impl View {
         let mut bytes = vec![0; size];
         payload.read(&mut bytes)?;
         if let Some(tag) = decision.mutation.strip_prefix(DELETE) {
-            let (dataset, key) =
-                parse_dataset_obj_key(&bytes).ok_or_else(|| Error::corruption("bad delete key"))?;
-            if dataset != model::DatasetId::SYSTEM
-                || tag != &blake3::hash(&bytes).as_bytes()[..16]
-                || branch_obj_key(dataset, key)? != bytes
-            {
+            if tag != &blake3::hash(&bytes).as_bytes()[..16] {
                 return Err(Error::corruption("invalid approved namespace deletion"));
+            }
+            // A bare cursor begins with 0x82. An event identity begins with a
+            // bounded big-endian bucket length (at most 256).
+            let mut input = binary::BinaryReader::new(&bytes, "approved deletion");
+            let source = if bytes.starts_with(BRANCH_OBJ_PREFIX) {
+                None
+            } else {
+                Some(S3EventPublicationSource::read_identity(
+                    &mut input,
+                    ObjectRemovedKind::Delete,
+                )?)
+            };
+            let cursor = input.remaining();
+            let (dataset, key) =
+                parse_dataset_obj_key(cursor).ok_or_else(|| Error::corruption("bad delete key"))?;
+            if branch_obj_key(dataset, key)? != cursor {
+                return Err(Error::corruption("invalid approved delete cursor"));
             }
             return self.slots.insert(
                 &payload,
@@ -366,7 +397,7 @@ impl View {
                 Arc::new(Installed {
                     incarnation: payload.incarnation(),
                     sequence: record.sequence(),
-                    change: Change::Delete(dataset, key.to_owned()),
+                    change: Change::Delete(dataset, key.to_owned(), source),
                     put: None,
                     _memory: memory,
                 }),
@@ -477,13 +508,20 @@ impl View {
         if super::dataset::drop_retired(&mut tx, dataset)? {
             return Ok((tx, true));
         }
-        let Change::Merge(progress) = &row.change else {
-            return Ok((
-                pool.object_storage(dataset)
-                    .metadata
-                    .stage_native_delete(tx, dataset, key)?,
-                true,
-            ));
+        let progress = match &row.change {
+            Change::Merge(progress) => progress,
+            Change::Delete(_, _, source) => {
+                return Ok((
+                    pool.object_storage(dataset).metadata.stage_native_delete(
+                        tx,
+                        dataset,
+                        key,
+                        source.as_ref(),
+                        event_guards,
+                    )?,
+                    true,
+                ));
+            }
         };
         let merge_key = keys::branch_merge_key(&progress.merge_id)?;
         let current = decode_merge_progress(
@@ -506,7 +544,8 @@ impl View {
                         .prepare_named_encoded_in(raw, &[encoded], Some(&[*operation]))
                 })?
         } else {
-            pool.metadata.stage_native_delete(tx, dataset, key)?
+            pool.metadata
+                .stage_native_delete(tx, dataset, key, None, event_guards)?
         };
         // A follower may learn a later completion in the same commit prefix.
         if !current.completed && current.next_cursor < progress.next_cursor {

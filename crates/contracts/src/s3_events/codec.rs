@@ -1,7 +1,10 @@
 //! Sealed BLAKE3 binary codec for durable [`super::S3ObjectEvent`] records (`Magic::S3ObjectEvent`).
 #![forbid(unsafe_code)]
 
-use super::{ObjectCreatedKind, ObjectRemovedKind, S3EventOwner, S3ObjectEvent, S3ObjectEventKind};
+use super::{
+    ObjectCreatedKind, ObjectRemovedKind, S3EventOwner, S3EventPublicationSource, S3ObjectEvent,
+    S3ObjectEventKind,
+};
 use model::{
     DatasetId, Error, Result,
     binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
@@ -16,6 +19,40 @@ const MAX_VERSION_ID_BYTES: usize = 256;
 const MAX_ETAG_BYTES: usize = 256;
 pub const MAX_CONTENT_TYPE_BYTES: usize = 1024;
 const MAX_PRINCIPAL_BYTES: usize = 512;
+
+pub const MAX_SOURCE_BYTES: usize =
+    4 + MAX_BUCKET_BYTES + crate::shield::MAX_CALLER_PRINCIPAL_BYTES + MAX_ENCODED_OWNER_BYTES;
+
+impl<K> S3EventPublicationSource<K> {
+    /// The surrounding approval record identifies the operation.
+    pub fn write_identity(&self, out: &mut BinaryWriter) -> Result<()> {
+        out.write_str_u16(&self.bucket, MAX_BUCKET_BYTES, "S3 bucket", Endian::Big)?;
+        out.write_str_u16(
+            &self.principal,
+            crate::shield::MAX_CALLER_PRINCIPAL_BYTES,
+            "S3 principal",
+            Endian::Big,
+        )?;
+        write_owner(out, &self.owner)
+    }
+
+    pub fn read_identity(input: &mut BinaryReader<'_>, kind: K) -> Result<Self> {
+        Ok(Self {
+            kind,
+            bucket: input
+                .read_str_u16(MAX_BUCKET_BYTES, "S3 bucket", Endian::Big)?
+                .to_owned(),
+            principal: input
+                .read_str_u16(
+                    crate::shield::MAX_CALLER_PRINCIPAL_BYTES,
+                    "S3 principal",
+                    Endian::Big,
+                )?
+                .to_owned(),
+            owner: read_owner(input)?,
+        })
+    }
+}
 
 pub(super) fn event_kind_to_tag(kind: S3ObjectEventKind) -> u8 {
     match kind {

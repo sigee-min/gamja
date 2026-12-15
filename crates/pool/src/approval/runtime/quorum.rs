@@ -237,85 +237,6 @@ impl Runtime {
             .copied()
             .ok_or_else(|| Error::OutcomeUnknown("missing KV projection receipt".into()))
     }
-
-    /// Returns `true` once the v2 S3 approval descriptor format stamp is durably persisted.
-    pub fn is_s3_descriptor_v2_stamped(&self) -> Result<bool> {
-        crate::objects::journal::migration::is_v2_stamped(&self.bound.pool.store)
-    }
-
-    /// Run stateless v1 -> v2 S3 approval descriptor migration across all lanes, followed by
-    /// the separate replicated format stamp write once zero v1 slots remain.
-    pub fn migrate_s3_descriptors(
-        &self,
-    ) -> Result<crate::objects::journal::migration::MigrationReport> {
-        crate::objects::journal::migration::migrate_runtime(self)
-    }
-
-    /// Apply a batch of replace-at-slot `SupersedeDescriptor` commands locally and replicate
-    /// them to quorum when running as a Tier 1 Primary.
-    pub fn execute_supersede_batch(
-        &self,
-        commands: &[contracts::replication::SupersedeDescriptor],
-    ) -> Result<Vec<contracts::replication::SupersedeOutcome>> {
-        self.require_writable()?;
-        let outcomes =
-            crate::objects::journal::migration::apply_supersede_descriptors(self, commands)?;
-        if let Some(coord) = self.quorum() {
-            coord.replicate_supersede_descriptors(commands.to_vec())?;
-        }
-        Ok(outcomes)
-    }
-
-    /// Apply a replicated `SupersedeDescriptor` batch locally (routing secondary shards if needed).
-    pub fn apply_supersede_descriptors_routed(
-        &self,
-        commands: &[contracts::replication::SupersedeDescriptor],
-    ) -> Result<Vec<contracts::replication::SupersedeOutcome>> {
-        let local_shard = self.shard_id();
-        if commands.iter().all(|cmd| cmd.shard_id == local_shard) {
-            return crate::objects::journal::migration::apply_supersede_descriptors(self, commands);
-        }
-        let hook = self.shard_supersede_hook();
-        let mut outcomes = Vec::with_capacity(commands.len());
-        for cmd in commands {
-            if cmd.shard_id == local_shard {
-                outcomes.extend(
-                    crate::objects::journal::migration::apply_supersede_descriptors(
-                        self,
-                        std::slice::from_ref(cmd),
-                    )?,
-                );
-            } else {
-                let Some(ref route) = hook else {
-                    return Err(Error::Conflict(
-                        format!(
-                            "received routed SupersedeDescriptor for shard {} without shard router",
-                            cmd.shard_id
-                        )
-                        .into(),
-                    ));
-                };
-                outcomes.extend(route(cmd.shard_id, std::slice::from_ref(cmd))?);
-            }
-        }
-        Ok(outcomes)
-    }
-
-    /// Apply a replicated v2 format stamp locally (routing secondary shards if needed).
-    pub fn apply_descriptor_format_stamp_routed(&self, shard_id: u32) -> Result<u32> {
-        if shard_id == self.shard_id() {
-            return crate::objects::journal::migration::apply_format_stamp(self);
-        }
-        let Some(route) = self.shard_stamp_hook() else {
-            return Err(Error::Conflict(
-                format!(
-                    "received routed StampDescriptorFormat for shard {shard_id} without shard router"
-                )
-                .into(),
-            ));
-        };
-        route(shard_id)
-    }
 }
 
 impl contracts::storage::KvDurabilityPort for Runtime {
@@ -520,16 +441,5 @@ impl replication::ApprovalApplyPort for Runtime {
 
     fn notify_checkpoint_if_needed(&self) {
         Runtime::notify_checkpoint_if_needed(self);
-    }
-
-    fn supersede_descriptors(
-        &self,
-        commands: &[contracts::replication::SupersedeDescriptor],
-    ) -> Result<Vec<contracts::replication::SupersedeOutcome>> {
-        self.apply_supersede_descriptors_routed(commands)
-    }
-
-    fn stamp_descriptor_format(&self, shard_id: u32) -> Result<u32> {
-        self.apply_descriptor_format_stamp_routed(shard_id)
     }
 }

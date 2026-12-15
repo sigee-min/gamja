@@ -937,6 +937,25 @@ fn s3_outbox_promotion_incorporates_replicated_cursor_and_pending_event() -> Res
     let new_event = decode_s3_object_event(&store.get(&encode_s3_event_key(102))?.unwrap())?;
     assert_eq!(new_event.seq, 102);
     assert_eq!(new_event.key, "post-promotion");
+    let owner = contracts::s3_events::S3EventOwner::Verified {
+        namespace: "bucket-account".into(),
+        bucket_generation: "7:4:3".into(),
+    };
+    contracts::s3_events::with_publication_owner(owner.clone(), || {
+        contracts::shield::with_caller_principal("delete-caller", || {
+            follower
+                .user_objects()
+                .delete_object(dataset, "post-promotion", ObjectCondition::Any)
+        })
+    })?;
+    let removed = decode_s3_object_event(&store.get(&encode_s3_event_key(103))?.unwrap())?;
+    assert_eq!(
+        removed.event,
+        S3ObjectEventKind::ObjectRemoved(contracts::s3_events::ObjectRemovedKind::Delete)
+    );
+    assert_eq!(removed.owner, owner);
+    assert_eq!(removed.principal, "delete-caller");
+    assert_eq!(removed.key, "post-promotion");
     workers.shutdown()?;
     promoted.shutdown();
     Ok(())
