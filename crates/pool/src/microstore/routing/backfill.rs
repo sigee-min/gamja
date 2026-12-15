@@ -1,7 +1,6 @@
 //! Startup shard-identity recovery and unbounded backfill discovery for [`MicroStoreRouter`].
 #![forbid(unsafe_code)]
 
-use super::migrate::{PROJECTION_ROUTE_MIGRATION_KEY, migrate_legacy_projection_routes};
 use super::{
     MAX_PINNED_ROUTES, MAX_ROUTE_KEY_BYTES, ROUTE_COMMIT_WAIT, RouterTopology, SHARD_SELF_KEY,
     SQS_ROUTE_KEY_PREFIX, dataset_route_kv_key, decode_route_entry, encode_route_entry,
@@ -97,17 +96,14 @@ pub(crate) fn bootstrap_topology_and_routes(
     Ok((rebuild_routes(arc_shards)?, next_id))
 }
 
-/// Rebuild the durable route topology of `shards` from their own `Store`s: load persisted pins,
-/// persist missing shard identities, migrate legacy raw projection pins, and backfill-pin any
-/// unpinned data on its owning shard. Writable shards persist every change; Follower shards
-/// apply it in memory only until a later rebuild (e.g. after promotion) can persist it.
+/// Load persisted pins, persist missing shard identities and backfill unpinned data
+/// on its owning shard. Followers keep recovered routes in memory until promotion.
 pub(crate) fn rebuild_routes(shards: Vec<Arc<MicroStoreShard>>) -> Result<RouterTopology> {
     let persisted = load_persisted_routes(&shards)?;
     // Persist every shard's stable numeric identity BEFORE any recovered/backfilled routes
     // can reference those IDs.
     persist_shard_identities(&shards)?;
     let mut topology = RouterTopology::new(shards, persisted.datasets, persisted.keys);
-    migrate_legacy_projection_routes(&mut topology)?;
 
     // Recover any unpinned legacy data across all mounted shards BEFORE serving traffic.
     let discovered = discover_unpinned_routes(&topology)?;
@@ -131,17 +127,10 @@ pub(crate) fn persist_shard_identities(shards: &[Arc<MicroStoreShard>]) -> Resul
         if existing == Some(shard.shard_id) {
             continue;
         }
-        // A shard without an identity holds no route pins (`load_persisted_routes` fails closed
-        // otherwise), so it never carries legacy raw projection pins: stamp it as migrated in the
-        // same batch so later raw pins of other subsystems are never reinterpreted.
         let encoded = encode_route_entry(shard.shard_id)?;
-        shard.store.commit_kv_ops(
-            &[
-                KvOp::Put(SHARD_SELF_KEY, &encoded),
-                KvOp::Put(PROJECTION_ROUTE_MIGRATION_KEY, &encoded),
-            ],
-            ROUTE_COMMIT_WAIT,
-        )?;
+        shard
+            .store
+            .commit_kv_ops(&[KvOp::Put(SHARD_SELF_KEY, &encoded)], ROUTE_COMMIT_WAIT)?;
     }
     Ok(())
 }

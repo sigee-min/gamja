@@ -127,7 +127,6 @@ pub(super) struct ApplyContext<'a> {
     // commands in this transaction, including removals.
     dlq_bytes: &'a std::cell::Cell<usize>,
     hook_batch: &'a std::cell::RefCell<super::snapshot::PersistentMap<u64, Arc<OutboxEventRecord>>>,
-    pub(super) hook_identity_version: u8,
     pub(super) loopback_admitted: bool,
     pub(super) max_dedup_entries: usize,
 }
@@ -160,18 +159,13 @@ pub(super) fn apply_locked(
         }
         let LoggedCommand {
             command: cmd,
-            hook_identity_version,
             loopback_admitted,
         } = LoggedCommand::<ControllerCommand>::CODEC.decode(&entry.payload)?;
-        if hook_identity_version > 1 {
-            return Err(Error::Corruption("unknown hook identity version".into()));
-        }
         let hook_batch = std::cell::RefCell::new(snapshot.load().ops.hook_batch.clone());
         let dlq_bytes = std::cell::Cell::new(snapshot.load().ops.dlq_bytes);
         let ctx = ApplyContext {
             dlq_bytes: &dlq_bytes,
             hook_batch: &hook_batch,
-            hook_identity_version,
             loopback_admitted,
             max_dedup_entries: guard.max_dedup_entries,
         };

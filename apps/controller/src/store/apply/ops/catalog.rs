@@ -57,11 +57,7 @@ pub(super) fn apply_upsert_hook(
             preserve_hook_secret(&mut hook, &existing.hook);
             existing.incarnation
         } else {
-            if ctx.hook_identity_version == 0 {
-                0
-            } else {
-                revision
-            }
+            revision
         };
     hook.validate_with_loopback(ctx.loopback_admitted)
         .map_err(ApplyRejection::invalid)?;
