@@ -124,6 +124,9 @@ def cargo_flags(scope, *, lint=False):
     else:
         flags = [arg for pkg in packages for arg in ("-p", pkg)]
     flags.extend(["--all-targets"] if lint and scope["full"] else ["--lib", "--tests"])
+    if lint:
+        for owner in scope["fixture_features"]:
+            flags.extend(["--features", f"{owner}/test-support"])
     if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
         flags.extend(["--features", "auth/scim-admin"])
     return flags

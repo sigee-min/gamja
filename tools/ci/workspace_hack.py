@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -26,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workspace_hack_host import (  # noqa: E402
     LINUX_TARGET,
     MACOS_TARGET,
-    resolve_host_features,
+    FeatureMap,
+    feature_maps,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,8 +47,6 @@ CRATE_RE = re.compile(
 )
 INDENT_RE = re.compile(r"^([│├└─\s]*)\S")
 
-FeatureMap = dict[tuple[str, str], frozenset[str]]
-
 
 def run_cargo(args: list[str], *, cwd: Path = ROOT) -> str:
     env = {**os.environ, "CARGO_TERM_COLOR": "never"}
@@ -57,26 +55,6 @@ def run_cargo(args: list[str], *, cwd: Path = ROOT) -> str:
         detail = res.stderr.strip() or res.stdout.strip() or f"cargo {' '.join(args)} failed"
         raise SystemExit(detail)
     return res.stdout
-
-
-def load_real_workspace_members(cwd: Path = ROOT) -> tuple[list[str], bool]:
-    """Return `(sorted real member names, has_workspace_hack_member)`."""
-    for extra in (["--locked", "--offline"], ["--locked"]):
-        res = subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--format-version=1", *extra],
-            cwd=cwd,
-            text=True,
-            capture_output=True,
-        )
-        if res.returncode == 0:
-            meta = json.loads(res.stdout)
-            members = set(meta["workspace_members"])
-            names = sorted(
-                pkg["name"] for pkg in meta["packages"] if pkg["id"] in members
-            )
-            has_hack = WORKSPACE_HACK_PACKAGE in names
-            return [n for n in names if n != WORKSPACE_HACK_PACKAGE], has_hack
-    raise SystemExit("workspace_hack.py: failed to run `cargo metadata --no-deps`")
 
 
 def parse_tree_features(
@@ -158,16 +136,7 @@ def query_tree(
 
 
 def load_workspace_metadata(cwd: Path = ROOT) -> dict:
-    for extra in (["--locked", "--offline"], ["--locked"]):
-        res = subprocess.run(
-            ["cargo", "metadata", "--format-version=1", *extra],
-            cwd=cwd,
-            text=True,
-            capture_output=True,
-        )
-        if res.returncode == 0:
-            return json.loads(res.stdout)
-    raise SystemExit("workspace_hack.py: failed to run `cargo metadata`")
+    return json.loads(run_cargo(["metadata", "--format-version=1", "--locked"], cwd=cwd))
 
 
 def expand_transitive_closure(
@@ -220,44 +189,21 @@ def compute_unification_sets(
     names = sorted(
         pkg["name"] for pkg in metadata["packages"] if pkg["id"] in members
     )
-    has_hack = WORKSPACE_HACK_PACKAGE in names
     real_members = [n for n in names if n != WORKSPACE_HACK_PACKAGE]
-    all_ws_names = set(real_members) | {WORKSPACE_HACK_PACKAGE}
-    baseline_args = (
-        ["--workspace", "--exclude", WORKSPACE_HACK_PACKAGE]
-        if has_hack
-        else ["--workspace"]
-    )
+    all_ws_names = set(names)
+    diff_target_keys, diff_host_keys = set(), set()
 
-    linux_target, _ = query_tree(baseline_args, LINUX_TARGET, all_ws_names, cwd=cwd)
-    macos_target, _ = query_tree(baseline_args, MACOS_TARGET, all_ws_names, cwd=cwd)
-    linux_host = resolve_host_features(metadata, real_members, LINUX_TARGET, all_ws_names)
-    macos_host = resolve_host_features(metadata, real_members, MACOS_TARGET, all_ws_names)
+    def scan(target):
+        baseline = feature_maps(metadata, real_members, target, all_ws_names)
+        for name in real_members:
+            narrowed = feature_maps(metadata, [name], target, all_ws_names)
+            for changed, base, subset in zip((diff_target_keys, diff_host_keys), baseline, narrowed):
+                changed.update(k for k, features in subset.items()
+                               if k in base and features != base[k] and k[0] not in BANNED_DIRECT_CRATES)
+        return baseline
 
-    diff_target_keys: set[tuple[str, str]] = set()
-    diff_host_keys: set[tuple[str, str]] = set()
-
-    def scan_member(pkg: str) -> set[tuple[str, str]]:
-        changed = set()
-        for target, baseline in ((LINUX_TARGET, linux_target), (MACOS_TARGET, macos_target)):
-            subset, _ = query_tree(["-p", pkg], target, all_ws_names, cwd=cwd)
-            changed.update(k for k, features in subset.items()
-                           if k in baseline and features != baseline[k] and k[0] not in BANNED_DIRECT_CRATES)
-        return changed
-
-    workers = min(8, max(1, os.cpu_count() or 4))
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for dt in pool.map(scan_member, real_members):
-            diff_target_keys.update(dt)
-
-    for pkg in real_members:
-        for host_base, target in ((linux_host, LINUX_TARGET), (macos_host, MACOS_TARGET)):
-            sub_h = resolve_host_features(metadata, [pkg], target, all_ws_names)
-            diff_host_keys.update(
-                k
-                for k, fset in sub_h.items()
-                if k in host_base and fset != host_base[k] and k[0] not in BANNED_DIRECT_CRATES
-            )
+    linux_target, linux_host = scan(LINUX_TARGET)
+    macos_target, macos_host = scan(MACOS_TARGET)
 
     diff_target_keys = (
         expand_transitive_closure(diff_target_keys, linux_target, metadata)

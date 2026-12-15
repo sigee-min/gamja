@@ -47,7 +47,7 @@ All local workflows use **three top-level verbs (`build`, `test`, `check`) paire
 
 ### Architecture checks
 
-Run `python3 tools/ci/dag.py` to check layers, domain boundaries and isolated Console features from one locked Cargo graph. Run `python3 -m unittest tools/ci/test_workspace_hack.py` to verify dependency unification across scopes.
+Run `python3 tools/ci/dag.py` to check layers, domain boundaries and isolated Console features from one locked Cargo graph. Run `python3 -m unittest tools/ci/test_workspace_hack.py` to verify dependency unification across scopes. The generator resolves target and host features from one locked metadata graph. The independent sweep compares the resolved features with Cargo for the workspace and each narrowed build.
 
 [The architecture target](../../crates/contracts/tests/architecture.rs) checks manifests and the magic registry. Its [parity tests](../../crates/contracts/tests/architecture/parity_guards.rs) cover shared headers.
 
@@ -94,7 +94,7 @@ mise run check changed
 
 - Local commands keep the transitive Cargo reverse closure unless `--changed-only` is passed.
 - PR planning diffs the committed base and head with NUL delimiters and rename detection disabled. The union of their locked Cargo graphs supplies direct reverse edges. Only the original source owners expand. Integration entry points, module trees, shared fixtures and unit-test files select their own targets. The DAG and workspace-hack checks run on full builds and changes to Cargo manifests, lockfiles or `crates/workspace-hack/`.
-- `scope.edited`, `consumers`, `runtime_tests`, `targets` and `build_only` record the different roles. A consumer receives fast library tests and the named contracts in `targets.py`. The feature unifier `workspace-hack` never owns a test unit. Only edited crates and the unifier enter narrow clippy selections.
+- `scope.edited`, `consumers`, `runtime_tests`, `targets` and `build_only` record the different roles. A consumer receives fast library tests and the named contracts in `targets.py`. The feature unifier `workspace-hack` never owns a test unit. Only edited crates and the unifier enter narrow Clippy selections. Shared test-support changes run the dev consumers’ tests and enable the owner’s test-support feature for Clippy when available.
 - Global inputs and unknown paths cover the full tool-independent fast tier. Invalid revisions, broken graphs and ambiguous test ownership fail planning. Documentation-only changes with no runtime owner skip lint commands, compilation and tests.
 - `NON_RUST_PACKAGE_INPUTS` in `affected.py` maps declared files and directories to checks. Dashboard web and source changes select Web. Console sources and its Cargo manifest select the binary audit. Test-only Console changes still build any required UI assets. The RDB gateway tests link dashboard assets through dev dependencies, so they run only on direct inputs or main. Only shards running the Function runtime, gateway sandbox harness, or Console library tests install Bubblewrap.
 - Chart directories come from the component manifest. Helm and Compose run independently for their respective inputs. Shared deployment inputs select both. PR render checks pass an empty binary selection. Main owns native configuration validation, image smoke, CLI process tests, benchmarks and the full reverse closure. `SPAWN_BINARIES` binds sibling executables to the CLI harness. The source guard rejects unresolved or undeclared spawn names.
