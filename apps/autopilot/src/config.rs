@@ -11,49 +11,31 @@ use gateway_kit::{
 };
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::Path};
+use std::path::Path;
 use transport::{BootstrapConfig, BootstrapMode, BootstrapSettings};
 
 const DEFAULT_POLL_INTERVAL_MS: u64 = 2_000;
 
-const fn default_bind() -> SocketAddr {
-    loopback_addr(8082)
-}
-
-const fn default_event_poll_interval_ms() -> u64 {
-    DEFAULT_POLL_INTERVAL_MS
-}
-
-const fn default_replica_lease_ttl_ms() -> u64 {
-    DEFAULT_REPLICA_LEASE_TTL_MS
-}
+const DEFAULT_PORT: u16 = 8082;
 
 /// Top-level configuration for standalone `gamja-autopilot` (`:8082` mTLS API + `:9090` probes/metrics).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct AutopilotAppConfig {
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
+    )]
     pub base: BaseConfig,
     pub event_poll_interval_ms: u64,
     pub replica_lease_ttl_ms: u64,
     pub ai: AutopilotConfig,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutopilotConfigWire {
-    #[serde(flatten)]
-    base: BaseConfigWire,
-    #[serde(default = "default_event_poll_interval_ms")]
-    event_poll_interval_ms: u64,
-    #[serde(default = "default_replica_lease_ttl_ms")]
-    replica_lease_ttl_ms: u64,
-    #[serde(default)]
-    ai: AutopilotConfig,
-}
-
 impl Default for AutopilotAppConfig {
     fn default() -> Self {
         Self {
-            base: BaseConfig::with_bind(default_bind()),
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             event_poll_interval_ms: DEFAULT_POLL_INTERVAL_MS,
             replica_lease_ttl_ms: DEFAULT_REPLICA_LEASE_TTL_MS,
             ai: AutopilotConfig::default(),
@@ -99,14 +81,8 @@ impl AutopilotAppConfig {
 
     /// Parse TOML config string without applying env overrides.
     pub fn parse_str(text: &str) -> Result<Self> {
-        let wire: AutopilotConfigWire = toml::from_str(text)
-            .map_err(|e| Error::invalid_input(BaseSpec::AUTOPILOT.invalid_toml_err, e))?;
-        Ok(Self {
-            base: wire.base.into_base(default_bind()),
-            event_poll_interval_ms: wire.event_poll_interval_ms,
-            replica_lease_ttl_ms: wire.replica_lease_ttl_ms,
-            ai: wire.ai,
-        })
+        toml::from_str(text)
+            .map_err(|e| Error::invalid_input(BaseSpec::AUTOPILOT.invalid_toml_err, e))
     }
 
     /// Load configuration purely from process environment variables.
@@ -334,6 +310,17 @@ fn apply_ai_auth_and_limits<F: Fn(&str) -> Option<String>>(
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<AutopilotAppConfig>(
+            &BaseSpec::AUTOPILOT,
+            "127.0.0.1:8082",
+            30,
+            |s| Ok(AutopilotAppConfig::parse_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
 
     #[test]
     fn config_requires_cluster_bootstrap_and_rejects_direct_or_legacy_fields() {

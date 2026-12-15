@@ -56,6 +56,10 @@ pub(crate) enum SiblingBin {
     ConsoleAdmin,
     ConsoleUser,
     Controller,
+    GwSqs,
+    GwRdb,
+    GwFunction,
+    GwKvstore,
     GwNfs,
     GwRegistry,
     GwS3,
@@ -72,6 +76,10 @@ impl SiblingBin {
             Self::ConsoleAdmin => "gamja-console-admin",
             Self::ConsoleUser => "gamja-console-user",
             Self::Controller => "gamja-controller",
+            Self::GwSqs => "gamja-gw-sqs",
+            Self::GwRdb => "gamja-gw-rdb",
+            Self::GwFunction => "gamja-gw-function",
+            Self::GwKvstore => "gamja-gw-kvstore",
             Self::GwNfs => "gamja-gw-nfs",
             Self::GwRegistry => "gamja-gw-registry",
             Self::GwS3 => "gamja-gw-s3",
@@ -1866,4 +1874,115 @@ fn port_lease_assigns_disjoint_ranges_across_concurrent_runs_and_distinct_tmpdir
     let set_c: BTreeSet<u16> = lease_c.iter().map(SocketAddr::port).collect();
     assert_eq!(set_c.len(), 14);
     assert!(set_c.is_disjoint(&set_b));
+}
+
+#[test]
+fn msa_gateway_entrypoint_lifecycle() {
+    use SiblingBin::*;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let ports = reserve_loopback_addrs(34);
+    let mut pki = super::TestPki::new("gateway-startup");
+    let mut issue = |role: PeerRole| {
+        let (cert, key) = pki.issue(role, role.as_str());
+        let path = dir.join(role.as_str());
+        write_pki_files_atomic(&path, &pki.ca_pem, &cert, &key).unwrap();
+        path
+    };
+    let image = dir.join("agent.img");
+    run_bin_ok(
+        Cli,
+        &[
+            "storage",
+            "create-image",
+            image.to_str().unwrap(),
+            "67108864",
+        ],
+        &[],
+    );
+    let mut agent = spawn_svc(
+        Agent,
+        "agent",
+        &["serve"],
+        &format!(
+            "GAMJA_NODE_ID=agent\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
+            image.display(),
+            ports[0],
+            ports[1],
+            issue(PeerRole::Agent).display()
+        ),
+        ports[1],
+        dir,
+    );
+    // Seed the read-only gateways' authority through the normal admin bootstrap.
+    let mut admin = spawn_console(
+        ConsoleAdmin,
+        dir,
+        "startup",
+        ports[32],
+        ports[33],
+        &format!(
+            "GAMJA_AGENT={}\nGAMJA_TLS_DIR={}",
+            ports[0],
+            issue(PeerRole::Console).display()
+        ),
+        dir,
+    );
+    let bad = dir.join("invalid.toml");
+    fs::write(&bad, "unrecognized_setting = true").unwrap();
+    for (i, (bin, role)) in [
+        (GwNfs, PeerRole::GatewayNfs),
+        (GwS3, PeerRole::GatewayS3),
+        (GwRegistry, PeerRole::GatewayRegistry),
+        (GwWebdav, PeerRole::GatewayWebdav),
+        (GwTable, PeerRole::GatewayTable),
+        (GwSqs, PeerRole::GatewaySqs),
+        (GwRdb, PeerRole::GatewayRdb),
+        (GwKvstore, PeerRole::GatewayKvstore),
+        (GwFunction, PeerRole::GatewayFunction),
+        (Id, PeerRole::IdVault),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = role.as_str();
+        for verb in ["serve", "check-config"] {
+            let status = Command::new(bin.path())
+                .arg(verb)
+                .arg(&bad)
+                .output()
+                .unwrap()
+                .status;
+            assert_eq!(status.code(), Some(1), "{name} {verb}");
+        }
+        let [bind, metrics, secondary] = ports[2 + i * 3..5 + i * 3] else {
+            unreachable!()
+        };
+        let extra = match bin {
+            GwNfs => "state_dataset=20\nroot_dataset=20".to_owned(),
+            GwRdb => format!("data_api_bind='{secondary}'"),
+            GwKvstore => format!(
+                "api_bind='{secondary}'\npublic_endpoint_host='localhost'\npublic_endpoint_port=6379"
+            ),
+            _ => String::new(),
+        };
+        let path = dir.join(format!("{name}.toml"));
+        fs::write(
+            &path,
+            format!("bind='{bind}'\nmetrics_bind='{metrics}'\n{extra}"),
+        )
+        .unwrap();
+        let path = path.to_str().unwrap();
+        let env = format!(
+            "GAMJA_AGENT={}\nGAMJA_TLS_DIR={}\nGAMJA_NODE_ID={name}",
+            ports[0],
+            issue(role).display()
+        );
+        run_bin_ok(bin, &["check-config", path], &[]);
+        let mut gateway = spawn_svc(bin, name, &["serve", path], &env, metrics, dir);
+        run_bin_ok(bin, &["probe", &format!("http://{metrics}/readyz")], &[]);
+        gateway.terminate_and_wait();
+    }
+    admin.terminate_and_wait();
+    agent.terminate_and_wait();
 }

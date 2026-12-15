@@ -100,12 +100,16 @@ async fn verify_resealed_replica_is_excluded(
 ) -> Result<()> {
     let node_id = "id-vault-2";
     sign_and_write_leaf(ca, pki_dir, 103, PeerRole::IdVault, node_id)?;
-    let bootstrap = replica_cfg.bootstrap.as_mut().expect("cluster bootstrap");
+    let bootstrap = replica_cfg
+        .base
+        .bootstrap
+        .as_mut()
+        .expect("cluster bootstrap");
     bootstrap.pki_dir = Some(pki_dir.to_owned());
     bootstrap.node_id = Some(node_id.to_owned());
     // No racing auto-unseal initialization: the first replica already committed its root KEK.
-    replica_cfg.bind = (Ipv4Addr::LOCALHOST, 0).into();
-    replica_cfg.metrics_bind = Some((Ipv4Addr::LOCALHOST, 0).into());
+    replica_cfg.base.bind = (Ipv4Addr::LOCALHOST, 0).into();
+    replica_cfg.base.metrics_bind = Some((Ipv4Addr::LOCALHOST, 0).into());
     let replica = IdVaultNode::start(replica_cfg).await?;
     tokio::time::timeout(Duration::from_secs(20), async {
         while replica.phase() != NodePhase::Ready {
@@ -178,8 +182,16 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
     let id_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
     let id_metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
     let id_cfg = IdVaultAppConfig {
-        bind: id_bind,
-        metrics_bind: Some(id_metrics_bind),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(id_metrics_bind),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![ctrl_seed.clone()],
+                pki_dir: Some(id_pki),
+                node_id: Some("id-vault-1".to_owned()),
+                ..BootstrapSettings::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(id_bind)
+        },
         issuer: format!("https://localhost:{}", id_bind.port()),
         region: "us-east-1".to_owned(),
         auto_unseal_key: Some("11".repeat(32)),
@@ -188,12 +200,6 @@ async fn reverse_order_cold_boot_blackout_converges_and_serves_full_stack() -> R
         shamir_shares: 1,
         admin_token: Some("adm-blackout-tok".to_owned()),
         allow_loopback_webhooks: true,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![ctrl_seed.clone()],
-            pki_dir: Some(id_pki),
-            node_id: Some("id-vault-1".to_owned()),
-            ..BootstrapSettings::default()
-        }),
         ..IdVaultAppConfig::default()
     };
 
@@ -590,8 +596,16 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
     let bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("b");
     let metrics_bind: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().expect("mb");
     let cfg = IdVaultAppConfig {
-        bind,
-        metrics_bind: Some(metrics_bind),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(metrics_bind),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![ctrl_seed],
+                pki_dir: Some(id_pki),
+                node_id: Some("id-vault-shamir".to_owned()),
+                ..BootstrapSettings::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(bind)
+        },
         issuer: format!("https://localhost:{}", bind.port()),
         region: "us-east-1".to_owned(),
         auto_unseal_key: None,
@@ -600,12 +614,6 @@ async fn cluster_shamir_init_and_unseal_flow() -> Result<()> {
         shamir_shares: 3,
         admin_token: Some("shamir-admin-token".to_owned()),
         allow_loopback_webhooks: true,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![ctrl_seed],
-            pki_dir: Some(id_pki),
-            node_id: Some("id-vault-shamir".to_owned()),
-            ..BootstrapSettings::default()
-        }),
         ..IdVaultAppConfig::default()
     };
     let node = IdVaultNode::start(cfg).await?;

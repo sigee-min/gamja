@@ -28,6 +28,7 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+gateway-kit = { path = "../../crates/gateway-kit", features = ["config-test-support"] }
 contracts = { path = "../../crates/contracts", features = ["table", "control", "test-support"] }
 
 [lints]

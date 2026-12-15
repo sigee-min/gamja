@@ -87,7 +87,7 @@ impl RegistryGatewayNode {
         let plane = gateway_kit::PlaneIsolation::new(
             config
                 .base
-                .effective_plane_isolation(config.limits.stream.max_active_requests),
+                .effective_plane_isolation(config.stream.max_active_requests),
         )?;
         reg_cfg.plane = Some(Arc::new(gateway_kit::streaming::Adapter(plane.clone())));
         reg_cfg.ecr_hook = Some(ecr_hook);

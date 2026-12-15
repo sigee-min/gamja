@@ -50,12 +50,14 @@ fn id_vault_config(seed: &str, pki_dir: &Path, node_id: &str) -> IdVaultAppConfi
         .parse()
         .expect("metrics");
     IdVaultAppConfig {
-        bind,
-        metrics_bind: Some(metrics),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(metrics),
+            bootstrap: Some(settings(seed, pki_dir, node_id)),
+            ..gateway_kit::BaseConfig::with_bind(bind)
+        },
         issuer: "https://localhost".to_owned(),
         region: "us-east-1".to_owned(),
         auto_unseal_key: Some("22".repeat(32)),
-        bootstrap: Some(settings(seed, pki_dir, node_id)),
         ..IdVaultAppConfig::default()
     }
 }

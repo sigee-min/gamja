@@ -112,82 +112,35 @@ impl TransferBounds {
     }
 }
 
-/// Deserialization helper for gateways composing [`TransferLimits`] with service-specific
-/// `max_active_requests` or `request_timeout_seconds` defaults.
-#[derive(Deserialize)]
-pub struct TransferLimitsWire {
-    #[serde(default = "default_connections")]
-    pub max_connections: usize,
-    #[serde(default)]
-    pub max_active_requests: Option<usize>,
-    #[serde(default = "default_workers")]
-    pub storage_workers: usize,
-    #[serde(default = "default_stream_bytes")]
-    pub stream_buffer_bytes: usize,
-    #[serde(default = "default_stream_count")]
-    pub stream_buffer_count: usize,
-    #[serde(default)]
-    pub request_timeout_seconds: Option<u64>,
-    #[serde(default = "default_spool_bytes")]
-    pub max_spool_bytes: u64,
-}
-
-impl TransferLimitsWire {
-    /// Materialize [`TransferLimits`] using service-specific defaults when omitted.
-    pub fn into_limits(
-        self,
-        default_active_requests: usize,
-        default_request_timeout_seconds: u64,
-    ) -> TransferLimits {
-        TransferLimits {
-            max_connections: self.max_connections,
-            max_active_requests: self.max_active_requests.unwrap_or(default_active_requests),
-            storage_workers: self.storage_workers,
-            stream_buffer_bytes: self.stream_buffer_bytes,
-            stream_buffer_count: self.stream_buffer_count,
-            request_timeout_seconds: self
-                .request_timeout_seconds
-                .unwrap_or(default_request_timeout_seconds),
-            max_spool_bytes: self.max_spool_bytes,
-        }
-    }
-}
-
 /// Shared connection, request-concurrency, worker, streaming-buffer, timeout, and spool limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct TransferLimits {
-    #[serde(default = "default_connections")]
+#[serde(default = "Default::default", deny_unknown_fields)]
+pub struct TransferLimits<const ACTIVE: usize = 8, const TIMEOUT: u64 = { default_timeout_secs() }>
+{
     pub max_connections: usize,
-    #[serde(default = "default_active_requests")]
     pub max_active_requests: usize,
-    #[serde(default = "default_workers")]
     pub storage_workers: usize,
-    #[serde(default = "default_stream_bytes")]
     pub stream_buffer_bytes: usize,
-    #[serde(default = "default_stream_count")]
     pub stream_buffer_count: usize,
-    #[serde(default = "default_timeout_secs")]
     pub request_timeout_seconds: u64,
-    #[serde(default = "default_spool_bytes")]
     pub max_spool_bytes: u64,
 }
 
-impl Default for TransferLimits {
+impl<const ACTIVE: usize, const TIMEOUT: u64> Default for TransferLimits<ACTIVE, TIMEOUT> {
     fn default() -> Self {
         Self {
             max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
+            max_active_requests: ACTIVE,
             storage_workers: default_workers(),
             stream_buffer_bytes: default_stream_bytes(),
             stream_buffer_count: default_stream_count(),
-            request_timeout_seconds: default_timeout_secs(),
+            request_timeout_seconds: TIMEOUT,
             max_spool_bytes: default_spool_bytes(),
         }
     }
 }
 
-impl TransferLimits {
+impl<const ACTIVE: usize, const TIMEOUT: u64> TransferLimits<ACTIVE, TIMEOUT> {
     /// Validate all streaming connection, concurrency, buffer, timeout, and spool bounds.
     pub fn validate(&self, bounds: &TransferBounds, err_msg: &'static str) -> Result<()> {
         if !(1..=bounds.max_connections).contains(&self.max_connections)

@@ -166,7 +166,7 @@ fn base_config_and_runtime_limits_env_and_validation() {
     assert_eq!(base.metrics_bind, None);
     assert_eq!(base.drain_timeout_seconds, 45);
     assert_eq!(base.agent_wait_seconds, 12);
-    let owned = base.as_view().to_owned_config();
+    let owned = base.clone();
     assert_eq!(owned.plane_isolation, base.plane_isolation);
     let eff = owned.effective_plane_isolation(20);
     assert_eq!(eff.control.max_concurrent, 6);
@@ -272,7 +272,7 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
     assert!(origin.parse_origin(lo).is_err());
 
     let bounds = TransferBounds::standard(128, 32, 16, 86_400, 1024, 1 << 40);
-    let mut stream = TransferLimits::default();
+    let mut stream: TransferLimits = TransferLimits::default();
     stream.validate(&bounds, "bad stream").unwrap();
 
     stream.max_connections = 0;

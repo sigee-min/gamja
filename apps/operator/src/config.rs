@@ -3,7 +3,7 @@
 use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::GatewayConfig;
 use model::{Error, Result, fs::read_text};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -24,47 +24,31 @@ pub const DEFAULT_RENEW_PERIOD_S: u64 = 5;
 const MIN_RESYNC_INTERVAL_S: u64 = 10;
 const MAX_CONCURRENT_RECONCILES_LIMIT: usize = 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct OperatorConfig {
     pub gamja_endpoint: String,
+    #[serde(default = "default_region")]
     pub region: String,
+    #[serde(default = "default_sts_audience")]
     pub sts_audience: String,
+    #[serde(default = "default_resync_interval_s")]
     pub resync_interval_s: u64,
+    #[serde(default = "default_max_concurrent_reconciles")]
     pub max_concurrent_reconciles: usize,
+    #[serde(default = "default_bind")]
     pub bind: SocketAddr,
     pub probe_tls_dir: Option<PathBuf>,
-    pub lease_name: String,
-    pub lease_namespace: String,
-    pub holder_identity: String,
-    pub lease_duration_s: u64,
-    pub renew_period_s: u64,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OperatorConfigWire {
-    gamja_endpoint: String,
-    #[serde(default = "default_region")]
-    region: String,
-    #[serde(default = "default_sts_audience")]
-    sts_audience: String,
-    #[serde(default = "default_resync_interval_s")]
-    resync_interval_s: u64,
-    #[serde(default = "default_max_concurrent_reconciles")]
-    max_concurrent_reconciles: usize,
-    #[serde(default = "default_bind")]
-    bind: String,
-    probe_tls_dir: Option<PathBuf>,
     #[serde(default = "default_lease_name")]
-    lease_name: String,
+    pub lease_name: String,
     #[serde(default)]
-    lease_namespace: Option<String>,
+    pub lease_namespace: String,
     #[serde(default)]
-    holder_identity: Option<String>,
+    pub holder_identity: String,
     #[serde(default = "default_lease_duration_s")]
-    lease_duration_s: u64,
+    pub lease_duration_s: u64,
     #[serde(default = "default_renew_period_s")]
-    renew_period_s: u64,
+    pub renew_period_s: u64,
 }
 
 fn default_region() -> String {
@@ -83,8 +67,8 @@ const fn default_max_concurrent_reconciles() -> usize {
     DEFAULT_MAX_CONCURRENT_RECONCILES
 }
 
-fn default_bind() -> String {
-    DEFAULT_BIND.to_owned()
+const fn default_bind() -> SocketAddr {
+    gateway_kit::loopback_addr(8080)
 }
 
 fn default_lease_name() -> String {
@@ -102,39 +86,27 @@ const fn default_renew_period_s() -> u64 {
 impl OperatorConfig {
     /// Parse and validate an `operator.toml` document.
     pub fn from_toml_str(raw: &str) -> Result<Self> {
-        let wire: OperatorConfigWire = toml::from_str(raw).map_err(|err| {
+        Self::parse_with_env(raw, env_non_empty)
+    }
+
+    fn parse_with_env(raw: &str, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut cfg: Self = toml::from_str(raw).map_err(|err| {
             Error::InvalidArgument(format!("invalid operator.toml: {err}").into())
         })?;
-        let bind: SocketAddr = wire.bind.parse().map_err(|err| {
-            Error::InvalidArgument(format!("invalid bind address {:?}: {err}", wire.bind).into())
-        })?;
-        let lease_namespace = wire
-            .lease_namespace
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| env_non_empty("POD_NAMESPACE"))
-            .or_else(|| env_non_empty("GAMJA_OPERATOR_NAMESPACE"))
-            .unwrap_or_else(|| "default".to_owned());
-        let holder_identity = wire
-            .holder_identity
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| env_non_empty("POD_NAME"))
-            .or_else(|| env_non_empty("HOSTNAME"))
-            .unwrap_or_else(|| format!("gamja-operator-{}", std::process::id()));
-
-        let cfg = Self {
-            gamja_endpoint: wire.gamja_endpoint.trim().to_owned(),
-            region: wire.region.trim().to_owned(),
-            sts_audience: wire.sts_audience.trim().to_owned(),
-            resync_interval_s: wire.resync_interval_s,
-            max_concurrent_reconciles: wire.max_concurrent_reconciles,
-            bind,
-            probe_tls_dir: wire.probe_tls_dir,
-            lease_name: wire.lease_name.trim().to_owned(),
-            lease_namespace,
-            holder_identity,
-            lease_duration_s: wire.lease_duration_s,
-            renew_period_s: wire.renew_period_s,
-        };
+        cfg.gamja_endpoint = cfg.gamja_endpoint.trim().to_owned();
+        cfg.region = cfg.region.trim().to_owned();
+        cfg.sts_audience = cfg.sts_audience.trim().to_owned();
+        cfg.lease_name = cfg.lease_name.trim().to_owned();
+        if cfg.lease_namespace.trim().is_empty() {
+            cfg.lease_namespace = env("POD_NAMESPACE")
+                .or_else(|| env("GAMJA_OPERATOR_NAMESPACE"))
+                .unwrap_or_else(|| "default".to_owned());
+        }
+        if cfg.holder_identity.trim().is_empty() {
+            cfg.holder_identity = env("POD_NAME")
+                .or_else(|| env("HOSTNAME"))
+                .unwrap_or_else(|| format!("gamja-operator-{}", std::process::id()));
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -225,4 +197,31 @@ fn env_non_empty(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn flat_operator_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let raw = "gamja_endpoint='https://sts.example.com'\n";
+    let env = |name: &str| Some(name.to_owned());
+    let defaults = OperatorConfig::parse_with_env(raw, env)?;
+    assert_eq!(defaults.bind.to_string(), DEFAULT_BIND);
+    assert_eq!(defaults.lease_namespace, "POD_NAMESPACE");
+    assert_eq!(defaults.holder_identity, "POD_NAME");
+    let cfg = OperatorConfig::parse_with_env(
+        &format!("{raw}lease_namespace='prod'\nholder_identity='pod'"),
+        env,
+    )?;
+    assert_eq!(cfg.lease_namespace, "prod");
+    assert_eq!(cfg.holder_identity, "pod");
+    assert_eq!(OperatorConfig::from_toml_str(&toml::to_string(&cfg)?)?, cfg);
+    for bad in [
+        "region='a'\nregion='b'",
+        "drain_timeout_seconds=10",
+        "stream_buffer_count=2",
+        "bnd='127.0.0.1:1'",
+    ] {
+        assert!(OperatorConfig::from_toml_str(&format!("{raw}{bad}")).is_err());
+    }
+    Ok(())
 }

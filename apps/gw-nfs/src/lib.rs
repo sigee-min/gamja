@@ -16,42 +16,11 @@ pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
 pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
 
-use gateway_kit::{CliSpec, GatewayConfig, SyncGateway};
+use gateway_kit::SyncGateway;
 use model::Result;
-use std::{ffi::OsString, net::SocketAddr, path::Path};
+use std::net::SocketAddr;
 
-impl GatewayConfig for NfsGatewayConfig {
-    fn read(path: &Path) -> Result<Self> {
-        Self::read(path)
-    }
-
-    fn from_env() -> Result<Self> {
-        Self::from_env()
-    }
-
-    fn validate(&self) -> Result<()> {
-        self.validate()
-    }
-}
-
-const CLI_SPEC: CliSpec = CliSpec::new(
-    "gamja-gw-nfs",
-    "usage: gamja-gw-nfs <serve [config.toml] | check-config [config.toml] | probe <url>>",
-)
-.with_subcommand_usages(
-    "usage: gamja-gw-nfs serve [config.toml]",
-    "usage: gamja-gw-nfs check-config [config.toml]",
-    "usage: gamja-gw-nfs probe <http://127.0.0.1:9090/readyz|livez>",
-);
-
-/// Execute the `gamja-gw-nfs` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
-pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(
-        &CLI_SPEC,
-        args,
-        gateway_kit::serve_sync_gateway::<NfsGatewayNode>,
-    )
-}
+gateway_kit::gateway_entrypoint!(sync NfsGatewayConfig, NfsGatewayNode);
 
 impl SyncGateway for NfsGatewayNode {
     type Config = NfsGatewayConfig;

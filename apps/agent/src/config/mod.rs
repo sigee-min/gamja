@@ -21,7 +21,7 @@ pub use zero_knob::{
     ZeroKnobRuntimeTuning, resolve_zero_knob_limits, resolve_zero_knob_limits_from,
 };
 
-use contracts::validation::{MAX_CONFIG_BYTES, RejectUnknownFields};
+use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::{default_drain_secs, default_metrics_bind, default_workers, loopback_addr};
 use helpers::{read_pem_file, resolve};
 use model::{Error, Result};
@@ -44,64 +44,9 @@ const fn default_cdc_retention_ms() -> u64 {
     table::engine::cdc_gate::CDC_STREAM_RETENTION_MS
 }
 
-#[derive(Deserialize)]
-struct AgentConfigWire {
-    #[serde(flatten)]
-    identity: AgentIdentityConfig,
-    #[serde(flatten)]
-    network: AgentNetworkConfig,
-    #[serde(flatten)]
-    security: AgentSecurityConfig,
-    #[serde(flatten)]
-    datasets: AgentDatasetConfig,
-    #[serde(default)]
-    limits: MemoryLimits,
-    #[serde(default)]
-    storage: StorageSettings,
-    #[serde(default)]
-    gc: GcSettings,
-    #[serde(default)]
-    ec: EcSettings,
-    #[serde(default)]
-    lifecycle: LifecycleSettings,
-    #[serde(default = "default_cdc_retention_ms")]
-    cdc_retention_ms: u64,
-    #[serde(default)]
-    cluster: Option<ClusterConfig>,
-    #[serde(default)]
-    nfs_root: Option<NfsRootConfig>,
-    #[serde(default)]
-    block: Option<BlockConfig>,
-    #[serde(default)]
-    replication: Option<ReplicationConfig>,
-    #[serde(flatten)]
-    _deny_unknown: RejectUnknownFields,
-}
-
-impl From<AgentConfigWire> for AgentConfig {
-    fn from(wire: AgentConfigWire) -> Self {
-        Self {
-            identity: wire.identity,
-            network: wire.network,
-            security: wire.security,
-            datasets: wire.datasets,
-            limits: wire.limits,
-            storage: wire.storage,
-            gc: wire.gc,
-            ec: wire.ec,
-            lifecycle: wire.lifecycle,
-            cdc_retention_ms: wire.cdc_retention_ms,
-            cluster: wire.cluster,
-            nfs_root: wire.nfs_root,
-            block: wire.block,
-            replication: wire.replication,
-        }
-    }
-}
-
 /// Top-level `gamja-agent` configuration.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(from = "AgentConfigWire")]
+#[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     #[serde(flatten)]
     pub identity: AgentIdentityConfig,
@@ -122,6 +67,7 @@ pub struct AgentConfig {
     #[serde(default)]
     pub lifecycle: LifecycleSettings,
     /// Time-based CDC retention, defaulting to 24 hours.
+    #[serde(default = "default_cdc_retention_ms")]
     pub cdc_retention_ms: u64,
     /// Optional Cluster Mode (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +216,38 @@ mod tests {
     use super::*;
     use contracts::secret::REDACTED;
     use std::path::PathBuf;
+
+    #[test]
+    fn flat_agent_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let mut cfg: AgentConfig = toml::from_str("devices=[]")?;
+        assert_eq!(cfg.network.rpc_bind, loopback_addr(7000));
+        assert_eq!(cfg.network.drain_timeout_seconds, 30);
+        cfg.apply_env_with(|k| match k {
+            "GAMJA_AGENT_BIND" => Some("127.0.0.1:7100".into()),
+            "GAMJA_DRAIN_TIMEOUT_SECS" => Some("65".into()),
+            _ => None,
+        })?;
+        let flat = serde_json::to_value(&cfg)?;
+        assert_eq!(flat["rpc_bind"], "127.0.0.1:7100");
+        assert_eq!(flat["drain_timeout_seconds"], 65);
+        assert!(flat.get("network").is_none());
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<AgentConfig>(flat.clone())?)?,
+            flat
+        );
+        for bad in [
+            "devices=[]\nrpc_bnd='x'",
+            "devices=[]\nstream_buffer_count=2",
+            "devices=[]\ndevices=[]",
+        ] {
+            assert!(toml::from_str::<AgentConfig>(bad).is_err());
+        }
+        assert!(
+            serde_json::from_str::<AgentConfig>(r#"{"devices":[],"node_id":"a","node_id":"b"}"#)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn id_vault_endpoint_is_optional_and_uses_gateway_origin_shape() {

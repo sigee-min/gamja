@@ -181,20 +181,20 @@ impl ConsoleAdminNode {
     /// Bootstrap, wire the cluster provider, dashboard sampler, guarded admin ops, ops proxy,
     /// shield, and autopilot proxy, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
-        let listener = TcpListener::bind(config.bind)
+        let listener = TcpListener::bind(config.base.bind)
             .await
             .map_err(Error::backend)?;
         Self::start_with_listener(config, listener).await
     }
 
     /// Start on a caller-owned listening socket, without rebinding. Its local address
-    /// replaces `config.bind`, so validation uses the actual listener address.
+    /// replaces `config.base.bind`, so validation uses the actual listener address.
     /// This lets callers configure a public origin from an OS-assigned port before startup.
     pub async fn start_with_listener(
         mut config: ConsoleConfig,
         listener: TcpListener,
     ) -> Result<Self> {
-        config.bind = listener.local_addr().map_err(Error::backend)?;
+        config.base.bind = listener.local_addr().map_err(Error::backend)?;
         let (on_tls_reload, reloader, ap_slot) = admin_tls_reload();
         let autopilot_url = config.autopilot_url.clone();
         let (core, extra) = start_core(&config, Some(on_tls_reload), move |handle| {

@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"]
 toml.workspace = true
 
 [dev-dependencies]
+gateway-kit = { path = "../../crates/gateway-kit", features = ["config-test-support"] }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 nfs-v4.workspace = true

@@ -128,3 +128,54 @@ fn load_config_arg<C: GatewayConfig>(args: &[OsString], usage: &'static str) -> 
         _ => Err(Error::InvalidArgument(usage.into())),
     }
 }
+
+/// Connect a service's node and configuration to the standard gateway CLI.
+/// The service supplies its listener, runtime and optional exit monitor.
+#[macro_export]
+macro_rules! gateway_entrypoint {
+    ($config:ident, $node:ident, $label:literal, $addr:ident, |$cfg:ident| $runtime:expr $(, |$this:ident| $exit:expr)? $(,)?) => {
+        $crate::gateway_entrypoint!(@cli $config, $node, serve_async_gateway);
+        impl $crate::AsyncGateway for $node {
+            type Config = $config;
+            const SERVICE_NAME: &'static str = env!("CARGO_PKG_NAME");
+            const ENDPOINT_LABEL: &'static str = $label;
+
+            fn runtime($cfg: &$config) -> $crate::GatewayRuntime { $runtime }
+            fn start(config: $config) -> impl std::future::Future<Output = model::Result<Self>> + Send {
+                Self::start(config)
+            }
+            fn endpoint_addr(&self) -> std::net::SocketAddr { self.$addr() }
+            fn metrics_addr(&self) -> Option<std::net::SocketAddr> { self.metrics_addr() }
+            $(fn exit_future(&mut self) -> std::pin::Pin<Box<dyn std::future::Future<Output = model::Result<()>> + Send>> {
+                let $this = self;
+                $exit
+            })?
+            fn shutdown(self) -> impl std::future::Future<Output = model::Result<()>> + Send {
+                self.shutdown()
+            }
+        }
+    };
+    (sync $config:ident, $node:ident) => {
+        $crate::gateway_entrypoint!(@cli $config, $node, serve_sync_gateway);
+    };
+    (@cli $config:ident, $node:ident, $serve:ident) => {
+        impl $crate::GatewayConfig for $config {
+            fn read(path: &std::path::Path) -> model::Result<Self> { Self::read(path) }
+            fn from_env() -> model::Result<Self> { Self::from_env() }
+            fn validate(&self) -> model::Result<()> { self.validate() }
+        }
+
+        /// Execute serve, check-config or probe.
+        pub fn run(args: &[std::ffi::OsString]) -> model::Result<()> {
+            const SPEC: $crate::CliSpec = $crate::CliSpec::new(
+                env!("CARGO_PKG_NAME"),
+                concat!("usage: ", env!("CARGO_PKG_NAME"), " <serve [config.toml] | check-config [config.toml] | probe <url>>"),
+            ).with_subcommand_usages(
+                concat!("usage: ", env!("CARGO_PKG_NAME"), " serve [config.toml]"),
+                concat!("usage: ", env!("CARGO_PKG_NAME"), " check-config [config.toml]"),
+                concat!("usage: ", env!("CARGO_PKG_NAME"), " probe <http://127.0.0.1:9090/readyz|livez>"),
+            );
+            $crate::run_cli(&SPEC, args, $crate::$serve::<$node>)
+        }
+    };
+}

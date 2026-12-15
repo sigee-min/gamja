@@ -1,46 +1,19 @@
 //! Configuration for `gamja-gw-nfs` (TOML + environment overrides + explicit CIDR allowlist).
 
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_true, load_env,
-    loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, default_connections, load_env, loopback_addr,
+    read_config,
 };
 use ipnet::IpNet;
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::Path,
-};
+use std::{net::IpAddr, path::Path};
 use transport::BootstrapConfig;
 
 /// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
 pub type AllowedPeers = (Vec<IpAddr>, Vec<(IpAddr, u8)>);
 
-const fn default_bind() -> SocketAddr {
-    loopback_addr(2049)
-}
-fn default_allowed_peers() -> Vec<String> {
-    vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()]
-}
-const fn default_dataset() -> u64 {
-    1
-}
-const fn default_clients() -> usize {
-    128
-}
-const fn default_states() -> usize {
-    1024
-}
-const fn default_io_bytes() -> u32 {
-    64 * 1024
-}
-const fn default_replay_bytes() -> usize {
-    4 * 1024 * 1024
-}
-const fn default_lease_secs() -> u64 {
-    90
-}
+const DEFAULT_PORT: u16 = 2049;
 
 /// Unified authorization settings (`[authz]` TOML / `GAMJA_AUTHZ_*` + `GAMJA_SECURITY_MAX_STALENESS_SECS`).
 pub type AuthzSettings = gateway_kit::AuthzSettings;
@@ -50,108 +23,58 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 
 /// Top-level configuration for `gamja-gw-nfs`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct NfsGatewayConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
     /// Dataset ID used for NFS export ID derivation and persistent `_gamja.nfs.leases` scoping.
-    #[serde(default = "default_dataset")]
     pub state_dataset: u64,
     /// Optional root export dataset served at `/` alongside catalog shares.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root_dataset: Option<u64>,
     /// Optional gateway principal identity enforced against Ransomware Shield quarantine.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     /// Explicit peer IP or CIDR allowlist (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`).
-    #[serde(default = "default_allowed_peers")]
     pub allowed_peers: Vec<String>,
-    #[serde(default = "default_true")]
     pub root_squash: bool,
-    #[serde(default)]
     pub read_only: bool,
-    #[serde(default)]
     pub cross_inode_write_groups: bool,
-    #[serde(default = "default_connections")]
     pub max_connections: usize,
-    #[serde(default = "default_clients")]
     pub max_clients: usize,
-    #[serde(default = "default_states")]
     pub max_states: usize,
-    #[serde(default = "default_io_bytes")]
     pub max_io_bytes: u32,
-    #[serde(default = "default_replay_bytes")]
     pub max_replay_bytes: usize,
-    #[serde(default = "default_lease_secs")]
     pub lease_seconds: u64,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
-    #[serde(default)]
     pub authz: AuthzSettings,
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_without_planes::<DEFAULT_PORT, _>"
+    )]
+    pub base: BaseConfig,
 }
 
 impl Default for NfsGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_bind());
         Self {
-            bind: base.bind,
-            metrics_bind: base.metrics_bind,
-            state_dataset: default_dataset(),
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
+            state_dataset: 1,
             root_dataset: None,
             principal: None,
-            allowed_peers: default_allowed_peers(),
+            allowed_peers: vec!["127.0.0.1/32".to_owned(), "::1/128".to_owned()],
             root_squash: true,
             read_only: false,
             cross_inode_write_groups: false,
             max_connections: default_connections(),
-            max_clients: default_clients(),
-            max_states: default_states(),
-            max_io_bytes: default_io_bytes(),
-            max_replay_bytes: default_replay_bytes(),
-            lease_seconds: default_lease_secs(),
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
-            bootstrap: base.bootstrap,
+            max_clients: 128,
+            max_states: 1024,
+            max_io_bytes: 64 * 1024,
+            max_replay_bytes: 4 * 1024 * 1024,
+            lease_seconds: 90,
             authz: AuthzSettings::default(),
         }
     }
 }
 
 impl NfsGatewayConfig {
-    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-            plane_isolation: None,
-        }
-    }
-
-    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> BaseConfig {
-        self.base().to_owned_config()
-    }
-
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-            plane_isolation: None,
-        }
-    }
-
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
@@ -178,7 +101,7 @@ impl NfsGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::NFS)?;
+        self.base.apply_env_without_planes(&env, &BaseSpec::NFS)?;
         if let Some(ds) = env.parse::<u64>(gamja_env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
             self.state_dataset = ds;
             self.root_dataset = Some(ds);
@@ -225,8 +148,7 @@ impl NfsGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
-            .build_bootstrap_config(BaseSpec::NFS.service_name)
+        self.base.build_bootstrap_config(BaseSpec::NFS.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -260,7 +182,7 @@ impl NfsGatewayConfig {
                 BaseSpec::NFS.invalid_limits_err.into(),
             ));
         }
-        self.base().validate(&BaseSpec::NFS)
+        self.base.validate(&BaseSpec::NFS)
     }
 }
 
@@ -269,10 +191,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<NfsGatewayConfig>(
+            &BaseSpec::NFS,
+            "127.0.0.1:2049",
+            30,
+            |s| Ok(toml::from_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
+
+    #[test]
     fn toml_defaults_env_overrides_and_base_validation() {
         let legacy: NfsGatewayConfig = toml::from_str("").unwrap();
-        assert_eq!(legacy.bind, loopback_addr(2049));
-        assert_eq!(legacy.to_base_config().drain_timeout_seconds, 30);
+        assert_eq!(legacy.base.bind, loopback_addr(2049));
+        assert_eq!(legacy.base.drain_timeout_seconds, 30);
         legacy.validate().unwrap();
         assert!(toml::from_str::<NfsGatewayConfig>("unknown_key = 1\n").is_err());
 
@@ -283,8 +216,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(from_env.bind, loopback_addr(2050));
-        assert_eq!(from_env.metrics_bind, None);
-        assert_eq!(from_env.drain_timeout_seconds, 60);
+        assert_eq!(from_env.base.bind, loopback_addr(2050));
+        assert_eq!(from_env.base.metrics_bind, None);
+        assert_eq!(from_env.base.drain_timeout_seconds, 60);
     }
 }

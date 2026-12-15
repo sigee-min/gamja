@@ -319,11 +319,18 @@ impl LiveKvStoreStack {
 
         // Pod A: ServerTls mode (:6379 TLS + :9090 probes).
         let mut cfg_a = KvGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            base: gateway_kit::BaseConfig {
+                metrics_bind: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap: Some(BootstrapSettings {
+                    agent_addr: Some(rpc_addr.to_string()),
+                    tls_dir: Some(gw_tls_dir.clone()),
+                    ..Default::default()
+                }),
+                ..gateway_kit::BaseConfig::with_bind("127.0.0.1:0".parse().unwrap())
+            },
             api_bind: "127.0.0.1:0".parse().unwrap(),
             public_endpoint_host: public_addr.ip().to_string(),
             public_endpoint_port: public_addr.port(),
-            metrics_bind: Some("127.0.0.1:0".parse().unwrap()),
             region: "us-east-1".into(),
             cluster: "default".into(),
             pod_id: Some("pod-a".into()),
@@ -332,11 +339,6 @@ impl LiveKvStoreStack {
                 cert_path: Some(server_cert_path.clone()),
                 key_path: Some(server_key_path.clone()),
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(rpc_addr.to_string()),
-                tls_dir: Some(gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             pubsub_poll_interval_ms: 20,
             ..Default::default()
         };
@@ -348,11 +350,18 @@ impl LiveKvStoreStack {
 
         // Pod B: EdgeMtls mode (:6379 mTLS behind edge).
         let mut cfg_b = KvGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
+            base: gateway_kit::BaseConfig {
+                metrics_bind: None,
+                bootstrap: Some(BootstrapSettings {
+                    agent_addr: Some(rpc_addr.to_string()),
+                    tls_dir: Some(gw_tls_dir.clone()),
+                    ..Default::default()
+                }),
+                ..gateway_kit::BaseConfig::with_bind("127.0.0.1:0".parse().unwrap())
+            },
             api_bind: "127.0.0.1:0".parse().unwrap(),
             public_endpoint_host: public_addr.ip().to_string(),
             public_endpoint_port: public_addr.port(),
-            metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
             pod_id: Some("pod-b".into()),
@@ -361,11 +370,6 @@ impl LiveKvStoreStack {
                 cert_path: None,
                 key_path: None,
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(rpc_addr.to_string()),
-                tls_dir: Some(gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             pubsub_poll_interval_ms: 20,
             ..Default::default()
         };

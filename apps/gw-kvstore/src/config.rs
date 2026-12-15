@@ -11,10 +11,8 @@ use crate::resp_server::{
     DEFAULT_MAX_PIPELINE_BYTES, DEFAULT_MAX_PIPELINE_COMMANDS, DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
 };
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, PlaneIsolationLimits,
-    PlaneIsolationLimitsWire, RoleClaimAuthzSettings, RuntimeLimits, default_agent_wait_secs,
-    default_drain_secs, default_metrics_bind, load_env, loopback_addr, read_config,
-    resolve_relative_path,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, PlaneIsolationLimits, RoleClaimAuthzSettings,
+    RuntimeLimits, load_env, loopback_addr, read_config, resolve_relative_path,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
@@ -44,46 +42,6 @@ const DEFAULT_PUBSUB_POLL_INTERVAL_MS: u64 =
     kvstore::pubsub::DEFAULT_POLL_INTERVAL.as_millis() as u64;
 const MIN_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MIN_POLL_INTERVAL.as_millis() as u64;
 const MAX_PUBSUB_POLL_INTERVAL_MS: u64 = kvstore::pubsub::MAX_POLL_INTERVAL.as_millis() as u64;
-
-const fn default_resp_bind() -> SocketAddr {
-    loopback_addr(kvstore::DEFAULT_KVSTORE_PORT)
-}
-const fn default_api_bind() -> SocketAddr {
-    loopback_addr(DEFAULT_API_PORT)
-}
-fn default_region() -> String {
-    "us-east-1".to_owned()
-}
-fn default_cluster() -> String {
-    "default".to_owned()
-}
-const fn default_max_connections() -> usize {
-    DEFAULT_MAX_CONNECTIONS
-}
-const fn default_blocking_workers() -> usize {
-    DEFAULT_BLOCKING_WORKERS
-}
-const fn default_preauth_budget_bytes() -> usize {
-    DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES
-}
-const fn default_max_pipeline_commands() -> usize {
-    DEFAULT_MAX_PIPELINE_COMMANDS
-}
-const fn default_max_pipeline_bytes() -> usize {
-    DEFAULT_MAX_PIPELINE_BYTES
-}
-const fn default_handshake_timeout_secs() -> u64 {
-    DEFAULT_HANDSHAKE_TIMEOUT_SECS
-}
-const fn default_idle_timeout_secs() -> u64 {
-    DEFAULT_IDLE_TIMEOUT_SECS
-}
-const fn default_clock_skew_secs() -> u64 {
-    DEFAULT_CLOCK_SKEW_SECS
-}
-const fn default_pubsub_poll_interval_ms() -> u64 {
-    DEFAULT_PUBSUB_POLL_INTERVAL_MS
-}
 
 /// Transport security mode for the `:6379` RESP listener.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -136,129 +94,72 @@ impl KvTlsSettings {
 
 /// Top-level configuration for stateless `gamja-gw-kvstore`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct KvGatewayConfig {
-    /// `:6379` RESP2/RESP3 TCP/TLS listener address.
-    #[serde(default = "default_resp_bind")]
-    pub bind: SocketAddr,
     /// `:8088` HTTP/2 + mTLS control-plane listener address (native JSON + AWS ElastiCache).
-    #[serde(default = "default_api_bind")]
     pub api_bind: SocketAddr,
     /// Required client-facing shared Edge RESP endpoint (never the gateway bind).
-    #[serde(default)]
     pub public_endpoint_host: String,
-    #[serde(default)]
     pub public_endpoint_port: u16,
-    /// Optional `:9090` `/livez`, `/readyz`, `/metrics` HTTP listener address.
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
-    #[serde(default = "default_region")]
     pub region: String,
-    #[serde(default = "default_cluster")]
     pub cluster: String,
     /// Case-sensitive Pub/Sub origin (GAMJA_NODE_ID), unique per live publisher.
     /// Use 1–64 ASCII letters, digits, dots, underscores or hyphens. Omit to
     /// generate. Stop legacy aliases and drain their full TTL before reuse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pod_id: Option<String>,
-    #[serde(default)]
     pub tls: KvTlsSettings,
-    #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default)]
     pub authz: AuthzSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
-    #[serde(default = "default_max_connections")]
     pub max_connections: usize,
-    #[serde(default = "default_blocking_workers")]
     pub max_blocking_workers: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub io_worker_threads: Option<usize>,
-    #[serde(default = "default_preauth_budget_bytes")]
     pub preauth_memory_budget_bytes: usize,
-    #[serde(default = "default_max_pipeline_commands")]
     pub max_pipeline_commands: usize,
-    #[serde(default = "default_max_pipeline_bytes")]
     pub max_pipeline_bytes: usize,
-    #[serde(default = "default_handshake_timeout_secs")]
     pub handshake_timeout_seconds: u64,
-    #[serde(default = "default_idle_timeout_secs")]
     pub idle_timeout_seconds: u64,
-    #[serde(default = "default_pubsub_poll_interval_ms")]
     pub pubsub_poll_interval_ms: u64,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
-    #[serde(default = "default_clock_skew_secs")]
     pub max_clock_skew_seconds: u64,
-    /// Optional two-phase Pre-Auth / Control-Plane / Data-Plane isolation overrides.
-    /// Omitted fields resolve against the effective `max_connections` (after TOML and
-    /// environment overrides) via [`PlaneIsolationLimits::default_for_max_active`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plane_isolation: Option<PlaneIsolationLimitsWire>,
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<{ kvstore::DEFAULT_KVSTORE_PORT }, _>"
+    )]
+    pub base: BaseConfig,
 }
 
 impl Default for KvGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_resp_bind());
-        let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
+        let runtime = RuntimeLimits::with_blocking_workers(DEFAULT_BLOCKING_WORKERS);
         Self {
-            bind: base.bind,
-            api_bind: default_api_bind(),
+            base: BaseConfig::with_bind(loopback_addr(kvstore::DEFAULT_KVSTORE_PORT)),
+            api_bind: loopback_addr(DEFAULT_API_PORT),
             public_endpoint_host: String::new(),
             public_endpoint_port: 0,
-            metrics_bind: base.metrics_bind,
-            region: default_region(),
-            cluster: default_cluster(),
+            region: "us-east-1".to_owned(),
+            cluster: "default".to_owned(),
             pod_id: None,
             tls: KvTlsSettings::default(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
-            bootstrap: base.bootstrap,
-            max_connections: default_max_connections(),
+            max_connections: DEFAULT_MAX_CONNECTIONS,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            preauth_memory_budget_bytes: default_preauth_budget_bytes(),
-            max_pipeline_commands: default_max_pipeline_commands(),
-            max_pipeline_bytes: default_max_pipeline_bytes(),
-            handshake_timeout_seconds: default_handshake_timeout_secs(),
-            idle_timeout_seconds: default_idle_timeout_secs(),
-            pubsub_poll_interval_ms: default_pubsub_poll_interval_ms(),
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
-            max_clock_skew_seconds: default_clock_skew_secs(),
-            plane_isolation: None,
+            preauth_memory_budget_bytes: DEFAULT_PREAUTH_MEMORY_BUDGET_BYTES,
+            max_pipeline_commands: DEFAULT_MAX_PIPELINE_COMMANDS,
+            max_pipeline_bytes: DEFAULT_MAX_PIPELINE_BYTES,
+            handshake_timeout_seconds: DEFAULT_HANDSHAKE_TIMEOUT_SECS,
+            idle_timeout_seconds: DEFAULT_IDLE_TIMEOUT_SECS,
+            pubsub_poll_interval_ms: DEFAULT_PUBSUB_POLL_INTERVAL_MS,
+            max_clock_skew_seconds: DEFAULT_CLOCK_SKEW_SECS,
         }
     }
 }
 
 impl KvGatewayConfig {
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-            plane_isolation: self.plane_isolation,
-        }
-    }
-
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-            plane_isolation: Some(&mut self.plane_isolation),
-        }
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -300,10 +201,10 @@ impl KvGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::KVSTORE)?;
+        self.base.apply_env(&env, &BaseSpec::KVSTORE)?;
         env.set_parsed(
             gamja_env::KVSTORE_ADDR,
-            &mut self.bind,
+            &mut self.base.bind,
             "invalid GAMJA_KVSTORE_ADDR",
         )?;
         env.set_parsed(
@@ -355,7 +256,7 @@ impl KvGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
+        self.base
             .build_bootstrap_config(BaseSpec::KVSTORE.service_name)
     }
 
@@ -365,10 +266,7 @@ impl KvGatewayConfig {
 
     /// Effective [`PlaneIsolationLimits`], resolving omitted fields against `max_connections`.
     pub fn effective_plane_isolation(&self) -> PlaneIsolationLimits {
-        match self.plane_isolation {
-            Some(wire) => wire.into_limits(self.max_connections),
-            None => PlaneIsolationLimits::default_for_max_active(self.max_connections),
-        }
+        self.base.effective_plane_isolation(self.max_connections)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -392,7 +290,7 @@ impl KvGatewayConfig {
         }
         match self.tls.mode {
             KvTlsMode::Direct => {
-                if !self.bind.ip().is_loopback() {
+                if !self.base.bind.ip().is_loopback() {
                     return Err(Error::InvalidArgument(
                         "direct kvstore mode is restricted to loopback; use server_tls or edge_mtls"
                             .into(),
@@ -430,7 +328,7 @@ impl KvGatewayConfig {
             .validate(128, BaseSpec::KVSTORE.invalid_limits_err)?;
         self.effective_plane_isolation()
             .validate(BaseSpec::KVSTORE.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::KVSTORE)?;
+        self.base.validate(&BaseSpec::KVSTORE)?;
         Ok(origin)
     }
 }
@@ -438,6 +336,17 @@ impl KvGatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<KvGatewayConfig>(
+            &BaseSpec::KVSTORE,
+            "127.0.0.1:6379",
+            30,
+            |s| Ok(toml::from_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
 
     #[test]
     fn shared_plane_wire_round_trips_and_defaults_match_server() {
@@ -455,7 +364,7 @@ mod tests {
             let cfg: KvGatewayConfig = toml::from_str(src).unwrap();
             let encoded = toml::to_string(&cfg).unwrap();
             let decoded: KvGatewayConfig = toml::from_str(&encoded).unwrap();
-            assert_eq!(decoded.plane_isolation, cfg.plane_isolation);
+            assert_eq!(decoded.base.plane_isolation, cfg.base.plane_isolation);
             for config in [decoded, KvGatewayConfig::default()] {
                 assert_eq!(
                     config.preauth_memory_budget_bytes,
@@ -556,7 +465,7 @@ mod tests {
         assert_eq!(env_eff.data, expected_32.data);
         assert!(with_env.validate().is_ok());
 
-        cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+        cfg.base.plane_isolation = Some(gateway_kit::PlaneIsolationLimitsWire {
             control: Some(gateway_kit::PlaneBudgetLimitsWire {
                 max_concurrent: Some(0),
                 ..Default::default()
@@ -565,7 +474,7 @@ mod tests {
         });
         assert!(cfg.validate().is_err());
 
-        cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+        cfg.base.plane_isolation = Some(gateway_kit::PlaneIsolationLimitsWire {
             control: Some(gateway_kit::PlaneBudgetLimitsWire {
                 max_concurrent: Some(4),
                 ..Default::default()

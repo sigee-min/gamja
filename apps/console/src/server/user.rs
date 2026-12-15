@@ -122,7 +122,7 @@ impl ConsoleUserNode {
                 .map(|v| Arc::clone(v) as _),
         });
         let router = start_user_router(UserRouterParams {
-            bind: config.bind,
+            bind: config.base.bind,
             authority: Arc::clone(&core.authority),
             console_http,
             user_ops: Arc::clone(&user_ops),

@@ -607,11 +607,11 @@ fn unit_config_tls_and_preauth_memory_budget() {
         ..Default::default()
     };
     cfg.tls.mode = KvTlsMode::Direct;
-    cfg.bind = "0.0.0.0:6379".parse().unwrap();
+    cfg.base.bind = "0.0.0.0:6379".parse().unwrap();
     assert!(cfg.validate().is_err());
 
     // Loopback Direct mode is permitted for local tests.
-    cfg.bind = "127.0.0.1:6379".parse().unwrap();
+    cfg.base.bind = "127.0.0.1:6379".parse().unwrap();
     assert!(cfg.validate().is_ok());
 
     // ServerTls without cert/key fails closed.

@@ -57,7 +57,7 @@ impl WebdavGatewayNode {
     pub async fn start(config: WebdavGatewayConfig) -> Result<Self> {
         config.validate()?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -90,7 +90,7 @@ impl WebdavGatewayNode {
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
         let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
-            config.metrics_bind,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
         )?;
@@ -104,10 +104,10 @@ impl WebdavGatewayNode {
             Arc::clone(&sync_tracker),
             gateway_kit::http::IdVaultStsClient::new(&config.id_vault_url, tls.clone())?,
         )?);
-        let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
+        let drain_timeout = Duration::from_secs(config.base.drain_timeout_seconds);
         let (stop, stopping) = watch::channel(false);
         let (webdav_addr, http_task) = serve_webdav_http(
-            config.bind,
+            config.base.bind,
             tls,
             &config,
             Arc::clone(&authority),

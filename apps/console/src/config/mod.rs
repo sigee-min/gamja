@@ -13,97 +13,66 @@ pub use types::{AuthSettings, BootstrapSettings};
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, OriginSecurity, OriginSecurityView,
+    BaseConfig, BaseConfigWire, BaseSpec, OriginSecurity, OriginSecurityView,
     OriginSecurityViewMut, load_env, read_config,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::Path,
-};
-use types::{
-    default_agent_wait_secs, default_bind, default_drain_secs, default_history_samples,
-    default_interval_secs, default_max_pending_upload_bytes, default_max_upload_bytes,
-    default_max_upload_sessions, default_metrics_bind, default_nfs_host, default_nfs_port,
-    default_public_origin, default_upload_ttl_secs,
-};
+use std::{net::IpAddr, path::Path};
+
+const DEFAULT_PORT: u16 = 8080;
 
 /// Top-level configuration for stateless `gamja-console`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct ConsoleConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
-    #[serde(default = "default_public_origin")]
     pub public_origin: String,
-    #[serde(default)]
     pub allow_insecure_loopback: bool,
-    #[serde(default)]
     pub trusted_proxy_ips: Vec<IpAddr>,
-    #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default)]
     pub s3_endpoint: Option<String>,
-    #[serde(default = "default_function_region")]
     pub function_region: String,
     /// Set GAMJA_ID_VAULT_REGION identically on Console and Id Vault. A
     /// single-region stack client also needs its target services in this region.
-    #[serde(default = "default_id_vault_region")]
     pub id_vault_region: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub webdav_endpoint: Option<String>,
-    #[serde(default = "default_nfs_host")]
     pub nfs_public_host: String,
-    #[serde(default = "default_nfs_port")]
     pub nfs_public_port: u16,
-    #[serde(default)]
     pub registry_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rdb_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub function_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rdb_region: Option<String>,
-    #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: u64,
-    #[serde(default = "default_max_pending_upload_bytes")]
     pub max_pending_upload_bytes: u64,
-    #[serde(default = "default_max_upload_sessions")]
     pub max_upload_sessions: usize,
-    #[serde(default = "default_upload_ttl_secs")]
     pub upload_ttl_seconds: u64,
-    #[serde(default = "default_interval_secs")]
     pub interval_seconds: u64,
-    #[serde(default = "default_history_samples")]
     pub history_samples: usize,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
     /// Optional base URL of standalone `gamja-autopilot` (`https://gamja-autopilot:8082`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub autopilot_url: Option<String>,
-    #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_without_planes::<DEFAULT_PORT, _>"
+    )]
+    pub base: BaseConfig,
 }
 
 impl Default for ConsoleConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_bind());
         let origin = OriginSecurity::default();
         let endpoints = ConsoleEndpointsConfig::default();
         let uploads = ConsoleUploadLimits::default();
         let telemetry = ConsoleTelemetryConfig::default();
         Self {
-            bind: base.bind,
-            metrics_bind: base.metrics_bind,
+            base: BaseConfig::with_bind(gateway_kit::loopback_addr(DEFAULT_PORT)),
             public_origin: origin.public_origin,
             allow_insecure_loopback: origin.allow_insecure_loopback,
             trusted_proxy_ips: origin.trusted_proxy_ips,
@@ -125,44 +94,13 @@ impl Default for ConsoleConfig {
             upload_ttl_seconds: uploads.upload_ttl_seconds,
             interval_seconds: telemetry.interval_seconds,
             history_samples: telemetry.history_samples,
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
             autopilot_url: endpoints.autopilot_url,
             auth: AuthSettings::default(),
-            bootstrap: base.bootstrap,
         }
     }
 }
 
 impl ConsoleConfig {
-    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-            plane_isolation: None,
-        }
-    }
-
-    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> BaseConfig {
-        self.base().to_owned_config()
-    }
-
-    pub(super) fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-            plane_isolation: None,
-        }
-    }
-
     /// Borrow the shared origin/TLS fields (proxy IPs/CIDRs are reject-only).
     pub fn origin_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
@@ -311,7 +249,7 @@ impl ConsoleConfig {
         }
         let _ = self.build_auth_config()?;
         self.origin_view().check_edge_origin(
-            self.bind,
+            self.base.bind,
             "non-loopback gamja-console requires an HTTPS public_origin",
         )?;
         self.telemetry().validate()?;
@@ -321,7 +259,7 @@ impl ConsoleConfig {
             self.max_upload_sessions,
             self.upload_ttl_seconds,
         )?;
-        self.base().validate(&BaseSpec::CONSOLE)?;
+        self.base.validate(&BaseSpec::CONSOLE)?;
         validate_autopilot_settings(self.autopilot_url.as_deref())
     }
 }

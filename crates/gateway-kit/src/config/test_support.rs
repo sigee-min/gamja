@@ -1,4 +1,4 @@
-//! Shared contract checks for gateways flattening only their base settings.
+//! Shared contract checks for gateways with flat configuration keys.
 
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -92,4 +92,92 @@ max_concurrent = 3
     }
     check("drain_timeout_seconds=1", false)?;
     Ok(round_trip)
+}
+
+/// Exercise the same flat keys through the service's TOML, JSON and env paths.
+pub fn assert_base_config<C: Default + Serialize + DeserializeOwned>(
+    spec: &super::BaseSpec,
+    bind: &str,
+    drain: u64,
+    parse: impl Fn(&str) -> TestResult<C>,
+    apply: impl Fn(&mut C, &dyn Fn(&str) -> Option<String>) -> model::Result<()>,
+) -> TestResult<()> {
+    let defaults = serde_json::to_value(C::default())?;
+    assert_eq!(defaults["bind"], bind);
+    assert_eq!(defaults["drain_timeout_seconds"], drain);
+    assert_eq!(defaults["metrics_bind"], "127.0.0.1:9090");
+    assert!(defaults.get("base").is_none());
+    assert_eq!(serde_json::to_value(parse("")?)?, defaults);
+    assert_eq!(
+        serde_json::to_value(serde_json::from_str::<C>("{}")?)?,
+        defaults
+    );
+    for invalid in [r#"{"bind":null}"#, r#"{"drain_timeout_seconds":null}"#] {
+        assert!(serde_json::from_str::<C>(invalid).is_err());
+    }
+    let mut cfg = parse("bind='127.0.0.1:11000'\ndrain_timeout_seconds=80")?;
+    let flat = serde_json::to_value(&cfg)?;
+    assert_eq!(flat["bind"], "127.0.0.1:11000");
+    assert_eq!(flat["drain_timeout_seconds"], 80);
+    assert_eq!(
+        serde_json::to_value(serde_json::from_value::<C>(flat.clone())?)?,
+        flat
+    );
+    apply(&mut cfg, &|key| match key {
+        k if k == spec.bind_env_key => Some("127.0.0.1:12000".into()),
+        model::env::DRAIN_TIMEOUT_SECS => Some("90".into()),
+        _ => None,
+    })?;
+    let env = serde_json::to_value(cfg)?;
+    assert_eq!(env["bind"], "127.0.0.1:12000");
+    assert_eq!(env["drain_timeout_seconds"], 90);
+    for (toml, json) in [
+        (
+            "bind='127.0.0.1:1'\nbind='127.0.0.1:2'",
+            r#"{"bind":"127.0.0.1:1","bind":"127.0.0.1:2"}"#,
+        ),
+        ("drain_timeout_second=5", r#"{"drain_timeout_second":5}"#),
+        (
+            "base.bind='127.0.0.1:1'",
+            r#"{"base":{"bind":"127.0.0.1:1"}}"#,
+        ),
+        ("bootstrap.extra=1", r#"{"bootstrap":{"extra":1}}"#),
+    ] {
+        assert!(parse(toml).is_err(), "{toml}");
+        assert!(serde_json::from_str::<C>(json).is_err(), "{json}");
+    }
+    if matches!(
+        spec.bind_env_key,
+        model::env::NFS_BIND | model::env::CONSOLE_BIND | model::env::ID_VAULT_BIND
+    ) {
+        assert!(parse("[plane_isolation]").is_err());
+        assert!(serde_json::from_str::<C>(r#"{"plane_isolation":null}"#).is_err());
+    }
+    if matches!(
+        spec.bind_env_key,
+        model::env::S3_BIND | model::env::REGISTRY_BIND
+    ) {
+        assert_eq!(defaults["max_active_requests"], 16);
+        assert_eq!(
+            defaults["request_timeout_seconds"],
+            if spec.bind_env_key == model::env::S3_BIND {
+                30
+            } else {
+                60
+            }
+        );
+        let custom =
+            parse("max_active_requests=8\nrequest_timeout_seconds=33\nstream_buffer_count=4")?;
+        let flat = serde_json::to_value(custom)?;
+        assert_eq!(flat["max_active_requests"], 8);
+        assert_eq!(flat["request_timeout_seconds"], 33);
+        assert_eq!(flat["stream_buffer_count"], 4);
+        assert!(
+            serde_json::from_str::<C>(r#"{"max_active_requests":1,"max_active_requests":2}"#)
+                .is_err()
+        );
+    } else {
+        assert!(parse("stream_buffer_count=4").is_err());
+    }
+    Ok(())
 }

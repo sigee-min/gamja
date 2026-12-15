@@ -113,7 +113,7 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
     };
 
     let stack = LiveKvStoreStack::start_with(|cfg| {
-        cfg.plane_isolation = Some(limits);
+        cfg.base.plane_isolation = Some(limits);
     })
     .await;
 
@@ -932,7 +932,7 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
         .block_on(Box::pin(async {
             let stack = LiveKvStoreStack::start_with(|cfg| {
                 cfg.max_blocking_workers = PUBLISHES + 1;
-                cfg.plane_isolation = Some(PlaneIsolationLimitsWire {
+                cfg.base.plane_isolation = Some(PlaneIsolationLimitsWire {
                     data: Some(PlaneBudgetLimitsWire {
                         max_concurrent: Some(PUBLISHES),
                         rate_limit_rps: Some(0),
@@ -1121,7 +1121,7 @@ async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
     // within the shared drain budget -> shutdown waits for actual completion and returns Ok.
     {
         let stack = LiveKvStoreStack::start_with(|cfg| {
-            cfg.drain_timeout_seconds = 5;
+            cfg.base.drain_timeout_seconds = 5;
         })
         .await;
         let plane = Arc::clone(stack.pod_a.plane());
@@ -1200,7 +1200,7 @@ async fn shutdown_waits_for_inflight_blocking_work_and_reports_drain_timeout() {
     // reports an explicit drain timeout error instead of silently succeeding.
     {
         let stack = LiveKvStoreStack::start_with(|cfg| {
-            cfg.drain_timeout_seconds = 5;
+            cfg.base.drain_timeout_seconds = 5;
         })
         .await;
         let plane = Arc::clone(stack.pod_a.plane());
