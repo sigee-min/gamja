@@ -325,23 +325,6 @@ pub(crate) async fn authorize_batch(
 
 /// Bind the exact write to the bucket account. The agent independently
 /// compares the catalog instance with the active owner before committing.
-pub(crate) async fn authorize_embedding(
-    authority: &Authority,
-    caller: &ConsoleHttpAuth,
-    req: &contracts::auto_rag::CreateAutoRagPolicyReq,
-) -> Result<contracts::auto_rag::SourceOwner> {
-    req.validate()?;
-    authorize_reference(
-        authority,
-        caller,
-        req.source_bucket.clone(),
-        req.dense_embed
-            .as_ref()
-            .and_then(|d| d.credentials.as_ref()),
-    )
-    .await
-}
-
 pub(crate) async fn authorize_reference(
     authority: &Authority,
     caller: &ConsoleHttpAuth,
@@ -361,7 +344,17 @@ pub(crate) async fn authorize_reference(
     let Some(reference) = reference else {
         return Ok(owner);
     };
-    reference.verify_owner(&owner.account_id)?;
+    authorize_provider_secret(authority, caller, &owner.account_id, reference).await?;
+    Ok(owner)
+}
+
+pub(crate) async fn authorize_provider_secret(
+    authority: &Authority,
+    caller: &ConsoleHttpAuth,
+    account: &str,
+    reference: &contracts::auto_rag::SecretRef,
+) -> Result<()> {
+    reference.verify_owner(account)?;
     let role = reference.role_arn.clone();
     let allowed = if let Some(principal) = caller.authz_principal.clone() {
         let authorizer = authority.authorizer().clone();
@@ -388,7 +381,7 @@ pub(crate) async fn authorize_reference(
     if !allowed {
         return Err(Error::Unauthorized);
     }
-    Ok(owner)
+    Ok(())
 }
 
 fn console_role(caller: &ConsoleHttpAuth) -> Option<&'static str> {

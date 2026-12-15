@@ -202,10 +202,7 @@ impl Publication<'_> {
             // The fingerprint covers the provider ID and dimensions. Keep
             // endpoint, credentials and all other policy fields byte-for-byte.
             current.provider_id.clone_from(&self.policy.provider_id);
-            if let (Some(active), Some(next)) = (&mut current.dense_embed, &self.policy.dense_embed)
-            {
-                active.dimensions = next.dimensions;
-            }
+            current.provider_dims = self.policy.provider_dims;
             if current != *self.policy {
                 return Err(PolicyRevisionSuperseded.into_error());
             }
@@ -340,8 +337,12 @@ impl Publication<'_> {
     }
 }
 
+fn policy_reservations_prefix() -> Vec<u8> {
+    [AUTO_RAG_PUBLICATION_PREFIX, b"policy/"].concat()
+}
+
 fn policy_reservations(id: &str) -> Vec<u8> {
-    [AUTO_RAG_PUBLICATION_PREFIX, b"policy/", id.as_bytes(), b"/"].concat()
+    [policy_reservations_prefix().as_slice(), id.as_bytes(), b"/"].concat()
 }
 
 pub(super) fn require_idle(tx: &mut TableWriteTx, id: &str) -> Result<()> {

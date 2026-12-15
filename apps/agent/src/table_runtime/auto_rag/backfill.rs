@@ -111,7 +111,17 @@ impl AutoRagRuntime {
                 pending.cursor_after_key.as_deref(),
                 page_sz,
             )?;
-            let worker = Arc::new(self.worker_for_policy(&policy, expected_epoch)?);
+            let worker = match self.worker_for_policy(&policy, expected_epoch) {
+                Ok(worker) => Arc::new(worker),
+                Err(Error::NotFound) if policy.provider_id.is_some() => {
+                    pending.failed = 1;
+                    job.pending_generation = Some(pending);
+                    job.updated_at_ms = now_ms();
+                    self.zero_egress_worker().put_bucket_job(&job)?;
+                    return Ok(work);
+                }
+                Err(err) => return Err(err),
+            };
             let (ok_count, fail_count) = self.index_backfill_page(
                 &policy,
                 &worker,

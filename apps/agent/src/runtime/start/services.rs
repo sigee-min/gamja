@@ -324,7 +324,6 @@ fn open_table_services(
             .replication
             .as_ref()
             .map_or(ReplicaGroupId([1; 16]), |r| r.group_id),
-        auto_rag_providers: Arc::new(super::providers::load_auto_rag_providers()?),
         enrolled: storage.bootstrap_handle.is_some(),
         ..TableRuntimeConfig::default()
     };

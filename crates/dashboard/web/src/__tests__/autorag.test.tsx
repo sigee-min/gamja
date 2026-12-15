@@ -55,7 +55,7 @@ const BM25_STATUS: AutoRagStatusReply = {
     chunk_tokens: 512,
     chunk_overlap: 64,
     sparse_bm25: true,
-    dense_embed: null,
+    provider_id: null,
     max_object_bytes: 16_777_216,
     enabled: true,
     created_at_ms: 1_700_000_000_000,
@@ -86,13 +86,7 @@ const HYBRID_DLQ_STATUS: AutoRagStatusReply = {
     chunk_tokens: 256,
     chunk_overlap: 32,
     sparse_bm25: true,
-    dense_embed: {
-      endpoint_url: 'https://api.example.com/v1/embeddings',
-      model: 'text-embedding-3-small',
-      credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
-      dimensions: 1536,
-      allow_local_loopback: false,
-    },
+    provider_id: 'offline',
     max_object_bytes: 16_777_216,
     enabled: true,
     created_at_ms: 1_700_000_000_500,
@@ -262,21 +256,21 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
   it('filters each supported mode independently of whether the policy is enabled', async () => {
     const user = userEvent.setup();
     const modes = [
-      { id: 'bm25', label: 'Zero-Egress BM25', sparse_bm25: true, dense_embed: null },
+      { id: 'bm25', label: 'Zero-Egress BM25', sparse_bm25: true, provider_id: null },
       {
         id: 'dense',
         label: 'Vector Only (Dense)',
         sparse_bm25: false,
-        dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+        provider_id: HYBRID_DLQ_STATUS.policy.provider_id,
       },
       {
         id: 'hybrid',
         label: 'Hybrid (BM25 + Vector)',
         sparse_bm25: true,
-        dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+        provider_id: HYBRID_DLQ_STATUS.policy.provider_id,
       },
     ];
-    const policies = modes.flatMap(({ id, sparse_bm25, dense_embed }) =>
+    const policies = modes.flatMap(({ id, sparse_bm25, provider_id }) =>
       [true, false].map((enabled) => {
         const policyId = `${id}-${enabled ? 'on' : 'off'}`;
         return {
@@ -285,7 +279,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
             ...BM25_STATUS.policy,
             policy_id: policyId,
             sparse_bm25,
-            dense_embed,
+            provider_id,
             enabled,
           },
           stats: { ...BM25_STATUS.stats, policy_id: policyId },
@@ -301,7 +295,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
           policy_id: 'other-bucket-dense',
           source_bucket: 'other-bucket',
           sparse_bm25: false,
-          dense_embed: HYBRID_DLQ_STATUS.policy.dense_embed,
+          provider_id: HYBRID_DLQ_STATUS.policy.provider_id,
           enabled: false,
         },
         stats: { ...BM25_STATUS.stats, policy_id: 'other-bucket-dense' },

@@ -37,8 +37,6 @@ pub const TRUSTED_PROXY_CIDRS: &str = "GAMJA_TRUSTED_PROXY_CIDRS";
 
 // Service bind & cross-service endpoints / credentials
 pub const AGENT_BIND: &str = "GAMJA_AGENT_BIND";
-/// Agent-local JSON file mapping bucket auto-index provider IDs to embedding endpoints.
-pub const AGENT_AUTO_RAG_PROVIDERS_FILE: &str = "GAMJA_AGENT_AUTO_RAG_PROVIDERS_FILE";
 pub const DEVICES: &str = "GAMJA_DEVICES";
 pub const METADATA_DIR: &str = "GAMJA_METADATA_DIR";
 pub const NFS_DATASET: &str = "GAMJA_NFS_DATASET";

@@ -46,16 +46,8 @@ function formatFieldLabel(field: AutoRagChangeField, locale: Locale): string {
       return t('autorag.overlap', undefined, locale);
     case 'enabled':
       return t('autorag.enabled', undefined, locale);
-    case 'embed_url':
-      return t('autorag.embed_url', undefined, locale);
-    case 'embed_model':
-      return t('autorag.embed_model', undefined, locale);
-    case 'embed_dims':
-      return t('autorag.embed_dims', undefined, locale);
-    case 'secret_arn':
-      return t('autorag.secret_arn', undefined, locale);
-    case 'allow_loopback':
-      return t('autorag.allow_loopback', undefined, locale);
+    case 'provider_id':
+      return t('autorag.provider_id', undefined, locale);
   }
 }
 
@@ -86,14 +78,7 @@ function formatFieldValue(
       return t('autorag.value_none', undefined, locale);
     case 'removed':
       return t('autorag.value_removed', undefined, locale);
-    case 'secret_arn':
-      return value.value;
-    case 'secret_unset':
-      return t('autorag.value_secret_unset', undefined, locale);
-    case 'secret_updated':
-      return t('autorag.value_secret_updated', undefined, locale);
-    case 'secret_cleared':
-      return t('autorag.value_secret_cleared', undefined, locale);
+
   }
 }
 
@@ -122,24 +107,10 @@ function PolicySettingsSummary({ policy, locale }: { policy: AutoRagPolicy; loca
       <dd className="tabular-nums text-ink">{chunkSummary}</dd>
       <dt className="text-muted">{t('autorag.enabled', undefined, locale)}</dt>
       <dd className="text-ink">{statusLabel}</dd>
-      {policy.dense_embed && (
+      {policy.provider_id && (
         <>
-          <dt className="text-muted">{t('autorag.embed_url', undefined, locale)}</dt>
-          <dd className="truncate font-code text-ink">{policy.dense_embed.endpoint_url}</dd>
-          <dt className="text-muted">{t('autorag.embed_model', undefined, locale)}</dt>
-          <dd className="truncate font-code text-ink">{policy.dense_embed.model}</dd>
-          <dt className="text-muted">{t('autorag.embed_dims', undefined, locale)}</dt>
-          <dd className="tabular-nums text-ink">{policy.dense_embed.dimensions}</dd>
-          <dt className="text-muted">{t('autorag.secret_arn', undefined, locale)}</dt>
-          <dd className="font-code text-ink">
-            {policy.dense_embed.credentials?.secret_arn ?? t('autorag.value_secret_unset', undefined, locale)}
-          </dd>
-          <dt className="text-muted">{t('autorag.allow_loopback', undefined, locale)}</dt>
-          <dd className="text-ink">
-            {policy.dense_embed.allow_local_loopback
-              ? t('autorag.value_yes', undefined, locale)
-              : t('autorag.value_no', undefined, locale)}
-          </dd>
+          <dt className="text-muted">{t('autorag.provider_id', undefined, locale)}</dt>
+          <dd className="truncate font-code text-ink">{policy.provider_id}</dd>
         </>
       )}
     </dl>

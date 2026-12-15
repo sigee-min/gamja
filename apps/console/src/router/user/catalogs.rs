@@ -155,6 +155,59 @@ impl UserRouterState {
         body_bytes: &[u8],
     ) -> ApiResult<serde_json::Value> {
         match (is_get, is_post, path) {
+            (false, true, p) if p.starts_with("/console/api/user/autorag/provider/") => {
+                use contracts::{
+                    embedding::{ProviderRequest::*, validate_provider_id},
+                    iam_actions::rag,
+                };
+                let request = parse_json(body_bytes)?;
+                let (op, action, id) = match &request {
+                    CreateEmbeddingProvider(spec) => {
+                        ("create", rag::CREATE, spec.provider_id.as_str())
+                    }
+                    GetEmbeddingProvider { provider_id } => ("get", rag::GET, provider_id.as_str()),
+                    ListEmbeddingProviders => ("list", rag::LIST, "*"),
+                    DeleteEmbeddingProvider { provider_id } => {
+                        ("delete", rag::DELETE, provider_id.as_str())
+                    }
+                };
+                if p.strip_prefix("/console/api/user/autorag/provider/") != Some(op) {
+                    return Err(Error::Unauthorized.into());
+                }
+                if action != rag::LIST {
+                    validate_provider_id(id)?;
+                }
+                let (account, _) =
+                    super::events_stream::resolve_caller_scope(&self.authority, auth).await?;
+                let arn = contracts::authz::Arn::rag_provider(&self.function_region, &account, id)
+                    .to_gamja_arn();
+                crate::shared::auth_gate::require_authorized(
+                    &self.authority,
+                    auth,
+                    action,
+                    &arn,
+                    "embedding provider access denied",
+                )
+                .await?;
+                if let CreateEmbeddingProvider(spec) = &request {
+                    spec.validate(&account)?;
+                    if let Some(reference) = spec.credentials() {
+                        crate::shared::auth_gate::authorize_provider_secret(
+                            &self.authority,
+                            auth,
+                            &account,
+                            reference,
+                        )
+                        .await?;
+                    }
+                }
+                Ok(to_val(
+                    self.user_ops
+                        .catalogs
+                        .autorag
+                        .providers(&account, request)?,
+                )?)
+            }
             (true, false, "/console/api/user/autorag") => {
                 let params = parse_query(query)?;
                 let bucket = query_param(&params, "bucket");

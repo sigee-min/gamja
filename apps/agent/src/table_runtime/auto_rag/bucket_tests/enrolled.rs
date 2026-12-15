@@ -190,6 +190,9 @@ fn run_lifecycle(cross_shard: bool) -> Result<()> {
         req.provider_id = Some(provider.into());
         AutoRagRpcReq::PutBucketAutoIndex(req)
     };
+    // The controller fixture only serves generation operations. Use a real
+    // platform table on a separate store for the provider registry.
+    let platform = SingleNodeFixture::create(&dir.path().join("providers.img"), 32 << 20)?;
     for phase in 0..=6 {
         let mut f = K4BucketFixture::open(dir.path())?;
         let tables = Arc::new(
@@ -197,7 +200,6 @@ fn run_lifecycle(cross_shard: bool) -> Result<()> {
                 f.router.clone(),
                 TableRuntimeConfig {
                     enrolled: true,
-                    auto_rag_providers: bucket_providers(),
                     ..Default::default()
                 },
                 f.slab.clone(),
@@ -207,11 +209,14 @@ fn run_lifecycle(cross_shard: bool) -> Result<()> {
             .with_schema_authority(Arc::new(client.clone())),
         );
         tables.attach_publication_client(client.clone())?;
-        let rpc = AgentAutoRagRpc::new(tables.clone());
+        let mut rpc = AgentAutoRagRpc::new(tables.clone());
+        rpc.providers = Arc::new(contracts::table::PlatformTableClient::from_unified(
+            Arc::new(platform.tr.engine().clone()),
+        ));
         let rt = rpc.authority_engine()?;
         let rag = rt.auto_rag();
         rag.attach_object_reader(reader.clone());
-        rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+        rag.seed_offline()?;
         rag.attach_branch_reader(Arc::downgrade(&branches));
         rag.set_generation_drain_ms(0);
         rag.set_reconcile_interval_ms(0);

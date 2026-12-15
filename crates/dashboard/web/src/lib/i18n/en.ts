@@ -1538,7 +1538,7 @@ export const en = {
   'autorag.mode_hybrid': 'Hybrid (BM25 + Vector)',
   'autorag.chunk_tokens': 'Chunk Tokens',
   'autorag.overlap': 'Overlap Tokens',
-  'autorag.embed_url': 'Embedding Endpoint URL',
+  'autorag.provider_id': 'Embedding Provider ID',
   'autorag.embed_model': 'Embedding Model',
   'autorag.embed_dims': 'Dimensions',
   'autorag.secret_arn': 'Secret ARN',

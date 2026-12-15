@@ -42,7 +42,7 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
         chunk_tokens: 64,
         chunk_overlap: 8,
         sparse_bm25: true,
-        dense_embed: None,
+        provider_id: None,
         max_object_bytes: 4 << 20,
         enabled: true,
     }

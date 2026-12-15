@@ -1540,7 +1540,7 @@ export const ko = {
   'autorag.mode_hybrid': '하이브리드 (BM25 + 벡터)',
   'autorag.chunk_tokens': '청크 토큰',
   'autorag.overlap': '중첩 토큰',
-  'autorag.embed_url': '임베딩 엔드포인트 URL',
+  'autorag.provider_id': '임베딩 공급자 ID',
   'autorag.embed_model': '임베딩 모델',
   'autorag.embed_dims': '벡터 차원',
   'autorag.secret_arn': '보안 암호 ARN',

@@ -167,7 +167,7 @@ impl AutoRagWorker {
         )?;
         let indexer = AutoRagIndexer::new(
             self.table_target.as_ref(),
-            self.embedder.as_ref(),
+            self.embedder.as_deref(),
             self.fastcdc,
         )
         .with_embed_batch_size(self.embed_batch_size);

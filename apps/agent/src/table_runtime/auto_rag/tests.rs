@@ -5,7 +5,7 @@ use crate::{
 };
 use contracts::{
     auto_rag::{
-        AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE, EmbedEndpointConfig,
+        AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     events::{CloudEvent, EventSeverity},
@@ -306,24 +306,49 @@ fn mk_policy(
     id: &str,
     prefix: &str,
     target_table: &str,
-    dense: Option<EmbedEndpointConfig>,
+    dense: Option<(
+        &AutoRagRuntime,
+        usize,
+        contracts::embedding::EmbeddingProviderKind,
+    )>,
 ) -> AutoRagPolicy {
-    CreateAutoRagPolicyReq {
+    let spec = dense.map(|(rt, dims, kind)| {
+        let spec = contracts::embedding::EmbeddingProviderSpec {
+            kind,
+            provider_id: id.into(),
+            dims,
+            max_input_tokens: 8192,
+            created_at_ms: 0,
+            row_etag: String::new(),
+        };
+        rt.install_provider(
+            if spec.credentials().is_some() {
+                "team-a"
+            } else {
+                "local"
+            },
+            spec,
+        )
+        .unwrap()
+    });
+    let mut policy = CreateAutoRagPolicyReq {
         policy_id: id.into(),
         source_bucket: "kb".into(),
         prefix_filter: prefix.into(),
         target_table: target_table.into(),
-        vector_index_name: dense.as_ref().map(|_| "rag_vec".into()),
+        vector_index_name: spec.as_ref().map(|_| "rag_vec".into()),
         sparse_index_name: Some("rag_bm25".into()),
         chunk_tokens: 64,
         chunk_overlap: 8,
         sparse_bm25: true,
-        dense_embed: dense,
+        provider_id: spec.as_ref().map(|s| s.provider_id.clone()),
         max_object_bytes: 1 << 20,
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
-    .expect("valid policy")
+    .expect("valid policy");
+    policy.provider_dims = spec.map(|s| s.dims);
+    policy
 }
 
 #[test]
@@ -520,13 +545,15 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
         "pol-dlq-dense",
         "docs/bad",
         "rag_dlq_dense",
-        Some(EmbedEndpointConfig {
-            endpoint_url: mock.url(),
-            model: "test-embed".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            4,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: mock.url(),
+                model: "test-embed".into(),
+                credentials: None,
+            },
+        )),
     );
     let dense_table_id = TableId(9114);
     rag.ensure_table(dense_table_id, &dense_policy)?;
@@ -757,47 +784,54 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
         "pol-dense-a",
         "docs/",
         "rag_multi_a",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_a.url(),
-            model: "embed-model-a".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-a".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            4,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_a.url(),
+                model: "embed-model-a".into(),
+                credentials: Some(contracts::auto_rag::SecretRef {
+                    secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-a".into(),
+                    role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                }),
+            },
+        )),
     );
     let pol_b = mk_policy(
         "pol-dense-b",
         "docs/",
         "rag_multi_b",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_b.url(),
-            model: "embed-model-b".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-b".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            dimensions: 3,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            3,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_b.url(),
+                model: "embed-model-b".into(),
+                credentials: Some(contracts::auto_rag::SecretRef {
+                    secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-b".into(),
+                    role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                }),
+            },
+        )),
     );
     let pol_zero = mk_policy("pol-zero-egress", "docs/", "rag_multi_zero", None);
     let pol_other = mk_policy(
         "pol-unmatched",
         "other/",
         "rag_multi_other",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_a.url(),
-            model: "embed-model-unmatched".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-other".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            4,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_a.url(),
+                model: "embed-model-unmatched".into(),
+                credentials: Some(contracts::auto_rag::SecretRef {
+                    secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-other"
+                        .into(),
+                    role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                }),
+            },
+        )),
     );
 
     rag.secrets
@@ -823,10 +857,21 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
     rag.ensure_table(tid_b, &pol_b)?;
     rag.ensure_table(tid_zero, &pol_zero)?;
     rag.ensure_table(tid_other, &pol_other)?;
-    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_b, UpsertPrecondition::Any)?;
+    for policy in [&pol_a, &pol_b, &pol_other] {
+        assert!(matches!(
+            rag.upsert_policy(policy, UpsertPrecondition::Any),
+            Err(Error::Unauthorized)
+        ));
+        let etag = rag
+            .provider("team-a", policy.provider_id.as_deref().unwrap())?
+            .row_etag;
+        rag.publish_policy(
+            policy,
+            UpsertPrecondition::Any,
+            Some(("alice".into(), None, Some(etag))),
+        )?;
+    }
     rag.upsert_policy(&pol_zero, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_other, UpsertPrecondition::Any)?;
 
     assert!(rag.enqueue_cloud_event(
         mk_event(
@@ -939,13 +984,15 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
         "pol-flaky-dense",
         "docs/",
         "rag_partial_dense",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_flaky.url(),
-            model: "embed-flaky".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_flaky.url(),
+                model: "embed-flaky".into(),
+                credentials: None,
+            },
+        )),
     );
     let pol_zero = mk_policy("pol-safe-zero", "docs/", "rag_partial_zero", None);
 
@@ -1040,37 +1087,43 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
         "pol-1-stay",
         "docs/",
         "rag_fetch_stay",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_stay.url(),
-            model: "embed-stay".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_stay.url(),
+                model: "embed-stay".into(),
+                credentials: None,
+            },
+        )),
     );
     let pol_to_zero = mk_policy(
         "pol-2-to-zero",
         "docs/",
         "rag_fetch_zero",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_zero.url(),
-            model: "embed-stale-zero".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_zero.url(),
+                model: "embed-stale-zero".into(),
+                credentials: None,
+            },
+        )),
     );
     let pol_to_del = mk_policy(
         "pol-3-to-del",
         "docs/",
         "rag_fetch_del",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_del.url(),
-            model: "embed-stale-del".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_del.url(),
+                model: "embed-stale-del".into(),
+                credentials: None,
+            },
+        )),
     );
 
     let tid_stay = TableId(9121);
@@ -1180,25 +1233,29 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
         "pol-a-first",
         "docs/",
         "rag_mid_a",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_a.url(),
-            model: "embed-first".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_a.url(),
+                model: "embed-first".into(),
+                credentials: None,
+            },
+        )),
     );
     let pol_b = mk_policy(
         "pol-b-to-zero",
         "docs/",
         "rag_mid_b",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_b.url(),
-            model: "embed-stale-b".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_b.url(),
+                model: "embed-stale-b".into(),
+                credentials: None,
+            },
+        )),
     );
 
     let tid_a = TableId(9131);
@@ -1308,25 +1365,29 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
         "pol-a-first",
         "docs/",
         "rag_del_a",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_a.url(),
-            model: "embed-first".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_a.url(),
+                model: "embed-first".into(),
+                credentials: None,
+            },
+        )),
     );
     let pol_c = mk_policy(
         "pol-c-to-del",
         "docs/",
         "rag_del_c",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv_c.url(),
-            model: "embed-stale-c".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv_c.url(),
+                model: "embed-stale-c".into(),
+                credentials: None,
+            },
+        )),
     );
 
     let tid_a = TableId(9135);
@@ -1421,13 +1482,15 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
         "pol-fenced",
         "docs/",
         "rag_fenced",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv.url(),
-            model: "embed-fenced".into(),
-            credentials: None,
-            dimensions: 2,
-            allow_local_loopback: true,
-        }),
+        Some((
+            rag,
+            2,
+            contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                endpoint_url: srv.url(),
+                model: "embed-fenced".into(),
+                credentials: None,
+            },
+        )),
     );
     let tid = TableId(9141);
     rag.ensure_table(tid, &pol)?;
@@ -1632,6 +1695,7 @@ fn policy_binding_rejects_stale_console_operations_on_the_authority() -> Result<
         })
     };
     let put = |principal: &str, expected| PolicyMutation::Upsert {
+        provider_etag: None,
         policy: Box::new(policy.clone()),
         principal: principal.into(),
         expected,
@@ -1809,11 +1873,10 @@ fn reserved_recovery_fences_borrowed_job_and_rebuilds_without_inheriting_progres
 }
 
 fn legacy_inline_frame(old: &AutoRagPolicy) -> Result<Vec<u8>> {
-    use contracts::auto_rag::codec::{AUTO_RAG_POLICY_MAGIC, encode_policy};
-    use model::binary::{seal_blake3_frame, verify_blake3_frame};
-    let frame = encode_policy(old)?;
-    let mut body = verify_blake3_frame(&frame, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-    let pos = body.windows(12).position(|w| w == b"legacy-model").unwrap() + 12;
+    use contracts::auto_rag::codec::{AUTO_RAG_POLICY_MAGIC, inline_fixture};
+    use model::binary::seal_blake3_frame;
+    let mut body = inline_fixture(old, 2)?;
+    let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
     body.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
     Ok(seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body))
 }
@@ -1826,24 +1889,16 @@ fn recovered_reserved_secret_can_only_be_retained_on_disable() -> Result<()> {
     };
     let fx = TestFixture::open(4)?;
     let id = bucket_auto_index_policy_id("kb")?;
-    let mut provider = EmbedEndpointConfig {
-        endpoint_url: "https://embed.example.com/v1".into(),
-        model: "legacy-model".into(),
-        credentials: None,
-        dimensions: 4,
-        allow_local_loopback: false,
-    };
-    let mut old = mk_policy("legacy", "", "old_index", Some(provider.clone()));
+    let mut old = mk_policy("legacy", "", "old_index", None);
     old.policy_id = id.clone();
     let raw = legacy_inline_frame(&old)?;
     let key = [AUTO_RAG_POLICY_PREFIX, id.as_bytes()].concat();
-    provider.credentials = Some(contracts::auto_rag::SecretRef {
+    let credentials = Some(contracts::auto_rag::SecretRef {
         secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
         role_arn: "arn:gamja:iam::team-a:role/embed".into(),
     });
     let rpc = AgentAutoRagRpc::new(fx.table_router_with_config(
         crate::table_runtime::TableRuntimeConfig {
-            auto_rag_providers: Arc::new([("trusted".into(), provider.clone())].into()),
             ..Default::default()
         },
     ));
@@ -1866,19 +1921,23 @@ fn recovered_reserved_secret_can_only_be_retained_on_disable() -> Result<()> {
     call(PolicyMutation::Rebind(Box::new(RecoveryWrite {
         review: rows.pop().unwrap(),
         source: rt.live_owner("kb")?,
-        credentials: provider.credentials.clone(),
+        credentials: credentials.clone(),
         binding: None,
         target_table: "fresh_index".into(),
     })))?;
     let worker = rt.zero_egress_worker();
     let bound = worker.get_policy(&id)?.unwrap();
     assert!(bound.enabled);
-    assert_eq!(bound.dense_embed, Some(provider));
+    assert_eq!(
+        rt.provider("team-a", bound.provider_id.as_deref().unwrap())?
+            .credentials(),
+        credentials.as_ref()
+    );
     let mut toggle: contracts::auto_rag::PutBucketAutoIndexReq =
         serde_json::from_str(r#"{"bucket":"kb","enabled":false}"#).unwrap();
     assert!(!rt.put_bucket_auto_index(&toggle)?.enabled);
     let disabled = worker.get_policy(&id)?.unwrap();
-    assert_eq!(disabled.credentials(), bound.credentials());
+    assert_eq!(disabled.provider_id, bound.provider_id);
     toggle.enabled = true;
     assert!(matches!(
         rt.put_bucket_auto_index(&toggle),
@@ -1911,19 +1970,29 @@ fn legacy_replacement_uses_only_resolved_credential_after_activation() -> Result
         .unwrap();
     rt.attach_tokio_handle(runtime.handle().clone());
     let srv = MockEmbedServer::start(vec![0.5; 4], false);
-    let old = mk_policy(
-        "legacy",
-        "docs/",
-        "old_index",
-        Some(EmbedEndpointConfig {
-            endpoint_url: srv.url(),
-            model: "legacy-model".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
-    );
+    let old = mk_policy("legacy", "docs/", "old_index", None);
     let raw = legacy_inline_frame(&old)?;
+    let mut body = model::binary::verify_blake3_frame(
+        &raw,
+        contracts::auto_rag::codec::AUTO_RAG_POLICY_MAGIC,
+        2,
+    )?
+    .to_vec();
+    let url = srv.url();
+    let old_url = b"https://example.com/embed";
+    let pos = body
+        .windows(old_url.len())
+        .position(|w| w == old_url)
+        .unwrap();
+    body.splice(
+        pos - 2..pos + old_url.len(),
+        (url.len() as u16)
+            .to_be_bytes()
+            .into_iter()
+            .chain(url.bytes()),
+    );
+    let raw =
+        model::binary::seal_blake3_frame(contracts::auto_rag::codec::AUTO_RAG_POLICY_MAGIC, &body);
     let key = [AUTO_RAG_POLICY_PREFIX, b"legacy"].concat();
     engine
         .engine()
@@ -2005,5 +2074,152 @@ fn legacy_replacement_uses_only_resolved_credential_after_activation() -> Result
         Some("Bearer replacement")
     );
     assert_eq!(rt.stats("legacy")?.indexed_objects, 1);
+    Ok(())
+}
+
+#[test]
+fn registry_is_account_scoped_and_blocks_delete_until_detached() -> Result<()> {
+    use contracts::embedding::{EmbeddingProviderSpec as Spec, ProviderRequest::*};
+    let fx = TestFixture::open(4)?;
+    let rpc = AgentAutoRagRpc::new(fx.table_router());
+    let call = |account: &str, request| -> Result<_> {
+        let AutoRagRpcResp::Providers(rows) = rpc.handle(AutoRagRpcReq::Provider {
+            account: account.into(),
+            request,
+        })?
+        else {
+            panic!("unexpected provider reply")
+        };
+        Ok(rows)
+    };
+    let get = || GetEmbeddingProvider {
+        provider_id: "local".into(),
+    };
+    let delete = || DeleteEmbeddingProvider {
+        provider_id: "local".into(),
+    };
+    assert!(
+        call(
+            "team-a",
+            CreateEmbeddingProvider(Spec::deterministic("local", 0, 0))
+        )
+        .is_err()
+    );
+    let rows = call(
+        "team-a",
+        CreateEmbeddingProvider(Spec::deterministic("local", 384, 17)),
+    )?;
+    assert!(!rows[0].row_etag.is_empty());
+    assert_eq!(call("team-a", get())?, rows);
+    assert!(matches!(call("team-b", get()), Err(Error::NotFound)));
+    let other = call(
+        "team-b",
+        CreateEmbeddingProvider(Spec::deterministic("local", 1024, 8)),
+    )?;
+    assert_eq!(call("team-b", ListEmbeddingProviders)?, other);
+    assert!(call("team-a", CreateEmbeddingProvider(other[0].clone())).is_err());
+    let authority = rpc.authority_engine()?;
+    let rt = authority.auto_rag();
+    rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
+    let mut policy = mk_policy("attached", "docs/", "provider_docs", None);
+    policy.provider_id = Some("local".into());
+    policy.enabled = false;
+    policy.source_owner = Some(rt.live_owner("kb")?);
+    let publish = |etag| {
+        rpc.handle(AutoRagRpcReq::Mutate {
+            policy_id: policy.policy_id.clone(),
+            change: contracts::auto_rag::rpc::PolicyMutation::Upsert {
+                policy: Box::new(policy.clone()),
+                provider_etag: Some(etag),
+                expected: None,
+                principal: "alice".into(),
+            },
+        })
+    };
+    assert!(publish(other[0].row_etag.clone()).is_err());
+    publish(rows[0].row_etag.clone())?;
+    assert!(matches!(call("team-a", delete()), Err(Error::Conflict(_))));
+    call("team-b", delete())?;
+    rt.delete_policy("attached")?;
+    let worker = rt.zero_egress_worker();
+    policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id("kb")?;
+    policy.binding = Some(contracts::auto_rag::PolicyBinding::new(
+        contracts::auto_rag::PolicyOwner::Operator,
+    )?);
+    policy.provider_dims = Some(384);
+    worker.stage_index(
+        "kb",
+        &[7; 32],
+        &contracts::auto_rag::bucket::IndexImage {
+            owner: [8; 32],
+            observed: None,
+            next: Some(policy),
+            prior_job: None,
+            job: None,
+            ddl: None,
+        },
+    )?;
+    assert!(matches!(call("team-a", delete()), Err(Error::Conflict(_))));
+    worker.release_index("kb", &[7; 32], None)?;
+    call("team-a", delete())?;
+    for account in ["team-a", "team-b"] {
+        assert!(call(account, ListEmbeddingProviders)?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_inline_migration_is_idempotent_and_preserves_secret_scope() -> Result<()> {
+    use contracts::auto_rag::{
+        AUTO_RAG_POLICY_PREFIX,
+        codec::{AUTO_RAG_POLICY_MAGIC, decode_policy, inline_fixture},
+    };
+    let fx = TestFixture::open(4)?;
+    let router = fx.table_router();
+    let authority = router.metadata_authority_engine()?;
+    let rt = authority.auto_rag();
+    rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
+    let mut old = mk_policy("existing", "docs/", "existing_docs", None);
+    old.source_owner = Some(rt.live_owner("kb")?);
+    let mut body = inline_fixture(&old, 4)?;
+    let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
+    let secret = "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed";
+    let role = "arn:gamja:iam::team-a:role/embed";
+    let mut field = vec![1];
+    for s in [secret, role] {
+        field.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        field.extend_from_slice(s.as_bytes());
+    }
+    body.splice(pos..=pos, field);
+    let raw = model::binary::seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
+    assert!(decode_policy(&raw).is_err());
+    let key = [AUTO_RAG_POLICY_PREFIX, b"existing"].concat();
+    let store = authority.engine().store();
+    store.transaction(|tx| tx.put(&key, &raw))?;
+    let rpc = AgentAutoRagRpc::new(router);
+    rpc.authority_engine()?;
+    let migrated = store.snapshot()?.get(&key)?.unwrap();
+    let policy = decode_policy(&migrated)?;
+    assert_eq!(policy.provider_id.as_deref(), Some("policy-existing"));
+    assert_eq!(policy.provider_dims, Some(4));
+    assert!(
+        !migrated
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes())
+    );
+    let spec = rt.provider("team-a", "policy-existing")?;
+    assert_eq!(spec.credentials().unwrap().role_arn, role);
+    assert!(rt.providers_for("team-b")?.is_empty());
+    let convert = || {
+        rt.zero_egress_worker()
+            .migrate_providers(|account, spec| rt.install_provider(account, spec).map(drop))
+    };
+    convert()?;
+    assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], &migrated[..]);
+    // Simulate interruption after conditional provider creation, before policy CAS.
+    store.transaction(|tx| tx.put(&key, &raw))?;
+    convert()?;
+    assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], &migrated[..]);
+    assert_eq!(rt.providers_for("team-a")?, [spec]);
     Ok(())
 }

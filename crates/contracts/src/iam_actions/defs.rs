@@ -336,3 +336,10 @@ pub mod stack {
     pub const APPLY_STACK: &str = "stack:ApplyStack";
     pub const DESTROY_STACK: &str = "stack:DestroyStack";
 }
+
+pub mod rag {
+    pub const CREATE: &str = "rag:CreateEmbeddingProvider";
+    pub const GET: &str = "rag:GetEmbeddingProvider";
+    pub const LIST: &str = "rag:ListEmbeddingProviders";
+    pub const DELETE: &str = "rag:DeleteEmbeddingProvider";
+}

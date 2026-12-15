@@ -1,54 +1,18 @@
 use crate::{
     auto_rag::{
-        AutoRagWorker, ChunkEmbedder, ContentFormat, approx_token_count, chunk_bytes, chunk_text,
+        AutoRagWorker, ContentFormat, DeterministicV1, approx_token_count, chunk_bytes, chunk_text,
         ensure_rag_table, split_fastcdc_source_chunks, stream_chunk_reader,
     },
     test_support::{hybrid_req, temp_engine},
 };
 use contracts::{
-    auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
-        EmbedEndpointConfig,
-    },
+    auto_rag::{AUTO_RAG_DLQ_PREFIX, AutoRagPolicy, CreateAutoRagPolicyReq, DLQ_PAGE_SIZE},
     events::{CloudEvent, EventSeverity},
     table::{KeyScalar, TableId, VectorSearchPort},
 };
 use model::{Error, Result, cdc::FastCdcParams};
 use serde_json::json;
-use std::{
-    io::Cursor,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
-};
-
-struct MockEmbedder(usize, AtomicBool, AtomicUsize);
-impl MockEmbedder {
-    fn new(dim: usize, fail: bool) -> Self {
-        Self(dim, AtomicBool::new(fail), AtomicUsize::new(0))
-    }
-}
-impl ChunkEmbedder for MockEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if self.1.load(Ordering::Relaxed) {
-            return Err(Error::backend_message("503"));
-        }
-        self.2.fetch_add(texts.len(), Ordering::Relaxed);
-        Ok(texts
-            .iter()
-            .map(|t| {
-                let b = *blake3::hash(t.as_bytes()).as_bytes();
-                let mut v: Vec<f32> = (0..self.0)
-                    .map(|i| f32::from(b[i % 32]) / 255.0 + 0.01)
-                    .collect();
-                let inv = 1.0 / v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
-                v.iter_mut().for_each(|x| *x *= inv);
-                v
-            })
-            .collect())
-    }
-}
+use std::{io::Cursor, sync::Arc};
 
 fn mk_pol(
     id: &str,
@@ -57,7 +21,7 @@ fn mk_pol(
     tbl: &str,
     tok: usize,
     ov: usize,
-    dense: Option<EmbedEndpointConfig>,
+    dense: Option<usize>,
 ) -> AutoRagPolicy {
     let mut policy = CreateAutoRagPolicyReq {
         policy_id: id.into(),
@@ -69,12 +33,13 @@ fn mk_pol(
         chunk_tokens: tok,
         chunk_overlap: ov,
         sparse_bm25: true,
-        dense_embed: dense,
+        provider_id: dense.map(|_| "offline".into()),
         max_object_bytes: 8 << 20,
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
     .unwrap();
+    policy.provider_dims = dense;
     policy.source_owner = Some(contracts::auto_rag::SourceOwner {
         account_id: "team-a".into(),
         dataset: 1,
@@ -130,9 +95,10 @@ fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
     let schema = spec.into_schema(hybrid.table_id);
 
     for (dense, request) in [false, true].into_iter().zip(policies) {
-        let policy = request.into_policy(now)?;
+        let mut policy = request.into_policy(now)?;
+        policy.provider_dims = dense.then_some(4);
         assert_eq!(policy.target_table, schema.name);
-        assert_eq!(policy.dense_embed.is_some(), dense);
+        assert_eq!(policy.provider_id.is_some(), dense);
         validate_rag_target(&schema, &policy)?;
         let mut query = hybrid.clone();
         if !dense {
@@ -142,7 +108,7 @@ fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
         query.validate()?;
 
         let mut cluster = K4TableCluster::new(&policy.policy_id)?;
-        let embedder = MockEmbedder::new(4, false);
+        let embedder = DeterministicV1::new(4);
         let bucket = &policy.source_bucket;
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
             engine.create_table(&schema)?;
@@ -150,8 +116,11 @@ fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
                 .map(|i| format!("recovery-{i}.txt"))
                 .find(|key| cluster.shard_for_pk(&object_partition_key(bucket, key)) == shard)
                 .unwrap();
-            let indexer =
-                AutoRagIndexer::new(engine, &embedder, FastCdcParams::new(2048, 4096, 8192));
+            let indexer = AutoRagIndexer::new(
+                engine,
+                Some(&embedder),
+                FastCdcParams::new(2048, 4096, 8192),
+            );
             let outcome = indexer.index_object(IndexObjectRequest {
                 policy: &policy,
                 bucket,
@@ -270,19 +239,10 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
         "rag_hybrid",
         512,
         32,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "http://127.0.0.1:11434/api/embeddings".into(),
-            model: "nomic".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-main".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
+        Some(4),
     );
     ensure_rag_table(&engine, TableId(801), &dpol)?;
-    let emb = Arc::new(MockEmbedder::new(4, false));
+    let emb = Arc::new(DeterministicV1::new(4));
     let cdc = FastCdcParams::new(2048, 4096, 8192);
     let worker = AutoRagWorker::new(engine.clone(), emb.clone()).with_fastcdc_params(cdc);
     worker.upsert_policy(&dpol)?;
@@ -304,7 +264,7 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
         )?[0]
             .succeeded
     );
-    let init = emb.2.load(Ordering::Relaxed);
+    let init = emb.calls.lock().iter().map(Vec::len).sum::<usize>();
     assert!(init >= 4);
     let same = worker.process_cloud_event(
         &s3_ev(
@@ -318,7 +278,7 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
         Some(v1.as_bytes()),
     )?;
     assert!(
-        emb.2.load(Ordering::Relaxed) == init
+        emb.calls.lock().iter().map(Vec::len).sum::<usize>() == init
             && same[0].indexed_chunks == 0
             && same[0].skipped_unchanged_chunks > 0
     );
@@ -335,13 +295,10 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
         ),
         Some(paras.concat().as_bytes()),
     )?;
-    let delta = emb.2.load(Ordering::Relaxed) - init;
+    let delta = emb.calls.lock().iter().map(Vec::len).sum::<usize>() - init;
     assert!(v2[0].succeeded && delta > 0 && delta < init && v2[0].skipped_unchanged_chunks > 0);
     let st = worker.status("hybrid-diff")?;
-    let visible = st.policy.credentials().unwrap();
-    assert!(visible.role_arn.is_empty());
-    assert!(visible.secret_arn.ends_with(":embed-main"));
-
+    assert_eq!(st.policy.provider_id.as_deref(), Some("offline"));
     // 3. Zero-egress BM25 put, Korean/English search, and atomic delete.
     let bpol = mk_pol("bm25-pol", "kb", "docs/", "rag_bm25_tbl", 64, 12, None);
     let sch = ensure_rag_table(&engine, TableId(802), &bpol)?;
@@ -402,26 +359,9 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
 #[test]
 fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
     let (_dir, store, engine) = temp_engine("rag-dlq.img")?;
-    let pol = mk_pol(
-        "dlq-p",
-        "corpus",
-        "notes/",
-        "rag_dlq",
-        64,
-        8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
-            model: "bge-m3".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-dlq".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: false,
-        }),
-    );
+    let pol = mk_pol("dlq-p", "corpus", "notes/", "rag_dlq", 64, 8, Some(4));
     let sch = ensure_rag_table(&engine, TableId(803), &pol)?;
-    let failing = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, true)));
+    let failing = AutoRagWorker::zero_egress(engine.clone());
     failing.upsert_policy(&pol)?;
     let res = failing.process_cloud_event(
         &s3_ev(
@@ -465,7 +405,7 @@ fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
         (1, 1, 1, true)
     );
 
-    let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
+    let healthy = AutoRagWorker::new(engine.clone(), Arc::new(DeterministicV1::new(4)));
     let rep = healthy.replay_dlq(Some("dlq-p"), 32)?;
     assert_eq!((rep.attempted, rep.recovered, rep.still_failing), (1, 1, 0));
     let rs = healthy.stats("dlq-p")?;
@@ -561,24 +501,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("rag-wal-recover.img");
     let pid = "wal-rag-pol";
-    let pol = mk_pol(
-        pid,
-        "corpus",
-        "docs/",
-        "rag_wal_tbl",
-        64,
-        8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
-            model: "bge-m3".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-wal".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: false,
-        }),
-    );
+    let pol = mk_pol(pid, "corpus", "docs/", "rag_wal_tbl", 64, 8, Some(4));
     let gen_before_worker_ops;
     let gen_after_replay;
     {
@@ -588,7 +511,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
         store.flush_delta_overlay()?;
         gen_before_worker_ops = store.generation()?;
 
-        let failing = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, true)));
+        let failing = AutoRagWorker::zero_egress(engine);
         failing.upsert_policy(&pol)?;
         assert_eq!(store.generation()?, gen_before_worker_ops);
         assert!(store.overlay_pending_ops() > 0);
@@ -624,7 +547,7 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
         let store = crate::test_support::open_store(&img);
         assert_eq!(store.generation()?, gen_before_worker_ops);
         let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
-        let healthy = AutoRagWorker::new(engine, Arc::new(MockEmbedder::new(4, false)));
+        let healthy = AutoRagWorker::new(engine, Arc::new(DeterministicV1::new(4)));
         let dlq = healthy.list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?.entries;
         assert_eq!(dlq.len(), 1);
         assert_eq!(dlq[0].retry_count, 1);
@@ -689,21 +612,12 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
         "rag_bridge_tbl",
         32,
         4,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
-            model: "bge-m3".into(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-bridge".into(),
-            }),
-            dimensions: 4,
-            allow_local_loopback: false,
-        }),
+        Some(4),
     );
     ensure_rag_table(&engine, TableId(820), &pol)?;
 
     // 1. Policy upsert invokes DurabilityBridge with \x82rag_policy/ + \x82rag_stats/.
-    let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
+    let healthy = AutoRagWorker::new(engine.clone(), Arc::new(DeterministicV1::new(4)));
     bridge.reset();
     healthy.upsert_policy(&pol)?;
     assert_eq!(bridge.counts(), (1, 1, 1));
@@ -719,7 +633,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     );
 
     // 2. Large (>48 KiB) DLQ failure exercises extent-backed metadata commit through DurabilityBridge.
-    let failing = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, true)));
+    let failing = AutoRagWorker::zero_egress(engine.clone());
     let large_payload = vec![b'a'; 56 * 1024];
     bridge.reset();
     let dlq_res = failing.process_cloud_event(
@@ -836,36 +750,8 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
 #[test]
 fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
     let (_d, _s, engine) = temp_engine("rag-policy-scoped.img")?;
-    let pol_a = mk_pol(
-        "pol-a",
-        "kb",
-        "docs/",
-        "rag_scoped_a",
-        64,
-        8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "http://127.0.0.1:18081/v1/embeddings".into(),
-            model: "model-a".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
-    );
-    let pol_b = mk_pol(
-        "pol-b",
-        "kb",
-        "docs/",
-        "rag_scoped_b",
-        64,
-        8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "http://127.0.0.1:18082/v1/embeddings".into(),
-            model: "model-b".into(),
-            credentials: None,
-            dimensions: 3,
-            allow_local_loopback: true,
-        }),
-    );
+    let pol_a = mk_pol("pol-a", "kb", "docs/", "rag_scoped_a", 64, 8, Some(4));
+    let pol_b = mk_pol("pol-b", "kb", "docs/", "rag_scoped_b", 64, 8, Some(3));
     let pol_zero = mk_pol("pol-zero", "kb", "docs/", "rag_scoped_zero", 64, 8, None);
     let pol_other = mk_pol("pol-other", "kb", "other/", "rag_scoped_other", 64, 8, None);
 
@@ -874,8 +760,8 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
     ensure_rag_table(&engine, TableId(863), &pol_zero)?;
     ensure_rag_table(&engine, TableId(864), &pol_other)?;
 
-    let emb_a = Arc::new(MockEmbedder::new(4, false));
-    let emb_b = Arc::new(MockEmbedder::new(3, false));
+    let emb_a = Arc::new(DeterministicV1::new(4));
+    let emb_b = Arc::new(DeterministicV1::new(3));
     let worker_a = AutoRagWorker::new(engine.clone(), emb_a.clone());
     let worker_b = AutoRagWorker::new(engine.clone(), emb_b.clone());
     let worker_zero = AutoRagWorker::zero_egress(engine.clone());
@@ -903,7 +789,7 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
             .process_event_for_policy(&pol_other, &evt)?
             .is_none()
     );
-    assert_eq!(emb_a.2.load(Ordering::Relaxed), 0);
+    assert_eq!(emb_a.calls.lock().len(), 0);
 
     // Processing pol_a with worker_a touches ONLY pol_a (never pol_b or pol_zero).
     let out_a = worker_a
@@ -911,8 +797,8 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
         .expect("matching pol_a outcome");
     assert!(out_a.succeeded && out_a.indexed_chunks >= 1);
     assert_eq!(out_a.policy_id, "pol-a");
-    assert!(emb_a.2.load(Ordering::Relaxed) >= 1);
-    assert_eq!(emb_b.2.load(Ordering::Relaxed), 0);
+    assert!(!emb_a.calls.lock().is_empty());
+    assert_eq!(emb_b.calls.lock().len(), 0);
     assert_eq!(worker_zero.stats("pol-a")?.indexed_objects, 1);
     assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 0);
     assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
@@ -923,35 +809,21 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
         .expect("matching pol_b outcome");
     assert!(out_b.succeeded && out_b.indexed_chunks >= 1);
     assert_eq!(out_b.policy_id, "pol-b");
-    assert!(emb_b.2.load(Ordering::Relaxed) >= 1);
+    assert!(!emb_b.calls.lock().is_empty());
     assert_eq!(worker_zero.stats("pol-b")?.indexed_objects, 1);
     assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 0);
 
     // Processing pol_zero with zero-egress worker succeeds without calling any dense embedder.
-    let emb_a_before = emb_a.2.load(Ordering::Relaxed);
-    let emb_b_before = emb_b.2.load(Ordering::Relaxed);
+    let emb_a_before = emb_a.calls.lock().len();
+    let emb_b_before = emb_b.calls.lock().len();
     let out_zero = worker_zero
         .process_event_for_policy(&pol_zero, &evt)?
         .expect("matching pol_zero outcome");
     assert!(out_zero.succeeded && out_zero.indexed_chunks >= 1);
-    assert_eq!(emb_a.2.load(Ordering::Relaxed), emb_a_before);
-    assert_eq!(emb_b.2.load(Ordering::Relaxed), emb_b_before);
+    assert_eq!(emb_a.calls.lock().len(), emb_a_before);
+    assert_eq!(emb_b.calls.lock().len(), emb_b_before);
     assert_eq!(worker_zero.stats("pol-zero")?.indexed_objects, 1);
     Ok(())
-}
-
-struct FixedErrorEmbedder {
-    superseded: bool,
-}
-
-impl ChunkEmbedder for FixedErrorEmbedder {
-    fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if self.superseded {
-            Err(crate::auto_rag::PolicyRevisionSuperseded.into_error())
-        } else {
-            Err(Error::conflict("ordinary storage conflict"))
-        }
-    }
 }
 
 #[test]
@@ -964,20 +836,11 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
         "rag_conflict_tbl",
         64,
         8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "http://127.0.0.1:18089/v1/embeddings".into(),
-            model: "model-conflict".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: true,
-        }),
+        Some(4),
     );
     ensure_rag_table(&engine, TableId(869), &pol)?;
 
-    let conflict_worker = AutoRagWorker::new(
-        engine.clone(),
-        Arc::new(FixedErrorEmbedder { superseded: false }),
-    );
+    let conflict_worker = AutoRagWorker::zero_egress(engine);
     conflict_worker.upsert_policy(&pol)?;
 
     let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
@@ -993,9 +856,11 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     )?;
 
     // 1. Ordinary Error::Conflict records DLQ entry and increments failed_events / dlq_count.
-    let outcome = conflict_worker
-        .process_event_for_policy(&pol, &evt)?
-        .expect("matching policy outcome");
+    let outcome = conflict_worker.record_policy_failure(
+        &pol,
+        &evt,
+        &Error::conflict("ordinary storage conflict"),
+    )?;
     assert!(!outcome.succeeded);
     assert!(outcome.dlq_entry_id.is_some());
     assert!(
@@ -1013,7 +878,7 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     assert_eq!(dlq.len(), 1);
     assert_eq!(dlq[0].retry_count, 0);
 
-    // 2. Replaying DLQ under ordinary Error::Conflict updates retry_count and keeps entry in DLQ.
+    // 2. Replaying DLQ without a provider updates retry_count and keeps entry in DLQ.
     let rep = conflict_worker.replay_dlq(Some("pol-conflict"), 10)?;
     assert_eq!(rep.attempted, 1);
     assert_eq!(rep.recovered, 0);
@@ -1025,19 +890,13 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
     assert_eq!(dlq_after[0].retry_count, 1);
 
     // 3. PolicyRevisionSuperseded propagates without adding DLQ entries or mutating retry_count.
-    let superseded_worker =
-        AutoRagWorker::new(engine, Arc::new(FixedErrorEmbedder { superseded: true }));
-    let sup_res = superseded_worker.process_event_for_policy(&pol, &evt);
-    assert!(matches!(
-        sup_res,
-        Err(ref err) if crate::auto_rag::PolicyRevisionSuperseded::is_err(err)
-    ));
-    let sup_rep = superseded_worker.replay_dlq(Some("pol-conflict"), 10);
-    assert!(matches!(
-        sup_rep,
-        Err(ref err) if crate::auto_rag::PolicyRevisionSuperseded::is_err(err)
-    ));
-    let dlq_final = superseded_worker
+    let mut stale = pol.clone();
+    stale.updated_at_ms += 1;
+    let error = conflict_worker
+        .record_policy_failure(&stale, &evt, &Error::NotFound)
+        .unwrap_err();
+    assert!(crate::auto_rag::PolicyRevisionSuperseded::is_err(&error));
+    let dlq_final = conflict_worker
         .list_dlq(Some("pol-conflict"), DLQ_PAGE_SIZE, None)?
         .entries;
     assert_eq!(dlq_final.len(), 1);
@@ -1055,25 +914,11 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("rag-dlq-reopen-replay.img");
     let pid = "pol-dlq-replay-e2e";
-    let pol = mk_pol(
-        pid,
-        "kb",
-        "guides/",
-        "rag_dlq_replay_tbl",
-        64,
-        8,
-        Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.example.com/v1/embeddings".into(),
-            model: "bge-m3".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: false,
-        }),
-    );
+    let pol = mk_pol(pid, "kb", "guides/", "rag_dlq_replay_tbl", 64, 8, Some(4));
     let table_id = TableId(871);
     let assert_replayed_vectors =
         |engine: &crate::engine::TableEngine, indexed_chunks: u64| -> Result<()> {
-            // Hash-based mock embeddings can rank many chunks from one document first.
+            // Deterministic vectors can rank many chunks from one document first.
             let top_k = usize::try_from(indexed_chunks).expect("fixture chunk count fits in usize");
             let mut vec_q = hybrid_req(table_id, top_k);
             vec_q.dense_index = Some("rag_vec".into());
@@ -1097,7 +942,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
         let store = crate::test_support::open_store(&img);
         let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
         ensure_rag_table(&engine, table_id, &pol)?;
-        let failing = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, true)));
+        let failing = AutoRagWorker::zero_egress(engine.clone());
         failing.upsert_policy(&pol)?;
 
         // Oversized payload and oversized source_chunks must fail closed before DLQ admission.
@@ -1206,7 +1051,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
     {
         let store = crate::test_support::open_store(&img);
         let engine = crate::engine::TableEngine::new_for_test(Arc::clone(&store));
-        let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
+        let healthy = AutoRagWorker::new(engine.clone(), Arc::new(DeterministicV1::new(4)));
 
         let dlq_before = healthy.list_dlq(Some(pid), DLQ_PAGE_SIZE, None)?.entries;
         assert_eq!(dlq_before.len(), 2);

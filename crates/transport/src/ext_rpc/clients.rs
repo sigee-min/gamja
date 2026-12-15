@@ -489,6 +489,9 @@ fn autorag_route(req: &AutoRagRpcReq) -> (&'static str, Vec<u8>) {
         AutoRagRpcReq::GetStatus { policy_id } | AutoRagRpcReq::ListPolicyDlq { policy_id, .. } => {
             (PATH_AUTORAG_READ, autorag_policy_key(policy_id))
         }
+        AutoRagRpcReq::Provider { account, .. } => {
+            (PATH_AUTORAG_ADMIN, autorag_policy_key(account))
+        }
         AutoRagRpcReq::UpsertPolicy(p) => (PATH_AUTORAG_ADMIN, autorag_policy_key(&p.policy_id)),
         AutoRagRpcReq::EnsureTableAndUpsertPolicy { policy, .. } => {
             (PATH_AUTORAG_ADMIN, autorag_policy_key(&policy.policy_id))

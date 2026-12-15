@@ -21,7 +21,7 @@ impl AutoRagRuntime {
     ) -> Result<()> {
         if policy.source_owner.is_some() {
             policy.check_source(&self.live_owner(&policy.source_bucket)?)?;
-        } else if self.zero_egress_worker().has_source() || policy.credentials().is_some() {
+        } else if self.zero_egress_worker().has_source() {
             return Err(Error::conflict("Auto-RAG source binding required"));
         }
         Ok(())
@@ -62,10 +62,14 @@ impl AgentAutoRagRpc {
         let _process = rt.process_lock.lock();
         let mut epoch = rt.policy_gate.write();
         let worker = rt.zero_egress_worker();
-        let mut plan = worker.plan_rebind(id, digest, &write)?;
+        let (mut plan, spec) = worker.plan_rebind(id, digest, &write)?;
+        plan.check_source(&rt.live_owner(&plan.source_bucket)?)?;
+        if let Some(spec) = spec {
+            rt.install_provider(&write.source.account_id, spec)?;
+        }
         if is_bucket_auto_index_policy_id(id) {
             let trusted = rt.trusted_legacy_policy(&plan, None)?;
-            if trusted.dense_embed != plan.dense_embed {
+            if trusted.provider_id != plan.provider_id {
                 return Err(Error::Unauthorized);
             }
             plan = trusted;
@@ -127,7 +131,13 @@ impl AgentAutoRagRpc {
             None
         };
         check()?;
-        worker.commit_rebind(digest, &plan, observed.as_ref(), job.as_ref())?;
+        worker.commit_rebind(
+            digest,
+            &plan,
+            write.credentials,
+            observed.as_ref(),
+            job.as_ref(),
+        )?;
         *epoch = epoch.saturating_add(1);
         rt.policy_epoch.store(*epoch, Ordering::Release);
         drop(epoch);

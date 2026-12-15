@@ -253,14 +253,6 @@ export interface TableItemsResponse {
   next_cursor?: string | null;
 }
 
-export interface EmbedEndpointConfig {
-  endpoint_url: string;
-  model: string;
-  credentials?: { secret_arn: string; role_arn?: string } | null;
-  dimensions: number;
-  allow_local_loopback?: boolean;
-}
-
 export interface AutoRagPolicy {
   policy_id: string;
   source_bucket: string;
@@ -271,7 +263,8 @@ export interface AutoRagPolicy {
   chunk_tokens: number;
   chunk_overlap: number;
   sparse_bm25: boolean;
-  dense_embed?: EmbedEndpointConfig | null;
+  provider_id?: string | null;
+  provider_dims?: number | null;
   max_object_bytes: number;
   enabled: boolean;
   created_at_ms: number;
@@ -318,7 +311,7 @@ export interface CreateAutoRagPolicyRequest {
   chunk_tokens?: number;
   chunk_overlap?: number;
   sparse_bm25?: boolean;
-  dense_embed?: EmbedEndpointConfig | null;
+  provider_id?: string | null;
   max_object_bytes?: number;
   enabled?: boolean;
 }

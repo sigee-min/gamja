@@ -1044,15 +1044,8 @@
     "chunk_tokens": 512,
     "chunk_overlap": 64,
     "sparse_bm25": true,
-    "dense_embed": {
-      "endpoint_url": "https://embed.internal.example/v1/embeddings",
-      "model": "text-embedding-3-small",
-      "credentials": {
-        "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
-      },
-      "dimensions": 1536,
-      "allow_local_loopback": false
-    },
+    "provider_dims": 1536,
+    "provider_id": "offline",
     "max_object_bytes": 16777216,
     "enabled": true,
     "created_at_ms": 1794578400000,
@@ -1069,15 +1062,8 @@
       "chunk_tokens": 512,
       "chunk_overlap": 64,
       "sparse_bm25": true,
-      "dense_embed": {
-        "endpoint_url": "https://embed.internal.example/v1/embeddings",
-        "model": "text-embedding-3-small",
-        "credentials": {
-          "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
-        },
-        "dimensions": 1536,
-        "allow_local_loopback": false
-      },
+      "provider_dims": 1536,
+      "provider_id": "offline",
       "max_object_bytes": 16777216,
       "enabled": true,
       "created_at_ms": 1794578400000,
@@ -1126,15 +1112,8 @@
         "chunk_tokens": 512,
         "chunk_overlap": 64,
         "sparse_bm25": true,
-        "dense_embed": {
-          "endpoint_url": "https://embed.internal.example/v1/embeddings",
-          "model": "text-embedding-3-small",
-          "credentials": {
-            "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
-          },
-          "dimensions": 1536,
-          "allow_local_loopback": false
-        },
+        "provider_dims": 1536,
+        "provider_id": "offline",
         "max_object_bytes": 16777216,
         "enabled": true,
         "created_at_ms": 1794578400000,

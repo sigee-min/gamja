@@ -11,11 +11,7 @@
       "policy_id": "docs-hybrid",
       "source_bucket": "docs",
       "target_table": "docs_index",
-      "dense_embed": {
-        "endpoint_url": "https://api.example.com/v1/embeddings",
-        "model": "example-4d",
-        "dimensions": 4
-      }
+      "provider_id": "offline"
     }
   ],
   "query": {

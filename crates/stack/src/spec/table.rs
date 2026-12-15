@@ -81,6 +81,7 @@ wire_enum!(PlatformService {
     Registry,
     Webdav,
     Autorag,
+    Rag,
     Shield,
     Autopilot,
     Sqs,

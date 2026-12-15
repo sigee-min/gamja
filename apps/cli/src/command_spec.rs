@@ -469,7 +469,7 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         name: "rag",
         category: CommandCategory::OperabilityLifecycle,
         summary: "Manage Auto-RAG indexing policies",
-        usage_lines: &["rag <create|list|status|delete> ..."],
+        usage_lines: &["rag <provider|create|list|status|delete|bucket> ..."],
         subcommands: &["create", "list", "status", "delete"],
         default_output: OutputFormat::Table,
         dispatch: CommandDispatch::Remote(RemoteCommand::Rag),

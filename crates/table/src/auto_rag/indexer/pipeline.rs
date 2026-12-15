@@ -2,7 +2,7 @@
 //! Incremental chunk planning, diffing, cache reuse, and embedding population for [`AutoRagIndexer`].
 
 use super::{
-    AutoRagIndexer, ChunkEmbedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
+    AutoRagIndexer, Embedder, IndexObjectRequest, IndexedObjectOutcome, PlannedChunk,
     batch::{ExistingItem, build_chunk_write_ops, query_owned_items},
     chunk_sort_key, object_partition_key,
 };
@@ -179,7 +179,7 @@ impl AutoRagIndexer<'_> {
 /// is sufficient here and no identity or embedding is retained across requests.
 fn populate_missing_embeddings(
     planned: &mut [PlannedChunk<'_>],
-    embedder: &dyn ChunkEmbedder,
+    embedder: Option<&dyn Embedder>,
     batch_size: usize,
     expected_dim: usize,
 ) -> Result<()> {
@@ -205,23 +205,35 @@ fn populate_missing_embeddings(
 
     for batch in unique_missing.chunks(batch_size) {
         let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
-        let vecs = embedder.embed_batch(&texts)?;
-        if vecs.len() != batch.len() {
-            return Err(Error::backend_message(
-                "ChunkEmbedder returned mismatched embedding count",
-            ));
-        }
-        for (&idx, vec) in batch.iter().zip(vecs) {
-            if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
-                return Err(Error::InvalidArgument(
-                    "ChunkEmbedder returned invalid dimension or non-finite vector".into(),
-                ));
-            }
-            planned[idx].cached_emb = Some(Rc::new(vec));
-        }
+        let vecs = embedder
+            .ok_or_else(|| Error::InvalidArgument("embedding provider unavailable".into()))?
+            .embed(&texts)?;
+        assign_vectors(planned, batch, vecs, expected_dim)?;
     }
     for (idx, representative) in duplicate_missing {
         planned[idx].cached_emb = planned[representative].cached_emb.clone();
+    }
+    Ok(())
+}
+
+fn assign_vectors(
+    planned: &mut [PlannedChunk<'_>],
+    batch: &[usize],
+    vecs: Vec<Vec<f32>>,
+    expected_dim: usize,
+) -> Result<()> {
+    if vecs.len() != batch.len() {
+        return Err(Error::backend_message(
+            "Embedder returned mismatched embedding count",
+        ));
+    }
+    for (&idx, vec) in batch.iter().zip(vecs) {
+        if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
+            return Err(Error::InvalidArgument(
+                "Embedder returned invalid dimension or non-finite vector".into(),
+            ));
+        }
+        planned[idx].cached_emb = Some(Rc::new(vec));
     }
     Ok(())
 }
@@ -537,32 +549,7 @@ fn index_existing_items(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auto_rag::indexer::PolicyRevisionSuperseded;
-    use parking_lot::Mutex;
-
-    #[derive(Default)]
-    struct CountingEmbedder {
-        calls: Mutex<Vec<Vec<String>>>,
-        fail_on_call: Option<usize>,
-    }
-
-    impl CountingEmbedder {
-        fn embedding(text: &str) -> Vec<f32> {
-            vec![text.len() as f32, text.bytes().map(f32::from).sum()]
-        }
-    }
-
-    impl ChunkEmbedder for CountingEmbedder {
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            let mut calls = self.calls.lock();
-            calls.push(texts.iter().map(|text| (*text).to_owned()).collect());
-            if self.fail_on_call == Some(calls.len()) {
-                return Err(PolicyRevisionSuperseded.into_error());
-            }
-            Ok(texts.iter().map(|text| Self::embedding(text)).collect())
-        }
-    }
-
+    use crate::auto_rag::DeterministicV1;
     fn chunk(text: &str) -> PlannedChunk<'static> {
         let hash = diff::blake3_hex(text.as_bytes());
         PlannedChunk {
@@ -575,7 +562,7 @@ mod tests {
 
     #[test]
     fn coalesces_missing_texts_across_batches_and_preserves_cached_slots() -> Result<()> {
-        let embedder = CountingEmbedder::default();
+        let embedder = DeterministicV1::new(2);
         let cached_emb = Rc::new(vec![7.0, 9.0]);
         let mut cached = chunk("cached");
         cached.cached_emb = Some(Rc::clone(&cached_emb));
@@ -589,7 +576,7 @@ mod tests {
         ];
         planned.extend((0..8).map(|_| chunk("boilerplate")));
 
-        populate_missing_embeddings(&mut planned, &embedder, 2, 2)?;
+        populate_missing_embeddings(&mut planned, Some(&embedder), 2, 2)?;
 
         assert_eq!(
             *embedder.calls.lock(),
@@ -602,20 +589,20 @@ mod tests {
         let shared = planned[1].cached_emb.as_ref().unwrap();
         for slot in &planned[1..] {
             let emb = slot.cached_emb.as_ref().unwrap();
-            assert_eq!(**emb, CountingEmbedder::embedding(&slot.text));
+            assert_eq!(**emb, DeterministicV1::new(2).embed(&[&slot.text])?[0]);
             if slot.text.as_str() == "boilerplate" {
                 assert!(Rc::ptr_eq(emb, shared));
             }
         }
 
         // Warm and empty plans must not make empty or redundant requests.
-        populate_missing_embeddings(&mut planned, &embedder, 2, 2)?;
-        populate_missing_embeddings(&mut [], &embedder, 2, 2)?;
+        populate_missing_embeddings(&mut planned, Some(&embedder), 2, 2)?;
+        populate_missing_embeddings(&mut [], Some(&embedder), 2, 2)?;
         assert_eq!(embedder.calls.lock().len(), 2);
 
         // Even the same embedder must recompute for an independent fresh plan.
         let mut fresh = [chunk("boilerplate"), chunk("boilerplate")];
-        populate_missing_embeddings(&mut fresh, &embedder, 1, 2)?;
+        populate_missing_embeddings(&mut fresh, Some(&embedder), 1, 2)?;
         assert_eq!(embedder.calls.lock()[2], ["boilerplate"]);
         assert_eq!(embedder.calls.lock().len(), 3);
         assert!(Rc::ptr_eq(
@@ -629,57 +616,35 @@ mod tests {
         Ok(())
     }
 
-    struct FixedResponseEmbedder(Vec<Vec<f32>>);
-
-    impl ChunkEmbedder for FixedResponseEmbedder {
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            assert_eq!(texts, ["repeated"]);
-            Ok(self.0.clone())
-        }
-    }
-
     #[test]
-    fn rejects_invalid_unique_embedding_responses_before_fanout() {
-        for response in [vec![], vec![vec![1.0, 2.0], vec![3.0, 4.0]]] {
-            let mut planned = [chunk("repeated"), chunk("repeated")];
-            let error =
-                populate_missing_embeddings(&mut planned, &FixedResponseEmbedder(response), 32, 2)
-                    .unwrap_err();
-            assert!(matches!(error, Error::Backend(_)));
-            assert!(planned.iter().all(|slot| slot.cached_emb.is_none()));
-        }
-        for response in [
-            vec![vec![1.0]],
-            vec![vec![f32::NAN, 2.0]],
-            vec![vec![1.0, f32::INFINITY]],
-        ] {
-            let mut planned = [chunk("repeated"), chunk("repeated")];
-            let error =
-                populate_missing_embeddings(&mut planned, &FixedResponseEmbedder(response), 32, 2)
-                    .unwrap_err();
-            assert!(matches!(error, Error::InvalidArgument(_)));
-            assert!(planned.iter().all(|slot| slot.cached_emb.is_none()));
-        }
-    }
-
-    #[test]
-    fn propagates_later_batch_fencing_error_without_fanout() {
-        let embedder = CountingEmbedder {
-            fail_on_call: Some(2),
-            ..Default::default()
-        };
+    fn later_batch_exceeding_limit_stops_fanout() {
+        let mut spec = contracts::embedding::EmbeddingProviderSpec::deterministic("offline", 2, 42);
+        spec.max_input_tokens = 1;
+        let embedder = DeterministicV1::from_spec(spec).unwrap();
         let mut planned = [
-            chunk("first"),
-            chunk("first"),
-            chunk("second"),
+            chunk("one"),
+            chunk("one"),
+            chunk("two words"),
             chunk("third"),
         ];
-        let error = populate_missing_embeddings(&mut planned, &embedder, 1, 2).unwrap_err();
-        assert!(PolicyRevisionSuperseded::is_err(&error));
-        assert_eq!(*embedder.calls.lock(), [vec!["first"], vec!["second"]]);
+        assert!(populate_missing_embeddings(&mut planned, Some(&embedder), 1, 2).is_err());
+        assert_eq!(embedder.calls.lock().len(), 2);
         assert!(planned[1..].iter().all(|slot| slot.cached_emb.is_none()));
     }
-
+    #[test]
+    fn rejects_malformed_vectors_before_fanout() {
+        for vectors in [
+            vec![],
+            vec![vec![0.; 2]; 2],
+            vec![vec![1.]],
+            vec![vec![f32::NAN, 1.]],
+            vec![vec![0., f32::INFINITY]],
+        ] {
+            let mut planned = [chunk("one"), chunk("one")];
+            assert!(assign_vectors(&mut planned, &[0], vectors, 2).is_err());
+            assert!(planned.iter().all(|slot| slot.cached_emb.is_none()));
+        }
+    }
     fn plan_test_policy() -> Result<contracts::auto_rag::AutoRagPolicy> {
         contracts::auto_rag::CreateAutoRagPolicyReq {
             policy_id: "plan-utf8-policy".into(),
@@ -691,7 +656,7 @@ mod tests {
             chunk_tokens: 64,
             chunk_overlap: 0,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1024 * 1024,
             enabled: true,
         }

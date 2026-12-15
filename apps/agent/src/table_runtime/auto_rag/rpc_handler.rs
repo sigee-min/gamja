@@ -88,6 +88,14 @@ macro_rules! delegate_weak_table_port {
     };
 }
 
+impl contracts::table::PlatformTableEnsurePort for WeakRouterTableTarget {
+    fn ensure_platform_tables(
+        &self,
+        req: &contracts::table::EnsurePlatformTablesRequest,
+    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+        self.router()?.ensure_platform_tables(req)
+    }
+}
 impl TablePort for WeakRouterTableTarget {
     delegate_weak_table_port!(
         put_item(PutItemReq) -> PutItemResp;
@@ -241,6 +249,7 @@ type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
 /// non-matching S3 `CloudEvent`s short-circuit in `O(1)` with zero shard scans or eager
 /// shard engine spawns.
 pub struct AgentAutoRagRpc {
+    pub(super) providers: Arc<contracts::table::PlatformTableClient>,
     reviews: parking_lot::Mutex<HashMap<contracts::Ulid, table::auto_rag::RecoverySnapshot>>,
     table_router: Arc<MicroStoreTableRouter>,
     table_target: Arc<dyn AutoRagTableTarget>,
@@ -257,8 +266,13 @@ impl AgentAutoRagRpc {
     pub fn new(table_router: Arc<MicroStoreTableRouter>) -> Self {
         let weak = Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
         let table_target: Arc<dyn AutoRagTableTarget> = weak.clone();
+        let providers = Arc::new(contracts::table::PlatformTableClient::new(
+            weak.clone(),
+            weak.clone(),
+        ));
         let catalog_port: Arc<dyn AutoRagCatalogPort> = weak;
         Self {
+            providers,
             table_router,
             table_target,
             catalog_port,
@@ -296,6 +310,7 @@ impl AgentAutoRagRpc {
     /// metadata and ensures cross-shard `MicroStoreTableRouter` chunk routing is attached.
     pub(crate) fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
         let rt = self.table_router.metadata_authority_engine()?;
+        rt.auto_rag().providers.store(self.providers.clone());
         if !rt.auto_rag().has_table_target() {
             rt.auto_rag()
                 .attach_table_target(Arc::clone(&self.table_target));
@@ -303,6 +318,13 @@ impl AgentAutoRagRpc {
         if !rt.auto_rag().has_catalog_port() {
             rt.auto_rag()
                 .attach_catalog_port(Arc::clone(&self.catalog_port));
+        }
+        let rag = rt.auto_rag();
+        if rag.migrated.get().is_none() {
+            let _gate = rag.policy_gate.write();
+            rag.zero_egress_worker()
+                .migrate_providers(|account, spec| rag.install_provider(account, spec).map(drop))?;
+            let _ = rag.migrated.set(());
         }
         Ok(rt)
     }
@@ -452,16 +474,16 @@ fn read_status_batch(
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
-            AutoRagRpcReq::UpsertPolicy(ref policy)
-            | AutoRagRpcReq::EnsureTableAndUpsertPolicy { ref policy, .. }
-                if policy.credentials().is_some() =>
-            {
-                Err(Error::Unauthorized)
+            AutoRagRpcReq::Provider { account, request } => {
+                let authority = self.authority_engine()?;
+                Ok(AutoRagRpcResp::Providers(
+                    authority.auto_rag().provider_request(&account, request)?,
+                ))
             }
             AutoRagRpcReq::Mutate { policy_id, change } => self.mutate(&policy_id, change),
             AutoRagRpcReq::ListPolicies => {
                 let authority = self.authority_engine()?;
-                let mut policies = authority.auto_rag().list_policies_masked()?;
+                let mut policies = authority.auto_rag().list_policies()?;
                 policies.sort_unstable_by(|a, b| a.policy_id.cmp(&b.policy_id));
                 Ok(AutoRagRpcResp::Policies(policies))
             }
@@ -540,6 +562,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
                     authority.auto_rag().check_binding(&old)?;
                 }
+                authority.auto_rag().bind_provider(&mut policy, false)?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
                 self.validate_policy_target(&policy)?;

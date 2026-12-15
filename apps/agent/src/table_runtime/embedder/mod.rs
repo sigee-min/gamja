@@ -2,11 +2,15 @@
 //! Mode 2 OpenAI-compatible `/v1/embeddings` HTTP/HTTPS client with SSRF guards,
 //! custom DNS pinning, HTTP keep-alive connection pooling, and `Zeroizing` credential redaction.
 
-use contracts::auto_rag::{EmbedEndpointConfig, validate_embed_url};
+use contracts::{
+    auto_rag::validate_embed_url,
+    embedding::{EmbeddingProviderKind, EmbeddingProviderSpec},
+};
+
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::Arc, time::Duration};
-use table::auto_rag::ChunkEmbedder;
+use table::auto_rag::Embedder;
 use transport::http_client::{
     Bytes, HttpClient, HttpClientConfig, HttpClientError, HttpRequest, SsrfSafeResolver, TlsMode,
 };
@@ -57,9 +61,10 @@ fn build_http_client(
     })
 }
 
-/// SSRF-guarded OpenAI-compatible `/v1/embeddings` client implementing [`ChunkEmbedder`].
+/// SSRF-guarded OpenAI-compatible `/v1/embeddings` client implementing [`Embedder`].
 #[derive(Clone)]
-pub struct HttpChunkEmbedder {
+pub struct OpenAiCompatible {
+    spec: EmbeddingProviderSpec,
     endpoint_url: String,
     model: String,
     credential: Option<Credential>,
@@ -70,29 +75,40 @@ pub struct HttpChunkEmbedder {
     client: HttpClient,
 }
 
-impl HttpChunkEmbedder {
-    /// Validate `config` via [`EmbedEndpointConfig::validate`] and construct an embedder
-    /// bound to the injected Tokio `runtime` handle.
-    pub fn new(config: &EmbedEndpointConfig, runtime: tokio::runtime::Handle) -> Result<Self> {
-        config.validate()?;
-        let resolver = Arc::new(SsrfSafeResolver::new(config.allow_local_loopback));
-        let client =
-            build_http_client(resolver, config.allow_local_loopback, DEFAULT_EMBED_TIMEOUT)?;
+impl OpenAiCompatible {
+    pub(super) fn from_spec(
+        spec: EmbeddingProviderSpec,
+        runtime: tokio::runtime::Handle,
+    ) -> Result<Self> {
+        let EmbeddingProviderKind::OpenAiCompatible {
+            endpoint_url,
+            model,
+            credentials,
+        } = &spec.kind
+        else {
+            return Err(Error::InvalidArgument("expected OpenAI provider".into()));
+        };
+        let allow_local_loopback = cfg!(test);
+        validate_embed_url(endpoint_url, allow_local_loopback)?;
+        let resolver = Arc::new(SsrfSafeResolver::new(allow_local_loopback));
+        let client = build_http_client(resolver, allow_local_loopback, DEFAULT_EMBED_TIMEOUT)?;
         Ok(Self {
-            endpoint_url: config.endpoint_url.clone(),
-            model: config.model.clone(),
-            credential: config.credentials.clone().map(|reference| Credential {
+            endpoint_url: endpoint_url.clone(),
+            model: model.clone(),
+            credential: credentials.clone().map(|reference| Credential {
                 reference,
                 scope: None,
             }),
-            dimensions: config.dimensions,
-            allow_local_loopback: config.allow_local_loopback,
+            dimensions: spec.dims,
+            allow_local_loopback,
+            spec,
             timeout: DEFAULT_EMBED_TIMEOUT,
             runtime,
             client,
         })
     }
 
+    #[cfg(test)]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
         let resolver = Arc::new(SsrfSafeResolver::new(self.allow_local_loopback));
@@ -162,9 +178,9 @@ impl HttpChunkEmbedder {
     }
 }
 
-impl fmt::Debug for HttpChunkEmbedder {
+impl fmt::Debug for OpenAiCompatible {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HttpChunkEmbedder")
+        f.debug_struct("OpenAiCompatible")
             .field("endpoint_url", &self.endpoint_url)
             .field("model", &self.model)
             .field(
@@ -178,8 +194,19 @@ impl fmt::Debug for HttpChunkEmbedder {
     }
 }
 
-impl ChunkEmbedder for HttpChunkEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+impl Embedder for OpenAiCompatible {
+    fn spec(&self) -> &EmbeddingProviderSpec {
+        &self.spec
+    }
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts
+            .iter()
+            .any(|s| table::auto_rag::approx_token_count(s) > self.spec.max_input_tokens)
+        {
+            return Err(Error::InvalidArgument(
+                "embedding input exceeds provider token limit".into(),
+            ));
+        }
         if texts.is_empty() {
             return Ok(Vec::new());
         }
@@ -263,14 +290,8 @@ mod runtime_hygiene_tests {
             .enable_all()
             .build()
             .unwrap();
-        let emb = HttpChunkEmbedder::new(
-            &EmbedEndpointConfig {
-                endpoint_url: format!("http://{addr}/v1/embeddings"),
-                model: "test-embed".into(),
-                credentials: None,
-                dimensions: 2,
-                allow_local_loopback: true,
-            },
+        let emb = OpenAiCompatible::from_spec(
+            tests::ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
             mt.handle().clone(),
         )?;
         mt.block_on(async {
@@ -278,7 +299,7 @@ mod runtime_hygiene_tests {
             for i in 0..8usize {
                 let emb = emb.clone();
                 set.spawn(async move {
-                    let out = emb.embed_batch(&["hi"])?;
+                    let out = emb.embed(&["hi"])?;
                     assert_eq!(out, vec![vec![1.0, 2.0]]);
                     Ok::<_, Error>(i + 1)
                 });

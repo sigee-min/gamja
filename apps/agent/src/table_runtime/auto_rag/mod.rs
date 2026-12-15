@@ -14,6 +14,7 @@ mod event_queue;
 mod generation;
 mod reader;
 mod reconcile;
+mod registry;
 mod rpc_handler;
 mod runtime;
 #[cfg(test)]
@@ -27,7 +28,7 @@ pub(crate) use generation::BranchGeneration;
 pub use reader::{AutoRagListedObject, AutoRagObjectReader, CatalogAutoRagObjectReader};
 pub use rpc_handler::AgentAutoRagRpc;
 pub(super) use runtime::UpsertPrecondition;
-pub use runtime::{AutoRagEmbedderFactory, AutoRagQueueStats, AutoRagRuntime};
+pub use runtime::{AutoRagQueueStats, AutoRagRuntime};
 
 use std::time::Duration;
 

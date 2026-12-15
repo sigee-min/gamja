@@ -4,17 +4,21 @@ use crate::{ArgCursor, output::OutputFormat, text};
 use contracts::{
     auto_rag::{
         CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
-        EmbedEndpointConfig, PutBucketAutoIndexReq, validate_policy_id,
+        PutBucketAutoIndexReq, validate_policy_id,
     },
     validation::validate_bucket_name,
 };
 use model::{Error, Result};
 use std::ffi::OsString;
 
-const DEFAULT_EMBED_DIMS: usize = 1536;
+use contracts::embedding::{ProviderRequest, validate_provider_id};
 
 pub const RAG_USAGE: &str = "Usage:
-  gamja rag create --id <id> --bucket <bucket> --table <table> [--prefix <pfx>] [--chunk-tokens 512] [--overlap 64] [--embed-url <url> --embed-model <model> [--embed-dims 1536] [--secret-arn <arn> --role-arn <arn>] [--allow-local-loopback]] [--no-bm25] [--max-object-bytes <n>] [--disabled] [--json]
+  gamja rag create --id <id> --bucket <bucket> --table <table> [--prefix <pfx>] [--chunk-tokens 512] [--overlap 64] [--provider-id <id>] [--no-bm25] [--max-object-bytes <n>] [--disabled] [--json]
+  gamja rag provider create --spec <JSON> [--json]
+  gamja rag provider get <id> [--json]
+  gamja rag provider list [--json]
+  gamja rag provider delete <id> [--json]
   gamja rag list [--bucket <bucket>] [--json]
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
@@ -24,12 +28,13 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag bucket reconcile <bucket> [--json]
   gamja rag bucket delete <bucket> [--json]
 
-Credential writes use GAMJA_CONSOLE_URL (HTTPS), GAMJA_CONSOLE_SESSION and GAMJA_CONSOLE_CSRF.
+Provider commands and dense policy writes use GAMJA_CONSOLE_URL (HTTPS), GAMJA_CONSOLE_SESSION and GAMJA_CONSOLE_CSRF.
 Target Flags (Cluster mTLS):
   --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
   --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
 
 pub(super) enum RagAction {
+    Provider(Box<ProviderRequest>),
     Create(Box<CreateAutoRagPolicyReq>),
     List { bucket: Option<String> },
     Status { policy_id: String },
@@ -79,6 +84,7 @@ pub(super) fn parse_args(
     }
     let effective_fmt = if top_json { OutputFormat::Json } else { format };
     let cmd = match sub_str {
+        "provider" => parse_provider(&rest, effective_fmt)?,
         "create" => parse_create(&rest, effective_fmt)?,
         "list" => parse_list(&rest, effective_fmt)?,
         "status" => parse_id_command(&rest, effective_fmt, true)?,
@@ -97,6 +103,37 @@ fn effective_format(json_flag: bool, default_fmt: OutputFormat) -> OutputFormat 
     }
 }
 
+fn parse_provider(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
+    use ProviderRequest::*;
+    let mut args = args.iter().map(text).collect::<Result<Vec<_>>>()?;
+    let format = effective_format(args.contains(&"--json"), format);
+    args.retain(|a| *a != "--json");
+    let request = match args.as_slice() {
+        ["list"] => ListEmbeddingProviders,
+        ["get", id] | ["delete", id] => {
+            validate_provider_id(id)?;
+            let provider_id = id.to_string();
+            if args[0] == "get" {
+                GetEmbeddingProvider { provider_id }
+            } else {
+                DeleteEmbeddingProvider { provider_id }
+            }
+        }
+        ["create", "--spec", raw] => {
+            let spec: contracts::embedding::EmbeddingProviderSpec = serde_json::from_str(raw)
+                .map_err(|_| Error::InvalidArgument("invalid embedding provider spec".into()))?;
+            let account = spec.credentials().map(|c| c.namespace()).transpose()?;
+            spec.validate(account.as_deref().unwrap_or("local"))?;
+            CreateEmbeddingProvider(spec)
+        }
+        _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
+    };
+    Ok(ParsedRagCommand {
+        format,
+        action: RagAction::Provider(Box::new(request)),
+    })
+}
+
 fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagCommand> {
     let mut json_flag = false;
     let mut id_raw: Option<String> = None;
@@ -105,12 +142,7 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
     let mut prefix_filter = String::new();
     let mut chunk_tokens = DEFAULT_CHUNK_TOKENS;
     let mut chunk_overlap = DEFAULT_OVERLAP;
-    let mut embed_url: Option<String> = None;
-    let mut embed_model: Option<String> = None;
-    let mut embed_dims = DEFAULT_EMBED_DIMS;
-    let mut secret = None;
-    let mut role = None;
-    let mut allow_local_loopback = false;
+    let mut provider_id = None;
     let mut sparse_bm25 = true;
     let mut max_object_bytes = DEFAULT_MAX_BYTES;
     let mut enabled = true;
@@ -131,18 +163,9 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
             "--overlap" => {
                 chunk_overlap = cursor.next_num("--overlap requires a token overlap count")?;
             }
-            "--embed-url" => {
-                embed_url = Some(cursor.next_string("--embed-url requires an endpoint URL")?);
+            "--provider-id" => {
+                provider_id = Some(cursor.next_string("--provider-id requires an ID")?)
             }
-            "--embed-model" => {
-                embed_model = Some(cursor.next_string("--embed-model requires a model name")?);
-            }
-            "--embed-dims" => {
-                embed_dims = cursor.next_num("--embed-dims requires vector dimensions")?;
-            }
-            "--secret-arn" => secret = Some(cursor.next_string("--secret-arn requires an ARN")?),
-            "--role-arn" => role = Some(cursor.next_string("--role-arn requires an ARN")?),
-            "--allow-local-loopback" => allow_local_loopback = true,
             "--no-bm25" => sparse_bm25 = false,
             "--max-object-bytes" => {
                 max_object_bytes = cursor.next_num("--max-object-bytes requires a byte size")?;
@@ -165,41 +188,6 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
         "rag create requires --table <table>".into(),
     ))?;
 
-    let credentials = match (secret, role) {
-        (None, None) => None,
-        (Some(secret_arn), Some(role_arn)) if embed_url.is_some() => {
-            Some(contracts::auto_rag::SecretRef {
-                secret_arn,
-                role_arn,
-            })
-        }
-        _ => {
-            return Err(Error::InvalidArgument(
-                "provide --secret-arn and --role-arn together with --embed-url".into(),
-            ));
-        }
-    };
-    let dense_embed = match (embed_url, embed_model) {
-        (Some(url), Some(model)) => Some(EmbedEndpointConfig {
-            endpoint_url: url,
-            model,
-            credentials,
-            dimensions: embed_dims,
-            allow_local_loopback,
-        }),
-        (Some(_), None) => {
-            return Err(Error::InvalidArgument(
-                "rag create with --embed-url requires --embed-model <model>".into(),
-            ));
-        }
-        (None, Some(_)) => {
-            return Err(Error::InvalidArgument(
-                "rag create with --embed-model requires --embed-url <url>".into(),
-            ));
-        }
-        (None, None) => None,
-    };
-
     let req = CreateAutoRagPolicyReq {
         policy_id,
         source_bucket,
@@ -210,7 +198,7 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
         chunk_tokens,
         chunk_overlap,
         sparse_bm25,
-        dense_embed,
+        provider_id,
         max_object_bytes,
         enabled,
     };
@@ -425,28 +413,36 @@ mod tests {
     }
 
     #[test]
-    fn credential_flags_require_a_complete_pair() -> Result<()> {
-        let mut args = os(&[
-            "create",
-            "--id",
-            "index",
-            "--bucket",
-            "docs",
-            "--table",
-            "rag_table",
-            "--embed-url",
-            "https://example.com/embed",
-            "--embed-model",
-            "embedding",
-            "--secret-arn",
-            "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed",
-        ]);
-        assert!(parse_args(&args, OutputFormat::Table).is_err());
-        args.extend(os(&["--role-arn", "arn:gamja:iam::team-a:role/embed"]));
-        let RagAction::Create(req) = parse_args(&args, OutputFormat::Table)?.unwrap().action else {
-            panic!("expected create");
-        };
-        assert!(req.into_policy(1)?.credentials().is_some());
+    fn provider_commands_and_policy_hard_cut() -> Result<()> {
+        let spec = r#"{"provider_id":"offline","kind":{"Deterministic":{"version":"V1","seed":7}},"dims":384,"max_input_tokens":4096}"#;
+        for args in [
+            os(&["provider", "create", "--spec", spec]),
+            os(&["provider", "get", "offline"]),
+            os(&["provider", "list"]),
+            os(&["provider", "delete", "offline"]),
+        ] {
+            assert!(matches!(
+                parse_args(&args, OutputFormat::Table)?.unwrap().action,
+                RagAction::Provider(_)
+            ));
+        }
+        assert!(
+            parse_args(
+                &os(&[
+                    "create",
+                    "--id",
+                    "test",
+                    "--bucket",
+                    "docs",
+                    "--table",
+                    "chunks",
+                    "--embed-url",
+                    "https://example.com"
+                ]),
+                OutputFormat::Table
+            )
+            .is_err()
+        );
         Ok(())
     }
 

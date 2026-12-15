@@ -382,7 +382,11 @@ impl RpcServiceExtension for AutoRagRpcExtension {
                 | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
                 | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => ha.handle(req),
                 _ if role == Some(PeerRole::GatewayS3) => Err(Error::Unauthorized),
-                AutoRagRpcReq::Mutate { .. } if role == Some(PeerRole::Console) => ha.handle(req),
+                AutoRagRpcReq::Mutate { .. } | AutoRagRpcReq::Provider { .. }
+                    if role == Some(PeerRole::Console) =>
+                {
+                    ha.handle(req)
+                }
                 AutoRagRpcReq::UpsertPolicy(_)
                 | AutoRagRpcReq::EnsureTableAndUpsertPolicy { .. }
                 | AutoRagRpcReq::DeletePolicy { .. }
@@ -514,7 +518,7 @@ mod tests {
             chunk_tokens: 128,
             chunk_overlap: 16,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1024,
             enabled: true,
         }

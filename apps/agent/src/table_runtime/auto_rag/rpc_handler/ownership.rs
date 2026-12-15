@@ -55,7 +55,7 @@ impl AgentAutoRagRpc {
         &self,
         authority: &Arc<TableRuntime>,
         policy: &AutoRagPolicy,
-        caller: Option<(String, Option<PolicyBinding>)>,
+        caller: Option<(String, Option<PolicyBinding>, Option<String>)>,
     ) -> Result<PolicyBinding> {
         let precondition = if self.table_router.owns_local_ddl() {
             UpsertPrecondition::Any
@@ -108,6 +108,7 @@ impl AgentAutoRagRpc {
                 AutoRagRpcResp::Unit
             }
             PolicyMutation::Upsert {
+                provider_etag,
                 policy,
                 principal,
                 expected,
@@ -115,7 +116,11 @@ impl AgentAutoRagRpc {
                 if id != policy.policy_id || policy.binding.is_some() {
                     return Err(Error::Unauthorized);
                 }
-                let binding = self.upsert(&authority, &policy, Some((principal, expected)))?;
+                let binding = self.upsert(
+                    &authority,
+                    &policy,
+                    Some((principal, expected, provider_etag)),
+                )?;
                 AutoRagRpcResp::Status(Some(status(&binding)?))
             }
             PolicyMutation::Delete { expected } => {

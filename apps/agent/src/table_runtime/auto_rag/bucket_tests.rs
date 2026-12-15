@@ -3,9 +3,8 @@
 //! and Law 4 Multi-Shard (`K = 4`) + Restart + Zero-Residual verification.
 
 use super::{
-    AgentAutoRagRpc, AutoRagBranchReader, AutoRagEmbedderFactory, AutoRagListedObject,
-    AutoRagObjectReader, AutoRagRuntime, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition,
-    catalog_port::GenerationActivation,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagListedObject, AutoRagObjectReader, AutoRagRuntime,
+    DEFAULT_AUTO_RAG_QUEUE_CAPACITY, UpsertPrecondition, catalog_port::GenerationActivation,
 };
 use crate::{
     catalog::{
@@ -17,9 +16,8 @@ use crate::{
 use contracts::{
     agent::OnlineGcRequest,
     auto_rag::{
-        AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, EmbedEndpointConfig,
-        GenerationRetirement, PutBucketAutoIndexReq, is_auto_index_id_conflict,
-        is_auto_index_table_conflict,
+        AutoRagPolicy, BucketAutoIndexPhase, CreateAutoRagPolicyReq, GenerationRetirement,
+        PutBucketAutoIndexReq, is_auto_index_id_conflict, is_auto_index_table_conflict,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     branch::{
@@ -55,7 +53,7 @@ use std::{
     time::Duration,
 };
 use table::{
-    auto_rag::{ChunkEmbedder, default_rag_table_schema, object_partition_key},
+    auto_rag::{default_rag_table_schema, object_partition_key},
     keys,
 };
 use transport::{AutoRagRpcHandler, BranchRpcHandler};
@@ -150,48 +148,6 @@ impl AutoRagObjectReader for InMemBucketReader {
         };
         Ok((out, next))
     }
-}
-
-struct CountingDimEmbedder {
-    dims: usize,
-    calls: Arc<AtomicUsize>,
-}
-
-impl ChunkEmbedder for CountingDimEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        self.calls.fetch_add(texts.len(), Ordering::Relaxed);
-        Ok(texts
-            .iter()
-            .map(|t| {
-                let mut v = vec![0.0f32; self.dims];
-                if !v.is_empty() {
-                    let h = blake3::hash(t.as_bytes());
-                    let b = h.as_bytes();
-                    v[0] = 0.8;
-                    for (idx, slot) in v.iter_mut().enumerate().skip(1) {
-                        *slot = (f32::from(b[idx % b.len()]) / 255.0) - 0.5;
-                    }
-                    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
-                    if norm > 0.0 {
-                        for slot in &mut v {
-                            *slot /= norm;
-                        }
-                    }
-                }
-                v
-            })
-            .collect())
-    }
-}
-
-fn counting_embedder_factory(calls: Arc<AtomicUsize>) -> AutoRagEmbedderFactory {
-    Arc::new(move |policy: &AutoRagPolicy| {
-        let dims = policy.dense_embed.as_ref().map_or(0, |d| d.dimensions);
-        Ok(Arc::new(CountingDimEmbedder {
-            dims,
-            calls: Arc::clone(&calls),
-        }))
-    })
 }
 
 struct SingleNodeFixture {
@@ -296,24 +252,27 @@ fn query_doc_items(
     Ok(resp.items)
 }
 
-fn dense_cfg(model: &str, dimensions: usize) -> EmbedEndpointConfig {
-    EmbedEndpointConfig {
-        endpoint_url: "https://embed.example/v1".into(),
-        model: model.into(),
-        credentials: None,
-        dimensions,
-        allow_local_loopback: false,
+impl AutoRagRuntime {
+    fn offline(self) -> Self {
+        self.seed_offline().unwrap();
+        self
     }
-}
-
-fn bucket_providers() -> Arc<BTreeMap<String, EmbedEndpointConfig>> {
-    Arc::new(BTreeMap::from([
-        ("local-4d".into(), dense_cfg("m-4d", 4)),
-        ("prov-a".into(), dense_cfg("model-4", 4)),
-        ("prov-b".into(), dense_cfg("model-8", 8)),
-        ("p0".into(), dense_cfg("m4", 4)),
-        ("p1".into(), dense_cfg("m8", 8)),
-    ]))
+    fn seed_offline(&self) -> Result<()> {
+        for (id, dims) in [
+            ("local-4d", 4),
+            ("prov-a", 4),
+            ("prov-b", 8),
+            ("p0", 4),
+            ("p1", 8),
+            ("historical", 3),
+        ] {
+            self.install_provider(
+                "local",
+                contracts::embedding::EmbeddingProviderSpec::deterministic(id, dims, 42),
+            )?;
+        }
+        Ok(())
+    }
 }
 
 fn put_req(bucket: &str, enabled: bool) -> PutBucketAutoIndexReq {
@@ -402,10 +361,10 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
         // minimal actual disk blocks; test fixture has no background GC loop, so we run explicit
         // checkpoint + segment GC between bounded backfill steps.
         let fx = SingleNodeFixture::create(&img, 16 << 30)?;
-        let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-            .with_bucket_providers(bucket_providers());
+        let rt =
+            AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
         rt.attach_object_reader(reader.clone());
-        rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+        rt.calls.store(Some(Arc::clone(&embed_calls)));
         rt.set_backfill_concurrency(4);
         rt.set_reconcile_interval_ms(0);
 
@@ -436,10 +395,9 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     // Phase 2: reopen from disk and resume without re-embedding the checkpointed prefix.
     let fx = SingleNodeFixture::open(&img)?;
     let engine = fx.tr.engine().clone();
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader.clone());
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.calls.store(Some(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
     rt.set_reconcile_interval_ms(0);
 
@@ -470,11 +428,14 @@ fn backfill_restart(page: usize, steps: usize, total: usize) -> Result<()> {
     }
     // Seed a replay of a checkpointed document through the same counting embedder.
     // Both scales must reject this extra request even though the table is intact.
-    CountingDimEmbedder {
-        dims: 4,
-        calls: Arc::clone(&embed_calls),
-    }
-    .embed_batch(&["gamja document number 0 content alpha beta"])?;
+    let policy = rt.get_policy("bucket.docs")?.unwrap();
+    let registry = super::registry::EmbedderRegistry {
+        runtime: &rt,
+        policy: &policy,
+    };
+    let embedder = registry.resolve("local", "local-4d")?;
+    let vectors = embedder.embed(&["gamja document number 0 content alpha beta"])?;
+    embed_calls.fetch_add(vectors.len(), Ordering::Relaxed);
     assert_eq!(check(), Err(total + 1));
     Ok(())
 }
@@ -497,10 +458,9 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     }
 
     let embed_calls = Arc::new(AtomicUsize::new(0));
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader.clone());
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.calls.store(Some(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
     rt.set_generation_drain_ms(u64::MAX);
     let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranchReader);
@@ -514,7 +474,14 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     let tname = TableName::parse(&st0.target_table)?;
     rt.drain_bucket_jobs(16)?;
     let gen0_id = engine.get_table_schema_by_name(&tname)?.id;
-    assert_eq!(engine.list_tables()?.len(), 1);
+    assert_eq!(
+        engine
+            .list_tables()?
+            .iter()
+            .filter(|s| !s.is_platform_managed())
+            .count(),
+        1
+    );
 
     // Switch provider to dim=8 -> starts hidden generation 1.
     let mut r1 = put_req("docs", true);
@@ -524,7 +491,11 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     assert_eq!(st1.generation, 0);
 
     // Extra AC4: `list_tables()` MUST NEVER show the hidden generation 1 table.
-    let listed_mid = engine.list_tables()?;
+    let listed_mid: Vec<_> = engine
+        .list_tables()?
+        .into_iter()
+        .filter(|s| !s.is_platform_managed())
+        .collect();
     assert_eq!(listed_mid.len(), 1);
     assert_eq!(listed_mid[0].id, gen0_id);
 
@@ -624,7 +595,14 @@ fn ac2_extra_ac3_ac4_generation_swap_under_concurrent_queries_and_drain_drop() -
     assert_eq!(post_swap.generation, 1);
     let gen1_id = engine.get_table_schema_by_name(&tname)?.id;
     assert_ne!(gen0_id, gen1_id);
-    assert_eq!(engine.list_tables()?.len(), 1);
+    assert_eq!(
+        engine
+            .list_tables()?
+            .iter()
+            .filter(|s| !s.is_platform_managed())
+            .count(),
+        1
+    );
 
     // Advance the drain to its deadline without waiting on wall time.
     let mut job = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
@@ -671,13 +649,6 @@ fn maximum_size_backfill_page_fits_body_budget() {
 
 #[test]
 fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<()> {
-    struct Unavailable;
-    impl ChunkEmbedder for Unavailable {
-        fn embed_batch(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Err(Error::backend_message("embedding provider unavailable"))
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("swap-retry.img"), 64 << 20)?;
     let delay = super::tests::FaultBridge::new(&fx.tr);
@@ -689,10 +660,8 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     );
     let reader = Arc::new(InMemBucketReader::new());
     reader.put("docs", "one.txt", "a", b"first document".to_vec());
-    let rt = Arc::new(
-        AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-            .with_bucket_providers(bucket_providers()),
-    );
+    let rt =
+        Arc::new(AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline());
     rt.attach_object_reader(reader.clone());
     rt.set_reconcile_interval_ms(0);
     rt.set_generation_drain_ms(30_000);
@@ -707,7 +676,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     rt.generation_clock_ms.store(1_000, Ordering::Relaxed);
     let mut active = put_req("docs", true);
     active.provider_id = Some("prov-a".into());
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rt.seed_offline()?;
     let status = rt.put_bucket_auto_index(&active)?;
     rt.drain_bucket_jobs(1)?;
     let name = TableName::parse(&status.target_table)?;
@@ -716,15 +685,17 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
     let switch_at = 1_200;
     let after_switch = 1_500;
 
-    rt.attach_embedder_factory(Arc::new(|_| Ok(Arc::new(Unavailable))));
     let mut reindex = put_req("docs", true);
     reindex.provider_id = Some("prov-b".into());
     rt.put_bucket_auto_index(&reindex)?;
+    let missing = rt.provider("local", "prov-b")?;
+    rt.remove_provider("local", "prov-b")?;
     assert_eq!(rt.step_bucket_jobs(64)?, 0);
     assert_eq!(rt.get_bucket_auto_index("docs")?.failed, 1);
     assert_eq!(engine.get_table_schema_by_name(&name)?.id, old_id);
     assert_eq!(query_doc_chunks(&engine, old_id, "docs", "one.txt")?, 1);
 
+    rt.install_provider("local", missing)?;
     let abandoned = rt
         .zero_egress_worker()
         .get_bucket_job("docs")?
@@ -739,7 +710,7 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         abandoned.table_id
     );
     rt.put_bucket_auto_index(&reindex)?;
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rt.seed_offline()?;
     rt.step_bucket_jobs(1)?;
     let job = rt.zero_egress_worker().get_bucket_job("docs")?.unwrap();
     let pending = job.pending_generation.unwrap();
@@ -950,9 +921,8 @@ fn provider_switch_skips_large_objects_at_listing_and_read_time() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("over-limit.img"), 64 << 20)?;
     let engine = fx.tr.engine().clone();
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
+    rt.seed_offline()?;
     rt.set_reconcile_interval_ms(0);
     let reader = Arc::new(StaleListing(InMemBucketReader::new()));
     reader
@@ -1017,8 +987,7 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
         );
     }
 
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader.clone());
     rt.set_reconcile_interval_ms(0);
 
@@ -1093,8 +1062,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     let reader = Arc::new(InMemBucketReader::new());
     reader.put("docs", "hello.txt", "e1", b"hello world text".to_vec());
 
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader.clone());
     rt.set_reconcile_interval_ms(0);
 
@@ -1113,7 +1081,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
             chunk_tokens: 128,
             chunk_overlap: 16,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1024 * 1024,
             enabled: true,
         }
@@ -1188,13 +1156,13 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
         include_prefixes: Vec::new(),
         include_suffixes: Vec::new(),
         target_table: "foreign_tbl".into(),
-        provider_id: None,
+        provider_id: Some("historical".into()),
         vector_index_name: Some("vec_idx".into()),
         sparse_index_name: Some("bm25_idx".into()),
         chunk_tokens: 128,
         chunk_overlap: 16,
         sparse_bm25: true,
-        dense_embed: Some(dense_cfg("historical", 3)),
+        provider_dims: Some(3),
         max_object_bytes: 1024 * 1024,
         enabled: true,
         created_at_ms: 1,
@@ -1218,7 +1186,7 @@ fn extra_ac1_ac2_existing_policies_conflicts_adoption_and_delete() -> Result<()>
     let enrolled =
         AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).with_enrollment(true);
     for (runtime, key) in [(&rt, "direct.txt"), (&enrolled, "enrolled.txt")] {
-        runtime.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+        runtime.calls.store(Some(Arc::clone(&calls)));
         assert!(runtime.enqueue_cloud_event(
             put_event("other-bucket", key),
             Some(b"legacy policy text".to_vec())
@@ -1341,11 +1309,12 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
             chunk_tokens: 128,
             chunk_overlap: 16,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1024,
             enabled: true,
         }
         .into_policy(1)?;
+
         policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id(bucket)?;
         engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
         rt.upsert_policy(&policy, UpsertPrecondition::Any)?;
@@ -1406,7 +1375,7 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
     Ok(())
 }
 
-fn legacy_dense_policy(bucket: &str, config: EmbedEndpointConfig) -> Result<AutoRagPolicy> {
+fn legacy_dense_policy(bucket: &str, id: &str) -> Result<AutoRagPolicy> {
     let mut policy = CreateAutoRagPolicyReq {
         policy_id: "historical".into(),
         source_bucket: bucket.into(),
@@ -1417,11 +1386,12 @@ fn legacy_dense_policy(bucket: &str, config: EmbedEndpointConfig) -> Result<Auto
         chunk_tokens: 128,
         chunk_overlap: 16,
         sparse_bm25: true,
-        dense_embed: Some(config),
+        provider_id: Some(id.into()),
         max_object_bytes: 1024,
         enabled: true,
     }
     .into_policy(1)?;
+    policy.provider_dims = Some(4);
     policy.policy_id = contracts::auto_rag::bucket_auto_index_policy_id(bucket)?;
     Ok(policy)
 }
@@ -1433,15 +1403,14 @@ fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Resu
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("borrowed.img"), 64 << 20)?;
     let engine = fx.tr.engine();
-    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     let reader = Arc::new(InMemBucketReader::new());
     rag.attach_object_reader(reader.clone());
     let calls = Arc::new(AtomicUsize::new(0));
-    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+    rag.calls.store(Some(Arc::clone(&calls)));
     rag.set_reconcile_interval_ms(0);
 
-    let policy = legacy_dense_policy("borrowed", dense_cfg("model-4", 4))?;
+    let policy = legacy_dense_policy("borrowed", "prov-a")?;
     let tid = TableId(601);
     engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
@@ -1571,11 +1540,10 @@ fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("empty-legacy.img"), 64 << 20)?;
     let engine = fx.tr.engine();
-    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rag.attach_object_reader(Arc::new(InMemBucketReader::new()));
-    rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
-    let policy = legacy_dense_policy("empty-legacy", dense_cfg("model-4", 4))?;
+    rag.seed_offline()?;
+    let policy = legacy_dense_policy("empty-legacy", "prov-a")?;
     let tid = TableId(601);
     let mut schema = default_rag_table_schema(tid, &policy)?;
     schema.vector_indexes[0].nlist = 4;
@@ -1601,10 +1569,9 @@ fn disabled_legacy_policy_adopts_existing_table_on_enable() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("disabled-legacy.img"), 64 << 20)?;
     let engine = fx.tr.engine();
-    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     let bucket = "disabled-legacy";
-    let mut policy = legacy_dense_policy(bucket, dense_cfg("model-4", 4))?;
+    let mut policy = legacy_dense_policy(bucket, "prov-a")?;
     policy.enabled = false;
     let table_id = TableId(712);
     engine.create_table(&default_rag_table_schema(table_id, &policy)?)?;
@@ -1658,10 +1625,9 @@ fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     reader.put("bm25-bkt", "doc.txt", "e1", b"bm25 content".to_vec());
     reader.put("dense-bkt", "doc.txt", "e2", b"dense content".to_vec());
     let calls = Arc::new(AtomicUsize::new(0));
-    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rag.attach_object_reader(reader);
-    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
+    rag.calls.store(Some(Arc::clone(&calls)));
 
     // 1. Sparse/BM25 disable on an unused name, then an unrelated RAG-compatible user table.
     let disabled_bm25 = rag.put_bucket_auto_index(&put_req("bm25-bkt", false))?;
@@ -1736,16 +1702,17 @@ fn failed_legacy_dense_reconcile_leaves_live_ingest_working() -> Result<()> {
     let rag = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
     rag.attach_object_reader(Arc::new(InMemBucketReader::new()));
     let calls = Arc::new(AtomicUsize::new(0));
-    rag.attach_embedder_factory(counting_embedder_factory(Arc::clone(&calls)));
-    let policy = legacy_dense_policy("legacy-dense", dense_cfg("unregistered", 4))?;
+    rag.calls.store(Some(Arc::clone(&calls)));
+    rag.seed_offline()?;
+    let policy = legacy_dense_policy("legacy-dense", "prov-a")?;
     let tid = TableId(601);
     engine.create_table(&default_rag_table_schema(tid, &policy)?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
-    assert!(matches!(
-        rag.reconcile_bucket_auto_index("legacy-dense"),
-        Err(Error::Conflict(_))
-    ));
+    let missing = rag.provider("local", "prov-a")?;
+    rag.remove_provider("local", "prov-a")?;
+    assert!(rag.reconcile_bucket_auto_index("legacy-dense").is_err());
+    rag.install_provider("local", missing)?;
     let persisted = rag.get_policy(&policy.policy_id)?.unwrap();
     assert_eq!(
         persisted.provider_fingerprint(),
@@ -1878,7 +1845,6 @@ impl K4BucketFixture {
             MicroStoreTableRouter::new(
                 Arc::clone(&self.router),
                 TableRuntimeConfig {
-                    auto_rag_providers: bucket_providers(),
                     ..TableRuntimeConfig::default()
                 },
                 Arc::clone(&self.slab),
@@ -1919,7 +1885,7 @@ fn k4_generation_fork_retains_owning_snapshot_across_restart_and_holds_only_its_
             b"fork-time document".to_vec(),
         );
         rag.attach_object_reader(reader);
-        rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+        rag.seed_offline()?;
         rag.set_reconcile_interval_ms(0);
         rag.set_generation_drain_ms(u64::MAX);
         let mut req = put_req("k4docs", true);
@@ -2185,7 +2151,6 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         MicroStoreTableRouter::new(
             Arc::clone(&router),
             TableRuntimeConfig {
-                auto_rag_providers: bucket_providers(),
                 ..TableRuntimeConfig::default()
             },
             Arc::clone(&slab),
@@ -2205,7 +2170,7 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         b"active generation document".to_vec(),
     );
     rag.attach_object_reader(reader);
-    rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+    rag.seed_offline()?;
     rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
 
     let mut req = put_req("k4docs", true);
@@ -2396,7 +2361,7 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
             Err(Error::OutcomeUnknown(_))
         ));
         let rt = enrolled.metadata_authority_engine()?;
-        assert!(rt.auto_rag().list_policies_masked()?.is_empty());
+        assert!(rt.auto_rag().list_policies()?.is_empty());
         assert!(
             rt.auto_rag()
                 .zero_egress_worker()
@@ -2428,7 +2393,6 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
         MicroStoreTableRouter::new(
             Arc::clone(&router),
             TableRuntimeConfig {
-                auto_rag_providers: bucket_providers(),
                 ..TableRuntimeConfig::default()
             },
             Arc::clone(&slab),
@@ -2464,7 +2428,7 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
         chunk_tokens: 128,
         chunk_overlap: 16,
         sparse_bm25: true,
-        dense_embed: None,
+        provider_dims: None,
         max_object_bytes: 1024 * 1024,
         enabled: true,
         created_at_ms: 1,
@@ -2479,9 +2443,8 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     let auth_rt = rpc.authority_engine()?;
     let calls = Arc::new(AtomicUsize::new(0));
     auth_rt.auto_rag().attach_object_reader(reader);
-    auth_rt
-        .auto_rag()
-        .attach_embedder_factory(counting_embedder_factory(calls));
+    auth_rt.auto_rag().seed_offline()?;
+    auth_rt.auto_rag().calls.store(Some(calls));
     let rag = auth_rt.auto_rag();
     rag.set_generation_drain_ms(u64::MAX);
     rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
@@ -2505,7 +2468,10 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     let tname = TableName::parse(&st.target_table)?;
     auth_rt.auto_rag().drain_bucket_jobs(16)?;
     let g0_id = table_router.get_table_schema_by_name(&tname)?.id;
-    assert_eq!(table_router.list_tables()?.len(), 1);
+    let providers = table_router.get_table_schema_by_name(&TableName::parse(
+        &contracts::table::platform_specs::rag_providers_spec().name,
+    )?)?;
+    assert_eq!(table_router.list_tables()?.len(), 2);
 
     let fork_at = 1_100;
     table_router
@@ -2526,7 +2492,7 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
         &contracts::table::platform_specs::tx_decisions_spec().name,
     )?)?;
     let check_visible = |active| -> Result<()> {
-        let mut expected = [active, decision.id];
+        let mut expected = [active, decision.id, providers.id];
         expected.sort_unstable();
         assert_eq!(
             table_router
@@ -2870,10 +2836,10 @@ fn restart_resume_first_listing_starts_from_persisted_cursor() -> Result<()> {
 
     {
         let fx = SingleNodeFixture::create(&img, 64 << 20)?;
-        let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-            .with_bucket_providers(bucket_providers());
+        let rt =
+            AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
         rt.attach_object_reader(reader.clone());
-        rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+        rt.calls.store(Some(Arc::clone(&embed_calls)));
         rt.set_backfill_concurrency(4);
         rt.set_reconcile_interval_ms(0);
 
@@ -2894,10 +2860,9 @@ fn restart_resume_first_listing_starts_from_persisted_cursor() -> Result<()> {
     }
 
     let fx = SingleNodeFixture::open(&img)?;
-    let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader.clone());
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.calls.store(Some(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
     rt.set_reconcile_interval_ms(0);
 
@@ -2933,10 +2898,9 @@ fn query_held_across_swap_returns_pre_swap_generation_and_dims() -> Result<()> {
     }
 
     let embed_calls = Arc::new(AtomicUsize::new(0));
-    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY)
-        .with_bucket_providers(bucket_providers());
+    let rt = AutoRagRuntime::new(engine.clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY).offline();
     rt.attach_object_reader(reader);
-    rt.attach_embedder_factory(counting_embedder_factory(Arc::clone(&embed_calls)));
+    rt.calls.store(Some(Arc::clone(&embed_calls)));
     rt.set_backfill_concurrency(4);
     rt.set_generation_drain_ms(u64::MAX);
     let no_branches: Arc<dyn AutoRagBranchReader> = Arc::new(EmptyBranchReader);
@@ -3075,7 +3039,7 @@ fn reindex_repairs_acknowledged_changes_across_restart_before_binding() -> Resul
     }
     let attach = |rag: &AutoRagRuntime| {
         rag.attach_object_reader(reader.clone());
-        rag.attach_embedder_factory(counting_embedder_factory(Arc::new(AtomicUsize::new(0))));
+        rag.seed_offline().unwrap();
         rag.set_reconcile_interval_ms(0);
         rag.set_generation_drain_ms(u64::MAX);
     };

@@ -1246,7 +1246,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
             chunk_tokens: 512,
             chunk_overlap: 64,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_dims: None,
             provider_id: None,
             include_prefixes: Vec::new(),
             include_suffixes: Vec::new(),

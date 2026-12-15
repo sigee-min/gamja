@@ -261,7 +261,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         // Inspect EVERY shard directly: total persisted policy records across all 4 shards MUST be 1!
         let mut total_across_all_shards = 0usize;
         for rt in table_router.all_shard_engines()? {
-            total_across_all_shards += rt.auto_rag().list_policies_masked()?.len();
+            total_across_all_shards += rt.auto_rag().list_policies()?.len();
         }
         assert_eq!(
             total_across_all_shards, 1,
@@ -355,7 +355,7 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         })?;
         let mut remaining = 0usize;
         for rt in table_router.all_shard_engines()? {
-            remaining += rt.auto_rag().list_policies_masked()?.len();
+            remaining += rt.auto_rag().list_policies()?.len();
         }
         assert_eq!(remaining, 0);
         assert!(table_router.get_table_schema(target_tid).is_ok());
@@ -651,7 +651,7 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
         // Zero metadata, queue, DLQ, table, or chunk writes may have landed on any healthy sibling shard.
         for rt in table_router.all_shard_engines()? {
             assert!(
-                rt.auto_rag().list_policies_masked()?.is_empty(),
+                rt.auto_rag().list_policies()?.is_empty(),
                 "sibling shard must contain 0 Auto-RAG policies while primary is fenced"
             );
             assert!(
@@ -772,7 +772,7 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
 
         let mut total_policies = 0usize;
         for rt in table_router.all_shard_engines()? {
-            let policies = rt.auto_rag().list_policies_masked()?;
+            let policies = rt.auto_rag().list_policies()?;
             total_policies += policies.len();
             if !Arc::ptr_eq(&rt, &authority_after) {
                 assert!(
@@ -920,7 +920,7 @@ mod durability {
             chunk_tokens: 128,
             chunk_overlap: 0,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1 << 20,
             enabled: true,
         }
@@ -1140,7 +1140,7 @@ mod durability {
             chunk_tokens: 4096,
             chunk_overlap: 0,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1 << 20,
             enabled: true,
         }

@@ -28,9 +28,9 @@ pub use bucket::{
 };
 pub use policy::{
     AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, DerivationFingerprint,
-    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES, SecretRef,
-    SourceOwner, bucket_auto_index_policy_id, default_bucket_auto_index_table,
-    is_bucket_auto_index_policy_id, validate_free_form_policy_id, validate_policy_id,
+    MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES, SecretRef, SourceOwner,
+    bucket_auto_index_policy_id, default_bucket_auto_index_table, is_bucket_auto_index_policy_id,
+    validate_free_form_policy_id, validate_policy_id,
 };
 pub use status::{
     AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicyDlqPage,
@@ -192,24 +192,12 @@ mod tests {
 
     #[test]
     fn embed_endpoint_ssrf_redaction_and_policy_validation() -> Result<()> {
-        let valid = EmbedEndpointConfig {
-            endpoint_url: "https://api.example.com/v1/embeddings".into(),
-            model: "text-embedding-3-small".into(),
-            credentials: Some(SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            dimensions: 1536,
-            allow_local_loopback: false,
+        let reference = SecretRef {
+            secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
+            role_arn: "arn:gamja:iam::team-a:role/embed".into(),
         };
-        valid.validate()?;
-        let reference = valid.credentials.as_ref().unwrap();
         reference.verify_owner("team-a")?;
         assert!(reference.verify_owner("team-b").is_err());
-        let visible = serde_json::to_string(&valid.masked()).unwrap();
-        assert!(visible.contains(&reference.secret_arn));
-        assert!(!visible.contains("role_arn"));
-        assert!(valid.masked().validate().is_err());
         let mut wrong = reference.clone();
         wrong.role_arn = "arn:gamja:iam::team-b:role/embed".into();
         assert!(wrong.namespace().is_err());
@@ -231,30 +219,15 @@ mod tests {
             "https://metadata.google.internal/embed",
             "https://2130706433/embed",
         ] {
-            let cfg = EmbedEndpointConfig {
-                endpoint_url: bad.into(),
-                model: "m".into(),
-                credentials: None,
-                dimensions: 4,
-                allow_local_loopback: true,
-            };
-            assert!(cfg.validate().is_err(), "{bad}");
+            assert!(validate_embed_url(bad, true).is_err(), "{bad}");
         }
         for local in [
             "http://127.0.0.1:11434/api/embeddings",
             "http://[::1]:11434/api/embeddings",
             "http://localhost:8080/embed",
         ] {
-            let mut cfg = EmbedEndpointConfig {
-                endpoint_url: local.into(),
-                model: "m".into(),
-                credentials: None,
-                dimensions: 768,
-                allow_local_loopback: false,
-            };
-            assert!(cfg.validate().is_err());
-            cfg.allow_local_loopback = true;
-            cfg.validate()?;
+            assert!(validate_embed_url(local, false).is_err());
+            validate_embed_url(local, true)?;
         }
 
         let policy = CreateAutoRagPolicyReq {
@@ -267,7 +240,7 @@ mod tests {
             chunk_tokens: 256,
             chunk_overlap: 32,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 4 * 1024 * 1024,
             enabled: true,
         }
