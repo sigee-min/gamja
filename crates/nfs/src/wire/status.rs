@@ -16,7 +16,26 @@ use contracts::files::FilesError;
 
 impl From<FilesError> for NfsError {
     fn from(error: FilesError) -> Self {
-        Self(match error {
+        Self::from_operation("files", error)
+    }
+}
+
+impl NfsError {
+    pub(super) fn io_status(operation: &'static str, cause: &dyn std::fmt::Display) -> u32 {
+        use model::log::Field;
+        model::log::error(
+            "nfs",
+            "I/O failure",
+            &[
+                Field::str("operation", operation),
+                Field::display("cause", cause),
+            ],
+        );
+        IO
+    }
+
+    pub(crate) fn from_operation(operation: &'static str, error: impl Into<FilesError>) -> Self {
+        Self(match error.into() {
             FilesError::NotFound => NOENT,
             FilesError::Exists => EXIST,
             FilesError::NotDirectory => NOTDIR,
@@ -30,7 +49,7 @@ impl From<FilesError> for NfsError {
             FilesError::NoSpace => NOSPC,
             FilesError::Resource { .. } => RESOURCE,
             FilesError::Conflict { .. } => DELAY,
-            FilesError::Io { .. } => IO,
+            FilesError::Io { message } => Self::io_status(operation, &message),
         })
     }
 }
@@ -55,7 +74,7 @@ impl NfsError {
     pub fn for_handle(error: model::Error) -> Self {
         match error {
             model::Error::NotFound => Self(STALE),
-            other => Self::from(other),
+            other => Self::from_operation("resolve handle", other),
         }
     }
 }
