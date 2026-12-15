@@ -222,7 +222,7 @@ impl Authority {
             }
             authority
                 .revoke_owned_sts_credential(&credential.access_key_id, |row| {
-                    row.principal_id.as_deref() == Some(credential.principal.as_str())
+                    row.principal_id == credential.principal
                         && row.expires == credential.expiration
                         && row.session_policy_json.as_deref() == Some(scope.policy_json())
                         && row.inline_policy_json.is_none()
@@ -359,20 +359,9 @@ impl Authority {
 
         let credentials = self
             .persist_issued_credentials(Issued {
-                operator_revision: None,
-                identity,
-                role_arn: role_arn.clone(),
-                wire_role: None,
-                principal_id: None,
-                session_name: session_name.clone(),
-                expires,
-                revoked: false,
                 inline_policy_json,
                 session_policy_json,
-                chain_depth: 0,
-                revocation_epoch: None,
-                user_revocation_gen: None,
-                email_verified: None,
+                ..Issued::new(identity, &role_arn, &session_name, expires)?
             })
             .await?;
 

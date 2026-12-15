@@ -1817,12 +1817,22 @@ mod bulk {
         sts::key(&format!("ASIA{i:016X}")).unwrap()
     }
 
-    fn session() -> serde_json::Value {
-        serde_json::json!({
-            "identity": {"issuer": format!("{ISSUER}/"), "subject": "alice"},
-            "role_arn": ROLE, "session_name": "legacy", "expires": 4_000_000_000u64,
-            "revoked": false
-        })
+    fn session(issuer: &str, subject: &str) -> sts::Issued {
+        sts::Issued::new(
+            crate::identity::Identity {
+                issuer: issuer.into(),
+                subject: subject.into(),
+                ..Default::default()
+            },
+            ROLE,
+            "bulk",
+            4_000_000_000,
+        )
+        .unwrap()
+    }
+
+    fn alice() -> sts::Issued {
+        session(&format!("{ISSUER}/"), "alice")
     }
 
     fn revoked(auth: &Authority, i: usize) -> Result<bool> {
@@ -1836,19 +1846,19 @@ mod bulk {
         let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let auth = Authority::new(client, cfg).await?;
         for i in 1..=130 {
-            let mut row = session();
+            let mut row = alice();
             match i {
-                1 => row["revoked"] = true.into(),
-                2 => row["identity"]["provider"] = "local".into(),
-                3 => row["identity"]["issuer"] = "other".into(),
-                4 => row["identity"]["subject"] = "bob".into(),
-                5 => row["identity"]["tenant"] = "other".into(),
+                1 => row.revoked = true,
+                2 => row.identity.provider = crate::identity::IdentityProvider::Local,
+                3 => row = session("other", "alice"),
+                4 => row = session(&format!("{ISSUER}/"), "bob"),
+                5 => row.identity.tenant = Some("other".into()),
                 128 => {}
                 129 | 130 => {
-                    row["identity"]["tenant"] = "acme".into();
-                    row["user_revocation_gen"] = 4.into();
+                    row.identity.tenant = Some("acme".into());
+                    row.user_revocation_gen = Some(4);
                 }
-                _ => row["user_revocation_gen"] = 5.into(),
+                _ => row.user_revocation_gen = Some(5),
             }
             auth.records.save(&key(i), &records::encode(&row)?)?;
         }
@@ -1868,7 +1878,7 @@ mod bulk {
     async fn suspension_invalidates_before_and_after_partial_failure() -> Result<()> {
         let client = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
         let auth = Authority::new(client, Config::new(ISSUER)?).await?;
-        let raw = records::encode(&session())?;
+        let raw = records::encode(&alice())?;
         auth.records.save(&key(1), &raw)?;
         auth.records.save(&key(2), b"{")?;
         let epoch = auth.local_revocation_epoch();
@@ -1890,7 +1900,7 @@ mod bulk {
         let table = Arc::new(ConflictInjectingTable::new(0));
         let client = PlatformTableClient::from_unified(table.clone());
         let auth = Authority::new(client, Config::new(ISSUER)?).await?;
-        let original = records::encode(&session())?;
+        let original = records::encode(&alice())?;
         let epoch = auth.local_revocation_epoch();
         for case in 0..3 {
             auth.records.save(&key(1), &original)?;
@@ -1899,10 +1909,10 @@ mod bulk {
             *table.before_credential.lock() = Some((
                 key(1),
                 Box::new(move || {
-                    let mut row = session();
+                    let mut row = alice();
                     match case {
-                        0 => row["user_revocation_gen"] = 5.into(),
-                        1 => row["identity"]["issuer"] = "other".into(),
+                        0 => row.user_revocation_gen = Some(5),
+                        1 => row = session("other", "alice"),
                         _ => {
                             store
                                 .apply(&[AuthRecordMutation::delete(
@@ -1945,12 +1955,10 @@ mod bulk {
         let reader = Authority::new(client, Config::new(ISSUER)?).await?;
         let epoch = reader.local_revocation_epoch();
         for i in 1..=3 {
-            writer
-                .records
-                .save(&key(i), &records::encode(&session())?)?;
+            writer.records.save(&key(i), &records::encode(&alice())?)?;
         }
-        let mut service = session();
-        service["identity"]["provider"] = "local".into();
+        let mut service = alice();
+        service.identity.provider = crate::identity::IdentityProvider::Local;
         writer.records.save(&key(4), &records::encode(&service)?)?;
         let weak = Arc::downgrade(&table);
         let peer = reader.clone();

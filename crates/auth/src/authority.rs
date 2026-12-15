@@ -93,7 +93,6 @@ impl Authority {
         config.validate()?;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
-        sts::migrate_persisted_sts_roles(records.clone()).await?;
         let auth = Self::assemble(
             tables,
             config,

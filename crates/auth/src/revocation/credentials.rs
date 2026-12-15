@@ -141,7 +141,6 @@ impl Authority {
                     .json::<Issued>(key.clone())
                     .await?
                     .ok_or(Error::NotFound)?;
-                issued.normalize_loaded_role()?;
                 if issued.revoked {
                     return Ok(CasStep::Done(None));
                 }
@@ -219,7 +218,6 @@ impl Authority {
                 if issued.revoked {
                     return Ok(CasStep::Done(RevokeCommit::AlreadyRevoked));
                 }
-                issued.normalize_loaded_role()?;
                 issued.revoked = true;
                 let (epoch_mut, next) = self.load_epoch_mutation().await?;
                 Ok(CasStep::Apply {
@@ -293,7 +291,6 @@ impl Authority {
                 if issued.revoked {
                     return Ok(CasStep::Done(None));
                 }
-                issued.normalize_loaded_role()?;
                 issued.revoked = true;
                 let (epoch_mut, next) = self.load_epoch_mutation().await?;
                 Ok(CasStep::Apply {
@@ -415,7 +412,6 @@ impl Authority {
                     if issued.revoked || !eligible(&issued) {
                         return Ok(CasStep::Done(None));
                     }
-                    issued.normalize_loaded_role()?;
                     issued.revoked = true;
                     let local = self.local_revocation_epoch.load(Ordering::Acquire);
                     let mut changes = vec![AuthRecordMutation::put(
@@ -474,7 +470,6 @@ impl Authority {
                         {
                             return Ok(CasStep::Done(None));
                         }
-                        issued.normalize_loaded_role()?;
                         issued.revoked = true;
                         let (epoch_mut, next) = self.load_epoch_mutation().await?;
                         Ok(CasStep::Apply {

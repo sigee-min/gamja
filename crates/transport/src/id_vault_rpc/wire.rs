@@ -102,19 +102,3 @@ fn deserialize_value<'de, D: serde::Deserializer<'de>>(
         .map(Zeroizing::new)
         .map_err(|_| serde::de::Error::custom("invalid secret value encoding"))
 }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImportAutoRagSecretRequest {
-    pub account_id: String,
-    pub policy_id: String,
-    #[serde(serialize_with = "serialize_exposed")]
-    pub api_key: SecretString,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ImportedAutoRagSecret {
-    pub secret_arn: String,
-    pub role_arn: String,
-}

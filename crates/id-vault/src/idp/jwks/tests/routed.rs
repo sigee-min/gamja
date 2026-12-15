@@ -80,12 +80,12 @@ impl Client {
     }
 }
 
-fn race(a: &Client, b: &Client, rotate: bool) -> Result<Signer> {
+fn race(a: &Client, b: &Client) -> Result<Signer> {
     let first = snapshot(&a.store)?;
     let second = snapshot(&b.store)?;
     std::thread::scope(|scope| {
-        let other = scope.spawn(move || publish(&a.store, &a.keys, first, rotate));
-        let winner = publish(&b.store, &b.keys, second, rotate)?;
+        let other = scope.spawn(move || publish(&a.store, &a.keys, first));
+        let winner = publish(&b.store, &b.keys, second)?;
         assert!(other.join().unwrap()? == winner);
         Ok(winner)
     })
@@ -114,9 +114,9 @@ fn check_abort(cluster: &K4TableCluster, client: &Client) -> Result<()> {
     let before = storage(cluster)?;
     let mut broken = snapshot(&client.store)?;
     // The pointer condition passes but retirement fails inside the transaction.
-    broken.key.as_mut().unwrap().1.clear();
+    broken.as_mut().unwrap().key.1.clear();
     assert!(matches!(
-        publish(&client.store, &client.keys, broken, true),
+        publish(&client.store, &client.keys, broken),
         Err(Error::Conflict(_))
     ));
     assert!(
@@ -160,9 +160,9 @@ async fn publication_survives_abort_restart_and_follower_promotion() -> Result<(
         for engine in &cluster.primary_engines {
             assert!(engine.table_metrics(ids.vault_kms_audit)?.item_count > 0);
         }
-        let original = race(&a, &b, false)?;
+        let original = race(&a, &b)?;
         assert_keys(&a.store, &a.keys, &original, 1)?;
-        let winner = race(&a, &b, true)?;
+        let winner = race(&a, &b)?;
         assert_ne!(winner.0, original.0);
         check_abort(&cluster, &a)?;
         for client in [&a, &b] {
@@ -227,7 +227,7 @@ fn recover_and_promote(root: &Path, ids: VaultTables) -> Result<()> {
     for client in [&a, &b] {
         assert_keys(&client.store, &client.keys, &winner, 2)?;
     }
-    let next = race(&a, &b, true)?;
+    let next = race(&a, &b)?;
     assert_ne!(next.0, winner.0);
     check_abort(&cluster, &b)?;
     for client in [&a, &b] {

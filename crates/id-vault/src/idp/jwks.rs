@@ -8,7 +8,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use contracts::table::{AttributeValue, Item, TransactWriteAction, TransactWriteReq};
+use contracts::table::{AttributeValue, TransactWriteAction, TransactWriteReq};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use model::{
     Error, Result,
@@ -135,6 +135,7 @@ pub(crate) fn build_claims_struct(input: &ClaimsInput<'_>) -> Result<OidcClaims>
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct StoredJwkKey {
     pub(crate) kid: String,
     retired_at_ms: Option<u64>,
@@ -152,14 +153,15 @@ const ACTIVE: &str = "ACTIVE";
 type Signer = (String, Zeroizing<Vec<u8>>);
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Pointer {
     kid: String,
     generation: u64,
 }
 
 struct Snapshot {
-    pointer: Option<(Pointer, String)>,
-    key: Option<(StoredJwkKey, String)>,
+    pointer: (Pointer, String),
+    key: (StoredJwkKey, String),
 }
 
 fn pointer(store: &VaultStore) -> Result<Option<(Pointer, String)>> {
@@ -197,10 +199,7 @@ fn pointed_key(
     ))
 }
 
-fn visit_keys(
-    store: &VaultStore,
-    mut visit: impl FnMut(&Item, StoredJwkKey) -> Result<()>,
-) -> Result<()> {
+fn visit_keys(store: &VaultStore, mut visit: impl FnMut(StoredJwkKey) -> Result<()>) -> Result<()> {
     store.visit_pk_after(store.ids.idp_tokens, PK_JWKS_PREFIX, None, None, |item| {
         let Some(AttributeValue::S(sk)) = item.get("sk") else {
             return Err(Error::corruption("missing JWKS sort key"));
@@ -212,44 +211,26 @@ fn visit_keys(
         if key.kid != *sk {
             return Err(Error::corruption("JWKS kid mismatch"));
         }
-        visit(item, key)
+        visit(key)
     })
 }
 
-fn snapshot(store: &VaultStore) -> Result<Snapshot> {
-    let mut current = pointer(store)?;
-    let mut key = None;
-    if current.is_none() {
-        // Legacy flags are input to the first CAS only. A concurrent publisher
-        // may have changed the partition between pages, so recheck the pointer.
-        #[derive(Deserialize)]
-        struct Legacy {
-            active: bool,
-        }
-        let scan = visit_keys(store, |item, candidate| {
-            if !decode_payload::<Legacy>(item)?.active {
-                return Ok(());
+fn snapshot(store: &VaultStore) -> Result<Option<Snapshot>> {
+    let mut pointer = match pointer(store)? {
+        Some(ptr) => ptr,
+        None => {
+            if store
+                .query_pk(store.ids.idp_tokens, PK_JWKS_PREFIX, None, true, 1)?
+                .is_empty()
+            {
+                return Ok(None);
             }
-            let Some(AttributeValue::S(raw)) = item.get("payload") else {
-                return Err(Error::corruption("missing JWK payload"));
-            };
-            if key.replace((candidate, raw.clone())).is_some() {
-                return Err(Error::corruption("ambiguous legacy JWKS signers"));
-            }
-            Ok(())
-        });
-        current = pointer(store)?;
-        if current.is_none() {
-            scan?;
+            // A concurrent bootstrap may have published the pointer and key together.
+            pointer(store)?.ok_or_else(|| Error::corruption("JWKS keys without signer pointer"))?
         }
-    }
-    if let Some(ptr) = &mut current {
-        key = Some(pointed_key(store, ptr)?);
-    }
-    Ok(Snapshot {
-        pointer: current,
-        key,
-    })
+    };
+    let key = pointed_key(store, &mut pointer)?;
+    Ok(Some(Snapshot { pointer, key }))
 }
 
 fn unseal(keys: &KeyHierarchy, key: StoredJwkKey) -> Result<Signer> {
@@ -262,17 +243,14 @@ fn unseal(keys: &KeyHierarchy, key: StoredJwkKey) -> Result<Signer> {
 }
 
 pub fn ensure_signing_key(store: &VaultStore, keys: &KeyHierarchy) -> Result<Signer> {
-    let state = snapshot(store)?;
-    if state.pointer.is_some()
-        && let Some((key, _)) = state.key
-    {
-        return unseal(keys, key);
+    match snapshot(store)? {
+        Some(state) => unseal(keys, state.key.0),
+        None => publish(store, keys, None),
     }
-    publish(store, keys, state, false)
 }
 
 pub fn rotate_signing_key(store: &VaultStore, keys: &KeyHierarchy) -> Result<Signer> {
-    publish(store, keys, snapshot(store)?, true)
+    publish(store, keys, snapshot(store)?)
 }
 
 fn generate(keys: &KeyHierarchy) -> Result<(StoredJwkKey, Zeroizing<Vec<u8>>)> {
@@ -317,46 +295,31 @@ fn put(
     })
 }
 
-fn publish(
-    store: &VaultStore,
-    keys: &KeyHierarchy,
-    state: Snapshot,
-    rotate: bool,
-) -> Result<Signer> {
-    let (generation, expected) = match &state.pointer {
-        Some((ptr, raw)) => (
-            ptr.generation
-                .checked_add(1)
-                .ok_or_else(|| Error::corruption("JWKS generation overflow"))?,
-            Some(raw.as_str()),
-        ),
-        None => (1, None),
-    };
-
+fn publish(store: &VaultStore, keys: &KeyHierarchy, state: Option<Snapshot>) -> Result<Signer> {
+    let (key, der) = generate(keys)?;
     let mut items = Vec::with_capacity(3);
-    let mut retired = None;
-    let signer = match state.key {
-        Some((old, raw)) if !rotate => {
+    let (generation, expected, retired) = match state {
+        Some(Snapshot {
+            pointer: (ptr, previous),
+            key: (mut old, raw),
+        }) => {
+            let generation = ptr
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| Error::corruption("JWKS generation overflow"))?;
+            old.retired_at_ms = Some(now_ms());
+            old.retirement_confirmed_at_ms = None;
             items.push(put(store, &old.kid, &old, Some(&raw))?);
-            unseal(keys, old)?
+            (generation, Some(previous), Some(old))
         }
-        outgoing => {
-            let (key, der) = generate(keys)?;
-            if let Some((mut old, raw)) = outgoing {
-                old.retired_at_ms = Some(now_ms());
-                old.retirement_confirmed_at_ms = None;
-                items.push(put(store, &old.kid, &old, Some(&raw))?);
-                retired = Some(old);
-            }
-            items.push(put(store, &key.kid, &key, None)?);
-            (key.kid, der)
-        }
+        None => (1, None, None),
     };
+    items.push(put(store, &key.kid, &key, None)?);
     let ptr = Pointer {
-        kid: signer.0.clone(),
+        kid: key.kid.clone(),
         generation,
     };
-    items.insert(0, put(store, ACTIVE, &ptr, expected)?);
+    items.insert(0, put(store, ACTIVE, &ptr, expected.as_deref())?);
     match store
         .table
         .transact_write(&TransactWriteReq::untokenized(items))
@@ -370,15 +333,14 @@ fn publish(
             {
                 eprintln!("JWKS rotation committed, retaining key with unconfirmed retirement");
             }
-            Ok(signer)
+            Ok((key.kid, der))
         }
         Err(e @ Error::Conflict(_)) => {
             let Some(mut winner) = pointer(store)? else {
                 return Err(e);
             };
-            // Adopting the legacy signer advances the pointer without rotating it.
-            if Some(winner.1.as_str()) == expected
-                || retired.as_ref().is_some_and(|old| old.kid == winner.0.kid)
+            if winner.0.generation < generation
+                || retired.is_some_and(|old| old.kid == winner.0.kid)
             {
                 return Err(e);
             }
@@ -410,8 +372,8 @@ fn verification_keys(store: &VaultStore, active: &str, now: u64) -> Result<serde
     let mut jwks = Vec::new();
     let mut found = false;
     let leeway = Validation::new(Algorithm::ES256).leeway;
-    visit_keys(store, |_, k| {
-        // Unknown retirement (including legacy keys) has no safe expiry.
+    visit_keys(store, |k| {
+        // Unconfirmed retirement has no safe expiry.
         // JWT validation accepts equality at exp + leeway.
         if let Some(ms) = k.retirement_confirmed_at_ms
             && now

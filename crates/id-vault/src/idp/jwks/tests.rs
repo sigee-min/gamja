@@ -15,7 +15,7 @@ fn assert_keys(
     assert_eq!(ptr.kid, winner.0);
     assert_eq!(ptr.generation, count as u64);
     let mut seen = 0;
-    visit_keys(store, |_, key| {
+    visit_keys(store, |key| {
         seen += 1;
         assert_eq!(key.retired_at_ms.is_none(), key.kid == ptr.kid);
         Ok(())
@@ -26,6 +26,37 @@ fn assert_keys(
     let public = doc["keys"].as_array().unwrap();
     assert_eq!(public.len(), 1);
     assert_eq!(public[0]["kid"], winner.0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn tokens_signed_before_and_after_rotation_verify_by_kid() -> Result<()> {
+    let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
+    h.svc.keys.try_bootstrap_auto_unseal()?;
+    let store = &h.svc.store;
+    let keys = &h.svc.keys;
+    let now = now_secs();
+    let claims: OidcClaims = serde_json::from_value(serde_json::json!({
+        "iss": "https://issuer.test", "aud": "client", "sub": "alice", "tenant": "root",
+        "iat": now, "exp": now + 60, "jti": "rotation"
+    }))
+    .unwrap();
+    let first = ensure_signing_key(store, keys)?.0;
+    let before = sign_jwt(store, keys, &claims)?;
+    let next = rotate_signing_key(store, keys)?.0;
+    assert_ne!(first, next);
+    let after = sign_jwt(store, keys, &claims)?;
+    for (token, kid) in [(before, first), (after, next)] {
+        assert_eq!(jsonwebtoken::decode_header(&token).unwrap().kid, Some(kid));
+        assert_eq!(
+            verify_token_with_audience(store, &claims.iss, &token, &["client"])?.sub,
+            claims.sub
+        );
+        assert!(matches!(
+            verify_token_with_audience(store, &claims.iss, &token, &["other"]),
+            Err(Error::Unauthorized)
+        ));
+    }
     Ok(())
 }
 
@@ -63,69 +94,77 @@ async fn signer_follows_rotation_between_pointer_and_key_reads() -> Result<()> {
 }
 
 #[tokio::test]
-async fn adopting_a_legacy_signer_cannot_satisfy_a_concurrent_rotation() -> Result<()> {
+async fn legacy_signer_is_never_adopted_or_overwritten() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
     h.svc.keys.try_bootstrap_auto_unseal()?;
     let store = &h.svc.store;
     let keys = &h.svc.keys;
-    let (key, der) = generate(keys)?;
+    let (key, _) = generate(keys)?;
     let mut legacy = serde_json::to_value(&key).unwrap();
-    legacy["active"] = true.into();
+    for active in [true, false] {
+        legacy["active"] = active.into();
+        store.put_json(
+            store.ids.idp_tokens,
+            PK_JWKS_PREFIX,
+            &key.kid,
+            &legacy,
+            |_| {},
+        )?;
+        assert!(matches!(
+            ensure_signing_key(store, keys),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            rotate_signing_key(store, keys),
+            Err(Error::Corruption(_))
+        ));
+        assert!(pointer(store)?.is_none());
+        let stored = store
+            .get_json_with_raw::<serde_json::Value>(store.ids.idp_tokens, PK_JWKS_PREFIX, &key.kid)?
+            .unwrap();
+        assert_eq!(stored.0, legacy);
+    }
     store.put_json(
         store.ids.idp_tokens,
         PK_JWKS_PREFIX,
-        &key.kid,
-        &legacy,
+        ACTIVE,
+        &Pointer {
+            kid: key.kid,
+            generation: 1,
+        },
         |_| {},
     )?;
-    let ensure = snapshot(store)?;
-    let rotation = snapshot(store)?;
-    assert!(ensure.pointer.is_none() && rotation.pointer.is_none());
-    let adopted = publish(store, keys, ensure, false)?;
-    assert!(adopted == (key.kid, der));
     assert!(matches!(
-        publish(store, keys, rotation, true),
-        Err(Error::Conflict(_))
+        ensure_signing_key(store, keys),
+        Err(Error::Corruption(_))
     ));
-    assert_keys(store, keys, &adopted, 1)?;
-    let next = rotate_signing_key(store, keys)?;
-    assert_ne!(next.0, adopted.0);
-    assert_keys(store, keys, &next, 2)
+    assert!(matches!(
+        rotate_signing_key(store, keys),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
 }
 
 #[tokio::test]
-async fn bootstrap_rejects_ambiguity_and_preserves_verification_keys_across_pages() -> Result<()> {
+async fn rotation_preserves_verification_keys_across_pages() -> Result<()> {
     let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([1; 32]))).await?;
     h.svc.keys.try_bootstrap_auto_unseal()?;
     let store = h.svc.store.clone();
     let keys = h.svc.keys.clone();
-    let (key, der) = generate(&keys)?;
-    let legacy = |kid: &str, active: bool| -> Result<()> {
-        let mut value = serde_json::to_value(&key).unwrap();
-        value["kid"] = kid.into();
-        value["active"] = active.into();
-        value.as_object_mut().unwrap().remove("retired_at_ms");
-        store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, kid, &value, |_| {})
-    };
+    let first = ensure_signing_key(&store, &keys)?;
+    let (mut old, _) = generate(&keys)?;
+    old.retired_at_ms = Some(now_ms());
     let prior = contracts::table::MAX_QUERY_LIMIT;
     for i in 0..prior {
-        legacy(&format!("before-{i}"), i == 0)?;
+        old.kid = format!("before-{i}");
+        store.put_json(store.ids.idp_tokens, PK_JWKS_PREFIX, &old.kid, &old, |_| {})?;
     }
-    legacy(&key.kid, true)?;
-    assert!(matches!(
-        ensure_signing_key(&store, &keys),
-        Err(Error::Corruption(_))
-    ));
-    assert!(rotate_signing_key(&store, &keys).is_err());
-    assert!(pointer(&store)?.is_none());
-    legacy("before-0", false)?;
-    assert_eq!(ensure_signing_key(&store, &keys)?, (key.kid.clone(), der));
     let next = rotate_signing_key(&store, &keys)?;
-    assert_ne!(next.0, key.kid);
+    assert_ne!(next.0, first.0);
     let doc = jwks_document(&store, &keys)?;
     let public = doc["keys"].as_array().unwrap();
     assert_eq!(public.len(), prior + 2);
-    for kid in [&key.kid, &next.0] {
+    for kid in [&first.0, &next.0] {
         assert!(public.iter().any(|jwk| jwk["kid"] == *kid));
     }
     // A corrupt verification row beyond the first page fails the whole document.

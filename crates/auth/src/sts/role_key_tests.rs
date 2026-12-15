@@ -229,26 +229,19 @@ async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
     let max_name = "s".repeat(64);
     let oversized_name = "s".repeat(65);
     let role = ROLE_SPELLINGS[0];
-    let direct_issued = |role: &str, name: &str| Issued {
-        operator_revision: None,
-        identity: Identity {
-            provider: IdentityProvider::Local,
-            issuer: "lambda.amazonaws.com".into(),
-            subject: "test-subject".into(),
-            ..Identity::default()
-        },
-        role_arn: role.into(),
-        wire_role: None,
-        principal_id: None,
-        session_name: name.into(),
-        expires: crate::now().unwrap() + 900,
-        revoked: false,
-        inline_policy_json: None,
-        session_policy_json: None,
-        chain_depth: 0,
-        revocation_epoch: None,
-        user_revocation_gen: None,
-        email_verified: None,
+    let direct_issued = |role: &str, name: &str| {
+        Issued::new(
+            Identity {
+                provider: IdentityProvider::Local,
+                issuer: "lambda.amazonaws.com".into(),
+                subject: "test-subject".into(),
+                ..Identity::default()
+            },
+            role,
+            name,
+            crate::now().unwrap() + 900,
+        )
+        .unwrap()
     };
     for (name, valid) in [
         ("ab", true),
@@ -466,7 +459,7 @@ async fn check_wire_identity(
 }
 
 #[tokio::test]
-async fn persisted_aws_and_gamja_sessions_upgrade_without_losing_identity_or_role_invalidation() {
+async fn persisted_aws_and_gamja_sessions_retain_identity_and_restrictions() {
     let tables = mem_tables();
     let authority = Authority::new(tables.clone(), loopback_cfg())
         .await
@@ -481,6 +474,7 @@ async fn persisted_aws_and_gamja_sessions_upgrade_without_losing_identity_or_rol
                     role_arn: spelling,
                     role_session_name: "inv-1",
                     duration_seconds: Some(900),
+                    policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::allowed-bucket/one"}]}"#),
                     ..AssumeRoleRequest::default()
                 },
             )
@@ -488,96 +482,154 @@ async fn persisted_aws_and_gamja_sessions_upgrade_without_losing_identity_or_rol
             .unwrap();
         let key = crate::sts::key(&assumed.credentials.access_key_id).unwrap();
         let raw = authority.records.load(&key).unwrap().unwrap();
-        // Exact pre-hard-cut JSON shape: original role ARN and no wire-style field.
-        let mut row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        row["role_arn"] = serde_json::Value::String(spelling.into());
-        row.as_object_mut().unwrap().remove("wire_role");
-        row.as_object_mut().unwrap().remove("principal_id");
-        authority
-            .records
-            .save(&key, &serde_json::to_vec(&row).unwrap())
-            .unwrap();
-        let issued: crate::sts::Issued = serde_json::from_value(row).unwrap();
-        let legacy_principal = issued.identity.principal(spelling);
-        credentials.push((assumed.credentials, legacy_principal));
+        credentials.push((assumed.credentials, raw));
     }
     drop(authority);
 
-    // Gateways can resolve existing records without mutating the credential table.
-    let verifier = Authority::open_readonly(tables.clone(), loopback_cfg())
-        .await
-        .unwrap();
-    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
-        check_wire_identity(&verifier, credentials, spelling).await;
-        let session = verifier
-            .signing_session(&credentials.access_key_id)
+    for auth in [
+        Authority::open_readonly(tables.clone(), loopback_cfg())
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(session.role_arn(), CANONICAL_ROLE);
-        assert_eq!(&session.credential.principal, legacy_principal);
-        let raw = verifier
-            .records
-            .load(&crate::sts::key(&credentials.access_key_id).unwrap())
-            .unwrap()
-            .unwrap();
-        let row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(row["role_arn"], *spelling);
-        assert!(row.get("wire_role").is_none());
-    }
-    verifier.sts_cache.invalidate_role(CANONICAL_ROLE);
-    for (credentials, _) in &credentials {
-        assert!(verifier.sts_cache.get(&credentials.access_key_id).is_none());
-    }
-    drop(verifier);
-
-    // Credential authority startup rewrites the persisted records with revision CAS.
-    let authority = Authority::new(tables.clone(), loopback_cfg())
-        .await
-        .unwrap();
-    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
-        let key = crate::sts::key(&credentials.access_key_id).unwrap();
-        let raw = authority.records.load(&key).unwrap().unwrap();
-        let row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(row["role_arn"], CANONICAL_ROLE);
-        assert!(row["wire_role"].is_object());
-        assert_eq!(row["principal_id"], *legacy_principal);
-        check_wire_identity(&authority, credentials, spelling).await;
-    }
-    drop(authority);
-    let authority = Authority::new(tables, loopback_cfg()).await.unwrap();
-    for (spelling, (credentials, legacy_principal)) in ROLE_SPELLINGS.iter().zip(&credentials) {
-        check_wire_identity(&authority, credentials, spelling).await;
-        assert_eq!(
-            &authority
-                .signing_session(&credentials.access_key_id)
+            .unwrap(),
+        Authority::new(tables.clone(), loopback_cfg())
+            .await
+            .unwrap(),
+    ] {
+        for (spelling, (creds, original)) in ROLE_SPELLINGS.iter().zip(&credentials) {
+            check_wire_identity(&auth, creds, spelling).await;
+            let session = auth
+                .signing_session(&creds.access_key_id)
                 .await
                 .unwrap()
-                .unwrap()
-                .credential
-                .principal,
-            legacy_principal
-        );
-        assert!(
-            authority
-                .sts_cache
-                .get(&credentials.access_key_id)
-                .is_some()
-        );
+                .unwrap();
+            assert_eq!(session.role_arn(), CANONICAL_ROLE);
+            assert_eq!(session.credential.principal, creds.principal);
+            assert!(
+                session
+                    .allows("s3:GetObject", "arn:aws:s3:::allowed-bucket/one")
+                    .unwrap()
+            );
+            assert!(
+                !session
+                    .allows("s3:GetObject", "arn:aws:s3:::allowed-bucket/two")
+                    .unwrap()
+            );
+            let key = crate::sts::key(&creds.access_key_id).unwrap();
+            assert_eq!(&auth.records.load(&key).unwrap().unwrap(), original);
+            assert!(auth.sts_cache.get(&creds.access_key_id).is_some());
+        }
+        auth.sts_cache.invalidate_role(CANONICAL_ROLE);
+        for (creds, _) in &credentials {
+            assert!(auth.sts_cache.get(&creds.access_key_id).is_none());
+        }
     }
-    authority.sts_cache.invalidate_role(CANONICAL_ROLE);
-    for (credentials, _) in &credentials {
+
+    let access = &credentials[0].0.access_key_id;
+    let writer = Authority::new(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    writer.commit_sts_session_revocation(access).await.unwrap();
+    drop(writer);
+    let reopened = Authority::new(tables, loopback_cfg()).await.unwrap();
+    assert!(reopened.signing_session(access).await.unwrap().is_none());
+    assert!(reopened.lookup(access).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn malformed_sts_identity_fails_closed_without_writeback() {
+    let tables = mem_tables();
+    let auth = Authority::new(tables.clone(), loopback_cfg())
+        .await
+        .unwrap();
+    seed_lambda_role(&auth);
+    let creds = auth
+        .assume_role_as_service(
+            "lambda.amazonaws.com",
+            AssumeRoleRequest {
+                role_arn: ROLE_SPELLINGS[0],
+                role_session_name: "inv-1",
+                duration_seconds: Some(900),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .credentials;
+    let access = &creds.access_key_id;
+    let key = crate::sts::key(access).unwrap();
+    let original = auth.records.load(&key).unwrap().unwrap();
+    drop(auth);
+    let scim_user = serde_json::from_value(serde_json::json!({
+        "id": "alice", "user_name": "alice", "active": false, "updated_at": 1
+    }))
+    .unwrap();
+    for field in [
+        "wire_role",
+        "principal_id",
+        "account",
+        "partition",
+        "principal",
+        "role_arn",
+    ] {
+        let mut row: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        match field {
+            "account" => row["wire_role"]["account"] = "other".into(),
+            "partition" => row["wire_role"]["partition"] = "unknown".into(),
+            "principal" => row["principal_id"] = "wrong".into(),
+            "role_arn" => row["role_arn"] = ROLE_SPELLINGS[0].into(),
+            _ => {
+                row.as_object_mut().unwrap().remove(field).unwrap();
+            }
+        }
+        let bytes = serde_json::to_vec(&row).unwrap();
+        let writer = Authority::new(tables.clone(), loopback_cfg())
+            .await
+            .unwrap();
+        writer.records.save(&key, &bytes).unwrap();
+        drop(writer);
+        let auth = Authority::new(tables.clone(), loopback_cfg())
+            .await
+            .unwrap();
         assert!(
-            authority
-                .sts_cache
-                .get(&credentials.access_key_id)
-                .is_none()
+            matches!(
+                auth.signing_session(access).await,
+                Err(model::Error::Corruption(_))
+            ),
+            "{field}"
         );
+        assert!(
+            matches!(auth.issued(access).await, Err(model::Error::Corruption(_))),
+            "{field}"
+        );
+        assert!(
+            matches!(
+                auth.revoke_service_sts_credential("lambda.amazonaws.com", access)
+                    .await,
+                Err(model::Error::Corruption(_))
+            ),
+            "{field}"
+        );
+        assert!(matches!(
+            auth.commit_sts_session_revocation(access).await,
+            Err(model::Error::Corruption(_))
+        ));
+        assert!(matches!(
+            auth.revoke_sts_access_key_internal(access).await,
+            Err(model::Error::Corruption(_))
+        ));
+        assert!(matches!(
+            auth.revoke_sts_sessions_for_user("issuer", "root", "alice"),
+            Err(model::Error::Corruption(_))
+        ));
+        assert!(matches!(
+            auth.revoke_sts_for_scim_user(&scim_user).await,
+            Err(model::Error::Corruption(_))
+        ));
+        assert_eq!(auth.records.load(&key).unwrap().unwrap(), bytes);
     }
 }
 
 #[tokio::test]
-async fn persisted_sts_record_at_previous_size_ceiling_upgrades() {
+async fn persisted_sts_record_at_previous_size_ceiling_survives_restart() {
     const PREVIOUS_MAX_RECORD: usize = 60 * 1024;
     let tables = mem_tables();
     let authority = Authority::new(tables.clone(), loopback_cfg())
@@ -599,9 +651,6 @@ async fn persisted_sts_record_at_previous_size_ceiling_upgrades() {
     let key = crate::sts::key(&assumed.credentials.access_key_id).unwrap();
     let raw = authority.records.load(&key).unwrap().unwrap();
     let mut row: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-    row["role_arn"] = serde_json::Value::String(ROLE_SPELLINGS[0].into());
-    row.as_object_mut().unwrap().remove("wire_role");
-    row.as_object_mut().unwrap().remove("principal_id");
     // Fill the historical record budget using valid bounded individual claims.
     'fill: for group in 0..8 {
         for count in 0..8 {
@@ -631,11 +680,11 @@ async fn persisted_sts_record_at_previous_size_ceiling_upgrades() {
     issued.identity.validate().unwrap();
     authority.records.save(&key, &raw).unwrap();
     drop(authority);
-    let upgraded = Authority::new(tables, loopback_cfg()).await.unwrap();
-    let new_raw = upgraded.records.load(&key).unwrap().unwrap();
-    assert!(new_raw.len() > PREVIOUS_MAX_RECORD);
-    check_wire_identity(&upgraded, &assumed.credentials, ROLE_SPELLINGS[0]).await;
-    let session = upgraded
+    let reopened = Authority::new(tables, loopback_cfg()).await.unwrap();
+    let new_raw = reopened.records.load(&key).unwrap().unwrap();
+    assert_eq!(new_raw, raw);
+    check_wire_identity(&reopened, &assumed.credentials, ROLE_SPELLINGS[0]).await;
+    let session = reopened
         .signing_session(&assumed.credentials.access_key_id)
         .await
         .unwrap()

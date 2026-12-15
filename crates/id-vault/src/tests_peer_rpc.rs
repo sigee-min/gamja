@@ -23,8 +23,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::id_vault_rpc::{
     AssumeRoleAsServiceRequest, AssumeRoleWithWebIdentityRequest, IdVaultRpc,
-    ImportAutoRagSecretRequest, ImportedAutoRagSecret, ResolveServiceSecretRequest, Service,
-    WebIdentityPort,
+    ResolveServiceSecretRequest, Service, WebIdentityPort,
 };
 
 pub(crate) const EXEC_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
@@ -439,19 +438,31 @@ async fn peer_rpc_only_roles_are_kept_off_the_front_door_and_unlisted_roles_off_
 const AUTO_RAG_ROLE: &str = "gamja-auto-rag-service-role";
 const KEY: &str = "unit-test-redacted-embedding-key";
 
-fn import_request(account: &str, policy: &str) -> ImportAutoRagSecretRequest {
-    ImportAutoRagSecretRequest {
-        account_id: account.into(),
-        policy_id: policy.into(),
-        api_key: KEY.into(),
-    }
+fn secret_payload() -> Vec<u8> {
+    serde_json::to_vec(&json!({"api_key": KEY})).unwrap()
 }
 
-fn resolve_request(account: &str, imported: &ImportedAutoRagSecret) -> ResolveServiceSecretRequest {
+fn seed_reference(listener: &Listener, account: &str) -> ResolveServiceSecretRequest {
+    let secret_arn = listener
+        ._vault
+        .svc
+        .secrets
+        .seed_service_secret(account, "embeddings/docs", &secret_payload())
+        .unwrap();
+    let reference = contracts::auto_rag::SecretRef {
+        role_arn: contracts::authz::Arn::iam_role(account, AUTO_RAG_ROLE).to_gamja_arn(),
+        secret_arn,
+    };
+    reference.verify_owner(account).unwrap();
+    edit_role(listener, account, BEDROCK_SERVICE_PRINCIPAL, Some(json!({
+        "Version":"2012-10-17","Statement":[{
+            "Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":reference.secret_arn
+        }]
+    }).to_string()));
     ResolveServiceSecretRequest {
         account_id: account.into(),
-        role_arn: imported.role_arn.clone(),
-        secret_arn: imported.secret_arn.clone(),
+        role_arn: reference.role_arn,
+        secret_arn: reference.secret_arn,
         service: Service::AutoRag,
     }
 }
@@ -488,81 +499,15 @@ fn edit_role(
     }).unwrap();
 }
 
-fn assert_one_secret(listener: &Listener, namespace: &str, policy: &str) {
-    let svc = &listener._vault.svc;
-    let name = format!("_gamja/auto-rag/{policy}");
-    let items = svc
-        .store
-        .query_pk(
-            svc.store.ids.vault_secrets,
-            &crate::secrets::secret_pk(namespace, "main", &name),
-            None,
-            true,
-            10,
-        )
-        .unwrap();
-    assert_eq!(items.len(), 2, "one metadata row and one version row");
-}
-
-fn assert_canonical_role(listener: &Listener, namespace: &str, account: &str) {
-    let roles = listener
-        .authority()
-        .authz_store()
-        .list_roles(namespace, None, 10)
-        .unwrap();
-    let roles = roles
-        .items
-        .iter()
-        .filter(|r| r.name == AUTO_RAG_ROLE)
-        .collect::<Vec<_>>();
-    assert_eq!(roles.len(), 1);
-    let role = roles[0];
-    assert!(role.enabled);
-    assert!(!role.allow_console_admin);
-    assert!(role.attached_policies.is_empty());
-    assert!(role.permission_boundary.is_none());
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&role.trust_policy_json).unwrap(),
-        json!({"Version":"2012-10-17","Statement":[{
-            "Effect":"Allow","Principal":{"Service":BEDROCK_SERVICE_PRINCIPAL},"Action":"sts:AssumeRole"
-        }]})
-    );
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(role.inline_policy_json.as_ref().unwrap())
-            .unwrap(),
-        json!({"Version":"2012-10-17","Statement":[{
-            "Effect":"Allow","Action":"secretsmanager:GetSecretValue","Resource":format!("arn:gamja:secretsmanager:us-east-1:{account}:secret:_gamja/auto-rag/*")
-        }]})
-    );
-}
-
 #[tokio::test]
-async fn import_is_idempotent_and_resolution_audits_without_releasing_credentials() {
+async fn resolution_audits_without_releasing_credentials() {
     let listener = Listener::start().await;
     let client = listener.sts_client(PeerRole::Agent);
-    let imported = client
-        .import_auto_rag_secret(&import_request("root", "docs"))
-        .await
-        .unwrap();
+    let request = seed_reference(&listener, "root");
     let epoch = listener.authority().authz_store().epoch().unwrap();
-    let mut repeat = import_request("000000000000", "docs");
-    repeat.api_key = "different-key".into();
-    assert_eq!(
-        client.import_auto_rag_secret(&repeat).await.unwrap(),
-        imported
-    );
-    assert_eq!(
-        listener.authority().authz_store().epoch().unwrap(),
-        epoch,
-        "must not write existing role again"
-    );
-    assert_one_secret(&listener, "root", "docs");
-    assert_canonical_role(&listener, "root", "000000000000");
-    let value = client
-        .resolve_service_secret(&resolve_request("root", &imported))
-        .await
-        .unwrap();
-    assert_eq!(value.value.as_slice(), KEY.as_bytes());
+    let value = client.resolve_service_secret(&request).await.unwrap();
+    assert_eq!(listener.authority().authz_store().epoch().unwrap(), epoch);
+    assert_eq!(value.value.as_slice(), &secret_payload());
     assert!(!format!("{value:?}").contains(KEY));
     let svc = &listener._vault.svc;
     let logs = svc.audit.list(0, 50).unwrap();
@@ -581,21 +526,15 @@ async fn resolve_denies_cross_account_role_and_secret_arns() {
     let listener = Listener::start().await;
     seed_namespace(&listener, "other");
     let client = listener.sts_client(PeerRole::Agent);
-    let own = client
-        .import_auto_rag_secret(&import_request("root", "docs"))
-        .await
-        .unwrap();
-    let other = client
-        .import_auto_rag_secret(&import_request("other", "docs"))
-        .await
-        .unwrap();
-    let mut bad = resolve_request("root", &own);
+    let own = seed_reference(&listener, "root");
+    let other = seed_reference(&listener, "other");
+    let mut bad = own.clone();
     bad.role_arn = other.role_arn;
     assert!(matches!(
         client.resolve_service_secret(&bad).await,
         Err(Error::Unauthorized)
     ));
-    let mut bad = resolve_request("root", &own);
+    let mut bad = own;
     bad.secret_arn = other.secret_arn;
     assert!(matches!(
         client.resolve_service_secret(&bad).await,
@@ -605,13 +544,10 @@ async fn resolve_denies_cross_account_role_and_secret_arns() {
 }
 
 #[tokio::test]
-async fn resolve_denies_incorrect_service_trust_and_import_preserves_tenant_edit() {
+async fn resolve_denies_incorrect_service_trust_and_preserves_tenant_edit() {
     let listener = Listener::start().await;
     let client = listener.sts_client(PeerRole::Agent);
-    let imported = client
-        .import_auto_rag_secret(&import_request("root", "docs"))
-        .await
-        .unwrap();
+    let request = seed_reference(&listener, "root");
     let store = listener.authority().authz_store();
     let role = store.get_role("root", AUTO_RAG_ROLE).unwrap().unwrap();
     edit_role(
@@ -622,23 +558,15 @@ async fn resolve_denies_incorrect_service_trust_and_import_preserves_tenant_edit
     );
     let edited = store.get_role("root", AUTO_RAG_ROLE).unwrap().unwrap();
     let epoch = store.epoch().unwrap();
-    let second = client
-        .import_auto_rag_secret(&import_request("root", "different-policy"))
-        .await
-        .unwrap();
-    assert_eq!(second.role_arn, imported.role_arn);
-    assert_ne!(second.secret_arn, imported.secret_arn);
+    assert!(matches!(
+        client.resolve_service_secret(&request).await,
+        Err(Error::Unauthorized)
+    ));
     assert_eq!(
         store.get_role("root", AUTO_RAG_ROLE).unwrap().unwrap(),
         edited
     );
     assert_eq!(store.epoch().unwrap(), epoch);
-    assert!(matches!(
-        client
-            .resolve_service_secret(&resolve_request("root", &second))
-            .await,
-        Err(Error::Unauthorized)
-    ));
     listener.shutdown().await;
 }
 
@@ -646,11 +574,7 @@ async fn resolve_denies_incorrect_service_trust_and_import_preserves_tenant_edit
 async fn resolve_denies_role_without_permission_and_revocation_on_next_call() {
     let listener = Listener::start().await;
     let client = listener.sts_client(PeerRole::Agent);
-    let imported = client
-        .import_auto_rag_secret(&import_request("root", "docs"))
-        .await
-        .unwrap();
-    let request = resolve_request("root", &imported);
+    let request = seed_reference(&listener, "root");
     assert_eq!(
         client
             .resolve_service_secret(&request)
@@ -658,7 +582,7 @@ async fn resolve_denies_role_without_permission_and_revocation_on_next_call() {
             .unwrap()
             .value
             .as_slice(),
-        KEY.as_bytes()
+        &secret_payload()
     );
     edit_role(&listener, "root", BEDROCK_SERVICE_PRINCIPAL, None);
     let error = client.resolve_service_secret(&request).await.unwrap_err();
@@ -684,37 +608,20 @@ async fn resolve_denies_role_without_permission_and_revocation_on_next_call() {
     listener.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_imports_leave_one_role_and_one_secret() {
-    let listener = Listener::start().await;
-    seed_namespace(&listener, "account-a");
-    let client_a = listener.sts_client(PeerRole::Agent);
-    let client_b = listener.sts_client(PeerRole::Agent);
-    let request = import_request("account-a", "docs");
-    let (a, b) = tokio::join!(
-        client_a.import_auto_rag_secret(&request),
-        client_b.import_auto_rag_secret(&request)
-    );
-    assert_eq!(a.unwrap(), b.unwrap());
-    assert_canonical_role(&listener, "account-a", "account-a");
-    assert_one_secret(&listener, "account-a", "docs");
-    listener.shutdown().await;
-}
-
 #[tokio::test]
-async fn import_rejects_names_outside_reserved_prefix_before_writes() {
+async fn retired_import_is_rejected_before_writes() {
     let listener = Listener::start().await;
-    let client = listener.sts_client(PeerRole::Agent);
     let store = listener.authority().authz_store();
     let epoch = store.epoch().unwrap();
-    for id in ["../../unrelated", "/unrelated", "", ".."] {
-        assert!(matches!(
-            client
-                .import_auto_rag_secret(&import_request("root", id))
-                .await,
-            Err(Error::InvalidArgument(_))
-        ));
-    }
+    assert_eq!(
+        listener
+            .raw_status(
+                PeerRole::Agent,
+                "/v1/internal/id-vault/auto-rag/import-secret"
+            )
+            .await,
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(store.epoch().unwrap(), epoch);
     assert!(store.get_role("root", AUTO_RAG_ROLE).unwrap().is_none());
     listener.shutdown().await;
@@ -724,18 +631,14 @@ async fn import_rejects_names_outside_reserved_prefix_before_writes() {
 async fn resolve_fails_closed_when_role_changes_between_trust_and_policy_checks() {
     let listener = Listener::start().await;
     let client = listener.sts_client(PeerRole::Agent);
-    let imported = client
-        .import_auto_rag_secret(&import_request("root", "docs"))
-        .await
-        .unwrap();
+    let request = seed_reference(&listener, "root");
     let store = listener.authority().authz_store();
     let inline_policy = store
         .get_role("root", AUTO_RAG_ROLE)
         .unwrap()
         .unwrap()
         .inline_policy_json
-        .expect("imported role must grant GetSecretValue");
-    let request = resolve_request("root", &imported);
+        .expect("execution role must grant GetSecretValue");
 
     // Revision 1: trusts Bedrock, but grants no secret-read permission.
     edit_role(&listener, "root", BEDROCK_SERVICE_PRINCIPAL, None);

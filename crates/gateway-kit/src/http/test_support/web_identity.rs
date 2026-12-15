@@ -80,14 +80,6 @@ impl IdVaultRpcHandler for TestVault {
     ) -> Result<ResolvedServiceSecret> {
         Err(Error::Unauthorized)
     }
-
-    async fn import_auto_rag_secret(
-        &self,
-        _: &PeerPrincipal,
-        _: ImportAutoRagSecretRequest,
-    ) -> Result<ImportedAutoRagSecret> {
-        Err(Error::Unauthorized)
-    }
 }
 pub struct MockIdVault {
     pub addr: SocketAddr,

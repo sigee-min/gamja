@@ -17,7 +17,6 @@ pub(super) const AGENT_POLICY_JSON: &str = r#"{
         "arn:gamja:rpc:::/v1/agent/status",
         "arn:gamja:rpc:::/v1/agent/telemetry",
         "arn:gamja:rpc:::/v1/internal/id-vault/auto-rag/resolve-service-secret",
-        "arn:gamja:rpc:::/v1/internal/id-vault/auto-rag/import-secret",
         "arn:gamja:rpc:::/v1/objects",
         "arn:gamja:rpc:::/v1/objects/read",
         "arn:gamja:rpc:::/v1/objects/write",

@@ -1477,15 +1477,19 @@ mod round2_tests {
             .platform_tables
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())?;
         let stale_ak = "ASIA1111111111111111";
+        let identity = auth::identity::Identity {
+            provider: auth::identity::IdentityProvider::Oidc,
+            issuer: "https://id.gamja.test".into(),
+            tenant: Some("acme".into()),
+            subject: "carol".into(),
+            email: Some("carol@acme.test".into()),
+            ..Default::default()
+        };
+        let canonical_role = "arn:gamja:iam::123456789012:role/carol-role";
         let stale_payload = serde_json::to_vec(&json!({
-            "identity": {
-                "provider": "oidc",
-                "issuer": "https://id.gamja.test",
-                "tenant": "acme",
-                "subject": "carol",
-                "email": "carol@acme.test"
-            },
-            "role_arn": "arn:gamja:iam::123456789012:role/carol-role",
+            "identity": identity,
+            "principal_id": identity.principal(canonical_role),
+            "role_arn": canonical_role,
             "wire_role": { "partition": "aws", "account": "123456789012" },
             "session_name": "carol-crashed-inflight",
             "expires": now_secs() + 900,
@@ -1851,28 +1855,30 @@ mod round2_tests {
             .credentials
             .access_key_id;
 
-        // Seed a persisted pre-change tenant-less local IdP user session directly in
-        // `_gamja.auth.sessions` (exact pre-PR JSON shape: NO `"tenant"` field!).
+        // Keep the current role identity even when the local IdP tenant is absent.
         let sessions_tid = h
             .platform_tables
             .ensure_table(&contracts::table::platform_specs::auth_sessions_spec())?;
         let seed_legacy = |ak: &str, subject: &str, tenant: Option<&str>| -> Result<()> {
-            let mut row = json!({
-                "identity": {
-                    "provider": "oidc",
-                    "issuer": "https://id.gamja.test",
-                    "subject": subject,
-                    "email": "bob@acme.test"
-                },
-                "role_arn": "arn:gamja:iam::123456789012:role/legacy-role",
+            let identity = auth::identity::Identity {
+                provider: auth::identity::IdentityProvider::Oidc,
+                issuer: "https://id.gamja.test".into(),
+                subject: subject.into(),
+                tenant: tenant.map(str::to_owned),
+                email: Some("bob@acme.test".into()),
+                ..Default::default()
+            };
+            let canonical_role = "arn:gamja:iam::123456789012:role/legacy-role";
+            let row = json!({
+                "identity": identity,
+                "principal_id": identity.principal(canonical_role),
+                "role_arn": canonical_role,
                 "wire_role": { "partition": "aws", "account": "123456789012" },
                 "session_name": "legacy-bob",
                 "expires": now_secs() + 900,
                 "revoked": false
             });
-            if let Some(tenant) = tenant {
-                row["identity"]["tenant"] = json!(tenant);
-            }
+            assert_eq!(row["identity"].get("tenant").is_some(), tenant.is_some());
             let payload = serde_json::to_vec(&row).expect("legacy json");
             let rev = model::ChunkId::from_bytes(&payload).0.to_vec();
             h.platform_tables
