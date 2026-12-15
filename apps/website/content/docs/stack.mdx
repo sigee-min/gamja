@@ -27,7 +27,7 @@ gamja --context staging stack plan -f gamja.toml --target main
 gamja --context staging stack status
 ```
 
-All commands use `gamja.toml` by default. The stack name and account (default `root`) identify the deployment on `main`. Status shows the manager, generation, last-applied digest and inventory. The current drivers reconcile buckets, bucket policies, tables and queues. Export supports the full spec. Applying a kind without a driver fails.
+All commands use `gamja.toml` by default. The stack name and account (default `root`) identify the deployment on `main`. Status shows the manager, generation, last-applied digest and inventory. The current drivers reconcile seven resource kinds (`Bucket`, `BucketPolicy`, `Table`, `Queue`, `RdbDatabase`, `RdbRole` and `KvCluster`). Export supports the full spec. Applying a kind without a driver fails.
 
 ## Review and apply in CI
 

@@ -65,7 +65,8 @@ CONSOLE_AUDIT_SCRIPT = "tools/ci/console_binary_audit.sh"
 SPAWN_BINARIES = {
     "gamja": (
         "gamja", "gamja-agent", "gamja-console-admin", "gamja-console-user",
-        "gamja-controller", "gamja-gw-nfs", "gamja-gw-registry", "gamja-gw-s3",
+        "gamja-controller", "gamja-gw-function", "gamja-gw-kvstore", "gamja-gw-nfs",
+        "gamja-gw-rdb", "gamja-gw-registry", "gamja-gw-s3", "gamja-gw-sqs",
         "gamja-gw-table", "gamja-gw-webdav", "gamja-id",
     ),
 }

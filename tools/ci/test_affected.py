@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -92,6 +93,14 @@ class DagTests(unittest.TestCase):
 
 
 class LayoutTests(unittest.TestCase):
+    def test_cli_sibling_binaries(self):
+        source = (layout.ROOT / "apps/cli/tests/integration/msa_e2e.rs").read_text()
+        path = source.split("impl SiblingBin {", 1)[1].split("fn path(", 1)[1]
+        arms = path.split("match self {", 1)[1].split("};", 1)[0]
+        names = re.findall(r'^\s*Self::\w+\s*=>\s*"([^"]+)",', arms, re.MULTILINE)
+        self.assertEqual(len(names), arms.count("=>"), "expected a literal for every sibling")
+        self.assertCountEqual(affected.SPAWN_BINARIES["gamja"], names)
+
     def test_tracked_inventory_and_release_inputs(self):
         layout.check()
         tracked = set(subprocess.check_output(["git", "ls-files"], cwd=layout.ROOT).decode().splitlines())
