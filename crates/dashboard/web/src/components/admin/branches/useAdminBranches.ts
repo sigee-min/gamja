@@ -1,6 +1,6 @@
 import { t } from '@/lib/i18n';
 import * as React from 'react';
-import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
+import { parseAsOfMs } from '@/lib/asOf';
 import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { useResource } from '@/hooks/useResource';

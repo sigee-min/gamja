@@ -68,6 +68,7 @@ impl UserRouterState {
                             ctx.auth,
                             None,
                             vector,
+                            None,
                             crate::user::browser::Request::Containers,
                         )
                         .await;
@@ -100,10 +101,18 @@ impl UserRouterState {
         match subroute {
             TablePostSubroute::ItemsQuery => {
                 if let Some(vector) = browser_kind(ctx.query) {
-                    ctx.reject_unsupported_branch()?;
+                    if ctx.as_of_hdr.is_some() {
+                        ctx.reject_unsupported_branch()?;
+                    }
                     return self
                         .user_ops
-                        .browse_tables(auth, Some(name), vector, parse_json(body_bytes)?)
+                        .browse_tables(
+                            auth,
+                            Some(name),
+                            vector,
+                            ctx.branch_hdr,
+                            parse_json(body_bytes)?,
+                        )
                         .await;
                 }
                 let mut req: TableItemsQueryRequest = parse_json(body_bytes)?;

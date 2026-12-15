@@ -1,9 +1,8 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useEffect, useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { BranchPanel } from '@/components/admin/BranchPanel';
-import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
+import { parseAsOfMs } from '@/lib/asOf';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { TableItemDialogs } from '@/components/user/tables/TableItemDialogs';
 import { TooltipProvider } from '@/components/ui/tooltip';
@@ -23,8 +22,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     diffAdminBranches: vi.fn(),
     mergeAdminBranch: vi.fn(),
     deleteAdminBranch: vi.fn(),
-    listUserBranches: vi.fn(),
-    createUserBranch: vi.fn(),
     getCatalog: vi.fn(),
     getUserUsage: vi.fn(),
     containerCommand: vi.fn(),
@@ -644,175 +641,6 @@ describe('Branch as-of validation and creation', () => {
     vi.clearAllMocks();
   });
 
-  it('reports first load failure and keeps last-good branch options after a failed post-create refresh', async () => {
-    const user = userEvent.setup();
-    let rejectLoad!: (error: Error) => void;
-    let resolveRetry!: (rows: BranchRef[]) => void;
-    vi.mocked(api.listUserBranches).mockReset()
-      .mockImplementationOnce(() => new Promise((_, reject) => { rejectLoad = reject; }))
-      .mockImplementationOnce(() => new Promise((resolve) => { resolveRetry = resolve; }))
-      .mockRejectedValueOnce(new TypeError('network offline'))
-      .mockResolvedValueOnce([]);
-    vi.mocked(api.createUserBranch).mockResolvedValue({ ...SAMPLE_BRANCH, branch_id: 'exp/new' });
-    const props = {
-      csrfToken: 'csrf', locale: 'en' as const, scope: SAMPLE_BRANCH.scope,
-      selectedBranch: 'main', onSelectBranch: vi.fn(), asOfInput: '', onAsOfInputChange: vi.fn(),
-    };
-    wrap(<BranchTimeTravelBar {...props} />);
-    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
-    await act(async () => rejectLoad(new api.ApiError(503)));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Data Branches (COW)');
-    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeDisabled();
-    await act(async () => resolveRetry([SAMPLE_BRANCH]));
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    const dialog = await screen.findByRole('dialog');
-    await user.type(within(dialog).getByPlaceholderText('exp/feature-1'), 'exp/new');
-    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
-    expect(await screen.findByText(/Data Branches \(COW\) could not be refreshed/)).toBeInTheDocument();
-    expect(screen.queryByText('No COW branches created.')).not.toBeInTheDocument();
-    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
-    expect(await screen.findByRole('option', { name: SAMPLE_BRANCH.branch_id })).toBeInTheDocument();
-    await user.keyboard('{Escape}');
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(await screen.findByText('No COW branches created.')).toBeInTheDocument();
-    expect(screen.queryByText(/could not be refreshed/)).not.toBeInTheDocument();
-    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
-    expect(screen.queryByRole('option', { name: SAMPLE_BRANCH.branch_id })).not.toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'main (trunk)' })).toBeInTheDocument();
-  });
-
-  it('clears old-scope branch options and preserves the controlled selection after late post-create refresh', async () => {
-    const user = userEvent.setup();
-    let resolveOld!: (rows: BranchRef[]) => void;
-    let rejectNew!: (error: Error) => void;
-    vi.mocked(api.listUserBranches)
-      .mockReset()
-      .mockResolvedValueOnce([SAMPLE_BRANCH])
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveOld = resolve;
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((_, reject) => {
-            rejectNew = reject;
-          }),
-      );
-    vi.mocked(api.createUserBranch).mockResolvedValue({ ...SAMPLE_BRANCH, branch_id: 'exp/new' });
-
-    function ControlledBar({ scope }: { scope: BranchRef['scope'] }) {
-      const [selectedBranch, onSelectBranch] = useState('main');
-      useEffect(() => {
-        onSelectBranch(scope.target === SAMPLE_BRANCH.scope.target ? 'main' : 'exp/other-current');
-      }, [scope.target]);
-      return (
-        <BranchTimeTravelBar
-          csrfToken="csrf"
-          locale="en"
-          scope={scope}
-          selectedBranch={selectedBranch}
-          onSelectBranch={onSelectBranch}
-          asOfInput=""
-          onAsOfInputChange={vi.fn()}
-        />
-      );
-    }
-    const { rerender } = wrap(<ControlledBar scope={SAMPLE_BRANCH.scope} />);
-    await waitFor(() =>
-      expect(screen.queryByRole('status', { name: 'Loading' })).not.toBeInTheDocument(),
-    );
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    const dialog = await screen.findByRole('dialog');
-    await user.type(within(dialog).getByPlaceholderText('exp/feature-1'), 'exp/new');
-    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
-    await waitFor(() => expect(api.listUserBranches).toHaveBeenCalledTimes(2));
-
-    rerender(<ControlledBar scope={{ kind: 'table', target: 'other' }} />);
-    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Select branch' })).toHaveTextContent(
-      'exp/other-current',
-    );
-    await act(async () => resolveOld([SAMPLE_BRANCH]));
-    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
-    expect(screen.getByRole('combobox', { name: 'Select branch' })).toHaveTextContent(
-      'exp/other-current',
-    );
-    await act(async () => rejectNew(new api.ApiError(403)));
-    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Data Branches (COW)');
-    await user.click(screen.getByRole('combobox', { name: 'Select branch' }));
-    expect(screen.queryByRole('option', { name: SAMPLE_BRANCH.branch_id })).not.toBeInTheDocument();
-    expect(screen.queryByRole('option', { name: 'exp/new' })).not.toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'exp/other-current' })).toBeInTheDocument();
-    expect(screen.getByRole('option', { name: 'main (trunk)' })).toBeInTheDocument();
-    expect(api.listUserBranches).toHaveBeenCalledTimes(3);
-  });
-
-  it("does not close or reset a new target's create dialog after a retired mutation succeeds", async () => {
-    const user = userEvent.setup();
-    let resolveCreate!: (branch: BranchRef) => void;
-    let resolveOther!: (branch: BranchRef) => void;
-    vi.mocked(api.listUserBranches).mockReset().mockResolvedValue([]);
-    vi.mocked(api.createUserBranch)
-      .mockReset()
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveCreate = resolve;
-          }),
-      )
-      .mockImplementationOnce(
-        () =>
-          new Promise((resolve) => {
-            resolveOther = resolve;
-          }),
-      );
-    const props = {
-      csrfToken: 'csrf',
-      locale: 'en' as const,
-      selectedBranch: 'main',
-      onSelectBranch: vi.fn(),
-      asOfInput: '',
-      onAsOfInputChange: vi.fn(),
-    };
-    const { rerender } = wrap(<BranchTimeTravelBar {...props} scope={SAMPLE_BRANCH.scope} />);
-    await screen.findByText('No COW branches created.');
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    const oldDialog = await screen.findByRole('dialog');
-    await user.type(within(oldDialog).getByPlaceholderText('exp/feature-1'), 'exp/old');
-    await user.click(within(oldDialog).getByRole('button', { name: 'Create' }));
-    expect(api.createUserBranch).toHaveBeenCalledTimes(1);
-
-    rerender(<BranchTimeTravelBar {...props} scope={{ kind: 'table', target: 'other' }} />);
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    const newDialog = await screen.findByRole('dialog');
-    await user.type(within(newDialog).getByPlaceholderText('exp/feature-1'), 'exp/other-draft');
-    await user.click(within(newDialog).getByRole('button', { name: 'Create' }));
-    expect(api.createUserBranch).toHaveBeenCalledTimes(2);
-    await act(async () => resolveCreate({ ...SAMPLE_BRANCH, branch_id: 'exp/old' }));
-
-    expect(newDialog).toBeInTheDocument();
-    expect(within(newDialog).getByPlaceholderText('exp/feature-1')).toHaveValue('exp/other-draft');
-    expect(within(newDialog).getByRole('button', { name: 'Create' })).toBeDisabled();
-    expect(props.onSelectBranch).not.toHaveBeenCalled();
-    expect(api.listUserBranches).toHaveBeenCalledTimes(2);
-    await act(async () =>
-      resolveOther({
-        ...SAMPLE_BRANCH,
-        branch_id: 'exp/other-draft',
-        scope: { kind: 'table', target: 'other' },
-      }),
-    );
-    expect(props.onSelectBranch).toHaveBeenCalledExactlyOnceWith('exp/other-draft');
-    expect(api.listUserBranches).toHaveBeenCalledTimes(3);
-  });
-
   it('parseAsOfMs distinguishes absent, valid positive safe integers, and invalid inputs', () => {
     expect(parseAsOfMs('')).toEqual({ kind: 'absent' });
     expect(parseAsOfMs('   \t ')).toEqual({ kind: 'absent' });
@@ -899,68 +727,6 @@ describe('Branch as-of validation and creation', () => {
     });
   });
 
-  it('User creation rejects malformed as-of text and distinguishes blank vs valid timestamps', async () => {
-    const user = userEvent.setup();
-    vi.mocked(api.listUserBranches).mockResolvedValue([]);
-    vi.mocked(api.createUserBranch).mockImplementation(async (req) => ({
-      ...SAMPLE_BRANCH,
-      branch_id: req.branch_id,
-      scope: req.scope,
-    }));
-
-    wrap(
-      <BranchTimeTravelBar
-        csrfToken="csrf-user"
-        locale="en"
-        scope={{ kind: 'bucket', target: 'ml-data' }}
-        selectedBranch="main"
-        onSelectBranch={vi.fn()}
-        asOfInput=""
-        onAsOfInputChange={vi.fn()}
-      />,
-    );
-
-    // Malformed nonnumeric text blocks submission and explains why
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    let dlg = await screen.findByRole('dialog');
-    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-bad');
-    const asOfInput = within(dlg).getByLabelText('As-Of (ms)');
-    await user.type(asOfInput, '2026-01-01');
-
-    expect(asOfInput).toHaveAttribute('aria-invalid', 'true');
-    expect(within(dlg).getByRole('alert')).toHaveTextContent(/positive integer/i);
-    expect(within(dlg).getByRole('button', { name: 'Create' })).toBeDisabled();
-
-    fireEvent.submit(dlg.querySelector('form')!);
-    expect(api.createUserBranch).not.toHaveBeenCalled();
-
-    // Clearing to blank intentionally omits as_of
-    await user.clear(asOfInput);
-    expect(within(dlg).queryByRole('alert')).not.toBeInTheDocument();
-    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
-
-    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(1));
-    const [blankReq] = vi.mocked(api.createUserBranch).mock.calls[0];
-    expect(blankReq).toEqual({
-      branch_id: 'exp/user-bad',
-      scope: { kind: 'bucket', target: 'ml-data' },
-    });
-    expect(blankReq).not.toHaveProperty('as_of');
-
-    // Valid positive safe-integer timestamp serializes as_of
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    dlg = await screen.findByRole('dialog');
-    await user.type(within(dlg).getByPlaceholderText('exp/feature-1'), 'exp/user-pit');
-    await user.type(within(dlg).getByLabelText('As-Of (ms)'), '1700000000500');
-    await user.click(within(dlg).getByRole('button', { name: 'Create' }));
-
-    await waitFor(() => expect(api.createUserBranch).toHaveBeenCalledTimes(2));
-    expect(vi.mocked(api.createUserBranch).mock.calls[1][0]).toEqual({
-      branch_id: 'exp/user-pit',
-      scope: { kind: 'bucket', target: 'ml-data' },
-      as_of: { kind: 'timestamp_ms', value: 1_700_000_000_500 },
-    });
-  });
   it.each(['put', 'update', 'delete'] as const)(
     'blocks %s on an already-open table dialog after valid-to-invalid transition',
     async (mode) => {

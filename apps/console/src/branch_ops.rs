@@ -14,7 +14,9 @@ use contracts::{
     branch_rpc::{BranchRpcReq, BranchRpcResp},
 };
 use model::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(any(test, feature = "admin"))]
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use transport::{BranchClient, unexpected_rpc_reply};
 
 /// Typed `:7000` `/v1/branch/call` RPC backend forwarding to `gamja-agent`.
@@ -365,7 +367,10 @@ impl BranchCatalogService {
         as_of.validate()?;
         self.backend.resolve_as_of(as_of)
     }
+}
 
+#[cfg(any(test, feature = "admin"))]
+impl BranchCatalogService {
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         self.backend.create_branch(req)
@@ -387,6 +392,7 @@ impl BranchCatalogService {
     }
 }
 
+#[cfg(feature = "admin")]
 pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Option<BranchScope>> {
     let kind = params.get("kind").map(String::as_str).map(str::trim);
     let target = params.get("target").map(String::as_str).map(str::trim);

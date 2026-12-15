@@ -15,8 +15,8 @@ function branchQueryString(scope?: BranchScope): string {
   return `?${qs.toString()}`;
 }
 
-function createBranchApi(scopePrefix: 'admin' | 'user') {
-  const base = `/console/api/${scopePrefix}/branches`;
+function createAdminBranchApi() {
+  const base = '/console/api/admin/branches';
   return {
     list: (scope?: BranchScope, options?: RequestOptions): Promise<BranchRef[]> =>
       fetchRequiredArray<BranchRef>(
@@ -40,14 +40,10 @@ function createBranchApi(scopePrefix: 'admin' | 'user') {
   };
 }
 
-const adminBranches = createBranchApi('admin');
-const userBranches = createBranchApi('user');
+const adminBranches = createAdminBranchApi();
 
 export const listAdminBranches = adminBranches.list;
 export const createAdminBranch = adminBranches.create;
 export const diffAdminBranches = adminBranches.diff;
 export const mergeAdminBranch = adminBranches.merge;
 export const deleteAdminBranch = adminBranches.remove;
-
-export const listUserBranches = userBranches.list;
-export const createUserBranch = userBranches.create;

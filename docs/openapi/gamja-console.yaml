@@ -2729,131 +2729,6 @@ paths:
       responses:
         '200':
           description: Deletion confirmation
-  /console/api/user/branches:
-    get:
-      tags: [User Space]
-      summary: List COW branches visible to the authenticated user
-      security:
-        - SessionCookie: []
-      responses:
-        '200':
-          description: 'Branch list (`{ "branches": [...] }`)'
-    post:
-      tags: [User Space]
-      summary: Create a COW branch within caller IAM scope
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CreateBranchReq'
-      responses:
-        '200':
-          description: Created `BranchRef`
-  /console/api/user/branches/diff:
-    get:
-      tags: [User Space]
-      summary: Diff two authorized COW branches via query parameters
-      security:
-        - SessionCookie: []
-      parameters:
-        - name: source
-          in: query
-          required: true
-          schema:
-            type: string
-        - name: target
-          in: query
-          schema:
-            type: string
-            default: main
-      responses:
-        '200':
-          description: Diff entries
-    post:
-      tags: [User Space]
-      summary: Diff two authorized COW branches via JSON body
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DiffBranchReq'
-      responses:
-        '200':
-          description: Diff entries
-  /console/api/user/branches/merge:
-    post:
-      tags: [User Space]
-      summary: Merge an authorized COW branch
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/MergeBranchReq'
-      responses:
-        '200':
-          description: Merge report
-  /console/api/user/branches/delete:
-    post:
-      tags: [User Space]
-      summary: Delete an authorized COW branch
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DeleteBranchReq'
-      responses:
-        '200':
-          description: Deletion confirmation
-  /console/api/user/branches/resolve-as-of:
-    get:
-      tags: [User Space]
-      summary: Resolve `ts_ms` or `generation` to a store generation
-      security:
-        - SessionCookie: []
-      parameters:
-        - name: ts_ms
-          in: query
-          schema:
-            type: integer
-            format: int64
-        - name: generation
-          in: query
-          schema:
-            type: integer
-            format: int64
-      responses:
-        '200':
-          description: Resolved generation
-    post:
-      tags: [User Space]
-      summary: Resolve an `AsOfPoint` payload to a store generation
-      security:
-        - SessionCookie: []
-          CsrfToken: []
-      requestBody:
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ResolveAsOfBody'
-      responses:
-        '200':
-          description: Resolved generation
   /console/api/user/stack-branches:
     get:
       tags: [User Space]
@@ -2947,6 +2822,154 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/DeleteStackResp'
+  /console/api/user/stack-branches/diff:
+    post:
+      tags: [User Space]
+      summary: Read one authorized member diff page
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the DiffBranch variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [DiffBranch]
+              maxProperties: 1
+            example: {"DiffBranch": [{"name": "trial", "members": [{"service": "table", "resource": "orders"}]}, {"detail": true, "member": 0, "limit": 8}]}
+      responses:
+        '200':
+          description: StackDiffPage with typed keys and optional images in entry order
+        '409':
+          description: Stale cut or conflict. Refresh before retrying.
+  /console/api/user/stack-branches/preview:
+    post:
+      tags: [User Space]
+      summary: Preview conflicts without changing main
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the PreviewBranch variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [PreviewBranch]
+              maxProperties: 1
+            example: {"PreviewBranch": [{"name": "trial", "members": [{"service": "table", "resource": "orders"}]}, "Promote"]}
+      responses:
+        '200':
+          description: MergePreview with strategy, eligibility, counts and conflicting keys
+        '409':
+          description: Stale cut or conflict. Refresh before retrying.
+  /console/api/user/stack-branches/merge:
+    post:
+      tags: [User Space]
+      summary: Merge with the previewed strategy and merge ID
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the MergeBranch variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [MergeBranch]
+              maxProperties: 1
+            example: {"MergeBranch": [{"name": "trial", "members": [{"service": "table", "resource": "orders"}]}, {"strategy": "fail_on_conflict", "merge_id": "orders-1"}]}
+      responses:
+        '200':
+          description: Updated StackRef
+        '409':
+          description: Stale cut or conflict. Refresh before retrying.
+  /console/api/user/stack-branches/promote:
+    post:
+      tags: [User Space]
+      summary: Promote to main with fail_on_conflict
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the PromoteBranch variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [PromoteBranch]
+              maxProperties: 1
+            example: {"PromoteBranch": {"name": "trial", "members": [{"service": "table", "resource": "orders"}]}}
+      responses:
+        '200':
+          description: Promotion completed
+        '409':
+          description: Stale cut or conflict. Refresh before retrying.
+  /console/api/user/stack-branches/points:
+    post:
+      tags: [User Space]
+      summary: List main restore points for the exact member set
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the ListRestorePoints variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ListRestorePoints]
+              maxProperties: 1
+            example: {"ListRestorePoints": {"members": [{"service": "table", "resource": "orders"}], "request": {"page": {"limit": 25}}}}
+      responses:
+        '200':
+          description: Page of restore points with backing stack identities
+  /console/api/user/stack-branches/fork:
+    post:
+      tags: [User Space]
+      summary: Create a stack from a main restore point
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the CreateBranchFromPoint variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [CreateBranchFromPoint]
+              maxProperties: 1
+            example: {"CreateBranchFromPoint": {"members": [{"service": "table", "resource": "orders"}], "request": {"destination": "trial", "point": "checkpoint", "stack_id": "01HZKBM6KB0JKQJQRTW5YE1B8E"}}}
+      responses:
+        '200':
+          description: Created StackRef
+  /console/api/user/stack-branches/rollback:
+    post:
+      tags: [User Space]
+      summary: Roll main back to the selected restore point
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        description: Public BranchRequest with the RollbackBranch variant
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [RollbackBranch]
+              maxProperties: 1
+            example: {"RollbackBranch": {"members": [{"service": "table", "resource": "orders"}], "request": {"RestorePoint": "checkpoint"}}}
+      responses:
+        '200':
+          description: RollbackReport containing the safety_stack name
   /console/api/user/projections:
     get:
       tags: [User Space]

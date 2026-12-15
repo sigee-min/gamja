@@ -5,23 +5,16 @@ import { describe, expect, it, vi } from 'vitest';
 import * as adminApi from '@/components/admin/adminApi';
 import { BranchCreateDialog } from '@/components/admin/branches/BranchCreateDialog';
 import { BranchMergeDialog } from '@/components/admin/branches/BranchMergeDialog';
-import { BranchTimeTravelBar } from '@/components/shared/BranchTimeTravelBar';
 import { FormField } from '@/components/shared/FormField';
 import { NotificationProvider } from '@/components/shared/notifications';
 import { ProjectionMountDialog } from '@/components/shared/ProjectionMountDialog';
 import { AutoRagPolicySheet } from '@/components/shared/auto-rag/AutoRagPolicySheet';
 import { createInitialAutoRagForm } from '@/components/shared/auto-rag/autoRagForm';
 import { Input } from '@/components/ui/input';
-import * as api from '@/lib/api';
 import { ScheduleCreateSheet } from '@/views/admin/automation/ScheduleCreateSheet';
 import { IlmPolicyCard } from '@/views/admin/data/IlmPolicyCard';
 import { TenantQuotaCard } from '@/views/admin/data/TenantQuotaCard';
 import { CreateSheet } from '@/views/user/webhooks/CreateSheet';
-
-vi.mock('@/lib/api', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/lib/api')>()),
-  listUserBranches: vi.fn(),
-}));
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/admin/adminApi')>()),
@@ -179,39 +172,6 @@ describe('FormField accessibility', () => {
     const dialog = within(screen.getByRole('dialog'));
     expect(await expectNativeField(user, dialog, 'Merge target branch')).toHaveAttribute('readonly');
     await selectOption(user, dialog, 'Merge strategy', 'prefer_branch');
-  });
-
-  it('links the user branch dialog labels without weakening as-of validation', async () => {
-    const user = userEvent.setup();
-    vi.mocked(api.listUserBranches).mockResolvedValue([]);
-    render(
-      <NotificationProvider>
-        <BranchTimeTravelBar
-          csrfToken="csrf"
-          locale="en"
-          scope={{ kind: 'bucket', target: 'docs' }}
-          selectedBranch="main"
-          onSelectBranch={vi.fn()}
-          asOfInput=""
-          onAsOfInputChange={vi.fn()}
-        />
-      </NotificationProvider>,
-    );
-    await user.click(screen.getByRole('button', { name: 'New branch' }));
-    const dialog = within(screen.getByRole('dialog'));
-    await user.type(await expectNativeField(user, dialog, 'Branch ID'), 'exp/accessibility');
-    expectLabelledControl(dialog, 'combobox', 'Parent branch');
-
-    const asOf = await expectNativeField(user, dialog, 'As-Of (ms)');
-    await user.type(asOf, '1.5');
-    expect(asOf).toHaveAttribute('aria-invalid', 'true');
-    expect(dialog.getByRole('alert')).toHaveTextContent(/positive integer/i);
-    const submit = dialog.getByRole('button', { name: 'Create' });
-    expect(submit).toBeDisabled();
-    await user.clear(asOf);
-    expect(asOf).toHaveAttribute('aria-invalid', 'false');
-    expect(dialog.queryByRole('alert')).not.toBeInTheDocument();
-    expect(submit).toBeEnabled();
   });
 
   it('labels Auto-RAG inputs in BM25 and hybrid modes without weakening prefix validation', async () => {

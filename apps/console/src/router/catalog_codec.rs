@@ -1,17 +1,16 @@
 #![forbid(unsafe_code)]
 //! Request parsers shared by the admin (`/console/api/admin/{branches,projections,autorag}`) and
-//! user (`/console/api/user/{branches,projections,autorag}`) catalog routes.
+//! user (`/console/api/user/{projections,autorag}`) catalog routes.
 
 use super::codec::{parse_json, query_param};
-use contracts::{
-    auto_rag::validate_policy_id,
-    branch::{AsOfPoint, BranchId, DiffBranchReq},
-    unified_view::ProjectionId,
-};
+#[cfg(feature = "admin")]
+use contracts::branch::{AsOfPoint, BranchId, DiffBranchReq};
+use contracts::{auto_rag::validate_policy_id, unified_view::ProjectionId};
 use model::Error;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+#[cfg(feature = "admin")]
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResolveAsOfBody {
@@ -23,6 +22,7 @@ struct ResolveAsOfBody {
     generation: Option<u64>,
 }
 
+#[cfg(feature = "admin")]
 pub(super) fn parse_as_of_from_query(
     params: &BTreeMap<String, String>,
 ) -> model::Result<AsOfPoint> {
@@ -41,6 +41,7 @@ pub(super) fn parse_as_of_from_query(
     Ok(AsOfPoint::Latest)
 }
 
+#[cfg(feature = "admin")]
 pub(super) fn parse_as_of_from_body(body_bytes: &[u8]) -> model::Result<AsOfPoint> {
     if body_bytes.is_empty() {
         return Ok(AsOfPoint::Latest);
@@ -58,6 +59,7 @@ pub(super) fn parse_as_of_from_body(body_bytes: &[u8]) -> model::Result<AsOfPoin
     Ok(AsOfPoint::Latest)
 }
 
+#[cfg(feature = "admin")]
 pub(super) fn parse_diff_from_query(
     params: &BTreeMap<String, String>,
 ) -> model::Result<DiffBranchReq> {

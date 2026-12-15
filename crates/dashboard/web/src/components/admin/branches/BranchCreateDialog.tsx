@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
+import { parseAsOfMs } from '@/lib/asOf';
 import { FormField } from '@/components/shared/FormField';
 import { Button } from '@/components/ui/button';
 import {

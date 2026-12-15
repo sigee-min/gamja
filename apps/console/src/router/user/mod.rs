@@ -203,18 +203,6 @@ impl UserRouterState {
                 ctx.reject_unsupported_branch()?;
                 self.dispatch_user_webhooks(ctx, sub_path).await
             }
-            UserDomain::Branches => {
-                ctx.reject_unsupported_branch()?;
-                self.handle_user_branches(
-                    ctx.auth,
-                    ctx.method.is_get(),
-                    ctx.method.is_post(),
-                    ctx.path,
-                    ctx.query,
-                    ctx.body_bytes,
-                )
-                .await
-            }
             UserDomain::StackBranches => {
                 ctx.reject_unsupported_branch()?;
                 return self.handle_user_stack_branches(ctx).await;
@@ -290,8 +278,8 @@ mod tests {
             "/console/api/user/volumes/vol-1/snapshots",
             "/console/api/user/webhooks",
             "/console/api/user/webhooks/dlq",
-            "/console/api/user/branches",
-            "/console/api/user/branches/diff",
+            "/console/api/user/stack-branches",
+            "/console/api/user/stack-branches/diff",
             "/console/api/user/projections",
             "/console/api/user/projections/p1/delete",
             "/console/api/user/autorag",
@@ -302,6 +290,8 @@ mod tests {
 
         for path in [
             "/console/api/user/unknown",
+            "/console/api/user/branches",
+            "/console/api/user/branches/diff",
             "/console/api/user/tables_extra",
             "/console/api/admin/branches",
             "/console/api/user/objects/copy/extra",

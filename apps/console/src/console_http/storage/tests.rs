@@ -182,7 +182,7 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
         shared::auth_gate::authorize_http_caller,
         user_ops::{UserApiError, tests::test_user_ops_with_authority},
     };
-    use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
+    use contracts::branch_stack::{BranchRequest, CreateStackReq, MemberService, MemberSpec};
     use gateway_kit::security::SecuritySyncTracker;
 
     let idp = MockIdp::start("AnOnYmOuS", &["operators"], "console").await;
@@ -194,7 +194,7 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
     );
     let session = idp.login(&auth).await;
-    let req = Request::get("/console/api/user/branches")
+    let req = Request::get("/console/api/user/stack-branches")
         .header("cookie", format!("gamja_session={}", session.cookie))
         .body(())
         .unwrap();
@@ -211,15 +211,14 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
 
     let ops = test_user_ops_with_authority(auth)
         .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
-    let create = CreateBranchReq {
-        branch_id: BranchId::parse("feature")?,
-        parent_branch: None,
-        scope: BranchScope::Bucket("shared-bucket".into()),
-        as_of: None,
-        owner: None,
+    let create = CreateStackReq {
+        name: "feature".into(),
+        members: vec![MemberSpec::new(MemberService::S3, "shared-bucket")],
+        as_of: contracts::branch::AsOfPoint::Latest,
     };
     assert!(matches!(
-        ops.user_create_branch(&caller, create).await,
+        ops.console_branch(&caller, BranchRequest::CreateBranch(create))
+            .await,
         Err(UserApiError::Forbidden(
             "invalid authenticated principal for branch authorization"
         ))

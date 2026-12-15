@@ -20,7 +20,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getUserTables: vi.fn(),
     getUserEndpoints: vi.fn(),
     queryUserTableItems: vi.fn(),
-    listUserBranches: vi.fn(),
   };
 });
 
