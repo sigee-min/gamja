@@ -41,7 +41,7 @@ DEPLOY_UNIT = "deploy"
 METRICS_UNIT = "metrics"
 FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
 
-# A package unit whose modeled test wall exceeds this is split into nextest `count:k/N`
+# A package with a profile invocation exceeding this wall is split into nextest `count:k/N`
 # partition shards placed on distinct jobs (smallest N that brings each shard under the
 # threshold). Every shard lists all N partitions of its package from the archive before running
 # its own, proving in-job that the shards are pairwise disjoint and their union is the

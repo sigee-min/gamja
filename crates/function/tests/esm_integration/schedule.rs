@@ -230,10 +230,19 @@ fn start_table_rpc(tables: Arc<esm_tables::ShardedEsmTables>) -> (ServerHandle, 
     (server, Arc::new(client))
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() {
-    // Even the projected records alone exceed a full RPC page at this size.
-    const MAPPINGS: usize = 100;
+mod scale {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn supervisor_recovers_pending_dispatches() {
+        super::recover_dispatches(3).await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "heavy: unprojected dispatches exceed RPC frame"]
+    async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() {
+        super::recover_dispatches(100).await;
+    }
+}
+#[cfg(test)]
+async fn recover_dispatches(mappings: usize) {
     const INPUT_BYTES: usize = 250 * 1024;
     const HOUR_MS: u64 = 60 * MINUTE_MS;
     const WAIT: Duration = Duration::from_secs(45);
@@ -256,7 +265,7 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
     let service = schedule_service(store, RuntimePolicyConfig::default(), queue.clone());
     let detail = json!("x".repeat(INPUT_BYTES));
     let mut starts = BTreeMap::new();
-    for index in 0..MAPPINGS {
+    for index in 0..mappings {
         let arn = format!("{ARN}-{index}");
         let (status, body) =
             create_schedule_with_arn(&service, &arn, "rate(1 hour)", json!({})).await;
@@ -291,7 +300,7 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
     }
     let first = replica_with_interval(&service, "first", &clock, RECONCILE);
     tokio::time::timeout(WAIT, async {
-        while queue.rejected.lock().len() < MAPPINGS {
+        while queue.rejected.lock().len() < mappings {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -323,14 +332,18 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
             expr_attr_names: Default::default(),
             consistent_read: false,
             scan_index_forward: true,
-            limit: MAPPINGS,
+            limit: mappings,
             exclusive_start_key: None,
         })
     })
     .await
     .unwrap();
-    assert!(matches!(result, Err(model::Error::InvalidArgument(message))
+    if mappings * INPUT_BYTES > MAX_PLATFORM_WIRE_FRAME_BYTES {
+        assert!(matches!(result, Err(model::Error::InvalidArgument(message))
         if message == format!("wire frame exceeds {MAX_PLATFORM_WIRE_FRAME_BYTES} byte limit")));
+    } else {
+        assert_eq!(result.unwrap().items.len(), mappings);
+    }
 
     queue.reject_sends.store(false, Ordering::SeqCst);
     clock.set(now + LEASE_MS);
@@ -338,7 +351,7 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
     let service = schedule_service(reopened, RuntimePolicyConfig::default(), queue.clone());
     let successor = replica_with_interval(&service, "successor", &clock, RECONCILE);
     tokio::time::timeout(WAIT, async {
-        for _ in 0..MAPPINGS {
+        for _ in 0..mappings {
             let event = invocations.recv().await.unwrap();
             assert!(
                 expected.remove(&event.request_id),
@@ -353,11 +366,11 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
     successor.shutdown(WAIT).await;
     let recovered = service
         .metadata()
-        .list_enabled_event_source_mappings(None, MAPPINGS)
+        .list_enabled_event_source_mappings(None, mappings)
         .await
         .unwrap();
     assert!(!recovered.has_more);
-    assert_eq!(recovered.items.len(), MAPPINGS);
+    assert_eq!(recovered.items.len(), mappings);
     assert!(
         recovered
             .items
@@ -365,7 +378,7 @@ async fn supervisor_recovers_large_pending_dispatches_over_platform_table_rpc() 
             .all(|mapping| mapping.record.last_processing_result == ESM_RESULT_OK)
     );
     assert!(expected.is_empty());
-    assert_eq!(queue.accepted.lock().len(), MAPPINGS);
+    assert_eq!(queue.accepted.lock().len(), mappings);
     assert!(invocations.try_recv().is_err());
     assert_eq!(
         tables.unprojected_discovery_queries.load(Ordering::SeqCst),

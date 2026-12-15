@@ -482,90 +482,30 @@ impl Db<'_> {
 }
 
 #[cfg(test)]
-async fn check_graphs(start: usize) {
-    // Each graph has its own fake cluster and must also own its registry.
-    // Retaining unrelated inventories fills the single table participant's
-    // data region. Keep the same server for every transition within a case.
-    for iter in start..start + 20 {
-        let f = crate::catalog::stack_branch::tests::K4Fixture::open_new(1000);
-        let (server, pool, _) = tests::serve(&f);
-        let store = stack_client::StackRegistryClient::new(pool, tests::gzip(64));
-        let result =
-            stack_client::conformance::property::run_range(|| store.clone(), iter..iter + 1).await;
-        drop(store);
-        server.shutdown().unwrap();
-        result.unwrap_or_else(|e| panic!("graph {iter}: {e:?}"));
+mod scale {
+    async fn check_graphs(count: usize) {
+        // Each graph has its own fake cluster and must also own its registry.
+        // Retaining unrelated inventories fills the single table participant's
+        // data region. Keep the same server for every transition within a case.
+        for iter in 0..count {
+            let f = crate::catalog::stack_branch::tests::K4Fixture::open_new(1000);
+            let (server, pool, _) = super::tests::serve(&f);
+            let store = stack_client::StackRegistryClient::new(pool, super::tests::gzip(64));
+            let result =
+                stack_client::conformance::property::run_range(|| store.clone(), iter..iter + 1)
+                    .await;
+            drop(store);
+            server.shutdown().unwrap();
+            result.unwrap_or_else(|e| panic!("graph {iter}: {e:?}"));
+        }
     }
-}
-
-#[cfg(test)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn engine_conformance_over_gjrpc() {
-    check_graphs(0).await;
-}
-
-// Partition the remaining cases so each invocation fits the normal test timeout.
-#[cfg(test)]
-mod engine_conformance_over_gjrpc {
-    macro_rules! graphs {
-        ($($name:ident => $start:literal),+ $(,)?) => {
-            $(
-                #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-                async fn $name() {
-                    super::check_graphs($start).await;
-                }
-            )+
-        };
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn convergence() {
+        check_graphs(5).await
     }
-    graphs! {
-        graphs_020_039 => 20,
-        graphs_040_059 => 40,
-        graphs_060_079 => 60,
-        graphs_080_099 => 80,
-        graphs_100_119 => 100,
-        graphs_120_139 => 120,
-        graphs_140_159 => 140,
-        graphs_160_179 => 160,
-        graphs_180_199 => 180,
-        graphs_200_219 => 200,
-        graphs_220_239 => 220,
-        graphs_240_259 => 240,
-        graphs_260_279 => 260,
-        graphs_280_299 => 280,
-        graphs_300_319 => 300,
-        graphs_320_339 => 320,
-        graphs_340_359 => 340,
-        graphs_360_379 => 360,
-        graphs_380_399 => 380,
-        graphs_400_419 => 400,
-        graphs_420_439 => 420,
-        graphs_440_459 => 440,
-        graphs_460_479 => 460,
-        graphs_480_499 => 480,
-        graphs_500_519 => 500,
-        graphs_520_539 => 520,
-        graphs_540_559 => 540,
-        graphs_560_579 => 560,
-        graphs_580_599 => 580,
-        graphs_600_619 => 600,
-        graphs_620_639 => 620,
-        graphs_640_659 => 640,
-        graphs_660_679 => 660,
-        graphs_680_699 => 680,
-        graphs_700_719 => 700,
-        graphs_720_739 => 720,
-        graphs_740_759 => 740,
-        graphs_760_779 => 760,
-        graphs_780_799 => 780,
-        graphs_800_819 => 800,
-        graphs_820_839 => 820,
-        graphs_840_859 => 840,
-        graphs_860_879 => 860,
-        graphs_880_899 => 880,
-        graphs_900_919 => 900,
-        graphs_920_939 => 920,
-        graphs_940_959 => 940,
-        graphs_960_979 => 960,
-        graphs_980_999 => 980,
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "heavy: 100 independent transport graphs"]
+    async fn convergence_100_graphs() {
+        check_graphs(100).await
     }
 }

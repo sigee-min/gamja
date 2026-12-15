@@ -360,6 +360,13 @@ class PlanTests(unittest.TestCase):
         plan["spread"] = 0.0
         self.assertEqual(costs.verify_partitions(plan, packages, timings), [])
 
+    def test_separate_profile_invocations_share_one_archive_and_both_count(self) -> None:
+        timings = _timings({"mixed": (4 * 73.0, 4 * 46.0)})
+        self.assertEqual(costs.plan_units(timings), sorted([*ci_policy.FIXED_UNITS, "mixed"]))
+        self.assertEqual(costs.job_exec(["mixed"], timings), 119.0)
+        timings["units"]["mixed"]["durability"] = 4 * 100.0
+        self.assertEqual(costs.split_count("mixed", timings), 2)
+
     def test_split_stops_when_one_test_dominates(self) -> None:
         timings = _timings({"slow": (400.0, 0.0)})
         timings["units"]["slow"]["fast_max"] = 100.0
@@ -2245,13 +2252,15 @@ class ExecutionTests(unittest.TestCase):
                 self.assertNotIn("test(/", expr)
             pkgs = re.findall(r"package\(=([^)]+)\)", expr)
             ids = targets.binary_ids({pkg: scope["targets"][pkg] for pkg in pkgs})
-            modules = {b: prefix for b, prefix in tiers.modules("heavy") if prefix.endswith("scale")}
-            names = {b: modules.get(b, "ordinary") + "::fast_case" for b in ids}
+            names = {b: ["ordinary::fast_case"] for b in ids}
+            for binary, prefix in tiers.modules("heavy"):
+                if binary in names and prefix.endswith("scale"):
+                    names[binary].append(prefix + "::fast_case")
             if stdout_path:
                 if omit == "inventory" and name.startswith("inventory"):
                     ids.clear()
                 case = {"ignored": False, "filter-match": {"status": "matches"}}
-                suites = {key: {"status": "listed", "testcases": {names[key]: case}} for key in ids}
+                suites = {key: {"status": "listed", "testcases": dict.fromkeys(names[key], case)} for key in ids}
                 if name.startswith("inventory"):
                     for binary, prefix in tiers.modules("heavy"):
                         if binary in suites:
@@ -2261,7 +2270,8 @@ class ExecutionTests(unittest.TestCase):
                 self.assertEqual(env["GAMJA_TEST_FAST_SYNC"], "1")
                 path = overlay / "target/nextest/fast/junit.xml"
                 path.parent.mkdir(exist_ok=True)
-                rows = "".join(f'<testcase classname="{key}" name="{names[key]}" time="0.1"/>' for key in ids)
+                rows = "".join(f'<testcase classname="{key}" name="{name}" time="0.1"/>'
+                               for key in ids for name in names[key])
                 path.write_text(f"<testsuite>{rows}</testsuite>")
             return 0
 

@@ -740,6 +740,13 @@ fn pending_events_cannot_target_recreated_bucket() -> Result<()> {
     let catalog = test_pki().catalog(node.rpc_addr())?;
     let first = catalog.create(create_bucket_req("recreated-events"))?;
     let first_dataset = DatasetId(first.dataset);
+    // Keep the old rows behind an in-flight sequence. No subscriber
+    // can take a delivery lease until the replacement is ready.
+    let pending = node
+        .microstore_router()
+        .shard_for_dataset_healthy(first_dataset)?
+        .s3_event_sequencer()
+        .allocate()?;
     let function = "arn:gamja:function:us-east-1:root:function:replacement";
     put_function_rule(
         &platform(node)?,
@@ -781,6 +788,8 @@ fn pending_events_cannot_target_recreated_bucket() -> Result<()> {
     node.s3_event_dispatcher()
         .unwrap()
         .set_function_invoker(Some(invoker.clone()));
+    assert_eq!(count_s3_event_keys_all_shards(node)?, 2);
+    drop(pending);
     with_publication_owner(
         event_owner(DatasetId(replacement.dataset), replacement.revision),
         || {

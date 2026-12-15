@@ -68,7 +68,10 @@
   | test(/^integration::pki_quorum::/)
 ))
 | (package(gamja-agent) & binary(integration) & (
-    test(/^asymmetric_replication::/)
+    test(/^table_cdc::/)
+  | test(/^slab_acquisition::/)
+  | test(/^table_decision::/)
+  | test(/^asymmetric_replication::/)
   | test(/^auto_rag_multishard::durability::/)
   | test(/^shared_approval::/)
   | test(/^online_gc::/)
@@ -78,3 +81,9 @@
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
 | (package(gamja-gw-kvstore) & binary(e2e_kvstore) & test(/^kvstore_generation::/))
 | (package(rdb) & binary(commit_seq_order_522) & test(/^branch_port::/))
+| (package(gamja-agent) & kind(lib) & (
+    test(/^catalog::stack_branch::tests::failover::/)
+  | test(/^catalog::retire::/)
+  | test(/^runtime::quota::durability_tests::/)
+))
+| (package(registry) & kind(lib) & test(/^storage::repos::tests::retirement::/))

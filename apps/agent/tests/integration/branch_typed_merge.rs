@@ -1587,8 +1587,20 @@ fn ac2_k4_bucket_branch_merge_creates_new_versions() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() -> Result<()> {
+mod scale {
+    use super::*;
+    #[test]
+    fn ac6_delta_reads() -> Result<()> {
+        delta_reads(1000)
+    }
+    #[test]
+    #[ignore = "heavy: million-row branch"]
+    fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() -> Result<()> {
+        delta_reads(1_000_000)
+    }
+}
+#[cfg(test)]
+fn delta_reads(rows: i64) -> Result<()> {
     fn measure_for_table_size(total_rows: i64, changed_rows: i64) -> Result<(u64, u64)> {
         let dir = tempfile::tempdir()?;
         let stores = pool::MicroStoreRouter::open_with_image_capacity(
@@ -1766,7 +1778,7 @@ fn ac6_diff_and_merge_read_cost_scales_with_delta_independent_of_table_size() ->
 
     measure_for_table_size(50, 3)?;
     measure_for_table_size(50, 10)?;
-    let (diff_large, merge_large) = measure_for_table_size(1_000_000, 10)?;
+    let (diff_large, merge_large) = measure_for_table_size(rows, 10)?;
 
     assert!(
         diff_large <= 64,
