@@ -230,13 +230,29 @@ it('previews each merge strategy and submits the exact previewed request', async
   ]);
 });
 
+it('clears a failed merge when switching strategies', async () => {
+  const { select, click, requests } = await mount('rollback');
+  await click('Merge');
+  await screen.findByText(/0 conflicts/);
+  requests.mockResolvedValueOnce(Response.json('StaleCut', { status: 409 }));
+  await click('Confirm merge');
+  await screen.findByText(/Stale result/);
+  expect(screen.getByText('Confirm merge')).toBeDisabled();
+  await select('Strategy', 'prefer_main');
+  await screen.findByText(/0 conflicts · prefer_main/);
+  expect(screen.queryByText(/Stale result/)).toBeNull();
+  expect(screen.getByText('Confirm merge')).toBeEnabled();
+});
+
 it('uses member-scoped opaque cursors, metadata and page filters', async () => {
   const { select, click } = await mount('paged');
   await select('Member', 's3 / docs');
   expect(await screen.findByText('a.txt')).toBeVisible();
   expect(screen.getByText('9 bytes')).toBeVisible();
   expect(screen.getByText('ETag etag-a')).toBeVisible();
+  expect(screen.queryByText('No matching changes on this page.')).toBeNull();
   await select('Filter this diff page', 'Deleted');
+  expect(screen.getByText('No matching changes on this page.')).toBeVisible();
   expect(screen.queryByText('a.txt')).toBeNull();
   await select('Filter this diff page', 'Added');
   await click('Next page');

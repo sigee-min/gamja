@@ -474,6 +474,7 @@ function image(value?: Image) {
 }
 function Diff({ stack, csrf, locale, member }: DetailProps & { member: number }) {
   const [filter, setFilter] = useState('all');
+  const matches = (e: { change: string }) => filter === 'all' || e.change === filter;
   const page = useCursorPage(
     stack.stack_id,
     (cursor, signal) => stacks(csrf).diff(stack, member, cursor, signal),
@@ -517,7 +518,7 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
                 </thead>
                 <tbody className="divide-y divide-line">
                   {data.page.entries.map((e, i) =>
-                    filter !== 'all' && filter !== e.change ? null : (
+                    matches(e) ? (
                       <tr key={i} className="align-top">
                         <td className="p-2">{e.change}</td>
                         <td className="p-2 break-all">{keyLabel(e.key)}</td>
@@ -532,12 +533,12 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
                           </td>
                         ))}
                       </tr>
-                    ),
+                    ) : null,
                   )}
                 </tbody>
               </table>
             </div>
-            {!data.page.entries.some((e) => !filter || e.change === filter) && (
+            {!data.page.entries.some(matches) && (
               <p>No matching changes on this page.</p>
             )}
             <CursorPaginationBar
@@ -621,7 +622,10 @@ function Confirm({
             label="Strategy"
             disabled={busy}
             value={strategy}
-            onValueChange={(value) => setStrategy(value as Strategy)}
+            onValueChange={(value) => {
+              fail(undefined);
+              setStrategy(value as Strategy);
+            }}
           >
             {['fail_on_conflict', 'prefer_main', 'prefer_branch'].map((s) => (
               <SelectItem key={s} value={s}>
