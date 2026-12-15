@@ -39,6 +39,7 @@ ring.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
 s3 = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 contracts = { path = "../contracts", features = ["files", "test-support"] }
