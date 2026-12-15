@@ -1,14 +1,13 @@
 //! Non-blocking online epoch-guarded GC (sole GC authority) and conservative indexed sweeps.
 mod mark;
 pub mod online;
-mod release_intents;
 pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
-pub(crate) use release_intents::drain_slab_release_intents;
 pub use trace::{
     BlockExtentRootVisitor, BranchExtentRootVisitor, FilesExtentRootVisitor,
     ObjectsExtentRootVisitor, WormExtentRootVisitor, default_pool_extent_visitors,
     trace_snapshot_extent_roots,
 };
+pub(crate) use volume::drain_slab_release_intents;
 mod trace;
 
 use crate::{Pool, blob::gc as native};

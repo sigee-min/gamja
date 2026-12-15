@@ -249,13 +249,20 @@ pub fn commit_branch_mutations_locked(
     guard: &StoreCommitGuard<'_>,
     req: BranchCommitRequest<'_>,
 ) -> Result<CommitOutcome> {
-    commit_at(guard, req, now_ms())
+    commit_at(guard, req, now_ms(), CommitMode::Ddl)
+}
+
+pub(crate) enum CommitMode<'a> {
+    Transaction,
+    Ddl,
+    Reclaim(&'a mut super::ReclaimPage),
 }
 
 pub(crate) fn commit_at(
     guard: &StoreCommitGuard<'_>,
     req: BranchCommitRequest<'_>,
     ts_ms: u64,
+    mut mode: CommitMode<'_>,
 ) -> Result<CommitOutcome> {
     if req.mutations.is_empty() && req.outbox_records.is_empty() {
         return Ok(CommitOutcome::default());
@@ -307,6 +314,16 @@ pub(crate) fn commit_at(
                 _ => None,
             };
             toast.stage(&okey, m, old, has_child)?;
+            // Overlay edit, optional pre-image, branch state and commit sequence.
+            if let CommitMode::Reclaim(page) = &mut mode
+                && !page.admit(
+                    req.store,
+                    owned_ops.len() + 3 + usize::from(has_child),
+                    &mut toast.retire,
+                )?
+            {
+                break;
+            }
             if has_child {
                 let ohist_key = bkeys::branch_ohist_key(&bid, key, overlay_gen)?;
                 let ohist_val = match prev_overlay {
@@ -337,6 +354,17 @@ pub(crate) fn commit_at(
             };
             let prev = pre_snap.get_with(key, |v| Ok(v.to_vec()))?;
             toast.stage(key, m, prev.as_deref(), pins_active)?;
+            // Main edit and commit sequence. Pinned writes also publish the
+            // history pair, timestamp, main generation and optional marker.
+            if let CommitMode::Reclaim(page) = &mut mode
+                && !page.admit(
+                    req.store,
+                    owned_ops.len() + 2 + 4 * usize::from(pins_active) + usize::from(stamp_marker),
+                    &mut toast.retire,
+                )?
+            {
+                break;
+            }
             if pins_active {
                 let (hist_key, hist_gen_key) = bkeys::branch_hist_pair_keys(key, req.commit_seq)?;
                 let hist_val = match prev {
@@ -386,7 +414,12 @@ pub(crate) fn commit_at(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    toast.commit(&req, &pre_snap, &kv_ops)
+    toast.commit(
+        &req,
+        &pre_snap,
+        &kv_ops,
+        !matches!(mode, CommitMode::Transaction),
+    )
 }
 
 /// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated

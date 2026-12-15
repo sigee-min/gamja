@@ -63,10 +63,33 @@ pub(super) fn project_receipts(
 ) -> Result<()> {
     let Some(start) = first else { return Ok(()) };
     let fabric = pool.and_then(|p| p.blob.fabric().map(Arc::as_ref));
+    // A DDL release is owned by the durable intent on each replica. Leave
+    // those pins for the drain, including on replay after a lost reply.
+    use contracts::slab::{
+        acquisition::{AcquisitionState, Receipt},
+        release_intent::{RELEASE_INTENT_PREFIX, decode_acquisition_intent, is_acquisition_intent},
+    };
+    let mut deferred = std::collections::HashSet::new();
     for op in &ops[start..] {
-        if let KvOp::Put(k, _) = op
+        if let KvOp::Put(k, v) = op
+            && k.starts_with(RELEASE_INTENT_PREFIX)
+            && is_acquisition_intent(v)
+        {
+            for release in decode_acquisition_intent(k, v)? {
+                deferred.insert((release.extent.id.token(), release.item));
+            }
+        }
+    }
+    for op in &ops[start..] {
+        if let KvOp::Put(k, v) = op
             && acquisition::ledger_key(k)
         {
+            if !deferred.is_empty()
+                && let Receipt(id, AcquisitionState::Retired(_, item, _)) = Receipt::decode(k, v)?
+                && deferred.contains(&(id.token(), item))
+            {
+                continue;
+            }
             if may_have_lost_guard && store.read_projection_value(k, |_| Ok(()))?.is_none() {
                 continue;
             }

@@ -31,28 +31,41 @@ pub(crate) fn rows(snap: &Snapshot, branch: Option<&str>, prefix: &[u8]) -> Resu
     }
     visit(snap, prefix, |k, v| {
         if is_rdb_row_key(k) {
-            embedded_ptrs(v)?;
+            Retirement::default().collect(snap, k, v)?;
         }
         Ok(())
     })
 }
 
 pub(super) fn overlay(snap: &Snapshot, prefix: &[u8], history: bool) -> Result<()> {
-    visit(snap, prefix, |k, v| overlay_ptrs(k, v, history).map(drop))
+    visit(snap, prefix, |k, v| {
+        collect_overlay(&mut Retirement::default(), snap, k, v, history)
+    })
 }
 
-pub(super) fn overlay_ptrs(k: &[u8], v: &[u8], history: bool) -> Result<Vec<ExtentPtr>> {
-    let key = if history {
-        &bkeys::decode_branch_ohist_key(k)?.1[..]
+pub(super) fn collect_overlay(
+    page: &mut Retirement,
+    snap: &Snapshot,
+    k: &[u8],
+    v: &[u8],
+    history: bool,
+) -> Result<()> {
+    let (owner, row) = if history {
+        let (branch, key, _) = bkeys::decode_branch_ohist_key(k)?;
+        (
+            bkeys::branch_overlay_key(&branch, &key)?,
+            is_rdb_row_key(&key),
+        )
     } else {
-        bkeys::decode_branch_overlay_key(k)?.1
+        (
+            k.to_vec(),
+            is_rdb_row_key(bkeys::decode_branch_overlay_key(k)?.1),
+        )
     };
-    if is_rdb_row_key(key)
-        && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(v)?
-    {
-        return embedded_ptrs(raw);
+    if row && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(v)? {
+        page.collect(snap, &owner, raw)?;
     }
-    Ok(Vec::new())
+    Ok(())
 }
 
 pub(crate) fn history(snap: &Snapshot, floor: Option<u64>) -> Result<()> {
@@ -63,7 +76,7 @@ pub(crate) fn history(snap: &Snapshot, floor: Option<u64>) -> Result<()> {
             && is_rdb_row_key(&key)
             && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(v)?
         {
-            embedded_ptrs(raw)?;
+            Retirement::default().collect(snap, &key, raw)?;
         }
         Ok(())
     })

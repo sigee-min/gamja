@@ -86,6 +86,8 @@ pub fn is_authoritative_kv_key(key: &[u8]) -> bool {
         || key.starts_with(S3_EVENT_KEY_PREFIX)
         || key.starts_with(S3_EVENT_CURSOR_PREFIX)
         || (key.starts_with(BLOCK_KEY_PREFIX) && key.len() == BLOCK_SECTOR_KEY_BYTES)
+        || (key.starts_with(crate::slab::release_intent::RELEASE_INTENT_PREFIX)
+            && key.len() == crate::slab::release_intent::RELEASE_INTENT_KEY_LEN)
         || (key.starts_with(PENDING_SHARD_DELETE_KEY_PREFIX)
             && key.len() == PENDING_SHARD_DELETE_KEY_BYTES)
         || key == PENDING_SHARD_DELETE_COUNT_KEY
@@ -505,6 +507,16 @@ pub fn decode_tkv1_owned(
 mod tests {
     use super::*;
     use model::binary::{assert_rejects_legacy_json, assert_unchecksummed_codec_contract};
+
+    #[test]
+    fn release_intent_requires_exact_length() {
+        use crate::slab::release_intent::{RELEASE_INTENT_PREFIX, release_intent_key};
+        let key = release_intent_key(&[7; 32]);
+        assert!(is_authoritative_kv_key(&key));
+        assert!(!is_authoritative_kv_key(RELEASE_INTENT_PREFIX));
+        assert!(!is_authoritative_kv_key(&key[..key.len() - 1]));
+        assert!(!is_authoritative_kv_key(&[key.as_slice(), &[0]].concat()));
+    }
 
     #[test]
     fn ops_namespace_preserves_persisted_prefixes_and_separates_durability() -> Result<()> {

@@ -20,6 +20,9 @@ pub mod journal;
 #[forbid(unsafe_code)]
 pub mod page;
 #[forbid(unsafe_code)]
+mod release_intents;
+pub use release_intents::drain_slab_release_intents;
+#[forbid(unsafe_code)]
 pub mod scan;
 #[forbid(unsafe_code)]
 pub mod space;

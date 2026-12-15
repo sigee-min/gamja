@@ -226,9 +226,14 @@ pub fn build_acquisition_intent(
     Ok((key, value))
 }
 
+pub fn is_acquisition_intent(value: &[u8]) -> bool {
+    value.first() == Some(&ACQUISITION_VERSION)
+}
+const ACQUISITION_VERSION: u8 = 2;
+
 fn acquisition_header(token: &[u8; 32]) -> [u8; 33] {
     let mut header = [0; 33];
-    header[0] = 2;
+    header[0] = ACQUISITION_VERSION;
     header[1..].copy_from_slice(token);
     header
 }
