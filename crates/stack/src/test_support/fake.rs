@@ -87,6 +87,7 @@ struct ClusterState {
 
 /// Shared in-memory live cloud backend backing a set of [`FakeDriver`] instances.
 pub struct FakeCluster {
+    pub observation_gate: Option<(Notify, Notify)>,
     pub described_nodes: Mutex<Option<Vec<usize>>>,
     pub diff_buffer: AtomicUsize,
     pub update_buffer: AtomicUsize,
@@ -106,6 +107,7 @@ impl Default for FakeCluster {
 impl FakeCluster {
     pub fn new() -> Self {
         Self {
+            observation_gate: None,
             described_nodes: Mutex::new(None),
             diff_buffer: AtomicUsize::default(),
             update_buffer: AtomicUsize::default(),
@@ -395,11 +397,21 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         self.kind
     }
 
+    fn observation_requires_lease(&self) -> bool {
+        self.cluster.observation_gate.is_some()
+    }
+
     async fn describe(
         &self,
         node: &ResourceNode,
         id: Option<&PhysicalId>,
+        review: &mut crate::engine::Review<'_>,
     ) -> Result<Live, DriverError> {
+        if let Some((entered, resume)) = &self.cluster.observation_gate {
+            assert!(review.fence.is_some());
+            entered.notify_one();
+            resume.notified().await;
+        }
         if let Some(nodes) = self.cluster.described_nodes.lock().as_mut() {
             nodes.push(std::ptr::from_ref(node).addr());
         }
@@ -630,6 +642,7 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
+        _: &Digest,
         diff: &FieldDiff,
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
@@ -676,6 +689,7 @@ impl<A: TestAuthority> Driver for FakeDriver<A> {
         &self,
         _: &ResourceNode,
         id: &PhysicalId,
+        _: Option<&crate::engine::Digest>,
         fence: &dyn MutationFence,
     ) -> Result<(), DriverError> {
         let id = id.clone();

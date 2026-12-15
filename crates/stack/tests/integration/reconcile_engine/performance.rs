@@ -75,6 +75,7 @@ async fn overlapping_replacement_plans_expand_linear_edges() {
 
 fn commit(addr: ResourceAddr, id: String, physical: String) -> JournalEntry {
     JournalEntry::Committed {
+        context: Default::default(),
         adopted: false,
         addr,
         id: id.into(),
@@ -157,7 +158,7 @@ async fn observation_peak_only_includes_active_probes() {
                 if prune {
                     let lease = f
                         .state
-                        .acquire_lease(&target, "writer", DEFAULT_LEASE_TTL)
+                        .acquire_lease(&target, "writer", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
                         .await
                         .unwrap();
                     for i in 0..N {

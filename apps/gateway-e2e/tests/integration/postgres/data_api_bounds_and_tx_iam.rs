@@ -1178,6 +1178,18 @@ async fn live_gw_rdb_denied_rollback_aborts_owner_tx_preserves_other_principal_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
+    Box::pin(catalog_fixture(false)).await;
+}
+
+#[path = "stack_catalog.rs"]
+mod stack_catalog;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standard_drivers_reconcile_signed_catalog() {
+    Box::pin(catalog_fixture(true)).await;
+}
+
+async fn catalog_fixture(drivers: bool) {
     use contracts::{
         stack_rpc::{
             Operation, Response, StackTarget,
@@ -1198,7 +1210,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     }
 
     struct Vault {
-        version: AtomicUsize,
+        version: Arc<AtomicUsize>,
         clock: Arc<CatalogClock>,
         expire: std::sync::atomic::AtomicBool,
     }
@@ -1272,6 +1284,51 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
             shield_quarantine_spec(),
         ])
         .unwrap();
+    let (cert, key) = stack.wrong_role_client_pems();
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(stack.agent.rpc_addr()),
+        AgentPoolConfig::mtls(&stack.ca_pem, &cert, &key).unwrap(),
+    )
+    .unwrap();
+    let config = auth::OriginAuthFileSettings {
+        allow_insecure_loopback: true,
+        ..Default::default()
+    }
+    .to_auth_config()
+    .unwrap();
+    let auth::ReadonlyAuthorityOpen::Ready(verifier) = auth::Authority::open_readonly_classified(
+        pool.platform_tables(),
+        Box::new(config),
+        clock.clone(),
+    )
+    .await
+    .unwrap() else {
+        panic!("credential authority was not initialized")
+    };
+    let vault = Arc::new(Vault {
+        version: Arc::new(AtomicUsize::new(1)),
+        clock: clock.clone(),
+        expire: false.into(),
+    });
+    let app = RdsDataApiApp::new(
+        Arc::new(NoopRdbPort),
+        Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(verifier)).with_stack_pool(pool)),
+        Some(vault.clone()),
+        DataApiOptions {
+            default_cluster: "default".into(),
+            tx_token_key: Zeroizing::new([0x44; 32]),
+            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
+            max_body_bytes: 65536,
+            max_inflight_body_bytes: 65536,
+            body_read_timeout: Duration::from_secs(5),
+            request_timeout: Duration::from_secs(10),
+        },
+    );
+    if drivers {
+        stack_catalog::lifecycle(&stack, app, vault.version.clone()).await;
+        stack.shutdown().await;
+        return;
+    }
     let target = StackTarget::new("root", "shop", "main");
     let Response::Lease(mut lease) =
         transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
@@ -1279,6 +1336,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
             &contracts::stack_rpc::Request {
                 target: target.clone(),
                 op: Operation::AcquireLease {
+                    intent: contracts::stack_rpc::LeaseIntent::Apply,
                     holder: "publisher".into(),
                     manager: "cli".into(),
                     takeover: true,
@@ -1307,46 +1365,6 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     }
     .issue(&lease, "fixture-ciphertext")
     .unwrap();
-    let (cert, key) = stack.wrong_role_client_pems();
-    let pool = AgentPool::direct(
-        AgentEndpoint::direct(stack.agent.rpc_addr()),
-        AgentPoolConfig::mtls(&stack.ca_pem, &cert, &key).unwrap(),
-    )
-    .unwrap();
-    let config = auth::OriginAuthFileSettings {
-        allow_insecure_loopback: true,
-        ..Default::default()
-    }
-    .to_auth_config()
-    .unwrap();
-    let auth::ReadonlyAuthorityOpen::Ready(verifier) = auth::Authority::open_readonly_classified(
-        pool.platform_tables(),
-        Box::new(config),
-        clock.clone(),
-    )
-    .await
-    .unwrap() else {
-        panic!("credential authority was not initialized")
-    };
-    let vault = Arc::new(Vault {
-        version: AtomicUsize::new(1),
-        clock: clock.clone(),
-        expire: false.into(),
-    });
-    let app = RdsDataApiApp::new(
-        Arc::new(NoopRdbPort),
-        Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(verifier)).with_stack_pool(pool)),
-        Some(vault.clone()),
-        DataApiOptions {
-            default_cluster: "default".into(),
-            tx_token_key: Zeroizing::new([0x44; 32]),
-            plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
-            max_body_bytes: 65536,
-            max_inflight_body_bytes: 65536,
-            body_read_timeout: Duration::from_secs(5),
-            request_timeout: Duration::from_secs(10),
-        },
-    );
     let mut c = MutationContext {
         target,
         lease,

@@ -2,7 +2,9 @@
 //! its request encoding, observation and explicit field comparison set.
 mod bucket;
 mod bucket_policy;
+mod kv;
 mod queue;
+mod rdb;
 mod table;
 #[cfg(test)]
 mod tests;
@@ -34,7 +36,15 @@ pub struct DriverSet;
 impl DriverSet {
     pub fn standard(client: Arc<PublicClient>) -> DriverRegistry {
         let mut registry = DriverRegistry::new();
-        for kind in [Kind::Bucket, Kind::BucketPolicy, Kind::Table, Kind::Queue] {
+        for kind in [
+            Kind::Bucket,
+            Kind::BucketPolicy,
+            Kind::Table,
+            Kind::Queue,
+            Kind::RdbDatabase,
+            Kind::RdbRole,
+            Kind::KvCluster,
+        ] {
             registry.register(Arc::new(Data {
                 client: client.clone(),
                 kind,
@@ -46,6 +56,14 @@ impl DriverSet {
 struct Data {
     client: Arc<PublicClient>,
     kind: Kind,
+}
+
+struct Publication<'a> {
+    bindings: &'a [DependencyBinding],
+    operation: &'a Digest,
+    action: Action,
+    revision: Option<u64>,
+    request: Wire,
 }
 
 struct Observation {
@@ -117,6 +135,9 @@ fn change(path: String, before: &Value, after: &Value, immutable: bool) -> Optio
 }
 
 impl Data {
+    fn is_rdb(&self) -> bool {
+        matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
+    }
     async fn read(
         &self,
         service: ServiceId,
@@ -145,6 +166,9 @@ impl Data {
                         iam_actions::sqs::GET_QUEUE_URL,
                         AwsErrorCode::QueueDoesNotExist
                     ) | (
+                        iam_actions::kvstore::DESCRIBE_CLUSTERS,
+                        AwsErrorCode::NotFound
+                    ) | (
                         iam_actions::dynamodb::DESCRIBE_TABLE,
                         AwsErrorCode::ResourceNotFoundException
                     )
@@ -160,6 +184,7 @@ impl Data {
             Kind::Bucket => bucket::describe(self, node).await,
             Kind::BucketPolicy => bucket_policy::describe(self, node).await,
             Kind::Table => table::describe(self, node).await,
+            Kind::KvCluster => kv::describe(self, node).await,
             Kind::Queue => queue::describe(self, node).await,
             _ => Err(invalid()),
         }
@@ -169,6 +194,7 @@ impl Data {
             Kind::Bucket => bucket::request(node, action),
             Kind::BucketPolicy => bucket_policy::request(node, action),
             Kind::Table => table::request(node, action),
+            Kind::KvCluster => kv::request(node, action),
             Kind::Queue => queue::request(node, action, account),
             _ => Err(invalid()),
         }
@@ -183,28 +209,69 @@ impl Data {
         revision: Option<u64>,
         fence: &dyn MutationFence,
     ) -> Result<ServiceReply> {
+        let request = if self.is_rdb() {
+            rdb::request(node, &action, bindings)?
+        } else {
+            self.request(node, &action, &fence.target().account)?
+        };
+        let recover = action == Action::Recover;
+        let response = self
+            .dispatch(
+                node,
+                Publication {
+                    request,
+                    bindings,
+                    operation,
+                    action,
+                    revision,
+                },
+                fence,
+            )
+            .await?;
+        if self.is_rdb() {
+            return rdb::reply(node, &response.body, recover);
+        }
+        stack_rpc::decode(&response.body).map_err(failed)
+    }
+
+    async fn dispatch(
+        &self,
+        node: &ResourceNode,
+        publication: Publication<'_>,
+        fence: &dyn MutationFence,
+    ) -> Result<HttpResponse> {
+        let Publication {
+            bindings,
+            operation,
+            action,
+            revision,
+            request,
+        } = publication;
         let target = fence.target();
-        let request = self.request(node, &action, &target.account)?;
         let create;
-        let payload = if action == Action::Recover {
+        let payload = if action == Action::Recover && !self.is_rdb() {
             create = self.request(node, &Action::Create, &target.account)?;
             create.body()
         } else {
             request.body()
         };
-        let dependencies = bindings
-            .iter()
-            .map(|b| {
-                let key = if self.kind == Kind::BucketPolicy
-                    && b.addr == ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
-                {
-                    "bucket".to_owned()
-                } else {
-                    b.addr.to_key()
-                };
-                (key, b.id.0.clone())
-            })
-            .collect();
+        let dependencies = if self.is_rdb() {
+            [("cluster".into(), rdb::cluster(node)?.into())].into()
+        } else {
+            bindings
+                .iter()
+                .map(|b| {
+                    let key = if self.kind == Kind::BucketPolicy
+                        && b.addr == ResourceAddr::new(ResourceKind::Bucket, &node.addr.logical)
+                    {
+                        "bucket".to_owned()
+                    } else {
+                        b.addr.to_key()
+                    };
+                    (key, b.id.0.clone())
+                })
+                .collect()
+        };
         let _guard = fence.publication_guard().await;
         let context = MutationContext {
             target: target.clone(),
@@ -219,8 +286,10 @@ impl Data {
             payload: model::ChunkId::from_bytes(payload).0,
         };
         let permission = context.permission().map_err(failed)?;
-        let response = self
-            .client
+        if self.is_rdb() {
+            stack_rpc::rdb::Request::parse(&context, request.body()).map_err(|_| invalid())?;
+        }
+        self.client
             .stack_resource(&context, request)
             .await
             .map_err(|e| {
@@ -232,11 +301,16 @@ impl Data {
                     e,
                     permission,
                     scope
-                        .arn(node.addr.kind, node.physical.as_str())
+                        .arn(
+                            node.addr.kind,
+                            context
+                                .dependencies
+                                .get("cluster")
+                                .map_or(node.physical.as_str(), String::as_str),
+                        )
                         .to_gamja_arn(),
                 )
-            })?;
-        stack_rpc::decode(&response.body).map_err(failed)
+            })
     }
 
     async fn existing(
@@ -244,21 +318,35 @@ impl Data {
         node: &ResourceNode,
         id: &PhysicalId,
         update: Option<&[DependencyBinding]>,
+        operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<()> {
-        let Some(live) = self.observe(node).await?.filter(|o| &o.id == id) else {
-            return if update.is_none() {
-                Ok(())
-            } else {
-                Err(DriverError::Conflict)
+        let live;
+        let (revision, bindings) = if self.replay_pending_delete() {
+            let revision = node.desired["publication"]["revision"]
+                .as_u64()
+                .filter(|v| *v > 0)
+                .ok_or_else(invalid)?;
+            (Some(revision), update.unwrap_or_default())
+        } else {
+            let Some(found) = self.observe(node).await?.filter(|o| &o.id == id) else {
+                return if update.is_none() {
+                    Ok(())
+                } else {
+                    Err(DriverError::Conflict)
+                };
             };
+            live = found;
+            (
+                (self.kind != Kind::Bucket).then_some(live.revision),
+                update.unwrap_or(&live.bindings),
+            )
         };
         let action = if update.is_some() {
             Action::Update(id.0.clone())
         } else {
             Action::Delete(id.0.clone())
         };
-        let revision = (self.kind != Kind::Bucket).then_some(live.revision);
         let op = canonical_json_digest(&(
             fence.target(),
             fence.lease().acquisition_id(),
@@ -270,8 +358,8 @@ impl Data {
         match self
             .publish(
                 node,
-                update.unwrap_or(&live.bindings),
-                &op,
+                bindings,
+                operation.unwrap_or(&op),
                 action,
                 revision,
                 fence,
@@ -321,7 +409,25 @@ impl Driver for Data {
         ReplaceStrategy::DeleteBeforeCreate
     }
 
-    async fn describe(&self, node: &ResourceNode, id: Option<&PhysicalId>) -> Result<Live> {
+    fn observation_requires_lease(&self) -> bool {
+        self.is_rdb()
+    }
+    fn replay_pending_delete(&self) -> bool {
+        self.is_rdb() || self.kind == Kind::KvCluster
+    }
+
+    async fn describe(
+        &self,
+        node: &ResourceNode,
+        id: Option<&PhysicalId>,
+        review: &mut Review<'_>,
+    ) -> Result<Live> {
+        if self.is_rdb() {
+            return rdb::describe(self, node, id, review).await;
+        }
+        if self.kind == Kind::KvCluster {
+            return kv::review(self, node, id, review).await;
+        }
         Ok(self
             .observe(node)
             .await?
@@ -333,6 +439,8 @@ impl Driver for Data {
             Kind::Bucket => bucket::diff(node, live),
             Kind::BucketPolicy => bucket_policy::diff(node, live),
             Kind::Table => table::diff(node, live),
+            Kind::RdbRole | Kind::RdbDatabase => rdb::diff(node, live),
+            Kind::KvCluster => kv::diff(node, live),
             Kind::Queue => queue::diff(node, live),
             _ => {
                 unreachable!("not registered as a data driver")
@@ -353,6 +461,12 @@ impl Driver for Data {
             .await?
         {
             ServiceReply::Missing => Ok(Live::Absent),
+            ServiceReply::Published(id) if self.is_rdb() => Ok(Live::Present {
+                id: id.into(),
+                bindings: bindings.to_vec(),
+                observed: Value::Null,
+                owned_marker: None,
+            }),
             ServiceReply::Recovered {
                 incarnation,
                 revision,
@@ -365,6 +479,14 @@ impl Driver for Data {
                 match (self.kind, binding) {
                     (Kind::Bucket | Kind::BucketPolicy, LiveBinding::Bucket { generation })
                         if generation > 0 => {}
+                    (Kind::KvCluster, LiveBinding::KvCluster { arn })
+                        if arn
+                            == Arn::kvstore_cluster(
+                                self.client.region(),
+                                &fence.target().account,
+                                node.physical.as_str(),
+                            )
+                            .to_gamja_arn() => {}
                     (Kind::Table, LiveBinding::Table(schema))
                         if schema.name == node.physical.0
                             && schema.physical_identity() == incarnation
@@ -399,18 +521,21 @@ impl Driver for Data {
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
+        operation: &Digest,
         _: &FieldDiff,
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
     ) -> Result<()> {
-        self.existing(node, id, Some(bindings), fence).await
+        self.existing(node, id, Some(bindings), Some(operation), fence)
+            .await
     }
     async fn delete(
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
+        operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<()> {
-        self.existing(node, id, None, fence).await
+        self.existing(node, id, None, operation, fence).await
     }
 }

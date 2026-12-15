@@ -17,13 +17,13 @@ pub mod types;
 
 pub use apply::apply;
 pub use digest::{canonical_json_bytes, canonical_json_digest};
-pub use driver::{Driver, DriverRegistry, MutationFence};
+pub use driver::{Driver, DriverRegistry, MutationFence, Review};
 pub use error::{DriverError, EngineError, GraphError, PlanError, StateError};
 pub use graph::ResourceGraph;
 pub use plan::{drift, plan};
 pub use state::{
-    DeploymentRecord, InventoryItem, JournalEntry, Lease, Pending, PendingOp, Retirement,
-    StackStatePort, StackTarget,
+    DeploymentRecord, InventoryItem, JournalEntry, Lease, LeaseIntent, Pending, PendingOp,
+    Retirement, StackStatePort, StackTarget,
 };
 pub use types::{
     AppliedChange, ApplyOptions, ApplyReport, Change, ChangeAction, ChangeReason,

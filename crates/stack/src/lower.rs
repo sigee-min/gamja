@@ -168,6 +168,7 @@ pub fn lower(
         let addr = address(path)?;
         let resource = root.pointer(path).ok_or_else(|| invalid(path))?;
         let name = match addr.kind {
+            K::RdbRole => path.rsplit('/').next(),
             K::AutoIndex | K::BucketPolicy => {
                 stack.as_spec().buckets[&addr.logical].name.as_deref()
             }
@@ -202,6 +203,12 @@ pub fn lower(
                 if let Some(o) = desired.as_object_mut() {
                     o.remove("roles");
                 }
+            }
+            K::RdbRole => {
+                let db = path.split('/').nth(2).ok_or_else(|| invalid(path))?;
+                let parent = &root["rdb"][db];
+                desired["adminSecret"] = parent["adminSecret"].clone();
+                desired["cluster"] = parent["cluster"].clone();
             }
             K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
             K::IamRole => {

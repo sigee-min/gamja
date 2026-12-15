@@ -23,6 +23,15 @@ pub trait MutationFence: Send + Sync {
     async fn checkpoint(&self) -> Result<(), StateError>;
 }
 
+/// Evidence collected while observing a resource, including reviewed inputs
+/// needed even for a missing resource (e.g. the version on a role create).
+#[derive(Default)]
+pub struct Review<'a> {
+    pub fence: Option<&'a dyn MutationFence>,
+    pub record: Option<&'a super::DeploymentRecord>,
+    pub prepared: Option<ResourceNode>,
+}
+
 /// Service-specific resource driver port invoked by the reconcile engine.
 ///
 /// Every mutating method must be safe under ensure-style retries, and `delete` must treat
@@ -43,7 +52,17 @@ pub trait Driver: Send + Sync {
         &self,
         node: &ResourceNode,
         id: Option<&PhysicalId>,
+        review: &mut Review<'_>,
     ) -> Result<Live, DriverError>;
+
+    /// Signed catalog observation must carry the current deployment lease.
+    fn observation_requires_lease(&self) -> bool {
+        false
+    }
+    /// Only a terminal owner receipt can settle an interrupted delete.
+    fn replay_pending_delete(&self) -> bool {
+        false
+    }
 
     /// Read-only lookup of a journaled creation by its unique idempotency identity;
     /// never replay the mutation or adopt a name match alone. An absent observation
@@ -93,6 +112,7 @@ pub trait Driver: Send + Sync {
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
+        operation: &Digest,
         diff: &FieldDiff,
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
@@ -105,6 +125,7 @@ pub trait Driver: Send + Sync {
         &self,
         node: &ResourceNode,
         id: &PhysicalId,
+        operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<(), DriverError>;
 }

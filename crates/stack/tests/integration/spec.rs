@@ -1021,8 +1021,9 @@ fn role_outputs_preserve_component_boundaries_and_lengths() {
         (&longest, &format!("{alias}:{role}")),
     ] {
         let key = format!("GAMJA_RDBROLE_{suffix}");
-        assert_eq!(env[&key], logical);
-        assert!(env[&format!("{key}_ARN")].ends_with(logical));
+        let (_, name) = logical.split_once(':').unwrap();
+        assert_eq!(env[&key], name);
+        assert!(env[&format!("{key}_ARN")].ends_with(name));
     }
 }
 
@@ -1062,6 +1063,19 @@ fn main_outputs_follow_lowered_names_and_reject_env_collisions() {
                 .iter()
                 .any(|e| e.kind == SpecErrorKind::InvalidName
                     && e.message.contains("duplicate output key"))
+        );
+    }
+}
+
+#[test]
+fn reject_sql_punctuation_in_role_identifiers() {
+    for role in ["bad\"name", "app;drop"] {
+        let mut spec = full();
+        spec["rdb"]["database"]["roles"][role] = json!({});
+        assert_error(
+            &errors(spec),
+            SpecErrorKind::InvalidName,
+            &format!("/rdb/database/roles/{role}"),
         );
     }
 }

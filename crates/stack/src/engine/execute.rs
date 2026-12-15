@@ -137,6 +137,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
             )));
         };
         let item = InventoryItem {
+            context: super::state::publication_context(&node.desired),
             adopted: old.adopted,
             id: old.id,
             physical: node.physical.clone(),
@@ -204,7 +205,7 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
     {
         ctx.checkpoint().await?;
         if let Err(err) = driver
-            .delete(&old.probe(node.addr.clone()), &old.id, &ctx)
+            .delete(&old.probe(node.addr.clone()), &old.id, None, &ctx)
             .await
         {
             return Ok(Err(failed(&node.addr, err)));
@@ -239,7 +240,14 @@ pub(crate) async fn execute_node_change<S: StackStatePort + ?Sized>(
         }
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
             if let Err(err) = driver
-                .update(node, id, &diff, &pending.bindings, &ctx)
+                .update(
+                    node,
+                    id,
+                    &pending.operation_id,
+                    &diff,
+                    &pending.bindings,
+                    &ctx,
+                )
                 .await
             {
                 return Ok(Err(failed(&node.addr, err)));
@@ -296,13 +304,14 @@ pub(crate) async fn execute_prune_item<S: StackStatePort + ?Sized>(
     };
     let probe = item.probe(addr.clone());
     let pending = ctx.pending(&probe, item.bindings.clone(), op)?;
+    let operation = pending.operation_id.clone();
     ctx.journal(JournalEntry::Pending(pending)).await?;
     if action == ChangeAction::Delete {
         ctx.checkpoint().await?;
         if let Err(err) = ctx
             .drivers
             .get(addr.kind)?
-            .delete(&probe, &item.id, &ctx)
+            .delete(&probe, &item.id, Some(&operation), &ctx)
             .await
         {
             return Ok(Err(failed(&addr, err)));
@@ -327,7 +336,12 @@ pub(crate) async fn execute_retirement<S: StackStatePort + ?Sized>(
     // The durable retirement record was written before dependent reconciliation. Check the
     // live lease again immediately before dispatching cleanup, not just at that earlier write.
     ctx.checkpoint().await?;
-    if let Err(err) = ctx.drivers.get(addr.kind)?.delete(&probe, &id, &ctx).await {
+    if let Err(err) = ctx
+        .drivers
+        .get(addr.kind)?
+        .delete(&probe, &id, None, &ctx)
+        .await
+    {
         return Ok(Err(failed(&addr, err)));
     }
     ctx.journal(JournalEntry::Retired {

@@ -1,6 +1,7 @@
 //! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
 
+mod kv;
 use crate::cluster;
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
@@ -64,7 +65,7 @@ deletionPolicy = "delete"
 attributes = { VisibilityTimeout = "42" }
 "#;
 
-struct Caller(Credentials);
+pub(crate) struct Caller(pub(crate) Credentials);
 #[async_trait::async_trait]
 impl CredentialProvider for Caller {
     async fn credentials(&self) -> Result<Credentials, CredentialError> {
@@ -112,7 +113,7 @@ impl RequestSigner for Log {
     }
 }
 
-fn graph(text: &str) -> ResourceGraph {
+pub(crate) fn graph(text: &str) -> ResourceGraph {
     lower(
         &validate(&parse_toml(text).unwrap()).unwrap(),
         &MainTarget {
@@ -384,7 +385,7 @@ pki_dir={pki:?}"
     let registry = PublicClient::new(
         &format!("http://{}", listener.local_addr()?),
         REGION,
-        caller,
+        caller.clone(),
         Arc::new(auth::sigv4::SigV4Signer),
         HttpClient::new(HttpClientConfig::default())?,
     )?;
@@ -408,6 +409,26 @@ pki_dir={pki:?}"
         },
     ));
     let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
+    if restart.is_none() {
+        let (cert, key) = material(PeerRole::Edge, "edge-control")?;
+        let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
+        let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
+            api_bind: bind,
+            public_endpoint_host: "127.0.0.1".into(),
+            public_endpoint_port: 6379,
+            ..Default::default()
+        };
+        cfg.base.bind = bind;
+        cfg.base.metrics_bind = None;
+        cfg.base.bootstrap = Some(transport::BootstrapSettings {
+            agent_addr: Some(addr.to_string()),
+            tls_dir: Some(leaf(PeerRole::GatewayKvstore, "gw-kvstore-1")?),
+            ..Default::default()
+        });
+        cfg.auth.public_origin = origin.into();
+        cfg.auth.allow_insecure_loopback = true;
+        Box::pin(kv::lifecycle(cfg, tls, gateway.clone(), caller, &state)).await?;
+    }
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
@@ -488,7 +509,12 @@ pki_dir={pki:?}"
     let next = Holder(
         &target,
         state
-            .acquire_lease(&target, "receipt-reader", DEFAULT_LEASE_TTL)
+            .acquire_lease(
+                &target,
+                "receipt-reader",
+                LeaseIntent::Apply,
+                DEFAULT_LEASE_TTL,
+            )
             .await?,
         &state,
     );
@@ -622,7 +648,10 @@ gsis = [{name="byUser",keySchema={partitionKey={name="user",type="S"}},projectio
     );
     assert!(state.load(&target).await?.inventory().is_empty());
     for (addr, node) in shop.nodes() {
-        let observed = drivers.get(addr.kind)?.describe(node, None).await?;
+        let observed = drivers
+            .get(addr.kind)?
+            .describe(node, None, &mut Review::default())
+            .await?;
         assert_eq!(
             matches!(observed, Live::Present { .. }),
             addr == &bucket,
@@ -666,7 +695,7 @@ name="shop-race"
     let winner = adopted.nodes().values().next().unwrap();
     let id = match drivers
         .get(winner.addr.kind)?
-        .describe(winner, None)
+        .describe(winner, None, &mut Review::default())
         .await?
     {
         Live::Present { id, .. } => id,
@@ -737,7 +766,7 @@ name="shop-race"
     assert!(matches!(
         drivers
             .get(winner.addr.kind)?
-            .describe(winner, Some(&id))
+            .describe(winner, Some(&id), &mut Review::default())
             .await?,
         Live::Present { .. }
     ));
@@ -750,13 +779,13 @@ name="shop-race"
     let holder = Holder(
         &target,
         state
-            .acquire_lease(&target, "mismatch", DEFAULT_LEASE_TTL)
+            .acquire_lease(&target, "mismatch", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         &state,
     );
     let denied = drivers
         .get(winner.addr.kind)?
-        .delete(winner, &id, &holder)
+        .delete(winner, &id, None, &holder)
         .await;
     assert!(
         matches!(denied, Err(DriverError::AccessDenied { .. })),
@@ -806,7 +835,10 @@ name="shop-race"
             .is_success()
     );
     assert!(matches!(
-        drivers.get(bucket.kind)?.describe(&lost, None).await?,
+        drivers
+            .get(bucket.kind)?
+            .describe(&lost, None, &mut Review::default())
+            .await?,
         Live::Absent
     ));
 
@@ -898,7 +930,7 @@ async fn publish_lost(
     let original = Holder(
         target,
         state
-            .acquire_lease(target, "original", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "original", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );
@@ -966,7 +998,7 @@ async fn lost_reply(
     let next = Holder(
         target,
         state
-            .acquire_lease(target, "verify", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "verify", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );
@@ -976,7 +1008,7 @@ async fn lost_reply(
     let next = Holder(
         target,
         state
-            .acquire_lease(target, "current", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "current", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );

@@ -288,11 +288,18 @@ impl StackStatePort for StackRegistryClient {
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
         Ok(self.read(t, true).await?.1)
     }
-    async fn acquire_lease(&self, t: &StackTarget, holder: &str, ttl: Duration) -> Result<Lease> {
+    async fn acquire_lease(
+        &self,
+        t: &StackTarget,
+        holder: &str,
+        intent: LeaseIntent,
+        ttl: Duration,
+    ) -> Result<Lease> {
         lease_reply(
             self.call(
                 t,
                 Operation::AcquireLease {
+                    intent,
                     holder: holder.into(),
                     manager: self.manager.clone(),
                     ttl_ms: ttl_ms(ttl)?,

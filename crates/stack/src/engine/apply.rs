@@ -16,8 +16,8 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 
-/// Applies a graph under an exclusive lease. All pending recovery and dependency constraints
-/// are planned read-only before the first journal or driver mutation.
+/// Settle previously authorized, receipt-backed deletions under the current lease.
+/// Plan all new changes and dependency constraints before dispatching them.
 pub async fn apply<S: StackStatePort + ?Sized>(
     target: &StackTarget,
     graph: &ResourceGraph,
@@ -26,7 +26,12 @@ pub async fn apply<S: StackStatePort + ?Sized>(
     opts: &ApplyOptions,
 ) -> Result<ApplyReport, EngineError> {
     let initial_lease = state
-        .acquire_lease(target, &opts.holder, opts.lease_ttl)
+        .acquire_lease(
+            target,
+            &opts.holder,
+            super::LeaseIntent::Apply,
+            opts.lease_ttl,
+        )
         .await?;
     let lease_slot = Mutex::new(initial_lease);
     let ctx = ExecContext {
@@ -66,8 +71,40 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     conflict: Option<&super::ResourceAddr>,
 ) -> Result<ApplyReport, EngineError> {
     let concurrency = opts.concurrency.max(1);
-    let original = ctx.state.load(ctx.target).await?;
+    let mut original = ctx.state.load(ctx.target).await?;
+    // A journaled, possibly partially reclaimed delete is irrevocable. Only
+    // replay of its exact intent can settle it, even if the name is reused.
+    let mut settled = Vec::new();
+    for pending in original.pending().values() {
+        if let super::PendingOp::Delete { id } = &pending.op {
+            let driver = ctx.drivers.get(pending.addr.kind)?;
+            if !driver.replay_pending_delete() {
+                continue;
+            }
+            if opts.expected_plan_digest.is_some() {
+                return Err(EngineError::ApplyRequired(pending.addr.clone()));
+            }
+            ctx.checkpoint().await?;
+            driver
+                .delete(&pending.node(), id, Some(&pending.operation_id), &ctx)
+                .await
+                .map_err(|source| EngineError::Driver {
+                    addr: pending.addr.clone(),
+                    source,
+                })?;
+            let entry = super::JournalEntry::Removed {
+                addr: pending.addr.clone(),
+            };
+            ctx.journal(entry.clone()).await?;
+            settled.push(entry);
+        }
+    }
+    let resumed = settled.len();
+    for entry in settled {
+        original.apply_journal(entry)?;
+    }
     let EvaluatedPlan {
+        prepared,
         plan,
         record,
         recovery,
@@ -114,7 +151,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
         plan_digest: plan.plan_digest,
         applied: Vec::new(),
         failed: None,
-        resumed_pending: recovery.len(),
+        resumed_pending: resumed + recovery.len(),
     };
     for entry in recovery {
         ctx.journal(entry).await?;
@@ -151,7 +188,7 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     for level in graph.levels() {
         let mut inputs = Vec::with_capacity(level.len());
         for addr in level {
-            let node = &graph.nodes()[addr];
+            let node = prepared.get(addr).unwrap_or(&graph.nodes()[addr]);
             let bindings = node
                 .deps
                 .iter()

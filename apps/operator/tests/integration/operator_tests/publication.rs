@@ -376,7 +376,10 @@ pub(super) async fn exercise(
         let d = drivers.get(ResourceKind::Queue).expect("driver");
         let t = StackTarget::new("acme", name, "main");
         let ttl = Duration::from_secs(60);
-        let l = state.acquire_lease(&t, "one", ttl).await.expect("acquire");
+        let l = state
+            .acquire_lease(&t, "one", LeaseIntent::Apply, ttl)
+            .await
+            .expect("acquire");
         // Renewal must issue a distinct expiry for the swapped-token check.
         agent.clock.advance_secs(1);
         verifier.advance_secs(1);
@@ -490,15 +493,25 @@ pub(super) async fn exercise(
             Err(DriverError::AccessDenied { .. })
         ));
         let next = node("2");
-        d.update(&next, &id, &d.diff(&next, &observed), &[], &fence)
+        let update = canonical_json_digest(&(
+            &t,
+            fence.1.acquisition_id(),
+            &next.addr,
+            PendingOp::Update { id: id.clone() },
+        ))
+        .expect("update operation");
+        d.update(&next, &id, &update, &d.diff(&next, &observed), &[], &fence)
             .await
             .expect("update");
-        let Live::Present { observed, .. } = d.describe(&next, Some(&id)).await.expect("updated")
+        let Live::Present { observed, .. } = d
+            .describe(&next, Some(&id), &mut Default::default())
+            .await
+            .expect("updated")
         else {
             panic!("missing update")
         };
         assert_eq!(observed["attributes"]["DelaySeconds"], "2");
-        d.delete(&next, &id, &fence).await.expect("delete");
+        d.delete(&next, &id, None, &fence).await.expect("delete");
         state.commit(&t, &fence.1, 1, &op).await.expect("commit");
         state.release_lease(&t, &fence.1).await.expect("release");
         assert!(matches!(
@@ -509,7 +522,7 @@ pub(super) async fn exercise(
         let replacement = Fence(
             t.clone(),
             destroy
-                .acquire_lease(&t, "one", ttl)
+                .acquire_lease(&t, "one", LeaseIntent::Apply, ttl)
                 .await
                 .expect("takeover"),
         );

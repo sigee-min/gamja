@@ -61,6 +61,9 @@ impl Publications {
         };
         let db = self.db(scope, intent).map_err(unknown)?;
         let header = self.header(&db).map_err(unknown)?;
+        if c.action != Action::Recover && header.require_apply().is_err() {
+            return Err(Error::Unauthorized);
+        }
         let live = header.lease.as_ref().ok_or(Error::Unauthorized)?;
         let now = self.0.router.decision_clock.now_ms();
         // Apply can prune. Destroy can recover and retire but cannot create or update.

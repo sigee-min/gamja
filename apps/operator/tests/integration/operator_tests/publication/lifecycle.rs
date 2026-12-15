@@ -139,7 +139,7 @@ pub(super) async fn exercise(
     let foreign = StackTarget::new("acme", "foreign", "main");
     let ttl = Duration::from_secs(60);
     let lease = local
-        .acquire_lease(&foreign, "cli", ttl)
+        .acquire_lease(&foreign, "cli", LeaseIntent::Apply, ttl)
         .await
         .expect("cli lease");
     local
@@ -219,7 +219,7 @@ pub(super) async fn exercise(
         true,
     );
     let lease = operator
-        .acquire_lease(&target, "competing", ttl)
+        .acquire_lease(&target, "competing", LeaseIntent::Apply, ttl)
         .await
         .expect("competing destroy");
     assert_eq!(run().await, Err("StackBusy"));

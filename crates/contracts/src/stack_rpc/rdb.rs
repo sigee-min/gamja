@@ -50,6 +50,34 @@ pub enum DeletePolicy {
     Delete,
 }
 
+/// Database publication and catalog DDL share the installed extension set.
+pub fn extension_version(name: &str) -> Option<&'static str> {
+    match name {
+        "vector" => Some("0.7.4"),
+        "aws_commons" => Some("1.2"),
+        "aws_sqs" => Some("1.1"),
+        _ => None,
+    }
+}
+
+/// Nonsecret fields from the same catalog row as the ownership stamp.
+#[derive(Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum Catalog {
+    Database {
+        extensions: Vec<String>,
+    },
+    Role {
+        login: bool,
+        member_of: Vec<String>,
+        has_password: bool,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Admission {
     pub body: Vec<u8>,

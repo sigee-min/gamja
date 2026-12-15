@@ -7,7 +7,7 @@ use crate::engine::types::{
     ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
-pub use contracts::stack_rpc::{Lease, StackTarget};
+pub use contracts::stack_rpc::{Lease, LeaseIntent, StackTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -50,6 +50,15 @@ pub struct Pending {
     pub bindings: Vec<DependencyBinding>,
 }
 
+pub(crate) fn publication_context(desired: &Value) -> Value {
+    let mut context = desired["publication"].clone();
+    // A revision is a precondition for one operation, not the resulting revision.
+    if let Some(o) = context.as_object_mut() {
+        o.remove("revision");
+    }
+    context
+}
+
 impl Pending {
     pub(crate) fn node(&self) -> ResourceNode {
         ResourceNode {
@@ -65,6 +74,7 @@ impl Pending {
 
     pub(crate) fn item(&self, id: PhysicalId) -> InventoryItem {
         InventoryItem {
+            context: publication_context(&self.desired),
             adopted: matches!(self.op, PendingOp::Adopt { .. }),
             id,
             digest: self.desired_digest.clone(),
@@ -80,6 +90,9 @@ impl Pending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InventoryItem {
+    /// Nonsecret addressing and reviewed bindings needed after the spec is removed.
+    #[serde(skip_serializing_if = "Value::is_null", default)]
+    pub context: Value,
     /// Provenance of this exact incarnation, independent of later spec edits.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adopted: bool,
@@ -94,6 +107,7 @@ pub struct InventoryItem {
 impl InventoryItem {
     pub(crate) fn committed(self, addr: ResourceAddr) -> JournalEntry {
         JournalEntry::Committed {
+            context: self.context,
             adopted: self.adopted,
             addr,
             id: self.id,
@@ -109,7 +123,11 @@ impl InventoryItem {
         ResourceNode {
             addr,
             physical: self.physical.clone(),
-            desired: Value::Null,
+            desired: if self.context.is_null() {
+                Value::Null
+            } else {
+                serde_json::json!({"publication":self.context})
+            },
             desired_digest: self.digest.clone(),
             deps: self.deps.clone(),
             deletion: self.deletion,
@@ -132,6 +150,8 @@ pub struct Retirement {
 pub enum JournalEntry {
     Pending(Pending),
     Committed {
+        #[serde(skip_serializing_if = "Value::is_null", default)]
+        context: Value,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         adopted: bool,
         addr: ResourceAddr,
@@ -313,6 +333,7 @@ impl DeploymentRecord {
                 self.pending.insert(pending.addr.clone(), pending);
             }
             JournalEntry::Committed {
+                context,
                 adopted,
                 addr,
                 id,
@@ -326,6 +347,7 @@ impl DeploymentRecord {
                 self.publish(
                     addr,
                     InventoryItem {
+                        context,
                         adopted,
                         id,
                         digest,
@@ -445,6 +467,7 @@ pub trait StackStatePort: Send + Sync {
         &self,
         target: &StackTarget,
         holder: &str,
+        intent: LeaseIntent,
         ttl: Duration,
     ) -> Result<Lease, StateError>;
 

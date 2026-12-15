@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 
 /// Observed live resource state reconciled against prior deployment inventory.
 pub(super) struct ObservedState {
+    pub(super) prepared: BTreeMap<ResourceAddr, ResourceNode>,
     pub(super) existing: BTreeMap<ResourceAddr, InventoryItem>,
     pub(super) observations: BTreeMap<ResourceAddr, Live>,
 }
@@ -23,9 +24,11 @@ pub(super) async fn observe_initial(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
     drivers: &DriverRegistry,
+    fence: Option<&dyn crate::engine::MutationFence>,
     concurrency: usize,
     errors: &mut Vec<PlanError>,
 ) -> Result<ObservedState, EngineError> {
+    let mut prepared = BTreeMap::new();
     let mut observations = BTreeMap::new();
     // Keep unobserved retained candidates. Desired entries are
     // materialized once, only when the driver confirms their presence.
@@ -38,13 +41,21 @@ pub(super) async fn observe_initial(
         .map(|(addr, item)| (addr.clone(), item.clone()))
         .collect();
 
-    let mut described = probes(graph, record, drivers, concurrency, DeletionPolicy::Delete);
+    let mut described = probes(
+        graph,
+        record,
+        drivers,
+        fence,
+        concurrency,
+        DeletionPolicy::Delete,
+    );
 
     while let Some(result) = described.next().await {
-        let (node, item, live, desired) = result?;
+        let (node, item, live, desired, reviewed) = result?;
         if let Live::Present { id, .. } = &live {
             let owned = item.filter(|i| i.id == *id);
             let metadata = owned.cloned().unwrap_or_else(|| InventoryItem {
+                context: Default::default(),
                 adopted: true,
                 id: id.clone(),
                 digest: Digest::default(),
@@ -74,7 +85,14 @@ pub(super) async fn observe_initial(
                 && old.physical != node.physical
                 && let Live::Present { id: other, .. } = drivers
                     .get(node.addr.kind)?
-                    .describe(&node, None)
+                    .describe(
+                        &node,
+                        None,
+                        &mut crate::engine::Review {
+                            fence,
+                            ..Default::default()
+                        },
+                    )
                     .await
                     .map_err(|source| EngineError::Driver {
                         addr: node.addr.clone(),
@@ -92,10 +110,17 @@ pub(super) async fn observe_initial(
             // An absent prune still needs an inventory removal.
             existing.insert(node.addr.clone(), item.clone());
         }
+        if let Some(reviewed) = reviewed {
+            if !desired && let Some(item) = existing.get_mut(&node.addr) {
+                item.context = reviewed.desired["publication"].clone();
+            }
+            prepared.insert(node.addr.clone(), reviewed);
+        }
         observations.insert(node.addr.clone(), live);
     }
 
     let mut observed = ObservedState {
+        prepared,
         existing,
         observations,
     };
@@ -113,10 +138,7 @@ impl ObservedState {
             if let Some(item) = self.existing.get_mut(addr) {
                 match live {
                     Live::Present { bindings, .. } => item.bindings.clone_from(bindings),
-                    Live::Absent if item.deletion == DeletionPolicy::Retain => {
-                        item.bindings.clear()
-                    }
-                    Live::Absent => {}
+                    Live::Absent => item.bindings.clear(),
                 }
             }
         }
@@ -132,25 +154,39 @@ pub(super) async fn verify_retained_bindings(
     graph: &ResourceGraph,
     record: &DeploymentRecord,
     drivers: &DriverRegistry,
+    fence: Option<&dyn crate::engine::MutationFence>,
     concurrency: usize,
     observed: &mut ObservedState,
 ) -> Result<(), EngineError> {
-    let mut retained_described =
-        probes(graph, record, drivers, concurrency, DeletionPolicy::Retain);
+    let mut retained_described = probes(
+        graph,
+        record,
+        drivers,
+        fence,
+        concurrency,
+        DeletionPolicy::Retain,
+    );
     while let Some(result) = retained_described.next().await {
-        let (node, _, live, _) = result?;
+        let (node, _, live, _, _) = result?;
         observed.observations.insert(node.into_owned().addr, live);
     }
     observed.resolve_bindings();
     Ok(())
 }
 
-type Observation<'a> = (Cow<'a, ResourceNode>, Option<&'a InventoryItem>, Live, bool);
+type Observation<'a> = (
+    Cow<'a, ResourceNode>,
+    Option<&'a InventoryItem>,
+    Live,
+    bool,
+    Option<ResourceNode>,
+);
 
 fn probes<'a>(
     graph: &'a ResourceGraph,
     record: &'a DeploymentRecord,
     drivers: &'a DriverRegistry,
+    fence: Option<&'a dyn crate::engine::MutationFence>,
     concurrency: usize,
     policy: DeletionPolicy,
 ) -> impl futures_util::Stream<Item = Result<Observation<'a>, EngineError>> + Send + Unpin + 'a {
@@ -176,8 +212,13 @@ fn probes<'a>(
         desired
             .chain(pruned)
             .map(move |(node, item, desired)| async move {
-                let live = observe(&node, item, desired, drivers).await?;
-                Ok((node, item, live, desired))
+                let mut review = crate::engine::Review {
+                    fence,
+                    record: Some(record),
+                    prepared: None,
+                };
+                let live = observe(&node, item, desired, drivers, &mut review).await?;
+                Ok((node, item, live, desired, review.prepared))
             }),
     )
     .buffer_unordered(concurrency.max(1))
@@ -188,12 +229,13 @@ async fn observe(
     item: Option<&InventoryItem>,
     desired: bool,
     drivers: &DriverRegistry,
+    review: &mut crate::engine::Review<'_>,
 ) -> Result<Live, EngineError> {
     let driver = drivers.get(node.addr.kind)?;
     // Exact probes address the stored physical name even across a rename.
-    let describe = async |node: &ResourceNode, id: Option<&crate::engine::PhysicalId>| {
+    let mut describe = async |node: &ResourceNode, id: Option<&crate::engine::PhysicalId>| {
         driver
-            .describe(node, id)
+            .describe(node, id, review)
             .await
             .map_err(|source| EngineError::Driver {
                 addr: node.addr.clone(),

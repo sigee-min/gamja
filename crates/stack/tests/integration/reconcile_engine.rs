@@ -9,9 +9,9 @@ use serde_json::json;
 use stack::engine::{
     ApplyOptions, ChangeAction, ChangeReason, DEFAULT_CONCURRENCY, DEFAULT_LEASE_TTL,
     DeletionPolicy, DeploymentRecord, DriverRegistry, EngineError, GraphError, JournalEntry,
-    PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan, PlanError, PlanOptions, ResourceAddr,
-    ResourceGraph, ResourceKind, ResourceNode, StackStatePort, StackTarget, StateError, apply,
-    drift, plan,
+    LeaseIntent, PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan, PlanError, PlanOptions,
+    ResourceAddr, ResourceGraph, ResourceKind, ResourceNode, StackStatePort, StackTarget,
+    StateError, apply, drift, plan,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -899,20 +899,20 @@ async fn lease_renewal_keeps_lease_alive_and_expired_lease_allows_takeover() {
     let tgt = target();
 
     let lease1 = state
-        .acquire_lease(&tgt, "holder-1", DEFAULT_LEASE_TTL)
+        .acquire_lease(&tgt, "holder-1", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("acquire 1");
     clock.advance(Duration::from_millis(29_999));
     assert!(matches!(
         state
-            .acquire_lease(&tgt, "holder-2", DEFAULT_LEASE_TTL)
+            .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await,
         Err(StateError::StackBusy { .. })
     ));
 
     clock.advance(Duration::from_millis(1));
     let lease2 = state
-        .acquire_lease(&tgt, "holder-2", DEFAULT_LEASE_TTL)
+        .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("takeover after 30s TTL");
     assert_ne!(lease1.token, lease2.token);
@@ -1601,7 +1601,12 @@ async fn resume_handles_pending_create_absent_live_and_deployment_record_json_ro
 
     // Simulate a crash right after journaling Pending::Create and BEFORE driver.create ran.
     let crashed_lease = state
-        .acquire_lease(&tgt, "crashed-before-create", DEFAULT_LEASE_TTL)
+        .acquire_lease(
+            &tgt,
+            "crashed-before-create",
+            LeaseIntent::Apply,
+            DEFAULT_LEASE_TTL,
+        )
         .await
         .expect("lease");
     state
@@ -2720,7 +2725,7 @@ async fn pending_orphan_recovers_without_a_registered_driver() {
     let id = f.record().await.inventory()[&retained.addr].id.clone();
     let lease = f
         .state
-        .acquire_lease(&target(), "crashed", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target(), "crashed", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .unwrap();
     f.state
@@ -2814,7 +2819,12 @@ async fn delayed_remote_create_and_retirement_cannot_commit_after_lease_takeover
         ));
         let takeover = f
             .state
-            .acquire_lease(&target(), "new-holder", DEFAULT_LEASE_TTL)
+            .acquire_lease(
+                &target(),
+                "new-holder",
+                LeaseIntent::Apply,
+                DEFAULT_LEASE_TTL,
+            )
             .await
             .unwrap();
         let before = f.cluster.live_resources();
@@ -2917,7 +2927,12 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
     let b = ResourceAddr::new(ResourceKind::Queue, "b");
     let lease = f
         .state
-        .acquire_lease(&target(), "journal-test", DEFAULT_LEASE_TTL)
+        .acquire_lease(
+            &target(),
+            "journal-test",
+            LeaseIntent::Apply,
+            DEFAULT_LEASE_TTL,
+        )
         .await
         .unwrap();
     let result = f
@@ -2926,6 +2941,7 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
             &target(),
             &lease,
             JournalEntry::Committed {
+                context: Default::default(),
                 adopted: false,
                 addr: b.clone(),
                 id: id.clone(),
@@ -3655,6 +3671,7 @@ async fn drift_shares_nested_fields_and_apply_moves_driver_diff() {
 
 fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
     let item = |id: &str| stack::engine::InventoryItem {
+        context: Default::default(),
         adopted: false,
         id: id.into(),
         digest: Default::default(),
@@ -3724,7 +3741,7 @@ async fn retirement_recovery_keeps_distinct_ids_and_sorted_wire_order() {
     let addr = ResourceAddr::new(ResourceKind::Function, "worker");
     let lease = f
         .state
-        .acquire_lease(&target(), "writer", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target(), "writer", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("lease");
     for i in (1..=500).rev() {
@@ -3876,3 +3893,114 @@ async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
 
 #[path = "reconcile_engine/performance.rs"]
 mod performance;
+
+#[tokio::test]
+async fn retained_database_observation_is_fenced_during_function_replacement() {
+    let mut f = RecoveryFixture::new();
+    let database = node(
+        ResourceKind::RdbDatabase,
+        "db",
+        json!({}),
+        vec![],
+        DeletionPolicy::Retain,
+    );
+    let function = |version| {
+        node(
+            ResourceKind::Function,
+            "fn",
+            json!({"immutable":version}),
+            vec![],
+            DeletionPolicy::Delete,
+        )
+    };
+    assert!(
+        f.apply(&graph_from(vec![database, function(1)]))
+            .await
+            .is_success()
+    );
+    // Only the removed database requires a signed read.
+    let mut db = FakeCluster::new();
+    db.observation_gate = Some(Default::default());
+    db.observation_gate.as_ref().unwrap().1.notify_one();
+    let mut drivers = f.cluster.registry(f.state.as_ref());
+    drivers.register(Arc::new(support::fake::FakeDriver::new(
+        Arc::new(db),
+        ResourceKind::RdbDatabase,
+        f.state.as_ref(),
+    )));
+    f.drivers = Arc::new(drivers);
+    let planned = f.plan(&graph_from(vec![function(2)])).await;
+    assert!(!planned.has_errors());
+    assert!(
+        planned
+            .changes
+            .iter()
+            .any(|c| c.action == ChangeAction::Replace)
+    );
+}
+
+#[tokio::test]
+async fn absent_database_role_and_cluster_prune_without_remote_deletes() {
+    let f = RecoveryFixture::new();
+    let nodes = [
+        ResourceKind::RdbDatabase,
+        ResourceKind::RdbRole,
+        ResourceKind::KvCluster,
+    ]
+    .into_iter()
+    .map(|kind| node(kind, "orders", json!({}), vec![], DeletionPolicy::Delete))
+    .collect();
+    assert!(f.apply(&graph_from(nodes)).await.is_success());
+    for item in f.record().await.inventory().values() {
+        assert!(f.cluster.delete_live(&item.id));
+    }
+    f.cluster.clear_events();
+    let empty = graph_from(vec![]);
+    f.apply_pinned(&empty).await;
+    assert!(f.cluster.events().is_empty());
+    let record = f.record().await;
+    assert!(record.inventory().is_empty());
+    assert!(record.pending().is_empty());
+    assert!(!f.plan(&empty).await.has_changes());
+}
+
+#[tokio::test]
+async fn cancelled_or_expired_observation_releases_without_applying() {
+    let clock = Arc::new(ManualClock::new(1));
+    let state = InMemoryStackState::with_clock(clock.clone());
+    let mut cluster = FakeCluster::new();
+    cluster.observation_gate = Some((Notify::new(), Notify::new()));
+    let cluster = Arc::new(cluster);
+    let (entered, resume) = cluster.observation_gate.as_ref().unwrap();
+    let drivers = cluster.registry(&state);
+    let graph = ResourceGraph::new(vec![node(
+        ResourceKind::RdbDatabase,
+        "shop",
+        json!({}),
+        vec![],
+        DeletionPolicy::Retain,
+    )])
+    .unwrap();
+    let t = target();
+    let opts = PlanOptions::default();
+    for cancel in [true, false] {
+        let mut task = Box::pin(plan(&t, &graph, &state, &drivers, &opts));
+        tokio::select! {
+            _=entered.notified()=>{},
+            early=&mut task=>panic!("unexpected observation {early:?}"),
+        }
+        if cancel {
+            drop(task);
+        } else {
+            clock.advance(DEFAULT_LEASE_TTL);
+            resume.notify_one();
+            assert!(matches!(
+                task.await,
+                Err(EngineError::State(StateError::LeaseLost { .. }))
+            ));
+        }
+        state.released.notified().await;
+        assert_eq!(state.load(&t).await.unwrap(), DeploymentRecord::default());
+        assert_eq!(cluster.total_mutations(), 0);
+    }
+}

@@ -552,6 +552,7 @@ pub enum ServiceReply {
         nonce: [u8; 32],
     },
     RdbState {
+        catalog: Option<super::rdb::Catalog>,
         incarnation: Option<String>,
         revision: Option<u64>,
         applied: Option<super::rdb::PasswordVersion>,

@@ -155,6 +155,13 @@ pub struct Request<J> {
     pub op: Operation<J>,
 }
 
+/// Observation uses the normal exclusive fence without starting an apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeaseIntent {
+    Apply,
+    Observe,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Operation<J> {
     GetDeployment {
@@ -168,6 +175,7 @@ pub enum Operation<J> {
         page: Option<String>,
     },
     AcquireLease {
+        intent: LeaseIntent,
         holder: String,
         manager: String,
         ttl_ms: u64,
@@ -212,7 +220,7 @@ pub enum Status {
     Failed,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Summary {
     pub generation: u64,
     pub spec_digest: String,

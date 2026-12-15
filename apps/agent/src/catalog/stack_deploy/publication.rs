@@ -103,6 +103,10 @@ type Attempt<T> = std::result::Result<T, PublicationFailure>;
 
 impl Header {
     fn check_publication(&self, lease: &Lease, now: u64) -> Result<u64> {
+        self.require_apply()?;
+        self.check_snapshot(lease, now)
+    }
+    fn check_snapshot(&self, lease: &Lease, now: u64) -> Result<u64> {
         if now >= lease.expires_at_ms {
             return Err(StateError::LeaseLost {
                 holder: lease.holder.clone(),
@@ -238,10 +242,10 @@ impl Publications {
         db: &Db<'_>,
         h: &Header,
     ) -> Result<Option<Receipt>> {
-        h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
+        h.check_snapshot(lease, self.0.router.decision_clock.now_ms())?;
         let receipt = self.receipt(db, h, scope.region, intent)?;
         let current = self.header(db)?;
-        current.check_publication(lease, self.0.router.decision_clock.now_ms())?;
+        current.check_snapshot(lease, self.0.router.decision_clock.now_ms())?;
         if current.etag != h.etag {
             return Err(storage("deployment changed during replay"));
         }

@@ -105,13 +105,19 @@ async fn lease_and_spec() {
     let t = target("shop");
     let (server, pool, p) = serve(&f);
     let s = StackRegistryClient::new(pool.clone(), gz.clone());
-    let l = s.acquire_lease(&t, "first", TTL).await.unwrap();
+    let l = s
+        .acquire_lease(&t, "first", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
     assert!(matches!(
-        s.acquire_lease(&t, "second", TTL).await,
+        s.acquire_lease(&t, "second", LeaseIntent::Apply, TTL).await,
         Err(StateError::StackBusy { .. })
     ));
     p.now.store(120001, Ordering::Relaxed);
-    let next = s.acquire_lease(&t, "second", TTL).await.unwrap();
+    let next = s
+        .acquire_lease(&t, "second", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
     assert!(matches!(
         s.journal(
             &t,
@@ -155,7 +161,9 @@ async fn lease_and_spec() {
         .clone()
         .managed("operator:uid/ns/name".into(), false, false);
     assert!(matches!(
-        other.acquire_lease(&t, "changed", TTL).await,
+        other
+            .acquire_lease(&t, "changed", LeaseIntent::Apply, TTL)
+            .await,
         Err(StateError::ManagedElsewhere { .. })
     ));
     let s = s.managed("operator:uid/ns/name".into(), true, false);
@@ -192,7 +200,10 @@ async fn lease_and_spec() {
     };
     assert!(apply(&t, &graph, &s, &drivers, &stale).await.is_err());
     assert_eq!(s.get(&t).await.unwrap().0.state, Status::Failed);
-    let l = s.acquire_lease(&t, "changed", TTL).await.unwrap();
+    let l = s
+        .acquire_lease(&t, "changed", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
     s.commit(&t, &l, 2, &d).await.unwrap();
     s.release_lease(&t, &l).await.unwrap();
     s.delete(&t).await.unwrap();
@@ -314,7 +325,10 @@ async fn packing_and_interrupted_prefixes() {
         (49, vec![24, 24, 1]),
     ] {
         let t = StackTarget::new(format!("acct-{n}"), "shop", "main");
-        let l = s.acquire_lease(&t, "a", TTL).await.unwrap();
+        let l = s
+            .acquire_lease(&t, "a", LeaseIntent::Apply, TTL)
+            .await
+            .unwrap();
         let initial = (0..n)
             .map(|i| publish(i, format!("old{i}")))
             .collect::<Vec<_>>();
@@ -343,7 +357,10 @@ async fn packing_and_interrupted_prefixes() {
         p.stop.store(u64::MAX, Ordering::Relaxed);
     }
     let t = target("missing-retirements");
-    let l = s.acquire_lease(&t, "a", TTL).await.unwrap();
+    let l = s
+        .acquire_lease(&t, "a", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
     p.calls.lock().clear();
     s.journal_many(
         &t,
@@ -370,7 +387,10 @@ async fn mixed_journal() {
     let (server, pool, p) = serve(&f);
     let s = StackRegistryClient::new(pool, gzip(128));
     let t = target("mixed");
-    let l = s.acquire_lease(&t, "a", TTL).await.unwrap();
+    let l = s
+        .acquire_lease(&t, "a", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
     let mut expected = DeploymentRecord::default();
     let mut seed = 722;
     let mut entries = vec![];
@@ -598,6 +618,7 @@ fn acquire(s: &Service, t: &StackTarget, destroy: bool) -> Lease {
         s,
         t,
         Operation::AcquireLease {
+            intent: contracts::stack_rpc::LeaseIntent::Apply,
             holder: "first".into(),
             manager: "cli".into(),
             takeover: false,
@@ -925,7 +946,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
     };
     use contracts::stack_rpc::publication::{Publication, SigningSession};
     let session = SigningSession::verified("operator-key")?;
-    let public = |l: &Lease| -> model::Result<_> {
+    let public = |l: &Lease, destroy| -> model::Result<_> {
         let mut c = context.clone();
         c.lease = l.clone();
         c.lease.token = Publication {
@@ -935,12 +956,12 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             userid: "operator",
             region: "east",
             target: &t,
-            destroy: false,
+            destroy,
         }
         .issue(l, "sealed")?;
         Ok(c)
     };
-    let first = public(&lease)?;
+    let first = public(&lease, false)?;
     router.put_item(&revision("a"))?;
     let stale = scope("a");
     router.put_item(&revision("b"))?;
@@ -956,7 +977,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert_eq!(svc.lookup(&admitted, &descriptor.intent).unwrap(), None);
         let mut expired = lease.clone();
         expired.expires_at_ms = model::time::now_ms();
-        for invalid in [&context, &public(&expired)?] {
+        for invalid in [&context, &public(&expired, false)?] {
             assert!(
                 svc.admit(&admitted, session, invalid, &descriptor.intent)
                     .is_err()
@@ -998,7 +1019,12 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             svc.admit(&admitted, session, &first, &descriptor.intent)
                 .is_err()
         );
-        let (lease, _) = svc.admit(&admitted, session, &public(&lease)?, &descriptor.intent)?;
+        let (lease, _) = svc.admit(
+            &admitted,
+            session,
+            &public(&lease, false)?,
+            &descriptor.intent,
+        )?;
         assert_eq!(
             svc.publish(&admitted, &lease, &descriptor, &owner).unwrap(),
             descriptor.incarnation
@@ -1015,7 +1041,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert!(svc.replay(&revoked, &lease, &descriptor.intent).is_err());
         assert!(svc.publish(&revoked, &lease, &descriptor, &owner).is_err());
         let fresh = scope("c");
-        let active = public(&lease)?;
+        let active = public(&lease, false)?;
         for invalid in [&first, &context] {
             assert!(
                 svc.admit(&fresh, session, invalid, &descriptor.intent)
@@ -1046,6 +1072,31 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             descriptor.incarnation
         );
         assert_eq!(recover(router.as_ref())?, 1);
+        let registry = Service::new(router.clone());
+        invoke(&registry, &t, Operation::ReleaseLease { lease }).unwrap();
+        let Response::Lease(reader) = invoke(
+            &registry,
+            &t,
+            Operation::AcquireLease {
+                intent: LeaseIntent::Observe,
+                holder: "reader".into(),
+                manager: "cli".into(),
+                takeover: false,
+                ttl_ms: 120000,
+                destroy: true,
+            },
+        )
+        .unwrap() else {
+            panic!("expected observation lease")
+        };
+        let mut read = public(&reader, true)?;
+        read.action = wire::Action::Recover;
+        svc.admit(&fresh, session, &read, &descriptor.intent)?;
+        read.lease = public(&reader, false)?.lease;
+        assert!(
+            svc.admit(&fresh, session, &read, &descriptor.intent)
+                .is_err()
+        );
     }
     pair.shutdown()
 }
@@ -1287,5 +1338,96 @@ async fn state_only_load_skips_missing_spec_chunks() {
         "state={state}, full={full}"
     );
     drop(client);
+    server.shutdown().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observation_fences_writes_and_expiry_preserves_the_settled_summary() {
+    let f = K4Fixture::open_new(1000);
+    let (server, pool, clock) = serve(&f);
+    let state = StackRegistryClient::new(pool, gzip(64));
+    let key = target("observe");
+    let writer = state
+        .acquire_lease(&key, "writer", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
+    assert_eq!(state.get(&key).await.unwrap().0.state, Status::Applying);
+    state
+        .commit(&key, &writer, 1, &Digest::from("settled"))
+        .await
+        .unwrap();
+    state.release_lease(&key, &writer).await.unwrap();
+    let before = state.get(&key).await.unwrap();
+    assert_eq!(before.0.state, Status::Idle);
+    let reader = state
+        .acquire_lease(&key, "reader", LeaseIntent::Observe, TTL)
+        .await
+        .unwrap();
+    assert_eq!(state.get(&key).await.unwrap(), before);
+    assert!(
+        state
+            .journal(&key, &reader, publish(0, "unwanted"))
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .commit(&key, &reader, 2, &Digest::from("unwanted"))
+            .await
+            .is_err()
+    );
+    assert!(
+        state
+            .finalize_unchanged(&key, &reader, 1, &Digest::from("settled"))
+            .await
+            .is_err()
+    );
+    state.release_lease(&key, &reader).await.unwrap();
+    assert_eq!(state.get(&key).await.unwrap(), before);
+
+    let mut cluster = stack_client::conformance::fake::FakeCluster::new();
+    cluster.observation_gate = Some(Default::default());
+    let cluster = Arc::new(cluster);
+    let (entered, resume) = cluster.observation_gate.as_ref().unwrap();
+    let drivers = cluster.registry(&state);
+    let graph = ResourceGraph::new(vec![
+        ResourceNode::new(
+            ResourceAddr::new(ResourceKind::RdbDatabase, "orders"),
+            "orders",
+            serde_json::json!({}),
+            vec![],
+            DeletionPolicy::Retain,
+            false,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let opts = PlanOptions::default();
+    let mut task = Box::pin(plan(&key, &graph, &state, &drivers, &opts));
+    tokio::select! {
+        _=entered.notified()=>{},
+        early=&mut task=>panic!("unexpected result {early:?}"),
+    }
+    assert_eq!(state.get(&key).await.unwrap(), before);
+    clock
+        .now
+        .store(DEFAULT_LEASE_TTL.as_millis() as u64 + 1, Ordering::Relaxed);
+    resume.notify_one();
+    assert!(matches!(
+        task.await,
+        Err(EngineError::State(StateError::LeaseLost { .. }))
+    ));
+    assert_eq!(state.get(&key).await.unwrap(), before);
+    resume.notify_one();
+    plan(&key, &graph, &state, &drivers, &opts).await.unwrap();
+    assert_eq!(state.get(&key).await.unwrap(), before);
+    let failed = state
+        .acquire_lease(&key, "writer", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
+    state.release_lease(&key, &failed).await.unwrap();
+    assert_eq!(state.get(&key).await.unwrap().0.state, Status::Failed);
+    drop(drivers);
+    drop(state);
     server.shutdown().unwrap();
 }

@@ -310,6 +310,15 @@ impl PublicApiError {
 
     pub(crate) fn from_response(service: ServiceId, response: &HttpResponse) -> Self {
         let code = parse_header_code(&response.headers, "x-amzn-errortype")
+            .or_else(|| {
+                if service != ServiceId::Kvstore {
+                    return None;
+                }
+                let doc: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+                known_code(AwsErrorCode::from_wire(
+                    doc.pointer("/error/code")?.as_str()?,
+                ))
+            })
             .or_else(|| parse_header_code(&response.headers, "x-amzn-query-error"))
             .or_else(|| match response_wire_protocol(&response.headers) {
                 WireProtocol::Json => parse_json_code(&response.body),

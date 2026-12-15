@@ -81,7 +81,9 @@ fn dotted_and_maximum_roles_round_trip_over_gjrpc() -> Result<(), Box<dyn std::e
         format!("branch/{}", "b".repeat(128)),
     );
     let (lease, expected) = rt.block_on(async {
-        let lease = s.acquire_lease(&t, "admin", TTL).await?;
+        let lease = s
+            .acquire_lease(&t, "admin", LeaseIntent::Apply, TTL)
+            .await?;
         let mut expected = DeploymentRecord::default();
         for node in role_graph()
             .nodes()
@@ -89,6 +91,7 @@ fn dotted_and_maximum_roles_round_trip_over_gjrpc() -> Result<(), Box<dyn std::e
             .filter(|n| n.addr.kind == ResourceKind::RdbRole)
         {
             let entry = JournalEntry::Committed {
+                context: Default::default(),
                 adopted: false,
                 addr: node.addr.clone(),
                 id: node.addr.logical.clone().into(),
@@ -185,7 +188,9 @@ fn replacement_survives_four_shard_promotion_and_cleanup() -> Result<(), Box<dyn
     let s = client(&pair, &spec)?;
     let digest = Digest::from("shop-v1");
     let lease = rt.block_on(async {
-        let lease = s.acquire_lease(&t, "first", TTL).await?;
+        let lease = s
+            .acquire_lease(&t, "first", LeaseIntent::Apply, TTL)
+            .await?;
         s.journal(&t, &lease, publish(0, "old0")).await?;
         s.commit(&t, &lease, 1, &digest).await?;
         // ReplacementCreated commits both claims atomically. Generation 2
@@ -238,11 +243,13 @@ fn replacement_survives_four_shard_promotion_and_cleanup() -> Result<(), Box<dyn
         );
         s.check_lease(&t, &lease).await?;
         assert!(matches!(
-            s.acquire_lease(&t, "other", TTL).await,
+            s.acquire_lease(&t, "other", LeaseIntent::Apply, TTL).await,
             Err(StateError::StackBusy { .. })
         ));
         let other = StackTarget::new("acme", "other", "main");
-        let rival = s.acquire_lease(&other, "other", TTL).await?;
+        let rival = s
+            .acquire_lease(&other, "other", LeaseIntent::Apply, TTL)
+            .await?;
         for id in ["old0", "new0"] {
             assert_eq!(
                 s.journal(&other, &rival, publish(1, id)).await,
@@ -255,7 +262,9 @@ fn replacement_survives_four_shard_promotion_and_cleanup() -> Result<(), Box<dyn
         s.release_lease(&other, &rival).await?;
         s.delete(&other).await?;
         s.release_lease(&t, &lease).await?;
-        let next = s.acquire_lease(&t, "first", TTL).await?;
+        let next = s
+            .acquire_lease(&t, "first", LeaseIntent::Apply, TTL)
+            .await?;
         let retire = JournalEntry::Retired {
             addr: addr(0),
             id: "old0".into(),
