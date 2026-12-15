@@ -12,9 +12,8 @@ use model::{
     int_hash_set_with_capacity,
 };
 
-pub(super) const DIR_FORMAT_VERSION: u32 = 2;
-pub(super) const TARGET_OFFSET: usize = 23;
-pub(super) const TARGET_LEN: usize = 3;
+const DIR_FORMAT_VERSION: u32 = 2;
+const TARGET_LEN: usize = 3;
 
 // Directory header: magic(8) + ver(4) + max(4) + min(4) + kneigh(4) + dim(4)
 //   + metric(1) + qkind(1) + raw(1) + nlist_target(3)
@@ -176,7 +175,7 @@ impl CentroidDirectory {
     }
 }
 
-pub(super) fn encode_nlist_target(target: NlistTarget) -> [u8; TARGET_LEN] {
+fn encode_nlist_target(target: NlistTarget) -> [u8; TARGET_LEN] {
     match target {
         NlistTarget::Unconfigured => [0, 0, 0],
         NlistTarget::Configured(nlist) => {

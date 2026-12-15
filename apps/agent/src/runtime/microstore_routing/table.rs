@@ -183,7 +183,7 @@ impl MicroStoreTableRouter {
         shard: &MicroStoreShard,
     ) -> Result<Arc<TableRuntime>> {
         let runtime = self.prepare_shard_engine(shard)?;
-        runtime.activate_owner_vector_format()?;
+        runtime.recover_owner_indexes()?;
         Ok(runtime)
     }
 

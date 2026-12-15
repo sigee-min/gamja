@@ -87,20 +87,12 @@ pub(crate) fn encode_posting_list(list: &PostingList, chunk_vecs: u32) -> Result
         out.extend_from_slice(&list.std_codes);
         out.extend_from_slice(&list.std_metas);
         let chunk_bytes = (chunk_vecs as usize).min(count.max(1)) * raw_stride;
-        write_binding(out, chunk_vecs, list.raw_vecs.chunks(chunk_bytes));
+        out.extend_from_slice(&chunk_vecs.to_le_bytes());
+        for raw in list.raw_vecs.chunks(chunk_bytes) {
+            out.extend_from_slice(&model::ChunkId::from_bytes(raw).0);
+        }
         Ok(())
     })
-}
-
-pub(super) fn write_binding<'a>(
-    out: &mut Vec<u8>,
-    chunk_vecs: u32,
-    chunks: impl Iterator<Item = &'a [u8]>,
-) {
-    out.extend_from_slice(&chunk_vecs.to_le_bytes());
-    for raw in chunks {
-        out.extend_from_slice(&model::ChunkId::from_bytes(raw).0);
-    }
 }
 
 pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {

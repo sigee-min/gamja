@@ -9,7 +9,7 @@ pub mod batch;
 pub mod cascade;
 #[cfg(test)]
 mod centroid_tests;
-pub mod codec;
+mod codec;
 pub mod lire;
 pub mod list;
 pub mod loader;

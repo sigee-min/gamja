@@ -18,7 +18,6 @@ use std::sync::Arc;
 pub(crate) struct PendingSlabRelease {
     slab: Arc<dyn SlabPort>,
     ptrs: Vec<ExtentPtr>,
-    pub(in crate::engine) generation: Option<u64>,
 }
 
 impl PendingSlabRelease {
@@ -107,7 +106,6 @@ impl TableEngine {
             return Ok(PendingSlabRelease {
                 slab: Arc::clone(wtx.slab_port_arc()),
                 ptrs: Vec::new(),
-                generation: None,
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
@@ -130,9 +128,6 @@ impl TableEngine {
                 };
                 cold_changes.push((key.clone(), bytes));
             }
-        }
-        if ctx.kind == WriteOpKind::VectorCompact {
-            wtx.retire_migrated_postings(table_id)?;
         }
         wtx.bind_manifest_pins()?;
         let retire = ctx.kind != WriteOpKind::DeleteTable
@@ -190,7 +185,7 @@ impl TableEngine {
         self.stage_main_preimages_if_branched(&mut wtx)?;
         wtx.drop_snapshot();
         let encoded = wtx.encode_tkv1()?;
-        let generation = (|| {
+        (|| {
             if let Some(write) = &wtx.manifest {
                 if wtx.guarded.is_some() {
                     return Err(Error::Conflict(
@@ -204,7 +199,7 @@ impl TableEngine {
                             &mut wtx.staged_extents.groups,
                             &mut wtx.pending_slab_releases,
                         )
-                        .map(Some);
+                        .map(|_| ());
                 }
                 write.abandon()?;
             }
@@ -217,9 +212,9 @@ impl TableEngine {
                     &wtx.pending_slab_releases,
                     imports,
                 )? {
-                    Some(generation) => {
+                    Some(_) => {
                         wtx.pending_slab_releases.clear();
-                        Ok(Some(generation))
+                        Ok(())
                     }
                     None if deadline.is_some() => Err(contracts::table::TableConflict::Condition(
                         contracts::table::ConditionCheck::TxConditionCheck,
@@ -249,17 +244,10 @@ impl TableEngine {
                 if !applied {
                     return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
                 }
-                return Ok(None);
+                return Ok(());
             }
-            if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration) {
-                if let Some(generation) = self
-                    .bridge
-                    .commit_kv_ops_with_generation(table_id, &encoded)?
-                {
-                    return Ok(Some(generation));
-                }
-            } else if self.bridge.commit_kv_ops(table_id, &encoded)? {
-                return Ok(None);
+            if self.bridge.commit_kv_ops(table_id, &encoded)? {
+                return Ok(());
             }
             if matches!(
                 ctx.kind,
@@ -269,7 +257,6 @@ impl TableEngine {
                     | WriteOpKind::UpdateTableBinding
             ) {
                 wtx.apply_to_store_cow(&self.store, self.write_timeout)
-                    .map(|()| None)
             } else {
                 wtx.apply_to_store(&self.store, self.write_timeout)
                     .inspect(|&generation| {
@@ -282,7 +269,7 @@ impl TableEngine {
                             self.schema_catalog.note_local_cow_commit(pre, generation);
                         }
                     })
-                    .map(Some)
+                    .map(|_| ())
                     .map_err(|error| {
                         if matches!(
                             ctx.kind,
@@ -321,11 +308,7 @@ impl TableEngine {
                 ctx,
             ))?;
         }
-        Ok(PendingSlabRelease {
-            slab,
-            ptrs,
-            generation,
-        })
+        Ok(PendingSlabRelease { slab, ptrs })
     }
 
     pub(crate) fn commit_auto_rag_tx(

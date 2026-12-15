@@ -13,9 +13,7 @@ use crate::{
 use contracts::{slab::SlabPort, table::TableId};
 use model::Result;
 use std::ops::ControlFlow;
-use vector::spfresh::{
-    CentroidDirectory, NlistTarget, PostingList, PostingListId, codec::DIRECTORY_FORMAT_STAMP,
-};
+use vector::spfresh::{CentroidDirectory, NlistTarget, PostingList, PostingListId};
 use volume::{PageCursorIter, Snapshot, Transaction, tree::MAX_SCAN};
 
 /// Parameters for a bounded `volume::Snapshot` range scan over `[start_inclusive, end_exclusive)`.
@@ -413,7 +411,6 @@ pub fn write_centroid_directory_tx(
     dir: &CentroidDirectory,
 ) -> Result<(u64, u64)> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
-    let stamp_key = keys::spfresh_dir_format_key(table_id, vidx_id)?;
     let encoded = dir.encode()?;
     let new_bytes = encoded.len() as u64;
     let old_raw = tx.get(&key)?;
@@ -427,7 +424,6 @@ pub fn write_centroid_directory_tx(
     }
     let stored = encode_raw_or_slab_owned_tx(tx, encoded, None)?;
     tx.put_owned(key, stored)?;
-    tx.put(&stamp_key, &DIRECTORY_FORMAT_STAMP)?;
     Ok((old_bytes, new_bytes))
 }
 
@@ -440,15 +436,6 @@ pub fn load_centroid_directory(
 ) -> Result<Option<CentroidDirectory>> {
     let key = keys::spfresh_dir_key(table_id, vidx_id)?;
     snap.get_with(&key, |raw| {
-        let stamp_key = keys::spfresh_dir_format_key(table_id, vidx_id)?;
-        if !snap
-            .get_with(&stamp_key, |raw| Ok(raw == DIRECTORY_FORMAT_STAMP))?
-            .unwrap_or(false)
-        {
-            return Err(model::Error::corruption(
-                "SPFresh directory format has not been activated",
-            ));
-        }
         let bytes = decode_raw_or_slab(slab, raw)?;
         let directory = CentroidDirectory::decode(&bytes)?;
         if directory.config.nlist_target == NlistTarget::Unconfigured {

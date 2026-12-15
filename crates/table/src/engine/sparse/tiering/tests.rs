@@ -381,14 +381,11 @@ fn reopen_single_pointer_sparse_manifest_enumerate_thaw_and_drop() -> Result<()>
         body.push(ptr.len() as u8);
         body.extend_from_slice(&ptr);
         let fixture = seal_blake3_frame(&magic, &body);
-        engine.execute_write_tx(
-            TABLE,
-            &WriteContext {
-                table_id: TABLE,
-                kind: WriteOpKind::BatchWrite,
-            },
-            |tx| tx.put_owned(key.clone(), fixture.clone()),
-        )?;
+        assert!(
+            matches!(ColdSparseManifest::decode(&fixture), Err(Error::Corruption(msg)) if msg.contains("unsupported cold manifest version 2"))
+        );
+        let current = cold.encode()?;
+        assert!(ColdSparseManifest::decode(&current[..current.len() - 1]).is_err());
     }
     cluster.restart();
     for s in 0..cluster.shard_count() {
@@ -398,7 +395,10 @@ fn reopen_single_pointer_sparse_manifest_enumerate_thaw_and_drop() -> Result<()>
             ReplicatedTableKvBridge::primary(follower, cluster.primary_stores[s].clone()),
             cluster.slab.clone(),
         );
+        let generation = engine.store.generation()?;
+        engine.recover_index_publications()?;
         check_postings(&engine, &[1.], true)?;
+        assert_eq!(engine.store.generation()?, generation);
         let snap = engine.store.snapshot()?;
         let slab = engine.slab_port().as_ref();
         let cold = load_cold_sparse_manifest_snap(&snap, slab, TABLE, index)?.unwrap();

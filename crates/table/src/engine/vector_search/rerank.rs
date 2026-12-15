@@ -361,10 +361,6 @@ mod tests {
         // Phase 1: commit records 0..10 and CentroidDirectory to B-tree, then open cache.
         store.transaction_wait(Duration::from_secs(5), |tx| {
             tx.put(&keys::spfresh_dir_key(tid, vidx)?, &dir_bytes)?;
-            tx.put(
-                &keys::spfresh_dir_format_key(tid, vidx)?,
-                &vector::spfresh::codec::DIRECTORY_FORMAT_STAMP,
-            )?;
             for i in 0..10u64 {
                 let tk = key_for(i);
                 let comp = tk.encode_composite_key()?;

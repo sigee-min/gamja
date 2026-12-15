@@ -5,10 +5,16 @@
 
 use super::{
     TableEngine, WriteContext, WriteOpKind, codec::decode_slab_row_ptrs,
-    vector_migration::stage_retirement, write_tx::TableWriteTx,
+    ddl::lifecycle::Retirement, write_tx::TableWriteTx,
 };
 use crate::keys::{self, LireKeys};
-use contracts::table::TableId;
+use contracts::{
+    slab::release_intent::{
+        build_release_intent_entry_with_op_id, decode_release_intent_items,
+        new_release_intent_op_id,
+    },
+    table::TableId,
+};
 use model::{Error, Result};
 
 impl TableWriteTx {
@@ -88,7 +94,7 @@ impl TableEngine {
         }
     }
 
-    pub(super) fn recover_lire_owner(&self, table: TableId) -> Result<()> {
+    fn recover_lire_owner(&self, table: TableId) -> Result<()> {
         if self.lire_publication(table)?.is_none() {
             return Ok(());
         }
@@ -135,10 +141,7 @@ impl TableEngine {
         let mut offset = 0;
         loop {
             let _shard = self.lock_write_shard(table);
-            self.drain_vector_directory_release_locked(
-                super::ddl::lifecycle::Retirement::Maintenance(ctx),
-                &releases,
-            )?;
+            self.drain_vector_directory_release_locked(Retirement::Maintenance(ctx), &releases)?;
             let current = if let Some(current) = &page {
                 current
             } else {
@@ -209,4 +212,68 @@ impl TableEngine {
             }
         }
     }
+
+    /// Finish interrupted manifest releases and LIRE publications on owner takeover.
+    pub fn recover_index_publications(&self) -> Result<()> {
+        // A hidden generation can become visible without another owner term.
+        self.visit_tables_including_hidden(|schema| {
+            if !schema.vector_indexes.is_empty() || !schema.sparse_indexes.is_empty() {
+                let _guard = self.lock_write_shard(schema.id);
+                self.drain_manifest_releases(Retirement::Maintenance(&WriteContext {
+                    table_id: schema.id,
+                    kind: WriteOpKind::VectorCompact,
+                }))?;
+            }
+            if !schema.vector_indexes.is_empty() {
+                self.recover_lire_owner(schema.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn drain_vector_directory_release_locked(
+        &self,
+        retirement: Retirement<'_>,
+        prefix: &[u8],
+    ) -> Result<()> {
+        let ctx = retirement.context();
+        let snap = self.store.snapshot()?;
+        let page = snap.scan_prefix(prefix, None, 1)?;
+        if page.next_cursor.is_some() {
+            return Err(Error::corruption(
+                "multiple SPFresh directory release intents",
+            ));
+        }
+        if let Some((intent_key, value)) = page.entries.first() {
+            let items = decode_release_intent_items(&intent_key[prefix.len()..], value)?;
+            retirement.verify(&snap)?;
+            let mut tx = self.write_tx_from_snapshot(snap);
+            tx.slab_port().release_idempotent_batch(&items)?;
+            tx.delete(intent_key)?;
+            let pending = self.commit_write_tx_locked_deferred(ctx.table_id, ctx, tx)?;
+            pending.flush();
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn stage_retirement(
+    tx: &mut TableWriteTx,
+    prefix: &[u8],
+    key: &[u8],
+    old_ptrs: &[contracts::slab::ExtentPtr],
+) -> Result<()> {
+    if !old_ptrs.is_empty()
+        && let Some((intent_key, value)) = build_release_intent_entry_with_op_id(
+            b"table-vector-directory",
+            key,
+            new_release_intent_op_id()?,
+            old_ptrs,
+        )?
+    {
+        let mut scoped_key = prefix.to_vec();
+        scoped_key.extend_from_slice(&intent_key);
+        tx.put_owned(scoped_key, value)?;
+    }
+    Ok(())
 }

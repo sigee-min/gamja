@@ -79,17 +79,18 @@ impl<'a> ManifestReader<'a> {
         Ok(bytes)
     }
 
-    pub(crate) fn header(
-        &mut self,
-        magic: &[u8; 6],
-        versions: std::ops::RangeInclusive<u16>,
-    ) -> Result<(u16, u64)> {
+    pub(crate) fn header(&mut self, magic: &[u8; 6], expected: u16) -> Result<u64> {
         let found = self.read::<6>()?;
         let version = u16::from_le_bytes(self.read()?);
-        if found != *magic || !versions.contains(&version) {
+        if found != *magic {
             return Err(Error::corruption("invalid cold manifest header"));
         }
-        Ok((version, self.u64()?))
+        if version != expected {
+            return Err(Error::corruption(format!(
+                "unsupported cold manifest version {version}, expected {expected}"
+            )));
+        }
+        self.u64()
     }
 
     pub(crate) fn count(&mut self, max: usize, label: &'static str) -> Result<usize> {

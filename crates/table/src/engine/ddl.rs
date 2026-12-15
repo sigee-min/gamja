@@ -1170,7 +1170,7 @@ mod tests {
     #[test]
     fn publication_delete_drains_vector_retirements_after_promotion() -> Result<()> {
         use crate::{
-            engine::vector_migration::stage_retirement,
+            engine::lire::stage_retirement,
             test_support::{full_schema, slab_live_extent_count},
         };
         use contracts::{
@@ -1198,7 +1198,7 @@ mod tests {
         let manifests = keys::meta_key(tid, MANIFEST_RELEASE_TAG)?;
         let ctx = WriteContext {
             table_id: tid,
-            kind: WriteOpKind::VectorDirectoryMigration,
+            kind: WriteOpKind::VectorCompact,
         };
         if let Some(root) = std::env::var_os(ROOT) {
             let promoted = K4TableCluster::open_at(tag, Some(std::path::Path::new(&root)), true)?;

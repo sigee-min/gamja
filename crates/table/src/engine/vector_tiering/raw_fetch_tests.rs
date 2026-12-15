@@ -178,10 +178,6 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
                     &CentroidDirectory::new(cfg)?.encode()?,
                 ),
                 KvOp::Put(
-                    &keys::spfresh_dir_format_key(table_id, vidx_id)?,
-                    &vector::spfresh::codec::DIRECTORY_FORMAT_STAMP,
-                ),
-                KvOp::Put(
                     &ColdVectorManifest::meta_key(table_id, vidx_id)?,
                     &manifest.encode()?,
                 ),
