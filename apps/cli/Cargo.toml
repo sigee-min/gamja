@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+flate2.workspace = true
+stack = { path = "../../crates/stack" }
+stack-client = { path = "../../crates/stack-client" }
 auth = { path = "../../crates/auth" }
 http.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
@@ -26,6 +29,12 @@ zstd = { workspace = true, features = ["rust-backend"] }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+xmltree.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["server", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+jsonschema.workspace = true
+serde_yaml_ng.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }
 replication = { path = "../../crates/replication" }
@@ -38,7 +47,7 @@ onc-xdr.workspace = true
 parking_lot.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "io-util", "macros", "process"] }
 tokio-rustls.workspace = true
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 

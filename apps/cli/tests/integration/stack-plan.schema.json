@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "gamja.stack.plan/v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "baseGeneration", "specDigest", "planDigest", "changes", "errors", "detach", "retire", "recoveryEntries"],
+  "properties": {
+    "format": { "const": "gamja.stack.plan/v1" },
+    "baseGeneration": { "type": "integer", "minimum": 0 },
+    "specDigest": { "$ref": "#/$defs/digest" },
+    "planDigest": { "$ref": "#/$defs/digest" },
+    "changes": { "type": "array", "items": { "$ref": "#/$defs/change" } },
+    "errors": { "type": "array", "items": { "$ref": "#/$defs/error" } },
+    "detach": { "type": "array", "items": { "$ref": "#/$defs/addresses" } },
+    "retire": { "type": "array", "items": { "$ref": "#/$defs/retirement" } },
+    "recoveryEntries": { "type": "integer", "minimum": 0 }
+  },
+  "$defs": {
+    "digest": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "addresses": { "type": "array", "items": { "$ref": "#/$defs/addr" } },
+    "addr": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "logical"],
+      "properties": {
+        "kind": { "enum": ["bucket", "bucketPolicy", "table", "rdbDatabase", "rdbRole", "kvCluster", "queue", "function", "iamPolicy", "iamRole", "trigger", "autoIndex"] },
+        "logical": { "type": "string" }
+      }
+    },
+    "change": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["addr", "physical", "action", "fields", "reason"],
+      "properties": {
+        "addr": { "$ref": "#/$defs/addr" },
+        "physical": { "type": "string" },
+        "action": { "enum": ["create", "update", "replace", "delete", "orphan", "adopt", "noOp"] },
+        "reason": { "enum": ["missing", "driftedDeleted", "fieldChanged", "immutableFieldChanged", "pruned", "retained", "adopted", "inSync", "dependencyChanged"] },
+        "fields": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["path", "before", "after", "immutable"],
+            "properties": {
+              "path": { "type": "string" },
+              "before": true,
+              "after": true,
+              "immutable": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "required": ["code", "addr"],
+      "properties": {
+        "addr": { "$ref": "#/$defs/addr" },
+        "code": { "enum": ["adoptionRequiresRetainedBucket", "immutableChange", "notOwned", "dataDependentDetach", "retainedDependentDetach", "physicalConflict"] },
+        "fields": { "type": "array", "items": { "type": "string" } },
+        "physical": { "type": "string" },
+        "existing_id": { "type": "string" },
+        "dependent": { "$ref": "#/$defs/addr" },
+        "other": { "$ref": "#/$defs/addr" }
+      }
+    },
+    "retirement": {
+      "type": "object",
+      "required": ["addr", "old"],
+      "properties": {
+        "addr": { "$ref": "#/$defs/addr" },
+        "old": {
+          "type": "object",
+          "required": ["id", "digest", "physical", "deletion", "deps", "bindings"],
+          "properties": {
+            "id": { "type": "string" },
+            "digest": { "$ref": "#/$defs/digest" },
+            "physical": { "type": "string" },
+            "adopted": { "type": "boolean" },
+            "deletion": { "enum": ["delete", "retain"] },
+            "deps": { "$ref": "#/$defs/addresses" },
+            "bindings": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["addr", "id"],
+                "properties": { "addr": { "$ref": "#/$defs/addr" }, "id": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

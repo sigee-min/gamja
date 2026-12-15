@@ -12,6 +12,8 @@ mod auto_index_e2e;
 mod chaos_nemesis;
 #[path = "integration/msa_e2e.rs"]
 mod msa_e2e;
+#[path = "integration/stack_export.rs"]
+mod stack_export;
 #[path = "integration/table_vector_e2e.rs"]
 mod table_vector_e2e;
 
