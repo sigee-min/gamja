@@ -4,6 +4,7 @@
 
 mod catchup;
 pub(crate) mod publication;
+pub use publication::IndexImage;
 pub use publication::{TargetChange, TargetRevision, source::SourceAuthority};
 pub mod chunker;
 pub mod diff;

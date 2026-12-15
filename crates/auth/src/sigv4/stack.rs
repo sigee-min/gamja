@@ -70,6 +70,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
         Kind::IamRole => "/auth/v1/authz/roles",
         Kind::IamPolicy => "/auth/v1/authz/policies",
         Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
+        Kind::AutoIndex => "",
         Kind::KvCluster => "/v1/kvstore/clusters",
         Kind::RdbRole | Kind::RdbDatabase => "/Execute",
         Kind::Table | Kind::Queue | Kind::Bucket | Kind::BucketPolicy => return Ok(context),
@@ -82,6 +83,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     let (method, path) = match &context.action {
         _ if rdb => ("POST", collection.to_owned()),
         Action::Update(_) if context.kind == Kind::KvCluster => ("PATCH", item),
+        Action::Create if context.kind == Kind::AutoIndex => ("PUT", item),
         Action::Create => ("POST", collection.to_owned()),
         Action::Update(_) => (
             "PUT",
@@ -96,7 +98,12 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     };
     if request.method != method
         || request.path != path
-        || !request.query.is_empty()
+        || request.query
+            != if context.kind == Kind::AutoIndex {
+                "gamja-auto-index"
+            } else {
+                ""
+            }
         || (!rdb
             && matches!(context.action, Action::Recover | Action::Delete(_))
             && !request.body.is_empty())
@@ -210,7 +217,7 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let arn = match context.kind {
-            Kind::Bucket | Kind::BucketPolicy => Arn::s3_bucket(&context.name),
+            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => Arn::s3_bucket(&context.name),
             Kind::Function | Kind::FunctionCode => {
                 Arn::function(region, caller.namespace(), &context.name, None)
             }
@@ -235,20 +242,8 @@ impl Authority {
         // returned proof must use this same admitted observation.
         check.bucket_instance = resolve(caller, &access).await?;
         match context.kind {
-            Kind::BucketPolicy => {
-                let instance = check.bucket_instance.ok_or(Error::Unauthorized)?;
-                if instance.owner_generation == 0 || instance.revision == 0 {
-                    return Err(Error::Unauthorized);
-                }
-                if context.dependencies.get("bucket") != Some(&instance.id()) {
-                    return Err(Error::Unauthorized);
-                }
-                match &context.action {
-                    Action::Delete(id) | Action::Update(id) if *id != instance.id() => {
-                        return Err(Error::Unauthorized);
-                    }
-                    _ => {}
-                }
+            Kind::BucketPolicy | Kind::AutoIndex => {
+                context.check_bucket_binding(check.bucket_instance.ok_or(Error::Unauthorized)?)?;
             }
             Kind::Bucket => {}
             _ if check.bucket_instance.is_some() => {

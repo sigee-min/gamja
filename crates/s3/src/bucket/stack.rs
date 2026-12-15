@@ -45,6 +45,10 @@ pub(crate) async fn dispatch(
         let query = parts.uri.query().unwrap_or("");
         let name = extract_bucket_from_path(path)?;
         let action = match (&parts.method, query) {
+            (&Method::PUT | &Method::DELETE, crate::auto_index::AUTO_INDEX_QUERY_KEY) => {
+                s3::PUT_BUCKET_AUTO_INDEX
+            }
+            (&Method::GET, crate::auto_index::AUTO_INDEX_QUERY_KEY) => s3::GET_BUCKET_AUTO_INDEX,
             (&Method::PUT, "") => s3::CREATE_BUCKET,
             (&Method::DELETE, "") => s3::DELETE_BUCKET,
             (&Method::GET, "location" | "location=") => s3::GET_BUCKET_LOCATION,
@@ -53,7 +57,10 @@ pub(crate) async fn dispatch(
             (&Method::GET, "policy" | "policy=") => s3::GET_BUCKET_POLICY,
             _ => return Err(Error::Unauthorized),
         };
-        if action != s3::PUT_BUCKET_POLICY && !body.is_empty() {
+        if !body.is_empty()
+            && !(parts.method == Method::PUT
+                && matches!(action, s3::PUT_BUCKET_POLICY | s3::PUT_BUCKET_AUTO_INDEX))
+        {
             return Err(Error::Unauthorized);
         }
         let arn = Arn::s3_bucket(&name).to_gamja_arn();

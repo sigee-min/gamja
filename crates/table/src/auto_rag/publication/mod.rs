@@ -1,6 +1,7 @@
 //! Per-object publication. The metadata owner reserves the physical target
 //! before staging. A target revision CAS decides publication versus cancellation.
 //! Recovery can therefore finish either decision without replaying the embedder.
+mod bucket;
 pub(crate) mod intent;
 pub(crate) mod pins;
 pub(super) mod source;
@@ -11,6 +12,8 @@ use super::{
     worker::{WORKER_RMW_LOCKS, policy_rmw_shard},
 };
 use crate::engine::{TableEngine, codec::release_slab_blob_tx, write_tx::TableWriteTx};
+pub use bucket::IndexImage;
+pub(super) use bucket::{guard_attempt, guard_bucket_stage, stage_key};
 use contracts::{
     auto_rag::{
         AUTO_RAG_PUBLICATION_PREFIX, AutoRagDocMeta, AutoRagPolicy, DocChunkIndexRecord,
@@ -271,6 +274,7 @@ impl Publication<'_> {
 
         let guard = WORKER_RMW_LOCKS[policy_rmw_shard(&intent.policy)].lock();
         self.owner.commit_auto_rag_tx(|tx| {
+            guard_bucket_stage(tx, &intent.policy)?;
             for (k, value) in [
                 (policy_key(&intent.policy), seen.policy),
                 (job_key(&intent.bucket), seen.job),
@@ -340,7 +344,10 @@ fn policy_reservations(id: &str) -> Vec<u8> {
     [AUTO_RAG_PUBLICATION_PREFIX, b"policy/", id.as_bytes(), b"/"].concat()
 }
 
-pub(super) fn require_idle(tx: &TableWriteTx, id: &str) -> Result<()> {
+pub(super) fn require_idle(tx: &mut TableWriteTx, id: &str) -> Result<()> {
+    if contracts::auto_rag::is_bucket_auto_index_policy_id(id) {
+        guard_bucket_stage(tx, id)?;
+    }
     if !tx
         .snapshot_ref()
         .ok_or(Error::NotFound)?

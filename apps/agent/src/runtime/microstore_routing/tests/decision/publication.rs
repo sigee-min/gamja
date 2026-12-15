@@ -739,7 +739,9 @@ fn forward(
 ) -> Result<wire::ServiceReply> {
     use pki::PeerRole;
     let role = match evaluation.context.kind {
-        wire::Kind::Bucket | wire::Kind::BucketPolicy => PeerRole::GatewayS3,
+        wire::Kind::Bucket | wire::Kind::BucketPolicy | wire::Kind::AutoIndex => {
+            PeerRole::GatewayS3
+        }
         wire::Kind::IamPolicy | wire::Kind::IamRole => PeerRole::Console,
         wire::Kind::Function | wire::Kind::FunctionCode => PeerRole::GatewayFunction,
         wire::Kind::KvCluster => PeerRole::GatewayKvstore,
@@ -850,6 +852,68 @@ fn cluster_receipt_survives_promotion_and_rejects_stale_attempts() -> Result<()>
             Ok(())
         },
     )
+}
+
+#[test]
+fn enrolled_auto_index_rejects_writes_without_touching_any_shard() -> Result<()> {
+    use wire::{Action, Effect, Kind, ServiceReply};
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let local = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = acquire(&local, "existing");
+    let enrolled = local.with_table_id_authority(Arc::new(UnreachableTableIdAuthority));
+    let req: contracts::auto_rag::PutBucketAutoIndexReq =
+        serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
+    let request = || {
+        let mut e = evaluation(&lease, Kind::AutoIndex);
+        e.context
+            .dependencies
+            .insert("bucket".into(), "10:1".into());
+        e.context
+            .dependencies
+            .insert("bucketGeneration".into(), "1".into());
+        e.context.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
+        e
+    };
+    assert!(matches!(
+        recover_create(&enrolled, request())?,
+        ServiceReply::Missing
+    ));
+    let generations = || {
+        enrolled
+            .router
+            .shards()
+            .iter()
+            .map(|s| s.pool().raw_store().generation())
+            .collect::<Result<Vec<_>>>()
+    };
+    let before = generations()?;
+    assert!(before.len() >= 4);
+    for action in [
+        Action::Create,
+        Action::Update("10:1".into()),
+        Action::Delete("10:1".into()),
+    ] {
+        let mut call = request();
+        let effect = if matches!(action, Action::Delete(_)) {
+            call.context.payload = model::ChunkId::from_bytes(b"").0;
+            Effect::Delete
+        } else {
+            Effect::AutoIndex(Box::new(req.clone()))
+        };
+        call.context.expected_revision = (action != Action::Create).then_some(1);
+        call.context.action = action;
+        assert!(
+            matches!(forward(&enrolled, call, effect),Err(ref err) if contracts::auto_rag::is_auto_index_unsupported_topology(err))
+        );
+        assert_eq!(generations()?, before);
+    }
+    assert!(matches!(
+        recover_create(&enrolled, request())?,
+        ServiceReply::Missing
+    ));
+    assert_eq!(generations()?, before);
+    Ok(())
 }
 
 const EXECUTION: &str = "arn:gamja:iam::acme:role/execution";

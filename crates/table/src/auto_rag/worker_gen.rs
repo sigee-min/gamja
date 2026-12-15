@@ -390,6 +390,10 @@ impl AutoRagWorker {
         let key = bucket_creation_key(bucket);
         let encoded = encode_bucket_creation_intent(intent)?;
         self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::guard_bucket_stage(
+                tx,
+                &contracts::auto_rag::bucket_auto_index_policy_id(bucket)?,
+            )?;
             if let Some(prior) = tx.get(&key)? {
                 if prior == encoded {
                     return Ok(());
@@ -419,8 +423,10 @@ impl AutoRagWorker {
         let key = job_key(&job.bucket);
         let encoded = encode_job_inline(job)?;
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&job.policy_id)].lock();
-        self.engine
-            .commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, encoded))
+        self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::guard_bucket_stage(tx, &job.policy_id)?;
+            tx.put_auto_rag_kv(&key, encoded)
+        })
     }
 
     /// Compare and replace a job at the replicated metadata owner.
@@ -433,6 +439,7 @@ impl AutoRagWorker {
         let encoded = encode_job_inline(next)?;
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&expected.policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::guard_bucket_stage(tx, &expected.policy_id)?;
             let current = tx.get(&key)?.ok_or(Error::NotFound)?;
             if decode_bucket_job(&current)? != *expected {
                 return Err(Error::conflict("bucket auto-index generation changed"));
@@ -446,7 +453,9 @@ impl AutoRagWorker {
         let snap = self.engine.store().snapshot()?;
         let mut out = Vec::new();
         scan_snapshot_prefix(&snap, AUTO_RAG_JOB_PREFIX, None, true, |_k, v| {
-            out.push(decode_bucket_job(v)?);
+            let job = decode_bucket_job(v)?;
+            super::store::require_visible(&snap, &job.policy_id)?;
+            out.push(job);
             Ok(true)
         })?;
         Ok(out)
@@ -456,6 +465,10 @@ impl AutoRagWorker {
     pub fn delete_bucket_job(&self, bucket: &str) -> Result<()> {
         let key = job_key(bucket);
         self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::guard_bucket_stage(
+                tx,
+                &contracts::auto_rag::bucket_auto_index_policy_id(bucket)?,
+            )?;
             if tx.contains_key(&key)? {
                 tx.delete_auto_rag_kv(&key)?;
             }
@@ -471,10 +484,23 @@ impl AutoRagWorker {
     }
 
     pub fn delete_observed(&self, policy_id: &str, observed: Option<&AutoRagPolicy>) -> Result<()> {
+        self.delete_guarded(policy_id, observed, None)
+    }
+
+    pub(super) fn delete_guarded(
+        &self,
+        policy_id: &str,
+        observed: Option<&AutoRagPolicy>,
+        stage: Option<(&str, &[u8; 32])>,
+    ) -> Result<()> {
         let _guard = self.worker_lock.lock();
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
         let guard = |tx: &mut crate::engine::write_tx::TableWriteTx| {
-            super::publication::require_idle(tx, policy_id)?;
+            if let Some((_, attempt)) = stage {
+                super::publication::guard_attempt(tx, policy_id, attempt)?;
+            } else {
+                super::publication::require_idle(tx, policy_id)?;
+            }
             super::worker::guard_policy(tx, policy_id, observed)
         };
         let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
@@ -526,6 +552,12 @@ impl AutoRagWorker {
         self.engine.commit_auto_rag_tx(|tx| {
             guard(tx)?;
             delete_policy_batch(tx, &batch)?;
+            if let Some((bucket, _)) = stage {
+                tx.delete_auto_rag_kv(&super::publication::stage_key(policy_id))?;
+                if tx.contains_key(&job_key(bucket))? {
+                    tx.delete_auto_rag_kv(&job_key(bucket))?;
+                }
+            }
             tx.delete_auto_rag_kv(&policy_key(policy_id))?;
             tx.delete_auto_rag_kv(&stats_key(policy_id))?;
             let reservation_key = disabled_reservation_key(policy_id);

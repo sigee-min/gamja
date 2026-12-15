@@ -296,7 +296,11 @@ pub(crate) fn load_job_snap(
     snap: &Snapshot,
     bucket: &str,
 ) -> Result<Option<BucketAutoIndexJobRecord>> {
-    snap.get_with(&job_key(bucket), decode_bucket_job)
+    let job = snap.get_with(&job_key(bucket), decode_bucket_job)?;
+    if let Some(j) = &job {
+        require_visible(snap, &j.policy_id)?;
+    }
+    Ok(job)
 }
 
 pub(crate) fn decode_doc_meta_inline(raw: &[u8]) -> Result<AutoRagDocMeta> {
@@ -343,7 +347,22 @@ pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRa
 }
 
 pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
-    snap.get_with(&policy_key(policy_id), decode_policy)
+    let policy = snap.get_with(&policy_key(policy_id), decode_policy)?;
+    if policy.is_some() {
+        require_visible(snap, policy_id)?;
+    }
+    Ok(policy)
+}
+
+pub(super) fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
+    if contracts::auto_rag::is_bucket_auto_index_policy_id(id)
+        && snap
+            .get_with(&super::publication::stage_key(id), |_| Ok(()))?
+            .is_some()
+    {
+        return Err(Error::conflict("Auto-Index publication pending"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

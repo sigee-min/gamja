@@ -1619,6 +1619,35 @@ fn disabled_legacy_policy_adopts_existing_table_on_enable() -> Result<()> {
 }
 
 #[test]
+fn configuration_revision_tracks_filters_disable_and_recreation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("config-revision.img"), 64 << 20)?;
+    let rag = AutoRagRuntime::new(fx.tr.engine().clone(), DEFAULT_AUTO_RAG_QUEUE_CAPACITY);
+    let bucket = "index-revision";
+    let mut req = put_req(bucket, true);
+    assert_eq!(rag.get_bucket_auto_index(bucket)?.revision, 0);
+    let first = rag.put_bucket_auto_index(&req)?;
+    assert_eq!(first.revision, 1);
+    assert!(first.incarnation.is_some());
+    req.include_prefixes = Some(vec!["docs/".into()]);
+    let edit = rag.put_bucket_auto_index(&req)?;
+    assert_eq!(edit.revision, 2);
+    assert_eq!(edit.incarnation, first.incarnation);
+    assert_eq!(edit.generation, first.generation);
+    req.enabled = false;
+    let disabled = rag.put_bucket_auto_index(&req)?;
+    assert_eq!(disabled.revision, 3);
+    assert_eq!(disabled.incarnation, first.incarnation);
+    assert!(!disabled.enabled);
+    assert_eq!(rag.get_bucket_auto_index(bucket)?, disabled);
+    rag.delete_bucket_auto_index(bucket)?;
+    let recreated = rag.put_bucket_auto_index(&req)?;
+    assert_eq!(recreated.revision, 1);
+    assert_ne!(recreated.incarnation, first.incarnation);
+    Ok(())
+}
+
+#[test]
 fn disable_before_create_rejects_unrelated_compatible_table() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("disable-before-create.img"), 64 << 20)?;

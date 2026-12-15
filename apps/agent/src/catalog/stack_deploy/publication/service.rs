@@ -64,6 +64,12 @@ impl ServiceOwner for Owners {
             Kind::IamPolicy => ResourceKind::IamPolicy,
             Kind::IamRole => ResourceKind::IamRole,
             Kind::Function | Kind::FunctionCode => ResourceKind::Function,
+            Kind::AutoIndex
+                if c.action != Action::Recover && !self.registry.0.router.owns_local_ddl() =>
+            {
+                return Err(contracts::auto_rag::auto_index_unsupported_topology());
+            }
+            Kind::AutoIndex => ResourceKind::AutoIndex,
             Kind::Bucket => ResourceKind::Bucket,
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
             _ => return Err(Error::Unauthorized),
@@ -89,6 +95,9 @@ impl ServiceOwner for Owners {
         scope
             .guards
             .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
+        if c.kind == Kind::AutoIndex {
+            return self.auto_index(&scope, &c, &intent, request.effect, prior);
+        }
         if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
             return self.bucket(&scope, &c, &intent, request.effect, prior);
         }
@@ -285,6 +294,75 @@ impl BucketOwnership for BucketImage<'_> {
 }
 
 impl Owners {
+    fn auto_index(
+        &self,
+        scope: &Scope<'_>,
+        c: &MutationContext,
+        intent: &Intent,
+        effect: Effect,
+        prior: Option<super::Receipt>,
+    ) -> Result<ServiceReply> {
+        match (&c.action, &effect) {
+            (Action::Recover, Effect::Recover) if prior.is_none() => {
+                return Ok(ServiceReply::Missing);
+            }
+            (Action::Recover, Effect::Recover) => {}
+            (Action::Delete(_), Effect::Delete)
+                if c.payload == model::ChunkId::from_bytes(b"").0 => {}
+            (Action::Create | Action::Update(_), Effect::AutoIndex(req)) => {
+                req.validate()?;
+                if req.bucket != c.name
+                    || model::ChunkId::from_bytes(&serde_json::to_vec(req).map_err(Error::backend)?)
+                        .0
+                        != c.payload
+                {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            _ => return Err(Error::Unauthorized),
+        }
+        if let Some(receipt) = prior {
+            let id = c.dependencies.get("bucket").ok_or(Error::Unauthorized)?;
+            let (_, parent) = self.catalog.bound_parent(scope, intent, id)?;
+            let instance = parent.container.bucket_instance();
+            c.check_bucket_binding(instance)?;
+            scope
+                .guards
+                .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
+            // The exact intent digest includes the original revision, dependencies
+            // and payload. A successful retry must not inspect a successor policy.
+            if receipt.incarnation.as_str() != id {
+                return Err(Error::Unauthorized);
+            }
+            return Ok(if c.action == Action::Recover {
+                // Recover is create-only. Every newly bound configuration
+                // starts at revision one, regardless of later edits.
+                ServiceReply::Recovered {
+                    incarnation: receipt.incarnation.0,
+                    revision: 1,
+                    binding: LiveBinding::Bucket {
+                        generation: instance.owner_generation,
+                    },
+                }
+            } else {
+                ServiceReply::Published(receipt.incarnation.0)
+            });
+        }
+        let request = match &effect {
+            Effect::AutoIndex(req) => Some(req.as_ref()),
+            Effect::Delete => None,
+            _ => return Err(Error::Unauthorized),
+        };
+        let owner = self
+            .registry
+            .bucket_owner(&self.catalog)
+            .index_plan(scope, intent, c, request)?;
+        let id = self
+            .registry
+            .attempt(scope, &c.lease, owner.descriptor()?, &owner)?;
+        Ok(ServiceReply::Published(id.0))
+    }
+
     fn bucket(
         &self,
         scope: &Scope<'_>,

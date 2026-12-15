@@ -224,6 +224,7 @@ fn activate(
     }
     let s = &image.plan.schema;
     let (result, mut delta) = match &image.plan.change {
+        Change::CreateIndex(_) | Change::RetainIndex => return Err(conflict()),
         Change::Create => apply_create_table(tx, meta, s.clone(), image.placement, vec![], None)?,
         Change::Delete => apply_delete_table(tx, meta, s.name.clone(), None)?,
         Change::Stream(_) => {

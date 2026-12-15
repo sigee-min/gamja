@@ -251,6 +251,7 @@ impl<'a> Buckets<'a> {
         };
         Ok(Self {
             catalog,
+            index: None,
             plan: Some(Plan {
                 descriptor,
                 record,

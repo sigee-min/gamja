@@ -13,6 +13,36 @@ use crate::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexImage {
+    pub owner: [u8; 32],
+    pub observed: Option<super::AutoRagPolicy>,
+    pub next: Option<super::AutoRagPolicy>,
+    pub prior_job: Option<BucketAutoIndexJobRecord>,
+    pub job: Option<BucketAutoIndexJobRecord>,
+    pub ddl: Option<crate::table::ddl_publication::Plan>,
+}
+
+impl IndexImage {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(Error::backend)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        serde_json::from_slice(bytes).map_err(Error::backend)
+    }
+    pub fn stamp(&self, prior: bool) -> Vec<u8> {
+        let mut stamp = self.owner.to_vec();
+        if let Some(plan) = &self.ddl
+            && (!prior || self.prior_job.is_some())
+        {
+            stamp.extend(plan.schema.id.get().to_be_bytes());
+            stamp.extend(plan.schema.incarnation.to_be_bytes());
+        }
+        stamp
+    }
+}
+
 /// Reserved `volume::Store` keyspace prefix for persisted bucket auto-index job state.
 pub const AUTO_RAG_JOB_PREFIX: &[u8] = b"\x82rag_job/";
 
@@ -213,6 +243,12 @@ pub enum BucketAutoIndexPhase {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketAutoIndexStatus {
+    /// Zero only when no configuration exists. Independent of backfill progress.
+    #[serde(default)]
+    pub revision: u64,
+    /// Absent on unbound legacy configurations. Never authorize a stack write by revision alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<crate::Ulid>,
     pub bucket: String,
     pub policy_id: String,
     pub enabled: bool,

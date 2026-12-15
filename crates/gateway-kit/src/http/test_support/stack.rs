@@ -230,7 +230,7 @@ impl ServiceOwner for Boundary {
         };
         if matches!(call.effect, Effect::Recover) {
             assert!(c.action == Action::Recover);
-            if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
+            if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex) {
                 let store = self.auth.authz_store();
                 let owner = store
                     .get_bucket_owner(&c.name)?
@@ -271,6 +271,11 @@ impl ServiceOwner for Boundary {
                     PolicyPlan::Close(close) => vec![close.into_action(&bucket)?],
                     PolicyPlan::Draining => return Err(Error::Unauthorized),
                 }
+            }
+            (Kind::AutoIndex, Effect::AutoIndex(req)) => {
+                assert_eq!(req.bucket, c.name);
+                assert!(req.enabled);
+                vec![]
             }
             (Kind::Queue, Effect::CreateQueue { .. })
             | (Kind::Table, Effect::CreateTable { .. } | Effect::Stream(_)) => vec![],

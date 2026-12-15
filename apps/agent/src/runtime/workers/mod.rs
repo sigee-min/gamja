@@ -228,7 +228,7 @@ pub(super) fn maintenance_loop(
     signal: ShutdownSignal,
 ) {
     let mut cursor = None;
-    let buckets = crate::catalog::bucket::Buckets::recovery(&catalog);
+    let buckets = publications.bucket_owner(&catalog);
     let mut recover = || {
         if !catalog.is_follower() && publications.reconcile(&buckets, &mut cursor).is_err() {
             model::log::warn("gamja-agent", "bucket reconciliation deferred", &[]);

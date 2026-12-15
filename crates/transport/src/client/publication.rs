@@ -27,7 +27,9 @@ pub(crate) fn destination(call: &ServiceCall) -> (PeerRole, &'static str) {
                 Action::Recover => PATH_SQS_GET_QUEUE_ATTRIBUTES,
             },
         ),
-        Kind::Bucket | Kind::BucketPolicy => (PeerRole::GatewayS3, wire::catalog::PATH),
+        Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => {
+            (PeerRole::GatewayS3, wire::catalog::PATH)
+        }
     }
 }
 

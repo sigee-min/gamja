@@ -290,6 +290,7 @@ impl Driver for Data {
         match self.kind {
             Kind::Bucket => ResourceKind::Bucket,
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
+            Kind::AutoIndex => ResourceKind::AutoIndex,
             Kind::Table => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
             Kind::KvCluster => ResourceKind::KvCluster,

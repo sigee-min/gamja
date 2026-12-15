@@ -22,6 +22,108 @@ use std::sync::atomic::Ordering;
 use table::auto_rag::default_rag_table_schema;
 
 impl AutoRagRuntime {
+    pub(crate) fn fresh_job(
+        policy: &contracts::auto_rag::AutoRagPolicy,
+        table_id: TableId,
+        activated_at: u64,
+        now: u64,
+    ) -> BucketAutoIndexJobRecord {
+        BucketAutoIndexJobRecord {
+            bucket: policy.source_bucket.clone(),
+            policy_id: policy.policy_id.clone(),
+            target_table: policy.target_table.clone(),
+            active_generation: 0,
+            active_table_id: table_id,
+            owned: true,
+            activated_at,
+            active_provider_fingerprint: policy.provider_fingerprint(),
+            backfill_cursor_after_key: None,
+            backfill_done: false,
+            backfill_indexed: 0,
+            backfill_pending: 0,
+            backfill_failed: 0,
+            pending_generation: None,
+            retiring_generations: Vec::new(),
+            last_reconciled_ms: None,
+            updated_at_ms: now,
+        }
+    }
+
+    pub(crate) fn plan_index(
+        &self,
+        c: &contracts::stack_rpc::mutation::MutationContext,
+        request: Option<&PutBucketAutoIndexReq>,
+        owner: &[u8; 32],
+    ) -> Result<(
+        Option<contracts::auto_rag::AutoRagPolicy>,
+        Option<contracts::auto_rag::AutoRagPolicy>,
+    )> {
+        use contracts::stack_rpc::mutation::Action;
+        let id = bucket_auto_index_policy_id(&c.name)?;
+        let observed = self.get_policy(&id)?;
+        match (&c.action, &observed) {
+            (Action::Create, None) => {}
+            (Action::Update(_) | Action::Delete(_), Some(old)) => {
+                let binding = old.binding.as_ref().ok_or(Error::Unauthorized)?;
+                if old.source_bucket != c.name
+                    || c.expected_revision != Some(binding.revision)
+                    || c.dependencies.get("incarnation") != Some(&binding.incarnation.to_string())
+                {
+                    return Err(Error::conflict("Auto-Index configuration changed"));
+                }
+                if !self.zero_egress_worker().owns_index(&id, owner)? {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            _ => return Err(Error::conflict("Auto-Index configuration changed")),
+        }
+        let target = observed
+            .as_ref()
+            .map(|p| p.target_table.clone())
+            .or_else(|| request.and_then(|r| r.target_table.clone()))
+            .unwrap_or(default_bucket_auto_index_table(&c.name)?);
+        self.check_unshared_bucket_table(&id, &target)?;
+        let next = request
+            .map(|req| {
+                if req.target_table.as_ref().is_some_and(|n| n != &target) {
+                    return Err(Error::FeatureNotActive);
+                }
+                build_toggle_policy(
+                    &id,
+                    &target,
+                    req,
+                    observed.as_ref(),
+                    &self.bucket_providers,
+                    now_ms(),
+                )
+            })
+            .transpose()?;
+        // Never carry an inline credential into a publication descriptor.
+        if observed
+            .iter()
+            .chain(next.iter())
+            .any(|p| p.dense_embed.as_ref().is_some_and(|e| e.api_key.is_some()))
+        {
+            return Err(Error::FeatureNotActive);
+        }
+        Ok((observed, next))
+    }
+
+    pub(crate) fn with_index_owner<T>(
+        &self,
+        publish: bool,
+        run: impl FnOnce(&table::auto_rag::AutoRagWorker) -> Result<T>,
+    ) -> Result<T> {
+        let _process = self.process_lock.lock();
+        let mut epoch = self.policy_gate.write();
+        let result = run(&self.zero_egress_worker());
+        if publish {
+            *epoch = epoch.saturating_add(1);
+            self.policy_epoch.store(*epoch, Ordering::Release);
+        }
+        result
+    }
+
     /// Enable, update, or disable bucket auto-index (`bucket.<bucket>`).
     ///
     /// - Fails closed with `AutoIndexIdConflict` (writing nothing) if `bucket.<b>` exists with
@@ -209,25 +311,7 @@ impl AutoRagRuntime {
                             .ok_or_else(|| Error::corruption(
                                 "committed initial generation is missing durable activation timestamp",
                             ))?;
-                        BucketAutoIndexJobRecord {
-                            bucket: req.bucket.clone(),
-                            policy_id: policy_id.clone(),
-                            target_table: target_table.clone(),
-                            active_generation: 0,
-                            active_table_id: active_schema.id,
-                            owned: true,
-                            activated_at,
-                            active_provider_fingerprint: new_fp,
-                            backfill_cursor_after_key: None,
-                            backfill_done: false,
-                            backfill_indexed: 0,
-                            backfill_pending: 0,
-                            backfill_failed: 0,
-                            pending_generation: None,
-                            retiring_generations: Vec::new(),
-                            last_reconciled_ms: None,
-                            updated_at_ms: now,
-                        }
+                        Self::fresh_job(&next_policy, active_schema.id, activated_at, now)
                     }
                     Some(mut job) => {
                         let same_pending = job
@@ -316,6 +400,8 @@ impl AutoRagRuntime {
 
         let Some(policy) = toggle_policy else {
             return Ok(BucketAutoIndexStatus {
+                revision: 0,
+                incarnation: None,
                 bucket: bucket.to_owned(),
                 policy_id,
                 enabled: false,
@@ -404,6 +490,8 @@ impl AutoRagRuntime {
             };
 
         Ok(BucketAutoIndexStatus {
+            revision: policy.binding.as_ref().map_or(1, |b| b.revision),
+            incarnation: policy.binding.as_ref().map(|b| b.incarnation),
             bucket: bucket.to_owned(),
             policy_id: policy.policy_id,
             enabled: policy.enabled,
@@ -511,7 +599,7 @@ impl AutoRagRuntime {
         Ok(())
     }
 
-    pub(super) fn check_unshared_bucket_table(&self, policy_id: &str, name: &str) -> Result<()> {
+    pub(crate) fn check_unshared_bucket_table(&self, policy_id: &str, name: &str) -> Result<()> {
         let worker = self.zero_egress_worker();
         if worker
             .list_policies()?

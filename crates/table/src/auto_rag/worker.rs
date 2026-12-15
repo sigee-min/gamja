@@ -205,7 +205,9 @@ impl AutoRagWorker {
                     tx.delete_auto_rag_kv(&creation_key)?;
                 }
                 let reservation_key = disabled_reservation_key(&policy.policy_id);
-                if tx.contains_key(&reservation_key)? {
+                // Empty marks an ordinary disabled reservation. A stack stamp
+                // continues to fence the original table incarnation after edits.
+                if tx.get(&reservation_key)?.is_some_and(|v| v.is_empty()) {
                     tx.delete_auto_rag_kv(&reservation_key)?;
                 }
             }
@@ -228,7 +230,9 @@ impl AutoRagWorker {
         let snap = self.engine.store().snapshot()?;
         let mut out = Vec::new();
         scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
-            out.push(decode_policy(v)?);
+            let policy = decode_policy(v)?;
+            super::store::require_visible(&snap, &policy.policy_id)?;
+            out.push(policy);
             Ok(true)
         })?;
         Ok(out)

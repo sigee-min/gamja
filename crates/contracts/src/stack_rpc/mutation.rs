@@ -26,6 +26,7 @@ pub enum Kind {
     RdbDatabase,
     RdbRole,
     KvCluster,
+    AutoIndex,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,9 +55,25 @@ pub struct MutationContext {
 }
 
 impl MutationContext {
+    /// Check the same signed parent at gateway admission and at the catalog owner.
+    pub fn check_bucket_binding(&self, instance: crate::containers::BucketInstance) -> Result<()> {
+        let id = instance.id();
+        if instance.owner_generation == 0
+            || instance.revision == 0
+            || self.dependencies.get("bucket") != Some(&id)
+            || (self.kind == Kind::AutoIndex
+                && self.dependencies.get("bucketGeneration")
+                    != Some(&instance.owner_generation.to_string()))
+            || matches!(&self.action, Action::Delete(other) | Action::Update(other) if other != &id)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
     pub fn service(&self) -> ServiceId {
         match self.kind {
-            Kind::Bucket | Kind::BucketPolicy => ServiceId::S3,
+            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => ServiceId::S3,
             Kind::Table => ServiceId::DynamoDb,
             Kind::Queue => ServiceId::Sqs,
             Kind::Function | Kind::FunctionCode => ServiceId::Lambda,
@@ -81,6 +98,8 @@ impl MutationContext {
             (Kind::BucketPolicy, Create | Update(_)) => s3::PUT_BUCKET_POLICY,
             (Kind::BucketPolicy, Delete(_)) => s3::DELETE_BUCKET_POLICY,
             (Kind::BucketPolicy, Recover) => s3::GET_BUCKET_POLICY,
+            (Kind::AutoIndex, Recover) => s3::GET_BUCKET_AUTO_INDEX,
+            (Kind::AutoIndex, Create | Update(_) | Delete(_)) => s3::PUT_BUCKET_AUTO_INDEX,
             (Kind::Table, Create) => dynamodb::CREATE_TABLE,
             (Kind::Table, Update(_)) => dynamodb::UPDATE_TABLE,
             (Kind::Table, Delete(_)) => dynamodb::DELETE_TABLE,
@@ -414,6 +433,7 @@ pub enum Effect {
         admin: String,
     },
     Rdb(Box<super::rdb::Admission>),
+    AutoIndex(Box<crate::auto_rag::PutBucketAutoIndexReq>),
 }
 
 #[derive(Serialize, Deserialize)]

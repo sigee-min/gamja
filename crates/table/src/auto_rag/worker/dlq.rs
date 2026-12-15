@@ -27,6 +27,7 @@ impl AutoRagWorker {
         let key = dlq_key(policy_id, &record.entry.entry_id);
         let _guard = WORKER_RMW_LOCKS[policy_rmw_shard(policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
+            crate::auto_rag::publication::guard_bucket_stage(tx, policy_id)?;
             if let Some(expected) = retry_of {
                 let busy = crate::auto_rag::publication::source::reservation(
                     &crate::auto_rag::publication::object_id(
