@@ -127,17 +127,20 @@ impl KvGatewayNode {
             config.public_endpoint()?,
         ));
 
-        let auth_verifier = Arc::new(KvAuthVerifier::new(
-            KvAuthVerifierConfig {
-                region: config.region.clone(),
-                store: Arc::clone(&control_store),
-                role_claim: config.authz.role_claim.clone(),
-                max_clock_skew_secs: config.max_clock_skew_seconds,
-                allow_loopback_plaintext_auth: config.auth.allow_insecure_loopback,
-            },
-            Arc::clone(&authority),
-            Arc::clone(&sync_tracker),
-        ));
+        let auth_verifier = Arc::new(
+            KvAuthVerifier::new(
+                KvAuthVerifierConfig {
+                    region: config.region.clone(),
+                    store: Arc::clone(&control_store),
+                    role_claim: config.authz.role_claim.clone(),
+                    max_clock_skew_secs: config.max_clock_skew_seconds,
+                    allow_loopback_plaintext_auth: config.auth.allow_insecure_loopback,
+                },
+                Arc::clone(&authority),
+                Arc::clone(&sync_tracker),
+            )
+            .with_branches(Arc::new(pool.platform_table_client()?)),
+        );
 
         let plane = PlaneIsolation::new(config.effective_plane_isolation())?;
         let executors = PlaneExecutors::new(config.max_blocking_workers)?;

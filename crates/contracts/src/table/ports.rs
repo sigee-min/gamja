@@ -24,6 +24,9 @@ use std::sync::Arc;
 /// Full-table scans are intentionally isolated in [`TableScanPort`] so operational control and
 /// protocol crates cannot issue full-table scans at compile time.
 pub trait TablePort: Send + Sync {
+    fn kv_branches(&self) -> Option<Arc<dyn super::kv_branch::KvBranchPort>> {
+        None
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp>;
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp>;
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp>;

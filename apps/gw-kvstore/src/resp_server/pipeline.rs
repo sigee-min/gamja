@@ -135,7 +135,7 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
         remaining = kvstore::resp::MAX_FRAME_BYTES;
     }
     let version = conn.session.resp_version;
-    let engine = Arc::clone(&conn.server.engine);
+    let engine = Arc::clone(&conn.engine);
     let plane = Arc::clone(&conn.server.plane);
     let mut session = conn.session.clone();
     let res = conn

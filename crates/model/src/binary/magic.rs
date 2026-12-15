@@ -246,6 +246,8 @@ define_magics! {
     BranchStackRpcWire => b"GJBSW1",
     /// Table branch `:7000` RPC wire header (`crates/contracts/src/table/branch_rpc.rs`).
     BranchTableRpcWire => b"GJBTW1",
+    /// Scoped KV branch commands on the platform table endpoint.
+    KvBranchRpcWire => b"GJKV01",
     /// Projection `:7000` RPC wire header (`crates/contracts/src/projection_rpc.rs`).
     ProjectionRpcWire => b"GJPRW1",
     /// Auto-RAG `:7000` RPC wire header (`crates/contracts/src/auto_rag/rpc.rs`).

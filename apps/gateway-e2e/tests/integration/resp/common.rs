@@ -189,6 +189,7 @@ pub struct LiveKvStoreStack {
     public_resp: PublicRespEndpoint,
     pub id_pool: AgentPool,
     pub gw_pool: AgentPool,
+    pub console_pool: AgentPool,
     pub id_authority: Arc<Authority>,
     pub ca_pem: Vec<u8>,
     pub edge_cert_pem: Vec<u8>,
@@ -389,6 +390,11 @@ impl LiveKvStoreStack {
             public_resp,
             id_pool,
             gw_pool,
+            console_pool: AgentPool::direct(
+                AgentEndpoint::direct(rpc_addr),
+                AgentPoolConfig::mtls(&ca_pem, &cc, &ck).unwrap(),
+            )
+            .unwrap(),
             id_authority,
             ca_pem,
             edge_cert_pem,

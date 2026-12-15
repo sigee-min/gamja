@@ -23,6 +23,7 @@ mod id_catalog;
 pub mod item;
 pub mod json_codec;
 mod key_cond;
+pub mod kv_branch;
 pub mod kv_retirement;
 pub mod merge;
 mod number;

@@ -24,6 +24,12 @@ impl Conflicts {
                 version_id,
             } => bucket.len() + key.len() + version_id.as_ref().map_or(0, String::len),
             DiffKey::Table { table, pk } => table.len() + validated_item_bytes(pk, MAX_ITEM_BYTES)?,
+            DiffKey::Kv {
+                cluster,
+                key,
+                r#type,
+                ..
+            } => cluster.len() + key.len() + r#type.len(),
             DiffKey::Rdb { .. } | DiffKey::RdbSchema { .. } => {
                 return Err(model::Error::InvalidArgument(
                     "database conflicts require the RDB branch adapter".into(),

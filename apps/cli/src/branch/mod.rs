@@ -199,7 +199,10 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                     MemberService::S3 => "x-gamja-branch: ",
                     MemberService::Table | MemberService::Vector => "BranchName=",
                     MemberService::Rdb => "branch=",
-                    MemberService::Kv => continue,
+                    MemberService::Kv => {
+                        eprintln!("kv:{} {}@{}", m.resource, m.resource, stack.name);
+                        continue;
+                    }
                 };
                 eprintln!("{}:{} {key}{}", m.service, m.resource, m.branch_id.as_str());
             }

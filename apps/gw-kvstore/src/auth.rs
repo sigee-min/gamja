@@ -9,7 +9,9 @@ use auth::{
 };
 use contracts::{
     authz::{Arn, Principal},
+    branch::BranchOwner,
     iam_actions::kvstore as kvstore_actions,
+    table::kv_branch::{Binding, KvBranchPort, Read, Selector},
 };
 use gateway_kit::security::SecuritySyncTracker;
 use http::{HeaderMap, HeaderValue, header::HOST};
@@ -27,12 +29,22 @@ const MAX_AUTH_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_USERNAME_BYTES: usize = 128;
 
 /// Verified KVStore caller identity bound immutably to a connection's `Keyspace`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct KvAuthIdentity {
     pub principal: String,
     pub cluster: String,
     pub namespace: String,
     pub username: String,
+    pub(crate) access: Option<BranchAccess>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BranchAccess {
+    pub binding: Binding,
+    principal: Principal,
+    policies: (Option<String>, Option<String>),
+    key: Option<String>,
+    pub port: Arc<dyn KvBranchPort>,
 }
 
 /// Parsed presigned SigV4 `Action=connect` token envelope.
@@ -43,9 +55,6 @@ pub struct ParsedKvAuthToken {
     pub query: String,
 }
 
-/// Only authentication consults the cluster catalog. Deletion denies new connections
-/// while existing sessions keep their binding until reconnect. It does not purge data.
-///
 /// Parameters for constructing a [`KvAuthVerifier`].
 pub struct KvAuthVerifierConfig {
     pub region: String,
@@ -63,6 +72,7 @@ pub struct KvAuthVerifier {
     allow_loopback_plaintext_auth: bool,
     authority: Arc<auth::Authority>,
     roles: RoleLookup,
+    branches: Option<Arc<dyn KvBranchPort>>,
     sync_tracker: Arc<SecuritySyncTracker>,
 }
 
@@ -80,8 +90,68 @@ impl KvAuthVerifier {
             allow_loopback_plaintext_auth: cfg.allow_loopback_plaintext_auth,
             authority,
             roles,
+            branches: None,
             sync_tracker,
         }
+    }
+
+    pub(crate) fn with_branches(mut self, port: Arc<dyn KvBranchPort>) -> Self {
+        self.branches = Some(port);
+        self
+    }
+
+    pub(crate) async fn recheck(
+        &self,
+        access: &BranchAccess,
+        ip: Option<IpAddr>,
+        tls: bool,
+    ) -> Result<(), String> {
+        let s = &access.binding.selector;
+        if let Some(key) = &access.key {
+            let current = self
+                .authority
+                .signing_session(key)
+                .await
+                .map_err(|_| "NOPERM signing session unavailable")?
+                .ok_or("NOPERM signing session revoked")?;
+            if current.authz_principal() != Some(&access.principal)
+                || current.inline_policy_json() != access.policies.0.as_deref()
+                || current.session_policy_json() != access.policies.1.as_deref()
+            {
+                return Err("NOPERM signing session changed".into());
+            }
+        }
+        if self.sync_tracker.is_stale_configured(now_ms())
+            || access
+                .key
+                .as_deref()
+                .is_some_and(|key| self.authority.is_quarantined(key))
+            || access
+                .principal
+                .expires_at()
+                .is_some_and(|e| e <= now_secs())
+            || self
+                .authority
+                .check_write_allowed(access.principal.arn(), access.principal.sub())
+                .is_err()
+        {
+            return Err("NOPERM branch access revoked".into());
+        }
+        authorize_access(
+            self.authority.authorizer().clone(),
+            access.principal.clone(),
+            resources(&s.region, &s.namespace, &s.cluster, Some(&s.stack)),
+            access.policies.clone(),
+            ip,
+            tls,
+        )
+        .await?;
+        let access = access.clone();
+        tokio::task::spawn_blocking(move || access.port.read(&access.binding, Read::Check))
+            .await
+            .map_err(|_| "ERR branch lookup failed")?
+            .map_err(|_| "NOPERM branch unavailable")?;
+        Ok(())
     }
 
     /// Authenticate `(username, password)` via Presigned SigV4 (`elasticache` / `kvstore`)
@@ -101,7 +171,7 @@ impl KvAuthVerifier {
             return Err("ERR security state synchronization is stale".to_owned());
         }
         if username.is_empty()
-            || username.len() > MAX_USERNAME_BYTES
+            || username.len() > MAX_USERNAME_BYTES + 1 + contracts::branch_stack::MAX_STACK_NAME_LEN
             || username.contains('/')
             || username.contains(':')
         {
@@ -115,8 +185,6 @@ impl KvAuthVerifier {
             self.verify_presigned_sigv4(username, password, peer_ip, is_tls)
                 .await
         } else {
-            kvstore::validate_cluster_id(username)
-                .map_err(|_| "WRONGPASS invalid cluster".to_owned())?;
             self.verify_oidc_jwt(username, password, peer_ip, is_tls)
                 .await
         }?;
@@ -142,7 +210,7 @@ impl KvAuthVerifier {
         is_tls: bool,
     ) -> Result<KvAuthIdentity, String> {
         let parsed = parse_kvstore_auth_token(token)?;
-        if parsed.user != username {
+        if parsed.user != username || username.len() > MAX_USERNAME_BYTES {
             return Err("WRONGPASS IAM auth token User mismatch".to_owned());
         }
 
@@ -174,40 +242,40 @@ impl KvAuthVerifier {
             return Err(format!("NOPERM {}", contracts::QUARANTINED_MSG));
         }
 
-        let namespace = session
-            .authz_principal()
-            .map_or_else(|| "root".to_owned(), |p| p.namespace().to_owned());
-        let resource_arn =
-            Arn::kvstore_cluster(&self.region, &namespace, &parsed.host_header).to_gamja_arn();
-
-        if let Some(principal) = session.authz_principal().cloned() {
-            authorize_kvstore_connect(
-                Arc::clone(self.authority.authorizer()),
-                principal,
-                resource_arn,
-                (
-                    session.inline_policy_json().map(str::to_owned),
-                    session.session_policy_json().map(str::to_owned),
-                ),
-                peer_ip,
-                is_tls,
-            )
-            .await?;
-        } else {
-            let allowed = session
-                .allows(kvstore_actions::CONNECT, &resource_arn)
-                .map_err(|e| format!("NOPERM {e}"))?;
-            if !allowed {
-                return Err("NOPERM IAM policy denies kvstore:Connect".to_owned());
+        let Some(principal) = session.authz_principal().cloned() else {
+            // Credentials without a principal cannot identify a stack owner.
+            let (cluster, stack) = parse_selector(&parsed.host_header)?;
+            if stack.is_some() {
+                return Err("NOPERM missing authenticated principal".into());
             }
+            let resource = Arn::kvstore_cluster(&self.region, "root", cluster).to_gamja_arn();
+            if !session
+                .allows(kvstore_actions::CONNECT, &resource)
+                .map_err(|e| format!("NOPERM {e}"))?
+            {
+                return Err("NOPERM IAM policy denies kvstore:Connect".into());
+            }
+            return Ok(KvAuthIdentity {
+                principal: session.credential.principal,
+                namespace: "root".into(),
+                cluster: cluster.into(),
+                username: username.into(),
+                access: None,
+            });
+        };
+        let policies = (
+            session.inline_policy_json().map(str::to_owned),
+            session.session_policy_json().map(str::to_owned),
+        );
+        let mut identity = self
+            .authorized_identity(principal, &parsed.host_header, policies, peer_ip, is_tls)
+            .await?;
+        identity.username = username.into();
+        identity.principal = session.credential.principal;
+        if let Some(access) = &mut identity.access {
+            access.key = Some(access_key.to_string());
         }
-
-        Ok(KvAuthIdentity {
-            principal: session.credential.principal,
-            cluster: parsed.host_header,
-            namespace,
-            username: username.to_owned(),
-        })
+        Ok(identity)
     }
 
     async fn verify_oidc_jwt(
@@ -237,31 +305,106 @@ impl KvAuthVerifier {
             .await
             .map_err(|_| "WRONGPASS invalid or unauthorized OIDC JWT".to_owned())?;
 
-        let principal_arn = principal.arn().to_owned();
-        let namespace = principal.namespace().to_owned();
         self.authority
-            .check_write_allowed(&principal_arn, principal.sub())
+            .check_write_allowed(principal.arn(), principal.sub())
             .map_err(|e| format!("NOPERM {e}"))?;
+        self.authorized_identity(principal, username, (None, None), peer_ip, is_tls)
+            .await
+    }
 
-        let resource_arn = Arn::kvstore_cluster(&self.region, &namespace, username).to_gamja_arn();
-
-        authorize_kvstore_connect(
-            Arc::clone(self.authority.authorizer()),
-            principal,
-            resource_arn,
-            (None, None),
-            peer_ip,
-            is_tls,
+    async fn authorized_identity(
+        &self,
+        principal: Principal,
+        resource: &str,
+        policies: (Option<String>, Option<String>),
+        ip: Option<IpAddr>,
+        tls: bool,
+    ) -> Result<KvAuthIdentity, String> {
+        let (cluster, stack) = parse_selector(resource)?;
+        let namespace = principal.namespace().to_owned();
+        let arn = principal.arn().to_owned();
+        authorize_access(
+            self.authority.authorizer().clone(),
+            principal.clone(),
+            resources(&self.region, &namespace, cluster, stack),
+            policies.clone(),
+            ip,
+            tls,
         )
         .await?;
-
+        let access = if let Some(stack) = stack {
+            let port = self
+                .branches
+                .clone()
+                .ok_or("NOPERM branch lookup unavailable")?;
+            let selector = Selector {
+                owner: BranchOwner::try_from(&principal)
+                    .map_err(|_| "NOPERM invalid branch owner")?
+                    .encode(),
+                namespace: namespace.clone(),
+                region: self.region.clone(),
+                cluster: cluster.into(),
+                stack: stack.into(),
+            };
+            let client = port.clone();
+            let binding = tokio::task::spawn_blocking(move || {
+                client.bind(&selector).map(|incarnation| Binding {
+                    selector,
+                    incarnation,
+                })
+            })
+            .await
+            .map_err(|_| "ERR branch lookup failed")?
+            .map_err(|_| "NOPERM branch unavailable")?;
+            Some(BranchAccess {
+                principal,
+                policies,
+                key: None,
+                port,
+                binding,
+            })
+        } else {
+            None
+        };
         Ok(KvAuthIdentity {
-            principal: principal_arn,
-            cluster: username.into(),
+            principal: arn,
             namespace,
-            username: username.to_owned(),
+            cluster: cluster.into(),
+            username: resource.into(),
+            access,
         })
     }
+}
+
+fn parse_selector(value: &str) -> Result<(&str, Option<&str>), String> {
+    let (cluster, stack) = value
+        .split_once('@')
+        .map_or((value, None), |(cluster, stack)| (cluster, Some(stack)));
+    kvstore::validate_cluster_id(cluster).map_err(|_| "WRONGPASS invalid cluster")?;
+    if let Some(name) = stack {
+        contracts::branch_stack::validate_stack_name(name)
+            .map_err(|_| "WRONGPASS invalid branch")?;
+    }
+    Ok((cluster, stack))
+}
+
+fn resources(
+    region: &str,
+    namespace: &str,
+    cluster: &str,
+    stack: Option<&str>,
+) -> Vec<(&'static str, String)> {
+    let mut checks = vec![(
+        kvstore_actions::CONNECT,
+        Arn::kvstore_cluster(region, namespace, cluster).to_gamja_arn(),
+    )];
+    if let Some(stack) = stack {
+        checks.push((
+            contracts::iam_actions::branch::GET_BRANCH,
+            contracts::branch_stack::stack_arn(region, namespace, stack),
+        ));
+    }
+    checks
 }
 
 /// Returns `true` when `password` looks like a presigned SigV4 `Action=connect` token.
@@ -284,7 +427,7 @@ pub fn parse_kvstore_auth_token(raw: &str) -> Result<ParsedKvAuthToken, String> 
         .filter(|_| !raw.contains('#'))
         .ok_or_else(|| "WRONGPASS malformed IAM auth token URL".to_owned())?;
     let host = authority.strip_suffix('/').unwrap_or(authority);
-    kvstore::validate_cluster_id(host).map_err(|_| "WRONGPASS invalid cluster".to_owned())?;
+    parse_selector(host)?;
     let mut action: Option<String> = None;
     let mut user: Option<String> = None;
     let mut signed_headers: Option<String> = None;
@@ -328,28 +471,33 @@ fn map_sigv4_error(err: SigV4SessionError) -> String {
     }
 }
 
-async fn authorize_kvstore_connect(
+async fn authorize_access(
     authorizer: Arc<Authorizer>,
     principal: Principal,
-    resource_arn: String,
+    checks: Vec<(&'static str, String)>,
     policies: (Option<String>, Option<String>),
     source_ip: Option<IpAddr>,
     is_tls: bool,
 ) -> Result<(), String> {
-    let decision = tokio::task::spawn_blocking(move || {
-        let mut req = AuthzRequest::new(kvstore_actions::CONNECT, &resource_arn);
-        req.source_ip = source_ip;
-        req.secure_transport = Some(is_tls);
-        req.inline_policy_json = policies.0.as_deref();
-        req.session_policy_json = policies.1.as_deref();
-        authorizer.authorize(&principal, &req)
+    tokio::task::spawn_blocking(move || {
+        for (action, arn) in checks {
+            let mut req = AuthzRequest::new(action, &arn);
+            req.source_ip = source_ip;
+            req.secure_transport = Some(is_tls);
+            req.inline_policy_json = policies.0.as_deref();
+            req.session_policy_json = policies.1.as_deref();
+            if !authorizer
+                .authorize(&principal, &req)
+                .map_err(|e| format!("NOPERM {e}"))?
+                .is_allow()
+            {
+                return Err(format!(
+                    "NOPERM caller is not authorized to perform {action}"
+                ));
+            }
+        }
+        Ok(())
     })
     .await
     .map_err(|_| "ERR authz worker failed".to_owned())?
-    .map_err(|e| format!("NOPERM {e}"))?;
-
-    if !decision.is_allow() {
-        return Err("NOPERM caller is not authorized to perform kvstore:Connect".to_owned());
-    }
-    Ok(())
 }

@@ -31,16 +31,26 @@ pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
         conn.push_frame(&RespValue::error("WRONGPASS cluster required"));
         return;
     }
+    let mut access = None;
     let reply = match conn
         .server
         .auth
         .verify_auth(username, password_str, conn.peer_ip, conn.is_tls)
         .await
         .map_err(RespValue::error)
-        .and_then(|identity| bind(&mut conn.session, (identity.namespace, identity.cluster)))
-    {
+        .and_then(|identity| {
+            access = identity.access;
+            bind(
+                &mut conn.session,
+                (
+                    identity.namespace,
+                    identity.cluster,
+                    access.as_ref().map(|a| a.binding.clone()),
+                ),
+            )
+        }) {
         Ok(()) => {
-            conn.end_preauth();
+            conn.finish_binding(access);
             RespValue::ok()
         }
         Err(err) => err,
@@ -49,17 +59,25 @@ pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
 }
 
 pub(super) async fn handle_hello(conn: &mut ConnState, args: &[Bytes]) {
+    let mut access = None;
     let auth = &conn.server.auth;
     let reply = negotiate_hello(&mut conn.session, args, async |user, password| {
         auth.verify_auth(user, password, conn.peer_ip, conn.is_tls)
             .await
-            .map(|identity| (identity.namespace, identity.cluster))
+            .map(|identity| {
+                access = identity.access;
+                (
+                    identity.namespace,
+                    identity.cluster,
+                    access.as_ref().map(|a| a.binding.clone()),
+                )
+            })
     })
     .await;
     match reply {
         Ok(reply) => {
             if conn.session.authenticated {
-                conn.end_preauth();
+                conn.finish_binding(access);
             }
             conn.push_frame(&reply);
         }
@@ -67,10 +85,11 @@ pub(super) async fn handle_hello(conn: &mut ConnState, args: &[Bytes]) {
     }
 }
 
+type SessionBinding = (String, String, Option<contracts::table::kv_branch::Binding>);
 async fn negotiate_hello(
     session: &mut SessionState,
     args: &[Bytes],
-    verify: impl AsyncFnOnce(&str, &str) -> Result<(String, String), String>,
+    verify: impl AsyncFnOnce(&str, &str) -> Result<SessionBinding, String>,
 ) -> Result<RespValue, RespValue> {
     let hello = Hello::parse(args)?;
     if let Some((user, password)) = hello.credentials() {
@@ -84,15 +103,20 @@ async fn negotiate_hello(
 
 fn bind(
     session: &mut SessionState,
-    (namespace, cluster): (String, String),
+    (namespace, cluster, branch): SessionBinding,
 ) -> Result<(), RespValue> {
-    if session.authenticated && (session.namespace != namespace || session.cluster != cluster) {
+    if session.authenticated
+        && (session.namespace != namespace
+            || session.cluster != cluster
+            || session.branch != branch)
+    {
         return Err(RespValue::error(
             "NOPERM cannot switch authenticated namespace or cluster on an existing connection",
         ));
     }
     session.namespace = namespace;
     session.cluster = cluster;
+    session.branch = branch;
     session.authenticated = true;
     Ok(())
 }
@@ -101,7 +125,7 @@ async fn ensure_subscriber(conn: &mut ConnState) -> Result<u64, RespValue> {
     if let Some(sub) = &conn.sub_handle {
         return Ok(sub.id());
     }
-    let scope = conn.session.keyspace();
+    let scope = conn.session.pubsub_scope();
     let handle = conn.server.pubsub.register_subscriber(scope).await?;
     let id = handle.id();
     conn.sub_handle = Some(handle);
@@ -171,7 +195,7 @@ pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit:
         conn.push_frame(&RespValue::error("TRYAGAIN pubsub fanout workers are busy"));
         return;
     };
-    let scope = conn.session.keyspace();
+    let scope = conn.session.pubsub_scope();
     let persist = match conn
         .server
         .pubsub
@@ -258,7 +282,7 @@ mod tests {
                 assert_eq!(session, before);
                 let result = negotiate_hello(&mut session, &request, async |u, p| {
                     verifier.verify(u, p)?;
-                    Ok(("tenant".into(), "cluster".into()))
+                    Ok(("tenant".into(), "cluster".into(), None))
                 })
                 .await;
                 assert_eq!(result, Err(error));
@@ -276,7 +300,7 @@ mod tests {
             assert!(
                 negotiate_hello(&mut session, &bad, async |u, p| {
                     verifier.verify(u, p)?;
-                    Ok(("tenant".into(), "cluster".into()))
+                    Ok(("tenant".into(), "cluster".into(), None))
                 })
                 .await
                 .is_err()
@@ -291,7 +315,7 @@ mod tests {
             assert_eq!(session, before);
             if authenticated {
                 let denied = negotiate_hello(&mut session, &valid, async |_, _| {
-                    Ok(("other".into(), "cluster".into()))
+                    Ok(("other".into(), "cluster".into(), None))
                 })
                 .await;
                 assert!(
@@ -328,7 +352,7 @@ mod tests {
             assert_eq!(
                 negotiate_hello(&mut gateway, &request, async |u, p| {
                     verifier.verify(u, p)?;
-                    Ok(("tenant".into(), "cluster".into()))
+                    Ok(("tenant".into(), "cluster".into(), None))
                 })
                 .await,
                 Ok(reply)

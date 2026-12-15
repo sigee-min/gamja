@@ -84,6 +84,9 @@ fn dispatch_platform_op(
     bytes: &[u8],
     metrics: &RpcMetrics,
 ) -> Result<Vec<u8>> {
+    if bytes.starts_with(contracts::table::kv_branch::PREFIX) {
+        return dispatch_kv_branch(services, role, bytes);
+    }
     let req = decode_platform_rpc_request(bytes)?;
     authorize_platform_request(services, role, &req)?;
     model::io::with_class(Class::Control, || {
@@ -96,6 +99,40 @@ fn dispatch_platform_op(
             encode_platform_rpc_response,
         )
     })
+}
+
+fn dispatch_kv_branch(
+    services: &TableServices,
+    role: Option<PeerRole>,
+    bytes: &[u8],
+) -> Result<Vec<u8>> {
+    use contracts::table::{
+        TableRpcResponse,
+        kv_branch::{Operation, Read},
+        platform_specs::KVSTORE_DATA_TABLE,
+    };
+    let Some(peer @ PeerRole::GatewayKvstore) = role else {
+        return Err(Error::Unauthorized);
+    };
+    let (op, body) = Operation::decode(bytes)?;
+    rbac::authorize_platform_table_peer(
+        peer,
+        PlatformService::Kvstore,
+        KVSTORE_DATA_TABLE,
+        matches!(op, Operation::Transact(_)),
+    )?;
+    let port = services.table.kv_branches().ok_or(Error::Unauthorized)?;
+    match (op, body) {
+        (Operation::Bind(selector), None) => Ok(port.bind(&selector)?.into_bytes()),
+        (Operation::Read(binding), body) => {
+            encode_platform_rpc_response(&port.read(&binding, Read::from_body(body)?)?)
+        }
+        (Operation::Transact(binding), Some(TableRpcRequest::TransactWrite(req))) => {
+            port.transact(&binding, &req)?;
+            encode_platform_rpc_response(&TableRpcResponse::Ack)
+        }
+        _ => Err(Error::Unauthorized),
+    }
 }
 
 fn dispatch_platform_ensure(
@@ -202,6 +239,36 @@ mod tests {
         },
         test_support::MemTable,
     };
+
+    #[test]
+    fn kv_branch_read_rejects_mutations_and_requires_gateway_peer() -> Result<()> {
+        use contracts::table::kv_branch::{Binding, Operation, Read, Selector};
+        let services = TableServices::new(Arc::new(MemTable::new()));
+        let selector = Selector {
+            owner: "alice".into(),
+            namespace: "root".into(),
+            region: "us-east-1".into(),
+            cluster: "cache".into(),
+            stack: "left".into(),
+        };
+        let bind = Operation::Bind(selector.clone()).encode(None)?;
+        for role in [None, Some(PeerRole::Agent), Some(PeerRole::GatewayTable)] {
+            assert!(matches!(
+                dispatch_kv_branch(&services, role, &bind),
+                Err(Error::Unauthorized)
+            ));
+        }
+        let read = Operation::Read(Binding {
+            selector,
+            incarnation: "first".into(),
+        });
+        let bytes = read.encode(Some(TableRpcRequest::DeleteTable(
+            contracts::table::TableId(1),
+        )))?;
+        let (_, body) = Operation::decode(&bytes)?;
+        assert!(matches!(Read::from_body(body), Err(Error::Unauthorized)));
+        Ok(())
+    }
 
     #[test]
     fn s3_denial_grant_permits_only_insert_and_routing_metadata() -> Result<()> {

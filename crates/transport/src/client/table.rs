@@ -561,3 +561,39 @@ impl TableDdlPort for TableClient {
         }
     }
 }
+
+use contracts::table::kv_branch::{Binding, KvBranchPort, Operation, Read, Selector};
+
+impl TableClient {
+    fn kv_call(&self, operation: Operation, body: Option<TableRpcRequest>) -> Result<Vec<u8>> {
+        if !self.is_platform {
+            return Err(Error::Unauthorized);
+        }
+        self.connection.raw_binary(
+            table_wire::PATH_PLATFORM_RPC,
+            operation.encode(body)?,
+            MAX_PLATFORM_WIRE_FRAME_BYTES,
+        )
+    }
+}
+
+impl KvBranchPort for TableClient {
+    fn bind(&self, selector: &Selector) -> Result<String> {
+        String::from_utf8(self.kv_call(Operation::Bind(selector.clone()), None)?)
+            .map_err(Error::backend)
+    }
+    fn read(&self, binding: &Binding, read: Read) -> Result<TableRpcResponse> {
+        decode_platform_rpc_response(
+            &self.kv_call(Operation::Read(binding.clone()), read.into_body())?,
+        )
+    }
+    fn transact(&self, binding: &Binding, req: &TransactWriteReq) -> Result<()> {
+        let body = TableRpcRequest::TransactWrite(req.clone());
+        match decode_platform_rpc_response(
+            &self.kv_call(Operation::Transact(binding.clone()), Some(body))?,
+        )? {
+            TableRpcResponse::Ack => Ok(()),
+            _ => Err(Error::corruption("unexpected KV branch commit reply")),
+        }
+    }
+}

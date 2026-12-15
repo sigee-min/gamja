@@ -34,7 +34,7 @@ impl StackBranchService {
         let mut resolved = Vec::with_capacity(sorted_specs.len());
         let mut unique_shard_ids = BTreeSet::new();
         for spec in &sorted_specs {
-            let member = self.resolve_existing_member(spec)?;
+            let member = self.resolve_existing_member(&ctx.account, spec)?;
             unique_shard_ids.insert(member.shard_id);
             resolved.push(member);
         }
@@ -296,7 +296,7 @@ impl StackBranchService {
 
             let member = row.stack.members[idx].clone();
             let label = member_label(&member);
-            if let Err(msg) = self.verify_member_identity(&member) {
+            if let Err(msg) = self.verify_member_identity(&row.stack.account, &member) {
                 return self.enter_compensation(row, &label, msg);
             }
             let cut = &row.shard_cuts[row.index.member_cuts[idx]];
@@ -610,10 +610,14 @@ impl StackBranchService {
         Ok(shard)
     }
 
-    pub(super) fn verify_member_identity(&self, member: &StackMember) -> Result<(), String> {
+    pub(super) fn verify_member_identity(
+        &self,
+        account: &str,
+        member: &StackMember,
+    ) -> Result<(), String> {
         let spec = MemberSpec::new(member.service, &member.resource);
         let current = self
-            .resolve_existing_member(&spec)
+            .resolve_existing_member(account, &spec)
             .map_err(|e| format!("verify member '{}': {e}", member.resource))?;
         if current.resource_id.to_string() != member.resource_id {
             return Err(format!(
@@ -641,7 +645,9 @@ pub(super) fn member_scope(service: MemberService, resource: &str) -> BranchScop
         MemberService::S3 => BranchScope::Bucket(resource.to_owned()),
         MemberService::Table | MemberService::Vector => BranchScope::Table(resource.to_owned()),
         MemberService::Rdb => BranchScope::Database(resource.to_owned()),
-        MemberService::Kv => BranchScope::Namespace(resource.to_owned()),
+        MemberService::Kv => {
+            BranchScope::Table(contracts::table::platform_specs::KVSTORE_DATA_TABLE.into())
+        }
     }
 }
 
