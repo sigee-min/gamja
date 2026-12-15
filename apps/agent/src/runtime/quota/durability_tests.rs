@@ -14,7 +14,7 @@ use contracts::{
     containers::{Create, Directory, Kind as ContainerKind, UploadActivity},
     files::{
         FileKind, FileSetAttributes, FilesNamespaceReadPort, FilesNamespaceWritePort,
-        FilesWriteIoPort, ROOT_INODE,
+        FilesReadIoPort, FilesWriteIoPort, ROOT_INODE,
     },
     ops::{QuotaRule, TenantQuota, quota_dataset_bytes_key},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
@@ -468,7 +468,12 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
             .delete_object(bucket_ds, "seed", ObjectCondition::Any)
             .is_err()
     );
-    assert_eq!(objects.head_object(bucket_ds, "seed")?.size, 100);
+    let seed = objects.head_object(bucket_ds, "seed")?;
+    assert_eq!(seed.size, 100);
+    let mut body = Vec::new();
+    objects.get_range(&seed, 0, seed.size, &mut body)?;
+    assert_eq!(body, [1; 100]);
+    assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 100);
     assert_eq!(b_shard.durable_dataset_bytes(bucket_ds)?, Some(100));
 
     // 4. Inject failure on approved Files::write: file size stays 128 and counter stays 128.
@@ -502,10 +507,35 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
     );
     assert_eq!(s_shard.durable_dataset_bytes(share_ds)?, Some(128));
 
+    let mut contents = [0; 128];
+    assert_eq!(
+        files
+            .read(seed_inode, 0, &mut contents)
+            .map_err(Error::from)?,
+        128
+    );
+    assert_eq!(contents, [2; 128]);
+    assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 128);
+
     // Subsequent un-injected mutations succeed cleanly.
     objects.put_object_bytes(bucket_ds, "ok", &[4u8; 50], ObjectCondition::Any, &[])?;
     assert_eq!(b_shard.durable_dataset_bytes(bucket_ds)?, Some(150));
     assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 150);
+
+    objects.delete_object(bucket_ds, "seed", ObjectCondition::Any)?;
+    assert!(matches!(
+        objects.head_object(bucket_ds, "seed"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(b_shard.durable_dataset_bytes(bucket_ds)?, Some(50));
+    assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 50);
+    files.remove(ROOT_INODE, "seed.bin").map_err(Error::from)?;
+    assert!(matches!(
+        files.lookup(ROOT_INODE, "seed.bin"),
+        Err(contracts::files::FilesError::NotFound)
+    ));
+    assert_eq!(s_shard.durable_dataset_bytes(share_ds)?, Some(0));
+    assert_eq!(env.quota.tracked_dataset_bytes(share_ds), 0);
 
     pool::clear_guarded_counter_failures(b_shard.store_id());
     pool::clear_guarded_counter_failures(s_shard.store_id());
