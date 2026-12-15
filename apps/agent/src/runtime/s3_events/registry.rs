@@ -65,10 +65,14 @@ impl S3EventSubscriberLookup for S3EventSubscriberLookupView {
         let Some(bucket) = catalog.active_bucket_name(dataset) else {
             return Ok(None);
         };
+        // Cluster deployments journal every bucket for the controller, even
+        // while the new primary is waiting for its platform table placement.
+        if self.controller_enabled {
+            return Ok(Some(bucket));
+        }
         let snapshot = self.snapshot.load();
         let snapshot = snapshot.as_ref().ok_or_else(registry_unavailable)?;
-        let subscribed = self.controller_enabled
-            || snapshot.auto_rag_by_bucket.contains_key(bucket.as_ref())
+        let subscribed = snapshot.auto_rag_by_bucket.contains_key(bucket.as_ref())
             || snapshot
                 .by_bucket
                 .get(bucket.as_ref())
@@ -84,6 +88,14 @@ impl S3EventSubscriberLookup for S3EventSubscriberLookupView {
 
     fn refresh(&self) -> Result<()> {
         let registry = self.registry.upgrade().ok_or_else(registry_unavailable)?;
+        if self.controller_enabled {
+            // Promotion precedes the heartbeat publishing the new leader.
+            // Discard follower rules under the reload lock. Dispatch must
+            // hydrate them from the confirmed leader before moving cursors.
+            let _guard = registry.refresh_lock.lock();
+            self.snapshot.store(None);
+            return Ok(());
+        }
         registry.refresh()
     }
 }
@@ -147,8 +159,7 @@ impl S3EventSubscriberRegistry {
     }
 
     /// A periodic scan cannot read metadata on a fenced primary. Keep the last
-    /// snapshot for healthy disks. Mutation and promotion hooks still refresh
-    /// unconditionally and invalidate on any failure.
+    /// snapshot for healthy disks. Mutations still invalidate on any failure.
     pub fn refresh_periodic(&self, primary: &pool::MicroStoreShard) -> Result<()> {
         if primary.is_fenced() || primary.owner.runtime().is_follower() {
             return Ok(());

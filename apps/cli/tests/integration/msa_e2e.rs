@@ -1151,21 +1151,25 @@ fn msa_auto_join_token_mtls_bootstrap() {
             let r = http.send(HttpRequest::put(format!("{con_o}{path}")).header("origin", &con_o).unwrap().header("cookie", &cc).unwrap().header("x-csrf-token", &ccs).unwrap().header("content-type", "application/json").unwrap().body(serde_json::to_vec(&body).unwrap())).await.unwrap();
             assert_eq!(r.status, 200, "authz setup {path} failed: {}", r.text().unwrap_or_default());
         }
-        fs::write(&reg_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{reg_o}\"\nallow_insecure_loopback=true\n[auth.oidc]\nissuer={:?}\nclient_id=\"gamja-registry\"\nallowed_algorithms=[\"EdDSA\"]\n", a[8], a[9], idp.issuer)).unwrap();
-        let regp = spawn_svc("gamja-gw-registry", "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
-
-        let (dav_o, dav_c) = (EdgePeerClient::origin(a[10]), dir.path().join("dav.toml"));
-        fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n", a[10], a[11])).unwrap();
-        let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
-
         // #647: SSE-KMS over the production `gw-s3 -> gamja-id` cluster mTLS hop. `gamja-id`
         // auto-unseals, the KMS principal owns `alias/gamja/s3` in its namespace, and `gw-s3`
         // wraps/unwraps every object DEK through that key with its `GatewayS3` leaf.
         let id_o = EdgePeerClient::origin(a[16]);
-        let idvp = spawn_svc("gamja-id", "id", &["serve"], &format!(
+        // Registry delegates web identity issuance to the live ID Vault over mTLS.
+        let verifier = format!("[auth.oidc]\nissuer={:?}\nclient_id=\"gamja-registry\"\nallowed_algorithms=[\"EdDSA\"]\n", idp.issuer);
+        let id_c = dir.path().join("id.toml");
+        fs::write(&id_c, format!("allow_loopback_webhooks=true\n{verifier}")).unwrap();
+        let idvp = spawn_svc("gamja-id", "id", &["serve", id_c.to_str().unwrap()], &format!(
             "GAMJA_NODE_ID=id-vault-1\nGAMJA_ID_VAULT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_PUBLIC_ORIGIN={id_o}\nGAMJA_ID_VAULT_UNSEAL_KEY={}\n{}",
             a[16], a[17], "5a".repeat(32), cauth(&co, &t_id, &dir.path().join("pki-id"))
         ), a[17], &logs);
+        fs::write(&reg_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{reg_o}\"\nallow_insecure_loopback=true\nid_vault_url={id_o:?}\n{verifier}", a[8], a[9])).unwrap();
+        let regp = spawn_svc("gamja-gw-registry", "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
+
+        let (dav_o, dav_c) = (EdgePeerClient::origin(a[10]), dir.path().join("dav.toml"));
+        fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n", a[10], a[11])).unwrap();
+        let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ID_VAULT_URL={id_o}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
+
         let (kms_ak, kms_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-kms", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kms:*","Resource":"*"}]}"#).await;
         let kms = |target: &'static str, body: Value| { let (edge, kms_ak, kms_sk, id_addr) = (edge.clone(), kms_ak.clone(), kms_sk.clone(), a[16]); async move {
             edge.sigv4(id_addr, "kms", &kms_ak, &kms_sk, "POST", "/", Some(target), &serde_json::to_vec(&body).unwrap()).await
@@ -1202,7 +1206,8 @@ fn msa_auto_join_token_mtls_bootstrap() {
         assert_eq!(ns.read(&fh, st, 0, 13), b"hello-nfs-msa");
 
         let rauth = format!("Basic {}", STANDARD.encode(format!("publisher:{}", idp.sign("gamja-registry"))));
-        assert_eq!(http.send(HttpRequest::get(format!("{reg_o}/v2/")).header("authorization", &rauth).unwrap()).await.unwrap().status, 200);
+        let discovery = http.send(HttpRequest::get(format!("{reg_o}/v2/")).header("authorization", &rauth).unwrap()).await.unwrap();
+        assert_eq!(discovery.status, 200, "Registry discovery: {}", discovery.text().unwrap_or_default());
         let (cb, lb) = (&br#"{"architecture":"arm64","os":"linux"}"#[..], &b"oci-layer"[..]);
         let (cd, ld) = (format!("sha256:{}", hex_lower(&Sha256::digest(cb))), format!("sha256:{}", hex_lower(&Sha256::digest(lb))));
         for (d, b) in [(&cd, cb), (&ld, lb)] {
@@ -1488,9 +1493,14 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/post.txt", b"new-p").await.0, 200);
         assert_eq!(s3(&edge, a[8], &s3_ak, &s3_sk, "GET", "/photos/post.txt", b"").await, (200, b"new-p".to_vec()));
 
+        // Include the acknowledged post-failover write. Background outbox
+        // commits after catch-up cannot be compared to an earlier follower read.
+        let committed_before_rejoin = ag_cli(ag_a[nidx]).status().unwrap().committed_order;
         let mut a1_re = spawn_repl_agent(0, &rcfg, &co, None, ag_m[0], &logs);
         let ost = ag_cli(ag_a[0]).status().unwrap();
-        assert!(ost.role == ReplicaRole::Follower && ost.last_term >= pterm && ost.applied_order >= ag_cli(ag_a[nidx]).status().unwrap().committed_order);
+        assert_eq!(ost.role, ReplicaRole::Follower);
+        assert!(ost.last_term >= pterm);
+        assert!(ost.applied_order >= committed_before_rejoin, "follower at {}, committed before rejoin {committed_before_rejoin}", ost.applied_order);
         let rc = ReplicationClient::with_tls(rids[nidx], ClientConfig::mtls(ag_a[nidx]), &ca, &cert, &key).unwrap();
         assert_eq!(rc.read_fence(ReadFenceRequest { group: grp, term: AuthorityTerm(1), leader: rids[0], read_order: 0 }).unwrap(), ReadFenceReply::StaleTerm { current_term: pterm });
         let (sca, scert, skey) = read_pki_bundle(&dir.path().join("pki-s3"));
