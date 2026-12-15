@@ -320,6 +320,7 @@ impl ProjectionCatalogService {
         self.backend.create_projection(req, proof)
     }
 
+    #[cfg(any(test, feature = "admin"))]
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         let proof = match &req.spec.mode {
             ProjectionMode::ReadOnly => None,
@@ -333,6 +334,7 @@ impl ProjectionCatalogService {
         self.backend.delete_projection(req, incarnation)
     }
 
+    #[cfg(any(test, feature = "admin"))]
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
         self.delete_bound(req, self.inspect(&req.projection_id)?.incarnation)
     }

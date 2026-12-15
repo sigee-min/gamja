@@ -323,7 +323,7 @@ fn activated_table_write_preserves_legacy_until_adoption() -> model::Result<()> 
     assert_eq!(legacy.overlay_key_count, 1);
     assert_eq!(legacy.owner, None);
     // Model the catalog adoption outside the table engine's dependency boundary.
-    legacy.owner = Some(BranchOwner::parse("alice")?);
+    legacy.owner = Some(BranchOwner::parse("v1 https://issuer.test root sub alice")?);
     write(&encode_branch_rewrite(
         &legacy,
         BranchFrameFormat::Gjbr01,
