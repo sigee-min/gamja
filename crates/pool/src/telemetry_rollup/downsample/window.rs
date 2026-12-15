@@ -46,6 +46,19 @@ impl<'a> Window<'a> {
         encode_rollup_key(self.target, self.start, self.metric)
     }
 
+    /// An existing baseline does not establish the format of the parent
+    /// being replaced. Validate the same bytes guarded by the commit.
+    pub(in super::super) fn read_parent(
+        self,
+        snap: &Snapshot,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>> {
+        snap.get_with(key, |bytes| {
+            decode_checked_bucket(bytes, self.target, self.start, self.metric)?;
+            Ok(bytes.to_vec())
+        })
+    }
+
     pub(in super::super) fn base_key(self) -> Result<Vec<u8>> {
         encode_pruned_key(self.target, self.start, self.metric)
             .ok_or_else(|| Error::corruption("invalid telemetry parent resolution"))
@@ -177,7 +190,7 @@ impl<'a> Window<'a> {
             None => return Ok(false),
         };
         let parent_key = self.parent_key();
-        let old_parent_raw = snap.get_with(&parent_key, |bytes| Ok(bytes.to_vec()))?;
+        let old_parent_raw = self.read_parent(snap, &parent_key)?;
         let mut merged = base;
         if let Some(children) = live {
             merged.merge(&children);

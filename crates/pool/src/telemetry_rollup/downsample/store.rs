@@ -1,140 +1,33 @@
-//! `TelemetryRollupStore` downsampling, backfill, and historical baseline staging methods.
+//! `TelemetryRollupStore` downsampling and historical baseline staging methods.
 
 use super::{
-    DIRTY_BACKFILL_KEY, DirtyBackfill, MAX_BACKFILL_ROWS_PER_TICK, MAX_DOWNSAMPLE_WINDOWS_PER_TICK,
-    Window,
-    cost::{base_init_cost, recompute_cost, rollup_cost},
+    MAX_DOWNSAMPLE_WINDOWS_PER_TICK, Window,
+    cost::{base_init_cost, recompute_cost},
     dirty_prefix, encode_dirty_key, parent_resolution,
     window::AggregateStats,
 };
 use crate::telemetry_rollup::{
     DownsampleReport, RollupResolution, TelemetryRollupStore,
     storage::KvBatch,
-    types::{decode_prefixed_key, decode_rollup_key_ref, is_expired},
+    types::{decode_prefixed_key, is_expired},
 };
 use model::Result;
-use std::{collections::BTreeSet, time::Duration};
-use volume::{KvGuard, KvOp, Snapshot, budget::WriteCost, fault::is_transient};
+use std::collections::BTreeSet;
+use volume::{budget::WriteCost, fault::is_transient};
 
 impl TelemetryRollupStore {
-    fn backfill_page_limit(&self) -> usize {
-        let limit = self.store.limits().write_limit();
-        let item = rollup_cost(1, 0);
-        let overhead = rollup_cost(2, 1);
-        volume::tree::MAX_SCAN
-            .min(MAX_BACKFILL_ROWS_PER_TICK)
-            .min(limit.operations.saturating_sub(overhead.operations) / item.operations)
-            .min(limit.bytes.saturating_sub(overhead.bytes) / item.bytes)
-            .max(1)
-    }
-
-    fn read_dirty_backfill_state(&self, snap: &Snapshot) -> Result<Option<DirtyBackfill>> {
-        #[cfg(test)]
-        if let Some(err) = self.test_backfill_read_fault.lock().take() {
-            return Err(err);
-        }
-        snap.get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)
-    }
-
-    /// Bounded, resumable, one-time initial dirty-window backfill over existing
-    /// v2 `1m` and `5m` rows. Uses its own separately versioned durable cursor
-    /// (`DIRTY_BACKFILL_KEY`) so stores that already completed v1 retirement
-    /// (or whose retirement cursor passed surviving v2 rows before upgrade)
-    /// materialize unpropagated `5m` and `1h` parents without waiting for TTL.
-    ///
-    /// Returns `Ok(None)` on transient store contention/outage so callers can
-    /// resume from the durable cursor on the next tick. A completed store needs
-    /// only a single point read and returns `Ok(Some(0))`.
-    pub(in super::super) fn advance_dirty_backfill(&self) -> Result<Option<usize>> {
-        let page_limit = self.backfill_page_limit();
-        let mut remaining = MAX_BACKFILL_ROWS_PER_TICK;
-        let mut scanned_rows = 0usize;
-
-        while remaining > 0 {
-            let snap = match self.store.snapshot() {
-                Ok(snap) => snap,
-                Err(err) if is_transient(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let current = match self.read_dirty_backfill_state(&snap) {
-                Ok(current) => current,
-                Err(err) if is_transient(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let (resolution, after) = match &current {
-                Some(DirtyBackfill::Complete) => return Ok(Some(scanned_rows)),
-                Some(DirtyBackfill::Scan { resolution, after }) => (*resolution, after.as_deref()),
-                None => (RollupResolution::OneMinute, None),
-            };
-            let limit = page_limit.min(remaining);
-            let page = match snap.scan_prefix(resolution.prefix(), after, limit) {
-                Ok(page) => page,
-                Err(err) if is_transient(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            let page_len = page.entries.len();
-            let mut dirty_parents = BTreeSet::new();
-            if let Some(parent) = parent_resolution(resolution) {
-                for (key, _) in &page.entries {
-                    if let Some((ts, metric)) = decode_rollup_key_ref(resolution, key)
-                        && let Some(dirty_key) =
-                            encode_dirty_key(parent, parent.align_ts(ts), metric)
-                    {
-                        dirty_parents.insert(dirty_key);
-                    }
-                }
-            }
-            let next = match &page.next_cursor {
-                Some(cursor) => DirtyBackfill::Scan {
-                    resolution,
-                    after: Some(cursor.clone()),
-                },
-                None => DirtyBackfill::next_resolution(resolution),
-            };
-            drop(page);
-            drop(snap);
-
-            let expected_bytes = current.as_ref().map(DirtyBackfill::encode);
-            let guard = match &expected_bytes {
-                Some(bytes) => KvGuard::Equal(DIRTY_BACKFILL_KEY, bytes),
-                None => KvGuard::Absent(DIRTY_BACKFILL_KEY),
-            };
-            let next_value = next.encode();
-            let mut ops: Vec<_> = dirty_parents
-                .iter()
-                .map(|dirty_key| KvOp::Put(dirty_key, &[]))
-                .collect();
-            ops.push(KvOp::Put(DIRTY_BACKFILL_KEY, &next_value));
-            let committed = match self
-                .store
-                .commit_kv_ops_checked(&[guard], &ops, Duration::ZERO)
-            {
-                Ok(committed) => committed,
-                Err(err) if is_transient(&err) => return Ok(None),
-                Err(err) => return Err(err),
-            };
-            scanned_rows += page_len;
-            remaining = remaining.saturating_sub(page_len.max(1));
-            if committed && next == DirtyBackfill::Complete {
-                return Ok(Some(scanned_rows));
-            }
-        }
-        Ok(Some(scanned_rows))
-    }
-
     pub(in super::super) fn downsample_and_prune_inner(
         &self,
         now_ms: u64,
     ) -> Result<DownsampleReport> {
         let mut report = DownsampleReport::default();
-        let (flush, format_ready, backfill_scanned) = self.flush_pending_and_retire()?;
+        let flush = self.flush_pending_inner()?;
         report.flushed_1m = flush.flushed_to_store;
-        report.visited_source_rows = backfill_scanned;
         report.spilled_to_ring = flush.spilled_to_ring;
         report.dropped_indeterminate = flush.dropped_indeterminate;
         report.corrupt_ring_envelopes = flush.corrupt_ring_envelopes;
 
-        if !format_ready || self.store.is_fenced() || self.store.is_draining() {
+        if self.store.is_fenced() || self.store.is_draining() {
             return Ok(report);
         }
 

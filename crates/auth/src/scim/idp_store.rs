@@ -89,17 +89,6 @@ impl IdpDirectoryStore {
         Ok(tid)
     }
 
-    /// Backfill `SCIM_LOOKUP#*` index rows and commit the completeness marker if
-    /// `_gamja.idp.directory` already exists (called on writable `Authority::new` boot).
-    pub(crate) fn ensure_scim_lookup_index_ready_if_present(&self) -> Result<()> {
-        let Some(tid) = self.resolve_table_id_for_read()? else {
-            return Ok(());
-        };
-        ensure_scim_lookup_index_ready(self.tables.tables().as_ref(), tid)?;
-        self.lookup_index_ready.store(true, Ordering::Release);
-        Ok(())
-    }
-
     fn resolve_table_id_for_read(&self) -> Result<Option<TableId>> {
         if let Some(&tid) = self.table_id.get() {
             return Ok(Some(tid));

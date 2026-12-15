@@ -208,7 +208,12 @@ impl TelemetryRollupStore {
                 let mut batch = KvBatch::default();
                 let mut count = 0usize;
                 for &(ts, metric, source_key) in chunk {
-                    if snap.get_with(source_key, |_| Ok(()))?.is_none() {
+                    if snap
+                        .get_with(source_key, |bytes| {
+                            decode_checked_bucket(bytes, resolution, ts, metric)
+                        })?
+                        .is_none()
+                    {
                         continue;
                     }
                     batch.delete(source_key.to_vec());
@@ -245,7 +250,12 @@ impl TelemetryRollupStore {
                 }
 
                 for (ts, metric, source_key) in expired_parent_rows {
-                    if snap.get_with(source_key, |_| Ok(()))?.is_none() {
+                    if snap
+                        .get_with(source_key, |bytes| {
+                            decode_checked_bucket(bytes, resolution, ts, metric)
+                        })?
+                        .is_none()
+                    {
                         continue;
                     }
                     batch.delete(source_key.to_vec());
@@ -300,7 +310,7 @@ impl TelemetryRollupStore {
 
                     batch.put(window.base_key()?, encode_bucket(&folded)?);
                     let parent_key = window.parent_key();
-                    let old_parent_raw = snap.get_with(&parent_key, |bytes| Ok(bytes.to_vec()))?;
+                    let old_parent_raw = window.read_parent(snap, &parent_key)?;
                     let mut merged = folded;
                     if let Some(children) = live {
                         merged.merge(&children);

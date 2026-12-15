@@ -282,12 +282,29 @@ impl TablePort for PooledTableClient {
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        if self.is_platform() {
-            return self
-                .single_partition_client(self.directory_for(table_id)?.as_ref())?
-                .table_metrics(table_id);
+        if !self.is_platform() {
+            return self.primary_client()?.table_metrics(table_id);
         }
-        self.primary_client()?.table_metrics(table_id)
+        // A validated one-partition directory covers the entire keyspace.
+        // Counts from separate snapshots cannot establish a table total.
+        let before = self.refresh_directory(table_id)?;
+        let [owner] = before.partitions.as_slice() else {
+            return Err(model::Error::resource_exhausted(
+                "platform inventory spans partitions",
+            ));
+        };
+        let metrics = self.client_for_range(owner)?.table_metrics(table_id)?;
+        if metrics.table_id != table_id {
+            return Err(model::Error::corruption(
+                "platform inventory table mismatch",
+            ));
+        }
+        if self.refresh_directory(table_id)? != before {
+            return Err(model::Error::resource_exhausted(
+                "platform inventory placement changed",
+            ));
+        }
+        Ok(metrics)
     }
 }
 

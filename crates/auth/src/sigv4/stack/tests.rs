@@ -508,8 +508,9 @@ async fn operator_publication_race(race: &str) -> Result<()> {
         auth_policies_spec(),
         auth_resource_policies_spec(),
         shield_quarantine_spec(),
-        idp_directory_spec(),
     ])?;
+    let directory = tables.ensure_table(&idp_directory_spec())?;
+    crate::scim::ensure_scim_lookup_index_ready(tables.tables().as_ref(), directory)?;
     let auth = Authority::new(tables.clone(), loopback_cfg()).await?;
     let actor = ActorAuthority::root();
     auth.authz_store().upsert_namespace(

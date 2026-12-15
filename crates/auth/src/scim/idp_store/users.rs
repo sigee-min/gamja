@@ -3,8 +3,8 @@
 use super::{
     IdpDirectoryStore, KIND_USER, SCIM_TENANT, SK_META,
     rows::{
-        IdpUserRow, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK, append_scim_lookup_actions,
-        decode_payload, scim_enrichment_from_user, scim_lookup_pks, user_row_condition,
+        DirectoryState, IdpUserRow, append_scim_lookup_actions, decode_payload, directory_state,
+        scim_enrichment_from_user, scim_lookup_pks, user_row_condition,
     },
 };
 use crate::{
@@ -99,16 +99,8 @@ impl IdpDirectoryStore {
             return Ok(Some(scim_enrichment_from_user(&row.into_scim())));
         }
 
-        // Fail closed unless the durable `SCIM_LOOKUP#*` index completeness marker has been
-        // committed for `_gamja.idp.directory`: a missing lookup row cannot otherwise prove
-        // that no matching suspended pre-existing directory user exists.
-        if self
-            .get_item(tid, SCIM_LOOKUP_META_PK, SCIM_LOOKUP_META_SK)?
-            .is_none()
-        {
-            return Err(Error::backend_message(
-                "SCIM directory lookup index backfill incomplete; refusing unindexed live lookup",
-            ));
+        if directory_state(self.tables.tables().as_ref(), tid)? == DirectoryState::Empty {
+            return Ok(None);
         }
 
         let mut candidate_ids = BTreeSet::new();

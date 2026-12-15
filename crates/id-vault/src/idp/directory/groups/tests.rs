@@ -9,6 +9,7 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
     .await?;
     let dir = &h.svc.dir;
     let table = dir.store.ids.idp_directory;
+    dir.ensure_lookup_index_ready()?;
     let pk = "GROUP#acme#ops".to_owned();
     let original = GroupRecord {
         membership_id: Some(new_membership_id()?),
@@ -108,6 +109,7 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
     .await?;
     let dir = &h.svc.dir;
     let table = dir.store.ids.idp_directory;
+    dir.ensure_lookup_index_ready()?;
     let group = "GROUP#root#ops";
     let user = "USER#root#alice";
     dir.store.put_json_if_absent(
@@ -130,6 +132,18 @@ async fn historical_scim_rows_keep_private_fields_and_members_across_writers() -
         }),
         |_| {},
     )?;
+    let mut actions = Vec::new();
+    auth::scim::append_scim_lookup_actions(
+        table,
+        "alice",
+        &auth::scim::scim_lookup_pks_for("root", "alice", None, None, "old@example.test"),
+        &Default::default(),
+        &mut actions,
+    )?;
+    dir.store.table.transact_write(&TransactWriteReq {
+        items: actions,
+        client_request_token: None,
+    })?;
     let scim = async |path: &str, field: &str, value: Value| {
         let request = hyper::Request::patch(format!("/scim/v2/{path}"))
             .header("authorization", format!("Bearer {TOKEN}"))

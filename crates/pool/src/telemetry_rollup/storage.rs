@@ -182,44 +182,25 @@ fn emit_dirty_markers<'a>(
 
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
-        self.flush_pending_and_retire().map(|(report, _, _)| report)
-    }
-
-    /// The readiness bit is true only when obsolete buckets have been durably
-    /// retired. Downsampling must not read the old keyspace before that point.
-    /// Also advances the bounded one-time dirty-window backfill so upgraded
-    /// v2 stores seed missing dirty markers without blocking new 1m flushes.
-    pub(super) fn flush_pending_and_retire(&self) -> Result<(FlushReport, bool, usize)> {
         let _flush_guard = self.flush_lock.lock();
         let mut report = FlushReport::default();
 
-        let format_ready = if self.store.is_fenced() || self.store.is_draining() {
-            false
-        } else {
-            match self.ensure_current_bucket_format() {
-                Ok(ready) => ready,
-                Err(err) if is_transient(&err) => false,
-                Err(err) => return Err(err),
-            }
-        };
-        if !format_ready {
+        if self.store.is_fenced() || self.store.is_draining() {
             let pending = self.take_pending_buckets()?;
             if !pending.is_empty() {
                 report.spilled_to_ring = self.spill_buckets_to_ring(&pending)?;
             }
-            return Ok((report, false, 0));
+            return Ok(report);
         }
-
-        let backfill_scanned = self.advance_dirty_backfill()?.unwrap_or(0);
 
         let replay_blocked = self.replay_ring_buckets(&mut report)?;
         let pending = self.take_pending_buckets()?;
         if pending.is_empty() {
-            return Ok((report, true, backfill_scanned));
+            return Ok(report);
         }
         if replay_blocked {
             report.spilled_to_ring += self.spill_buckets_to_ring(&pending)?;
-            return Ok((report, true, backfill_scanned));
+            return Ok(report);
         }
 
         for chunk in pending.chunks(self.merge_batch_limit(false)) {
@@ -254,7 +235,7 @@ impl TelemetryRollupStore {
                 },
             }
         }
-        Ok((report, true, backfill_scanned))
+        Ok(report)
     }
 
     fn take_pending_buckets(&self) -> Result<Vec<RollupBucket>> {
@@ -991,7 +972,6 @@ mod tests {
             let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
             let ring = Arc::new(TelemetryRingBuffer::open(&ring_dir)?);
             let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
-            // Existing valid v2 rows would already have completed retirement.
             assert_eq!(rollups.flush_pending()?, Default::default());
             seed_pre_accounting(&rollups, source, target, start)?;
         }
@@ -1163,7 +1143,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let img = dir.path().join("rollup.img");
         {
-            // Complete retirement under default limits, then reopen limited.
             let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
             let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
             let rollups = TelemetryRollupStore::new(pool.raw_store(), ring);
@@ -2099,8 +2078,8 @@ mod tests {
 
     /// Prebuild a full-retention v2 store containing 24h of 1m buckets
     /// (`1,440` per metric) and 7d of 5m (`2,016` per metric) + 1h (`168` per
-    /// metric) buckets with exact `pruned/{5m,1h}/` accounting baselines and
-    /// completed retirement/backfill markers. Returns `(history_start, live_1m_start, active_start)`.
+    /// metric) buckets with exact `pruned/{5m,1h}/` accounting baselines.
+    /// Returns `(history_start, live_1m_start, active_start)`.
     fn seed_full_retention_history(
         rollups: &TelemetryRollupStore,
         metrics: &[&str],
@@ -2115,9 +2094,6 @@ mod tests {
         let total_1h_windows = five.ttl_ms() / hour.bucket_ms(); // 168 (7d)
         let active_start = history_start + total_5m_windows * five.bucket_ms();
         let live_1m_start = active_start - minute.ttl_ms(); // 1,440 1m buckets (24h)
-
-        // Complete retirement + dirty backfill on the empty store first.
-        assert_eq!(rollups.flush_pending()?, Default::default());
 
         let mut all_ops: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         for (m_idx, metric) in metrics.iter().enumerate() {
@@ -2871,81 +2847,37 @@ mod tests {
     }
 
     #[test]
-    fn transient_backfill_cursor_read_error_allows_flush_and_ring_spill() -> Result<()> {
-        use super::super::downsample::{DIRTY_BACKFILL_KEY, DirtyBackfill};
-        use super::super::retirement::{RETIREMENT_KEY, Retirement};
-        use std::time::Duration;
-        use volume::KvOp;
-
-        let (_dir, rollups) = harness(0)?;
+    fn restart_rejects_invalid_buckets_without_conversion_or_expiry() -> Result<()> {
+        use super::super::types::{encode_bucket, version_one_frame_for_test};
+        use model::binary::Magic;
         let minute = RollupResolution::OneMinute;
-        let t0 = RollupResolution::OneHour.bucket_ms();
-
-        // Mark v1 retirement complete while leaving dirty backfill incomplete,
-        // matching an upgraded store after successful retirement.
-        let complete = Retirement::Complete.encode();
-        rollups
-            .store()
-            .commit_kv_ops(&[KvOp::Put(RETIREMENT_KEY, &complete)], Duration::ZERO)?;
-
-        // Case 1: transient backpressure on DIRTY_BACKFILL_KEY point-read after
-        // snapshot acquisition while store commits are also congested must defer
-        // backfill and spill pending buckets to telemetry.ring instead of failing.
-        rollups.record_sample(TelemetrySample::point("cpu", t0, 42))?;
-        *rollups.test_backfill_read_fault.lock() = Some(Error::ResourceExhausted(
-            "read working memory exhausted".into(),
-        ));
-        rollups.test_fault.store(REFUSE, Ordering::SeqCst);
-
-        let spilled = rollups.flush_pending()?;
-        assert_eq!(spilled.spilled_to_ring, 1);
-        assert_eq!(spilled.flushed_to_store, 0);
-        assert!(rollups.pending.lock().is_empty());
-        assert_eq!(
-            rollups
-                .store()
-                .snapshot()?
-                .get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)?,
-            None,
-            "transient backfill read failure must defer backfill without corrupting cursor"
-        );
-
-        // Once contention clears, the next flush replays the spilled bucket and
-        // completes the deferred backfill.
-        let replayed = rollups.flush_pending()?;
-        assert_eq!(replayed.flushed_to_store, 1);
-        assert_eq!(replayed.spilled_to_ring, 0);
-        assert_eq!(
-            rollups
-                .store()
-                .snapshot()?
-                .get_with(DIRTY_BACKFILL_KEY, DirtyBackfill::decode)?,
-            Some(DirtyBackfill::Complete)
-        );
-        let rows = rollups.query(minute, Some("cpu"), t0, t0, 10)?;
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].sum, 42);
-
-        // Case 2: momentary transient backpressure on the backfill point-read
-        // alone must let the normal direct flush path proceed.
-        rollups.record_sample(TelemetrySample::point("mem", t0, 99))?;
-        *rollups.test_backfill_read_fault.lock() = Some(Error::ResourceExhausted(
-            "read working memory exhausted".into(),
-        ));
-        let direct = rollups.flush_pending()?;
-        assert_eq!(direct.flushed_to_store, 1);
-        assert_eq!(direct.spilled_to_ring, 0);
-        assert!(rollups.pending.lock().is_empty());
-
-        // Case 3: permanent corruption on DIRTY_BACKFILL_KEY must still fail closed.
-        rollups
-            .store()
-            .commit_kv_ops(&[KvOp::Put(DIRTY_BACKFILL_KEY, b"corrupt")], Duration::ZERO)?;
-        let err = rollups.flush_pending().unwrap_err();
-        assert!(
-            matches!(err, Error::Corruption(_)),
-            "expected permanent corruption error, got {err:?}"
-        );
+        let key = encode_rollup_key(minute, 60_000, "m");
+        let sample = TelemetrySample::point("m", 60_000, 99);
+        let current = encode_bucket(&RollupBucket::from_sample(minute, &sample))?;
+        let old = version_one_frame_for_test(&current, &Magic::PoolTelemetryRollupBucket.as_4())?;
+        for bytes in [old, current[..current.len() - 1].to_vec()] {
+            let dir = tempfile::tempdir()?;
+            let img = dir.path().join("invalid.img");
+            {
+                let pool = Pool::create_image(&img, 64 << 20, volume::Limits::default())?;
+                pool.raw_store().transaction(|tx| tx.put(&key, &bytes))?;
+            }
+            let pool = Pool::open(std::slice::from_ref(&img), volume::Limits::default())?;
+            let store = pool.raw_store();
+            let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+            let rollups = TelemetryRollupStore::new(store.clone(), ring);
+            assert!(matches!(rollup_totals(&rollups), Err(Error::Corruption(_))));
+            assert!(matches!(
+                rollups.downsample_and_prune(40 * minute.ttl_ms()),
+                Err(Error::Corruption(_))
+            ));
+            rollups.record_sample(TelemetrySample::point("m", 65_000, 4))?;
+            assert!(matches!(rollups.flush_pending(), Err(Error::Corruption(_))));
+            assert_eq!(
+                store.snapshot()?.get_with(&key, |v| Ok(v.to_vec()))?,
+                Some(bytes)
+            );
+        }
         Ok(())
     }
 }

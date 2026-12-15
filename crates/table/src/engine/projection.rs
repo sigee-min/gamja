@@ -480,9 +480,8 @@ fn project_vec_deltas(
 
 pub fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
     let key = keys::meta_key(table_id, b"counters")?;
-    Ok(tx
-        .with_value(&key, TableCounters::decode)?
-        .unwrap_or_default())
+    tx.with_value(&key, TableCounters::decode)?
+        .ok_or_else(|| Error::corruption("missing table counters"))
 }
 
 pub fn save_counters_tx(

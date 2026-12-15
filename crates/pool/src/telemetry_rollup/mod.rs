@@ -4,7 +4,6 @@
 
 mod downsample;
 mod prune;
-mod retirement;
 mod storage;
 mod types;
 
@@ -49,8 +48,6 @@ pub struct TelemetryRollupStore {
     #[cfg(test)]
     pub(super) test_fault: std::sync::atomic::AtomicU8,
     #[cfg(test)]
-    pub(super) test_backfill_read_fault: Mutex<Option<Error>>,
-    #[cfg(test)]
     pub(super) test_before_prune: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(test)]
     pub(super) test_before_prune_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -68,8 +65,6 @@ impl TelemetryRollupStore {
             corrupt_ring_envelopes: AtomicU64::new(0),
             #[cfg(test)]
             test_fault: std::sync::atomic::AtomicU8::new(0),
-            #[cfg(test)]
-            test_backfill_read_fault: Mutex::new(None),
             #[cfg(test)]
             test_before_prune: Mutex::new(None),
             #[cfg(test)]
@@ -147,8 +142,7 @@ impl TelemetryRollupStore {
     }
 
     /// Non-blocking flush of pending 1m rollups into `Store` (`b"\x82ops/1m/..."`).
-    /// Retires obsolete v1 buckets in bounded batches before writing v2. While retirement is
-    /// pending, or the store is fenced, draining, or congested, falls back to `telemetry.ring`.
+    /// Spill to the ring when the store is fenced, draining or congested.
     pub fn flush_pending(&self) -> Result<FlushReport> {
         io::with_class(io::Class::Background, || self.flush_pending_inner())
     }

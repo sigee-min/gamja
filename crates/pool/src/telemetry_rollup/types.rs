@@ -2,7 +2,7 @@ use model::{
     Error, Result,
     binary::{
         BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
-        encode_sealed_frame, verify_blake3_frame,
+        encode_sealed_frame,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -340,25 +340,6 @@ pub(super) fn encode_bucket(bucket: &RollupBucket) -> Result<Vec<u8>> {
     )
 }
 
-/// Recognize a sealed obsolete v1 frame solely for retirement. Do not decode
-/// its payload or invent an observation timestamp. A damaged frame is not a
-/// valid obsolete record and must fail closed instead of being silently erased.
-pub(super) fn is_obsolete_bucket_frame(bytes: &[u8]) -> Result<bool> {
-    let version_offset = ROLLUP_BUCKET_MAGIC.len();
-    if !bytes.starts_with(ROLLUP_BUCKET_MAGIC)
-        || bytes.get(version_offset..version_offset + 2) != Some(&1_u16.to_le_bytes())
-    {
-        return Ok(false);
-    }
-    if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
-        return Err(Error::corruption(
-            "obsolete rollup bucket record exceeds bound",
-        ));
-    }
-    verify_blake3_frame(bytes, ROLLUP_BUCKET_MAGIC, 2)?;
-    Ok(true)
-}
-
 pub(super) fn decode_bucket(bytes: &[u8]) -> Result<RollupBucket> {
     if bytes.len() > MAX_ROLLUP_RECORD_BYTES {
         return Err(Error::Corruption(
@@ -409,7 +390,7 @@ pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now
 /// v1 encoder or decoder.
 #[cfg(test)]
 pub(super) fn version_one_frame_for_test(bytes: &[u8], magic: &[u8]) -> Result<Vec<u8>> {
-    let mut body = verify_blake3_frame(bytes, magic, 2)?.to_vec();
+    let mut body = model::binary::verify_blake3_frame(bytes, magic, 2)?.to_vec();
     body[..2].copy_from_slice(&1_u16.to_le_bytes());
     body.truncate(body.len() - size_of::<u64>());
     Ok(model::binary::seal_blake3_frame(magic, &body))
