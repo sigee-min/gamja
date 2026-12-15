@@ -99,6 +99,7 @@ pub type S3DrainGate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 #[derive(Clone)]
 pub enum MockS3Object {
+    DecryptDenied,
     Plaintext(Bytes),
     SseKms { ciphertext: Bytes, key_byte: u8 },
 }
@@ -417,7 +418,12 @@ impl Fixture {
         &self.authority
     }
 
-    pub async fn connect_stack(&mut self) -> transport::ServerHandle {
+    pub async fn connect_stack(
+        &mut self,
+    ) -> (
+        transport::ServerHandle,
+        Arc<gateway_kit::http::test_support::stack::Boundary>,
+    ) {
         let tables = PlatformTableClient::from_unified(self.table.clone());
         let owner =
             gateway_kit::http::test_support::stack::Boundary::new(self.authority.clone(), tables);
@@ -425,9 +431,9 @@ impl Fixture {
         let mut verifier =
             GatewaySigV4Authorizer::new(REGION, &["lambda"], 300, Some(self.authority.clone()));
         verifier.stack_pool = Some(pool);
-        let app =
-            FunctionGatewayApp::new(self.service.clone(), verifier, &Self::default_test_config())
-                .unwrap();
+        let mut config = Self::default_test_config();
+        config.internal_gateways.s3_endpoint = Some(format!("http://{}", self._s3.addr));
+        let app = FunctionGatewayApp::new(self.service.clone(), verifier, &config).unwrap();
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
         let (stop, stopping) = watch::channel(false);
@@ -443,7 +449,7 @@ impl Fixture {
         self.gateway = Server { addr, stop, task };
         self.origin = addr.to_string();
         self.app = app;
-        server
+        (server, owner)
     }
 
     pub fn table(&self) -> &Arc<MemTable> {
@@ -1012,6 +1018,10 @@ async fn mock_s3(
                     .get(&(bucket.to_owned(), decoded_key.clone()))
                     .cloned();
                 match entry {
+                    Some(MockS3Object::DecryptDenied) => full_response(
+                        StatusCode::FORBIDDEN,
+                        Bytes::from_static(b"KMSAccessDenied"),
+                    ),
                     Some(MockS3Object::Plaintext(bytes)) => full_response(StatusCode::OK, bytes),
                     Some(MockS3Object::SseKms {
                         ciphertext,

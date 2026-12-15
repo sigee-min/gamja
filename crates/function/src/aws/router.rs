@@ -166,8 +166,32 @@ impl ClassifiedLambdaRequest {
     pub(crate) fn into_stack_route(
         self,
         policy: &crate::ports::RuntimePolicyConfig,
+        context: &contracts::stack_rpc::mutation::MutationContext,
     ) -> FunctionResult<LambdaRoute> {
+        use contracts::stack_rpc::{function::CodeBinding, mutation::Action};
         self.limit.check(policy, [self.body_len as u64])?;
+        let valid = match &self.route {
+            LambdaRoute::CreateFunction { name, request, .. } => {
+                name == &context.name && !request.publish && context.action == Action::Create
+            }
+            LambdaRoute::UpdateFunctionCode { name, request, .. } => {
+                name == &context.name
+                    && !request.publish
+                    && request.revision_id.is_some()
+                    && request.revision_id.as_ref() == context.dependencies.get("RevisionId")
+                    && matches!(context.action, Action::Update(_))
+            }
+            _ => true,
+        };
+        if !valid
+            || self.namespace != context.target.account
+            || self.authorization.s3_code_arn.is_some()
+                != (context.function_code()? != CodeBinding::InlineOrAbsent)
+        {
+            return Err(FunctionError::invalid(
+                "invalid signed Function code binding",
+            ));
+        }
         Ok(self.route)
     }
 

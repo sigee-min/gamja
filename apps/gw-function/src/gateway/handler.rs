@@ -281,7 +281,7 @@ impl FunctionGatewayApp {
         };
         let stack = if let Some(raw) = signed {
             let route = classified.authorization();
-            if route.s3_code_arn.is_some() || route.target_function_arn.is_some() {
+            if route.target_function_arn.is_some() {
                 return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
             }
             let request = SigV4Request {
@@ -340,16 +340,6 @@ impl FunctionGatewayApp {
             Ok(permit) => permit,
             Err(rej) => return plane_rejection_response(rej, &req_id.to_string()),
         };
-        if let Some(allow) = stack {
-            return match self.stack_function(allow, classified).await {
-                Ok(body) => LambdaHttpResponse {
-                    status: http::StatusCode::OK,
-                    headers: Default::default(),
-                    body,
-                },
-                Err(err) => LambdaHttpResponse::error(&err, &req_id.to_string()),
-            };
-        }
         let s3_fetcher = classified.s3_fetcher(|| {
             // Keep charging the parsed S3 request while the download uses the same budget.
             let reserved = body_permit.num_permits();
@@ -358,6 +348,19 @@ impl FunctionGatewayApp {
             }
             self.s3_client.for_session(&session)
         });
+        if let Some(allow) = stack {
+            return match self
+                .stack_function(allow, classified, s3_fetcher.as_deref())
+                .await
+            {
+                Ok(body) => LambdaHttpResponse {
+                    status: http::StatusCode::OK,
+                    headers: Default::default(),
+                    body,
+                },
+                Err(err) => LambdaHttpResponse::error(&err, &req_id.to_string()),
+            };
+        }
         execute(&self.service, classified, s3_fetcher).await
     }
 
@@ -365,10 +368,25 @@ impl FunctionGatewayApp {
         &self,
         allow: auth::sigv4::stack::StackAllow,
         request: function::aws::router::ClassifiedLambdaRequest,
+        fetcher: Option<&dyn function::ports::S3CodeFetcher>,
     ) -> function::FunctionResult<Bytes> {
         use contracts::stack_rpc::{
             self,
+            function::CodeBinding,
             mutation::{Action, Effect, ServiceCall, ServiceReply},
+        };
+        let digest = match allow.context().function_code()? {
+            CodeBinding::Inspect => {
+                let digest = self
+                    .service
+                    .inspect_stack_code(request, allow.context(), fetcher)
+                    .await?;
+                return Ok(Bytes::from(stack_rpc::encode(
+                    &ServiceReply::FunctionCodeDigest(digest),
+                )?));
+            }
+            CodeBinding::Pinned(digest) => Some(digest.to_owned()),
+            CodeBinding::InlineOrAbsent => None,
         };
         let pool = self
             .verifier
@@ -389,7 +407,7 @@ impl FunctionGatewayApp {
             let c = call.evaluation.context.clone();
             let id = self
                 .service
-                .publish_stack(request, &c, |image| async move {
+                .publish_stack(request, &c, fetcher, |image| async move {
                     let evaluation = call.evaluation;
                     let result = pool
                         .publish_stack_resource(&ServiceCall {
@@ -406,6 +424,14 @@ impl FunctionGatewayApp {
                 })
                 .await?;
             reply = ServiceReply::Published(id);
+        }
+        // InspectReceipt matches the entire intent, including the pin. Never
+        // resolve the mutable key again to answer a committed retry.
+        if let (Some(code_sha256), ServiceReply::Published(incarnation)) = (digest, &reply) {
+            reply = ServiceReply::PublishedFunction {
+                incarnation: incarnation.clone(),
+                code_sha256,
+            };
         }
         Ok(Bytes::from(stack_rpc::encode(&reply)?))
     }

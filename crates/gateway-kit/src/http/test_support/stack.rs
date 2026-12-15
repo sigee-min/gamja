@@ -52,6 +52,7 @@ pub struct Boundary {
     auth: Arc<Authority>,
     tables: PlatformTableClient,
     next: parking_lot::Mutex<Change>,
+    functions: parking_lot::Mutex<std::collections::BTreeMap<String, ([u8; 32], String)>>,
     retired: parking_lot::Mutex<Option<(String, [u8; 32])>>,
     pub attempts: AtomicUsize,
     pub committed: AtomicUsize,
@@ -98,6 +99,7 @@ impl Boundary {
             auth,
             tables,
             next: Default::default(),
+            functions: Default::default(),
             retired: Default::default(),
             attempts: Default::default(),
             committed: Default::default(),
@@ -213,6 +215,15 @@ impl ServiceOwner for Boundary {
                 {
                     return Ok(ServiceReply::Missing);
                 }
+                Effect::InspectReceipt if matches!(c.kind, Kind::Function | Kind::FunctionCode) => {
+                    return match self.functions.lock().get(&c.operation_id) {
+                        Some((digest, id)) if digest == &c.intent_digest()? => {
+                            Ok(ServiceReply::Published(id.clone()))
+                        }
+                        Some(_) => Err(Error::conflict("operation changed")),
+                        None => Ok(ServiceReply::Missing),
+                    };
+                }
                 Effect::InspectReceipt => return Ok(ServiceReply::Missing),
                 Effect::Iam(image) => image.publication(
                     &c,
@@ -226,6 +237,11 @@ impl ServiceOwner for Boundary {
                 _ => return Err(Error::Unauthorized),
             };
             self.commit(&e.guards, c.lease.expires_at_ms, actions)?;
+            if matches!(c.kind, Kind::Function | Kind::FunctionCode) {
+                self.functions
+                    .lock()
+                    .insert(c.operation_id.clone(), (c.intent_digest()?, id.clone()));
+            }
             return Ok(ServiceReply::Published(id));
         }
         assert_eq!(e.region, "us-east-1");

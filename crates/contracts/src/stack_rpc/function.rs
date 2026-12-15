@@ -8,8 +8,41 @@ use crate::table::{
     AttributeValue::S, ConditionExpr, EnsurePlatformTableSpec, Item, KeyScalar, TableId, TableKey,
     TransactWriteAction as Write, platform_specs::*,
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+
+/// The signed body binds the exact bucket/key. This dependency pins the
+/// plaintext ZIP independently of object metadata and survives receipt replay.
+pub const CODE_SHA256: &str = "CodeSha256";
+pub const INSPECT: &str = "Inspect";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CodeBinding<'a> {
+    InlineOrAbsent,
+    Inspect,
+    Pinned(&'a str),
+}
+
+impl MutationContext {
+    pub fn function_code(&self) -> Result<CodeBinding<'_>> {
+        let Some(value) = self.dependencies.get(CODE_SHA256) else {
+            return Ok(CodeBinding::InlineOrAbsent);
+        };
+        match (self.kind, &self.action) {
+            (Kind::Function, Action::Create | Action::Recover)
+            | (Kind::FunctionCode, Action::Update(_)) => {}
+            _ => return Err(Error::Unauthorized),
+        }
+        if value == INSPECT && self.action != Action::Recover {
+            return Ok(CodeBinding::Inspect);
+        }
+        if !STANDARD.decode(value).is_ok_and(|bytes| bytes.len() == 32) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(CodeBinding::Pinned(value))
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub enum Child {
@@ -160,11 +193,25 @@ impl Projection {
         if let Some(row) = &self.next {
             let payload: serde_json::Value =
                 serde_json::from_str(&row.payload).map_err(|_| Error::Unauthorized)?;
+            let pinned = match c.function_code()? {
+                CodeBinding::Inspect => return Err(Error::Unauthorized),
+                CodeBinding::InlineOrAbsent => false,
+                CodeBinding::Pinned(digest) => {
+                    if payload["code"]["sha256_base64"] != digest
+                        || payload["code"]["blob_key"]
+                            != format!("code/{partition}/{}", row.revision)
+                    {
+                        return Err(Error::Unauthorized);
+                    }
+                    true
+                }
+            };
             if payload["namespace"] != *ns
                 || payload["name"] != *name
                 || payload["instance_id"] != self.instance
                 || payload["revision_id"] != row.revision
-                || c.dependencies.len() != 1 + usize::from(self.previous_etag.is_some())
+                || c.dependencies.len()
+                    != 1 + usize::from(self.previous_etag.is_some()) + usize::from(pinned)
             {
                 return Err(Error::Unauthorized);
             }
