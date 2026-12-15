@@ -107,7 +107,7 @@ pub(super) fn complete(
         }
         let mut entry = entry.map_event(|_| record.event.clone());
         // Sequence and creation revision identify a delivery independently
-        // of the engine instance. Generation zero also needs the hook id.
+        // of the engine instance.
         entry.entry_id = format!(
             "outbox-{}-{}-{}",
             target.seq, target.incarnation, target.hook_id

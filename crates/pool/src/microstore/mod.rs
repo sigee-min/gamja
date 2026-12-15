@@ -22,7 +22,7 @@ mod tests;
 pub use provision::{
     DiskSpec, PrimaryDiskMicroStoreSpec, PrimaryMicroStoreSpec, open_primary_shard_store,
 };
-pub use routing::{PROJECTION_ROUTE_MIGRATION_KEY, projection_route_key, sqs_queue_route_key};
+pub use routing::{projection_route_key, sqs_queue_route_key};
 
 use crate::{
     Pool,

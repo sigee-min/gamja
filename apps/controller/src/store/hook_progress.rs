@@ -5,9 +5,7 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookRegistration {
-    // The identity is (hook id, creation revision). Existing rows predate
-    // tracking and belong to generation zero of their own id.
-    #[serde(default)]
+    /// Creation revision, preserved across edits.
     pub incarnation: u64,
     #[serde(flatten)]
     pub hook: HookUpsertRequest,
@@ -113,23 +111,14 @@ impl ControllerStore {
     }
 }
 
-// The version travels with the command, never with local startup state. Thus
-// replaying a pre-upgrade log produces the same (id, 0) as loading its rows.
-// Keep this storage metadata out of client command digests.
 #[derive(Serialize, Deserialize)]
 pub(super) struct LoggedCommand<C> {
-    #[serde(default, skip_serializing_if = "is_unversioned")]
-    pub hook_identity_version: u8,
     // Only the leader can authorize a development URL at staging. Historical
     // entries without an explicit exception retain the strict policy.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub loopback_admitted: bool,
     #[serde(flatten)]
     pub command: C,
-}
-
-fn is_unversioned(v: &u8) -> bool {
-    *v == 0
 }
 
 impl<C> LoggedCommand<C> {
@@ -140,7 +129,6 @@ impl ControllerCommand {
     pub(super) fn logged(&self, allow_loopback: bool) -> LoggedCommand<&Self> {
         LoggedCommand {
             command: self,
-            hook_identity_version: u8::from(self.has_hook(&|_| true)),
             loopback_admitted: allow_loopback
                 && self.has_hook(&|hook| {
                     contracts::events::validate_hook_url(&hook.url).is_err()

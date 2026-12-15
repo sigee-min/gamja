@@ -11,7 +11,6 @@ use model::{
 };
 
 const CODEC_VERSION: u16 = 3;
-const PREVIOUS_CODEC_VERSION: u16 = 2;
 const LABEL: &str = "S3ObjectEvent";
 const MAX_BUCKET_BYTES: usize = 256;
 const MAX_KEY_BYTES: usize = 4096;
@@ -208,18 +207,10 @@ pub fn encode_s3_object_event(event: &S3ObjectEvent) -> Result<Vec<u8>> {
 
 /// Decode a BLAKE3-sealed `GJS3EV01` binary frame into an [`S3ObjectEvent`].
 pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
-    let version = if raw
-        .get(Magic::S3ObjectEvent.as_bytes().len()..)
-        .is_some_and(|rest| rest.starts_with(&PREVIOUS_CODEC_VERSION.to_be_bytes()))
-    {
-        PREVIOUS_CODEC_VERSION
-    } else {
-        CODEC_VERSION
-    };
     let mut r = open_sealed_frame(
         raw,
         Magic::S3ObjectEvent.as_bytes(),
-        version,
+        CODEC_VERSION,
         Endian::Big,
         LABEL,
     )?;
@@ -240,11 +231,7 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
     let event = tag_to_event_kind(r.read_u8()?)?;
     let principal = r.read_str_u16(MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
     let at_ms = r.read_u64(Endian::Big)?;
-    let owner = if version == CODEC_VERSION {
-        read_owner(&mut r)?
-    } else {
-        S3EventOwner::Unverified
-    };
+    let owner = read_owner(&mut r)?;
     r.finish()?;
     Ok(S3ObjectEvent {
         seq,
@@ -266,6 +253,27 @@ pub fn decode_s3_object_event(raw: &[u8]) -> Result<S3ObjectEvent> {
 mod tests {
     use super::*;
     use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
+
+    #[test]
+    fn rejects_sealed_v2_event_without_owner() -> Result<()> {
+        let frame =
+            seal_versioned_frame(Magic::S3ObjectEvent.as_bytes(), 2, Endian::Big, 64, |w| {
+                w.write_u64(1, Endian::Big);
+                w.write_u64(7, Endian::Big);
+                w.write_str_u16("photos", MAX_BUCKET_BYTES, "bucket", Endian::Big)?;
+                w.write_str_u16("cat", MAX_KEY_BYTES, "key", Endian::Big)?;
+                w.write_bytes(&[0, 0, 0]); // No version ID, ETag or content type.
+                w.write_u64(42, Endian::Big);
+                w.write_u8(1);
+                w.write_str_u16("alice", MAX_PRINCIPAL_BYTES, "principal", Endian::Big)?;
+                w.write_u64(100, Endian::Big);
+                Ok(())
+            })?;
+        assert!(
+            matches!(decode_s3_object_event(&frame), Err(Error::Corruption(msg)) if msg.contains("unsupported version 2"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn s3_object_event_satisfies_sealed_binary_codec_contract() {

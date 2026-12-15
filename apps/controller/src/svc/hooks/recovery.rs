@@ -519,9 +519,7 @@ async fn recreate_fences_stale_completions_and_preserves_edits() {
     let old = first[0].incarnation;
     assert_eq!(rev, old);
     let legacy = serde_json::to_vec(&first[0].hook).unwrap();
-    let restored: crate::store::HookRegistration = serde_json::from_slice(&legacy).unwrap();
-    assert_eq!(restored.incarnation, 0);
-    assert_eq!(restored.hook, first[0].hook);
+    assert!(serde_json::from_slice::<crate::store::HookRegistration>(&legacy).is_err());
     register(&store, id, "https://example.org/edit");
     let (edited, second) = store.hook_registrations();
     assert!(edited > rev);
@@ -561,18 +559,13 @@ async fn recreate_fences_stale_completions_and_preserves_edits() {
     assert!(p.commit(id, new, &mut None).await.unwrap());
 }
 
-// A follower replaying old bytes must agree with a peer that opened a pre-upgrade
-// row. A subsequent delete/create batch allocates a new identity on both peers.
 #[test]
-fn historic_log_and_snapshot_agree_across_replicas() {
+fn replayed_log_and_snapshot_agree_across_replicas() {
     let dir = tempfile::tempdir().unwrap();
     let leader = open(&dir);
     let id = "pawpaw";
     let cmd = registration(id, "https://example.org/pawpaw");
-    let mut batch = leader.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
-    let old = serde_json::to_vec(&cmd).unwrap();
-    batch.entries[0].payload_hash = model::ChunkId::from_bytes(&old);
-    batch.entries[0].payload = old.into();
+    let batch = leader.stage_leader_batch(AuthorityTerm(1), &cmd).unwrap();
     let left = tempfile::tempdir().unwrap();
     let right = tempfile::tempdir().unwrap();
     let a = open(&left);
@@ -582,7 +575,7 @@ fn historic_log_and_snapshot_agree_across_replicas() {
     for store in [&a, &b] {
         store.handle_replicate_batch(&batch).unwrap();
         store.apply_committed_up_to(batch.last_order()).unwrap();
-        assert_eq!(store.hook_registrations().1[0].incarnation, 0);
+        assert_eq!(store.hook_registrations().1[0].incarnation, 1);
     }
     drop(a);
     let a = open(&left);
