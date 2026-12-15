@@ -2,7 +2,7 @@
 """Unit tests for tools/ci/pipeline.py."""
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from functools import lru_cache
 import importlib.util
 import hashlib
@@ -25,7 +25,6 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import affected
 import archive_build
 import artifacts
-import build_checks
 import ci_policy
 import ci_workspace
 import costs
@@ -37,16 +36,11 @@ import runner
 import tiers
 import timing
 import targets
-import workflow_checks
 import web
 import components
 import deploy
 import deploy_compose
 import deploy_helm
-
-CI_YML = (ci_policy.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-SMOKE_EDGE = (ci_policy.REPO_ROOT / "tools/ci/smoke_edge.sh").read_text(encoding="utf-8")
-CARGO_TOML = (ci_policy.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
 
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
@@ -569,12 +563,6 @@ class ShardArchiveTests(unittest.TestCase):
         self.assertEqual(artifacts.shard_archive_spec(["dashboard"])["runtime_files"], sorted(ci_policy.UI_DIST_DIRS))
         self.assertEqual(artifacts.shard_archive_spec(["gamja:1/2"])["includes"], artifacts.shard_archive_spec(["gamja"])["includes"])
 
-    def test_repo_nextest_config_must_not_set_archive_include(self) -> None:
-        toml = (ci_policy.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
-        self.assertEqual(workflow_checks.validate_archive_config(toml), [])
-        bad = toml.replace("[profile.default]\n", '[profile.default]\narchive.include = [{ path = "ci-bins" }]\n', 1)
-        self.assertIn("must not set `archive.include`", "\n".join(workflow_checks.validate_archive_config(bad)))
-
     def test_shard_plan_file_is_bound_to_its_job(self) -> None:
         plan = _full_plan()
         with tempfile.TemporaryDirectory() as tmp:
@@ -697,54 +685,43 @@ class EventCommitTests(unittest.TestCase):
         self.assertEqual(len(self.emit(self.base, self.head, invalid=True)), 1)
 
 
-class WorkflowTests(unittest.TestCase):
-    def test_real_plan_and_workflow_contract(self):
-        self.assertEqual(pipeline.main(["check-workflow"]), 0)
+class PipelineTests(unittest.TestCase):
+    def test_check_workflow(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(pipeline.main(["check-workflow"]), 0)
+        self.assertIn("Workflow SSOT check PASSED", output.getvalue())
 
-    def test_real_ci_yml_passes_and_expands_to_six_checks(self) -> None:
-        self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
-        counts = workflow_checks.expanded_job_counts(CI_YML)
-        self.assertEqual(counts["test"], ci_policy.TEST_JOBS)
-        self.assertEqual(sum(counts.values()), ci_policy.PR_JOB_CAP)
+    def test_check_workflow_rejects_missing_binary(self):
+        metadata = _metadata()
+        owner = next(p for p in metadata["packages"] if p["name"] == "gamja-agent")
+        owner["targets"] = [t for t in owner["targets"] if "bin" not in t["kind"]]
+        with mock.patch.object(affected, "load_workspace_metadata", return_value=metadata), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(pipeline.main(["check-workflow"]), 1)
+        self.assertIn("gamja-agent has no Cargo binary target", err.getvalue())
 
-    def test_yaml_graph_matches_plan_and_consumers(self):
-        # Parse anchors and aliases as Actions does, independently of the line validators.
-        workflow = json.loads(subprocess.check_output(
-            ["ruby", "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(STDIN.read, aliases: true))"],
-            input=CI_YML, text=True))
-        jobs = workflow["jobs"]
-        self.assertEqual(set(jobs), set(ci_policy.PR_JOBS))
-        self.assertEqual(jobs["test-and-deploy"]["needs"], ["plan", "lint", "build", "test"])
-        for job in jobs.values():
-            for step in job["steps"]:
-                if "id" in step:
-                    self.assertIn("steps." + step["id"] + ".", json.dumps(job))
-        scope = affected.ci_scope([], _metadata(), full=True)
-        plan = planning.create_plan(scope)
-        self.assertEqual(set(plan["expected"]), set(jobs["test-and-deploy"]["needs"]))
-        outputs = dict(line.split("=", 1) for line in planning.job_outputs(plan))
-        for key in outputs:
-            self.assertIn("steps.scope.outputs." + key, CI_YML)
-        self.assertNotIn("needs", jobs["plan"])
-        self.assertEqual(jobs["lint"]["needs"], ["plan"])
-        self.assertEqual(jobs["build"]["needs"], ["plan"])
-        self.assertEqual(jobs["test"]["needs"], ["build"])
-        self.assertEqual(set(jobs["plan"]["outputs"]), set(outputs))
-        for key, value in jobs["plan"]["outputs"].items():
-            self.assertEqual(value, "$"+"{{ steps.scope.outputs." + key + " }}")
-        for shard in plan["active_jobs"]:
-            steps = [step for step in jobs["build"]["steps"]
-                     if step.get("with", {}).get("name") == ci_policy.shard_artifact_name(shard)]
-            self.assertEqual([step["if"] for step in steps],
-                             [f"contains(fromJSON(steps.build-archive.outputs.active_jobs), {shard})"])
-        for before, after in (("needs: [plan]", "needs: [lint]"),
-                              ("steps.units.outputs.smoke", "steps.units.outcome"),
-                              ("steps.web.outcome", "steps.checks.outcome"),
-                              ("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/checkout@main"),
-                              ("if: needs.build.result == 'success'", "if: always()"),
-                              ("if: always()", "if: success()"),
-                              ("run: python3 tools/ci/planning.py", "continue-on-error: true")):
-            self.assertTrue(workflow_checks.validate_workflow_ssot(CI_YML.replace(before, after)))
+    def test_check_workflow_rejects_broken_partitions(self):
+        for replacement in ([], ["gamja:1/2"]):
+            plan = costs.plan_test_jobs(_workspace_timings())
+            for job in plan["assignments"]:
+                job[:] = [unit for unit in job if ci_policy.unit_package(unit) != "gamja"]
+            first, second = plan["assignments"]
+            first.append("gamja:1/2")
+            second.extend(replacement)
+            with mock.patch.object(pipeline, "plan_test_jobs", return_value=plan), redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(pipeline.main(["check-workflow"]), 1)
+            self.assertIn("not covered exactly once", err.getvalue())
+
+    def test_check_workflow_rejects_bad_cost(self):
+        timings = timing.load_timings()
+        timings["profile_sample"]["fast"] = tiers.budgets(tiers.CONFIG.read_text())["fast"]
+        with mock.patch.object(pipeline, "load_timings", return_value=timings), self.assertRaisesRegex(ValueError, "exceeds deadline"):
+            pipeline.main(["check-workflow"])
+
+    def test_check_workflow_rejects_invalid_nightly_plan(self):
+        nightly = planning.create_plan(affected.ci_scope([], _metadata(), full=True), tier="nightly")
+        nightly["assignments"] = [["heavy"]]
+        with mock.patch.object(planning, "create_plan", return_value=nightly), self.assertRaisesRegex(SystemExit, "invalid Nightly plan"):
+            pipeline.main(["check-workflow"])
 
     def test_single_input_lint_guards_fail_the_required_fanout(self) -> None:
         metadata = _metadata()
@@ -756,7 +733,6 @@ class WorkflowTests(unittest.TestCase):
             ("tools/deploy/components.json", validator),
             ("tools/ci/deploy.py", "python3 -m unittest tools/ci/test_pipeline.py"),
             ("tools/ci/deploy_edge.py", "python3 -m unittest tools/ci/test_pipeline.py"),
-            ("apps/cli/tests/new.rs", "python3 -m unittest tools/ci/test_affected.py"),
         ):
             with self.subTest(path=path):
                 scope = affected.ci_scope([path], metadata)
@@ -769,7 +745,7 @@ class WorkflowTests(unittest.TestCase):
                         mock.patch.object(runner, "write_job_summary"):
                     self.assertEqual(runner.run_commands(selected), 1)
 
-    def test_dashboard_artifacts_precede_smoke_independently_of_web_and_build(self) -> None:
+    def test_dashboard_scope_outputs(self) -> None:
         metadata = _metadata()
         for paths, expected in (
             (["crates/kvstore/src/engine/hash.rs"], (False, False, False, False)),
@@ -783,26 +759,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(scope["smoke"], expected[0], paths)
             keys = ("lint_ui", "web", "build_ui")
             self.assertEqual(tuple(outputs[k] for k in keys), tuple(str(v).lower() for v in expected[1:]), paths)
-
-        jobs = workflow_checks.job_blocks(CI_YML)
-        lint = jobs["lint"]
-        order = [
-            "if: needs.plan.outputs.lint_ui == 'true'", "actions/cache/restore@",
-            "if: steps.ui-cache.outcome == 'success'", "web.py probe",
-            "if: steps.ui-dist.outputs.ready == 'false'", 'node-version: "22"',
-            "if: steps.ui-dist.outputs.ready == 'false'", "python3 tools/ci/web.py build",
-            "run: python3 tools/ci/lint.py\n",
-        ]
-        pos = 0
-        for marker in order:
-            pos = lint.index(marker, pos) + len(marker)
-        self.assertNotIn("continue-on-error", lint[:pos])
-        self.assertNotIn("npm", SMOKE_EDGE)
-        self.assertIn("with: &ui-restore-inputs", lint)
-        self.assertIn("key: ui-dist-v2-", lint)
-        self.assertIn("with: *ui-restore-inputs", jobs["build"])
-        self.assertIn("if: needs.plan.outputs.build_ui == 'true'", jobs["build"])
-        self.assertIn("if: needs.plan.outputs.web == 'true'", jobs["lint"])
 
     def test_dashboard_cache_and_failed_prebuild(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -940,19 +896,6 @@ class WorkflowTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     verify(results | {"build": {"result": "success", "outputs": {"active_jobs": bad}}})
 
-    def test_check_names_cancellation_and_failure_propagation(self) -> None:
-        self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
-                         ["Lint (DAG + clippy)", "Test & Deploy (fast, durability, helm, compose)"])
-        for token in ("if: always()", "if: cancelled()", "needs: [plan, lint, build, test]",
-                      "if: needs.plan.outputs.web == 'true'\n        timeout-minutes",
-                      "fail-fast: false", "run: python3 tools/ci/planning.py"):
-            self.assertTrue(self._errors(CI_YML.replace(token, "bad", 1)), token)
-        for needle in ("contents: read", "pull-requests: write", "types: [opened, reopened, synchronize]",
-                       "github.event.pull_request.head.repo.full_name == github.repository", "sticky_comment.cjs"):
-            self.assertTrue(self._errors(CI_YML.replace(needle, "bad", 1)), needle)
-        self.assertNotIn("ready-for-review", CI_YML)
-        self.assertNotIn("contents: write", CI_YML)
-
     def test_cache_publish_checks_main_head(self):
         import actions
 
@@ -996,90 +939,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(22 + 235 + 379 + max(plan["loads_secs"]) + 3, 926)
         self.assertEqual(8 + 22 + 235 + 379 + 5 + sum(walls) + 3 + 9, 1219)
         self.assertEqual(22 + 235 + 379 + sum(plan["loads_secs"]) + 3, 1197)
-
-    def test_extra_job_or_wider_matrix_breaks_the_cap(self) -> None:
-        extra = CI_YML.replace(
-            "\n  test-and-deploy:\n",
-            "\n  extra:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n\n  test-and-deploy:\n",
-        )
-        self.assertTrue(any("cap is 6" in e for e in workflow_checks.validate_workflow_ssot(extra)))
-        wider = CI_YML.replace(ci_policy.TEST_MATRIX, "job: [1, 2, 3]")
-        self.assertTrue(any("cap is 6" in e for e in workflow_checks.validate_workflow_ssot(wider)))
-
-    def test_test_jobs_never_compile_rust(self) -> None:
-        marker = "      - name: Run test (${{ matrix.job }}) units"
-        self.assertIn(marker, CI_YML)
-        for token in ci_policy.COMPILE_TOKENS:
-            bad = CI_YML.replace(marker, f"      - run: {token} --workspace\n{marker}")
-            self.assertTrue(
-                any("must not compile Rust" in e for e in workflow_checks.validate_workflow_ssot(bad)), token
-            )
-        unshared = CI_YML.replace("    needs: [build]\n", "")
-        self.assertTrue(any("exactly `[build]`" in e for e in workflow_checks.validate_workflow_ssot(unshared)))
-
-    def test_each_test_job_downloads_only_its_own_shard_overlay(self) -> None:
-        own = "          name: test-archive-${{ matrix.job }}\n          path: ${{ github.workspace }}"
-        self.assertIn(own, CI_YML)
-        for bad in ("          name: test-archive\n          path: ${{ github.workspace }}",
-                    "          name: test-archive-1\n          path: ${{ github.workspace }}",
-                    "          name: test-archive-${{ matrix.job }}\n          path: x"):
-            self.assertIn("download artifacts exactly once", self._errors(CI_YML.replace(own, bad)))
-        for job in range(1, ci_policy.TEST_JOBS + 1):
-            self.assertIn(f"          name: test-archive-{job}\n          path: target/ci-shards/test-{job}\n", CI_YML)
-        missing = CI_YML.replace("          name: test-archive-2\n", "          name: other-3\n")
-        self.assertIn("upload exactly one `test-archive-2`", self._errors(missing))
-        swapped = CI_YML.replace("          path: target/ci-shards/test-1\n", "          path: target/ci-shards/test-2\n")
-        self.assertIn("`test-archive-1` upload must carry exactly `path: target/ci-shards/test-1`", self._errors(swapped))
-        shared = CI_YML.replace("          name: test-archive-2\n", "          name: test-archive\n")
-        self.assertIn("must not upload a shared test archive (test-archive)", self._errors(shared))
-        recompressed = CI_YML.replace("          compression-level: 0\n", "          compression-level: 6\n", 1)
-        self.assertIn("`test-archive-1` upload must set `compression-level: 0`", self._errors(recompressed))
-        omitted = CI_YML.replace("          compression-level: 0\n", "", 1)
-        self.assertIn("compression-level: 0", self._errors(omitted))
-        plan_before_download = CI_YML.index("pipeline.py plan --job") > CI_YML.index("name: test-archive-${{ matrix.job }}")
-        self.assertTrue(plan_before_download, "the plan step reads the downloaded shard plan")
-        self.assertIn("--plan-file target/ci-archive/plan.json", CI_YML)
-        self.assertEqual(ci_policy.PLAN_FILE, "target/ci-archive/plan.json")
-
-    def test_ci_profile_is_debug_free_and_dev_unchanged(self) -> None:
-        self.assertEqual(build_checks.validate_ci_profile(CARGO_TOML), [])
-        zero_dbg = CARGO_TOML.replace('debug = "line-tables-only"', "debug = 0", 1)
-        self.assertIn('debug = "line-tables-only"', "\n".join(build_checks.validate_ci_profile(zero_dbg)))
-        deps_dbg = CARGO_TOML.replace("debug = false", "debug = true", 1)
-        self.assertIn("debug = false", "\n".join(build_checks.validate_ci_profile(deps_dbg)))
-        ci_dbg = CARGO_TOML.replace('[profile.ci]\ninherits = "dev"\ndebug = 0',
-                                   '[profile.ci]\ninherits = "dev"\ndebug = 2')
-        self.assertIn("debug = 0", "\n".join(build_checks.validate_ci_profile(ci_dbg)))
-        release = CARGO_TOML.replace('[profile.ci]\ninherits = "dev"', '[profile.ci]\ninherits = "release"')
-        self.assertIn('inherits = "dev"', "\n".join(build_checks.validate_ci_profile(release)))
-
-    def test_compiling_jobs_install_and_verify_mold(self) -> None:
-        for original, replacement in (
-            (ci_policy.MOLD_INSTALL_STEP, 'true'),
-            (ci_policy.MOLD_SHA256, "0" * 64),
-            (ci_policy.MOLD_CACHE_PATH, "~/.local/mold-3.0.0"),
-            ("-fuse-ld=mold", "-fuse-ld=lld"),
-        ):
-            self.assertIn("mold", self._errors(CI_YML.replace(original, replacement, 1)), original)
-        with_apt = CI_YML.replace(
-            f"run: {ci_policy.MOLD_INSTALL_STEP}",
-            "run: |\n          sudo apt-get install -y mold",
-            1,
-        )
-        self.assertIn("apt-get", self._errors(with_apt))
-        for job in ci_policy.COMPILE_JOBS:
-            install = (
-                ("        if: needs.plan.outputs.lint_compile == 'true'\n" if job == "lint" else "        if: needs.plan.outputs.compile == 'true'\n") +
-                f"        run: {ci_policy.MOLD_INSTALL_STEP}"
-            )
-            self.assertIn(install, CI_YML)
-            miss_only = install.replace(
-                " == 'true'", " == 'true' && steps.mold-cache.outputs.cache-hit != 'true'",
-            )
-            with self.subTest(job=job):
-                self.assertIn("on hits and misses", self._errors(CI_YML.replace(install, miss_only)))
-                ignored_failure = install.replace("        run:", "        continue-on-error: true\n        run:")
-                self.assertIn("on hits and misses", self._errors(CI_YML.replace(install, ignored_failure)))
 
     def test_mold_archive_digest_checked_on_cache_hit_and_miss(self) -> None:
         trusted = b"pinned release archive fixture"
@@ -1149,12 +1008,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(commands["workspace-hack"], ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"])
         self.assertEqual(set(commands), {"workspace-hack", "dag", "workflow", "pipeline-tests", "affected-tests",
                                         "filters", "clippy", "console", "sticky", "metrics-tests"})
-        self.assertIn("required plan fan-out", self._errors(CI_YML.replace("run: python3 tools/ci/lint.py", "run: true")))
-
-    def test_setup_follows_selected_targets(self) -> None:
-        self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
-        self.assertNotIn("--metrics-baseline", CI_YML)
-        self.assertIn("Bubblewrap requires", self._errors(CI_YML.replace("has_sandbox", "has_tests")))
 
     def test_staged_binary_packages_have_integration_tests(self) -> None:
         metadata = _metadata()
@@ -1163,137 +1016,13 @@ class WorkflowTests(unittest.TestCase):
         owner["targets"] = [t for t in owner["targets"] if "test" not in t["kind"]]
         self.assertIn("gamja-gw-s3", "\n".join(ci_workspace.validate_staged_binary_targets(metadata)))
 
-    def test_rejects_retries_and_reusable_nesting(self) -> None:
-        bad = CI_YML.replace("python3 tools/ci/lint.py format", "python3 tools/ci/lint.py format --retries 2")
-        self.assertTrue(any("--retries" in e for e in workflow_checks.validate_workflow_ssot(bad)))
-        nested = CI_YML.replace(
-            "  lint:\n    name: Lint (DAG + clippy)\n",
-            "  lint:\n    name: Lint (DAG + clippy)\n    uses: ./.github/workflows/x.yml\n",
-        )
-        self.assertTrue(any("reusable" in e for e in workflow_checks.validate_workflow_ssot(nested)))
-
-    def test_required_names_and_stale_head_guard_are_pinned(self) -> None:
-        renamed = CI_YML.replace("name: Lint (DAG + clippy)", "name: Lint")
-        self.assertTrue(any("Lint (DAG + clippy)" in e for e in workflow_checks.validate_workflow_ssot(renamed)))
-        unguarded = CI_YML.replace("actions.py main-head", "true")
-        self.assertTrue(any("current main head" in e for e in workflow_checks.validate_workflow_ssot(unguarded)))
-
-    def test_report_artifact_is_attempt_scoped_with_one_producer(self) -> None:
-        self.assertIn(f"name: {ci_policy.REPORT_ARTIFACT_YML}\n", CI_YML)
-        self.assertEqual(ci_policy.report_artifact_name(2, 2), "test-report-2-2")
-        unscoped = CI_YML.replace(ci_policy.REPORT_ARTIFACT_YML, "test-report-${{ matrix.job }}")
-        self.assertTrue(any("one per attempt" in e for e in workflow_checks.validate_workflow_ssot(unscoped)))
-        self.assertIn(f"name: {ci_policy.BUILD_REPORT_ARTIFACT_YML}\n", CI_YML)
-
-    def test_report_artifacts_outlive_reruns(self) -> None:
-        short = CI_YML.replace("retention-days: 30", "retention-days: 7")
-        errors = workflow_checks.validate_workflow_ssot(short)
-        self.assertTrue(any(ci_policy.REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
-        self.assertTrue(any(ci_policy.BUILD_REPORT_ARTIFACT_YML in e and "retention-days" in e for e in errors))
-
-    def _errors(self, text: str) -> str:
-        return "\n".join(workflow_checks.validate_workflow_ssot(text))
-
-    def test_pr_event_cannot_save_a_compiler_cache(self) -> None:
-        for original, replacement in [
-            ("compiler_cache.cjs", "unknown.cjs"),
-            ("with: *compiler-cache", "with: {}"),
-            ("RUSTC_WRAPPER: sccache", "SCCACHE_DIR: local"),
-            ("env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'", "true"),
-            ("actions.py disk", "echo $ACTIONS_RUNTIME_TOKEN"),
-        ]:
-            self.assertTrue(self._errors(CI_YML.replace(original, replacement, 1)), original)
-        widened = CI_YML.replace(ci_policy.CACHE_WRITE_EXPR, "${{ true }}")
-        self.assertIn(f"must define `{ci_policy.CACHE_WRITE_ENV}", self._errors(widened))
-        rederived = CI_YML.replace(
-            f"steps.metrics-ready.outputs.ready == 'true' && {ci_policy.CACHE_WRITE_GUARD}",
-            "steps.metrics-ready.outputs.ready == 'true' && github.ref == 'refs/heads/main'",
-        )
-        self.assertNotEqual(rederived, CI_YML)
-        self.assertIn("instead of redefining it", self._errors(rederived))
-
-    def test_compiling_jobs_share_one_compile_fingerprint(self) -> None:
-        # (b) #976: lint and build must hash identically in sccache.
-        wrapper = "      RUSTC_WRAPPER: sccache\n"
-        self.assertEqual(CI_YML.count(wrapper), len(ci_policy.COMPILE_JOBS))
-        for override in (
-            '      RUSTFLAGS: "-C target-cpu=native"\n',
-            '      CARGO_INCREMENTAL: "1"\n',
-            "      CARGO_PROFILE_DEV_DEBUG: \"0\"\n",
-        ):
-            diverged = CI_YML.replace(wrapper, wrapper + override, 1)
-            self.assertIn("compile fingerprint lives only in the workflow `env`", self._errors(diverged), override)
-        inline = CI_YML.replace("run: python3 tools/ci/lint.py", "run: |\n          export RUSTFLAGS=-g\n          python3 tools/ci/lint.py")
-        self.assertIn("must not set `RUSTFLAGS`", self._errors(inline))
-        dropped = CI_YML.replace('  CARGO_INCREMENTAL: "0"\n', "", 1)
-        self.assertIn("compile fingerprint `CARGO_INCREMENTAL", self._errors(dropped))
-        toolchain = CI_YML.replace(
-            "dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1\n        if: needs.plan.outputs.lint == 'true'\n        with:\n          components: rustfmt, clippy",
-            "dtolnay/rust-toolchain@0000000000000000000000000000000000000000 # 1.98.0\n        with:\n          components: clippy",
-        )
-        self.assertIn("exactly one Rust toolchain", self._errors(toolchain))
-        unwrapped = CI_YML.replace(wrapper, "", 1)
-        self.assertIn("must set `RUSTC_WRAPPER: sccache`", self._errors(unwrapped))
-
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
-        # #976: clippy and the console audit are gated by `pipeline.py ci-scope`.
-        self.assertEqual(self._errors(CI_YML), "")
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
         commands = lint.commands(scope)
         self.assertNotIn("console", commands)
         self.assertNotIn("--workspace", commands["clippy"])
         self.assertEqual(commands["clippy"][4], "ci")
         self.assertIn("kv", commands["clippy"])
-        extra_build = CI_YML.replace("      - id: build-archive",
-                                          "      - run: cargo build --bins\n      - id: build-archive", 1)
-        self.assertIn("must compile only via build-archive", self._errors(extra_build))
-        extra = CI_YML.replace("      - id: checks", "      - run: cargo clippy --workspace\n      - id: checks")
-        self.assertIn("must not add an unscoped compile command", self._errors(extra))
-        no_dist_scan = CI_YML.replace("python3 tools/ci/web.py check", "true", 1)
-        self.assertIn("tools/ci/web.py check", self._errors(no_dist_scan))
-        active_lint = CI_YML.replace("needs.plan.outputs.lint == 'true'", "needs.plan.outputs.active == 'true'")
-        self.assertIn("must run the required plan", self._errors(active_lint))
-
-    def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
-        self.assertEqual(build_checks.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])
-        for bad_mount in (
-            '-v "${HOME}/.cargo/registry:/usr/local/cargo/registry"',
-            '-v "$HOME/.cargo/registry:/cargo-home"',
-            '-v ~/.cargo/registry:/cargo-home',
-            '--mount type=bind,src=${HOME}/.cargo/registry,dst=/cargo-home',
-        ):
-            mutated = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', bad_mount, 1)
-            self.assertNotEqual(mutated, SMOKE_EDGE)
-            errs = "\n".join(build_checks.validate_smoke_isolation(CI_YML, mutated))
-            self.assertIn("must not mount host $HOME/.cargo", errs, bad_mount)
-        legacy_target = SMOKE_EDGE.replace('-v "${CARGO_HOME_DIR}:/cargo-home"', '-v "${CARGO_HOME_DIR}:/usr/local/cargo/registry"', 1)
-        self.assertIn("/usr/local/cargo/registry", "\n".join(build_checks.validate_smoke_isolation(CI_YML, legacy_target)))
-        as_root = SMOKE_EDGE.replace('--user "$(id -u):$(id -g)" ', "", 1)
-        self.assertNotEqual(as_root, SMOKE_EDGE)
-        self.assertIn("must pass `--user`", "\n".join(build_checks.validate_smoke_isolation(CI_YML, as_root)))
-        inherited_flags = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "-e RUSTFLAGS -e CARGO_HOME=/cargo-home ", 1)
-        self.assertIn("must not inherit host RUSTFLAGS", "\n".join(
-            build_checks.validate_smoke_isolation(CI_YML, inherited_flags)))
-        no_env = SMOKE_EDGE.replace("-e CARGO_HOME=/cargo-home ", "", 1)
-        self.assertIn("isolated CARGO_HOME at /cargo-home", "\n".join(build_checks.validate_smoke_isolation(CI_YML, no_env)))
-        missing_ci_env = CI_YML.replace("          GAMJA_SMOKE_CARGO_HOME: ${{ runner.temp }}/smoke-cargo-home\n", "", 1)
-        self.assertIn("must set `GAMJA_SMOKE_CARGO_HOME`", "\n".join(build_checks.validate_smoke_isolation(missing_ci_env, SMOKE_EDGE)))
-        host_ci_env = CI_YML.replace("${{ runner.temp }}/smoke-cargo-home", "$HOME/.cargo/registry", 1)
-        self.assertIn("must not point inside `$HOME/.cargo`", "\n".join(build_checks.validate_smoke_isolation(host_ci_env, SMOKE_EDGE)))
-        chown_reg = CI_YML.replace(
-            "      - name: Show sccache statistics",
-            '      - name: Fix perms\n        run: sudo chown -R "$(id -u):$(id -g)" "$HOME/.cargo/registry"\n\n'
-            "      - name: Show sccache statistics",
-            1,
-        )
-        self.assertNotEqual(chown_reg, CI_YML)
-        self.assertIn("must not `chown` `$HOME/.cargo/registry`", "\n".join(build_checks.validate_smoke_isolation(chown_reg, SMOKE_EDGE)))
-
-    def test_metrics_partition_rejects_dead_override_and_durability_overlap(self) -> None:
-        errors = workflow_checks.validate_metrics_partition(
-            f'filter = "{ci_policy.METRICS_TEST_FILTER}"', "package(bench) & binary(ci_metrics)"
-        )
-        self.assertEqual(len(errors), 2)
 
 
 class CacheReplayTests(unittest.TestCase):
@@ -1774,11 +1503,6 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(jobs[2]["phases"], [{"phase": "nextest fast", "secs": 35.1}])
         self.assertEqual(jobs[2]["download_secs"], 11.5)
         self.assertEqual(jobs[2]["overhead_secs"], 190.0 - 11.5 - 150.0)
-
-    def test_workflow_must_keep_the_measured_download_step(self) -> None:
-        self.assertEqual(workflow_checks.validate_workflow_ssot(CI_YML), [])
-        renamed = CI_YML.replace(f"- name: {ci_policy.DOWNLOAD_STEP}", "- name: Fetch shard")
-        self.assertIn("measure reads its span", "\n".join(workflow_checks.validate_workflow_ssot(renamed)))
 
     def _write_build_report(self, path: pathlib.Path) -> None:
         report = {

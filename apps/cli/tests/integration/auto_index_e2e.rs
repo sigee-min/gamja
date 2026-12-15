@@ -5,8 +5,8 @@
 //!    dimension-changing generation swap on `main`.
 
 use super::msa_e2e::{
-    EdgePeerClient, ProcessGuard, provision_e2e_sa, reserve_loopback_addrs, run_bin_ok, spawn_svc,
-    wait_until,
+    EdgePeerClient, ProcessGuard, SiblingBin, provision_e2e_sa, reserve_loopback_addrs, run_bin_ok,
+    spawn_svc, wait_until,
 };
 use contracts::{
     ObjectService,
@@ -284,7 +284,7 @@ fn spawn_direct_agent(
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
-        "gamja-agent",
+        SiblingBin::Agent,
         "direct-agent",
         &["serve"],
         &format!(
@@ -306,7 +306,7 @@ fn spawn_direct_gw_table(
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
-        "gamja-gw-table",
+        SiblingBin::GwTable,
         "gw-table",
         &["serve"],
         &format!(
@@ -421,7 +421,7 @@ fn auto_index_kill_and_resume_multi_process() {
 
     let img = dir.path().join("kill-resume.img");
     run_bin_ok(
-        "gamja",
+        SiblingBin::Cli,
         &[
             "storage",
             "create-image",
@@ -565,7 +565,7 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
 
             let img = dir.path().join("pre-swap-fork.img");
             run_bin_ok(
-                "gamja",
+                SiblingBin::Cli,
                 &[
                     "storage",
                     "create-image",

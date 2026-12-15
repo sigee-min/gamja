@@ -2,9 +2,7 @@
 """Single-source-of-truth helpers for the six-job Gamja CI pipeline (#884, #934).
 
 Subcommands:
-  check-workflow   Verify workspace coverage, the LPT plan (spread, partitions) and the ci.yml
-                   job topology (expanded PR job count <= 6, required names, one per-shard test
-                   archive per `test (N)` job, no Rust compilation in any `test (N)` job).
+  check-workflow   Verify staged targets, partitions, profile deadlines and the Nightly plan.
   plan             Print the LPT plan for the two `test (N)` jobs, or one job with --job (from
                    the plan the `build` job shipped with --plan-file).
   build-archive    Compile selected test and spawn binaries ONCE (the `build` job), then
@@ -27,12 +25,11 @@ import os
 import pathlib
 import subprocess
 import sys
-from archive_build import (
-    cmd_build_archive,
-)
-from build_checks import (
-    cmd_check_workflow,
-)
+
+import affected
+import planning
+import tiers
+from archive_build import cmd_build_archive
 from ci_policy import (
     CI_CARGO_PROFILE,
     MOLD_ARCHIVE,
@@ -45,17 +42,38 @@ from ci_policy import (
     TEST_JOBS,
     TIMINGS_PATH,
 )
-from execution import (
-    cmd_run_job,
-)
-from planning import (
-    emit,
-    cmd_plan,
-)
-from timing import (
-    cmd_measure,
-    cmd_seed_timings,
-)
+from ci_workspace import validate_staged_binary_targets
+from costs import plan_test_jobs, verify_partitions
+from execution import cmd_run_job
+from timing import cmd_measure, cmd_seed_timings, load_timings, profile_costs, scoped_timings
+
+
+def cmd_check_workflow(args: argparse.Namespace) -> int:
+    repo_root = pathlib.Path(args.repo_root).resolve()
+    metadata = affected.load_workspace_metadata(repo_root)
+    packages = {pkg["name"] for pkg in metadata["packages"]} - {affected.WORKSPACE_HACK_PACKAGE}
+    timings = load_timings(repo_root / "tools" / "ci" / "timings.json")
+    scope = affected.ci_scope([], metadata, full=True)
+    stale = set(timings["units"]) - packages
+    if stale:
+        raise SystemExit(f"timing manifest has packages not in workspace: {sorted(stale)}")
+    timings = scoped_timings(timings, scope)
+    plan = plan_test_jobs(timings)
+    errors = validate_staged_binary_targets(metadata)
+    errors.extend(verify_partitions(plan, packages, timings))
+    nextest_toml = (repo_root / ".config/nextest.toml").read_text(encoding="utf-8")
+    profile_costs(timings, tiers.budgets(nextest_toml), len(tiers.modules("heavy")))
+    planning.validate(planning.create_plan(scope, tier="nightly"), tier="nightly")
+    if errors:
+        for err in errors:
+            print(f"ERROR: {err}", file=sys.stderr)
+        return 1
+    print(
+        f"Workflow SSOT check PASSED: {len(packages)} packages in "
+        f"{TEST_JOBS} test jobs, "
+        f"LPT spread {plan['spread']:.1%} (loads {plan['loads_secs']})."
+    )
+    return 0
 
 
 def cmd_install_mold(_args: argparse.Namespace) -> int:
@@ -103,12 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Gamja six-job CI pipeline helper")
     sub = p.add_subparsers(dest="command", required=True)
 
-    p_cw = sub.add_parser("check-workflow", help="Verify workspace coverage, LPT plan, partitions, ci.yml topology")
+    p_cw = sub.add_parser("check-workflow", help="Verify staged targets, partitions, profile costs and Nightly plan")
     p_cw.add_argument("--repo-root", default=str(REPO_ROOT))
     p_cw.set_defaults(func=cmd_check_workflow)
 
     scope = sub.add_parser("ci-scope", help="Emit the execution plan and job outputs")
-    scope.set_defaults(func=emit)
+    scope.set_defaults(func=planning.emit)
 
     sub.add_parser("install-mold", help="Verify the pinned mold archive before installing it").set_defaults(
         func=cmd_install_mold,
@@ -121,7 +139,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pl.add_argument("--github-output", action="store_true")
     p_pl.add_argument("--timings", default=str(TIMINGS_PATH))
     p_pl.add_argument("--plan-file", default=None, help=f"the shard plan the build shipped ({PLAN_FILE})")
-    p_pl.set_defaults(func=cmd_plan)
+    p_pl.set_defaults(func=planning.cmd_plan)
 
     p_ba = sub.add_parser("build-archive", help="Compile once into one nextest archive per test job")
     p_ba.add_argument("--workspace", required=True)

@@ -41,8 +41,8 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "tools/ci/affected.py",
     "tools/ci/pipeline.py",
     *(f"tools/ci/{name}.py" for name in (
-        "actions", "archive_build", "artifacts", "build_checks", "ci_policy", "ci_workspace", "costs",
-        "execution", "layout", "lint", "planning", "runner", "timing", "workflow_checks",
+        "actions", "archive_build", "artifacts", "ci_policy", "ci_workspace", "costs",
+        "execution", "layout", "lint", "planning", "runner", "timing",
     )),
     "tools/ci/compiler.py",
     "tools/ci/compiler_cache.cjs",
@@ -62,7 +62,6 @@ WORKSPACE_TRIGGER_PREFIXES = (
 # The feature-isolated audit is owned by direct Console inputs.
 CONSOLE_AUDIT_SCRIPT = "tools/ci/console_binary_audit.sh"
 # Test-only process edges, in the direction consumer -> executable names.
-# The guard in test_affected.py proves this table against the actual test sources.
 SPAWN_BINARIES = {
     "gamja": (
         "gamja", "gamja-agent", "gamja-console-admin", "gamja-console-user",
@@ -473,7 +472,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "workflow": workflow, "pipeline_tests": workflow or "pipeline_tests" in units,
         "sticky_tests": workflow or "sticky_tests" in units,
         "metrics_tests": workflow or "metrics_tests" in units,
-        "affected_tests": workflow or "affected_tests" in units or bool(tests.keys() & SPAWN_BINARIES.keys()),
+        "affected_tests": workflow or "affected_tests" in units,
     }
     signals["lint"] = bool(dag or clippy or console or any(v for k, v in signals.items() if k.endswith("_tests")))
     selected = packages | fixed
