@@ -1028,6 +1028,45 @@ class PipelineTests(unittest.TestCase):
 class CacheReplayTests(unittest.TestCase):
     """Exercise the pinned compiler against the GHA v2 protocol over loopback."""
 
+    def test_registry_script_reuse_and_invalidation(self):
+        import compiler
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            registry = root / "registry/src/fixture"
+            project = root / "project"
+            project.mkdir()
+            registry.mkdir(parents=True)
+            (registry / "build.rs").write_text('fn main() { println!("cargo:rustc-env=VALUE=ok"); }')
+            (project / "Cargo.toml").write_text(
+                f'[package]\nname="probe"\nversion="0.1.0"\nbuild="{registry}/build.rs"\n'
+                '[lib]\npath="lib.rs"\n[features]\nchanged=[]\n')
+            (project / "lib.rs").write_text('pub const VALUE: &str = env!("VALUE");')
+            target = root / "target/debug"
+
+            def build(*args):
+                result = subprocess.run(
+                    ["cargo", "build", "--offline", "--message-format=json", *args], cwd=project,
+                    env={**os.environ, "CARGO_TARGET_DIR": str(root / "target"), "RUSTC_WRAPPER": ""},
+                    check=True, capture_output=True, text=True)
+                messages = [json.loads(line) for line in result.stdout.splitlines()]
+                self.assertIn([["VALUE", "ok"]], [m.get("env") for m in messages])
+                return [m["fresh"] for m in messages if m["reason"] == "compiler-artifact"
+                        and m["target"]["kind"] == ["custom-build"]]
+
+            self.assertEqual(build(), [False])
+            with mock.patch.dict(os.environ, {"CARGO_HOME": str(root / "other")}):
+                compiler.stage_scripts(root, target)
+            snapshot = root / "registry-scripts"
+            self.assertFalse(snapshot.exists())
+            with mock.patch.dict(os.environ, {"CARGO_HOME": str(root)}):
+                compiler.stage_scripts(root, target)
+            self.assertFalse(list(snapshot.rglob("output")))
+            for flags, fresh in (([], True), (["--features", "changed"], False)):
+                shutil.rmtree(target)
+                shutil.copytree(snapshot, target)
+                self.assertEqual(build(*flags), [fresh])
+
     def test_cache_and_compiler_inputs(self):
         import http.server
         import compiler

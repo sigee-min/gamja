@@ -1,10 +1,13 @@
-"""Install a verified Linux sccache and report only numeric compiler telemetry."""
+"""Install verified sccache, stage registry build scripts and report compiler telemetry."""
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+
+from ci_policy import CI_TARGET_DIR
 
 VERSION = "0.21.0"
 SHA256 = "178e37c0b0d48f8f95f72b6ea9e1f2c1327be93822dc98de36d25c851dc65c80"
@@ -30,6 +33,31 @@ def install(root):
                     f"{release}/sccache"], check=True)
     (dest / "network").write_text(str(network_bytes()))
     print(dest / "sccache")
+
+
+def stage_scripts(root, target=Path(CI_TARGET_DIR)):
+    # Cargo rebuilds scripts with freshly compiled build dependencies. Only
+    # stage standalone registry executables, never script output or run state.
+    registry = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")) / "registry/src"
+    dest = root / "registry-scripts"
+    if dest.exists():  # Discard any incomplete restore before publishing.
+        shutil.rmtree(dest)
+    for dep in (target / "build").glob("*/build_script_build-*.d"):
+        source = dep.read_text().splitlines()[0].partition(": ")[2]
+        if not source.startswith(f"{registry}/"):
+            continue
+        unit = dep.parent.name
+        fingerprint = target / ".fingerprint" / unit
+        info = fingerprint / "build-script-build-script-build.json"
+        if not info.exists() or json.loads(info.read_text())["deps"]:
+            continue
+        binary = dep.with_suffix("")
+        if not binary.is_file():
+            continue
+        directory = dest / "build" / unit
+        directory.mkdir(parents=True)
+        shutil.copy2(binary, directory)
+        shutil.copytree(fingerprint, dest / ".fingerprint" / unit)
 
 
 def report(root):
@@ -60,4 +88,4 @@ def report(root):
 
 
 if __name__ == "__main__":
-    {"install": install, "report": report}[sys.argv[1]](Path(os.environ["RUNNER_TEMP"]))
+    {"install": install, "report": report, "stage-scripts": stage_scripts}[sys.argv[1]](Path(os.environ["RUNNER_TEMP"]))

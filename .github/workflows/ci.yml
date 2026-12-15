@@ -228,6 +228,7 @@ jobs:
         run: python3 tools/ci/pipeline.py install-mold
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+        id: archive-rust
         if: needs.plan.outputs.compile == 'true'
 
       - name: Install cargo-nextest v0.9.152
@@ -252,6 +253,20 @@ jobs:
         if: needs.plan.outputs.compile == 'true'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with: *compiler-cache
+
+      - id: scripts
+        name: Restore registry build scripts
+        if: needs.plan.outputs.compile == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/registry-scripts
+          key: registry-scripts-${{ runner.os }}-${{ runner.arch }}-${{ steps.archive-rust.outputs.cachekey }}-${{ env.CARGO_INCREMENTAL }}-${{ env.RUSTFLAGS }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml') }}
+
+      - name: Reuse compiled scripts on an exact hit
+        if: steps.scripts.outputs.cache-hit == 'true'
+        run: |
+          mkdir -p target/ci
+          cp -a "$RUNNER_TEMP/registry-scripts/." target/ci/
 
       - id: build-archive
         name: Compile affected CI graph once (per-shard nextest archives)
@@ -300,6 +315,18 @@ jobs:
       - name: Show sccache statistics
         if: ${{ always() && needs.plan.outputs.compile == 'true' }}
         run: python3 tools/ci/compiler.py report
+
+      - name: Stage registry build scripts
+        id: stage-scripts
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.scripts.outcome == 'success' && steps.scripts.outputs.cache-hit != 'true'
+        run: python3 tools/ci/compiler.py stage-scripts
+
+      - name: Save registry build scripts
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.stage-scripts.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/registry-scripts
+          key: ${{ steps.scripts.outputs.cache-primary-key }}
 
       - name: Save ui cache
         if: success() && env.CI_CACHE_WRITE == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
