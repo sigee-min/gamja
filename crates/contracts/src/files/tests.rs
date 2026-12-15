@@ -1,5 +1,8 @@
 use super::*;
-use std::io::Read;
+use std::{
+    io::Read,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 fn sample_attrs(mode: u32) -> FileAttributes {
     let t = |seconds, nanos| FileTime { seconds, nanos };
@@ -335,11 +338,11 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
         }
     }
 
-    struct GuardedReadOnly {
-        inner: ReadOnlyFiles,
+    struct GuardedReadOnly<F> {
+        inner: F,
         allow: bool,
     }
-    impl GuardedReadOnly {
+    impl<F> GuardedReadOnly<F> {
         fn check(&self) -> FilesResult<()> {
             if self.allow {
                 Ok(())
@@ -348,12 +351,10 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
             }
         }
     }
-    impl FilesNamespaceReadPort for GuardedReadOnly {
-        crate::delegate_files_namespace_read_port!(self => guard self.check() => self.inner; all);
-    }
-    impl FilesReadIoPort for GuardedReadOnly {
-        crate::delegate_files_read_io_port!(self => guard self.check() => self.inner; all);
-    }
+    crate::forward_files!(GuardedReadOnly<F>, self => {
+        self.check()?;
+        &self.inner
+    };);
 
     fn inspect_ro<P: FilesNamespaceReadPort + FilesReadIoPort>(port: &P) -> (u64, Vec<u8>) {
         let ds = port.export_info().unwrap().dataset;

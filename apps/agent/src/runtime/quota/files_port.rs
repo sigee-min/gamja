@@ -2,20 +2,14 @@
 //! `FilesPort` decorator enforcing [`AgentQuotaRuntime`] hard limits and usage accounting.
 
 use super::{AgentQuotaRuntime, QuotaCountingReader, signed_delta};
-use contracts::{
-    FileProperty,
-    files::{
-        EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesHandlePort,
-        FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort, FilesPropertyPort,
-        FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort, TreeEditKind,
-        TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
-    },
+use contracts::files::{
+    EntryCondition, FileKind, FileSetAttributes, FilesError, FilesNamespaceWritePort, FilesPort,
+    FilesResult,
 };
 use model::{DatasetId, Error};
 use pool::QuotaReservation;
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Read,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -199,10 +193,6 @@ impl QuotaFilesPort {
     }
 }
 
-impl FilesNamespaceReadPort for QuotaFilesPort {
-    contracts::delegate_files_namespace_read_port!(self => self.inner; all);
-}
-
 impl FilesNamespaceWritePort for QuotaFilesPort {
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
         let scopes = self.quota.resolve_scopes(self.dataset, true);
@@ -344,16 +334,9 @@ impl FilesNamespaceWritePort for QuotaFilesPort {
     }
 }
 
-impl FilesHandlePort for QuotaFilesPort {
-    contracts::delegate_files_handle_port!(self => self.inner; all);
-}
-
-impl FilesReadIoPort for QuotaFilesPort {
-    contracts::delegate_files_read_io_port!(self => self.inner; all);
-}
-
-impl FilesWriteIoPort for QuotaFilesPort {
-    contracts::delegate_files_write_io_port!(self => self.inner; commit);
+contracts::forward_files! {
+    QuotaFilesPort, self => &self.inner;
+    except [FilesNamespaceWritePort];
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
         self.admit_single_write(inode, offset, input.len(), || {
             self.inner.write(inode, offset, input)
@@ -489,14 +472,6 @@ impl FilesWriteIoPort for QuotaFilesPort {
         );
         Ok(counts)
     }
-}
-
-impl FilesPropertyPort for QuotaFilesPort {
-    contracts::delegate_files_property_port!(self => self.inner; all);
-}
-
-impl FilesTreePort for QuotaFilesPort {
-    contracts::delegate_files_tree_port!(self => self.inner; tree_epoch);
 
     fn tree_edit(
         &self,

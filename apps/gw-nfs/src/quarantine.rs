@@ -4,11 +4,7 @@
 
 use contracts::{
     QuarantineSet,
-    files::{
-        FilesError, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-        FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort,
-        WriteGroupError, WriteOp, WriteSlice,
-    },
+    files::{FilesError, FilesResult},
 };
 use gateway_kit::security::SecuritySyncTracker;
 use model::DatasetId;
@@ -98,47 +94,23 @@ impl<F> QuarantineFilesDecorator<F> {
     }
 }
 
-impl<F: FilesNamespaceReadPort> FilesNamespaceReadPort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_namespace_read_port!(self => self.inner; export_info);
-    contracts::delegate_files_namespace_read_port!(
-        self => guard self.ensure_not_quarantined(false) => self.inner;
-        getattr, lookup, parent, readdir, readdir_plus, readdir_names, readlink
-    );
-}
+contracts::forward_files! {
+    QuarantineFilesDecorator<F>, self => &self.inner;
+    guard {
+        [export_info, close] => {}
+        [getattr, lookup, parent, readdir, readdir_plus, readdir_names, readlink,
+         open, read, read_version, read_stream, properties_get, metadata_for_version,
+         tree_epoch] => { self.ensure_not_quarantined(false)?; }
+        [create, remove, remove_checked, rename, rename_checked, setattr, link,
+         commit, write, write_checked, replace_file, properties_patch, tree_edit]
+            => { self.ensure_not_quarantined(true)?; }
+    }
 
-impl<F: FilesNamespaceWritePort> FilesNamespaceWritePort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_namespace_write_port!(
-        self => guard self.ensure_not_quarantined(true) => self.inner;
-        all
-    );
-}
-
-impl<F: FilesHandlePort> FilesHandlePort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_handle_port!(self => self.inner; close);
-    contracts::delegate_files_handle_port!(
-        self => guard self.ensure_not_quarantined(false) => self.inner;
-        open
-    );
-}
-
-impl<F: FilesReadIoPort> FilesReadIoPort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_read_io_port!(
-        self => guard self.ensure_not_quarantined(false) => self.inner;
-        all
-    );
-}
-
-impl<F: FilesWriteIoPort> FilesWriteIoPort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_write_io_port!(
-        self => guard self.ensure_not_quarantined(true) => self.inner;
-        commit, write, write_checked, replace_file
-    );
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        self.ensure_not_quarantined(true)
-            .map_err(|error| WriteGroupError::Failed { error })?;
+        self.ensure_not_quarantined(true)?;
         self.inner.write_group(ops)
     }
 
@@ -149,32 +121,9 @@ impl<F: FilesWriteIoPort> FilesWriteIoPort for QuarantineFilesDecorator<F> {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        self.ensure_not_quarantined(true)
-            .map_err(|error| WriteGroupError::Failed { error })?;
+        self.ensure_not_quarantined(true)?;
         self.inner.write_group_slices(ops)
     }
-}
-
-impl<F: FilesPropertyPort> FilesPropertyPort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_property_port!(
-        self => guard self.ensure_not_quarantined(false) => self.inner;
-        properties_get, metadata_for_version
-    );
-    contracts::delegate_files_property_port!(
-        self => guard self.ensure_not_quarantined(true) => self.inner;
-        properties_patch
-    );
-}
-
-impl<F: FilesTreePort> FilesTreePort for QuarantineFilesDecorator<F> {
-    contracts::delegate_files_tree_port!(
-        self => guard self.ensure_not_quarantined(false) => self.inner;
-        tree_epoch
-    );
-    contracts::delegate_files_tree_port!(
-        self => guard self.ensure_not_quarantined(true) => self.inner;
-        tree_edit
-    );
 }
 
 #[cfg(test)]
@@ -182,6 +131,10 @@ mod tests {
     use super::*;
     use crate::projection::state::tests::StubProjectionPort;
     use contracts::{
+        files::{
+            FilesHandlePort, FilesNamespaceReadPort, FilesReadIoPort, FilesWriteIoPort,
+            WriteGroupError, WriteOp, WriteSlice,
+        },
         security_shield::{QuarantineTarget, QuarantinedPrincipal},
         unified_view::{ProjectedFilesAdapter, ProjectionId},
     };
@@ -218,7 +171,30 @@ mod tests {
         assert_eq!(page.directory, d.getattr(1).unwrap());
         assert_eq!(page.entries[0].attrs, Some(d.getattr(2).unwrap()));
 
+        let attrs = d.getattr(2).unwrap();
+        let version = Some((attrs.generation, attrs.change));
+        let mut output = Vec::new();
+        assert_eq!(d.read_stream(2, version, 0, 5, &mut output), Ok(5));
+        assert_eq!(output, b"hello");
+        assert_eq!(
+            d.write_checked(2, attrs.generation, attrs.change, 0, b"ok"),
+            Ok(2)
+        );
+        assert_eq!(
+            d.write_group_slices(&[WriteSlice {
+                inode: 2,
+                offset: 0,
+                data: b"ok",
+                precondition: None,
+            }]),
+            Ok(vec![2])
+        );
+
         q.quarantine(quarantine_record("mallory")).unwrap();
+        assert_eq!(
+            d.write_checked(2, attrs.generation, attrs.change, 0, b"no"),
+            Err(FilesError::Permission)
+        );
         assert_eq!(d.write(2, 0, b"nope"), Err(FilesError::Permission));
         assert_eq!(d.write_group_slices(&[]), Ok(vec![]));
         assert_eq!(
@@ -246,6 +222,11 @@ mod tests {
         assert!(d.getattr(2).is_ok());
 
         q.set_block_reads(true);
+        assert_eq!(
+            d.read_stream(2, version, 0, 5, &mut output),
+            Err(FilesError::Permission)
+        );
+        assert_eq!(output, b"hello");
         assert_eq!(d.getattr(2), Err(FilesError::Permission));
         assert_eq!(d.readdir(1, 0, 8), Err(FilesError::Permission));
         assert_eq!(d.readdir_plus(1, 0, 8), Err(FilesError::Permission));
@@ -307,6 +288,10 @@ mod tests {
 
         // Never-synced tracker must deny both reads and writes even when QuarantineSet is empty.
         assert!(!tracker.has_synced());
+        assert_eq!(d.export_info(), d.inner.export_info());
+        assert_eq!(d.close(2), d.inner.close(2));
+        assert_eq!(d.open(2), Err(FilesError::Permission));
+        assert_eq!(d.write_group(&[]), Ok(vec![]));
         assert_eq!(d.write(2, 0, b"blocked"), Err(FilesError::Permission));
         assert!(matches!(
             d.write_group(&[WriteOp {

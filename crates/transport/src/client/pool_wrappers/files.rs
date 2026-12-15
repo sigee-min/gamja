@@ -2,10 +2,7 @@ use crate::client::{
     AgentPool, FilesClient,
     pool::{CachedClient, resolve_cached},
 };
-use contracts::files::{
-    FilesError, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort,
-    FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort, FilesWriteIoPort,
-};
+use contracts::files::{FilesError, FilesResult};
 use model::DatasetId;
 use std::sync::Arc;
 
@@ -30,30 +27,4 @@ impl PooledFilesClient {
     }
 }
 
-impl FilesNamespaceReadPort for PooledFilesClient {
-    contracts::delegate_files_namespace_read_port!(self => try self.current(); all);
-}
-
-impl FilesNamespaceWritePort for PooledFilesClient {
-    contracts::delegate_files_namespace_write_port!(self => try self.current(); all);
-}
-
-impl FilesHandlePort for PooledFilesClient {
-    contracts::delegate_files_handle_port!(self => try self.current(); all);
-}
-
-impl FilesReadIoPort for PooledFilesClient {
-    contracts::delegate_files_read_io_port!(self => try self.current(); all);
-}
-
-impl FilesWriteIoPort for PooledFilesClient {
-    contracts::delegate_files_write_io_port!(self => try self.current(); all);
-}
-
-impl FilesPropertyPort for PooledFilesClient {
-    contracts::delegate_files_property_port!(self => try self.current(); all);
-}
-
-impl FilesTreePort for PooledFilesClient {
-    contracts::delegate_files_tree_port!(self => try self.current(); all);
-}
+contracts::forward_files!(PooledFilesClient, self => &*self.current()?;);
