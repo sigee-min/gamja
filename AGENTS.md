@@ -14,7 +14,7 @@
 
 ## Investigating a failed check
 
-- Crate dependency boundaries — [DAG check](tools/ci/dag.sh)
+- Crate dependency boundaries — [DAG check](tools/ci/dag.py)
 - Architecture and storage invariants — [architecture tests](crates/contracts/tests/architecture.rs)
 - Restricted APIs — [Clippy configuration](clippy.toml)
 - Dependency and license checks — [cargo-deny configuration](.config/deny.toml)

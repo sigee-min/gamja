@@ -18,7 +18,7 @@ import re
 import tarfile
 import tempfile
 
-from targets import CONSOLE_PACKAGE, SANDBOX, UI_PACKAGES, fast_targets, inventory
+from targets import CONSOLE_PACKAGE, METRICS_PACKAGE, SANDBOX, UI_PACKAGES, fast_targets, inventory
 from components import MANIFEST, REQUIRED_BINARIES
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,7 +47,7 @@ WORKSPACE_TRIGGER_FILES = frozenset({
     "tools/ci/compiler.py",
     "tools/ci/compiler_cache.cjs",
     "tools/ci/nightly.py",
-    "tools/ci/tiers.py", "tools/ci/targets.py", "tools/ci/test_affected.py", "tools/ci/test_pipeline.py",
+    "tools/ci/dag.py", "tools/ci/tiers.py", "tools/ci/targets.py", "tools/ci/test_affected.py", "tools/ci/test_pipeline.py",
     "tools/ci/workspace_hack.py",
     "tools/ci/workspace_hack_host.py",
     "tools/ci/timings.json",
@@ -87,7 +87,7 @@ class InputOwner:
 NON_RUST_PACKAGE_INPUTS = {
     ".agents/": InputOwner(),
     "docs/openapi/gamja-console.yaml": InputOwner(packages=(CONSOLE_PACKAGE,)),
-    "crates/dashboard/web/": InputOwner(units=("web",), runtime_tests=("dashboard",)),
+    "crates/dashboard/web/": InputOwner(runtime_tests=("dashboard",)),
     # crates/id-vault/src/tests_verify_email.rs::emailed_confirmation_flow_passes_public_ingress_routing_boundary
     "tools/deploy/helm/templates/ingress.yaml": InputOwner(units=("helm",), runtime_tests=("id-vault",)),
     **{c["helmChart"] + "/": InputOwner(units=("helm",))
@@ -96,7 +96,7 @@ NON_RUST_PACKAGE_INPUTS = {
                     InputOwner(units=("helm", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/deploy_compose.py", ".dockerignore"),
                     InputOwner(units=("docker", "pipeline_tests"))),
-    "tools/ci/web.py": InputOwner(units=("web", "pipeline_tests"), runtime_tests=("dashboard",)),
+    "tools/ci/web.py": InputOwner(units=("pipeline_tests",), runtime_tests=("dashboard",)),
     "tools/ci/setup-function-sandbox.sh": InputOwner(units=("sandbox",)),
     "tools/deploy/seccomp/": InputOwner(units=("deploy",)),
     "tools/deploy/docker/": InputOwner(units=("docker",)),
@@ -114,7 +114,7 @@ NON_RUST_PACKAGE_INPUTS = {
                     InputOwner(units=("sticky_tests",))),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
     "tools/ci/smoke_edge.sh": InputOwner(units=("docker", "workflow", "affected_tests")),
-    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("console", "web", "workflow")),
+    CONSOLE_AUDIT_SCRIPT: InputOwner(units=("workflow",)),
     "apps/website/app/components/docs/InstallTabs.tsx": InputOwner(units=("docker",)),
     "apps/website/content/docs/tables-vector-rag.mdx": InputOwner(
         runtime_tests=("gamja", "gamja-gw-table", "table"),
@@ -225,6 +225,8 @@ def revision_metadata(sha: str) -> dict:
         ], cwd=ROOT)
         metadata = json.loads(raw)
         resolve_edges(metadata)
+        for pkg in workspace_packages(metadata):
+            pkg["fixture_gates"] = fixture_gates(pkg)
         return metadata
 
 
@@ -245,17 +247,46 @@ def resolve_edges(metadata: dict) -> None:
         pkg["workspace_deps"] = {names[key] for key in deps if key in members}
 
 
-def fixture_consumers(graph):
+def fixture_gates(pkg):
+    """Capture module gates while the revision checkout still exists."""
+    root = Path(pkg["manifest_path"]).parent
+    gates = {}
+    for source in (root / "src").rglob("test_support*"):
+        if source.name not in {"test_support", "test_support.rs"}:
+            continue
+        folder = source.parent
+        for entry in (folder / "lib.rs", folder / "mod.rs", folder.with_suffix(".rs")):
+            if not entry.is_file():
+                continue
+            match = re.search(r'(?m)^#\[cfg\((.+)\)\]\s+(?:pub(?:\(crate\))? )?mod test_support;',
+                              entry.read_text())
+            if match:
+                gates[folder.relative_to(root).as_posix()] = match[1]
+    return gates
+
+
+def fixture_consumers(graph, owner, folder):
     """Follow feature forwarding and normal dependencies. Dev edges end at the test owner."""
     packages = workspace_packages(graph)
-    if not any(pkg["name"] == "contracts" and "test-support" in pkg["features"] for pkg in packages):
+    package = next((p for p in packages if p["name"] == owner), None)
+    if not package:
         return None
-    users = {"contracts"}
-    active = {("contracts", "test-support")}
+    gates = package.get("fixture_gates")
+    gate = (fixture_gates(package) if gates is None else gates).get(folder)
+    if gate == "test":
+        return {owner}
+    if gate not in ('feature = "test-support"', 'any(test, feature = "test-support")') or "test-support" not in package["features"]:
+        return None
+    users = {owner}
+    benchmark_is_leaf = not any(dep["name"] == METRICS_PACKAGE for pkg in packages for dep in pkg["dependencies"])
+    active = {(owner, "test-support")}
     while True:
         before = len(active)
         for pkg in packages:
             name = pkg["name"]
+            # The main-only benchmark is a terminal consumer, even for normal dependencies.
+            if name == METRICS_PACKAGE and benchmark_is_leaf:
+                continue
             deps = pkg["dependencies"]
             if "workspace_deps" in pkg and pkg["workspace_deps"] - {d["name"] for d in deps}:
                 return None
@@ -268,17 +299,17 @@ def fixture_consumers(graph):
                         active.add((name, feature))
             for dep in deps:
                 target = dep["name"]
-                features = [*dep["features"], None]
+                features = list(dep["features"])
                 if dep["uses_default_features"]:
                     features.append("default")
                 if any((target, feature) in active for feature in features):
                     users.add(name)
                     if dep["kind"] != "dev":
-                        active.add((name, None))
+                        return None
             if (name, "default") in active:
-                users.add(name)
+                return None
         if len(active) == before:
-            return users if len(users) > 1 else None
+            return users
 
 
 def select(paths, graphs, *, local=False, changed_only=False):
@@ -300,21 +331,7 @@ def select(paths, graphs, *, local=False, changed_only=False):
                 reverse.setdefault(dep, set()).add(name)
 
     shared = set()
-    fixture_paths = {path for path in paths if path.startswith("crates/contracts/src/test_support/")}
-    if fixture_paths:
-        for graph in graphs:
-            try:
-                users = fixture_consumers(graph)
-            except (KeyError, TypeError):
-                users = None
-            if not users:
-                shared.clear()
-                break
-            shared.update(users)
-
     for path in paths:
-        if shared and path in fixture_paths:
-            continue
         owner = input_owner(path)
         if owner:
             runtime.update(owner.runtime_tests)
@@ -330,6 +347,18 @@ def select(paths, graphs, *, local=False, changed_only=False):
             matched = True
             name = folders[folder]
             relative = path[len(folder):]
+            fixture = re.fullmatch(r"(src(?:/.*)?)/test_support(?:\.rs|/.*)", relative)
+            if fixture:
+                try:
+                    users = [fixture_consumers(graph, name, fixture[1]) for graph in graphs]
+                except (KeyError, TypeError):
+                    users = []
+                if users and all(users):
+                    shared.update({name} if changed_only else set.union(*users))
+                    continue
+                # Unproven support code is production input, even a nested tests.rs.
+                reasons[name] = path
+                continue
             if not local and (relative.startswith(("tests/", "fixtures/"))
                               or re.search(r"/(?:fixtures|tests|[^/]+_tests)/|/(?:tests?|tests_[^/]+|[^/]+_tests)\.rs$", relative)):
                 tests.setdefault(name, set()).add(relative)
@@ -349,10 +378,9 @@ def select(paths, graphs, *, local=False, changed_only=False):
                     if local:
                         queue.append(dependent)
     # Treat these as test roots only after production reverse expansion.
-    if shared:
-        for name in ({"contracts"} if changed_only else shared):
-            direct.add(name)
-            reasons.setdefault(name, "contracts test support")
+    for name in shared:
+        direct.add(name)
+        reasons.setdefault(name, "test support")
     return direct, reasons, tests, runtime, unknown
 
 
@@ -367,6 +395,11 @@ def compute_affected(changed_files, metadata, *, changed_only):
 def test_entries(pkg):
     root = Path(pkg["manifest_path"]).parent
     return {Path(t["src_path"]).relative_to(root).as_posix() for t in pkg["targets"] if "test" in t["kind"]}
+
+
+def dag_required(paths, full):
+    return full or any(Path(p).name in {"Cargo.toml", "Cargo.lock"} or p.startswith("crates/workspace-hack/")
+                       for p in paths)
 
 
 def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallback=""):
@@ -431,22 +464,23 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
             build.add(WORKSPACE_HACK_PACKAGE)
         if clippy and not full:
             clippy.add(WORKSPACE_HACK_PACKAGE)
-    console = full or CONSOLE_PACKAGE in edited or "console" in units
-    web = full or bool(edited & {CONSOLE_PACKAGE, "dashboard"}) or "web" in units
+    console = full or any(p.startswith("apps/console/src/") or p == "apps/console/Cargo.toml" for p in paths)
+    web = full or any(p.startswith(("crates/dashboard/web/", "crates/dashboard/src/")) for p in paths)
+    dag = dag_required(paths, full)
     workflow = broad or "workflow" in units or any(p.endswith("/Cargo.toml") for p in paths)
     signals = {
-        "lint": True, "web": web, "console": console, "smoke": full,
+        "web": web, "console": console, "smoke": full,
         "workflow": workflow, "pipeline_tests": workflow or "pipeline_tests" in units,
         "sticky_tests": workflow or "sticky_tests" in units,
         "metrics_tests": workflow or "metrics_tests" in units,
         "affected_tests": workflow or "affected_tests" in units or bool(tests.keys() & SPAWN_BINARIES.keys()),
     }
+    signals["lint"] = bool(dag or clippy or console or any(v for k, v in signals.items() if k.endswith("_tests")))
     selected = packages | fixed
     explanations = {p: ("full workspace" if full else fallback or reasons.get(
         p, "test input" if p in tests else "declared input")) for p in sorted(selected)}
     explanations.update({key: "declared input or invariant" for key, enabled in signals.items() if enabled})
     explanations.update(dict.fromkeys(build - packages, "build prerequisite"))
-    standard = packages if broad else packages & direct
     return {
         "base_sha": os.getenv("CI_BASE_SHA", ""),
         "head_sha": os.getenv("CI_HEAD_SHA", ""),
@@ -458,7 +492,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "excluded_checks": sorted(name for name, active in signals.items() if not active),
         "excluded": sorted((testable | FIXED_CONSUMERS) - selected),
         "deploy_checks": sorted(deploy),
-        "dag": True,
+        "dag": dag,
         "lint_compile": bool(clippy or console or signals["pipeline_tests"]),
         "lint_ui": full or bool(ui & clippy) or console,
         "build_ui": full or bool(packages & UI_PACKAGES),
@@ -467,7 +501,6 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "consumers": sorted(consumers),
         "runtime_tests": sorted(runtime),
         "sandbox_inputs": sorted(sandbox),
-        "standard_packages": sorted(standard),
         "targets": targets,
         "packages": sorted(packages),
         "test_packages": sorted(packages),

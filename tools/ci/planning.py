@@ -112,7 +112,7 @@ def _validate(plan, timings, tier):
 
 
 def _validate_scope(scope):
-    for key in ("edited", "consumers", "runtime_tests", "sandbox_inputs", "standard_packages", "build_only", "test_packages",
+    for key in ("edited", "consumers", "runtime_tests", "sandbox_inputs", "build_only", "test_packages",
                 "clippy_packages", "build_packages", "fixed_units", "changed_paths",
                 "deploy_binaries", "metrics_binaries", "packages", "excluded", "excluded_checks"):
         values = scope[key]
@@ -125,8 +125,11 @@ def _validate_scope(scope):
             raise SystemExit(f"Invalid scope flag: {key}")
     if scope["lint_compile"] != bool(scope["clippy_packages"] or scope["console"] or scope["pipeline_tests"]):
         raise SystemExit("Invalid lint compiler setup")
-    if not scope["dag"] or not scope["lint"]:
+    if scope["dag"] != affected.dag_required(scope["changed_paths"], scope["full"]):
         raise SystemExit("Missing DAG validation")
+    if scope["lint"] != bool(scope["dag"] or scope["lint_compile"] or scope["workflow"]
+                             or scope["affected_tests"] or scope["sticky_tests"] or scope["metrics_tests"]):
+        raise SystemExit("Invalid lint selection")
     packages = set(scope["test_packages"])
     if set(scope["build_only"]) != set(scope["build_packages"]) - packages:
         raise SystemExit("Invalid prerequisites")
@@ -151,8 +154,6 @@ def _validate_scope(scope):
                 raise SystemExit("Invalid PR target")
         if not scope["fallback"] and set(scope["clippy_packages"]) - set(scope["edited"]) - {affected.WORKSPACE_HACK_PACKAGE}:
             raise SystemExit("Unrelated PR lint")
-        if set(scope["standard_packages"]) - packages:
-            raise SystemExit("Unscheduled owner")
         if scope["fallback"] and set(scope["excluded"]) - (
                 targets.UI_PACKAGES | affected.FIXED_CONSUMERS | {targets.METRICS_PACKAGE}):
             raise SystemExit("Incomplete global fast tier")

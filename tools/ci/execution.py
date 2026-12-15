@@ -14,6 +14,7 @@ import sys
 import tiers
 import targets
 import time
+import tempfile
 from timing import parse_junit_stats
 from ci_policy import (
     ARCHIVE_FILE,
@@ -29,7 +30,6 @@ from ci_policy import (
     UI_STAMP,
     metrics_filter_expr,
     profile_expr,
-    package_filter_expr,
     unit_package,
     unit_partition,
 )
@@ -46,6 +46,21 @@ from runner import (
     rustc_guard_env,
     write_job_summary,
 )
+
+
+def test_tempdir(profile, disk, job, shared=pathlib.Path("/dev/shm")):
+    """Use a private fast directory with 1 GiB per test thread plus headroom."""
+    if profile == "fast":
+        try:
+            root = shared / "gamja-fast"
+            root.mkdir(mode=0o700, exist_ok=True)
+            if (not root.is_symlink() and root.stat().st_uid == os.getuid()
+                    and not root.stat().st_mode & 0o022 and os.access(root, os.W_OK | os.X_OK)
+                    and shutil.disk_usage(root).free >= (runner_cpus() + 1) * 2**30):
+                return tempfile.TemporaryDirectory(dir=root, prefix=f"job-{job}-")
+        except OSError:
+            pass
+    return tempfile.TemporaryDirectory(dir=disk, prefix=f"gamja-{profile}-{job}-")
 
 
 @contextmanager
@@ -158,36 +173,17 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     failed: list[str] = []
 
     profiles = PROFILES if scope["full"] else ("fast",)
-    invocations = []
-    metadata_args = {}
-    for index, (members, _) in enumerate(targets.cargo_groups(scope)):
-        owned = targets.shard_units(scope, units, members)
-        if not owned or not scope["build_packages"]:
-            continue
-        archive = targets.archive_path(workspace / ARCHIVE_FILE, index)
-        if runner.phase("archive extract", ["tar", "--zstd", "-xf", str(archive), "-C", str(workspace)], env=base_env):
-            failed.append("archive extract")
-            break
-        args_for_group = reuse
-        if not scope["full"]:
-            # Disjoint groups have distinct nextest build metadata. Save it
-            # before extracting the next group at the same compile-time paths.
-            args_for_group = list(reuse)
-            for flag in ("--cargo-metadata", "--binaries-metadata"):
-                slot = reuse.index(flag) + 1
-                source = pathlib.Path(reuse[slot])
-                args_for_group[slot] = str(source.rename(source.with_name(f"{index}-{source.name}")))
-        metadata_args.update(dict.fromkeys(members, args_for_group))
-        whole = sorted(set(packages) & set(owned))
-        if whole:
-            invocations.append((f"packages-{index}" if index else "packages", whole, None))
-        for shard in sorted(set(shards) & set(owned)):
-            invocations.append((shard, [str(unit_package(shard))], unit_partition(shard)))
+    invocations = [("packages", packages, None)] if packages else []
+    invocations.extend((unit, [unit_package(unit)], unit_partition(unit)) for unit in shards)
+    if scope["build_packages"] and runner.phase(
+        "archive extract", ["tar", "--zstd", "-xf", str(workspace / ARCHIVE_FILE), "-C", str(workspace)], env=base_env,
+    ):
+        failed.append("archive extract")
 
     def expression(profile, pkgs):
         if scope["full"]:
             return profile_expr("fast" if profile == "default" else profile, pkgs)
-        return f"default() & ({package_filter_expr(pkgs)})"
+        return f"default() & ({targets.binary_filter({p: scope['targets'][p] for p in pkgs})})"
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
         extra = ["--run-ignored", "all"] if profile == "default" else []
@@ -197,7 +193,7 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
         part = ["--partition", partition] if partition else []
         return runner.phase(
             label,
-            ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *metadata_args[pkgs[0]],
+            ["cargo-nextest", "nextest", "list", "--config-file", cfg, "--profile", profile, *reuse,
              "--message-format", "json", "-E", expr, *extra, *part],
             env=base_env,
             cwd=str(workspace),
@@ -257,21 +253,19 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
                 sync = "1" if profile == "fast" else "0"
                 if not listing[f"{profile} {name}"]:
                     continue
-                tmpdir = temp / f"gamja-{profile}"
-                shutil.rmtree(tmpdir, ignore_errors=True)
-                tmpdir.mkdir(parents=True)
                 part = ["--partition", partition] if partition else []
                 junit = workspace / "target" / "nextest" / profile / "junit.xml"
                 junit.unlink(missing_ok=True)
-                rc = runner.phase(
-                    f"nextest {profile} {name}",
-                    ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *metadata_args[pkgs[0]],
-                     "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail",
-                     "-E", expression(profile, pkgs), *part],
-                    env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
-                    cwd=str(workspace),
-                )
-                shutil.rmtree(tmpdir, ignore_errors=True)
+                with test_tempdir(profile, temp, args.job) as tmpdir:
+                    print(f"{profile} TMPDIR={tmpdir}", flush=True)
+                    rc = runner.phase(
+                        f"nextest {profile} {name}",
+                        ["cargo-nextest", "nextest", "run", "--config-file", cfg, "--profile", profile, *reuse,
+                         "--test-threads", str(cpus), "--no-fail-fast", "--no-tests=fail",
+                         "-E", expression(profile, pkgs), *part],
+                        env={**base_env, "GAMJA_TEST_FAST_SYNC": sync, "TMPDIR": str(tmpdir)},
+                        cwd=str(workspace),
+                    )
                 # Keep a copy per invocation: the next run of this profile overwrites the JUnit.
                 if junit.is_file():
                     shutil.copy2(junit, temp / f"junit-{profile}-{tag}.xml")

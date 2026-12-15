@@ -46,7 +46,7 @@ FIXED_UNITS = (DEPLOY_UNIT, METRICS_UNIT)
 # threshold). Every shard lists all N partitions of its package from the archive before running
 # its own, proving in-job that the shards are pairwise disjoint and their union is the
 # unsharded list.
-SPLIT_THRESHOLD_SECS = 90.0
+SPLIT_THRESHOLD_SECS = 45.0
 
 # Per-shard build -> test hand-off (#934, #976). The `build` job consumes the LPT
 # plan, compiles once and stages one workspace overlay per test job under SHARD_STAGE_DIR/test-<N>: that
@@ -60,25 +60,16 @@ ARCHIVE_ARTIFACT_YML = ARCHIVE_ARTIFACT + "-${{ matrix.job }}"
 ARCHIVE_FILE = "target/ci-archive/gamja-tests.tar.zst"
 PLAN_FILE = "target/ci-archive/plan.json"
 SHARD_STAGE_DIR = "target/ci-shards"
-# nextest tool-config name carrying each shard's `archive.include` (lower priority than
-# .config/nextest.toml, which therefore must not set `archive.include` itself).
-ARCHIVE_TOOL = "gamja-ci"
 # `archive_mib` manifest key of one ARCHIVE_INCLUDES path (`include:ci-bins`); package and fixed
 # unit keys are `unit_archive_key`s. The `test` job step that downloads its shard (the planner's
 # download cost is measured from this step's log span; `validate_workflow_ssot` pins the name).
 INCLUDE_KEY_PREFIX = "include:"
 DOWNLOAD_STEP = "Download this job's shard archive, plan and runtime files"
-# Single-compression archive tuning (#976): cargo-nextest compresses the archive once with zstd;
-# ci.yml uploads it with `compression-level: 0` (guarded by `validate_workflow_ssot`). Level 6 +
-# `--zstd-long` (128 MiB window, within zstd's default decode limit) deduplicates repeated crates
-# and staged binaries across the tar stream.
+# Compress the transport shards with long-distance matching across repeated crates.
 ARCHIVE_ZSTD_LEVEL = 6
-ARCHIVE_ZSTD_ARGS: tuple[str, ...] = ("--zstd-level", str(ARCHIVE_ZSTD_LEVEL), "--zstd-long")
 CI_CARGO_PROFILE = "ci"
 CI_TARGET_DIR = f"target/{CI_CARGO_PROFILE}"
 CI_BINS_DIR = "target/ci-bins"  # test-graph binaries staged for deploy and metrics
-ARCHIVE_COMPILE_RE = re.compile(r"^\s*Compiling\s")
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin")
 
 # Tokens that mean Rust compilation; none may appear in the `test` job or in run-job commands.

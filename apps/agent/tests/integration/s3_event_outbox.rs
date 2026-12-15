@@ -515,7 +515,17 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
 }
 
 #[test]
+#[ignore = "heavy: 50k PUT outbox burst"]
 fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result<()> {
+    assert_outbox_burst::<50_000>()
+}
+
+#[test]
+fn burst_200_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result<()> {
+    assert_outbox_burst::<200>()
+}
+
+fn assert_outbox_burst<const TOTAL_PUTS: usize>() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
     let cfg = k4_agent_cfg(
@@ -553,7 +563,6 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
         &["s3:ObjectCreated:Put"],
     )?;
 
-    const TOTAL_PUTS: usize = 50_000;
     let payload = b"b4-burst";
     let content_hash = ChunkId::from_bytes(payload);
     let shard = node

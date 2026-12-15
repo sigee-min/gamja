@@ -5,7 +5,6 @@ from typing import Callable
 import pathlib
 from ci_policy import (
     ARCHIVE_INCLUDES,
-    CI_BINS_DIR,
     DEPLOY_UNIT,
     FIXED_UNITS,
     INCLUDE_KEY_PREFIX,
@@ -117,12 +116,6 @@ def shard_archive_spec(units: list[str], *, metrics_hotpath: bool = True, staged
         "includes": _archive_includes(keys, staged),
         "runtime_files": _shard_extras(keys, RUNTIME_FILES),
     }
-
-
-def archive_tool_config(includes: list[str]) -> str:
-    """nextest tool config (`--tool-config-file gamja-ci:<path>`) holding a shard's includes."""
-    rows = "".join(f'  {{ path = "{p}", relative-to = "target", on-missing = "error" }},\n' for p in includes)
-    return f"[profile.default]\narchive.include = [\n{rows}]\n"
 
 
 def archive_owners(plan: dict[str, Any], *, metrics_hotpath: bool = True) -> dict[str, list[int]]:

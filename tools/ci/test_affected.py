@@ -24,6 +24,57 @@ import argparse
 import io
 from contextlib import redirect_stdout
 
+
+class DagTests(unittest.TestCase):
+    def test_isolation_on_resolved_edges(self):
+        import dag
+
+        packages = {name: dict(id=name, name=name, targets=[], dependencies=[], features={})
+                    for layer in dag.LAYERS for name in layer.split()}
+        nodes = {name: dict(id=name, deps=[]) for name in packages}
+        graph = dict(workspace_members=list(packages), packages=list(packages.values()),
+                     resolve=dict(nodes=list(nodes.values())))
+
+        def edge(root, name, kind=None, *, alias=None, optional=False):
+            packages[root]["dependencies"].append(dict(name=name, rename=alias, kind=kind,
+                optional=optional, target=None, features=[], uses_default_features=True))
+            nodes[root]["deps"].append(dict(name=(alias or name).replace("-", "_"),
+                                           pkg=name, dep_kinds=[dict(kind=kind)]))
+
+        edge("gamja-console", "auth", alias="identity")
+        edge("gamja-console", "placement", optional=True)
+        edge("gamja-console", "s3", optional=True)
+        console = packages["gamja-console"]["features"]
+        console.update(default=["user", "admin"], user=["dep:s3"], admin=["dep:placement", "identity/scim-admin"])
+        packages["auth"]["features"]["scim-admin"] = []
+        edge("gamja-gw-rdb", "dashboard", "dev")
+        edge("gamja-gw-rdb", "pool", "build")
+        edge("kvstore", "model")
+        edge("kvstore", "auth", "dev")
+        self.assertEqual(list(dag.violations(graph)), [])
+
+        console["user"].extend(["dep:placement", "identity/scim-admin"])
+        console["admin"].append("dep:s3")
+        edge("gamja-agent", "auth", "dev")
+        edge("gamja-agent", "hooks", "build")
+        edge("gamja", "metadata")
+        edge("kvstore", "streaming")
+        edge("model", "contracts")
+        edge("gamja-controller", "gamja-edge")
+        edge("transport", "streaming")
+        edge("streaming", "volume")
+        edge("gamja-gw-rdb", "dashboard")
+        errors = "\n".join(dag.violations(graph))
+        for message in ("gamja-console/user enables auth/scim-admin", "gamja-console/user enables placement",
+                        "gamja-console/admin enables s3", "gamja-agent (all): forbidden auth, hooks",
+                        "gamja (direct normal): forbidden metadata", "kvstore (direct normal): forbidden streaming",
+                        "model (layer)", "gamja-controller (layer)", "transport (domain): forbidden volume",
+                        "gamja-gw-rdb (normal): forbidden dashboard"):
+            self.assertIn(message, errors)
+        graph["workspace_members"].remove("model")
+        self.assertIn("stale layers", next(dag.violations(graph)))
+
+
 class LayoutTests(unittest.TestCase):
     def test_tracked_inventory_and_release_inputs(self):
         layout.check()
@@ -97,7 +148,7 @@ class CiScopeTest(unittest.TestCase):
     def test_validation_rejects_consumer_integration_and_main_only_work(self):
         scope = self.scope("crates/core/src/lib.rs")
         for change in ({"targets": scope["targets"] | {"mid": ["test:only"]}},
-                       {"clippy_packages": ["mid"]}, {"metrics_hotpath": True}, {"dag": False}):
+                       {"clippy_packages": ["mid"]}, {"metrics_hotpath": True}, {"dag": True}):
             with self.assertRaises(SystemExit):
                 planning.create_plan(scope | change)
 
@@ -117,7 +168,7 @@ class CiScopeTest(unittest.TestCase):
             scope = self.scope("crates/core/" + path)
             self.assertEqual(scope["targets"], {"core": ["test:only"]})
             self.assertEqual(scope["consumers"], [])
-            self.assertEqual(targets.cargo_groups(scope)[0][1], ["-p", "core", "--test", "only"])
+            self.assertEqual(targets.cargo_flags(scope), ["-p", "core", "--lib", "--tests"])
         self.assertEqual(self.scope("crates/core/src/tests.rs")["targets"], {"core": ["lib"]})
         with self.assertRaisesRegex(ValueError, "unmapped test input"):
             self.scope("crates/core/tests/unmapped/fixture.json")
@@ -161,7 +212,7 @@ class CiScopeTest(unittest.TestCase):
             plan = planning.create_plan(scope)
             self.assertEqual(plan["active_jobs"], [])
             self.assertFalse(plan["expected"]["build"] or plan["expected"]["test"])
-            self.assertEqual(lint.commands(scope)["dag"], ["bash", "tools/ci/dag.sh"])
+            self.assertEqual(lint.commands(scope), {})
         for paths in ([], ["Cargo.toml"], ["unknown/new"], [".github/workflows/ci.yml"]):
             scope = self.scope(*paths)
             self.assertTrue(scope["fallback"])
@@ -288,10 +339,11 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         ], self.metadata)
         packages = ["auth", "function", "gamja-console", "gamja-gw-rdb", "sqs"]
         self.assertEqual(scope["targets"], {p: ["test:integration"] for p in packages})
-        self.assertEqual(targets.cargo_groups(scope), [
-            (packages, [arg for p in packages + ["workspace-hack"] for arg in ("-p", p)]
-             + ["--test", "integration"])
-        ])
+        self.assertEqual(targets.cargo_flags(scope), [
+            arg for p in packages + ["workspace-hack"] for arg in ("-p", p)
+        ] + ["--lib", "--tests"])
+        self.assertEqual(targets.binary_filter(scope["targets"]),
+                         " | ".join(f"binary_id(={p}::integration)" for p in packages))
         self.assertFalse(targets.needs_sandbox(scope, packages))
 
     def test_feature_gated_auth_fixture(self):
@@ -299,7 +351,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                            ("common/mod.rs", ["test:integration", "test:scim"])):
             scope = affected.ci_scope(["crates/auth/tests/" + path], self.metadata)
             self.assertEqual(scope["targets"], {"auth": keys})
-            self.assertEqual(targets.cargo_groups(scope)[0][1][-2:], ["--features", "auth/scim-admin"])
+            self.assertEqual(targets.cargo_flags(scope)[-2:], ["--features", "auth/scim-admin"])
 
     def test_tree_faults_owns_fast_integration_target(self):
         scope = affected.ci_scope(["crates/volume/tests/integration/tree_faults.rs"], self.metadata)
@@ -320,13 +372,41 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         self.assertEqual(set(plan["budgets"]), {"fast"})
         self.assertFalse(any(scope[k] for k in ("web", "build_ui", "lint_ui", "console", "smoke",
                                                 "fixed_units", "deploy_checks", "metrics_hotpath")))
-        for packages, flags in targets.cargo_groups(scope):
-            if "volume" not in packages:
-                self.assertEqual(flags[-1], "--lib")
-                self.assertNotIn("--test", flags)
-                self.assertNotIn("--bin", flags)
-            else:
-                self.assertEqual(packages, ["volume"])
+        self.assertEqual(targets.cargo_flags(scope)[-2:], ["--lib", "--tests"])
+        self.assertEqual(list(lint.commands(scope)), ["clippy"])
+
+    def test_dag_and_sweep_follow_dependency_inputs(self):
+        for path in ("Cargo.toml", "Cargo.lock", "apps/agent/Cargo.toml", "crates/workspace-hack/src/lib.rs",
+                     "tools/ci/affected.py", "apps/agent/src/lib.rs", "README.md", "unknown", ""):
+            scope = affected.ci_scope([path] if path else [], self.metadata, full=not path)
+            commands = lint.commands(scope)
+            expected = not path or path.endswith(("Cargo.toml", "Cargo.lock")) or "workspace-hack" in path
+            self.assertEqual("dag" in commands, expected, path)
+            self.assertEqual("workspace-hack" in commands, expected, path)
+
+    def test_console_and_dashboard_inputs(self):
+        for path, console, web in (
+            ("apps/console/tests/integration/ts_wire_contract.rs", False, False),
+            ("apps/console/src/lib.rs", True, False), ("apps/console/Cargo.toml", True, False),
+            ("crates/dashboard/src/lib.rs", False, True), ("crates/dashboard/web/a", False, True),
+            ("crates/dashboard/Cargo.toml", False, False),
+        ):
+            scope = affected.ci_scope([path], self.metadata)
+            self.assertEqual((scope["console"], scope["web"]), (console, web), path)
+
+    def test_test_support_gates(self):
+        for path in ("crates/volume/src/test_support.rs", "crates/volume/src/test_support/store_image.rs",
+                     "crates/pool/src/test_support/mod.rs", "crates/replication/src/test_support.rs"):
+            self.assertEqual(affected.ci_scope([path], self.metadata)["test_packages"], [path.split("/")[1]])
+        edge = "apps/edge/src/test_support.rs"
+        scope = affected.ci_scope([edge], self.metadata)
+        self.assertIn("gamja-console", scope["test_packages"])
+        self.assertNotIn("gamja-agent", scope["test_packages"])
+        graph = json.loads(json.dumps(self.metadata))
+        user = next(p for p in graph["packages"] if p["name"] == "gamja-console")
+        next(d for d in user["dependencies"] if d["name"] == "gamja-edge")["kind"] = None
+        self.assertIsNone(affected.fixture_consumers(graph, "gamja-edge", "src"))
+        self.assertIsNone(affected.fixture_consumers(graph, "volume", "src/unknown"))
 
     def test_deployment_and_website_owners(self):
         for path, units, packages in (
@@ -353,9 +433,9 @@ class RealWorkspaceScopeTest(unittest.TestCase):
 
     def test_tool_owners_and_shard_outputs(self):
         for path, tools in (
-            ("apps/console/src/lib.rs", ["web", "sandbox"]),
+            ("apps/console/src/lib.rs", ["sandbox"]),
             ("crates/dashboard/web/src/App.tsx", ["web"]),
-            ("docs/openapi/gamja-console.yaml", ["web", "sandbox"]),
+            ("docs/openapi/gamja-console.yaml", ["sandbox"]),
             ("tools/deploy/controller/Chart.yaml", ["helm"]),
             ("tools/deploy/helm/values.yaml", ["helm"]),
             ("tools/deploy/docker/compose.yaml", ["docker"]),
@@ -386,7 +466,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
                         if "sandbox" not in selected:
                             selected.append("sandbox")
                 self.assertEqual(selected, tools)
-                self.assertEqual(scope["build_ui"], "web" in tools)
+                self.assertEqual(scope["build_ui"], "web" in tools or "console" in path)
 
     def test_console_trace_sandbox_follows_library_shard_on_broad_diff(self):
         scope = affected.ci_scope(["Cargo.lock", "apps/console/src/user/branches.rs"], self.metadata)
@@ -946,7 +1026,7 @@ class PlanGoldenTest(unittest.TestCase):
         self.assertNotIn("ci-scope", nightly)
         self.assertIn("pipeline.py plan --nightly", nightly)
         self.assertIn("tools/ci/nightly.py", nightly)
-        for path in ("Cargo.lock", ".github/workflows/new.yml", ".config/mise.toml", "tools/ci/dag.sh",
+        for path in ("Cargo.lock", ".github/workflows/new.yml", ".config/mise.toml", "tools/ci/dag.py",
                      "tools/chaos/scenarios.json", ".config/nextest.durability.filter"):
             plan = affected.ci_scope([path], _metadata())
             self.assertFalse(plan["full"], path)

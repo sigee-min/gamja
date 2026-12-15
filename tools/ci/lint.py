@@ -12,7 +12,7 @@ from runner import JobRunner, run_commands
 def commands(scope):
     selected = {}
     if scope["dag"]:
-        selected["dag"] = ["bash", "tools/ci/dag.sh"]
+        selected["dag"] = ["python3", "tools/ci/dag.py"]
         selected["workspace-hack"] = ["python3", "-m", "unittest", "tools/ci/test_workspace_hack.py"]
     if scope["workflow"]:
         selected["workflow"] = ["python3", "tools/ci/pipeline.py", "check-workflow"]
@@ -24,13 +24,8 @@ def commands(scope):
     if scope["full"] or scope["fallback"]:
         selected["filters"] = ["bash", "tools/ci/sync_nextest_filters.sh", "--check"]
     if scope["clippy_packages"]:
-        wanted = {p: keys for p, keys in scope["targets"].items() if p in scope["clippy_packages"]}
-        for index, (_, flags) in enumerate(targets.cargo_groups(dict(scope, targets=wanted))):
-            if scope["full"]:
-                flags.append("--all-targets")
-            name = "clippy" if not index else f"clippy {index}"
-            selected[name] = ["cargo", "clippy", "--locked", "--profile", CI_CARGO_PROFILE,
-                              *flags, "--", "-D", "warnings"]
+        selected["clippy"] = ["cargo", "clippy", "--locked", "--profile", CI_CARGO_PROFILE,
+                              *targets.cargo_flags(scope, lint=True), "--", "-D", "warnings"]
     if scope["console"]:
         selected["console"] = ["bash", "tools/ci/console_binary_audit.sh"]
     return selected
