@@ -1,289 +1,26 @@
 //! End-to-end `crates/rdb` distributed MVCC SQL engine integration test suite.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    sqs::{
-        AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
-        ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-        ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
-        DeleteMessageBatchResp, DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq,
-        GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq,
-        ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq, ListMessageMoveTasksResp,
-        ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp, PurgeQueueReq,
-        QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq,
-        SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
-        SetQueueAttributesReq, SqsError, SqsFuture, SqsPort, StartMessageMoveTaskReq,
-        StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    },
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::SlabPort,
+    sqs::SqsPort,
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    test_support::RecordingSqs,
 };
-use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use model::Result;
+
 use rdb::{RdbConfig, RdbEngine, SingleStoreRouter};
-use std::{collections::BTreeMap, io::Read, sync::Arc};
+use std::sync::Arc;
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
-
-#[derive(Default)]
-struct CountingSlab {
-    pins: contracts::test_support::TestPins,
-    chunks: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    next_off: Mutex<u32>,
-}
-
-impl CountingSlab {
-    fn live_refs(&self) -> usize {
-        self.chunks.lock().values().map(|(_, refs)| *refs).sum()
-    }
-}
-
-impl SlabPort for CountingSlab {
-    contracts::test_slab_acquisitions!(release);
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 32);
-        self.chunks
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, refs)) = self.chunks.lock().get_mut(&ptr.byte_offset) {
-            *refs += 1;
-        }
-        Ok(*ptr)
-    }
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.chunks
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut map = self.chunks.lock();
-        if let Some((_, refs)) = map.get_mut(&ptr.byte_offset) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0 {
-                map.remove(&ptr.byte_offset);
-            }
-        }
-        Ok(())
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
-
-#[derive(Default)]
-struct RecordingSqs {
-    sent: Mutex<Vec<SendMessageReq>>,
-}
-
-impl RecordingSqs {
-    fn messages(&self) -> Vec<SendMessageReq> {
-        self.sent.lock().clone()
-    }
-}
-
-impl SqsPort for RecordingSqs {
-    fn create_queue<'a>(&'a self, _: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_queue<'a>(&'a self, _: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        Box::pin(async move {
-            Ok(GetQueueUrlResp {
-                queue_url: format!(
-                    "https://sqs.us-east-1.gamja.local/{}/{}",
-                    req.namespace, req.queue_name
-                ),
-            })
-        })
-    }
-    fn get_queue_attributes<'a>(
-        &'a self,
-        _: &'a GetQueueAttributesReq,
-    ) -> SqsFuture<'a, GetQueueAttributesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn set_queue_attributes<'a>(&'a self, _: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn list_queues<'a>(&'a self, _: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn purge_queue<'a>(&'a self, _: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            let mut guard = self.sent.lock();
-            guard.push(req.clone());
-            let id = format!("msg-{}", guard.len());
-            Ok(SendMessageResp {
-                message_id: id,
-                md5_of_message_body: "00000000000000000000000000000000".into(),
-                md5_of_message_attributes: None,
-                md5_of_message_system_attributes: None,
-                sequence_number: None,
-            })
-        })
-    }
-    fn send_message_batch<'a>(
-        &'a self,
-        _: &'a SendMessageBatchReq,
-    ) -> SqsFuture<'a, SendMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn receive_message<'a>(
-        &'a self,
-        _: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_message<'a>(&'a self, _: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn delete_message_batch<'a>(
-        &'a self,
-        _: &'a DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn change_message_visibility<'a>(
-        &'a self,
-        _: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        _: &'a ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn add_permission<'a>(&'a self, _: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn remove_permission<'a>(&'a self, _: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn tag_queue<'a>(&'a self, _: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn untag_queue<'a>(&'a self, _: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
-    }
-    fn list_queue_tags<'a>(&'a self, _: &'a ListQueueTagsReq) -> SqsFuture<'a, ListQueueTagsResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        _: &'a ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn start_message_move_task<'a>(
-        &'a self,
-        _: &'a StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        _: &'a CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        _: &'a ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_authz_info<'a>(&'a self, _: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-}
+use contracts::test_support::MemSlab;
 
 struct TestHarness {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
-    slab: Arc<CountingSlab>,
+    slab: Arc<MemSlab>,
     sqs: Arc<RecordingSqs>,
     engine: Arc<RdbEngine>,
 }
@@ -293,16 +30,18 @@ fn new_harness() -> TestHarness {
     let img = dir.path().join("rdb-test.img");
     let group = Group::create_image(&img, 32 << 20).expect("image");
     let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
-    let slab = Arc::new(CountingSlab::default());
+    let slab = Arc::new(MemSlab::default());
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
     let table_port: Arc<dyn TablePort> = tbl_engine;
     let platform = PlatformTableClient::new(table_port, ensure);
-    let sqs = Arc::new(RecordingSqs::default());
+    let sqs = Arc::new(RecordingSqs::with_lookup(
+        "https://sqs.us-east-1.gamja.local",
+    ));
     let router = Arc::new(SingleStoreRouter::new(Arc::clone(&store)));
     let engine = RdbEngine::open(
         router,
@@ -509,7 +248,7 @@ async fn slab_toast_offloads_large_columns_and_releases_on_update_and_delete() {
         )
         .await
         .unwrap();
-    assert_eq!(h.slab.live_refs(), 1);
+    assert_eq!(h.slab.live_refcounts(), 1);
 
     let sel = h
         .engine
@@ -527,7 +266,7 @@ async fn slab_toast_offloads_large_columns_and_releases_on_update_and_delete() {
         )
         .await
         .unwrap();
-    assert_eq!(h.slab.live_refs(), 1);
+    assert_eq!(h.slab.live_refcounts(), 1);
     let sel2 = h
         .engine
         .execute_statement(&s, "SELECT body FROM blobs WHERE id = 1", &[])
@@ -540,7 +279,7 @@ async fn slab_toast_offloads_large_columns_and_releases_on_update_and_delete() {
         .execute_statement(&s, "DELETE FROM blobs WHERE id = 1", &[])
         .await
         .unwrap();
-    assert_eq!(h.slab.live_refs(), 0);
+    assert_eq!(h.slab.live_refcounts(), 0);
 }
 
 #[tokio::test]
@@ -1078,8 +817,10 @@ async fn zero_copy_cow_sql_branching_time_travel_pg_catalog_and_rds_iam_roles() 
 async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_extents() {
     let dir = tempfile::tempdir().expect("tempdir");
     let img = dir.path().join("rdb-vec-restart.img");
-    let slab = Arc::new(CountingSlab::default());
-    let sqs = Arc::new(RecordingSqs::default());
+    let slab = Arc::new(MemSlab::default());
+    let sqs = Arc::new(RecordingSqs::with_lookup(
+        "https://sqs.us-east-1.gamja.local",
+    ));
 
     let open_engine = |create: bool| -> Arc<RdbEngine> {
         let group = if create {
@@ -1093,8 +834,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
             Arc::clone(&slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let table_port: Arc<dyn TablePort> = tbl_engine;
         let platform = PlatformTableClient::new(table_port, ensure);
         let router = Arc::new(SingleStoreRouter::new(Arc::clone(&store)));
@@ -1145,7 +885,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
         .await
         .unwrap();
         // Exactly 2 SlabFabric extents (1 per vector index directory).
-        assert_eq!(slab.live_refs(), 2);
+        assert_eq!(slab.live_refcounts(), 2);
 
         // Incremental INSERT, UPDATE, and DELETE must swap extents cleanly with 0 leaks.
         eng.execute_statement(
@@ -1165,7 +905,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
         eng.execute_statement(&s, "DELETE FROM items WHERE id = 4", &[])
             .await
             .unwrap();
-        assert_eq!(slab.live_refs(), 2);
+        assert_eq!(slab.live_refcounts(), 2);
 
         let db = eng
             .catalog()
@@ -1183,7 +923,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
         let reopened = open_engine(false);
         assert!(!reopened.vector_indexes().is_loaded((db_id, hnsw_oid)));
         assert!(!reopened.vector_indexes().is_loaded((db_id, spfresh_oid)));
-        assert_eq!(slab.live_refs(), 2);
+        assert_eq!(slab.live_refcounts(), 2);
 
         let top_l2 = reopened
             .execute_statement(
@@ -1221,7 +961,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
             .await
             .unwrap();
         assert!(!reopened.vector_indexes().is_loaded((db_id, hnsw_oid)));
-        assert_eq!(slab.live_refs(), 1);
+        assert_eq!(slab.live_refcounts(), 1);
     }
 
     // Reopen again, verify explicit hydrate_vector_indexes() warms remaining SPFresh index,
@@ -1231,7 +971,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
         assert_eq!(reopened2.hydrate_vector_indexes(&s.cluster).unwrap(), 1);
         assert!(!reopened2.vector_indexes().is_loaded((db_id, hnsw_oid)));
         assert!(reopened2.vector_indexes().is_loaded((db_id, spfresh_oid)));
-        assert_eq!(slab.live_refs(), 1);
+        assert_eq!(slab.live_refcounts(), 1);
 
         reopened2
             .execute_statement(&s, "DROP TABLE items", &[])
@@ -1239,7 +979,7 @@ async fn pgvector_indexes_survive_full_engine_reopen_with_zero_leaked_slab_exten
             .unwrap();
         assert!(!reopened2.vector_indexes().is_loaded((db_id, spfresh_oid)));
         assert_eq!(
-            slab.live_refs(),
+            slab.live_refcounts(),
             0,
             "zero SlabFabric extents may leak after DROP INDEX / DROP TABLE"
         );
@@ -1283,156 +1023,16 @@ impl model::time::Clock for AtomicTestClock {
     }
 }
 
-struct ToggleSqs {
-    fail_sends: std::sync::atomic::AtomicBool,
-    sent: Mutex<Vec<SendMessageReq>>,
-}
-
-impl ToggleSqs {
-    fn new(fail_initially: bool) -> Self {
-        Self {
-            fail_sends: std::sync::atomic::AtomicBool::new(fail_initially),
-            sent: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn set_fail(&self, fail: bool) {
-        self.fail_sends
-            .store(fail, std::sync::atomic::Ordering::Release);
-    }
-
-    fn messages(&self) -> Vec<SendMessageReq> {
-        self.sent.lock().clone()
-    }
-}
-
-impl SqsPort for ToggleSqs {
-    fn create_queue<'a>(&'a self, _: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        let url = format!("http://127.0.0.1:9324/{}/{}", req.namespace, req.queue_name);
-        Box::pin(async move { Ok(GetQueueUrlResp { queue_url: url }) })
-    }
-    fn delete_queue<'a>(&'a self, _: &'a DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_queues<'a>(&'a self, _: &'a ListQueuesReq) -> SqsFuture<'a, ListQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_attributes<'a>(
-        &'a self,
-        _: &'a GetQueueAttributesReq,
-    ) -> SqsFuture<'a, GetQueueAttributesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn set_queue_attributes<'a>(&'a self, _: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn purge_queue<'a>(&'a self, _: &'a PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        if self.fail_sends.load(std::sync::atomic::Ordering::Acquire) {
-            return Box::pin(async { Err(SqsError::internal("simulated SQS outage")) });
-        }
-        let cloned = req.clone();
-        self.sent.lock().push(cloned);
-        Box::pin(async {
-            Ok(SendMessageResp {
-                message_id: "msg-recovered".into(),
-                md5_of_message_body: "0".repeat(32),
-                md5_of_message_attributes: None,
-                md5_of_message_system_attributes: None,
-                sequence_number: None,
-            })
-        })
-    }
-    fn send_message_batch<'a>(
-        &'a self,
-        _: &'a SendMessageBatchReq,
-    ) -> SqsFuture<'a, SendMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn receive_message<'a>(
-        &'a self,
-        _: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_message<'a>(&'a self, _: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_message_batch<'a>(
-        &'a self,
-        _: &'a DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, DeleteMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn change_message_visibility<'a>(
-        &'a self,
-        _: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        _: &'a ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, ChangeMessageVisibilityBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        _: &'a ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, ListDeadLetterSourceQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn tag_queue<'a>(&'a self, _: &'a TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn untag_queue<'a>(&'a self, _: &'a UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_queue_tags<'a>(&'a self, _: &'a ListQueueTagsReq) -> SqsFuture<'a, ListQueueTagsResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn add_permission<'a>(&'a self, _: &'a AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn remove_permission<'a>(&'a self, _: &'a RemovePermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn start_message_move_task<'a>(
-        &'a self,
-        _: &'a StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        _: &'a CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, CancelMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        _: &'a ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, ListMessageMoveTasksResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_authz_info<'a>(&'a self, _: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-}
-
 #[tokio::test]
 async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards() {
     let dir = tempfile::tempdir().unwrap();
     let shard_paths: Vec<std::path::PathBuf> = (0..4)
         .map(|i| dir.path().join(format!("rdb-shard-{i}.img")))
         .collect();
-    let slab = Arc::new(CountingSlab::default());
-    let sqs = Arc::new(RecordingSqs::default());
+    let slab = Arc::new(MemSlab::default());
+    let sqs = Arc::new(RecordingSqs::with_lookup(
+        "https://sqs.us-east-1.gamja.local",
+    ));
 
     let open_four_shard_engine = |create: bool| -> Arc<RdbEngine> {
         let mut stores = Vec::with_capacity(4);
@@ -1451,8 +1051,7 @@ async fn tx_manager_commit_seq_survives_restart_monotonically_across_four_shards
             Arc::clone(&slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router: Arc<dyn rdb::RdbStoreRouter> = Arc::new(MultiShardRouter { stores });
         RdbEngine::open(
@@ -1535,13 +1134,13 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
     let img = dir.path().join("reaper.img");
     let group = Group::create_image(&img, 32 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-    let slab = Arc::new(CountingSlab::default());
+    let slab = Arc::new(MemSlab::default());
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
     let clock = Arc::new(AtomicTestClock::new(10_000));
     let cfg = RdbConfig {
@@ -1572,7 +1171,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
         .execute_statement(&s, "INSERT INTO blobs (id, body) VALUES (1, 'seed')", &[])
         .await
         .unwrap();
-    assert_eq!(slab.live_refs(), 0);
+    assert_eq!(slab.live_refcounts(), 0);
 
     // Tx1 acquires FOR UPDATE lock on row 1 and allocates a >= 4 KiB TOAST extent, then abandons!
     let tx1 = engine
@@ -1595,7 +1194,10 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
         )
         .await
         .unwrap();
-    assert!(slab.live_refs() > 0, "TOAST extent allocated during tx1");
+    assert!(
+        slab.live_refcounts() > 0,
+        "TOAST extent allocated during tx1"
+    );
     assert_eq!(engine.tx_manager().active_lock_count(), 1);
 
     // Tx2 fills MAX_ACTIVE_TXS=2 and cannot lock row 1 while tx1 is alive.
@@ -1627,7 +1229,7 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
     assert_eq!(engine.tx_manager().active_tx_count(), 0);
     assert_eq!(engine.tx_manager().active_lock_count(), 0);
     assert_eq!(
-        slab.live_refs(),
+        slab.live_refcounts(),
         0,
         "exact zero TOAST extent leak after idle tx reap"
     );
@@ -1651,8 +1253,10 @@ async fn tx_manager_reaps_abandoned_idle_txs_releasing_locks_and_toast_and_caps_
 async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_zero_residual() {
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("outbox-crash.img");
-    let slab = Arc::new(CountingSlab::default());
-    let sqs = Arc::new(ToggleSqs::new(true)); // SQS failing during initial commit!
+    let slab = Arc::new(MemSlab::default());
+    let sqs = Arc::new(RecordingSqs::with_lookup("http://127.0.0.1:9324"));
+    sqs.before_send
+        .arm(|| Err(model::Error::OutcomeUnknown("simulated SQS outage".into())));
 
     let open_engine = |create: bool| -> (Arc<Store>, Arc<RdbEngine>) {
         let group = if create {
@@ -1666,8 +1270,7 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
             Arc::clone(&slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let engine = RdbEngine::open(
             Arc::new(SingleStoreRouter::new(Arc::clone(&store))),
@@ -1719,7 +1322,7 @@ async fn tx_manager_atomic_kv_outbox_survives_sqs_outage_and_restart_drain_with_
     }
 
     // Restart engine after SQS recovers -> startup/background drain delivers & deletes outbox key!
-    sqs.set_fail(false);
+    sqs.before_send.clear();
     let (reopened_store, reopened_eng) = open_engine(false);
     let drained = reopened_eng.drain_pending_outbox().await.unwrap();
     assert_eq!(drained, 1);
@@ -1747,13 +1350,13 @@ fn rdb_catalog_cas_alloc_oid_concurrent_and_cross_node_epoch_invalidation() {
     let img = dir.path().join("catalog-cas.img");
     let group = Group::create_image(&img, 32 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-    let slab = Arc::new(CountingSlab::default());
+    let slab = Arc::new(MemSlab::default());
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
 
     // Two distinct RdbCatalog instances (simulating two nodes sharing _gamja.rdb.*).
@@ -1857,13 +1460,13 @@ async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() 
     let img = dir.path().join("bootstrap-role.img");
     let group = Group::create_image(&img, 32 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-    let slab = Arc::new(CountingSlab::default());
+    let slab = Arc::new(MemSlab::default());
     let tbl_engine = Arc::new(TableEngine::new(
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
     let cfg = RdbConfig {
         bootstrap_scram_verifier: Some(

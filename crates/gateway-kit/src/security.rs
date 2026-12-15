@@ -487,11 +487,9 @@ mod tests {
             put_quarantine_record_transact, quarantine_record_item, quarantine_record_key,
         },
         table::{
-            AttributeValue, DeleteItemReq, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-            GetItemReq, GetItemResp, KeyCondition, PartitionDirectoryPort,
-            PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PutItemReq,
-            QueryReq, QueryResp, TableId, TableName, TablePort, TableSchema, TransactWriteReq,
-            platform_specs::shield_quarantine_spec,
+            AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+            KeyCondition, PartitionDirectoryPort, PlatformTableEnsurePort, PutItemReq, QueryReq,
+            QueryResp, TablePort, TransactWriteReq, platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
@@ -685,32 +683,7 @@ mod tests {
     }
     contracts::test_support::impl_table_port!(ToggleShieldTable);
 
-    impl PartitionDirectoryPort for ToggleShieldTable {
-        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-            self.inner.get_table_schema(table_id)
-        }
-        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-            self.inner.get_table_schema_by_name(name)
-        }
-        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-            self.inner.get_directory(table_id)
-        }
-        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-            self.inner.route_key(table_id, pk_bytes)
-        }
-        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-            self.inner.is_platform_managed_table(table_id)
-        }
-    }
-
-    impl PlatformTableEnsurePort for ToggleShieldTable {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
-        }
-    }
+    contracts::delegate_table_metadata!(ToggleShieldTable, inner);
 
     pub(super) fn mount_shield_table(shield_table: Arc<ToggleShieldTable>) -> TableServices {
         let mut svc = TableServices::new(Arc::clone(&shield_table) as Arc<dyn TablePort>);

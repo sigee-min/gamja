@@ -617,111 +617,10 @@ impl VectorIndexRegistry {
 mod tests {
     mod migration;
     use super::*;
-    use bytes::Bytes;
-    use contracts::{
-        rdb::RdbErrorCode,
-        slab::{Codec, CompactReport, ContentId, SlabId},
-    };
-    use model::{Error, Result, cdc::Sketch};
-    use parking_lot::Mutex;
-    use std::io::Read;
+    use contracts::rdb::RdbErrorCode;
+    use contracts::test_support::MemSlab;
+    use model::{Error, Result};
     use volume::{Limits, device::Group};
-
-    #[derive(Default)]
-    struct CountingSlab {
-        pins: contracts::test_support::TestPins,
-        live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-        next_off: Mutex<u32>,
-        released_tokens: Mutex<std::collections::BTreeSet<[u8; 32]>>,
-    }
-
-    impl CountingSlab {
-        fn live_extents(&self) -> usize {
-            self.live.lock().len()
-        }
-
-        fn live_refcounts(&self) -> usize {
-            self.live.lock().values().map(|(_, rc)| *rc).sum()
-        }
-    }
-
-    impl SlabPort for CountingSlab {
-        contracts::test_slab_acquisitions!();
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            let mut off_guard = self.next_off.lock();
-            let off = *off_guard;
-            *off_guard = off.saturating_add(raw.len() as u32 + 64);
-            self.live
-                .lock()
-                .insert(off, (Bytes::copy_from_slice(raw), 1));
-            Ok(ExtentPtr {
-                content_id: ContentId::from_bytes(raw),
-                slab_id: SlabId(1),
-                byte_offset: off,
-                stored_len: raw.len() as u32,
-                raw_len: raw.len() as u32,
-                codec: Codec::Raw,
-                delta_base: None,
-            })
-        }
-
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-        }
-
-        fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            Ok(Vec::new())
-        }
-
-        fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-            Ok(vec![self.put(raw)?])
-        }
-
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
-                *rc += 1;
-                return Ok(*ptr);
-            }
-            Err(Error::NotFound)
-        }
-
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.live
-                .lock()
-                .get(&ptr.byte_offset)
-                .map(|(b, _)| b.clone())
-                .ok_or(Error::NotFound)
-        }
-
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            ptrs.iter().map(|p| self.get(p)).collect()
-        }
-
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            let mut live = self.live.lock();
-            if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
-                *rc = rc.saturating_sub(1);
-                if *rc == 0 {
-                    live.remove(&ptr.byte_offset);
-                }
-            }
-            Ok(())
-        }
-
-        fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-            let mut released = self.released_tokens.lock();
-            for (token, ptr) in items {
-                if released.insert(*token) {
-                    self.release(ptr)?;
-                }
-            }
-            Ok(())
-        }
-
-        fn compact(&self) -> Result<CompactReport> {
-            Ok(CompactReport::default())
-        }
-    }
 
     fn open_test_store(dir: &tempfile::TempDir, name: &str) -> Store {
         let group = Group::create_image(dir.path().join(name), 16 << 20).unwrap();
@@ -829,7 +728,7 @@ mod tests {
                     .collect();
 
                 let store = open_test_store(&dir, &format!("parity_{count}_{method:?}.img"));
-                let slab = CountingSlab::default();
+                let slab = MemSlab::default();
                 let registry = VectorIndexRegistry::new();
                 for deadline in [
                     None,
@@ -885,7 +784,7 @@ mod tests {
             // across upsert preparation, LIRE, moved records, record mappings,
             // and the final pre-publication gate.
             let baseline_store = open_test_store(&dir, &format!("baseline_{idx}.img"));
-            let baseline_slab = CountingSlab::default();
+            let baseline_slab = MemSlab::default();
             let baseline_reg = VectorIndexRegistry::new();
             let mut total_checks = 0usize;
             baseline_reg
@@ -906,7 +805,7 @@ mod tests {
             // checkpoint, including those inside the single LIRE mutation and
             // the final check immediately before persist_full_index.
             let store = open_test_store(&dir, &format!("cancel_{idx}.img"));
-            let slab = CountingSlab::default();
+            let slab = MemSlab::default();
             let registry = VectorIndexRegistry::new();
             for fail_at in 1..=total_checks {
                 let mut seen = 0usize;
@@ -955,7 +854,7 @@ mod tests {
     fn build_index_cancels_inside_bulk_training_and_rebalance_without_residuals() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_test_store(&dir, "bulk_cancel.img");
-        let slab = CountingSlab::default();
+        let slab = MemSlab::default();
         let registry = VectorIndexRegistry::new();
         let meta = test_meta(IndexMethod::Spfresh, 110);
         let key = (meta.db_id, meta.index_oid);
@@ -1011,7 +910,7 @@ mod tests {
     fn build_index_honors_expired_instant_deadline_without_publishing() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_test_store(&dir, "expired_deadline.img");
-        let slab = CountingSlab::default();
+        let slab = MemSlab::default();
         let registry = VectorIndexRegistry::new();
         let initial = sample_vectors(8);
 

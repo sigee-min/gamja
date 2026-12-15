@@ -5,10 +5,8 @@ use contracts::{
         DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
     },
     table::{
-        AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, MAX_QUERY_LIMIT,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-        PlatformTableEnsurePort, PutItemReq, PutItemResp, ReturnValues, ScanReq, TableId,
-        TableName, TablePort, TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp,
+        AttributeValue, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, PutItemResp,
+        ReturnValues, ScanReq, TablePort, TableScanPort, TransactWriteReq, TransactWriteResp,
         platform_specs::nfs_leases_spec,
     },
     test_support::MemTable,
@@ -129,32 +127,7 @@ impl contracts::test_support::TestTablePort for MemoryTableStore {
 }
 contracts::test_support::impl_table_port!(MemoryTableStore);
 
-impl PartitionDirectoryPort for MemoryTableStore {
-    fn get_table_schema(&self, table_id: TableId) -> model::Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> model::Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> model::Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for MemoryTableStore {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> model::Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(MemoryTableStore, inner);
 
 #[derive(Default)]
 pub struct WriteGate {

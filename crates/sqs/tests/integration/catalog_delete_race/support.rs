@@ -1,8 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     sqs::{CreateQueueReq, SqsPort},
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{
@@ -10,125 +8,22 @@ use contracts::{
         QueryResp, TablePort,
     },
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     future::Future,
-    io::Read,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use table::engine::TableEngine;
 use volume::{KvGuard, KvOp, Limits, Store, device::Group};
 
-#[derive(Default)]
-pub(crate) struct TestSlab {
-    next_id: AtomicU64,
-    blobs: Mutex<HashMap<[u8; 32], (usize, Bytes)>>,
-    applied: Mutex<HashSet<[u8; 32]>>,
-}
-
-impl TestSlab {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    pub(crate) fn live_blobs(&self) -> usize {
-        self.blobs.lock().len()
-    }
-}
-
-impl SlabPort for TestSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        let mut g = self.blobs.lock();
-        g.entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let mut g = self.blobs.lock();
-        let Some((rc, _)) = g.get_mut(&ptr.content_id.0) else {
-            return Err(Error::NotFound);
-        };
-        *rc += 1;
-        Ok(*ptr)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut g = self.blobs.lock();
-        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                g.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        let mut g = self.blobs.lock();
-        let mut applied = self.applied.lock();
-        for &(token, ptr) in items {
-            if applied.insert(token)
-                && let Some((rc, _)) = g.get_mut(&ptr.content_id.0)
-            {
-                if *rc <= 1 {
-                    g.remove(&ptr.content_id.0);
-                } else {
-                    *rc -= 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::ContentSlab;
 
 struct DirectDurability {
     pause: Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
@@ -338,7 +233,7 @@ impl TablePort for BarrierTablePort {
 
 pub(crate) struct Harness {
     _dir: tempfile::TempDir,
-    pub(crate) slab: Arc<TestSlab>,
+    pub(crate) slab: Arc<ContentSlab>,
     pub(crate) router: Arc<InstrumentedSqsRouter>,
     pub(crate) table: Arc<TableEngine>,
     pub(crate) barrier_table: Arc<BarrierTablePort>,
@@ -360,7 +255,7 @@ impl Harness {
             })
             .collect();
         let store = stores[0].clone();
-        let slab = TestSlab::new();
+        let slab = Arc::new(ContentSlab::default());
         let router = InstrumentedSqsRouter::new(stores);
         let table = Arc::new(TableEngine::new(
             Arc::clone(&store),

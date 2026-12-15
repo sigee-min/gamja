@@ -38,7 +38,7 @@ tonic-prost-build.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-contracts = { path = "../../crates/contracts", features = ["control"] }
+contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 

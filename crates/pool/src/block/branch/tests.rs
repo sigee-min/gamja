@@ -16,10 +16,10 @@ use contracts::{
     },
     branch::{BranchId, BranchScope, CreateBranchReq},
     routing::{OwnerEpoch, ShardId},
-    slab::{CompactReport, ExtentPtr, SlabPort, ZERO_BYTES},
+    slab::{ExtentPtr, SlabPort, ZERO_BYTES},
 };
-use model::{Error, Result, cdc::Sketch};
-use std::{cell::Cell, io::Read, sync::Arc};
+use model::{Error, Result};
+use std::{cell::Cell, sync::Arc};
 use volume::{Limits, Store, device::Group};
 
 const VOLUME: VolumeId = VolumeId([42; 16]);
@@ -105,39 +105,12 @@ impl SlabPort for WriteDuringSlabRead {
         Ok(Bytes::from_static(&ZERO_BYTES[..SECTOR_BYTES]))
     }
 
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        unreachable!()
-    }
-
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        unreachable!()
-    }
-
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        unreachable!()
-    }
-
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        unreachable!()
-    }
-
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        unreachable!()
-    }
-
+    contracts::reject_slab_writes!();
     fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
         unreachable!()
     }
 
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        unreachable!()
-    }
-
     fn release_batch(&self, _: &[ExtentPtr]) -> Result<()> {
-        unreachable!()
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
         unreachable!()
     }
 }

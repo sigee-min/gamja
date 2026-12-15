@@ -281,90 +281,21 @@ impl Drop for StagedExtents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slab::{Codec, CompactReport, ContentId, SlabId};
-    use bytes::Bytes;
-    use model::Error;
-    use parking_lot::Mutex;
-    use std::collections::BTreeMap;
-
-    #[derive(Default)]
-    struct CountingSlab {
-        live: Mutex<BTreeMap<u32, usize>>,
-        next_off: Mutex<u32>,
-    }
-
-    impl CountingSlab {
-        fn live_refs(&self) -> usize {
-            self.live.lock().values().sum()
-        }
-    }
-
-    impl SlabPort for CountingSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            let mut off_g = self.next_off.lock();
-            let off = *off_g;
-            *off_g = off.saturating_add(raw.len() as u32 + 16);
-            self.live.lock().insert(off, 1);
-            Ok(ExtentPtr {
-                content_id: ContentId::from_bytes(raw),
-                slab_id: SlabId(1),
-                byte_offset: off,
-                stored_len: raw.len() as u32,
-                raw_len: raw.len() as u32,
-                codec: Codec::Raw,
-                delta_base: None,
-            })
-        }
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-        }
-        fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            Ok(Vec::new())
-        }
-        fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-            Ok(vec![self.put(raw)?])
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            if let Some(rc) = self.live.lock().get_mut(&ptr.byte_offset) {
-                *rc += 1;
-                return Ok(*ptr);
-            }
-            Err(Error::NotFound)
-        }
-        fn get(&self, _ptr: &ExtentPtr) -> Result<Bytes> {
-            Err(Error::NotFound)
-        }
-        fn get_batch(&self, _ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            Ok(Vec::new())
-        }
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            let mut live = self.live.lock();
-            if let Some(rc) = live.get_mut(&ptr.byte_offset) {
-                *rc = rc.saturating_sub(1);
-                if *rc == 0 {
-                    live.remove(&ptr.byte_offset);
-                }
-            }
-            Ok(())
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            Ok(CompactReport::default())
-        }
-    }
+    use crate::test_support::MemSlab;
 
     #[test]
     fn scoped_slab_write_releases_on_drop_and_preserves_when_disarmed() {
-        let slab = CountingSlab::default();
+        let slab = MemSlab::default();
 
         // Armed drop rolls back automatically (simulating KV commit failure).
         {
             let mut guard = ScopedSlabWrite::new(&slab);
             let _p1 = guard.put(b"chunk-1").unwrap();
             let _p2 = guard.put(b"chunk-2").unwrap();
-            assert_eq!(slab.live_refs(), 2);
+            assert_eq!(slab.live_refcounts(), 2);
         }
         assert_eq!(
-            slab.live_refs(),
+            slab.live_refcounts(),
             0,
             "dropped armed ScopedSlabWrite must leak 0 extents"
         );
@@ -372,31 +303,31 @@ mod tests {
         // Disarming after KV commit retains extents.
         let committed = {
             let (p, guard) = ScopedSlabWrite::put_staged(&slab, b"committed").unwrap();
-            assert_eq!(slab.live_refs(), 1);
+            assert_eq!(slab.live_refcounts(), 1);
             let ptrs = guard.disarm_after_kv_commit();
             assert_eq!(ptrs, vec![p]);
             ptrs
         };
-        assert_eq!(slab.live_refs(), 1);
+        assert_eq!(slab.live_refcounts(), 1);
         slab.release_batch(&committed).unwrap();
-        assert_eq!(slab.live_refs(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
     }
 
     #[test]
     fn staged_extents_handles_savepoint_truncation_and_drop() {
-        let slab = Arc::new(CountingSlab::default());
+        let slab = Arc::new(MemSlab::default());
         let mut staged = StagedExtents::new(Arc::clone(&slab) as Arc<dyn SlabPort>);
         let _p1 = staged.put(b"before-sp").unwrap();
         let sp = staged.len();
         let _p2 = staged.put(b"after-sp-1").unwrap();
         let _p3 = staged.put(b"after-sp-2").unwrap();
-        assert_eq!(slab.live_refs(), 3);
+        assert_eq!(slab.live_refcounts(), 3);
 
         staged.truncate_and_release(sp);
         assert_eq!(staged.len(), 1);
-        assert_eq!(slab.live_refs(), 1);
+        assert_eq!(slab.live_refcounts(), 1);
 
         drop(staged);
-        assert_eq!(slab.live_refs(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
     }
 }

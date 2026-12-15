@@ -134,8 +134,7 @@ fn opening_failure_and_bounded_retry_survive_restart_and_promotion() -> Result<(
         for shard in 0..cluster.shard_count() {
             exercise_retry(&cluster, shard, &key)?;
         }
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for engine in cluster
             .primary_engines
             .iter()

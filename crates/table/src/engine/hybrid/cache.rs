@@ -361,10 +361,7 @@ mod tests {
         slab::SlabPort,
         table::{SparseMetric, SparseTokenizerMode},
     };
-    use std::{
-        sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
-    };
+    use std::time::Duration;
     use vector::sparse::PostingBlock;
 
     fn sample_pl(doc_id: u64, w: f32) -> PostingList {
@@ -403,48 +400,7 @@ mod tests {
         }
     }
 
-    struct CountingSlab(Arc<dyn SlabPort>, AtomicUsize);
-    impl SlabPort for CountingSlab {
-        fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
-            self.0.put(raw)
-        }
-        fn put_batch(
-            &self,
-            chunks: &[(&[u8], model::cdc::Sketch)],
-        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_batch(chunks)
-        }
-        fn put_stream(
-            &self,
-            input: &mut dyn std::io::Read,
-        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_stream(input)
-        }
-        fn put_aligned(
-            &self,
-            raw: &[u8],
-            frame_bytes: usize,
-        ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-            self.0.put_aligned(raw, frame_bytes)
-        }
-        fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
-            self.0.pin(ptr)
-        }
-        fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<bytes::Bytes> {
-            self.1.fetch_add(1, Ordering::Relaxed);
-            self.0.get(ptr)
-        }
-        fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-            self.1.fetch_add(ptrs.len(), Ordering::Relaxed);
-            self.0.get_batch(ptrs)
-        }
-        fn release(&self, ptr: &contracts::slab::ExtentPtr) -> Result<()> {
-            self.0.release(ptr)
-        }
-        fn compact(&self) -> Result<contracts::slab::CompactReport> {
-            self.0.compact()
-        }
-    }
+    use contracts::test_support::ReadSpy;
 
     #[test]
     fn sparse_hot_clock_sharding_and_cold_cache_hit() -> Result<()> {
@@ -546,10 +502,10 @@ mod tests {
             manifest_epoch: 1,
             buckets: BTreeMap::from([(bid, vec![ptr])]),
         });
-        let tier = Arc::new(CountingSlab(
-            local_slab,
-            std::sync::atomic::AtomicUsize::new(0),
-        ));
+        let tier = Arc::new(ReadSpy {
+            inner: local_slab,
+            reads: Default::default(),
+        });
         let ceng = TableEngine::new(
             store,
             tier.clone(),
@@ -558,21 +514,21 @@ mod tests {
         let hot = mk_sparse(None);
         let read = || hot.get_or_load_posting_list(&ceng, &snap, tid, sidx_id, term_id);
         let first = read()?.unwrap();
-        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
+        assert_eq!(tier.reads.count(), 1);
         assert!(Arc::ptr_eq(&first, &read()?.unwrap()));
-        assert_eq!(tier.1.swap(0, Ordering::Relaxed), 1);
+        assert_eq!(tier.reads.take(), 1);
         assert!(!Arc::ptr_eq(&first, &h1));
 
         let cc = mk_sparse(Some(cm));
         let c1 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
             .unwrap();
-        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
+        assert_eq!(tier.reads.count(), 1);
         let c2 = cc
             .get_or_load_posting_list(&ceng, &snap, TableId(20), sidx_id, term_id)?
             .unwrap();
         let perf = ceng.vector_perf_metrics();
-        assert_eq!(tier.1.load(Ordering::Relaxed), 1);
+        assert_eq!(tier.reads.count(), 1);
         assert!(Arc::ptr_eq(&c1, &c2));
         assert_eq!(perf.cold_cache_misses_total, 1);
         assert_eq!(perf.cold_cache_hits_total, 1);

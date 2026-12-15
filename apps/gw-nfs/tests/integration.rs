@@ -1264,49 +1264,7 @@ impl contracts::test_support::TestTablePort for FailingShieldTable {
 }
 contracts::test_support::impl_table_port!(FailingShieldTable);
 
-impl PartitionDirectoryPort for FailingShieldTable {
-    fn get_table_schema(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<contracts::table::TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-
-    fn get_table_schema_by_name(
-        &self,
-        name: &contracts::table::TableName,
-    ) -> Result<contracts::table::TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-
-    fn get_directory(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<contracts::table::PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-
-    fn route_key(
-        &self,
-        table_id: contracts::table::TableId,
-        pk_bytes: &[u8],
-    ) -> Result<contracts::table::PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-
-    fn is_platform_managed_table(&self, table_id: contracts::table::TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for FailingShieldTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &contracts::table::EnsurePlatformTablesRequest,
-    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(FailingShieldTable, inner);
 
 #[test]
 fn nfs_gateway_fails_closed_until_initial_security_sync_succeeds() -> Result<()> {

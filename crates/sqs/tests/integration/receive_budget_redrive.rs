@@ -5,16 +5,15 @@
 //! bounded RPC decoder (`decode_rpc_response`) without advancing deferred messages
 //! toward redrive/DLQ on `maxReceiveCount=1` queues.
 
-use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    slab::SlabPort,
     sqs::{
         CreateQueueReq, DeleteMessageReq, EXTENDED_MAX_MESSAGE_SIZE, MAX_SQS_DECODED_BYTES,
         MAX_SQS_WIRE_FRAME_BYTES, ReceiveMessageReq, ReceiveMessageResp, SendMessageReq,
         SqsMessageAttributeValue, SqsPort, estimate_receive_response_decoded_bytes,
     },
 };
-use model::{Error, Result, cdc::Sketch, time::Clock};
+use model::time::Clock;
 use parking_lot::Mutex;
 use sqs::{
     SqsConfig, SqsEngine, SqsRpcExtension,
@@ -22,8 +21,7 @@ use sqs::{
     cell::{QueueRuntime, store::CellDurableStore, wheel::TimingWheel},
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::Read,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -35,83 +33,7 @@ use transport::{
 };
 use volume::{Limits, Store, device::Group};
 
-#[derive(Default)]
-struct MemSlab {
-    next_id: AtomicU64,
-    blobs: Mutex<HashMap<[u8; 32], (usize, Bytes)>>,
-}
-
-impl SlabPort for MemSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        let mut blobs = self.blobs.lock();
-        blobs
-            .entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let mut blobs = self.blobs.lock();
-        if let Some((rc, _)) = blobs.get_mut(&ptr.content_id.0) {
-            *rc += 1;
-            Ok(*ptr)
-        } else {
-            Err(Error::NotFound)
-        }
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut blobs = self.blobs.lock();
-        if let Some((rc, _)) = blobs.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                blobs.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::ContentSlab;
 
 struct ManualClock(AtomicU64);
 
@@ -142,7 +64,7 @@ fn start_real_sqs_rpc_harness() -> (
     let dir = tempfile::tempdir().unwrap();
     let group = Group::create_image(dir.path().join("sqs.img"), 64 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-    let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
+    let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
     let tables = Arc::new(TableEngine::new(
         store.clone(),
         slab.clone(),
@@ -481,7 +403,7 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
     let dir = tempfile::tempdir().unwrap();
     let group = Group::create_image(dir.path().join("sqs-cap.img"), 64 << 20).unwrap();
     let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-    let slab: Arc<dyn SlabPort> = Arc::new(MemSlab::default());
+    let slab: Arc<dyn SlabPort> = Arc::new(ContentSlab::default());
     let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
     let now_ms = clock.now_ms();
     let wheel = Arc::new(Mutex::new(TimingWheel::new(now_ms)));

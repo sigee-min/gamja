@@ -273,7 +273,7 @@ mod tests {
     use super::*;
     use crate::SqsConfig;
     use contracts::{
-        slab::{CompactReport, ExtentPtr, SlabPort},
+        slab::SlabPort,
         sqs::{
             AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityBatchReq,
             ChangeMessageVisibilityReq, ClaimMessageByCursorReq, CreateQueueReq,
@@ -286,42 +286,13 @@ mod tests {
             function_account_dlq_queue_name, queue_aws_arn, queue_gamja_arn,
         },
     };
-    use model::{Error, cdc::Sketch};
+    use model::Error;
     use pki::PeerPrincipal;
-    use std::{collections::BTreeMap, io::Read};
+    use std::collections::BTreeMap;
     use table::engine::TableEngine;
     use volume::{Limits, Store, device::Group};
 
-    struct InlineSlab;
-    impl SlabPort for InlineSlab {
-        fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-            unreachable!()
-        }
-        fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            unreachable!()
-        }
-        fn release(&self, _: &ExtentPtr) -> Result<()> {
-            unreachable!()
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            unreachable!()
-        }
-    }
+    use contracts::test_support::InlineOnly;
 
     fn open_test_engine() -> (tempfile::TempDir, Arc<SqsEngine>, SqsRouteHandler) {
         let dir = tempfile::tempdir().unwrap();
@@ -332,7 +303,7 @@ mod tests {
 
     fn test_engine_from_group(group: Group) -> (Arc<SqsEngine>, SqsRouteHandler) {
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(
             store.clone(),
             slab.clone(),

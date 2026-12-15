@@ -162,7 +162,7 @@ async fn barrier_purge_and_attributes_serialize_with_delete_on_same_and_peer_eng
         .await
         .unwrap();
     assert!(h.kv_keys() > 0);
-    assert_eq!(h.slab.live_blobs(), 1);
+    assert_eq!(h.slab.live(), 1);
 
     let (entered_p, release_p) = h.barrier_table.arm_after_get_pause();
     let (e_purge, u2) = (Arc::clone(&engine), url2.clone());
@@ -193,7 +193,7 @@ async fn barrier_purge_and_attributes_serialize_with_delete_on_same_and_peer_eng
     );
     assert_eq!(h.router.active_pin_count(), 0);
     assert_eq!(h.kv_keys(), 0);
-    assert_eq!(h.slab.live_blobs(), 0);
+    assert_eq!(h.slab.live(), 0);
 
     engine.shutdown().await;
     peer.shutdown().await;
@@ -215,7 +215,7 @@ async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_
         .await
         .unwrap();
     assert!(h.kv_keys() > 0);
-    assert_eq!(h.slab.live_blobs(), 1);
+    assert_eq!(h.slab.live(), 1);
     assert_eq!(h.router.active_pin_count(), 1);
 
     // Pause a stale SetQueueAttributes after reading active record, then run an interrupted
@@ -334,7 +334,7 @@ async fn interrupted_delete_preserves_tombstone_against_updates_and_finishes_on_
 
     assert_eq!(h.router.active_pin_count(), 0);
     assert_eq!(h.kv_keys(), 0);
-    assert_eq!(h.slab.live_blobs(), 0);
+    assert_eq!(h.slab.live(), 0);
     assert!(
         restarted
             .list_queues(&ListQueuesReq {
@@ -376,7 +376,7 @@ async fn verify_replacement(h: &Harness, url: &str) {
     let reader = h.open_engine(false);
     assert_eq!(h.router.active_pin_count(), 1);
     assert_eq!(h.kv_keys(), 2); // live generation and replacement message
-    assert_eq!(h.slab.live_blobs(), 1);
+    assert_eq!(h.slab.live(), 1);
     let result = reader
         .receive_message(&contracts::sqs::ReceiveMessageReq {
             queue_url: url.into(),
@@ -393,7 +393,7 @@ async fn verify_replacement(h: &Harness, url: &str) {
         .unwrap();
     assert_eq!(h.router.active_pin_count(), 0);
     assert_eq!(h.kv_keys(), 0);
-    assert_eq!(h.slab.live_blobs(), 0);
+    assert_eq!(h.slab.live(), 0);
     reader.shutdown().await;
 }
 
@@ -538,7 +538,7 @@ async fn cold_open_after_unpin_cannot_restore_a_deleting_route() {
     assert_eq!(result.unwrap_err().code, SqsErrorCode::NonExistentQueue);
     assert_eq!(h.router.active_pin_count(), 0);
     assert_eq!(h.kv_keys(), 0);
-    assert_eq!(h.slab.live_blobs(), 0);
+    assert_eq!(h.slab.live(), 0);
     local.shutdown().await;
     peer.shutdown().await;
 }
@@ -591,7 +591,7 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
         };
         replay(&peer);
         assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live_blobs(), usize::from(size == 8192));
+        assert_eq!(h.slab.live(), usize::from(size == 8192));
         assert_eq!(peer.create_queue(&create).await.unwrap().queue_url, url);
         release.wait();
         assert_eq!(
@@ -599,7 +599,7 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
             SqsErrorCode::NonExistentQueue
         );
         assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live_blobs(), 0);
+        assert_eq!(h.slab.live(), 0);
         assert!(!h.router.pinned(&key));
         sender.shutdown().await;
         peer.shutdown().await;
@@ -624,7 +624,7 @@ async fn admitted_peer_send_cannot_commit_after_generation_cleanup() {
             .await
             .unwrap();
         assert_eq!(h.kv_keys(), 0);
-        assert_eq!(h.slab.live_blobs(), 0);
+        assert_eq!(h.slab.live(), 0);
         assert_eq!(h.router.active_pin_count(), 0);
         promoted.shutdown().await;
     }

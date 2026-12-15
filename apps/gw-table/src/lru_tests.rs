@@ -12,10 +12,9 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::{
-        AttributeType, CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, Item,
-        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PollCdcReq,
-        PollCdcResp, PutItemReq, PutItemResp, StreamConsumerPort, TableId, TableName, TableSchema,
-        VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AttributeType, GetItemReq, GetItemResp, Item, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionRange, PollCdcReq, PollCdcResp, PutItemReq,
+        PutItemResp, StreamConsumerPort, TableId, TableName, TableSchema,
     },
 };
 use model::{Error, Result};
@@ -110,14 +109,7 @@ impl TestTablePort for SplitAgent {
     }
 }
 impl_table_port!(SplitAgent, scan);
-impl VectorSearchPort for SplitAgent {
-    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-        Err(Error::NotFound)
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        Err(Error::NotFound)
-    }
-}
+contracts::reject_vector_search!(SplitAgent);
 impl StreamConsumerPort for SplitAgent {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)

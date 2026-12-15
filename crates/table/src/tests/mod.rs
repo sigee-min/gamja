@@ -13,7 +13,7 @@ mod wave18b_sentinel_rejector;
 mod wave18c_k4_harness;
 
 use crate::{
-    engine::{KvDurabilityPort, TableEngine, WriteContext},
+    engine::{TableEngine, WriteContext},
     keys,
     test_support::{
         del, full_schema, get, hybrid_schema, make_hybrid_item, make_item, mixed_unit_vec,
@@ -33,10 +33,7 @@ use contracts::table::{
 use model::{Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
 };
 
 fn lsi_q(tid: TableId, idx: Option<&str>, pk: &str, lim: usize) -> QueryReq {
@@ -604,27 +601,12 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
     Ok(())
 }
 
-#[derive(Default)]
-struct CountingBridge(AtomicU64, AtomicU64, AtomicU64);
-impl KvDurabilityPort for CountingBridge {
-    fn read_fence(&self, _: u64, _: Option<&[u8]>) -> Result<()> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-    fn before_write(&self, _: u64) -> Result<()> {
-        self.1.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-    fn after_commit(&self, _: u64, _: u64) -> Result<()> {
-        self.2.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-}
+use contracts::test_support::LocalDurability;
 
 #[test]
 fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let bridge = Arc::new(CountingBridge::default());
+    let bridge = Arc::new(LocalDurability::default());
     let src =
         TableEngine::with_bridge_for_test(open_store(&dir.path().join("src.img")), bridge.clone());
     let tid = TableId(501);
@@ -924,9 +906,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         (12, 12)
     );
     assert!(
-        bridge.0.load(Ordering::Relaxed) >= 2
-            && bridge.1.load(Ordering::Relaxed) >= 3
-            && bridge.2.load(Ordering::Relaxed) >= 3
+        bridge.reads.count() >= 2 && bridge.writes.count() >= 3 && bridge.approvals.count() >= 3
     );
     Ok(())
 }

@@ -2518,7 +2518,7 @@ fn interrupted_backfill_promotes_complete_object_and_fences_delayed_delete() -> 
     use contracts::auto_rag::{AUTO_RAG_PUBLICATION_PREFIX, AutoRagEventKind, AutoRagObjectEvent};
     use model::binary::contract::{assert_codec_contract, assert_rejects_legacy_json};
     let tag = "rag-promotion";
-    let mut cluster = K4TableCluster::new(tag)?;
+    let cluster = K4TableCluster::new(tag)?;
     let mut policy = test_policy()?;
     policy.policy_id = "nebula-orchards".into();
     policy.prefix_filter = "orchards/rare/".into();
@@ -2563,8 +2563,7 @@ fn interrupted_backfill_promotes_complete_object_and_fences_delayed_delete() -> 
         assert_codec_contract(&intent, Intent::encode, Intent::decode);
         assert_rejects_legacy_json(Intent::decode);
     }
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let promoted = K4TableCluster::open_at(tag, Some(dir.path()), true)?;
     let w = worker(&promoted);
     assert_eq!(w.recover_publications(1)?, 1);
@@ -2672,8 +2671,7 @@ fn metadata_cas_interruptions_resolve_from_durable_state_once() -> Result<()> {
             assert!(bridge.fired.load(Ordering::SeqCst));
             assert_eq!(result.is_err(), before);
         }
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         let engine = &cluster.primary_engines[2];
         let worker = AutoRagWorker::zero_egress(engine.clone());
         assert_eq!(worker.recover_publications(1)?, usize::from(before));
@@ -2726,8 +2724,7 @@ fn private_batch_interruptions_preserve_the_previous_version_on_promotion() -> R
             Some(&"interrupted private Auto-RAG batch")
         );
         assert_eq!(batch::query_object_items(engine, &schema, &pk)?, initial);
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         let engine = &cluster.primary_engines[2];
         let worker = AutoRagWorker::zero_egress(engine.clone());
         assert_eq!(worker.recover_publications(1)?, 1);
@@ -2752,7 +2749,7 @@ fn explicit_hidden_generation_keeps_serving_manifest_after_promotion() -> Result
     use crate::{auto_rag::AutoRagWorker, test_support::K4TableCluster};
     use contracts::table::TableGeneration;
     let tag = "hidden-publication";
-    let mut cluster = K4TableCluster::new(tag)?;
+    let cluster = K4TableCluster::new(tag)?;
     let policy = test_policy()?;
     let id = &policy.policy_id;
     let active = TableId(910);
@@ -2872,8 +2869,7 @@ fn explicit_hidden_generation_keeps_serving_manifest_after_promotion() -> Result
         assert_eq!(staged.source_etag.as_deref(), Some("pending"));
         (serving, staged)
     };
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let promoted = K4TableCluster::open_at(tag, Some(dir.path()), true)?;
     let engine = &promoted.primary_engines[2];
     let worker = AutoRagWorker::zero_egress(engine.clone());
@@ -3009,7 +3005,7 @@ fn cancelled_pending_ordinal_fences_delayed_pin_across_engines() -> Result<()> {
     };
     use contracts::{auto_rag::AUTO_RAG_PUBLICATION_PREFIX, slab::SlabPort};
     let tag = "cancel-pin";
-    let mut cluster = K4TableCluster::new(tag)?;
+    let cluster = K4TableCluster::new(tag)?;
     let mut policy = test_policy()?;
     policy.chunk_tokens = 4096;
     let table = TableId(910);
@@ -3052,8 +3048,7 @@ fn cancelled_pending_ordinal_fences_delayed_pin_across_engines() -> Result<()> {
             .1,
         1
     );
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let promoted = K4TableCluster::open_at(tag, Some(dir.path()), true)?;
     let engine = &promoted.primary_engines[2];
     let worker = AutoRagWorker::zero_egress(engine.clone());

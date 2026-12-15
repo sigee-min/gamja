@@ -241,8 +241,7 @@ fn missing_preimage_and_exact_budget_survive_promotion() -> Result<()> {
         }
         if round == 1 {
             // Reopen with the former follower images in the writable role.
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
         }
     }
     for engine in &cluster.primary_engines {
@@ -334,8 +333,7 @@ fn warm_page_cannot_overwrite_or_sweep_catch_up_after_promotion() -> Result<()> 
             cluster.restart();
         }
         if round == 2 {
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
         }
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
             let generations = || -> Result<_> {
@@ -408,8 +406,7 @@ fn completed_pages_are_content_bound_until_retirement() -> Result<()> {
         assert!(engine.seal_split_range(&seal).is_err());
         assert_eq!(engine.import_range_snapshot_for_op(&tail, 17)?, 0);
     }
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (i, engine) in cluster.primary_engines.iter().enumerate() {
         let before = cluster.primary_stores[i].generation()?;
         assert_eq!(engine.import_range_snapshot_for_op(&page, 17)?, 1);

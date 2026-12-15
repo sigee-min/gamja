@@ -8,16 +8,15 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabPort},
     table::{
         AttributeType, AttributeValue as Value, FilterExpr, Item, KeyCondition, TablePort,
         TableScanPort,
     },
 };
-use model::cdc::Sketch;
+
 use std::{
     cell::Cell,
-    io::Read,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -56,6 +55,7 @@ struct Reads<'a> {
 }
 
 impl SlabPort for Reads<'_> {
+    contracts::reject_slab_writes!();
     fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
         self.fetches.fetch_add(1, Ordering::Relaxed);
         let data = self.inner.ok_or(Error::NotFound)?.get(ptr)?;
@@ -68,27 +68,6 @@ impl SlabPort for Reads<'_> {
         self.bytes
             .fetch_add(data.iter().map(Bytes::len).sum(), Ordering::Relaxed);
         Ok(data)
-    }
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        panic!("read only")
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        panic!("read only")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        panic!("read only")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        panic!("read only")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        panic!("read only")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        panic!("read only")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        panic!("read only")
     }
 }
 

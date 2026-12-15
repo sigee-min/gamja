@@ -232,9 +232,8 @@ mod tests {
         use super::super::{ColdListExtent, ColdVectorManifest};
         use crate::{engine::TableEngine, test_support::temp_store};
         use bytes::Bytes;
-        use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort};
-        use model::{Error, Result, cdc::Sketch};
-        use std::io::Read;
+        use contracts::slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort};
+        use model::{Error, Result};
         use vector::{
             DistanceMetric, QuantizerKind,
             spfresh::{PostingListAppendScratch, PostingListLoader, SpfreshConfig},
@@ -246,21 +245,7 @@ mod tests {
         }
 
         impl SlabPort for SingleExtentSlab {
-            fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
+            contracts::reject_slab_writes!();
             fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
                 if ptr == &self.ptr {
                     Ok(self.payload.clone())
@@ -269,12 +254,6 @@ mod tests {
                 }
             }
             fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn release(&self, _: &ExtentPtr) -> Result<()> {
-                Err(Error::InvalidArgument("unused".into()))
-            }
-            fn compact(&self) -> Result<CompactReport> {
                 Err(Error::InvalidArgument("unused".into()))
             }
         }

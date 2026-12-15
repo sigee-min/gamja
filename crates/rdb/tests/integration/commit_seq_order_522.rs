@@ -3,17 +3,13 @@
 //! accuracy across concurrent writes, COW branches, and store reopen on a `K = 4` cluster.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    slab::SlabPort,
     storage::KvDurabilityPort,
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use parking_lot::{Condvar, Mutex};
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
@@ -23,8 +19,6 @@ use rdb::{
     },
 };
 use std::{
-    collections::BTreeMap,
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -37,122 +31,7 @@ use volume::{Limits, Store, device::Group};
 
 const SHARD_COUNT: usize = 4;
 
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
-
-#[derive(Default)]
-struct InMemSlab {
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    next_off: Mutex<u32>,
-}
-
-impl SlabPort for InMemSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off = self.next_off.lock();
-        let cur = *off;
-        *off = cur.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(cur, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: cur,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *rc += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
-            *rc = rc.saturating_sub(1);
-            if *rc == 0 {
-                live.remove(&ptr.byte_offset);
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::MemSlab;
 
 /// Deterministic bounded handshake coordinating two concurrent commits on the same store.
 ///
@@ -448,8 +327,8 @@ struct TestCluster {
     stores: Vec<Arc<Store>>,
     _cat_store: Arc<Store>,
     router: Arc<K4BarrierRouter>,
-    slab: Arc<InMemSlab>,
-    cat_slab: Arc<InMemSlab>,
+    slab: Arc<MemSlab>,
+    cat_slab: Arc<MemSlab>,
     engine: Arc<RdbEngine>,
 }
 
@@ -464,8 +343,8 @@ impl TestCluster {
             .map(|i| dir.path().join(format!("shard-{i}.img")))
             .collect();
         let cat_path = dir.path().join("catalog.img");
-        let slab = Arc::new(InMemSlab::default());
-        let cat_slab = Arc::new(InMemSlab::default());
+        let slab = Arc::new(MemSlab::default());
+        let cat_slab = Arc::new(MemSlab::default());
         let (stores, cat_store, router, engine) =
             Self::open_inner(&shard_paths, &cat_path, true, &slab, &cat_slab, config);
         Self {
@@ -485,8 +364,8 @@ impl TestCluster {
         shard_paths: &[PathBuf],
         cat_path: &Path,
         create: bool,
-        slab: &Arc<InMemSlab>,
-        cat_slab: &Arc<InMemSlab>,
+        slab: &Arc<MemSlab>,
+        cat_slab: &Arc<MemSlab>,
         config: RdbConfig,
     ) -> (
         Vec<Arc<Store>>,
@@ -516,8 +395,7 @@ impl TestCluster {
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router = Arc::new(K4BarrierRouter {
             clock: Arc::new(LogicalClock(AtomicUsize::new(0))),
@@ -1387,7 +1265,7 @@ mod branch_port {
         let port = RdbBranchAdapter::new(&c.engine, &main);
         assert!(port.list_branches(None).unwrap().is_empty());
         port.delete_branch(&delete).unwrap();
-        assert!(c.slab.live.lock().is_empty());
+        assert!(c.slab.live_extents() == 0);
         let snap = c.store_for_db("postgres").snapshot().unwrap();
         for p in [
             branch::keys::META,
@@ -1510,7 +1388,7 @@ mod branch_port {
             query_single_text(&c.engine, &sess("dev"), "SELECT val FROM docs").await,
             "before"
         );
-        assert!(c.slab.live.lock().is_empty());
+        assert!(c.slab.live_extents() == 0);
     }
 
     #[tokio::test]
@@ -1541,7 +1419,7 @@ mod branch_port {
             query_single_text(&c.engine, &main, "SELECT val FROM docs").await,
             "collision"
         );
-        assert!(c.slab.live.lock().is_empty());
+        assert!(c.slab.live_extents() == 0);
     }
 
     #[tokio::test]
@@ -1785,6 +1663,6 @@ mod branch_port {
                     .is_empty()
             );
         }
-        assert!(c.slab.live.lock().is_empty());
+        assert!(c.slab.live_extents() == 0);
     }
 }

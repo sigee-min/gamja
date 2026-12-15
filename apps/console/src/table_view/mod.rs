@@ -306,10 +306,9 @@ fn merge_telemetry(
 mod fanout_tests {
     use super::*;
     use contracts::table::{
-        AbortTransactReq, AttributeType, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-        HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema, MultiVectorQueryReq,
-        MultiVectorQueryResp, PartitionRange, PollCdcReq, PollCdcResp, ProvisionedThroughput,
-        StreamConsumerPort, TableName, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AttributeType, CommitTransactReq, KeyAttribute, KeySchema,
+        PartitionRange, PollCdcReq, PollCdcResp, ProvisionedThroughput, StreamConsumerPort,
+        TableName,
     };
     use model::{Error, Result};
     use parking_lot::{Condvar, Mutex};
@@ -398,20 +397,7 @@ mod fanout_tests {
     }
     contracts::test_support::impl_table_port!(StubTableNode);
 
-    impl VectorSearchPort for StubTableNode {
-        fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-            Err(Error::NotFound)
-        }
-        fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-            Err(Error::NotFound)
-        }
-        fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
-            Err(Error::NotFound)
-        }
-        fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-            Err(Error::NotFound)
-        }
-    }
+    contracts::reject_vector_search!(StubTableNode);
 
     impl StreamConsumerPort for StubTableNode {
         fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {

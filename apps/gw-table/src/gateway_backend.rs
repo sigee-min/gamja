@@ -819,14 +819,7 @@ mod tests {
         }
         impl_table_port!(ClusterPort, scan);
 
-        impl VectorSearchPort for ClusterPort {
-            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-                Err(Error::NotFound)
-            }
-            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-                Err(Error::NotFound)
-            }
-        }
+        contracts::reject_vector_search!(ClusterPort);
 
         impl StreamConsumerPort for ClusterPort {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
@@ -949,7 +942,6 @@ mod tests {
         use contracts::table::{
             AttributeType, GetItemReq, KeyAttribute, KeySchema, PartitionDirectoryPort,
             PartitionDirectorySnapshot, PartitionRange, ProvisionedThroughput, PutItemReq,
-            VectorSearchPort,
         };
         use std::collections::BTreeMap;
 
@@ -1172,14 +1164,7 @@ mod tests {
         impl TestTablePort for DirectDdlPort {}
         impl_table_port!(DirectDdlPort, scan);
 
-        impl VectorSearchPort for DirectDdlPort {
-            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-                Err(Error::NotFound)
-            }
-            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-                Err(Error::NotFound)
-            }
-        }
+        contracts::reject_vector_search!(DirectDdlPort);
 
         impl StreamConsumerPort for DirectDdlPort {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
@@ -1392,14 +1377,7 @@ mod tests {
             }
         }
         impl_table_port!(GroupScopedPort, scan);
-        impl VectorSearchPort for GroupScopedPort {
-            fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-                Err(Error::NotFound)
-            }
-            fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-                Err(Error::NotFound)
-            }
-        }
+        contracts::reject_vector_search!(GroupScopedPort);
         impl StreamConsumerPort for GroupScopedPort {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)

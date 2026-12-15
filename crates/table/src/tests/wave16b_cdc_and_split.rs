@@ -26,7 +26,7 @@ use std::{
     io::Read,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -624,8 +624,7 @@ fn ordered_page(mixed: bool) -> Result<()> {
     assert!(import(6).is_err());
     assert_eq!(stats(), before);
     drop(dst);
-    std::mem::swap(&mut c.primary_paths, &mut c.follower_paths);
-    c.restart();
+    c.promote();
     let dst = &c.primary_engines[1];
     assert_eq!(dst.import_range_snapshot_for_op(&page, 7)?, 66);
     let metrics = dst.table_metrics(id)?;
@@ -769,23 +768,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     // Simulate a KV commit failure while the snapshot extents are still owned by
     // the source and destination: a stale snapshot after their deletion is not
     // a valid rollback fixture.
-    struct FailImportBridge {
-        fail_commits: AtomicBool,
-    }
-    impl KvDurabilityPort for FailImportBridge {
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-            if self.fail_commits.load(Ordering::SeqCst) {
-                return Err(Error::Io(std::io::Error::other(
-                    "injected split import KV commit failure",
-                )));
-            }
-            Ok(false)
-        }
-    }
-
-    let fail_bridge = Arc::new(FailImportBridge {
-        fail_commits: AtomicBool::new(false),
-    });
+    let fail_bridge = Arc::new(contracts::test_support::LocalDurability::default());
     let dst2_fabric = open_cluster_slab_fabric(dir.path(), "dst2-meta", 3, &shard_tx)?;
     let dst2_spy = RefCountSpySlab::wrap(Arc::clone(&dst2_fabric) as Arc<dyn SlabPort>);
     let dst2 = TableEngine::with_bridge(
@@ -798,7 +781,9 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
     dst2.create_table(src.get_table_schema(tid)?.as_ref())?;
     let table_prefix = keys::table_prefix(tid)?;
     let keys_before = count_prefix(&dst2.store().snapshot()?, &table_prefix)?;
-    fail_bridge.fail_commits.store(true, Ordering::SeqCst);
+    fail_bridge
+        .commit
+        .fail_io_after(0, "injected split import KV commit failure");
     let err = dst2.import_range_snapshot_for_op(&page, 23).unwrap_err();
     assert!(
         matches!(&err, Error::Io(e) if e.to_string() == "injected split import KV commit failure"),

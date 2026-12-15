@@ -8,13 +8,11 @@ use contracts::{
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     table::{
-        AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, CompactVectorsReq,
-        CompactVectorsResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, Item,
-        KeyAttribute, KeySchema, MultiVectorQueryReq, MultiVectorQueryResp,
-        PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
-        ProvisionedThroughput, PutItemReq, PutItemResp, ReturnValues, StreamConsumerPort, TableId,
-        TableMetricsSnapshot, TableOwnership, TablePort, TableSchema, VectorQueryReq,
-        VectorQueryResp, VectorSearchPort,
+        AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, GetItemReq,
+        GetItemResp, Item, KeyAttribute, KeySchema, PartitionDirectorySnapshot, PartitionId,
+        PartitionRange, PollCdcReq, PollCdcResp, ProvisionedThroughput, PutItemReq, PutItemResp,
+        ReturnValues, StreamConsumerPort, TableId, TableMetricsSnapshot, TableOwnership, TablePort,
+        TableSchema,
     },
 };
 use model::{Error, Result};
@@ -66,20 +64,7 @@ impl contracts::test_support::TestTablePort for CountingStubPort {
 }
 contracts::test_support::impl_table_port!(CountingStubPort);
 
-impl VectorSearchPort for CountingStubPort {
-    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-        Err(Error::NotFound)
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        Err(Error::NotFound)
-    }
-    fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
-        Err(Error::NotFound)
-    }
-    fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        Err(Error::NotFound)
-    }
-}
+contracts::reject_vector_search!(CountingStubPort);
 
 impl StreamConsumerPort for CountingStubPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {

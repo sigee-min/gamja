@@ -180,8 +180,7 @@ fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
             Ok(())
         };
         check_hits(&cluster)?;
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         check_hits(&cluster)?;
     }
     Ok(())
@@ -666,77 +665,17 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
 
 #[test]
 fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Result<()> {
-    use crate::engine::{KvDurabilityPort, TableEngine};
-    use crate::test_support::{K4TableCluster, ReplicatedTableKvBridge};
+    use crate::engine::TableEngine;
+    use crate::test_support::{
+        CommitTarget, K4TableCluster, RecordingBridge, ReplicatedTableKvBridge,
+    };
     use contracts::auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX};
-    use parking_lot::Mutex;
-
-    struct FencingRagBridge {
-        replica: Arc<ReplicatedTableKvBridge>,
-        fenced: AtomicBool,
-        fail_commit: AtomicBool,
-        before_writes: AtomicUsize,
-        after_commits: AtomicUsize,
-        commits: Mutex<Vec<(TableId, Vec<u8>)>>,
-    }
-
-    impl FencingRagBridge {
-        fn new(replica: Arc<ReplicatedTableKvBridge>) -> Self {
-            Self {
-                replica,
-                fenced: AtomicBool::new(false),
-                fail_commit: AtomicBool::new(false),
-                before_writes: AtomicUsize::new(0),
-                after_commits: AtomicUsize::new(0),
-                commits: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn reset(&self) {
-            self.before_writes.store(0, Ordering::Relaxed);
-            self.after_commits.store(0, Ordering::Relaxed);
-            self.commits.lock().clear();
-        }
-    }
-
-    impl KvDurabilityPort for FencingRagBridge {
-        fn before_write(&self, _scope_id: u64) -> Result<()> {
-            self.before_writes.fetch_add(1, Ordering::Relaxed);
-            if self.fenced.load(Ordering::Acquire) {
-                return Err(Error::OutcomeUnknown("rag bridge fenced".into()));
-            }
-            Ok(())
-        }
-
-        fn commit_conditional_kv_ops(
-            &self,
-            scope_id: u64,
-            encoded: &[u8],
-        ) -> Result<contracts::storage::KvCommitStatus> {
-            self.commit_kv_ops(scope_id, encoded)?;
-            Ok(contracts::storage::KvCommitStatus::Committed)
-        }
-
-        fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
-            if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
-                return Err(Error::OutcomeUnknown("rag quorum lost".into()));
-            }
-            self.replica.commit_kv_ops(scope_id, buf)?;
-            self.commits.lock().push((TableId(scope_id), buf.to_vec()));
-            Ok(true)
-        }
-
-        fn after_commit(&self, _scope_id: u64, _gen: u64) -> Result<()> {
-            self.after_commits.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
 
     let cluster = K4TableCluster::new("rag-bridge")?;
     let store = cluster.primary_stores[2].clone();
     let replica =
         ReplicatedTableKvBridge::primary(store.clone(), cluster.follower_stores[2].clone());
-    let bridge = Arc::new(FencingRagBridge::new(replica));
+    let bridge = RecordingBridge::new(CommitTarget::Replica(replica));
     let engine = TableEngine::with_bridge(
         store,
         bridge.clone(),
@@ -767,14 +706,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     let healthy = AutoRagWorker::new(engine.clone(), Arc::new(MockEmbedder::new(4, false)));
     bridge.reset();
     healthy.upsert_policy(&pol)?;
-    assert_eq!(
-        (
-            bridge.before_writes.load(Ordering::Relaxed),
-            bridge.commits.lock().len(),
-            bridge.after_commits.load(Ordering::Relaxed),
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!(bridge.counts(), (1, 1, 1));
     assert!(
         bridge.commits.lock()[0]
             .1
@@ -847,7 +779,7 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     );
 
     // 4. Fenced bridge rejects upsert_policy, delete_policy, and event DLQ/idx commits fail-closed.
-    bridge.fenced.store(true, Ordering::Release);
+    bridge.fence();
     let pol2 = mk_pol(
         "rag-bridge-blocked",
         "corpus",
@@ -891,8 +823,8 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     );
 
     // 5. Failing commit_kv_ops after staging fails closed without mutating Store.
-    bridge.fenced.store(false, Ordering::Release);
-    bridge.fail_commit.store(true, Ordering::Release);
+    // Restore admission only. Quorum must still reject the commit.
+    bridge.calls.before.clear();
     assert!(matches!(
         healthy.upsert_policy(&pol2),
         Err(Error::OutcomeUnknown(_))

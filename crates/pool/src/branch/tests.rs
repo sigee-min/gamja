@@ -654,9 +654,8 @@ fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Resu
     let id = BranchId::parse("protected")?;
     branches.pin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
     let latest = branches.put_main(b"k", b"after")?;
-    let interrupted = branches.with_durability(Arc::new(
-        object_history_index::InterruptAfterCutRelease::default(),
-    ));
+    let interrupted =
+        branches.with_durability(Arc::new(object_history_index::interrupt_after_cut_release()));
     assert!(matches!(
         interrupted.prune_history_through(None),
         Err(model::Error::OutcomeUnknown(_))
@@ -2506,45 +2505,25 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
     Ok(())
 }
 
+fn interrupt_deletion_on_write(bridge: &contracts::test_support::LocalDurability, write: usize) {
+    bridge.before.clear();
+    bridge.before.arm_at(move |n| {
+        if n == write {
+            return Err(model::Error::OutcomeUnknown(
+                "simulated crash during branch deletion".into(),
+            ));
+        }
+        Ok(())
+    });
+}
+
 #[test]
 fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly() -> model::Result<()>
 {
-    use contracts::storage::KvDurabilityPort;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct FailAfterFenceBridge {
-        commits: AtomicUsize,
-        fail_on_commit_num: AtomicUsize,
-    }
-
-    impl KvDurabilityPort for FailAfterFenceBridge {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
-            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
-            if fail_at > 0 && n == fail_at {
-                return Err(model::Error::OutcomeUnknown(
-                    "simulated crash after branch deletion fence".into(),
-                ));
-            }
-            Ok(())
-        }
-
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
-            Ok(false)
-        }
-
-        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
-            Ok(())
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("b7-delete-fence.img");
     let store = open_test_store(&img, 64 << 20);
-    let bridge = Arc::new(FailAfterFenceBridge {
-        commits: AtomicUsize::new(0),
-        fail_on_commit_num: AtomicUsize::new(0),
-    });
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
     let branches = BranchStore::with_bridge(
         Arc::clone(&store),
         bridge.clone(),
@@ -2570,10 +2549,7 @@ fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly()
     // Inject crash on the 2nd commit inside delete_branch:
     // Commit #1 = durable BranchStatus::Deleted fence (succeeds!).
     // Commit #2 = first overlay cleanup batch (fails with simulated crash!).
-    let base_commits = bridge.commits.load(Ordering::Acquire);
-    bridge
-        .fail_on_commit_num
-        .store(base_commits + 2, Ordering::Release);
+    interrupt_deletion_on_write(&bridge, 2);
 
     let err = branches
         .delete_branch(&DeleteBranchReq {
@@ -2604,7 +2580,7 @@ fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly()
     drop(snap);
 
     // Clear fault injection and simulate restart recovery via `resume_pending_deletions`.
-    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    bridge.before.clear();
     drop(branches);
     drop(store);
 
@@ -2646,39 +2622,10 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
 -> model::Result<()> {
     use crate::backup::{SealWormSnapshotReq, WormLockStore};
     use contracts::shield::WormLockTarget;
-    use contracts::storage::KvDurabilityPort;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct FailNthCommitBridge {
-        commits: AtomicUsize,
-        fail_on_commit_num: AtomicUsize,
-    }
-    impl KvDurabilityPort for FailNthCommitBridge {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
-            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
-            if fail_at > 0 && n == fail_at {
-                return Err(model::Error::OutcomeUnknown(
-                    "simulated crash during branch deletion".into(),
-                ));
-            }
-            Ok(())
-        }
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
-            Ok(false)
-        }
-        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
-            Ok(())
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("b7-worm-recovery.img");
     let store = open_test_store(&img, 64 << 20);
-    let bridge = Arc::new(FailNthCommitBridge {
-        commits: AtomicUsize::new(0),
-        fail_on_commit_num: AtomicUsize::new(0),
-    });
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
     let branches = BranchStore::with_bridge(
         Arc::clone(&store),
         bridge.clone(),
@@ -2730,8 +2677,7 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
 
     // Fence `b_err` and `b_ok` with simulated crash after the durable fence commit.
     for b in [&b_err, &b_ok] {
-        let base = bridge.commits.load(Ordering::Acquire);
-        bridge.fail_on_commit_num.store(base + 2, Ordering::Release);
+        interrupt_deletion_on_write(&bridge, 2);
         assert!(matches!(
             branches.delete_branch(&DeleteBranchReq {
                 branch_id: b.clone()
@@ -2742,8 +2688,7 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
 
     // Inject failure on the 1st commit of `resume_pending_deletions` (which hits `b_err`, since
     // `b_worm` is skipped before any commit!). `b_ok` MUST still be drained instead of halting!
-    let base = bridge.commits.load(Ordering::Acquire);
-    bridge.fail_on_commit_num.store(base + 1, Ordering::Release);
+    interrupt_deletion_on_write(&bridge, 1);
     let err = branches.resume_pending_deletions().unwrap_err();
     assert!(matches!(err, model::Error::OutcomeUnknown(_)));
 
@@ -2770,7 +2715,7 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
     drop(snap);
 
     // Clear fault injection: retry drains `b_err` and skips `b_worm` cleanly returning Ok(1).
-    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    bridge.before.clear();
     assert_eq!(branches.resume_pending_deletions()?, 1);
     assert_eq!(branches.resume_pending_deletions()?, 0);
     let snap2 = store.snapshot()?;
@@ -2787,39 +2732,10 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
 fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<()> {
     use crate::backup::{SealWormSnapshotReq, WormLockStore};
     use contracts::shield::WormLockTarget;
-    use contracts::storage::KvDurabilityPort;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    struct FailNthCommitBridge {
-        commits: AtomicUsize,
-        fail_on_commit_num: AtomicUsize,
-    }
-    impl KvDurabilityPort for FailNthCommitBridge {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            let n = self.commits.fetch_add(1, Ordering::AcqRel) + 1;
-            let fail_at = self.fail_on_commit_num.load(Ordering::Acquire);
-            if fail_at > 0 && n == fail_at {
-                return Err(model::Error::OutcomeUnknown(
-                    "simulated crash after branch deletion fence".into(),
-                ));
-            }
-            Ok(())
-        }
-        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> model::Result<bool> {
-            Ok(false)
-        }
-        fn after_commit(&self, _scope_id: u64, _generation: u64) -> model::Result<()> {
-            Ok(())
-        }
-    }
-
     let dir = tempfile::tempdir()?;
     let img = dir.path().join("b7-worm-mutex.img");
     let store = open_test_store(&img, 64 << 20);
-    let bridge = Arc::new(FailNthCommitBridge {
-        commits: AtomicUsize::new(0),
-        fail_on_commit_num: AtomicUsize::new(0),
-    });
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
     let branches = Arc::new(BranchStore::with_bridge(
         Arc::clone(&store),
         bridge.clone(),
@@ -2838,15 +2754,14 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
     let view = branches.open_view(&b_fenced, None)?;
     view.put(b"k1", b"v1")?;
     drop(view);
-    let base = bridge.commits.load(Ordering::Acquire);
-    bridge.fail_on_commit_num.store(base + 2, Ordering::Release);
+    interrupt_deletion_on_write(&bridge, 2);
     assert!(matches!(
         branches.delete_branch(&DeleteBranchReq {
             branch_id: b_fenced.clone()
         }),
         Err(model::Error::OutcomeUnknown(_))
     ));
-    bridge.fail_on_commit_num.store(0, Ordering::Release);
+    bridge.before.clear();
 
     let seal_err = worm
         .seal_worm_snapshot(&SealWormSnapshotReq {

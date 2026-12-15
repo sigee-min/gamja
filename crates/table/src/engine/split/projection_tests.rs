@@ -9,7 +9,7 @@ use crate::{
     },
 };
 use contracts::{
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::{ExtentPtr, SlabPort},
     table::{
         AttributeValue, GlobalSecondaryIndex, PlatformService, Projection, QuantizationKind,
         TableKey, TableOwnership, TablePort,
@@ -218,32 +218,12 @@ fn pinned_and_inline_projection_parity_across_restart_and_failover() -> Result<(
 struct LocalReader(Arc<dyn SlabPort>);
 
 impl SlabPort for LocalReader {
+    contracts::reject_slab_writes!();
     fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
         self.0.get(ptr)
     }
     fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
         self.0.get_batch(ptrs)
-    }
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        panic!("unexpected write")
-    }
-    fn put_batch(&self, _: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn put_stream(&self, _: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        panic!("unexpected pin")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        panic!("unexpected release")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        panic!("unexpected compact")
     }
 }
 
@@ -333,8 +313,7 @@ fn large_platform_split_replaces_reconciles_and_purges_after_promotion() -> Resu
         }
         let keys = vec![vec![key.clone()]; cluster.shard_count()];
         assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for engine in &cluster.primary_engines {
             assert_eq!(get(engine, id, key.clone(), true)?.as_ref(), Some(&item));
             assert!(get(engine, id, tkey("stale", Some(1)), true)?.is_none());
@@ -480,8 +459,7 @@ fn invalid_pinned_pages_unwind_before_publication_across_promotion() -> Result<(
             import_pages(&cluster, &valid, &valid, 72, round != 0)?;
             let keys = vec![vec![key.clone()]; cluster.shard_count()];
             assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
             for engine in cluster
                 .primary_engines
                 .iter()

@@ -38,7 +38,7 @@ max-threads = 4
 max-threads = 2
 
 [test-groups.ci-metrics-serial]
-# Serializes bench::ci_metrics (paired with threads-required = 2) while respecting the sync guard rule that max-threads is never 1.
+# Serializes metrics binaries (paired with threads-required = 2) while respecting the sync guard rule that max-threads is never 1.
 max-threads = 2
 
 [profile.default]
@@ -95,7 +95,7 @@ test-group = "controller-scale-serial"
 threads-required = 2
 
 [[profile.default.overrides]]
-filter = 'binary_id(bench::ci_metrics)'
+filter = 'binary_id(bench::ci_metrics) | binary_id(gamja-autopilot::integration)'
 test-group = 'ci-metrics-serial'
 threads-required = 2
 

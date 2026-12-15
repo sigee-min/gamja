@@ -22,6 +22,7 @@ from artifacts import (
 from ci_policy import (
     DEPLOY_UNIT,
     UI_DIST_DIRS,
+    UI_STAMP,
     ARCHIVE_FILE,
     ARCHIVE_TOOL,
     ARCHIVE_ZSTD_ARGS,
@@ -138,7 +139,10 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         if scope["smoke"] and DEPLOY_UNIT in plan["assignments"][job - 1]:
             runtime.update(UI_DIST_DIRS)
         for rel in sorted(runtime):
-            shutil.copytree(workspace / rel, overlay / rel)
+            dest = overlay / rel
+            shutil.copytree(workspace / rel, dest)
+            if rel in UI_DIST_DIRS:
+                (dest / ".gamja-inputs").rename(dest / UI_STAMP)
 
     # Each disjoint Cargo group is compiled once. Finish its parallel archive
     # passes before the next group can change Cargo's feature resolution.
@@ -192,7 +196,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             ))
             for j in jobs:
                 shard_bytes[j - 1] += paths[j - 1].stat().st_size
-            sizes.update(content_key_sizes(json.loads(binaries_json.read_text()), workspace / "target", path_bytes))
+            sizes.update(content_key_sizes(json.loads(binaries_json.read_text()), workspace / "target", path_bytes, metrics_hotpath=hotpath))
         except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
             proof.append(f"cannot verify archive inventory: {exc}")
         if proof:

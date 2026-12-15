@@ -1,10 +1,8 @@
 use contracts::{
     table::{
         AbortTransactReq, BatchWriteReq, BatchWriteResp, CommitTransactReq, DeleteItemReq,
-        DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-        PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp,
-        PutItemReq, PutItemResp, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp,
+        DeleteItemResp, PlatformTableClient, PrepareTransactReq, PrepareTransactResp, PutItemReq,
+        PutItemResp, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
     test_support::MemTable,
 };
@@ -12,14 +10,7 @@ use model::{Error, Result};
 use std::sync::Arc;
 struct FailingWriteTable(MemTable);
 
-impl PlatformTableEnsurePort for FailingWriteTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.0.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_platform_ensure!(FailingWriteTable, 0);
 
 impl contracts::test_support::TestTablePort for FailingWriteTable {
     fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {

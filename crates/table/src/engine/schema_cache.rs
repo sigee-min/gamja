@@ -767,9 +767,10 @@ mod tests {
                 assert_binding(writer, &name, next)?;
             }
             if round == 0 {
-                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+                cluster.promote();
+            } else {
+                cluster.restart();
             }
-            cluster.restart();
             for engine in cluster
                 .primary_engines
                 .iter()
@@ -959,9 +960,10 @@ mod tests {
                 interleave_peer_revision(writer, follower, a, b)?;
             }
             if round == 0 {
-                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+                cluster.promote();
+            } else {
+                cluster.restart();
             }
-            cluster.restart();
             for engine in cluster
                 .primary_engines
                 .iter()

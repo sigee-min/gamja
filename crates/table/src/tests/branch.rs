@@ -383,96 +383,10 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
 #[test]
 fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_closed_when_fenced()
 -> model::Result<()> {
-    use crate::engine::KvDurabilityPort;
-    use parking_lot::Mutex;
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-
-    struct FencingBranchBridge {
-        store: Arc<volume::Store>,
-        fenced: AtomicBool,
-        fail_commit: AtomicBool,
-        before_writes: AtomicU64,
-        after_commits: AtomicU64,
-        commits: Mutex<Vec<(TableId, Vec<u8>)>>,
-    }
-
-    impl FencingBranchBridge {
-        fn new(store: Arc<volume::Store>) -> Self {
-            Self {
-                store,
-                fenced: AtomicBool::new(false),
-                fail_commit: AtomicBool::new(false),
-                before_writes: AtomicU64::new(0),
-                after_commits: AtomicU64::new(0),
-                commits: Mutex::new(Vec::new()),
-            }
-        }
-
-        fn reset(&self) {
-            self.before_writes.store(0, Ordering::Relaxed);
-            self.after_commits.store(0, Ordering::Relaxed);
-            self.commits.lock().clear();
-        }
-    }
-
-    impl KvDurabilityPort for FencingBranchBridge {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            self.before_writes.fetch_add(1, Ordering::Relaxed);
-            if self.fenced.load(Ordering::Acquire) {
-                return Err(Error::OutcomeUnknown("bridge fenced".into()));
-            }
-            Ok(())
-        }
-
-        fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> model::Result<bool> {
-            let table_id = TableId(scope_id);
-            if self.fenced.load(Ordering::Acquire) || self.fail_commit.load(Ordering::Acquire) {
-                return Err(Error::OutcomeUnknown("quorum unavailable".into()));
-            }
-            assert_eq!(&buf[..4], b"TKV1");
-            let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
-            let (count, mut pos) = (u32_at(4) as usize, 8usize);
-            let mut ops = Vec::with_capacity(count);
-            for _ in 0..count {
-                let tag = buf[pos];
-                let klen = u32_at(pos + 1) as usize;
-                let key = buf[pos + 5..pos + 5 + klen].to_vec();
-                pos += 5 + klen;
-                match tag {
-                    1 => {
-                        let vl = u32_at(pos) as usize;
-                        ops.push((true, key, buf[pos + 4..pos + 4 + vl].to_vec()));
-                        pos += 4 + vl;
-                    }
-                    2 => ops.push((false, key, Vec::new())),
-                    other => panic!("unexpected TKV1 tag {other}"),
-                }
-            }
-            assert_eq!(pos, buf.len());
-            self.store.transaction_wait(Duration::from_secs(5), |tx| {
-                for (is_put, k, p) in &ops {
-                    if *is_put {
-                        tx.put(k, p)?;
-                    } else {
-                        tx.delete(k)?;
-                    }
-                }
-                Ok(())
-            })?;
-            self.commits.lock().push((table_id, buf.to_vec()));
-            Ok(true)
-        }
-
-        fn after_commit(&self, _scope_id: u64, _gen: u64) -> model::Result<()> {
-            self.after_commits.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        }
-    }
-
+    use crate::test_support::{CommitTarget, RecordingBridge};
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("branch-bridge.img"));
-    let bridge = Arc::new(FencingBranchBridge::new(Arc::clone(&store)));
+    let bridge = RecordingBridge::new(CommitTarget::Local(store.clone()));
     let clock = Arc::new(AtomicU64::new(1_000));
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone()).with_clock(
         Arc::new({
@@ -491,14 +405,7 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
 
     bridge.reset();
     let ts_gen = engine.record_branch_timestamp(1_000)?;
-    assert_eq!(
-        (
-            bridge.before_writes.load(Ordering::Relaxed),
-            bridge.commits.lock().len(),
-            bridge.after_commits.load(Ordering::Relaxed),
-        ),
-        (1, 1, 1)
-    );
+    assert_eq!(bridge.counts(), (1, 1, 1));
     assert!(
         bridge.commits.lock()[0]
             .1
@@ -546,14 +453,7 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
         },
         Some(&bctx),
     )?;
-    assert_eq!(
-        (
-            bridge.before_writes.load(Ordering::Relaxed),
-            bridge.commits.lock().len(),
-            bridge.after_commits.load(Ordering::Relaxed),
-        ),
-        (3, 3, 3)
-    );
+    assert_eq!(bridge.counts(), (3, 3, 3));
     assert!(
         bridge.commits.lock()[0]
             .1
@@ -599,7 +499,7 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     assert!(ts_gen > 0);
 
     // Fencing the bridge rejects timestamp, branch overlay writes, and main pre-image writes fail-closed.
-    bridge.fenced.store(true, Ordering::Release);
+    bridge.fence();
     assert!(matches!(
         engine.record_branch_timestamp(3_000),
         Err(Error::OutcomeUnknown(_))
@@ -658,8 +558,8 @@ fn cow_branch_overlay_timestamp_and_preimage_writes_invoke_bridge_and_fail_close
     ));
 
     // Failing at commit_kv_ops after pre-image staging leaks ZERO pre-images or main changes.
-    bridge.fenced.store(false, Ordering::Release);
-    bridge.fail_commit.store(true, Ordering::Release);
+    // Restore admission only. Quorum must still reject the commit.
+    bridge.calls.before.clear();
     let gen_before_fail = store.generation()?;
     assert!(matches!(
         put(
@@ -722,18 +622,13 @@ fn deleted_timestamp_hint_does_not_start_table_history() -> model::Result<()> {
 
 #[test]
 fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> model::Result<()> {
-    struct FencedOnlyBridge;
-    impl contracts::storage::KvDurabilityPort for FencedOnlyBridge {
-        fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-            Err(Error::OutcomeUnknown("fenced".into()))
-        }
-        fn commit_kv_ops(&self, _scope_id: u64, _payload: &[u8]) -> model::Result<bool> {
-            Err(Error::OutcomeUnknown("fenced".into()))
-        }
-        fn after_commit(&self, _scope_id: u64, _gen: u64) -> model::Result<()> {
-            Ok(())
-        }
-    }
+    let fenced = Arc::new(contracts::test_support::LocalDurability::default());
+    fenced
+        .before
+        .arm(|| Err(Error::OutcomeUnknown("fenced".into())));
+    fenced
+        .commit
+        .arm(|| Err(Error::OutcomeUnknown("fenced".into())));
 
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("tbl-hgen.img"));
@@ -815,8 +710,7 @@ fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> mode
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
 
-    let fenced_engine =
-        TableEngine::with_bridge_for_test(Arc::clone(&store), Arc::new(FencedOnlyBridge));
+    let fenced_engine = TableEngine::with_bridge_for_test(Arc::clone(&store), fenced);
     let pending_err = fenced_engine
         .changed_since(Some(&tbl_pfx), 0, None, 16)
         .unwrap_err();

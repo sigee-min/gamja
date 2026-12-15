@@ -370,53 +370,23 @@ impl SqsEngine {
 mod tests {
     use super::*;
     use crate::SqsConfig;
-    use bytes::Bytes;
+
     use contracts::{
-        slab::{CompactReport, ExtentPtr, SlabPort},
+        slab::SlabPort,
         sqs::{CreateQueueReq, SqsPort},
     };
-    use model::{Result, cdc::Sketch};
-    use std::io::Read;
+
     use table::engine::TableEngine;
     use volume::{Limits, Store, device::Group};
 
     // Empty queue operations must never touch slab storage.
-    struct InlineSlab;
-    impl SlabPort for InlineSlab {
-        fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-            unreachable!()
-        }
-        fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            unreachable!()
-        }
-        fn release(&self, _: &ExtentPtr) -> Result<()> {
-            unreachable!()
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            unreachable!()
-        }
-    }
+    use contracts::test_support::InlineOnly;
 
     fn fixture() -> (tempfile::TempDir, Arc<SqsEngine>) {
         let dir = tempfile::tempdir().unwrap();
         let group = Group::create_image(dir.path().join("lifecycle.img"), 32 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(
             store.clone(),
             slab.clone(),

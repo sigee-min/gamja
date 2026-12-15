@@ -13,18 +13,11 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::sqs::{
-    AddPermissionReq, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
-    ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp, ChangeMessageVisibilityReq,
-    CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, PurgeQueueReq,
-    QueueAuthzInfo, ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SQS_WIRE_MAGIC,
-    SendMessageBatchReq, SendMessageBatchResp, SendMessageReq, SendMessageResp,
-    SetQueueAttributesReq, SqsError, SqsFuture, SqsMessage, SqsMessageAttributeValue, SqsPort,
-    SqsRpcRequest, SqsRpcResponse, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
-    UntagQueueReq, encode_rpc_response,
+    ChangeMessageVisibilityReq, CreateQueueReq, CreateQueueResp, DeleteMessageReq, GetQueueUrlReq,
+    GetQueueUrlResp, MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES, ReceiveMessageReq,
+    ReceiveMessageResp, SQS_WIRE_MAGIC, SendMessageReq, SendMessageResp, SetQueueAttributesReq,
+    SqsFuture, SqsMessage, SqsMessageAttributeValue, SqsPort, SqsRpcRequest, SqsRpcResponse,
+    StartMessageMoveTaskReq, StartMessageMoveTaskResp, encode_rpc_response,
 };
 use http::StatusCode;
 use http_body_util::BodyExt;
@@ -376,14 +369,6 @@ impl RedriveStubBackend {
     }
 }
 
-macro_rules! unused_sqs_ops {
-    ($($name:ident($req:ty) -> $resp:ty),* $(,)?) => {
-        $(fn $name<'a>(&'a self, _: &'a $req) -> SqsFuture<'a, $resp> {
-            Box::pin(async { Err(SqsError::internal("unused")) })
-        })*
-    };
-}
-
 impl SqsPort for RedriveStubBackend {
     fn receive_message<'a>(
         &'a self,
@@ -429,30 +414,15 @@ impl SqsPort for RedriveStubBackend {
         })
     }
 
-    unused_sqs_ops!(
+    contracts::reject_sqs_management!();
+    contracts::reject_sqs_ops!(
         create_queue(CreateQueueReq) -> CreateQueueResp,
-        delete_queue(DeleteQueueReq) -> (),
         get_queue_url(GetQueueUrlReq) -> GetQueueUrlResp,
-        get_queue_attributes(GetQueueAttributesReq) -> GetQueueAttributesResp,
         set_queue_attributes(SetQueueAttributesReq) -> (),
-        list_queues(ListQueuesReq) -> ListQueuesResp,
-        purge_queue(PurgeQueueReq) -> (),
         send_message(SendMessageReq) -> SendMessageResp,
-        send_message_batch(SendMessageBatchReq) -> SendMessageBatchResp,
         delete_message(DeleteMessageReq) -> (),
-        delete_message_batch(DeleteMessageBatchReq) -> DeleteMessageBatchResp,
         change_message_visibility(ChangeMessageVisibilityReq) -> (),
-        change_message_visibility_batch(ChangeMessageVisibilityBatchReq) -> ChangeMessageVisibilityBatchResp,
-        add_permission(AddPermissionReq) -> (),
-        remove_permission(RemovePermissionReq) -> (),
-        tag_queue(TagQueueReq) -> (),
-        untag_queue(UntagQueueReq) -> (),
-        list_queue_tags(ListQueueTagsReq) -> ListQueueTagsResp,
-        list_dead_letter_source_queues(ListDeadLetterSourceQueuesReq) -> ListDeadLetterSourceQueuesResp,
         start_message_move_task(StartMessageMoveTaskReq) -> StartMessageMoveTaskResp,
-        cancel_message_move_task(CancelMessageMoveTaskReq) -> CancelMessageMoveTaskResp,
-        list_message_move_tasks(ListMessageMoveTasksReq) -> ListMessageMoveTasksResp,
-        get_queue_authz_info(str) -> QueueAuthzInfo,
     );
 }
 

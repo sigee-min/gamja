@@ -1148,6 +1148,7 @@ pub struct InMemorySqsPort {
 }
 
 impl SqsPort for InMemorySqsPort {
+    contracts::reject_sqs_management!();
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         Box::pin(async move {
             assert!(
@@ -1357,9 +1358,6 @@ impl SqsPort for InMemorySqsPort {
         })
     }
 
-    fn delete_queue<'a>(&'a self, _: &'a contracts::sqs::DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
     fn get_queue_url<'a>(
         &'a self,
         req: &'a contracts::sqs::GetQueueUrlReq,
@@ -1370,71 +1368,11 @@ impl SqsPort for InMemorySqsPort {
             })
         })
     }
-    fn get_queue_attributes<'a>(
-        &'a self,
-        _: &'a contracts::sqs::GetQueueAttributesReq,
-    ) -> SqsFuture<'a, contracts::sqs::GetQueueAttributesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
     fn set_queue_attributes<'a>(
         &'a self,
         _: &'a contracts::sqs::SetQueueAttributesReq,
     ) -> SqsFuture<'a, ()> {
         Box::pin(async { Ok(()) })
-    }
-    fn list_queues<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListQueuesReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn purge_queue<'a>(&'a self, _: &'a contracts::sqs::PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn send_message_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::SendMessageBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::SendMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_message_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::DeleteMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::ChangeMessageVisibilityBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn add_permission<'a>(&'a self, _: &'a contracts::sqs::AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn remove_permission<'a>(
-        &'a self,
-        _: &'a contracts::sqs::RemovePermissionReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn tag_queue<'a>(&'a self, _: &'a contracts::sqs::TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn untag_queue<'a>(&'a self, _: &'a contracts::sqs::UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_queue_tags<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListQueueTagsReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListQueueTagsResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListDeadLetterSourceQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
     }
     fn start_message_move_task<'a>(
         &'a self,
@@ -1472,24 +1410,6 @@ impl SqsPort for InMemorySqsPort {
                 ),
             })
         })
-    }
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        _: &'a contracts::sqs::CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, contracts::sqs::CancelMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListMessageMoveTasksResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_authz_info<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
     }
     fn peek_messages<'a>(
         &'a self,

@@ -579,10 +579,7 @@ impl OwnerStateBackend for InMemoryOwnerStateBackend {
 pub(crate) mod tests {
     use super::*;
     use contracts::{
-        table::{
-            EnsurePlatformTablesReply, EnsurePlatformTablesRequest, PlatformTableEnsurePort,
-            QueryResp, TablePort,
-        },
+        table::{QueryResp, TablePort},
         test_support::MemTable,
     };
     use std::sync::{
@@ -597,14 +594,7 @@ pub(crate) mod tests {
         queries: Arc<AtomicUsize>,
     }
 
-    impl PlatformTableEnsurePort for PaginatedOwnerTable {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
-        }
-    }
+    contracts::delegate_platform_ensure!(PaginatedOwnerTable, inner);
 
     impl contracts::test_support::TestTablePort for PaginatedOwnerTable {
         fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {

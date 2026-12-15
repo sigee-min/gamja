@@ -14,7 +14,7 @@ use contracts::{
         AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, Item, KeyAttribute,
         KeyScalar, KeySchema, PartitionDirectorySnapshot, PartitionId, PartitionRange,
         ProvisionedThroughput, TableId, TableIdCatalog, TableKey, TablePort, TableScanPort,
-        TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        TableSchema, VectorSearchPort,
     },
 };
 use model::{Error, Result as ModelResult};
@@ -43,14 +43,7 @@ pub(crate) use contracts::test_support::{TestTablePort, impl_table_port};
 pub struct StubPort;
 impl TestTablePort for StubPort {}
 impl_table_port!(StubPort, scan);
-impl VectorSearchPort for StubPort {
-    fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> ModelResult<CompactVectorsResp> {
-        Err(Error::InvalidArgument("unused".into()))
-    }
-}
+contracts::reject_vector_search!(StubPort);
 
 pub fn make_schema(id: u64, name: &str, with_sk: bool, rcu: u64, wcu: u64) -> TableSchema {
     TableSchema {

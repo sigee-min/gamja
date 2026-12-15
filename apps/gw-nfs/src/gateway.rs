@@ -413,11 +413,9 @@ mod tests {
             put_quarantine_record_transact,
         },
         table::{
-            AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
-            GetItemResp, KeyCondition, MAX_QUERY_LIMIT, PartitionDirectoryPort,
-            PartitionDirectorySnapshot, PartitionRange, PlatformTableClient,
-            PlatformTableEnsurePort, QueryReq, QueryResp, TableId, TableName, TablePort,
-            TableSchema, platform_specs::shield_quarantine_spec,
+            AttributeValue, EnsurePlatformTablesRequest, GetItemReq, GetItemResp, KeyCondition,
+            MAX_QUERY_LIMIT, PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort,
+            QueryReq, QueryResp, TablePort, platform_specs::shield_quarantine_spec,
         },
         test_support::MemTable,
     };
@@ -530,32 +528,7 @@ mod tests {
     }
     contracts::test_support::impl_table_port!(ToggleShieldTable);
 
-    impl PartitionDirectoryPort for ToggleShieldTable {
-        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-            self.inner.get_table_schema(table_id)
-        }
-        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-            self.inner.get_table_schema_by_name(name)
-        }
-        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-            self.inner.get_directory(table_id)
-        }
-        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-            self.inner.route_key(table_id, pk_bytes)
-        }
-        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-            self.inner.is_platform_managed_table(table_id)
-        }
-    }
-
-    impl PlatformTableEnsurePort for ToggleShieldTable {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
-        }
-    }
+    contracts::delegate_table_metadata!(ToggleShieldTable, inner);
 
     #[allow(clippy::disallowed_methods)] // Synchronous test polling helper for OS-thread worker.
     fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {

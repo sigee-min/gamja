@@ -36,8 +36,6 @@ use model::{Error, Result};
 #[cfg(test)]
 use std::time::Duration;
 use std::{collections::BTreeMap, sync::Arc};
-#[cfg(test)]
-use volume::Store;
 use volume::{Address, Snapshot, tree::MAX_VALUE_BYTES};
 
 const WRITE_OP_LIMIT_ERROR: &str = "table write exceeds the raw operation limit";
