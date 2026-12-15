@@ -301,6 +301,11 @@ default-filter = """
 | (binary_id(=gamja-gw-sqs) & test(/^gateway::response::tests::scale::/))
 """
 
+# The real-sync outbox burst needs sustained disk bandwidth for all 50,000 commits.
+[[profile.heavy.overrides]]
+filter = "binary_id(=gamja-agent::integration) & test(/^s3_event_outbox::/)"
+threads-required = "num-test-threads"
+
 # Explicit opt-in benchmarks and child processes. Never scheduled.
 [profile.manual]
 default-filter = """
