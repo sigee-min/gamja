@@ -4,7 +4,6 @@
 //! Forwards all Auto-RAG operations directly to `gamja-agent`'s live `AutoRagRuntime`
 //! over typed binary `:7000` `/v1/autorag/*` RPCs, or fails closed
 //! via [`UnavailableAutoRagBackend`] when no agent client is configured.
-//! All read/status replies ALWAYS return `.masked()` policies to omit execution roles.
 
 use crate::shared::{controller_unavailable, now_ms};
 #[cfg(any(test, feature = "admin"))]
@@ -14,6 +13,7 @@ use contracts::auto_rag::{
     rpc::{AutoRagRpcReq, AutoRagRpcResp, PolicyMutation},
     validate_policy_id,
 };
+use contracts::embedding::{EmbeddingProviderSpec, ProviderRequest};
 use model::{Error, Result};
 use serde::Serialize;
 use std::sync::Arc;
@@ -44,6 +44,13 @@ pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAu
 
 /// Persistence port for [`AutoRagCatalogService`].
 pub(crate) trait AutoRagBackend: Send + Sync {
+    fn providers(
+        &self,
+        _account: &str,
+        _request: ProviderRequest,
+    ) -> Result<Vec<EmbeddingProviderSpec>> {
+        Err(Error::FeatureNotActive)
+    }
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>>;
     fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply>;
     fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>>;
@@ -70,11 +77,22 @@ impl RpcAutoRagBackend {
 }
 
 impl AutoRagBackend for RpcAutoRagBackend {
+    fn providers(
+        &self,
+        account: &str,
+        request: ProviderRequest,
+    ) -> Result<Vec<EmbeddingProviderSpec>> {
+        match self.client.call(&AutoRagRpcReq::Provider {
+            account: account.into(),
+            request,
+        })? {
+            AutoRagRpcResp::Providers(rows) => Ok(rows),
+            _ => Err(unexpected_rpc_reply("embedding providers")),
+        }
+    }
     fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         match self.client.call(&AutoRagRpcReq::ListPolicies)? {
-            AutoRagRpcResp::Policies(policies) => {
-                Ok(policies.into_iter().map(|p| p.masked()).collect())
-            }
+            AutoRagRpcResp::Policies(policies) => Ok(policies),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Policies")),
         }
     }
@@ -84,8 +102,7 @@ impl AutoRagBackend for RpcAutoRagBackend {
         match self.client.call(&AutoRagRpcReq::GetStatus {
             policy_id: policy_id.to_owned(),
         })? {
-            AutoRagRpcResp::Status(Some(mut status)) if status.policy.policy_id == policy_id => {
-                status.policy = status.policy.masked();
+            AutoRagRpcResp::Status(Some(status)) if status.policy.policy_id == policy_id => {
                 Ok(*status)
             }
             AutoRagRpcResp::Status(None) => Err(Error::NotFound),
@@ -101,10 +118,7 @@ impl AutoRagBackend for RpcAutoRagBackend {
             AutoRagRpcResp::Statuses(statuses) => Ok(statuses
                 .into_iter()
                 .flatten()
-                .map(|mut status| {
-                    status.policy = status.policy.masked();
-                    *status
-                })
+                .map(|status| *status)
                 .collect()),
             _ => Err(unexpected_rpc_reply("AutoRagRpcResp::Statuses")),
         }
@@ -226,7 +240,7 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             .records
             .lock()
             .values()
-            .map(|r| r.policy.masked())
+            .map(|r| r.policy.clone())
             .collect())
     }
 
@@ -235,7 +249,7 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
         let guard = self.records.lock();
         let rec = guard.get(policy_id).ok_or(Error::NotFound)?;
         Ok(AutoRagStatusReply {
-            policy: rec.policy.masked(),
+            policy: rec.policy.clone(),
             stats: rec.stats.clone(),
             dlq_entries: rec.dlq_entries.clone(),
             dlq_next_cursor: None,
@@ -248,10 +262,6 @@ impl AutoRagBackend for InMemoryAutoRagBackend {
             .iter()
             .filter_map(|id| records.get(id))
             .cloned()
-            .map(|mut status| {
-                status.policy = status.policy.masked();
-                status
-            })
             .collect())
     }
 
@@ -395,7 +405,7 @@ impl AutoRagCatalogService {
         principal: &str,
         expected: Option<PolicyBinding>,
     ) -> Result<AutoRagStatusReply> {
-        self.publish(req, principal, expected, None)
+        self.publish(req, principal, expected, None, None)
     }
 
     pub(crate) async fn authorized_upsert(
@@ -405,8 +415,58 @@ impl AutoRagCatalogService {
         req: &CreateAutoRagPolicyReq,
         expected: Option<PolicyBinding>,
     ) -> Result<AutoRagStatusReply> {
-        let source = crate::shared::auth_gate::authorize_embedding(authority, caller, req).await?;
-        self.publish(req, &caller.principal, expected, Some(source))
+        req.validate()?;
+        let source = crate::shared::auth_gate::authorize_reference(
+            authority,
+            caller,
+            req.source_bucket.clone(),
+            None,
+        )
+        .await?;
+        let etag = if let Some(id) = &req.provider_id {
+            let mut rows = self.backend.providers(
+                &source.account_id,
+                ProviderRequest::GetEmbeddingProvider {
+                    provider_id: id.clone(),
+                },
+            )?;
+            let spec = rows
+                .pop()
+                .filter(|s| s.provider_id == *id)
+                .ok_or(Error::Unauthorized)?;
+            if let Some(reference) = spec.credentials() {
+                crate::shared::auth_gate::authorize_provider_secret(
+                    authority,
+                    caller,
+                    &source.account_id,
+                    reference,
+                )
+                .await?;
+            }
+            Some(spec.row_etag)
+        } else {
+            None
+        };
+        self.publish(req, &caller.principal, expected, Some(source), etag)
+    }
+
+    #[cfg(feature = "user")]
+    pub(crate) fn providers(
+        &self,
+        account: &str,
+        request: ProviderRequest,
+    ) -> Result<Vec<EmbeddingProviderSpec>> {
+        let mut rows = self.backend.providers(account, request)?;
+        for row in &mut rows {
+            if let contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
+                credentials: Some(reference),
+                ..
+            } = &mut row.kind
+            {
+                reference.role_arn.clear();
+            }
+        }
+        Ok(rows)
     }
 
     fn publish(
@@ -415,6 +475,7 @@ impl AutoRagCatalogService {
         principal: &str,
         expected: Option<PolicyBinding>,
         source: Option<contracts::auto_rag::SourceOwner>,
+        provider_etag: Option<String>,
     ) -> Result<AutoRagStatusReply> {
         let mut policy = req.clone().into_policy(now_ms())?;
         policy.source_owner = source;
@@ -430,6 +491,7 @@ impl AutoRagCatalogService {
         match self.backend.mutate(
             &req.policy_id,
             PolicyMutation::Upsert {
+                provider_etag,
                 policy: Box::new(policy),
                 principal: principal.into(),
                 expected,
@@ -523,9 +585,7 @@ mod tests {
     impl AutoRagRpcHandler for CatalogRpcFixture {
         fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
             match req {
-                AutoRagRpcReq::ListPolicies => Ok(AutoRagRpcResp::Policies(
-                    self.policies.iter().map(AutoRagPolicy::masked).collect(),
-                )),
+                AutoRagRpcReq::ListPolicies => Ok(AutoRagRpcResp::Policies(self.policies.clone())),
                 AutoRagRpcReq::GetStatus { .. } => {
                     self.point_reads.fetch_add(1, Ordering::Relaxed);
                     Err(Error::InvalidArgument("unexpected point read".into()))
@@ -566,7 +626,7 @@ mod tests {
     #[test]
     fn rpc_autorag_catalog_batches_statuses_and_propagates_a_late_error() -> Result<()> {
         let req: CreateAutoRagPolicyReq = serde_json::from_str(
-            r#"{"policy_id":"rag-0","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#,
+            r#"{"policy_id":"rag-0","source_bucket":"bucket-a","target_table":"docs_tbl","provider_id":"offline"}"#,
         )
         .unwrap();
         let template = req.into_policy(1)?;
@@ -599,15 +659,11 @@ mod tests {
                     .map(|policy| &policy.policy_id)
                     .filter(|id| **id != fixture.deleted_id),)
         );
-        assert!(listed.iter().all(|status| {
-            status
-                .policy
-                .dense_embed
-                .as_ref()
-                .and_then(|embed| embed.credentials.as_ref())
-                .map(|r| r.role_arn.as_str())
-                == Some("")
-        }));
+        assert!(
+            listed
+                .iter()
+                .all(|status| status.policy.provider_id.as_deref() == Some("offline"))
+        );
         let batch_sizes = std::mem::take(&mut *fixture.batch_sizes.lock());
         assert_eq!(batch_sizes.iter().sum::<usize>(), MAX_AUTORAG_POLICIES);
         assert!(
@@ -643,21 +699,13 @@ mod tests {
         );
 
         let create_req: CreateAutoRagPolicyReq = serde_json::from_str(
-            r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#,
+            r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","provider_id":"offline"}"#,
         )
         .unwrap();
 
         let svc = AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
         let created = svc.upsert_policy(&create_req, "alice", None)?;
-        assert_eq!(
-            created
-                .policy
-                .dense_embed
-                .as_ref()
-                .and_then(|d| d.credentials.as_ref())
-                .map(|r| r.role_arn.as_str()),
-            Some("")
-        );
+        assert_eq!(created.policy.provider_id.as_deref(), Some("offline"));
         let listed = svc.list_statuses(Some("bucket-a"), None)?;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].policy, created.policy);

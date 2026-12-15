@@ -37,6 +37,8 @@ pub mod controller;
 #[cfg(feature = "object")]
 pub mod delegate;
 pub mod directory;
+#[cfg(feature = "table")]
+pub mod embedding;
 #[cfg(feature = "control")]
 pub mod events;
 #[cfg(feature = "files")]
@@ -114,8 +116,8 @@ pub mod yaml;
 pub use auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
-    EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
-    MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
+    MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES, MIN_AUTO_RAG_CHUNK_TOKENS,
+    validate_embed_url,
 };
 #[cfg(feature = "object")]
 pub use branch::{

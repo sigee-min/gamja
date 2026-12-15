@@ -88,6 +88,10 @@ pub struct Arn {
 }
 
 impl Arn {
+    pub fn rag_provider(region: &str, account: &str, id: &str) -> Self {
+        Self::gamja("rag", region, account, format!("provider/{id}"))
+    }
+
     fn gamja(service: &str, region: &str, ns: &str, resource: String) -> Self {
         let normalized = normalize_account_to_namespace(ns).to_owned();
         Self {

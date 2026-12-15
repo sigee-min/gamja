@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
-//! Auto-RAG embed endpoint configuration, bucket-to-table policy, and creation request contracts.
+//! Auto-RAG bucket-to-table policy, and creation request contracts.
 
 use super::{
     DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP, DEFAULT_SPARSE_IDX,
     DEFAULT_VECTOR_IDX, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_ID_BYTES,
-    MAX_AUTO_RAG_OBJECT_BYTES, MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
+    MAX_AUTO_RAG_OBJECT_BYTES, MIN_AUTO_RAG_CHUNK_TOKENS,
 };
 use crate::{
     authz::{canonical_role_key, normalize_account_to_namespace, parse_arn},
@@ -37,7 +37,7 @@ pub const BUCKET_AUTO_INDEX_POLICY_PREFIX: &str = "bucket.";
 pub const MAX_AUTO_RAG_FILTER_RULES: usize = 64;
 
 /// Maximum byte length of an optional embedding `provider_id`.
-pub const MAX_AUTO_RAG_PROVIDER_ID_BYTES: usize = 128;
+pub const MAX_AUTO_RAG_PROVIDER_ID_BYTES: usize = MAX_AUTO_RAG_ID_BYTES + "policy-".len();
 
 /// Validate an Auto-RAG policy identifier (`1..=128` ASCII `[A-Za-z0-9._-]`, excluding `.` and `..`).
 pub fn validate_policy_id(policy_id: &str) -> Result<()> {
@@ -118,44 +118,6 @@ impl SecretRef {
     }
 }
 
-/// Optional external HTTP embedding service configuration with SSRF validation.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EmbedEndpointConfig {
-    pub endpoint_url: String,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credentials: Option<SecretRef>,
-    pub dimensions: usize,
-    #[serde(default)]
-    pub allow_local_loopback: bool,
-}
-
-impl EmbedEndpointConfig {
-    /// Validate endpoint URL (SSRF), model name, vector dimensionality, and optional credential reference.
-    pub fn validate(&self) -> Result<()> {
-        validate_embed_url(&self.endpoint_url, self.allow_local_loopback)?;
-        non_empty_text(&self.model, 256, "invalid embed model name")?;
-        if self.dimensions == 0 || self.dimensions > MAX_VECTOR_DIMENSION as usize {
-            return Err(Error::InvalidArgument(
-                "embed dimensions must be within 1..=16384".into(),
-            ));
-        }
-        if let Some(reference) = &self.credentials {
-            reference.namespace()?;
-        }
-        Ok(())
-    }
-
-    pub fn masked(&self) -> Self {
-        let mut visible = self.clone();
-        if let Some(reference) = &mut visible.credentials {
-            reference.role_arn.clear();
-        }
-        visible
-    }
-}
-
 /// Identity of a document derivation. Bump the domain version when the
 /// chunker, tokenizer, format tags or embedding preprocessing changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,11 +134,8 @@ impl DerivationFingerprint {
         format_tag: u8,
         cdc: Option<model::cdc::FastCdcParams>,
     ) -> Self {
-        // Adoption can assign a provider ID to an unchanged endpoint and model.
-        // Only bucket generation needs the registry name.
-        // API keys and transport permissions never participate.
         let mut bytes = b"gamja-auto-rag-derivation-v1\0".to_vec();
-        bytes.extend_from_slice(policy.provider_fingerprint_with_id(None).as_bytes());
+        bytes.extend_from_slice(policy.provider_fingerprint().as_bytes());
         bytes.extend_from_slice(&schema.incarnation_fingerprint().to_be_bytes());
         bytes.extend_from_slice(&schema.schema_version.to_be_bytes());
         for name in [
@@ -250,7 +209,7 @@ pub struct AutoRagPolicy {
     pub chunk_overlap: usize,
     pub sparse_bm25: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dense_embed: Option<EmbedEndpointConfig>,
+    pub provider_dims: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -264,22 +223,15 @@ pub struct AutoRagPolicy {
 }
 
 impl AutoRagPolicy {
-    pub fn credentials(&self) -> Option<&SecretRef> {
-        self.dense_embed.as_ref()?.credentials.as_ref()
-    }
-
     pub fn check_source(&self, verified: &SourceOwner) -> Result<()> {
         if self.source_owner.as_ref() != Some(verified) || verified.owner_generation == 0 {
             return Err(Error::Unauthorized);
         }
         crate::authz::validate_namespace(&verified.account_id)?;
-        if let Some(reference) = self.credentials() {
-            reference.verify_owner(&verified.account_id)?;
-        }
         Ok(())
     }
 
-    /// Validate policy bounds, target identifiers, chunk overlap, and embedder SSRF safety.
+    /// Validate policy bounds, target identifiers, chunk overlap, and provider identifier.
     pub fn validate(&self) -> Result<()> {
         validate_policy_id(&self.policy_id)?;
         validate_bucket_name(&self.source_bucket)?;
@@ -318,20 +270,20 @@ impl AutoRagPolicy {
                 "max_object_bytes must be within 1..=268435456 (256 MiB)".into(),
             ));
         }
-        if !self.sparse_bm25 && self.dense_embed.is_none() {
+        if !self.sparse_bm25 && self.provider_id.is_none() {
             return Err(Error::InvalidArgument(
-                "Auto-RAG policy must enable sparse_bm25 or dense_embed".into(),
+                "Auto-RAG policy must enable sparse_bm25 or provider_id".into(),
             ));
         }
-        if let Some(dense) = &self.dense_embed {
-            dense.validate()?;
+        if let Some(id) = &self.provider_id {
+            crate::embedding::validate_provider_id(id)?;
         }
-        if let Some(provider_id) = &self.provider_id {
-            validate_identifier(
-                provider_id,
-                MAX_AUTO_RAG_PROVIDER_ID_BYTES,
-                "invalid Auto-RAG provider_id",
-            )?;
+        if self.provider_dims.is_some_and(|dims| {
+            self.provider_id.is_none() || !(1..=MAX_VECTOR_DIMENSION as usize).contains(&dims)
+        }) {
+            return Err(Error::InvalidArgument(
+                "invalid resolved provider dimensions".into(),
+            ));
         }
         if self.include_prefixes.len() > MAX_AUTO_RAG_FILTER_RULES {
             return Err(Error::InvalidArgument(
@@ -372,13 +324,10 @@ impl AutoRagPolicy {
 
     /// Deterministic fingerprint of the embedding/indexing provider configuration.
     ///
-    /// Changes to `provider_id`, dense embed endpoint/model/dimensions, sparse mode, or chunk
+    /// Changes to `provider_id`, resolved vector dimensions, sparse mode, or chunk
     /// sizing produce a distinct fingerprint and trigger a new RAG table generation.
     pub fn provider_fingerprint(&self) -> String {
-        self.provider_fingerprint_with_id(self.provider_id.as_deref())
-    }
-
-    fn provider_fingerprint_with_id(&self, provider_id: Option<&str>) -> String {
+        let provider_id = self.provider_id.as_deref();
         let mut buf = Vec::with_capacity(128);
         buf.extend_from_slice(b"gamja-auto-rag-provider-v1\0");
         match provider_id {
@@ -392,17 +341,7 @@ impl AutoRagPolicy {
         buf.push(u8::from(self.sparse_bm25));
         buf.extend_from_slice(&(self.chunk_tokens as u64).to_be_bytes());
         buf.extend_from_slice(&(self.chunk_overlap as u64).to_be_bytes());
-        match &self.dense_embed {
-            Some(cfg) => {
-                buf.push(1);
-                buf.extend_from_slice(&(cfg.endpoint_url.len() as u32).to_be_bytes());
-                buf.extend_from_slice(cfg.endpoint_url.as_bytes());
-                buf.extend_from_slice(&(cfg.model.len() as u32).to_be_bytes());
-                buf.extend_from_slice(cfg.model.as_bytes());
-                buf.extend_from_slice(&(cfg.dimensions as u64).to_be_bytes());
-            }
-            None => buf.push(0),
-        }
+        buf.extend_from_slice(&(self.provider_dims.unwrap_or_default() as u64).to_be_bytes());
         model::hex::encode(&model::crypto::sha256(&buf))
     }
 
@@ -433,13 +372,6 @@ impl AutoRagPolicy {
         }
         true
     }
-
-    /// Return a copy with the execution role omitted for UI/API responses.
-    pub fn masked(&self) -> Self {
-        let mut copy = self.clone();
-        copy.dense_embed = self.dense_embed.as_ref().map(EmbedEndpointConfig::masked);
-        copy
-    }
 }
 
 /// Create/register request for an Auto-RAG bucket-to-table policy.
@@ -462,7 +394,7 @@ pub struct CreateAutoRagPolicyReq {
     #[serde(default = "default_true")]
     pub sparse_bm25: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dense_embed: Option<EmbedEndpointConfig>,
+    pub provider_id: Option<String>,
     #[serde(default = "default_max_object_bytes")]
     pub max_object_bytes: u64,
     #[serde(default = "default_true")]
@@ -480,7 +412,7 @@ impl CreateAutoRagPolicyReq {
         } else {
             self.sparse_index_name
         };
-        let vector_index_name = if self.dense_embed.is_some() && self.vector_index_name.is_none() {
+        let vector_index_name = if self.provider_id.is_some() && self.vector_index_name.is_none() {
             Some(DEFAULT_VECTOR_IDX.to_owned())
         } else {
             self.vector_index_name
@@ -497,8 +429,8 @@ impl CreateAutoRagPolicyReq {
             chunk_tokens: self.chunk_tokens,
             chunk_overlap: self.chunk_overlap,
             sparse_bm25: self.sparse_bm25,
-            dense_embed: self.dense_embed,
-            provider_id: None,
+            provider_dims: None,
+            provider_id: self.provider_id,
             include_prefixes: Vec::new(),
             include_suffixes: Vec::new(),
             max_object_bytes: self.max_object_bytes,

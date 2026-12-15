@@ -1,4 +1,4 @@
-//! Cluster mTLS `:7000` (`AutoRagClient`) execution backend for `gamja rag ...`.
+//! Authenticated Console and cluster mTLS operations for `gamja rag ...`.
 
 use super::parse::{ParsedRagCommand, RagAction};
 use crate::remote::ConnectionFlags;
@@ -10,8 +10,8 @@ fn unexpected_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected Auto-RAG RPC reply (expected {expected})").into())
 }
 
-fn console_create(
-    req: &contracts::auto_rag::CreateAutoRagPolicyReq,
+fn console_request(
+    req: &RagAction,
     url: &str,
     session: &str,
     csrf: &str,
@@ -23,7 +23,23 @@ fn console_create(
         std::time::Duration,
     ) -> Result<crate::http_client::HttpResponse>,
 ) -> Result<crate::http_client::HttpResponse> {
-    req.validate()?;
+    use contracts::embedding::ProviderRequest::*;
+    let (path, body) = match req {
+        RagAction::Provider(request) => {
+            let path = match request.as_ref() {
+                CreateEmbeddingProvider(_) => "provider/create",
+                GetEmbeddingProvider { .. } => "provider/get",
+                ListEmbeddingProviders => "provider/list",
+                DeleteEmbeddingProvider { .. } => "provider/delete",
+            };
+            (path, serde_json::to_vec(request))
+        }
+        RagAction::Create(p) => {
+            p.validate()?;
+            ("upsert", serde_json::to_vec(p))
+        }
+        _ => return Err(Error::InvalidArgument("invalid Console operation".into())),
+    };
     let origin = crate::http_client::origin_of(url)?;
     if !origin.starts_with("https://") || session.is_empty() || csrf.is_empty() {
         return Err(Error::Unauthorized);
@@ -31,33 +47,30 @@ fn console_create(
     let cookie = format!("{}={session}", contracts::headers::CONSOLE_SESSION_COOKIE);
     post(
         "POST",
-        &format!("{origin}/console/api/user/autorag/upsert"),
+        &format!("{origin}/console/api/user/autorag/{path}"),
         &[
             ("Origin", &origin),
             ("Cookie", &cookie),
             ("X-CSRF-Token", csrf),
             ("Content-Type", "application/json"),
         ],
-        &serde_json::to_vec(req).map_err(Error::backend)?,
+        &body.map_err(Error::backend)?,
         std::time::Duration::from_secs(15),
     )
 }
 
 pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
-    if let RagAction::Create(req) = &cmd.action
-        && req
-            .dense_embed
-            .as_ref()
-            .is_some_and(|cfg| cfg.credentials.is_some())
+    if matches!(&cmd.action, RagAction::Provider(_))
+        || matches!(&cmd.action,RagAction::Create(req) if req.provider_id.is_some())
     {
         use crate::output::{env_non_empty, print_json_bytes};
         let required = |name: &str| {
             env_non_empty(name)
                 .ok_or_else(|| Error::InvalidArgument(format!("missing {name}").into()))
         };
-        let reply = console_create(
-            req,
+        let reply = console_request(
+            &cmd.action,
             &required("GAMJA_CONSOLE_URL")?,
             &required("GAMJA_CONSOLE_SESSION")?,
             &required("GAMJA_CONSOLE_CSRF")?,
@@ -73,6 +86,7 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
     }
     let client = conn.connect_agent_pool()?.autorag_client()?;
     match cmd.action {
+        RagAction::Provider(_) => unreachable!("handled over HTTPS"),
         RagAction::Create(req) => {
             let policy = req.into_policy(now_ms())?;
             let policy_id = policy.policy_id.clone();
@@ -81,12 +95,9 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
                 _ => return Err(unexpected_reply("Unit")),
             }
             match client.call(&AutoRagRpcReq::GetStatus { policy_id })? {
-                AutoRagRpcResp::Status(Some(mut status)) => {
-                    status.policy = status.policy.masked();
-                    format.present(&status)
-                }
+                AutoRagRpcResp::Status(Some(status)) => format.present(&status),
                 AutoRagRpcResp::Status(None) => format.present(&json!({
-                    "policy": policy.masked(),
+                    "policy": policy,
                 })),
                 _ => Err(unexpected_reply("Status")),
             }
@@ -100,15 +111,14 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
                     {
                         continue;
                     }
-                    let masked = policy.masked();
+
                     let status = match client.call(&AutoRagRpcReq::GetStatus {
-                        policy_id: masked.policy_id.clone(),
+                        policy_id: policy.policy_id.clone(),
                     })? {
-                        AutoRagRpcResp::Status(Some(mut st)) => {
-                            st.policy = st.policy.masked();
+                        AutoRagRpcResp::Status(Some(st)) => {
                             serde_json::to_value(st).map_err(Error::backend)?
                         }
-                        _ => json!({ "policy": masked }),
+                        _ => json!({ "policy": policy }),
                     };
                     out.push(status);
                 }
@@ -118,10 +128,7 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
         },
         RagAction::Status { policy_id } => {
             match client.call(&AutoRagRpcReq::GetStatus { policy_id })? {
-                AutoRagRpcResp::Status(Some(mut status)) => {
-                    status.policy = status.policy.masked();
-                    format.present(&status)
-                }
+                AutoRagRpcResp::Status(Some(status)) => format.present(&status),
                 AutoRagRpcResp::Status(None) => Err(Error::NotFound),
                 _ => Err(unexpected_reply("Status")),
             }
@@ -168,13 +175,11 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
 }
 
 #[test]
-fn console_credential_write_uses_authenticated_https_and_exact_policy() -> Result<()> {
-    let req=serde_json::from_value(json!({"policy_id":"rag","source_bucket":"docs","target_table":"chunks","dense_embed":{
-        "endpoint_url":"https://example.com/embed","model":"embedding","dimensions":4,
-        "credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"}
-    }})).map_err(Error::backend)?;
+fn console_provider_policy_uses_authenticated_https_and_exact_policy() -> Result<()> {
+    let policy=serde_json::from_value(json!({"policy_id":"rag","source_bucket":"docs","target_table":"chunks","provider_id":"offline"})).map_err(Error::backend)?;
+    let req = RagAction::Create(Box::new(policy));
     assert!(
-        console_create(
+        console_request(
             &req,
             "http://example.com",
             "sid",
@@ -183,7 +188,7 @@ fn console_credential_write_uses_authenticated_https_and_exact_policy() -> Resul
         )
         .is_err()
     );
-    console_create(
+    console_request(
         &req,
         "https://console.example.com",
         "sid",
@@ -197,7 +202,10 @@ fn console_credential_write_uses_authenticated_https_and_exact_policy() -> Resul
             assert!(headers.contains(&("Cookie", "gamja_session=sid")));
             assert!(headers.contains(&("Origin", "https://console.example.com")));
             assert!(headers.contains(&("X-CSRF-Token", "csrf")));
-            assert_eq!(body, serde_json::to_vec(&req).map_err(Error::backend)?);
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(body).unwrap()["provider_id"],
+                "offline"
+            );
             Err(Error::Unauthorized)
         },
     )

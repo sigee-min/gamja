@@ -74,14 +74,7 @@ function makeAutoRagItem(
       chunk_tokens: 512,
       chunk_overlap: 64,
       sparse_bm25: true,
-      dense_embed: hybrid
-        ? {
-            endpoint_url: 'https://embed.example.com/v1/embeddings',
-            model: 'text-embedding-3-small',
-            dimensions: 1536,
-            allow_local_loopback: false,
-          }
-        : null,
+      provider_id: hybrid ? 'offline' : null,
       max_object_bytes: 16_777_216,
       enabled: true,
       created_at_ms: 1_700_000_000_000,
@@ -129,25 +122,14 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     });
     expect(bm25Payload.chunk_tokens).toBe(16);
     expect(bm25Payload.chunk_overlap).toBe(0);
-    expect(bm25Payload.dense_embed).toBeNull();
+    expect(bm25Payload.provider_id).toBeNull();
 
     const hybridPayload = buildAutoRagPolicyPayload({
       ...form,
       ragMode: 'hybrid',
-      embedUrl: '  http://127.0.0.1:8080/v1/embeddings  ',
-      embedModel: '  bge-small  ',
-      embedDims: '0',
-      secretArn: '   ',
-      roleArn: '',
-      allowLoopback: true,
+      providerId: '  offline  ',
     });
-    expect(hybridPayload.dense_embed).toEqual({
-      endpoint_url: 'http://127.0.0.1:8080/v1/embeddings',
-      model: 'bge-small',
-      dimensions: 1536,
-      allow_local_loopback: true,
-    });
-
+    expect(hybridPayload.provider_id).toBe('offline');
     const policies = [
       makeAutoRagItem('p1', 'b1', false),
       makeAutoRagItem('p2', 'b1', true),
@@ -265,15 +247,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     await user.click(within(dialog).getByRole('combobox', { name: 'Indexing Mode' }));
     await user.click(await screen.findByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
 
-    // Dense embed inputs appear
-    await user.type(
-      within(dialog).getByPlaceholderText('https://api.example.com/v1/embeddings'),
-      'http://127.0.0.1:11434/v1/embeddings',
-    );
-    await user.type(within(dialog).getByPlaceholderText('text-embedding-3-small'), 'nomic-embed');
-    await user.type(within(dialog).getByLabelText('Secret ARN'), 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
-    await user.type(within(dialog).getByLabelText('Execution role ARN'), 'arn:gamja:iam::team-a:role/embed');
-    await user.click(within(dialog).getByRole('switch', { name: 'Allow local loopback' }));
+    await user.type(within(dialog).getByLabelText('Embedding Provider ID'), 'offline');
 
     // 403 keeps sheet open
     await user.click(within(dialog).getByRole('button', { name: 'Create Policy' }));
@@ -292,12 +266,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       expect(api.upsertAdminAutoRag).toHaveBeenLastCalledWith(
         expect.objectContaining({
           source_bucket: 'ml-data',
-          dense_embed: expect.objectContaining({
-            endpoint_url: 'http://127.0.0.1:11434/v1/embeddings',
-            model: 'nomic-embed',
-            credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding', role_arn: 'arn:gamja:iam::team-a:role/embed' },
-            allow_local_loopback: true,
-          }),
+          provider_id: 'offline',
         }),
         'csrf-admin',
       ),
@@ -611,13 +580,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         target_table: 'ml_custom_vec',
         chunk_tokens: 256,
         chunk_overlap: 32,
-        dense_embed: {
-          endpoint_url: 'https://embed.example.com/v1/embeddings',
-          model: 'text-embedding-3-large',
-          credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
-          dimensions: 3072,
-          allow_local_loopback: true,
-        },
+        provider_id: 'offline',
       },
     };
     vi.mocked(api.listUserAutoRag).mockResolvedValue([existing]);
@@ -671,7 +634,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         expect.objectContaining({
           policy_id: 'rag-ml-data-2',
           source_bucket: 'ml-data',
-          dense_embed: null,
+          provider_id: null,
         }),
         'csrf-user',
       ),
@@ -691,13 +654,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         chunk_tokens: 256,
         chunk_overlap: 32,
         max_object_bytes: 33_554_432,
-        dense_embed: {
-          endpoint_url: 'https://embed.example.com/v1/embeddings',
-          model: 'text-embedding-3-large',
-          credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
-          dimensions: 3072,
-          allow_local_loopback: true,
-        },
+        provider_id: 'offline',
       },
     };
     vi.mocked(api.listAdminAutoRag).mockResolvedValue([existing]);
@@ -725,7 +682,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     expect(review).toHaveTextContent('ml_custom_vec');
     expect(review).toHaveTextContent('Hybrid (BM25 + Vector)');
     expect(review).toHaveTextContent('256 tokens / 32 overlap');
-    expect(review).toHaveTextContent('arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
+    expect(review).toHaveTextContent('offline');
     expect(review).toHaveTextContent('No settings changed yet.');
 
     const updateBtn = within(dialog).getByRole('button', { name: 'Update Policy' });
@@ -741,9 +698,9 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     expect(review).toHaveTextContent('Indexing Mode:Hybrid (BM25 + Vector)Zero-Egress BM25');
     expect(review).toHaveTextContent('Chunk Tokens:256512');
     expect(review).toHaveTextContent(
-      'Embedding Endpoint URL:https://embed.example.com/v1/embeddings(removed)',
+      'Embedding Provider ID:offline(removed)',
     );
-    expect(review).toHaveTextContent('Secret ARN:arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding(removed)');
+
     expect(updateBtn).toBeEnabled();
 
     await user.click(updateBtn);
@@ -756,20 +713,17 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
           max_object_bytes: 33_554_432,
           chunk_tokens: 512,
           chunk_overlap: 32,
-          dense_embed: null,
+          provider_id: null,
         }),
         'csrf-admin',
       ),
     );
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-    // Editing keeps the visible ARN and requires an explicit role for resubmission.
+    // Editing retains the provider ID.
     await user.click(screen.getByRole('button', { name: 'Edit rag-ml-data' }));
     const editDialog = await screen.findByRole('dialog');
-    expect(within(editDialog).getByLabelText('Secret ARN')).toHaveValue('arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
-    const roleInput = within(editDialog).getByLabelText('Execution role ARN');
-    expect(roleInput).toHaveValue('');
-    expect(roleInput).toBeRequired();
+    expect(within(editDialog).getByLabelText('Embedding Provider ID')).toHaveValue('offline');
   });
 
   it('does not silently claim no collision when catalog is loading, unavailable, or stale', async () => {
@@ -870,13 +824,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
   it('autoRagForm collision, catalog status, diff, and submit guard helpers cover boundary cases', () => {
     const existing = makeAutoRagItem('rag-docs', 'docs', true).policy;
-    existing.dense_embed = {
-      endpoint_url: 'https://embed.example.com/v1/embeddings',
-      model: 'text-embedding-3-small',
-      credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
-      dimensions: 1536,
-      allow_local_loopback: false,
-    };
+    existing.provider_id = 'offline';
     const items = [
       { ...makeAutoRagItem('rag-docs', 'docs', true), policy: existing },
       makeAutoRagItem('rag-docs-2', 'docs', false),
@@ -920,16 +868,8 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       }),
     ).toEqual({ canSubmit: false, buttonDisabled: true, reason: 'no_changes' });
 
-    const secretUpdatedChanges = computeAutoRagPolicyChanges(existing, {
-      ...loadedForm,
-      roleArn: 'arn:gamja:iam::team-a:role/embed',
-    });
-    expect(secretUpdatedChanges).toEqual([
-      {
-        field: 'secret_arn',
-        before: { kind: 'secret_arn', value: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
-        after: { kind: 'secret_updated' },
-      },
+    expect(computeAutoRagPolicyChanges(existing, { ...loadedForm, providerId: 'next' })).toEqual([
+      { field: 'provider_id', before: {kind:'text',value:'offline'}, after: {kind:'text',value:'next'} },
     ]);
 
     expect(
@@ -1021,10 +961,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
           vector_index_name: 'dense_only_vec',
           chunk_tokens: 512,
           enabled: false,
-          dense_embed: expect.objectContaining({
-            endpoint_url: 'https://embed.example.com/v1/embeddings',
-            model: 'text-embedding-3-small',
-          }),
+          provider_id: 'offline',
         }),
         'csrf-admin',
       ),
@@ -1191,7 +1128,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
           policy_id: 'rag-b2',
           source_bucket: 'b2',
           target_table: 'b2_rag',
-          dense_embed: null,
+          provider_id: null,
         }),
         'csrf-user',
       ),

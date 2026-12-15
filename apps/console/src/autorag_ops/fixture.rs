@@ -34,6 +34,7 @@ pub fn mutate_fixture(
             Ok(AutoRagRpcResp::Unit)
         }
         PolicyMutation::Upsert {
+            provider_etag: _,
             policy,
             principal,
             expected,
@@ -63,7 +64,6 @@ pub fn mutate_fixture(
                 status.dlq_entries = prev.dlq_entries.clone();
             }
             records.insert(id.into(), status.clone());
-            status.policy = status.policy.masked();
             Ok(AutoRagRpcResp::Status(Some(Box::new(status))))
         }
         PolicyMutation::Delete { expected } => {
@@ -94,8 +94,7 @@ pub fn mutate_fixture(
             if rec.dlq_entries.is_empty() {
                 rec.stats.last_error = None;
             }
-            let mut status = rec.clone();
-            status.policy = status.policy.masked();
+            let status = rec.clone();
             Ok(AutoRagRpcResp::Replayed(
                 AutoRagDlqReplayReport {
                     attempted: ids.len(),

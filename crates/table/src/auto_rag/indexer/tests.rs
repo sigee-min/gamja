@@ -1,4 +1,5 @@
 use super::*;
+use crate::auto_rag::DeterministicV1;
 use crate::{
     auto_rag::{
         schema::{ChunkHashProof, resolve_table_attrs},
@@ -7,7 +8,7 @@ use crate::{
     engine::TableEngine,
 };
 use contracts::{
-    auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq, EmbedEndpointConfig},
+    auto_rag::{AUTO_RAG_IDX_PREFIX, CreateAutoRagPolicyReq},
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteOp, BatchWriteReq,
         BatchWriteResp, BatchWriteTableOps, CommitTransactReq, DeleteItemReq, DeleteItemResp,
@@ -21,6 +22,12 @@ use contracts::{
 };
 use model::{Result, cdc::FastCdcParams};
 use parking_lot::Mutex;
+fn seeded(dims: usize, seed: u64) -> DeterministicV1 {
+    DeterministicV1::from_spec(contracts::embedding::EmbeddingProviderSpec::deterministic(
+        "offline", dims, seed,
+    ))
+    .unwrap()
+}
 use std::{collections::BTreeMap, sync::Arc};
 use volume::{Limits, Store, device::Group};
 
@@ -95,7 +102,7 @@ fn test_policy() -> Result<AutoRagPolicy> {
         chunk_tokens: 64,
         chunk_overlap: 8,
         sparse_bm25: true,
-        dense_embed: None,
+        provider_id: None,
         max_object_bytes: 1024 * 1024,
         enabled: true,
     }
@@ -111,7 +118,7 @@ fn index_object_request_indexes_and_skips_unchanged_payload() -> Result<()> {
     let policy = test_policy()?;
     ensure_rag_table(&engine, TableId(910), &policy)?;
 
-    let indexer = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let indexer = AutoRagIndexer::new(&engine, None, FastCdcParams::new(2048, 4096, 8192));
     let payload = b"# Title\n\nFirst paragraph.\n\nSecond paragraph.";
 
     let first = indexer.index_object(IndexObjectRequest {
@@ -362,36 +369,12 @@ fn exact_chunk_request<'a>(
 
 const DENSE_DIM: usize = 1536;
 
-struct DenseEmbedder;
-
-impl ChunkEmbedder for DenseEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts
-            .iter()
-            .map(|text| {
-                let hash = blake3::hash(text.as_bytes());
-                hash.as_bytes()
-                    .iter()
-                    .cycle()
-                    .take(DENSE_DIM)
-                    .map(|&b| f32::from(b))
-                    .collect()
-            })
-            .collect())
-    }
-}
-
 #[test]
 fn dense_reorder_reuses_the_queried_payload_allocations_across_batches() -> Result<()> {
     let mut policy = test_policy()?;
     policy.chunk_tokens = 1024;
-    policy.dense_embed = Some(EmbedEndpointConfig {
-        endpoint_url: "https://embeddings.example.com/v1".into(),
-        model: "fixture".into(),
-        credentials: None,
-        dimensions: DENSE_DIM,
-        allow_local_loopback: false,
-    });
+    policy.provider_id = Some("offline".into());
+    policy.provider_dims = Some(DENSE_DIM);
     let count = 8 * MAX_BATCH_WRITE_ITEMS + 1;
     let mut chunks: Vec<_> = (0..count)
         .map(|idx| {
@@ -404,8 +387,12 @@ fn dense_reorder_reuses_the_queried_payload_allocations_across_batches() -> Resu
         .collect();
     let mut target = PartialAckTarget::new(&policy, None)?;
     let initial_req = exact_chunk_request(&policy, &chunks);
-    let first = AutoRagIndexer::new(&target, &DenseEmbedder, FastCdcParams::default())
-        .index_object(initial_req)?;
+    let first = AutoRagIndexer::new(
+        &target,
+        Some(&DeterministicV1::new(DENSE_DIM)),
+        FastCdcParams::default(),
+    )
+    .index_object(initial_req)?;
     assert_eq!(first.indexed_chunks, count as u64);
     let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
     let pk = object_partition_key(initial_req.bucket, initial_req.object_key);
@@ -419,13 +406,14 @@ fn dense_reorder_reuses_the_queried_payload_allocations_across_batches() -> Resu
     chunks.rotate_left(1);
     target.batch_sizes.get_mut().clear();
     target.payload_allocations = Some(Mutex::new(PayloadAllocations::default()));
-    let second = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default())
-        .index_object(IndexObjectRequest {
+    let second = AutoRagIndexer::new(&target, None, FastCdcParams::default()).index_object(
+        IndexObjectRequest {
             prev_record: Some(&first.record),
             etag: Some("etag-2"),
             now_ms: first.record.updated_at_ms + 1,
             ..exact_chunk_request(&policy, &chunks)
-        })?;
+        },
+    )?;
     assert_eq!(second.indexed_chunks, count as u64);
     assert_eq!(second.skipped_unchanged_chunks, count as u64);
     assert_eq!(
@@ -533,7 +521,7 @@ fn index_object_retries_unprocessed_stale_slot_delete() -> Result<()> {
     let chunks = exact_chunks(3);
     let req = exact_chunk_request(&policy, &chunks);
     let target = PartialAckTarget::new(&policy, Some(2))?;
-    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::new(2048, 4096, 8192));
     let first = indexer.index_object(req)?;
     let shrink = IndexObjectRequest {
         exact_source_chunks: Some(&chunks[..1]),
@@ -580,8 +568,7 @@ fn index_object_rejects_partial_ack_and_only_counts_writes_on_success() -> Resul
         let chunks = exact_chunks(count);
         let req = exact_chunk_request(&policy, &chunks);
         let target = PartialAckTarget::new(&policy, Some(failed_batch))?;
-        let indexer =
-            AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+        let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::new(2048, 4096, 8192));
 
         let err = indexer
             .index_object(req)
@@ -616,20 +603,13 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
     use crate::auto_rag::AutoRagWorker;
     use contracts::auto_rag::{AutoRagEventKind, AutoRagObjectEvent};
 
-    struct Constant(f32);
-    impl ChunkEmbedder for Constant {
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Ok(vec![vec![self.0; 3]; texts.len()])
-        }
-    }
-
     for (generation, edit) in [(0, false), (7, true)] {
         let dir = tempfile::tempdir()?;
         let group = Group::create_image(dir.path().join("rollback.img"), 16 << 20)?;
         let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
         let a = recovery_policy(Some(3))?;
         let mut b = a.clone();
-        b.dense_embed.as_mut().unwrap().model = "replacement".into();
+        b.provider_id = Some("replacement".into());
         let mut event = AutoRagObjectEvent {
             event_id: "rollback".into(),
             kind: AutoRagEventKind::Put,
@@ -663,7 +643,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         }));
         let target = Arc::new(target);
         let worker = |value| {
-            AutoRagWorker::new(engine.clone(), Arc::new(Constant(value)))
+            AutoRagWorker::new(engine.clone(), Arc::new(seeded(3, value as u64)))
                 .with_table_target(target.clone())
         };
         let original = worker(1.0);
@@ -710,12 +690,15 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
                 0
             );
         }
+        let expected = |row: &contracts::table::Item| {
+            use crate::auto_rag::Embedder;
+            let AttributeValue::S(text) = &row["body"] else {
+                panic!("missing text")
+            };
+            AttributeValue::V(seeded(3, 1).embed(&[text]).unwrap().remove(0))
+        };
         let visible = batch::query_object_items(target.as_ref(), &schema, &pk)?;
-        assert!(
-            visible
-                .iter()
-                .all(|row| row["emb"] == AttributeValue::V(vec![1.0; 3]))
-        );
+        assert!(visible.iter().all(|row| row["emb"] == expected(row)));
         let interrupted = read()?.unwrap();
         assert_eq!(interrupted, prior);
         assert!(skip(&interrupted));
@@ -743,15 +726,18 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
             prev_record: Some(&prior),
             now_ms: 456,
         };
-        let (repairs, _) =
-            AutoRagIndexer::new(target.as_ref(), &Constant(1.0), FastCdcParams::default())
-                .plan_object_write_ops(stale_request, &schema)?;
+        let (repairs, _) = AutoRagIndexer::new(
+            target.as_ref(),
+            Some(&seeded(3, 1)),
+            FastCdcParams::default(),
+        )
+        .plan_object_write_ops(stale_request, &schema)?;
         if !edit {
             assert!(repairs.is_empty());
         }
         for op in repairs {
             if let BatchWriteOp::Put(row) = op {
-                assert_eq!(row["emb"], AttributeValue::V(vec![1.0; 3]));
+                assert_eq!(row["emb"], expected(&row));
             }
         }
         let recovered = worker(1.0);
@@ -773,10 +759,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         assert_eq!(repaired.derivation, prior.derivation);
         let rows = batch::query_object_items(target.as_ref(), &schema, &pk)?;
         assert_eq!(rows.len(), repaired.chunk_item_keys.len());
-        assert!(
-            rows.iter()
-                .all(|row| row["emb"] == AttributeValue::V(vec![1.0; 3]))
-        );
+        assert!(rows.iter().all(|row| row["emb"] == expected(row)));
     }
     Ok(())
 }
@@ -954,7 +937,7 @@ fn metadata_preflight_precedes_all_chunk_batches() -> Result<()> {
 
     let policy = test_policy()?;
     let target = PartialAckTarget::new(&policy, None)?;
-    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::new(2048, 4096, 8192));
     let chunks = exact_chunks(MAX_BATCH_WRITE_ITEMS + 1);
     let suffix = "/aurora-λ.txt";
     let key = format!(
@@ -992,8 +975,7 @@ fn index_object_full_ack_respects_batch_boundaries_and_no_op() -> Result<()> {
         let chunks = exact_chunks(count);
         let req = exact_chunk_request(&policy, &chunks);
         let target = PartialAckTarget::new(&policy, None)?;
-        let indexer =
-            AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+        let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::new(2048, 4096, 8192));
 
         let outcome = indexer.index_object(req)?;
         assert_eq!(outcome.indexed_chunks, count as u64);
@@ -1023,7 +1005,7 @@ fn delete_object_chunks_rejects_partial_ack_above_transaction_limit() -> Result<
     let req = exact_chunk_request(&policy, &chunks);
     let index_batches = count.div_ceil(max);
     let target = PartialAckTarget::new(&policy, Some(index_batches + 2))?;
-    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::new(2048, 4096, 8192));
+    let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::new(2048, 4096, 8192));
     assert_eq!(indexer.index_object(req)?.indexed_chunks, count as u64);
 
     let err = indexer
@@ -1050,43 +1032,6 @@ fn delete_object_chunks_rejects_partial_ack_above_transaction_limit() -> Result<
     Ok(())
 }
 
-struct CountingDenseEmbedder {
-    dim: usize,
-    embedded_texts: Mutex<Vec<String>>,
-}
-
-impl CountingDenseEmbedder {
-    fn new(dim: usize) -> Self {
-        Self {
-            dim,
-            embedded_texts: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn take_embedded_texts(&self) -> Vec<String> {
-        std::mem::take(&mut *self.embedded_texts.lock())
-    }
-}
-
-impl ChunkEmbedder for CountingDenseEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let mut seen = self.embedded_texts.lock();
-        seen.extend(texts.iter().map(|t| (*t).to_owned()));
-        Ok(texts
-            .iter()
-            .map(|text| {
-                let hash = blake3::hash(text.as_bytes());
-                hash.as_bytes()
-                    .iter()
-                    .cycle()
-                    .take(self.dim)
-                    .map(|&b| f32::from(b))
-                    .collect()
-            })
-            .collect())
-    }
-}
-
 fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
     CreateAutoRagPolicyReq {
         policy_id: "recovery-policy".into(),
@@ -1098,17 +1043,15 @@ fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
         chunk_tokens: 24,
         chunk_overlap: 4,
         sparse_bm25: true,
-        dense_embed: dense_dim.map(|dimensions| EmbedEndpointConfig {
-            endpoint_url: "https://embeddings.example.com/v1".into(),
-            model: "fixture".into(),
-            credentials: None,
-            dimensions,
-            allow_local_loopback: false,
-        }),
+        provider_id: dense_dim.map(|_| "offline".into()),
         max_object_bytes: 1024 * 1024,
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
+    .map(|mut p| {
+        p.provider_dims = dense_dim;
+        p
+    })
 }
 
 #[test]
@@ -1123,18 +1066,15 @@ fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
         owner_generation: 2,
     });
     let target = PartialAckTarget::new(&policy, None)?;
-    let embedder = CountingDenseEmbedder::new(3);
-    let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+    let embedder = DeterministicV1::new(3);
+    let indexer = AutoRagIndexer::new(&target, Some(&embedder), FastCdcParams::default());
     let chunks = [b"unique jade".to_vec(), b"fern".to_vec()];
     let first = indexer.index_object(exact_chunk_request(&policy, &chunks))?;
     assert_eq!(embedder.take_embedded_texts().len(), 2);
     let mut record = decode_chunk_index(&encode_chunk_index(&first.record)?)?;
     assert!(record.committed);
 
-    policy.dense_embed.as_mut().unwrap().credentials = Some(contracts::auto_rag::SecretRef {
-        role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-        secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:rotation".into(),
-    });
+    policy.updated_at_ms += 1;
     let retry = indexer.index_object(IndexObjectRequest {
         prev_record: Some(&record),
         ..exact_chunk_request(&policy, &chunks)
@@ -1142,25 +1082,19 @@ fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
     assert_eq!(retry.skipped_unchanged_chunks, 2);
     assert!(embedder.take_embedded_texts().is_empty());
 
-    policy.dense_embed.as_mut().unwrap().model = "quartz-orbit@r17".into();
+    policy.provider_id = Some("quartz-orbit-r17".into());
     let request = IndexObjectRequest {
         prev_record: Some(&record),
         ..exact_chunk_request(&policy, &chunks)
     };
     // A failed replacement cannot silently return the previous model's vectors.
     assert!(
-        AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default())
+        AutoRagIndexer::new(&target, None, FastCdcParams::default())
             .index_object(request)
             .is_err()
     );
-    struct Quartz;
-    impl ChunkEmbedder for Quartz {
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Ok(vec![vec![0.5; 3]; texts.len()])
-        }
-    }
-    let swapped =
-        AutoRagIndexer::new(&target, &Quartz, FastCdcParams::default()).index_object(request)?;
+    let swapped = AutoRagIndexer::new(&target, Some(&seeded(3, 5)), FastCdcParams::default())
+        .index_object(request)?;
     assert_eq!(swapped.indexed_chunks, 2);
     assert_ne!(swapped.record.derivation, record.derivation);
     assert_eq!(swapped.skipped_unchanged_chunks, 0);
@@ -1222,11 +1156,15 @@ fn exact_match_recovers_missing_and_extra_rows_in_sparse_and_dense_modes() -> Re
     // and dense/hybrid mode (4-dim embeddings).
     for dense_dim in [None, Some(4usize)] {
         let policy = recovery_policy(dense_dim)?;
-        let embedder = CountingDenseEmbedder::new(dense_dim.unwrap_or(4));
+        let embedder = DeterministicV1::new(dense_dim.unwrap_or(4));
         let target = PartialAckTarget::new(&policy, None)?;
         let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
         let pk = object_partition_key("docs", "guides/recovery.md");
-        let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::new(2048, 4096, 8192));
+        let indexer = AutoRagIndexer::new(
+            &target,
+            Some(&embedder),
+            FastCdcParams::new(2048, 4096, 8192),
+        );
 
         let req = IndexObjectRequest {
             policy: &policy,
@@ -1444,8 +1382,8 @@ fn exact_match_repairs_corrupted_body_without_reusing_its_vector() -> Result<()>
         let req = exact_chunk_request(&policy, &chunks);
         let target = PartialAckTarget::with_schema(&schema, None)?;
         let pk = object_partition_key(req.bucket, req.object_key);
-        let embedder = CountingDenseEmbedder::new(4);
-        let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+        let embedder = DeterministicV1::new(4);
+        let indexer = AutoRagIndexer::new(&target, Some(&embedder), FastCdcParams::default());
 
         let fresh = indexer.index_object(req)?;
         let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
@@ -1509,9 +1447,9 @@ fn exact_match_skips_adjacent_identical_source_chunks_with_vector_body() -> Resu
     let req = exact_chunk_request(&policy, &chunks);
     let pk = object_partition_key(req.bucket, req.object_key);
     let cdc = FastCdcParams::default();
-    let embedder = CountingDenseEmbedder::new(4);
+    let embedder = DeterministicV1::new(4);
 
-    let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+    let fresh = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(req)?;
     assert_eq!(fresh.indexed_chunks, 2);
     assert_eq!(fresh.record.source_chunk_hashes.len(), 2);
     assert_eq!(
@@ -1527,11 +1465,10 @@ fn exact_match_skips_adjacent_identical_source_chunks_with_vector_body() -> Resu
     );
     let writes_before = target.batch_sizes.lock().len();
 
-    let unchanged =
-        AutoRagIndexer::new(&target, &NoopEmbedder, cdc).index_object(IndexObjectRequest {
-            prev_record: Some(&fresh.record),
-            ..req
-        })?;
+    let unchanged = AutoRagIndexer::new(&target, None, cdc).index_object(IndexObjectRequest {
+        prev_record: Some(&fresh.record),
+        ..req
+    })?;
     assert_eq!(unchanged.indexed_chunks, 0);
     assert_eq!(unchanged.skipped_unchanged_chunks, 2);
     assert_eq!(
@@ -1557,7 +1494,7 @@ fn exact_match_repairs_corrupted_attributes_and_empty_doc_stale_rows() -> Result
         let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
         let req = exact_chunk_request(&policy, &chunks);
         let pk = object_partition_key(req.bucket, req.object_key);
-        let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+        let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::default());
 
         let fresh = indexer.index_object(req)?;
         let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
@@ -1634,12 +1571,12 @@ fn exact_match_repairs_corrupted_attributes_and_empty_doc_stale_rows() -> Result
     // Dense mode: non-finite embedding vector and wrong-dimension vector must be re-embedded.
     {
         let policy = recovery_policy(Some(4))?;
-        let embedder = CountingDenseEmbedder::new(4);
+        let embedder = DeterministicV1::new(4);
         let target = PartialAckTarget::new(&policy, None)?;
         let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
         let req = exact_chunk_request(&policy, &chunks);
         let pk = object_partition_key(req.bucket, req.object_key);
-        let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
+        let indexer = AutoRagIndexer::new(&target, Some(&embedder), FastCdcParams::default());
 
         let fresh = indexer.index_object(req)?;
         let expected_rows = batch::query_object_items(&target, &schema, &pk)?;
@@ -1739,7 +1676,7 @@ fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly
         let target = PartialAckTarget::with_schema(&schema, None)?;
         let req = exact_chunk_request(&policy, &chunks);
         let pk = object_partition_key(req.bucket, req.object_key);
-        let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, cdc);
+        let indexer = AutoRagIndexer::new(&target, None, cdc);
 
         let fresh = indexer.index_object(req)?;
         assert_eq!(fresh.indexed_chunks, 2);
@@ -1792,13 +1729,13 @@ fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly
         let target = PartialAckTarget::with_schema(&schema, None)?;
         let req = exact_chunk_request(&policy, &chunks);
         let pk = object_partition_key(req.bucket, req.object_key);
-        let embedder = CountingDenseEmbedder::new(4);
+        let embedder = DeterministicV1::new(4);
 
-        let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+        let fresh = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(req)?;
         assert_eq!(fresh.indexed_chunks, 2);
         assert_eq!(embedder.take_embedded_texts().len(), 2);
 
-        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
+        let err = AutoRagIndexer::new(&target, None, cdc)
             .index_object(IndexObjectRequest {
                 prev_record: Some(&fresh.record),
                 ..req
@@ -1806,21 +1743,23 @@ fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly
             .unwrap_err();
         assert!(matches!(err, model::Error::InvalidArgument(_)));
 
-        let reindexed =
-            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
+        let reindexed = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(
+            IndexObjectRequest {
                 prev_record: Some(&fresh.record),
                 ..req
-            })?;
+            },
+        )?;
         assert_eq!(reindexed.indexed_chunks, 0);
         assert_eq!(reindexed.skipped_unchanged_chunks, 0);
         assert_eq!(embedder.take_embedded_texts().len(), 2);
 
-        let deleted =
-            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
+        let deleted = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(
+            IndexObjectRequest {
                 exact_source_chunks: Some(&chunks[..1]),
                 prev_record: Some(&reindexed.record),
                 ..req
-            })?;
+            },
+        )?;
         assert_eq!(deleted.indexed_chunks, 0);
         assert_eq!(deleted.skipped_unchanged_chunks, 0);
         assert_eq!(embedder.take_embedded_texts().len(), 1);
@@ -1836,13 +1775,13 @@ fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly
         let target = PartialAckTarget::with_schema(&schema, None)?;
         let req = exact_chunk_request(&policy, &chunks);
         let pk = object_partition_key(req.bucket, req.object_key);
-        let embedder = CountingDenseEmbedder::new(4);
+        let embedder = DeterministicV1::new(4);
 
-        let fresh = AutoRagIndexer::new(&target, &embedder, cdc).index_object(req)?;
+        let fresh = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(req)?;
         assert_eq!(fresh.indexed_chunks, 2);
         embedder.take_embedded_texts();
 
-        let err = AutoRagIndexer::new(&target, &NoopEmbedder, cdc)
+        let err = AutoRagIndexer::new(&target, None, cdc)
             .index_object(IndexObjectRequest {
                 prev_record: Some(&fresh.record),
                 ..req
@@ -1850,12 +1789,13 @@ fn custom_schema_with_body_attr_chunk_hash_takes_full_path_and_indexes_correctly
             .unwrap_err();
         assert!(matches!(err, model::Error::InvalidArgument(_)));
 
-        let deleted =
-            AutoRagIndexer::new(&target, &embedder, cdc).index_object(IndexObjectRequest {
+        let deleted = AutoRagIndexer::new(&target, Some(&embedder), cdc).index_object(
+            IndexObjectRequest {
                 exact_source_chunks: Some(&chunks[..1]),
                 prev_record: Some(&fresh.record),
                 ..req
-            })?;
+            },
+        )?;
         assert_eq!(deleted.indexed_chunks, 0);
         assert_eq!(deleted.skipped_unchanged_chunks, 0);
         assert_eq!(embedder.take_embedded_texts().len(), 1);
@@ -1917,7 +1857,7 @@ fn near_limit_exact_source_chunk_indexes_and_repairs_through_user_batch_path() -
         prev_record: None,
         now_ms: 1_700_000_001_000,
     };
-    let indexer = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default());
+    let indexer = AutoRagIndexer::new(&engine, None, FastCdcParams::default());
 
     let fresh = indexer.index_object(req)?;
     assert_eq!(fresh.indexed_chunks, 1);
@@ -1978,7 +1918,7 @@ fn target_admission_and_indexing_reject_incompatible_specs() -> Result<()> {
             "{err}"
         );
         let target = PartialAckTarget::with_schema(&schema, None)?;
-        let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+        let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::default());
         let chunks = [b"example".to_vec()];
         let result = indexer.index_object(exact_chunk_request(&policy, &chunks));
         assert!(matches!(result, Err(Error::InvalidArgument(message)) if message.contains(reason)));
@@ -2038,7 +1978,7 @@ fn ensure_target_validates_existing_tables_and_creates_missing_ones() -> Result<
     let group = Group::create_image(dir.path().join("admission.img"), 16 << 20)?;
     let engine = TableEngine::new_for_test(Arc::new(Store::new(group, Limits::default())?));
     let policy = test_policy()?;
-    let indexer = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default());
+    let indexer = AutoRagIndexer::new(&engine, None, FastCdcParams::default());
     let chunks = [b"example".to_vec()];
     assert!(matches!(
         indexer.index_object(exact_chunk_request(&policy, &chunks)),
@@ -2069,8 +2009,8 @@ fn dense_only_targets_check_all_sparse_projections_before_embedding() -> Result<
     let mut schema = default_rag_table_schema(TableId(910), &policy)?;
     policy.sparse_bm25 = false;
     policy.sparse_index_name = None;
-    let embedder = CountingDenseEmbedder::new(4);
-    let indexer = AutoRagIndexer::new(&engine, &embedder, FastCdcParams::default());
+    let embedder = DeterministicV1::new(4);
+    let indexer = AutoRagIndexer::new(&engine, Some(&embedder), FastCdcParams::default());
     let chunks = [b"example".to_vec()];
     schema.sparse_indexes[0].tokenizer = PreTokenizedSparse;
     engine.create_table(&schema)?;
@@ -2129,10 +2069,10 @@ fn fresh_oracle_rows(
     };
     let outcome = match dense_dim {
         Some(dim) => {
-            let embedder = CountingDenseEmbedder::new(dim);
-            AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(fresh_req)?
+            let embedder = DeterministicV1::new(dim);
+            AutoRagIndexer::new(&target, Some(&embedder), fastcdc).index_object(fresh_req)?
         }
-        None => AutoRagIndexer::new(&target, &NoopEmbedder, fastcdc).index_object(fresh_req)?,
+        None => AutoRagIndexer::new(&target, None, fastcdc).index_object(fresh_req)?,
     };
     let rows = batch::query_object_items(&target, &schema, &pk)?;
     Ok((outcome, rows))
@@ -2151,7 +2091,7 @@ fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<(
         let policy = recovery_policy(dense_dim)?;
         let target = PartialAckTarget::new(&policy, None)?;
         let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
-        let embedder = CountingDenseEmbedder::new(dense_dim.unwrap_or(4));
+        let embedder = DeterministicV1::new(dense_dim.unwrap_or(4));
         let pk = object_partition_key("docs", "guides/repeated.md");
 
         let index_step = |chunks: &[Vec<u8>], prev: Option<&DocChunkIndexRecord>, now_ms: u64| {
@@ -2167,8 +2107,10 @@ fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<(
                 now_ms,
             };
             let outcome = match dense_dim {
-                Some(_) => AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req)?,
-                None => AutoRagIndexer::new(&target, &NoopEmbedder, fastcdc).index_object(req)?,
+                Some(_) => {
+                    AutoRagIndexer::new(&target, Some(&embedder), fastcdc).index_object(req)?
+                }
+                None => AutoRagIndexer::new(&target, None, fastcdc).index_object(req)?,
             };
             let actual_rows = batch::query_object_items(&target, &schema, &pk)?;
             let (oracle, expected_rows) = fresh_oracle_rows(&policy, dense_dim, fastcdc, req)?;
@@ -2228,7 +2170,7 @@ fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<(
     let policy = recovery_policy(Some(4))?;
     let target = PartialAckTarget::new(&policy, None)?;
     let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
-    let embedder = CountingDenseEmbedder::new(4);
+    let embedder = DeterministicV1::new(4);
     let pk = object_partition_key("docs", "guides/fastcdc-repeated.md");
     let section: String = (0..60)
         .map(|i| format!("FastCDC repeated section line {i:03} with stable content.\n"))
@@ -2247,7 +2189,7 @@ fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<(
         prev_record: None,
         now_ms: 1_700_000_010_000,
     };
-    let out_v1 = AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req_v1)?;
+    let out_v1 = AutoRagIndexer::new(&target, Some(&embedder), fastcdc).index_object(req_v1)?;
     let _ = embedder.take_embedded_texts();
 
     let req_v2 = IndexObjectRequest {
@@ -2257,7 +2199,7 @@ fn repeated_sections_incremental_update_matches_fresh_index_oracle() -> Result<(
         now_ms: 1_700_000_011_000,
         ..req_v1
     };
-    let out_v2 = AutoRagIndexer::new(&target, &embedder, fastcdc).index_object(req_v2)?;
+    let out_v2 = AutoRagIndexer::new(&target, Some(&embedder), fastcdc).index_object(req_v2)?;
     let actual_v2 = batch::query_object_items(&target, &schema, &pk)?;
     let (oracle_v2, expected_v2) = fresh_oracle_rows(&policy, Some(4), fastcdc, req_v2)?;
     assert_eq!(actual_v2, expected_v2);
@@ -2278,9 +2220,9 @@ fn identical_bytes_across_distinct_sources_rename_reingest_policy_and_empty_boun
     let policy = recovery_policy(Some(4))?;
     let target = PartialAckTarget::new(&policy, None)?;
     let schema = target.get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?;
-    let embedder = CountingDenseEmbedder::new(4);
+    let embedder = DeterministicV1::new(4);
     let fastcdc = FastCdcParams::default();
-    let indexer = AutoRagIndexer::new(&target, &embedder, fastcdc);
+    let indexer = AutoRagIndexer::new(&target, Some(&embedder), fastcdc);
 
     let shared_chunks = vec![
         b"Shared identical document section alpha.".to_vec(),
@@ -2428,17 +2370,10 @@ fn identical_bytes_across_distinct_sources_rename_reingest_policy_and_empty_boun
 
 #[test]
 fn hybrid_reuse_requires_matching_policy_even_when_text_equals_policy_id() -> Result<()> {
-    struct ModelA;
-    impl ChunkEmbedder for ModelA {
-        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-            Ok(vec![vec![-1.0; 4]; texts.len()])
-        }
-    }
-
     let policy_a = recovery_policy(Some(4))?;
     let mut policy_b = policy_a.clone();
     policy_b.policy_id = "second-policy".into();
-    policy_b.dense_embed.as_mut().unwrap().model = "second-model".into();
+    policy_b.provider_id = Some("second-model".into());
     let schema = default_rag_table_schema(TableId(914), &policy_a)?;
 
     // Repeated text equal to B's ID must not authorize reuse of A's vectors.
@@ -2448,16 +2383,16 @@ fn hybrid_reuse_requires_matching_policy_even_when_text_equals_policy_id() -> Re
     let pk = object_partition_key(req_b.bucket, req_b.object_key);
     let cdc = FastCdcParams::default();
     let target = PartialAckTarget::with_schema(&schema, None)?;
-    AutoRagIndexer::new(&target, &ModelA, cdc).index_object(req_a)?;
+    AutoRagIndexer::new(&target, Some(&seeded(4, 6)), cdc).index_object(req_a)?;
 
     let fresh = PartialAckTarget::with_schema(&schema, None)?;
-    AutoRagIndexer::new(&fresh, &CountingDenseEmbedder::new(4), cdc).index_object(req_b)?;
+    AutoRagIndexer::new(&fresh, Some(&DeterministicV1::new(4)), cdc).index_object(req_b)?;
     let expected = batch::query_object_items(&fresh, &schema, &pk)?;
     assert_eq!(expected.len(), 2);
     assert_ne!(batch::query_object_items(&target, &schema, &pk)?, expected);
 
-    let model_b = CountingDenseEmbedder::new(4);
-    let indexer = AutoRagIndexer::new(&target, &model_b, cdc);
+    let model_b = DeterministicV1::new(4);
+    let indexer = AutoRagIndexer::new(&target, Some(&model_b), cdc);
     assert!(matches!(
         indexer.index_object(req_b),
         Err(Error::Conflict(_))
@@ -2488,7 +2423,7 @@ fn standalone_requires_publication_and_resolves_lost_target_reply() -> Result<()
     let req = exact_chunk_request(&policy, &chunks);
     let mut target = PartialAckTarget::new(&policy, None)?;
     target.admit = false;
-    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+    let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::default());
     assert!(indexer.index_object(req).is_err());
     assert!(
         indexer
@@ -2498,7 +2433,7 @@ fn standalone_requires_publication_and_resolves_lost_target_reply() -> Result<()
     assert!(target.batch_sizes.lock().is_empty());
     target.admit = true;
     target.lose_reply = true;
-    let indexer = AutoRagIndexer::new(&target, &NoopEmbedder, FastCdcParams::default());
+    let indexer = AutoRagIndexer::new(&target, None, FastCdcParams::default());
     let record = indexer.index_object(req)?.record;
     assert_eq!(target.chunk_count(&req)?, chunks.len());
     assert_eq!(
@@ -2666,8 +2601,8 @@ fn metadata_cas_interruptions_resolve_from_durable_state_once() -> Result<()> {
                 cluster.slab.clone(),
                 contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             );
-            let result = AutoRagIndexer::new(&engine, &NoopEmbedder, FastCdcParams::default())
-                .index_object(req);
+            let result =
+                AutoRagIndexer::new(&engine, None, FastCdcParams::default()).index_object(req);
             assert!(bridge.fired.load(Ordering::SeqCst));
             assert_eq!(result.is_err(), before);
         }
@@ -2677,7 +2612,7 @@ fn metadata_cas_interruptions_resolve_from_durable_state_once() -> Result<()> {
         assert_eq!(worker.recover_publications(1)?, usize::from(before));
         assert_eq!(worker.recover_publications(1)?, 0);
         assert_eq!(worker.stats(&policy.policy_id)?.indexed_objects, 1);
-        let indexer = AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default());
+        let indexer = AutoRagIndexer::new(engine, None, FastCdcParams::default());
         assert_eq!(
             indexer.delete_object_chunks(&policy, req.bucket, req.object_key, None)?,
             chunks.len() as u64
@@ -2707,7 +2642,7 @@ fn private_batch_interruptions_preserve_the_previous_version_on_promotion() -> R
     let engine = &cluster.primary_engines[2];
     ensure_rag_table(engine, table, &policy)?;
     let schema = engine.get_table_schema_by_id(table)?;
-    AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default())
+    AutoRagIndexer::new(engine, None, FastCdcParams::default())
         .index_object(exact_chunk_request(&policy, &old))?;
     let initial = batch::query_object_items(engine, &schema, &pk)?;
     assert_eq!(initial.len(), 1);
@@ -2716,7 +2651,7 @@ fn private_batch_interruptions_preserve_the_previous_version_on_promotion() -> R
         let engine = &cluster.primary_engines[2];
         INTERRUPT_AFTER_BATCHES.set(Some(completed));
         let interruption = catch_unwind(AssertUnwindSafe(|| {
-            AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default()).index_object(req)
+            AutoRagIndexer::new(engine, None, FastCdcParams::default()).index_object(req)
         }))
         .unwrap_err();
         assert_eq!(
@@ -2769,7 +2704,7 @@ fn explicit_hidden_generation_keeps_serving_manifest_after_promotion() -> Result
         )?;
         let worker = AutoRagWorker::zero_egress(engine.clone());
         worker.upsert_policy(&policy)?;
-        let indexer = AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default());
+        let indexer = AutoRagIndexer::new(engine, None, FastCdcParams::default());
         let serving = indexer.index_object(req)?.record;
         let staged = indexer
             .index_object_into_table_id(
@@ -3034,8 +2969,7 @@ fn cancelled_pending_ordinal_fences_delayed_pin_across_engines() -> Result<()> {
             assert_eq!(worker.recover_publications(1).unwrap(), 0);
             assert_eq!(slab.cas_index().inspect_entry(ptr.content_id).unwrap().1, 1);
         })));
-        let result =
-            AutoRagIndexer::new(engine, &NoopEmbedder, FastCdcParams::default()).index_object(req);
+        let result = AutoRagIndexer::new(engine, None, FastCdcParams::default()).index_object(req);
         assert!(result.is_err());
     }
     let (token, ptr, bytes) = unrelated.lock().take().expect("writer paused before pin");

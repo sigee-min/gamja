@@ -317,13 +317,13 @@ impl AutoRagRuntime {
             .first()
             .map(|index| index.name.clone());
         serving.provider_id = None;
-        serving.dense_embed = None;
+        serving.provider_dims = None;
         if serving.provider_fingerprint() == job.active_provider_fingerprint {
             return Ok(serving);
         }
-        for (id, config) in self.bucket_providers.iter() {
-            serving.provider_id = Some(id.clone());
-            serving.dense_embed = Some(config.clone());
+        for spec in self.providers_for(self.provider_account(policy)?)? {
+            serving.provider_id = Some(spec.provider_id);
+            serving.provider_dims = Some(spec.dims);
             if serving.provider_fingerprint() == job.active_provider_fingerprint {
                 return Ok(serving);
             }

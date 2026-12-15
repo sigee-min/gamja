@@ -74,11 +74,12 @@ pub const DEFAULT_EMBED_BATCH_SIZE: usize = 32;
 ///
 /// Kept transport-agnostic inside `crates/table` so no HTTP client dependencies enter the
 /// storage engine crate; HTTP adapters live in upper gateway/controller crates.
-pub trait ChunkEmbedder: Send + Sync {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
+pub trait Embedder: Send + Sync {
+    fn spec(&self) -> &contracts::embedding::EmbeddingProviderSpec;
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
 }
 
-/// Typed sentinel error returned by a policy-fenced [`ChunkEmbedder`] when the
+/// Typed sentinel error returned by a policy-fenced [`Embedder`] when the
 /// policy revision was superseded before outbound embedding dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PolicyRevisionSuperseded;
@@ -100,21 +101,6 @@ impl PolicyRevisionSuperseded {
     /// Returns `true` only when `err` carries a [`PolicyRevisionSuperseded`] sentinel.
     pub fn is_err(err: &Error) -> bool {
         matches!(err, Error::Backend(inner) if inner.is::<Self>())
-    }
-}
-
-/// Default zero-egress embedder used when no dense embedding backend is wired.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct NoopEmbedder;
-
-impl ChunkEmbedder for NoopEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        if texts.is_empty() {
-            return Ok(Vec::new());
-        }
-        Err(Error::InvalidArgument(
-            "dense embedding requested but NoopEmbedder is configured".into(),
-        ))
     }
 }
 
@@ -166,7 +152,7 @@ pub(super) struct PlannedChunk<'a> {
 /// Incremental 2-mode Auto-RAG indexer writing chunk items into an [`AutoRagTableTarget`].
 pub struct AutoRagIndexer<'a> {
     pub(super) target: &'a dyn AutoRagTableTarget,
-    pub(super) embedder: &'a dyn ChunkEmbedder,
+    pub(super) embedder: Option<&'a dyn Embedder>,
     pub(super) fastcdc: FastCdcParams,
     pub(super) embed_batch_size: usize,
 }
@@ -174,7 +160,7 @@ pub struct AutoRagIndexer<'a> {
 impl<'a> AutoRagIndexer<'a> {
     pub fn new(
         target: &'a dyn AutoRagTableTarget,
-        embedder: &'a dyn ChunkEmbedder,
+        embedder: Option<&'a dyn Embedder>,
         fastcdc: FastCdcParams,
     ) -> Self {
         Self {

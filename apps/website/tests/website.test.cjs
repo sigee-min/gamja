@@ -313,7 +313,9 @@ test("both Auto-RAG policies address the published table and hybrid query", () =
   assert.equal(commands.length, 2);
   for (const command of commands) assert.ok(command.includes("--table " + table.TableName));
   assert.doesNotMatch(commands[0], /--embed/);
-  assert.equal(Number(commands[1].match(/--embed-dims (\d+)/)[1]), dense.Dimension);
+  const provider = JSON.parse(guide.match(/rag provider create --spec '([^']+)'/)[1]);
+  assert.ok(commands[1].includes("--provider-id " + provider.provider_id));
+  assert.equal(provider.dims, dense.Dimension);
   assert.equal(query.TableName, table.TableName);
   assert.equal(query.DenseIndex, dense.IndexName);
   assert.equal(query.SparseIndex, sparse.IndexName);

@@ -38,6 +38,7 @@ pub enum PlatformService {
     Table,
     Branch,
     Stack,
+    Rag,
     System,
 }
 
@@ -63,6 +64,7 @@ impl PlatformService {
         Self::Table,
         Self::Branch,
         Self::Stack,
+        Self::Rag,
         Self::System,
     ];
 
@@ -89,6 +91,7 @@ impl PlatformService {
             Self::Table => "table",
             Self::Branch => "branch",
             Self::Stack => "stack",
+            Self::Rag => "rag",
             Self::System => "system",
         }
     }
@@ -115,6 +118,7 @@ impl PlatformService {
             "table" => Ok(Self::Table),
             "branch" => Ok(Self::Branch),
             "stack" => Ok(Self::Stack),
+            "rag" => Ok(Self::Rag),
             "system" => Ok(Self::System),
             _ => Err(Error::InvalidArgument(
                 format!("unknown platform service '{raw}'").into(),
@@ -146,6 +150,7 @@ impl PlatformService {
             Self::Table => 17,
             Self::Branch => 18,
             Self::Stack => 19,
+            Self::Rag => 20,
         }
     }
 
@@ -172,6 +177,7 @@ impl PlatformService {
             17 => Ok(Self::Table),
             18 => Ok(Self::Branch),
             19 => Ok(Self::Stack),
+            20 => Ok(Self::Rag),
             _ => Err(Error::corruption("unknown platform service wire tag")),
         }
     }

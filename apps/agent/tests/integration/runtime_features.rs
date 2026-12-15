@@ -39,17 +39,14 @@ use objects::encode_branch_object_key;
 use parking_lot::Mutex;
 use placement::MediaClass;
 use pool::{DiskSpec, Pool, TELEMETRY_RING_CAPACITY_BYTES};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Cursor, Read, Write},
-    net::{SocketAddr, TcpListener},
+    io::Cursor,
+    net::SocketAddr,
     path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -839,93 +836,27 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         .is_empty()
     );
 
-    // Mode 2: Mock `/v1/embeddings` + incremental FastCDC diff + secret masking + DLQ replay.
-    let listener = TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    let addr = listener.local_addr()?;
-    let (fail, embedded, stop) = (
-        Arc::new(AtomicBool::new(false)),
-        Arc::new(AtomicUsize::new(0)),
-        Arc::new(AtomicBool::new(false)),
-    );
-    let (fc, ec, sc) = (fail.clone(), embedded.clone(), stop.clone());
-    let srv = thread::spawn(move || {
-        while !sc.load(Ordering::Relaxed) {
-            let Ok((mut st, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            let _ = (
-                st.set_nonblocking(false),
-                st.set_read_timeout(Some(Duration::from_secs(2))),
-            );
-            let (mut raw, mut buf, mut end, mut clen) = (vec![], [0u8; 4096], None, 0usize);
-            while let Ok(n) = st.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&buf[..n]);
-                if end.is_none()
-                    && let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                {
-                    end = Some(p + 4);
-                    clen = String::from_utf8_lossy(&raw[..p])
-                        .split("\r\n")
-                        .find_map(|l| {
-                            l.split_once(':')
-                                .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                                .and_then(|(_, v)| v.trim().parse().ok())
-                        })
-                        .unwrap_or(0);
-                }
-                if end.is_some_and(|e| raw.len() >= e + clen) {
-                    break;
-                }
-            }
-            let Some(e) = end else { continue };
-            assert!(
-                String::from_utf8_lossy(&raw[..e])
-                    .to_ascii_lowercase()
-                    .lines()
-                    .all(|line| !line.starts_with("authorization:"))
-            );
-            if fc.load(Ordering::Relaxed) {
-                let _ = write!(
-                    st,
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 22\r\nConnection: close\r\n\r\n503 sk-rag-secret-9999"
-                );
-                continue;
-            }
-            let req: Value = serde_json::from_slice(&raw[e..e + clen]).unwrap();
-            let inputs = req["input"].as_array().unwrap();
-            ec.fetch_add(inputs.len(), Ordering::Relaxed);
-            let data: Vec<Value> = inputs
-                .iter()
-                .enumerate()
-                .map(|(i, _)| json!({"index": i, "embedding": [0.5, 0.5, 0.5, 0.5]}))
-                .collect();
-            let body = serde_json::to_vec(&json!({"data": data})).unwrap();
-            let _ = write!(
-                st,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = st.write_all(&body);
-        }
-    });
-
-    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kbase","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
-    let s2 = rt.ensure_auto_rag_table(TableId(971), &p2)?;
-    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p2.clone()))?;
+    // Offline hybrid indexing and provider-limited DLQ replay.
+    use contracts::embedding::{EmbeddingProviderSpec, ProviderRequest::*};
+    let provider = |request| {
+        rag_rpc.call(&AutoRagRpcReq::Provider {
+            account: "team-a".into(),
+            request,
+        })
+    };
+    let offline = EmbeddingProviderSpec::deterministic("offline", 4, 42);
+    provider(CreateEmbeddingProvider(offline.clone()))?;
+    let mut p2=j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"hybrid","source_bucket":"kbase","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"provider_id":"offline"}"#).into_policy(1_700_000_000_000)?;
+    rag_rpc.call(&AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+        table_id: TableId(980),
+        policy: p2.clone(),
+    })?;
     assert!(
-        rt.list_auto_rag_policies()?
-            .into_iter()
-            .find(|p| p.policy_id == "hybrid")
-            .unwrap()
-            .credentials()
-            .is_none()
+        provider(DeleteEmbeddingProvider {
+            provider_id: "offline".into()
+        })
+        .is_err()
     );
-
     let mut paras: Vec<String> = (0..250).map(|i| format!("## Sec {i:03}\nParagraph {i:03} explains Gamja FastCDC and NVMe placement token_{i:04}.\n\n")).collect();
     objs.put_object_bytes(
         ds,
@@ -944,7 +875,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     assert!(wait_for(5, || rt
         .auto_rag_status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 1)));
-    let v1_emb = embedded.load(Ordering::Relaxed);
+    let v1_emb = rt.auto_rag_status("hybrid")?.stats.indexed_chunks;
     assert!(v1_emb >= 4);
 
     paras[120] = "## Sec 120\nUpdated paragraph adds Korean 감자 자동 색인 support.\n\n".into();
@@ -965,7 +896,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     assert!(wait_for(5, || rt
         .auto_rag_status("hybrid")
         .is_ok_and(|s| s.stats.indexed_objects >= 2)));
-    let delta = embedded.load(Ordering::Relaxed) - v1_emb;
+    let delta = rt.auto_rag_status("hybrid")?.stats.indexed_chunks - v1_emb;
     assert!(
         delta > 0
             && delta < v1_emb
@@ -973,7 +904,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     );
     assert!(
         !tbl.hybrid_query(&hyb_q(
-            s2.id,
+            TableId(980),
             Some(("rag_dense", vec![0.5; 4])),
             "rag_bm25",
             "감자 자동 색인",
@@ -983,7 +914,14 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         .is_empty()
     );
 
-    fail.store(true, Ordering::Relaxed);
+    let mut limited = offline;
+    limited.max_input_tokens = 1;
+    limited.provider_id = "limited".into();
+    provider(CreateEmbeddingProvider(limited))?;
+    rag_rpc.call(&AutoRagRpcReq::DrainNow)?;
+    p2.prefix_filter = "guides/fail".into();
+    p2.provider_id = Some("limited".into());
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p2.clone()))?;
     objs.put_object_bytes(
         ds,
         "guides/fail.md",
@@ -992,12 +930,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         &[],
     )?
     .into_info();
-    push_evt(
-        "m3",
-        "io.gamja.storage.object.put",
-        "guides/fail.md",
-        Some("vf"),
-    )?;
+    // The real object outbox delivers this put once.
     assert!(wait_for(5, || rt
         .list_auto_rag_dlq(Some("hybrid"), DLQ_PAGE_SIZE, None)
         .is_ok_and(|page| !page.entries.is_empty())));
@@ -1007,9 +940,12 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     assert!(
         dlq.len() == 1
             && dlq[0].object_key == "guides/fail.md"
-            && !dlq[0].error.contains("sk-rag-secret-9999")
+            && dlq[0].error.contains("token limit"),
+        "{dlq:?}"
     );
-    fail.store(false, Ordering::Relaxed);
+    rag_rpc.call(&AutoRagRpcReq::DrainNow)?;
+    p2.provider_id = Some("offline".into());
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p2))?;
     let rep = rt.replay_auto_rag_dlq(Some("hybrid"), 16)?;
     assert!(
         (rep.attempted, rep.recovered, rep.still_failing) == (1, 1, 0)
@@ -1019,8 +955,6 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
                 .is_empty()
     );
 
-    stop.store(true, Ordering::Relaxed);
-    let _ = srv.join();
     node.shutdown()
 }
 
@@ -1044,7 +978,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let rag_rpc = peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?;
     let proj_rpc = peer_pool.projection_client(node.rpc_addr(), Duration::from_secs(5))?;
 
-    let mut direct=j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#).into_policy(1_700_000_000_000)?;
+    let mut direct=j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"provider_id":"missing"}"#).into_policy(1_700_000_000_000)?;
     for req in [
         AutoRagRpcReq::UpsertPolicy(direct.clone()),
         AutoRagRpcReq::EnsureTableAndUpsertPolicy {
@@ -1055,14 +989,15 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         assert!(rag_rpc.call(&req).is_err());
         assert!(rt.auto_rag().get_policy("console-rag-1")?.is_none());
     }
-    direct.dense_embed.as_mut().unwrap().credentials = None;
+    direct.provider_id = None;
+    direct.vector_index_name = None;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(direct))?;
     let listed_pols: Vec<AutoRagPolicy> = match rag_rpc.call(&AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
         other => panic!("unexpected autorag reply: {other:?}"),
     };
     assert_eq!(listed_pols.len(), 1);
-    assert!(listed_pols[0].credentials().is_none());
+    assert!(listed_pols[0].provider_id.is_none());
     let AutoRagRpcResp::Statuses(statuses) = rag_rpc.call(&AutoRagRpcReq::GetStatuses {
         policy_ids: vec!["missing-rag".into(), "console-rag-1".into()],
     })?
@@ -1074,7 +1009,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     assert_eq!(statuses[1].as_ref().unwrap().policy, listed_pols[0]);
 
     let pol_update = j::<CreateAutoRagPolicyReq>(
-        r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
+        r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_005_000)?;
     rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_update))?;

@@ -3,34 +3,17 @@
 //! and zero-residual retired generation/manifest cleanup tests.
 
 use crate::{
-    auto_rag::{AutoRagWorker, ChunkEmbedder, default_rag_table_schema},
+    auto_rag::{AutoRagWorker, DeterministicV1, default_rag_table_schema},
     keys,
     test_support::{create_branch_meta, put, simple_schema, temp_engine, tkey},
 };
 use contracts::{
-    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, EmbedEndpointConfig},
+    auto_rag::{AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy},
     branch::BranchSelector,
     table::{AttributeValue, GetItemReq, TableGeneration, TableId, TableName, TablePort},
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
-
-struct FixedDimEmbedder(usize);
-
-impl ChunkEmbedder for FixedDimEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts
-            .iter()
-            .map(|_| {
-                let mut v = vec![0.0f32; self.0];
-                if !v.is_empty() {
-                    v[0] = 1.0;
-                }
-                v
-            })
-            .collect())
-    }
-}
 
 fn count_store_keys_with_prefix(store: &volume::Store, prefix: &[u8]) -> Result<usize> {
     let snap = store.snapshot()?;
@@ -201,13 +184,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
         chunk_tokens: 64,
         chunk_overlap: 8,
         sparse_bm25: true,
-        dense_embed: Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.example/v1".into(),
-            model: "m-4".into(),
-            credentials: None,
-            dimensions: 4,
-            allow_local_loopback: false,
-        }),
+        provider_dims: Some(4),
         max_object_bytes: 1024 * 1024,
         enabled: true,
         created_at_ms: 1,
@@ -215,7 +192,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
     };
     let mut policy1 = policy0.clone();
     policy1.provider_id = Some("prov-b".into());
-    policy1.dense_embed.as_mut().unwrap().dimensions = 8;
+    policy1.provider_dims = Some(8);
 
     let g0_id = TableId(200);
     let g1_id = TableId(201);
@@ -239,8 +216,8 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
         },
     )?;
 
-    let w0 = AutoRagWorker::new(engine.clone(), Arc::new(FixedDimEmbedder(4)));
-    let w1 = AutoRagWorker::new(engine.clone(), Arc::new(FixedDimEmbedder(8)));
+    let w0 = AutoRagWorker::new(engine.clone(), Arc::new(DeterministicV1::new(4)));
+    let w1 = AutoRagWorker::new(engine.clone(), Arc::new(DeterministicV1::new(8)));
     w0.upsert_policy(&policy0)?;
 
     let evt = AutoRagObjectEvent {

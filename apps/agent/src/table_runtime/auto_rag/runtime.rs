@@ -1,14 +1,13 @@
 use super::{
     catalog_port::AutoRagCatalogPort, generation::AutoRagBranchReader, reader::AutoRagObjectReader,
 };
-use crate::table_runtime::embedder::HttpChunkEmbedder;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     auto_rag::{
         AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagPolicyDlqPage,
         AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord, DEFAULT_BACKFILL_CONCURRENCY,
-        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, EmbedEndpointConfig,
-        PolicyBinding, PolicyOwner, bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
+        DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS, PolicyBinding, PolicyOwner,
+        bucket_auto_index_policy_id, is_bucket_auto_index_policy_id,
     },
     table::{TableId, TableSchema},
 };
@@ -17,20 +16,17 @@ use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
-/// Optional embedder factory used by deterministic tests and local provider registries.
-pub type AutoRagEmbedderFactory =
-    Arc<dyn Fn(&AutoRagPolicy) -> Result<Arc<dyn ChunkEmbedder>> + Send + Sync>;
 use table::{
     auto_rag::{
-        AutoRagTableTarget, AutoRagWorker, ChunkEmbedder, PolicyRevisionSuperseded,
-        ReplayDlqReport, ensure_rag_table,
+        AutoRagTableTarget, AutoRagWorker, Embedder, PolicyRevisionSuperseded, ReplayDlqReport,
+        ensure_rag_table,
     },
     engine::TableEngine,
 };
@@ -46,26 +42,38 @@ pub(super) fn synthetic_event_id() -> Result<String> {
 /// Maximum retries when a concurrent policy mutation supersedes an in-flight dispatch revision.
 pub(super) const MAX_POLICY_REVISION_RETRIES: usize = 3;
 
-/// Revision-fenced [`ChunkEmbedder`] wrapper that serializes outbound embedding dispatch
+/// Revision-fenced [`Embedder`] wrapper that serializes outbound embedding dispatch
 /// with policy mutations via [`AutoRagRuntime::policy_gate`].
 ///
-/// Holding the read guard across the epoch check and `inner.embed_batch` establishes a
+/// Holding the read guard across the epoch check and `inner.embed` establishes a
 /// strict happens-before boundary: a concurrent `upsert_policy` / `delete_policy` either
 /// waits for an already-authorized in-flight call to complete or commits first so this
 /// call observes the new epoch and aborts with [`PolicyRevisionSuperseded`] before egress.
 struct PolicyFencedEmbedder {
-    inner: Arc<dyn ChunkEmbedder>,
+    inner: Arc<dyn Embedder>,
+    #[cfg(test)]
+    calls: Option<Arc<AtomicUsize>>,
     policy_gate: Arc<RwLock<u64>>,
     expected_epoch: u64,
 }
 
-impl ChunkEmbedder for PolicyFencedEmbedder {
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+impl Embedder for PolicyFencedEmbedder {
+    fn spec(&self) -> &contracts::embedding::EmbeddingProviderSpec {
+        self.inner.spec()
+    }
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         let epoch_guard = self.policy_gate.read();
         if *epoch_guard != self.expected_epoch {
             return Err(PolicyRevisionSuperseded.into_error());
         }
-        self.inner.embed_batch(texts)
+        let result = self.inner.embed(texts);
+        #[cfg(test)]
+        if result.is_ok()
+            && let Some(counter) = &self.calls
+        {
+            counter.fetch_add(texts.len(), Ordering::Relaxed);
+        }
+        result
     }
 }
 
@@ -106,11 +114,13 @@ pub struct AutoRagRuntime {
     pub(super) branch_reader: ArcSwapOption<Weak<dyn AutoRagBranchReader>>,
     table_target: ArcSwapOption<Arc<dyn AutoRagTableTarget>>,
     catalog_port: ArcSwapOption<Arc<dyn AutoRagCatalogPort>>,
-    embedder_factory: ArcSwapOption<AutoRagEmbedderFactory>,
     pub(super) enrolled: bool,
-    pub(super) bucket_providers: Arc<BTreeMap<String, EmbedEndpointConfig>>,
+    pub(super) providers: ArcSwap<contracts::table::PlatformTableClient>,
+    pub(super) migrated: std::sync::OnceLock<()>,
+    #[cfg(test)]
+    pub(super) calls: ArcSwapOption<AtomicUsize>,
     pub(crate) secrets: ArcSwapOption<crate::table_runtime::EmbeddingSecrets>,
-    tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
+    pub(super) tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
     pub(super) policy_gate: Arc<RwLock<u64>>,
@@ -129,6 +139,9 @@ pub struct AutoRagRuntime {
 impl AutoRagRuntime {
     pub fn new(engine: TableEngine, queue_capacity: usize) -> Self {
         Self {
+            providers: ArcSwap::from_pointee(contracts::table::PlatformTableClient::from_unified(
+                Arc::new(engine.clone()),
+            )),
             engine,
             queue_capacity: queue_capacity.max(1),
             queue: Mutex::new(VecDeque::new()),
@@ -137,9 +150,10 @@ impl AutoRagRuntime {
             branch_reader: ArcSwapOption::empty(),
             table_target: ArcSwapOption::empty(),
             catalog_port: ArcSwapOption::empty(),
-            embedder_factory: ArcSwapOption::empty(),
             enrolled: false,
-            bucket_providers: Arc::default(),
+            migrated: Default::default(),
+            #[cfg(test)]
+            calls: ArcSwapOption::empty(),
             secrets: ArcSwapOption::empty(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
@@ -201,18 +215,6 @@ impl AutoRagRuntime {
         self
     }
 
-    pub(crate) fn with_bucket_providers(
-        mut self,
-        providers: Arc<BTreeMap<String, EmbedEndpointConfig>>,
-    ) -> Self {
-        self.bucket_providers = providers;
-        self
-    }
-
-    pub fn attach_embedder_factory(&self, factory: AutoRagEmbedderFactory) {
-        self.embedder_factory.store(Some(Arc::new(factory)));
-    }
-
     pub fn set_backfill_concurrency(&self, concurrency: usize) {
         self.backfill_concurrency
             .store(concurrency.max(1), Ordering::Relaxed);
@@ -268,7 +270,7 @@ impl AutoRagRuntime {
         self.reader.store(None);
         self.table_target.store(None);
         self.catalog_port.store(None);
-        self.embedder_factory.store(None);
+
         self.tokio_handle.store(None);
         self.secrets.store(None);
     }
@@ -318,73 +320,24 @@ impl AutoRagRuntime {
         expected_epoch: u64,
     ) -> Result<AutoRagWorker> {
         self.check_binding(policy)?;
-        let dense = if self.bucket_job_for_policy(policy)?.is_some() {
-            match (&policy.provider_id, &policy.dense_embed) {
-                (None, None) => None,
-                (Some(id), Some(previous)) => {
-                    let config = self
-                        .bucket_providers
-                        .get(id)
-                        .filter(|config| {
-                            config.endpoint_url == previous.endpoint_url
-                                && config.model == previous.model
-                                && config.dimensions == previous.dimensions
-                                && config.credentials == previous.credentials
-                        })
-                        .ok_or_else(|| {
-                            Error::conflict("bucket embedding provider configuration has changed")
-                        })?;
-                    Some(config)
-                }
-                _ => {
-                    return Err(Error::conflict(
-                        "bucket embedding provider requires trusted configuration",
-                    ));
-                }
-            }
-        } else {
-            policy.dense_embed.as_ref()
+        let Some(id) = &policy.provider_id else {
+            return self.zero_egress_worker().bind_bucket(&policy.source_bucket);
         };
-        let cdc = **self.fastcdc.load();
-        let embedder: Arc<dyn ChunkEmbedder> = if let Some(factory) =
-            self.embedder_factory.load_full()
-        {
-            let inner = (factory.as_ref())(policy)?;
-            Arc::new(PolicyFencedEmbedder {
-                inner,
-                policy_gate: Arc::clone(&self.policy_gate),
-                expected_epoch,
-            })
-        } else {
-            match dense {
-                Some(cfg) => {
-                    let handle = self
-                        .tokio_handle
-                        .load_full()
-                        .map(|h| (*h).clone())
-                        .or_else(|| tokio::runtime::Handle::try_current().ok())
-                        .ok_or_else(|| {
-                            Error::backend_message("auto-rag Tokio runtime handle not attached")
-                        })?;
-                    let mut client = HttpChunkEmbedder::new(cfg, handle)?;
-                    if let (Some(secrets), Some(source)) =
-                        (self.secrets.load_full(), &policy.source_owner)
-                    {
-                        client =
-                            client.with_credentials(secrets, &policy.source_bucket, source.clone());
-                    }
-                    let inner: Arc<dyn ChunkEmbedder> = Arc::new(client);
-                    Arc::new(PolicyFencedEmbedder {
-                        inner,
-                        policy_gate: Arc::clone(&self.policy_gate),
-                        expected_epoch,
-                    })
-                }
-                None => Arc::new(table::auto_rag::NoopEmbedder),
-            }
+        let registry = super::registry::EmbedderRegistry {
+            runtime: self,
+            policy,
         };
+        let inner = registry.resolve(self.provider_account(policy)?, id)?;
+        let embedder = Arc::new(PolicyFencedEmbedder {
+            inner,
+            policy_gate: Arc::clone(&self.policy_gate),
+            expected_epoch,
+            #[cfg(test)]
+            calls: self.calls.load_full(),
+        });
         self.attach_target_to_worker(
-            AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc),
+            AutoRagWorker::new(self.engine.clone(), embedder)
+                .with_fastcdc_params(**self.fastcdc.load()),
         )
         .bind_bucket(&policy.source_bucket)
     }
@@ -402,7 +355,7 @@ impl AutoRagRuntime {
     }
 
     /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
-    /// and any previously stored dense embedding secret when omitted or masked.
+    /// across updates.
     pub(crate) fn upsert_policy(
         &self,
         policy: &AutoRagPolicy,
@@ -415,7 +368,7 @@ impl AutoRagRuntime {
         &self,
         policy: &AutoRagPolicy,
         precondition: UpsertPrecondition,
-        caller: Option<(String, Option<PolicyBinding>)>,
+        caller: Option<(String, Option<PolicyBinding>, Option<String>)>,
     ) -> Result<PolicyBinding> {
         let mut epoch_guard = self.policy_gate.write();
         self.require_migrated()?;
@@ -426,8 +379,18 @@ impl AutoRagRuntime {
             ));
         }
         let mut next = policy.clone();
+        let etag = self.bind_provider(&mut next, caller.is_some())?;
+        if let Some((_, _, expected)) = &caller
+            && &etag != expected
+        {
+            return Err(Error::conflict(
+                "embedding provider changed since authorization",
+            ));
+        }
         let binding = match (caller, prev.as_ref()) {
-            (Some((name, expected)), current) => PolicyBinding::successor(current, name, expected)?,
+            (Some((name, expected, _)), current) => {
+                PolicyBinding::successor(current, name, expected)?
+            }
             (None, Some(current)) => current
                 .binding
                 .as_ref()
@@ -457,9 +420,6 @@ impl AutoRagRuntime {
         }
         self.check_binding(&next)?;
         next.validate()?;
-        if let Some(dense) = &next.dense_embed {
-            dense.validate()?;
-        }
         self.zero_egress_worker()
             .replace_policy(&next, prev.as_ref())?;
         *epoch_guard = epoch_guard.saturating_add(1);
@@ -477,9 +437,8 @@ impl AutoRagRuntime {
         self.zero_egress_worker().get_policy(policy_id)
     }
 
-    pub fn list_policies_masked(&self) -> Result<Vec<AutoRagPolicy>> {
-        let policies = self.zero_egress_worker().list_policies()?;
-        Ok(policies.into_iter().map(|p| p.masked()).collect())
+    pub fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
+        self.zero_egress_worker().list_policies()
     }
 
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {

@@ -8,7 +8,7 @@ use contracts::{
     },
     table::TableSchema,
 };
-use model::{Error, Result, time::now_ms};
+use model::{Result, time::now_ms};
 use std::sync::atomic::Ordering;
 use table::auto_rag::validate_rag_target;
 
@@ -63,46 +63,13 @@ impl AutoRagRuntime {
         requested_provider: Option<&str>,
     ) -> Result<AutoRagPolicy> {
         let mut trusted = policy.clone();
-        let Some(previous) = &policy.dense_embed else {
-            if requested_provider.is_some() {
-                return Err(auto_index_legacy_table_not_owned(&policy.target_table));
-            }
-            return Ok(trusted);
-        };
-        let matches = |config: &contracts::auto_rag::EmbedEndpointConfig| {
-            config.endpoint_url == previous.endpoint_url
-                && config.model == previous.model
-                && config.dimensions == previous.dimensions
-        };
-        let provider = requested_provider.or(policy.provider_id.as_deref());
-        let (id, config) = match provider {
-            Some(id) => {
-                let config = self
-                    .bucket_providers
-                    .get(id)
-                    .filter(|config| matches(config))
-                    .ok_or_else(|| auto_index_legacy_table_not_owned(&policy.target_table))?;
-                (id, config)
-            }
-            None => {
-                let mut candidates = self
-                    .bucket_providers
-                    .iter()
-                    .filter(|(_, config)| matches(config));
-                let (id, config) = candidates
-                    .next()
-                    .filter(|_| candidates.next().is_none())
-                    .ok_or_else(|| {
-                        Error::conflict(
-                            "legacy dense auto-index requires a matching trusted provider",
-                        )
-                    })?;
-                (id.as_str(), config)
-            }
-        };
-        config.validate()?;
-        trusted.provider_id = Some(id.to_owned());
-        trusted.dense_embed = Some(config.clone());
+        if requested_provider.is_some() && requested_provider != policy.provider_id.as_deref() {
+            return Err(auto_index_legacy_table_not_owned(&policy.target_table));
+        }
+        self.bind_provider(&mut trusted, true)?;
+        if policy.provider_dims != trusted.provider_dims {
+            return Err(auto_index_legacy_table_not_owned(&policy.target_table));
+        }
         trusted.validate()?;
         Ok(trusted)
     }

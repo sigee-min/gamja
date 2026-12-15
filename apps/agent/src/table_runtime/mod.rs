@@ -16,14 +16,14 @@ mod workers;
 pub(crate) use auto_rag::BranchGeneration;
 use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagEmbedderFactory,
-    AutoRagListedObject, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
-    CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
-    DEFAULT_BACKFILL_PAGE_LIMIT, PolicyKeyFilter,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagListedObject,
+    AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime, CatalogAutoRagObjectReader,
+    DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY, DEFAULT_BACKFILL_PAGE_LIMIT,
+    PolicyKeyFilter,
 };
 pub use bridge::PoolDurabilityBridge;
 pub(crate) use embedder::EmbeddingSecrets;
-pub use embedder::HttpChunkEmbedder;
+
 pub use gsi_router::{
     ClusterGsiPartitionRouter, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,
     GsiPeer, LocalPartitionRouter, RoutedGsiRecordSink,
@@ -79,8 +79,6 @@ pub struct TableRuntimeConfig {
     pub auto_rag_queue_capacity: usize,
     pub auto_rag_batch_limit: usize,
     pub enrolled: bool,
-    pub auto_rag_providers:
-        Arc<std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig>>,
 }
 
 impl Default for TableRuntimeConfig {
@@ -99,7 +97,6 @@ impl Default for TableRuntimeConfig {
             auto_rag_queue_capacity: DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
             auto_rag_batch_limit: DEFAULT_AUTO_RAG_BATCH_LIMIT,
             enrolled: false,
-            auto_rag_providers: Arc::default(),
         }
     }
 }
@@ -236,7 +233,6 @@ impl TableRuntime {
         let engine = engine.with_gsi_resolver(gsi_sink.resolver());
         let auto_rag = Arc::new(
             AutoRagRuntime::new(engine.clone(), config.auto_rag_queue_capacity)
-                .with_bucket_providers(Arc::clone(&config.auto_rag_providers))
                 .with_enrollment(config.enrolled),
         );
         let view = Arc::new(Self {
@@ -312,7 +308,7 @@ impl TableRuntime {
     }
 
     pub fn list_auto_rag_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        self.auto_rag.list_policies_masked()
+        self.auto_rag.list_policies()
     }
 
     pub fn list_auto_rag_dlq(

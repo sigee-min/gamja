@@ -14,6 +14,7 @@ contracts = { path = "../contracts", features = ["object", "table", "control", "
 model = { path = "../model" }
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
+unicode-normalization.workspace = true
 vector = { path = "../vector" }
 volume = { path = "../volume" }
 

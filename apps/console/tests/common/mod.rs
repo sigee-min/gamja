@@ -726,6 +726,13 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
         match req {
+            AutoRagRpcReq::Provider {
+                request: contracts::embedding::ProviderRequest::GetEmbeddingProvider { provider_id },
+                ..
+            } if provider_id == "offline" => Ok(AutoRagRpcResp::Providers(vec![
+                contracts::embedding::EmbeddingProviderSpec::deterministic("offline", 4, 42),
+            ])),
+            AutoRagRpcReq::Provider { .. } => Err(Error::NotFound),
             AutoRagRpcReq::Mutate {
                 change: rpc::PolicyMutation::Preflight,
                 ..
@@ -782,7 +789,7 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                 }
                 let g = self.records.lock().unwrap();
                 Ok(AutoRagRpcResp::Policies(
-                    g.values().map(|r| r.policy.masked()).collect(),
+                    g.values().map(|r| r.policy.clone()).collect(),
                 ))
             }
             AutoRagRpcReq::GetStatus { policy_id } => {
@@ -790,7 +797,7 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                 let g = self.records.lock().unwrap();
                 Ok(AutoRagRpcResp::Status(g.get(&policy_id).map(|r| {
                     Box::new(AutoRagStatusReply {
-                        policy: r.policy.masked(),
+                        policy: r.policy.clone(),
                         stats: r.stats.clone(),
                         dlq_entries: r.dlq_entries.clone(),
                         dlq_next_cursor: None,
@@ -803,10 +810,7 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                     .iter()
                     .map(|id| {
                         validate_policy_id(id)?;
-                        Ok(records.get(id).cloned().map(|mut status| {
-                            status.policy = status.policy.masked();
-                            Box::new(status)
-                        }))
+                        Ok(records.get(id).cloned().map(Box::new))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(AutoRagRpcResp::Statuses(statuses))

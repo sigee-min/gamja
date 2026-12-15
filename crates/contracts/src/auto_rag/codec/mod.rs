@@ -25,7 +25,7 @@ pub use job::{
 };
 pub use policy::{
     AUTO_RAG_POLICY_MAGIC, RecoveryReason, RecoveryRecord, decode_policy, encode_policy,
-    inspect_policy_credentials, rebind_policy,
+    inspect_policy_credentials, provider_migration, rebind_policy,
 };
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
 
@@ -99,15 +99,60 @@ fn read_opt_str_u32(
     }
 }
 
+/// Build a retired frame for migration tests only. The common prefix ends
+/// immediately after the sparse flag, before the four-byte dimensions field.
+#[cfg(any(test, feature = "test-support"))]
+pub fn inline_fixture(policy: &crate::auto_rag::AutoRagPolicy, version: u16) -> Result<Vec<u8>> {
+    let mut copy = policy.clone();
+    copy.provider_id = None;
+    let raw = encode_policy(&copy)?;
+    let mut body = model::binary::verify_blake3_frame(&raw, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
+    let offset = 2
+        + [
+            &copy.policy_id,
+            &copy.source_bucket,
+            &copy.prefix_filter,
+            &copy.target_table,
+        ]
+        .iter()
+        .map(|s| 2 + s.len())
+        .sum::<usize>()
+        + 2
+        + [&copy.vector_index_name, &copy.sparse_index_name]
+            .iter()
+            .filter_map(|s| s.as_ref())
+            .map(|s| 2 + s.len())
+            .sum::<usize>()
+        + 9;
+    let owner = offset + 4 + 25 + 9;
+    if version < 4 {
+        body.drain(owner..owner + 2);
+    } else {
+        body.remove(owner);
+    }
+    if version == 1 {
+        body.truncate(owner - 9);
+    }
+    let mut config = vec![1];
+    for s in ["https://example.com/embed", "bge-m3"] {
+        config.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        config.extend_from_slice(s.as_bytes());
+    }
+    config.extend_from_slice(&[0, 0, 0, 0, 4, 0]);
+    body.splice(offset..offset + 4, config);
+    body[..2].copy_from_slice(&version.to_be_bytes());
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::auto_rag::{
         AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
-        CreateAutoRagPolicyReq, DocChunkIndexRecord, EmbedEndpointConfig,
+        CreateAutoRagPolicyReq, DocChunkIndexRecord,
     };
 
-    fn sample_policy(dense: Option<EmbedEndpointConfig>) -> AutoRagPolicy {
+    fn sample_policy(dense: Option<&str>) -> AutoRagPolicy {
         CreateAutoRagPolicyReq {
             policy_id: "docs-hybrid".into(),
             source_bucket: "knowledge-base".into(),
@@ -118,7 +163,7 @@ mod tests {
             chunk_tokens: 256,
             chunk_overlap: 32,
             sparse_bm25: true,
-            dense_embed: dense,
+            provider_id: dense.map(str::to_owned),
             max_object_bytes: 8 * 1024 * 1024,
             enabled: true,
         }
@@ -129,30 +174,14 @@ mod tests {
     #[test]
     fn preflight_blocks_legacy_credentials_without_mutating_or_exposing_them() -> Result<()> {
         use crate::auto_rag::{PolicyBinding, PolicyOwner};
-        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+        use model::binary::seal_blake3_frame;
         const MARKER: &str = "old-key-never-copy";
         for version in [1u16, 2, 3] {
-            let mut policy = sample_policy(Some(EmbedEndpointConfig {
-                endpoint_url: "https://api.example.com/v1/embeddings".into(),
-                model: "bge-m3".into(),
-                credentials: None,
-                dimensions: 1024,
-                allow_local_loopback: false,
-            }));
+            let mut policy = sample_policy(Some("offline"));
             if version == 3 {
                 policy.binding = Some(PolicyBinding::new(PolicyOwner::Operator)?);
             }
-            let clean = encode_policy(&policy)?;
-            assert_eq!(
-                inspect_policy_credentials(&clean)?.unwrap().reason,
-                RecoveryReason::SourceBindingRequired
-            );
-            let mut body = verify_blake3_frame(&clean, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-            if version == 1 {
-                // v2 appended an optional provider and two empty filter lengths.
-                body.truncate(body.len() - 9);
-                body[..2].copy_from_slice(&version.to_be_bytes());
-            }
+            let mut body = inline_fixture(&policy, version)?;
             let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
             assert_eq!(body[pos], 0);
             let mut field = vec![1];
@@ -175,23 +204,16 @@ mod tests {
                 assert_eq!(before, model::ChunkId::from_bytes(&raw));
             }
             assert!(inspect_policy_credentials(&raw[..raw.len() - 1]).is_err());
-            policy.dense_embed.as_mut().unwrap().credentials = Some(crate::auto_rag::SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            });
-            if version == 3 {
-                policy.source_owner = Some(crate::auto_rag::SourceOwner {
-                    account_id: "team-a".into(),
-                    dataset: 1,
-                    revision: 2,
-                    owner_generation: 3,
-                });
-                let fresh = encode_policy(&policy)?;
-                assert_eq!(decode_policy(&fresh)?, policy);
-                assert_eq!(inspect_policy_credentials(&fresh)?, None);
-            } else {
-                assert!(encode_policy(&policy).is_err());
-            }
+            assert!(provider_migration(&raw, None).is_err());
+            let (_, spec) = provider_migration(
+                &raw,
+                Some(crate::auto_rag::SecretRef {
+                    secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
+                    role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                }),
+            )?
+            .unwrap();
+            assert_eq!(spec.unwrap().provider_id, "policy-docs-hybrid");
         }
         Ok(())
     }
@@ -226,13 +248,7 @@ mod tests {
             decode_policy,
         )?;
 
-        let pol_dense = sample_policy(Some(EmbedEndpointConfig {
-            endpoint_url: "https://api.example.com/v1/embeddings".into(),
-            model: "bge-m3".into(),
-            credentials: None,
-            dimensions: 1024,
-            allow_local_loopback: false,
-        }));
+        let pol_dense = sample_policy(Some("offline"));
         assert_versioned_sealed_contract(
             &pol_dense,
             model::binary::Magic::AutoRagPolicy,
@@ -613,7 +629,7 @@ mod tests {
             chunk_tokens: 256,
             chunk_overlap: 32,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 1024,
             enabled: true,
         };

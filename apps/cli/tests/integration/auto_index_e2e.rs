@@ -1,6 +1,6 @@
 //! Real Multi-Process Bucket Auto-Index E2E Tests (Issue #1479 Sync 4):
 //! 1. Single-node `gamja-agent` SIGKILL mid-backfill and restart resume with exact per-document
-//!    embed counting at a fake embedding provider.
+//!    checkpoint counts and a persistent deterministic-v1 registry.
 //! 2. Pre-swap COW branch fork queried through the real `gamja-gw-table` gateway after a
 //!    dimension-changing generation swap on `main`.
 
@@ -11,8 +11,8 @@ use super::msa_e2e::{
 use contracts::{
     ObjectService,
     auto_rag::{
-        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_BACKFILL_CONCURRENCY,
-        DEFAULT_VECTOR_IDX, MAX_AUTO_RAG_OBJECT_BYTES, PutBucketAutoIndexReq,
+        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_VECTOR_IDX, MAX_AUTO_RAG_OBJECT_BYTES,
+        PutBucketAutoIndexReq,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     branch::{BranchId, BranchScope, CreateBranchReq},
@@ -20,20 +20,15 @@ use contracts::{
     containers::{Create, Directory, Kind},
 };
 use model::ObjectCondition;
-use parking_lot::Mutex;
+
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Cursor, ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    io::Cursor,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    thread,
+    sync::Arc,
     time::Duration,
 };
 use transport::{
@@ -44,183 +39,25 @@ use transport::{
 const TABLE_SA_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:*","gamjavector:*"],"Resource":"*"}]}"#;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
-struct FakeEmbedState {
-    counts: Mutex<BTreeMap<String, usize>>,
-    hold_from_key: Option<String>,
-    held_keys: Mutex<Option<BTreeSet<String>>>,
-    stop: AtomicBool,
-}
-
-struct FakeEmbedServer {
-    addr: SocketAddr,
-    state: Arc<FakeEmbedState>,
-    accept_thread: Option<thread::JoinHandle<()>>,
-}
-
-impl FakeEmbedServer {
-    fn start(hold_from_key: Option<&str>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let state = Arc::new(FakeEmbedState {
-            counts: Mutex::new(BTreeMap::new()),
-            hold_from_key: hold_from_key.map(str::to_owned),
-            held_keys: Mutex::new(hold_from_key.map(|_| BTreeSet::new())),
-            stop: AtomicBool::new(false),
-        });
-        let st = Arc::clone(&state);
-        let accept_thread = thread::spawn(move || {
-            while !st.stop.load(Ordering::Acquire) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        let req_state = Arc::clone(&st);
-                        thread::spawn(move || handle_embed_conn(stream, &req_state));
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            addr,
-            state,
-            accept_thread: Some(accept_thread),
-        }
+fn register_offline(agent: SocketAddr, ca: &[u8], cert: &[u8], key: &[u8]) {
+    let pool = DirectPeerPool::new_mtls(ca, cert, key).unwrap();
+    let client = pool.autorag_client(agent, RPC_TIMEOUT).unwrap();
+    for dims in [4, 8] {
+        let spec = contracts::embedding::EmbeddingProviderSpec::deterministic(
+            &format!("prov-{dims}d"),
+            dims,
+            42,
+        );
+        let reply = client
+            .call(&AutoRagRpcReq::Provider {
+                account: "user".into(),
+                request: contracts::embedding::ProviderRequest::CreateEmbeddingProvider(spec),
+            })
+            .unwrap();
+        assert!(
+            matches!(reply,AutoRagRpcResp::Providers(rows) if rows.len()==1 && rows[0].dims==dims)
+        );
     }
-
-    fn url(&self) -> String {
-        format!("http://{}/v1/embeddings", self.addr)
-    }
-
-    fn has_full_backfill_window(&self) -> bool {
-        self.state
-            .held_keys
-            .lock()
-            .as_ref()
-            .is_some_and(|keys| keys.len() == DEFAULT_BACKFILL_CONCURRENCY)
-    }
-
-    fn release_hold(&self) -> BTreeSet<String> {
-        self.state
-            .held_keys
-            .lock()
-            .take()
-            .expect("provider hold enabled")
-    }
-
-    fn counts_snapshot(&self) -> BTreeMap<String, usize> {
-        self.state.counts.lock().clone()
-    }
-}
-
-impl Drop for FakeEmbedServer {
-    fn drop(&mut self) {
-        self.state.stop.store(true, Ordering::Release);
-        if let Some(h) = self.accept_thread.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn handle_embed_conn(mut stream: TcpStream, state: &FakeEmbedState) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    let header_end = loop {
-        match stream.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            }
-            Err(_) => return,
-        }
-    };
-    let content_len: usize = String::from_utf8_lossy(&raw[..header_end])
-        .lines()
-        .find_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            k.trim()
-                .eq_ignore_ascii_case("content-length")
-                .then(|| v.trim().parse().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    while raw.len() < header_end + content_len {
-        match stream.read(&mut buf) {
-            Ok(0) => return,
-            Ok(n) => raw.extend_from_slice(&buf[..n]),
-            Err(_) => return,
-        }
-    }
-    let body: Value = match serde_json::from_slice(&raw[header_end..header_end + content_len]) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let dims = body["dimensions"].as_u64().unwrap_or(4) as usize;
-    let inputs = body["input"].as_array().cloned().unwrap_or_default();
-
-    let mut should_hold = false;
-    {
-        let mut held = state.held_keys.lock();
-        let mut counts = state.counts.lock();
-        for item in &inputs {
-            let text = item.as_str().unwrap_or_default();
-            let doc_key = text.split_whitespace().next().unwrap_or(text).to_owned();
-            if let Some(threshold) = &state.hold_from_key
-                && doc_key.as_str() >= threshold.as_str()
-                && let Some(keys) = held.as_mut()
-            {
-                keys.insert(doc_key.clone());
-                should_hold = true;
-            }
-            *counts.entry(doc_key).or_insert(0) += 1;
-        }
-    }
-
-    while should_hold && state.held_keys.lock().is_some() && !state.stop.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_millis(10));
-    }
-
-    let data: Vec<Value> = inputs
-        .iter()
-        .enumerate()
-        .map(|(idx, item)| {
-            let text = item.as_str().unwrap_or_default();
-            let mut vec = vec![0.0f32; dims];
-            if !vec.is_empty() {
-                vec[0] = 0.9;
-                for (i, slot) in vec.iter_mut().enumerate().skip(1) {
-                    let b = text
-                        .as_bytes()
-                        .get(i % text.len().max(1))
-                        .copied()
-                        .unwrap_or(1);
-                    *slot = (f32::from(b) / 255.0) * 0.25;
-                }
-                let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
-                if norm > 0.0 {
-                    for slot in &mut vec {
-                        *slot /= norm;
-                    }
-                }
-            }
-            json!({ "index": idx, "embedding": vec })
-        })
-        .collect();
-    let resp_body = serde_json::to_vec(&json!({ "data": data })).unwrap();
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        resp_body.len()
-    );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&resp_body);
-    let _ = stream.flush();
 }
 
 struct DirectPki {
@@ -280,7 +117,7 @@ fn spawn_direct_agent(
     rpc: SocketAddr,
     metrics: SocketAddr,
     tls_dir: &Path,
-    providers_file: &Path,
+
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
@@ -288,10 +125,9 @@ fn spawn_direct_agent(
         "direct-agent",
         &["serve"],
         &format!(
-            "GAMJA_NODE_ID=auto-idx-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={rpc}\nGAMJA_METRICS_BIND={metrics}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_AUTO_RAG_PROVIDERS_FILE={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
+            "GAMJA_NODE_ID=auto-idx-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={rpc}\nGAMJA_METRICS_BIND={metrics}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
             img.display(),
             tls_dir.display(),
-            providers_file.display(),
         ),
         metrics,
         logs,
@@ -431,36 +267,20 @@ fn auto_index_kill_and_resume_multi_process() {
         &[],
     );
 
-    let fake_embed = FakeEmbedServer::start(Some("doc-064.txt"));
-    let providers_path = dir.path().join("providers.json");
-    fs::write(
-        &providers_path,
-        serde_json::to_vec(&json!({
-            "prov-4d": {
-                "endpoint_url": fake_embed.url(),
-                "model": "fake-embed-4d",
-                "dimensions": 4,
-                "allow_local_loopback": true
-            }
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-
     let mut pki = DirectPki::new("auto-index-kill-resume");
     let (agent_tls, _, _) = pki.issue(dir.path(), "tls-agent", PeerRole::Agent, "auto-idx-agent-1");
     let (_, s3_cert, s3_key) = pki.issue(dir.path(), "tls-s3", PeerRole::GatewayS3, "s3-loader");
     let (_, cli_cert, cli_key) = pki.issue(dir.path(), "tls-cli", PeerRole::CliAdmin, "cli-admin");
 
-    let mut agent = spawn_direct_agent(
-        &img,
-        agent_rpc,
-        agent_metrics,
-        &agent_tls,
-        &providers_path,
-        &logs,
-    );
+    let mut agent = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
 
+    let (_, cert, key) = pki.issue(
+        dir.path(),
+        "tls-console",
+        PeerRole::Console,
+        "direct-console",
+    );
+    register_offline(agent_rpc, &pki.ca_pem, &cert, &key);
     const TOTAL_DOCS: usize = 140;
     const COMMITTED_BEFORE_KILL: usize = 64;
     populate_bucket(
@@ -489,34 +309,17 @@ fn auto_index_kill_and_resume_multi_process() {
         .unwrap();
     assert!(matches!(put_resp, AutoRagRpcResp::BucketAutoIndexStatus(_)));
 
-    // A provider handler can still be waiting to register its key when the agent dies.
-    // Block every backfill slot before killing it so the retry set is complete.
-    wait_until(30, "page 1 committed and full page 2 window held", || {
+    // The in-process restart fixture also verifies exact per-object calls.
+    let checkpoint = wait_until(30, "durable partial backfill", || {
         let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
         (st.state == BucketAutoIndexPhase::Backfilling
-            && st.indexed >= COMMITTED_BEFORE_KILL as u64
-            && fake_embed.has_full_backfill_window())
-        .then_some(())
+            && st.indexed >= COMMITTED_BEFORE_KILL as u64)
+            .then_some(st.indexed)
     });
-
-    // SIGKILL the agent mid-backfill, release the fake provider gate, and restart on the same image.
     agent.kill_and_wait();
-    let held_keys = fake_embed.release_hold();
-    assert_eq!(
-        held_keys.len(),
-        DEFAULT_BACKFILL_CONCURRENCY,
-        "unexpected in-flight keys at kill: {held_keys:?}"
-    );
     peer_pool.evict_endpoint(agent_rpc);
 
-    let agent_restarted = spawn_direct_agent(
-        &img,
-        agent_rpc,
-        agent_metrics,
-        &agent_tls,
-        &providers_path,
-        &logs,
-    );
+    let agent_restarted = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
 
     wait_until(60, "resumed backfill ready", || {
         let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
@@ -525,27 +328,27 @@ fn auto_index_kill_and_resume_multi_process() {
 
     let final_status = get_bucket_status(&peer_pool, agent_rpc, "docs").unwrap();
     assert_eq!(final_status.state, BucketAutoIndexPhase::Ready);
-    assert_eq!(final_status.indexed, TOTAL_DOCS as u64);
+    // One chunk per document. A crash between object publication and page
+    // checkpointing replays unchanged objects in the cumulative status.
+    let AutoRagRpcResp::Status(Some(status)) = peer_pool
+        .autorag_client(agent_rpc, RPC_TIMEOUT)
+        .unwrap()
+        .call(&AutoRagRpcReq::GetStatus {
+            policy_id: contracts::auto_rag::bucket_auto_index_policy_id("docs").unwrap(),
+        })
+        .unwrap()
+    else {
+        panic!("missing backfill stats")
+    };
+    assert_eq!(status.stats.indexed_chunks, TOTAL_DOCS as u64);
+    assert_eq!(
+        final_status.indexed,
+        TOTAL_DOCS as u64 + status.stats.skipped_unchanged_chunks
+    );
     assert_eq!(final_status.failed, 0);
     assert_eq!(final_status.pending, 0);
 
-    let counts = fake_embed.counts_snapshot();
-    assert_eq!(counts.len(), TOTAL_DOCS);
-    for i in 0..TOTAL_DOCS {
-        let key = format!("doc-{i:03}.txt");
-        let calls = counts.get(&key).copied().unwrap_or(0);
-        if held_keys.contains(&key) {
-            assert!(
-                (1..=2).contains(&calls),
-                "held document {key} got {calls} calls, expected at most one retry"
-            );
-        } else {
-            assert_eq!(
-                calls, 1,
-                "document {key} was not in flight at kill (held: {held_keys:?})"
-            );
-        }
-    }
+    assert!(final_status.indexed > checkpoint);
     drop(agent_restarted);
 }
 
@@ -575,28 +378,6 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
                 &[],
             );
 
-            let fake_embed = FakeEmbedServer::start(None);
-            let providers_path = dir.path().join("providers.json");
-            fs::write(
-                &providers_path,
-                serde_json::to_vec(&json!({
-                    "prov-4d": {
-                        "endpoint_url": fake_embed.url(),
-                        "model": "fake-embed-4d",
-                        "dimensions": 4,
-                        "allow_local_loopback": true
-                    },
-                    "prov-8d": {
-                        "endpoint_url": fake_embed.url(),
-                        "model": "fake-embed-8d",
-                        "dimensions": 8,
-                        "allow_local_loopback": true
-                    }
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-
             let mut pki = DirectPki::new("auto-index-fork-gw");
             let (agent_tls, _, _) =
                 pki.issue(dir.path(), "tls-agent", PeerRole::Agent, "auto-idx-agent-1");
@@ -606,7 +387,7 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
                 PeerRole::GatewayTable,
                 "auto-idx-gw-table-1",
             );
-            let (con_tls, _, _) = pki.issue(
+            let (con_tls, con_cert, con_key) = pki.issue(
                 dir.path(),
                 "tls-console",
                 PeerRole::Console,
@@ -619,14 +400,7 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
             let (_, edge_cert, edge_key) =
                 pki.issue(dir.path(), "tls-edge", PeerRole::Edge, "direct-edge");
 
-            let _agent = spawn_direct_agent(
-                &img,
-                agent_rpc,
-                agent_metrics,
-                &agent_tls,
-                &providers_path,
-                &logs,
-            );
+            let _agent = spawn_direct_agent(&img, agent_rpc, agent_metrics, &agent_tls, &logs);
 
             let edge = EdgePeerClient::from_pem(
                 &edge_cert,
@@ -655,6 +429,7 @@ fn auto_index_pre_swap_fork_through_gw_table_multi_process() {
 
             let _gw_table = spawn_direct_gw_table(agent_rpc, gw_bind, gw_metrics, &gw_tls, &logs);
 
+            register_offline(agent_rpc, &pki.ca_pem, &con_cert, &con_key);
             const DOC_COUNT: usize = 12;
             populate_bucket(agent_rpc, &pki.ca_pem, &s3_cert, &s3_key, "docs", DOC_COUNT);
 

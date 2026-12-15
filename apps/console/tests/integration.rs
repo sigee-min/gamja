@@ -117,12 +117,14 @@ fn tenant_template_policy(volume_actions: serde_json::Value) -> String {
                     "storage:ProjectionList",
                     "storage:ProjectionManage",
                     "storage:AutoRagList",
-                    "storage:AutoRagManage"
+                    "storage:AutoRagManage",
+                    "rag:GetEmbeddingProvider"
                 ],
                 "Resource": [
                     "arn:gamja:branch:*:*:stack/*",
                     "arn:gamja:storage:::projection/*",
-                    "arn:gamja:storage:::autorag/*"
+                    "arn:gamja:storage:::autorag/*",
+                    "arn:gamja:rag:*:*:provider/offline"
                 ]
             }
         ]
@@ -1349,6 +1351,9 @@ POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_
 POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-s3","export_path":"/s3/bucket-a","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":"ml/"},"mode":{"kind":"read_only"}} | {"copied_bytes":0}
 POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/oci-a","scope":{"kind":"namespace","target":"tenant-a"}} | {"status":"active"}
 POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-oci","export_path":"/oci/a","source":{"kind":"oci_repository_tag","repository":"team-a/app","reference":"latest"},"mode":{"kind":"cow_branch_overlay","branch_id":"tenant-a/oci-a"}}
+POST /console/api/user/autorag/provider/get | 200 | {"GetEmbeddingProvider":{"provider_id":"offline"}}
+POST /console/api/user/autorag/provider/get | 403 | {"GetEmbeddingProvider":{"provider_id":"private"}}
+POST /console/api/user/autorag/provider/delete | 403 | {"DeleteEmbeddingProvider":{"provider_id":"offline"}}
 POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-b","target_table":"team_a_rag"}
 POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-a","target_table":"team_b_rag"}
 "#,
@@ -1360,27 +1365,25 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
         .a
         .post(
             "/console/api/user/autorag/create",
-            &format!(
-                r#"{{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{{"secret_arn":"arn:gamja:secretsmanager:us-east-1:tenant-a:secret:embed","role_arn":"{sec}"}},"dimensions":1536}}}}"#
-            ),
+            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":512,"chunk_overlap":64,"provider_id":"offline"}"#,
         )
         .await;
     let rag_txt = rag_resp.text().unwrap();
     let rag_list = fx.a.get("/console/api/user/autorag").await;
-    // The role is supplied and checked again even when the reference is unchanged.
+
     let rag_updated = fx
         .a
         .post(
             "/console/api/user/autorag/upsert",
-            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:tenant-a:secret:embed","role_arn":"arn:gamja:iam::tenant-a:role/embed"},"dimensions":1536}}"#,
+            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"provider_id":"offline"}"#,
         )
         .await;
     let rag_updated_txt = rag_updated.text().unwrap();
     assert!(
         !rag_txt.contains(sec)
-            && rag_txt.contains(":secret:embed")
+            && rag_txt.contains("offline")
             && !rag_updated_txt.contains(sec)
-            && rag_updated_txt.contains(":secret:embed")
+            && rag_updated_txt.contains("offline")
             && !rag_list.text().unwrap().contains(sec)
             && fx.b.get_j("/console/api/user/branches").await["branches"]
                 .as_array()
@@ -2190,20 +2193,21 @@ async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> R
 #[tokio::test]
 async fn autorag_admin_recovery_blocks_user_until_checked_replacement() -> Result<()> {
     use contracts::auto_rag::{CreateAutoRagPolicyReq, PolicyBinding, PolicyOwner, codec::*};
-    use model::binary::{seal_blake3_frame, verify_blake3_frame};
+    use model::binary::seal_blake3_frame;
     let pw = "console-recovery-123";
     let mut h = DirectHarness::start(pw, None, None, None, None).await?;
     let cfg = (*h.node.user_config).clone();
     h.node.user.shutdown().await?;
-    let mut old=serde_json::from_value::<CreateAutoRagPolicyReq>(serde_json::json!({
+    let mut old = serde_json::from_value::<CreateAutoRagPolicyReq>(serde_json::json!({
         "policy_id":"legacy","source_bucket":"photos","target_table":"old_index",
-        "dense_embed":{"endpoint_url":"https://example.com/embed","model":"legacy-model","dimensions":4}
-    })).unwrap().into_policy(1)?;
+        "provider_id":"offline"
+    }))
+    .unwrap()
+    .into_policy(1)?;
     let binding = PolicyBinding::new(PolicyOwner::User("alice".into()))?;
     old.binding = Some(binding.clone());
-    let frame = encode_policy(&old)?;
-    let mut raw = verify_blake3_frame(&frame, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-    let pos = raw.windows(12).position(|w| w == b"legacy-model").unwrap() + 12;
+    let mut raw = inline_fixture(&old, 3)?;
+    let pos = raw.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
     raw.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
     let original = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &raw);
     *h.autorag.legacy.lock().unwrap() =

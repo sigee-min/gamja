@@ -136,6 +136,7 @@ tonic-prost = "0.14"
 tonic-prost-build = "0.14"
 tower = "0.5"
 tower-test = "0.4"
+unicode-normalization = "=0.1.25"
 url = "2"
 # Exact pin: every rusty_v8 release bundles a different V8 engine and breaks its API.
 v8 = "=158.0.0"

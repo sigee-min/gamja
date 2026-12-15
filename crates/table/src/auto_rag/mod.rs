@@ -3,6 +3,8 @@
 //! chunk diffing, 2-mode Table+Vector indexer, and async P2 outbox worker with `\x82rag_dlq/`.
 
 mod catchup;
+mod embedding;
+pub use embedding::DeterministicV1;
 pub(crate) mod publication;
 pub use publication::IndexImage;
 pub use publication::{TargetChange, TargetRevision, source::SourceAuthority};
@@ -24,9 +26,9 @@ pub use diff::{
     split_fastcdc_source_chunks,
 };
 pub use indexer::{
-    AutoRagIndexer, AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE,
-    IndexObjectRequest, IndexedObjectOutcome, NoopEmbedder, PolicyRevisionSuperseded,
-    chunk_sort_key, default_rag_table_schema, ensure_rag_table, object_partition_key,
+    AutoRagIndexer, AutoRagTableTarget, DEFAULT_EMBED_BATCH_SIZE, Embedder, IndexObjectRequest,
+    IndexedObjectOutcome, PolicyRevisionSuperseded, chunk_sort_key, default_rag_table_schema,
+    ensure_rag_table, object_partition_key,
 };
 pub use schema::validate_rag_target;
 pub use worker::{AutoRagProcessOutcome, AutoRagWorker, RecoverySnapshot, ReplayDlqReport};

@@ -275,17 +275,18 @@ describe('FormField accessibility', () => {
     await expectNativeField(user, dialog, 'Overlap Tokens', 'spinbutton');
     const enabled = expectLabelledControl(dialog, 'switch', 'Enabled');
     expect(enabled).toBeChecked();
-    const denseFields = ['Embedding Endpoint URL', 'Embedding Model', 'Secret ARN', 'Execution role ARN'];
-    for (const name of denseFields) {
-      expect(dialog.queryByRole('textbox', { name })).not.toBeInTheDocument();
-    }
+    const providerLabel = 'Embedding Provider ID';
+    expect(dialog.queryByRole('textbox', { name: providerLabel })).not.toBeInTheDocument();
 
     await selectOption(user, dialog, 'Indexing Mode', 'Hybrid (BM25 + Vector)');
-    for (const name of denseFields) {
-      await expectNativeField(user, dialog, name);
-    }
-    await expectNativeField(user, dialog, 'Dimensions', 'spinbutton');
-    expectLabelledControl(dialog, 'switch', 'Allow local loopback');
+    const provider = await expectNativeField(user, dialog, providerLabel);
+    expect(provider).toBeRequired();
+    fireEvent.submit(policyForm);
+    expect(onSubmit).toHaveBeenCalledOnce();
+    await user.type(provider, 'offline');
+    expect(provider).toHaveValue('offline');
+    fireEvent.submit(policyForm);
+    expect(onSubmit).toHaveBeenCalledTimes(2);
   });
 
   it.each([

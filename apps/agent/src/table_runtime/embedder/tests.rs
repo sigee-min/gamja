@@ -34,16 +34,21 @@ fn read_req(s: &mut std::net::TcpStream) -> Option<String> {
     end.map(|_| String::from_utf8_lossy(&raw).into_owned())
 }
 
-fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbedEndpointConfig {
-    EmbedEndpointConfig {
-        endpoint_url: url,
-        model: "nomic-embed-text".into(),
-        credentials: key.map(|_| contracts::auto_rag::SecretRef {
-            secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed".into(),
-            role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-        }),
-        dimensions: dim,
-        allow_local_loopback: true,
+pub(super) fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbeddingProviderSpec {
+    EmbeddingProviderSpec {
+        provider_id: "http".into(),
+        created_at_ms: 0,
+        row_etag: String::new(),
+        dims: dim,
+        max_input_tokens: 8192,
+        kind: EmbeddingProviderKind::OpenAiCompatible {
+            endpoint_url: url,
+            model: "nomic-embed-text".into(),
+            credentials: key.map(|_| contracts::auto_rag::SecretRef {
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed".into(),
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+            }),
+        },
     }
 }
 
@@ -87,16 +92,16 @@ fn openai_embedder_checks_response_size_and_json() -> Result<()> {
         )
         .unwrap();
     });
-    let embedder = HttpChunkEmbedder::new(
-        &ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
+    let embedder = OpenAiCompatible::from_spec(
+        ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
         rt.handle().clone(),
     )?;
 
-    assert_eq!(embedder.embed_batch(&["valid"])?, vec![vec![0.25, 0.75]]);
-    let err = embedder.embed_batch(&["malformed"]).unwrap_err();
+    assert_eq!(embedder.embed(&["valid"])?, vec![vec![0.25, 0.75]]);
+    let err = embedder.embed(&["malformed"]).unwrap_err();
     assert!(matches!(err, Error::Backend(_)) && err.to_string().contains("invalid embed JSON"));
     assert!(matches!(
-        embedder.embed_batch(&["oversized"]),
+        embedder.embed(&["oversized"]),
         Err(Error::ResourceExhausted(_))
     ));
     srv.join().unwrap();
@@ -112,8 +117,8 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
         .unwrap();
     let handle = rt.handle().clone();
     assert!(
-        HttpChunkEmbedder::new(
-            &ecfg(
+        OpenAiCompatible::from_spec(
+            ecfg(
                 "http://169.254.169.254/meta".into(),
                 Some("sk-secret-1234"),
                 4
@@ -122,8 +127,8 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
         )
         .is_err()
     );
-    let emb = HttpChunkEmbedder::new(
-        &ecfg(
+    let emb = OpenAiCompatible::from_spec(
+        ecfg(
             "http://127.0.0.1:8080/v1/embeddings".into(),
             Some("sk-secret-1234"),
             4,
@@ -133,7 +138,7 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
     let dbg = format!("{emb:?}");
     assert!(!dbg.contains("sk-secret-1234") && dbg.contains("[REDACTED]"));
     assert!(
-        emb.embed_batch(&["missing resolver"])
+        emb.embed(&["missing resolver"])
             .unwrap_err()
             .to_string()
             .contains("CredentialError")
@@ -191,8 +196,8 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
             true,
         );
     });
-    let pinned = HttpChunkEmbedder::new(
-        &ecfg(
+    let pinned = OpenAiCompatible::from_spec(
+        ecfg(
             format!("http://localhost:{}/v1/embeddings", addr.port()),
             None,
             2,
@@ -200,7 +205,7 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
         handle,
     )?
     .with_dns_override(vec![addr])?;
-    assert_eq!(pinned.embed_batch(&["pinned"])?, vec![vec![0.25, 0.75]]);
+    assert_eq!(pinned.embed(&["pinned"])?, vec![vec![0.25, 0.75]]);
     srv.join().unwrap();
     Ok(())
 }
@@ -236,8 +241,8 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream error sk-test-9876"
         );
     });
-    let emb = HttpChunkEmbedder::new(
-        &ecfg(
+    let emb = OpenAiCompatible::from_spec(
+        ecfg(
             format!("http://{a1}/v1/embeddings"),
             Some("sk-test-9876"),
             4,
@@ -259,11 +264,11 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         },
     );
     assert_eq!(
-        emb.embed_batch(&["a", "b"])?,
+        emb.embed(&["a", "b"])?,
         vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
     );
     assert!(
-        !emb.embed_batch(&["g"])
+        !emb.embed(&["g"])
             .unwrap_err()
             .to_string()
             .contains("sk-test-9876")
@@ -288,19 +293,19 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             );
         }
     });
-    let ka = HttpChunkEmbedder::new(
-        &ecfg(format!("http://{a2}/v1/embeddings"), None, 2),
+    let ka = OpenAiCompatible::from_spec(
+        ecfg(format!("http://{a2}/v1/embeddings"), None, 2),
         handle.clone(),
     )?;
     assert_eq!(
-        (ka.embed_batch(&["1"])?, ka.embed_batch(&["2"])?),
+        (ka.embed(&["1"])?, ka.embed(&["2"])?),
         (vec![vec![1.0, 1.0]], vec![vec![2.0, 1.0]])
     );
     let rt_ct = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     assert_eq!(
-        rt_ct.block_on(async { ka.embed_batch(&["3"]) })?,
+        rt_ct.block_on(async { ka.embed(&["3"]) })?,
         vec![vec![3.0, 1.0]]
     );
     s2.join().unwrap();
@@ -339,31 +344,29 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         let _ = read_req(&mut st);
         let _ = release_timeout_rx.recv();
     });
-    let le = HttpChunkEmbedder::new(
-        &ecfg(format!("http://{a3}/v1/embeddings"), None, 2),
+    let le = OpenAiCompatible::from_spec(
+        ecfg(format!("http://{a3}/v1/embeddings"), None, 2),
         handle.clone(),
     )?;
-    let r_err = le.embed_batch(&["r"]).unwrap_err();
+    let r_err = le.embed(&["r"]).unwrap_err();
     assert!(matches!(r_err, Error::Backend(_)) && r_err.to_string().contains("HTTP 302"));
     assert!(matches!(
-        le.embed_batch(&["cl"]),
+        le.embed(&["cl"]),
         Err(Error::ResourceExhausted(_))
     ));
     assert!(matches!(
-        le.embed_batch(&["ch"]),
+        le.embed(&["ch"]),
         Err(Error::ResourceExhausted(_))
     ));
+    assert!(matches!(le.embed(&["d"]), Err(Error::InvalidArgument(_))));
     assert!(matches!(
-        le.embed_batch(&["d"]),
+        le.embed(&["a", "b"]),
         Err(Error::InvalidArgument(_))
     ));
-    assert!(matches!(
-        le.embed_batch(&["a", "b"]),
-        Err(Error::InvalidArgument(_))
-    ));
-    let te = HttpChunkEmbedder::new(&ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
-        .with_timeout(Duration::from_millis(80));
-    let t_err = te.embed_batch(&["t"]).unwrap_err();
+    let te =
+        OpenAiCompatible::from_spec(ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
+            .with_timeout(Duration::from_millis(80));
+    let t_err = te.embed(&["t"]).unwrap_err();
     drop(release_timeout_tx);
     assert!(matches!(t_err, Error::Backend(_)) && t_err.to_string().contains("timed out"));
     s3.join().unwrap();

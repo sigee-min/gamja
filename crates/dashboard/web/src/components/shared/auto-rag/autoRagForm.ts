@@ -9,9 +9,9 @@ export type AutoRagUpdateTargetStatus = 'present' | 'removed' | 'scope_changed';
 
 export function getAutoRagPolicyMode(policy: {
   sparse_bm25?: boolean;
-  dense_embed?: unknown | null;
+  provider_id?: unknown | null;
 }): AutoRagMode {
-  const hasDense = Boolean(policy.dense_embed);
+  const hasDense = Boolean(policy.provider_id);
   const hasSparse = policy.sparse_bm25 ?? true;
   if (hasDense && hasSparse) return 'hybrid';
   if (hasDense) return 'dense';
@@ -34,12 +34,7 @@ export interface AutoRagFormState {
   ragMode: AutoRagMode;
   chunkTokens: string;
   chunkOverlap: string;
-  embedUrl: string;
-  embedModel: string;
-  embedDims: string;
-  secretArn: string;
-  roleArn: string;
-  allowLoopback: boolean;
+  providerId: string;
   enabled: boolean;
 }
 
@@ -51,11 +46,7 @@ export type AutoRagChangeField =
   | 'chunk_tokens'
   | 'chunk_overlap'
   | 'enabled'
-  | 'embed_url'
-  | 'embed_model'
-  | 'embed_dims'
-  | 'secret_arn'
-  | 'allow_loopback';
+  | 'provider_id';
 
 export type AutoRagFieldValue =
   | { kind: 'text'; value: string }
@@ -64,11 +55,7 @@ export type AutoRagFieldValue =
   | { kind: 'bool'; value: boolean }
   | { kind: 'number'; value: number }
   | { kind: 'none' }
-  | { kind: 'removed' }
-  | { kind: 'secret_arn'; value: string }
-  | { kind: 'secret_unset' }
-  | { kind: 'secret_updated' }
-  | { kind: 'secret_cleared' };
+  | { kind: 'removed' };
 
 export interface AutoRagPolicyFieldChange {
   field: AutoRagChangeField;
@@ -109,12 +96,7 @@ export function createInitialAutoRagForm(
     ragMode: 'bm25',
     chunkTokens: '512',
     chunkOverlap: '64',
-    embedUrl: '',
-    embedModel: '',
-    embedDims: '1536',
-    secretArn: '',
-    roleArn: '',
-    allowLoopback: false,
+    providerId: '',
     enabled: true,
   };
 }
@@ -128,12 +110,7 @@ export function createAutoRagFormFromPolicy(policy: AutoRagPolicy): AutoRagFormS
     ragMode: getAutoRagPolicyMode(policy),
     chunkTokens: String(policy.chunk_tokens),
     chunkOverlap: String(policy.chunk_overlap),
-    embedUrl: policy.dense_embed?.endpoint_url ?? '',
-    embedModel: policy.dense_embed?.model ?? '',
-    embedDims: String(policy.dense_embed?.dimensions ?? 1536),
-    secretArn: policy.dense_embed?.credentials?.secret_arn ?? '',
-    roleArn: '',
-    allowLoopback: Boolean(policy.dense_embed?.allow_local_loopback),
+    providerId: policy.provider_id ?? '',
     enabled: policy.enabled,
   };
 }
@@ -161,19 +138,7 @@ export function buildAutoRagPolicyPayload(
     chunk_overlap: Math.max(0, Number(form.chunkOverlap) || 0),
     sparse_bm25: useSparse,
     enabled: form.enabled,
-    ...(useDense
-      ? {
-          dense_embed: {
-            endpoint_url: form.embedUrl.trim(),
-            model: form.embedModel.trim(),
-            dimensions: Math.max(1, Number(form.embedDims) || 1536),
-            ...(form.secretArn.trim() || form.roleArn.trim()
-              ? { credentials: { secret_arn: form.secretArn.trim(), role_arn: form.roleArn.trim() } }
-              : {}),
-            allow_local_loopback: form.allowLoopback,
-          },
-        }
-      : { dense_embed: null }),
+    provider_id: useDense ? form.providerId.trim() : null,
   };
 }
 
@@ -292,120 +257,13 @@ export function computeAutoRagPolicyChanges(
     });
   }
 
-  const prevDense = existing.dense_embed ?? null;
-  const nextDense = next.dense_embed ?? null;
-  if (!prevDense && nextDense) {
+  if ((existing.provider_id ?? null) !== next.provider_id) {
     changes.push({
-      field: 'embed_url',
-      before: { kind: 'none' },
-      after: { kind: 'text', value: nextDense.endpoint_url },
+      field: 'provider_id',
+      before: existing.provider_id ? { kind: 'text', value: existing.provider_id } : { kind: 'none' },
+      after: next.provider_id ? { kind: 'text', value: next.provider_id } : { kind: 'removed' },
     });
-    changes.push({
-      field: 'embed_model',
-      before: { kind: 'none' },
-      after: { kind: 'text', value: nextDense.model },
-    });
-    changes.push({
-      field: 'embed_dims',
-      before: { kind: 'none' },
-      after: { kind: 'number', value: nextDense.dimensions },
-    });
-    if (nextDense.credentials?.secret_arn) {
-      changes.push({
-        field: 'secret_arn',
-        before: { kind: 'secret_unset' },
-        after: { kind: 'secret_updated' },
-      });
-    }
-    if (nextDense.allow_local_loopback) {
-      changes.push({
-        field: 'allow_loopback',
-        before: { kind: 'bool', value: false },
-        after: { kind: 'bool', value: true },
-      });
-    }
-  } else if (prevDense && !nextDense) {
-    changes.push({
-      field: 'embed_url',
-      before: { kind: 'text', value: prevDense.endpoint_url },
-      after: { kind: 'removed' },
-    });
-    changes.push({
-      field: 'embed_model',
-      before: { kind: 'text', value: prevDense.model },
-      after: { kind: 'removed' },
-    });
-    changes.push({
-      field: 'embed_dims',
-      before: { kind: 'number', value: prevDense.dimensions },
-      after: { kind: 'removed' },
-    });
-    if (prevDense.credentials?.secret_arn) {
-      changes.push({
-        field: 'secret_arn',
-        before: { kind: 'secret_arn', value: prevDense.credentials?.secret_arn },
-        after: { kind: 'removed' },
-      });
-    }
-    if (prevDense.allow_local_loopback) {
-      changes.push({
-        field: 'allow_loopback',
-        before: { kind: 'bool', value: true },
-        after: { kind: 'removed' },
-      });
-    }
-  } else if (prevDense && nextDense) {
-    if (prevDense.endpoint_url !== nextDense.endpoint_url) {
-      changes.push({
-        field: 'embed_url',
-        before: { kind: 'text', value: prevDense.endpoint_url },
-        after: { kind: 'text', value: nextDense.endpoint_url },
-      });
-    }
-    if (prevDense.model !== nextDense.model) {
-      changes.push({
-        field: 'embed_model',
-        before: { kind: 'text', value: prevDense.model },
-        after: { kind: 'text', value: nextDense.model },
-      });
-    }
-    if (prevDense.dimensions !== nextDense.dimensions) {
-      changes.push({
-        field: 'embed_dims',
-        before: { kind: 'number', value: prevDense.dimensions },
-        after: { kind: 'number', value: nextDense.dimensions },
-      });
-    }
-    const prevKeyValue: AutoRagFieldValue = prevDense.credentials?.secret_arn
-      ? { kind: 'secret_arn', value: prevDense.credentials?.secret_arn }
-      : { kind: 'secret_unset' };
-    if (
-      nextDense.credentials?.secret_arn &&
-      (nextDense.credentials.secret_arn !== prevDense.credentials?.secret_arn || form.roleArn.trim())
-    ) {
-      changes.push({
-        field: 'secret_arn',
-        before: prevKeyValue,
-        after: { kind: 'secret_updated' },
-      });
-    } else if (prevDense.credentials?.secret_arn && !nextDense.credentials) {
-      changes.push({
-        field: 'secret_arn',
-        before: prevKeyValue,
-        after: { kind: 'secret_cleared' },
-      });
-    }
-    const prevLoopback = Boolean(prevDense.allow_local_loopback);
-    const nextLoopback = Boolean(nextDense.allow_local_loopback);
-    if (prevLoopback !== nextLoopback) {
-      changes.push({
-        field: 'allow_loopback',
-        before: { kind: 'bool', value: prevLoopback },
-        after: { kind: 'bool', value: nextLoopback },
-      });
-    }
   }
-
   return changes;
 }
 
@@ -450,7 +308,7 @@ export function evaluateAutoRagSubmitGuard({
   if (!form.policyId.trim() || !form.sourceBucket.trim() || !form.targetTable.trim()) {
     return { canSubmit: false, buttonDisabled: false, reason: 'missing_required' };
   }
-  if (modeUsesDenseEmbed(form.ragMode) && (!form.embedUrl.trim() || !form.embedModel.trim())) {
+  if (modeUsesDenseEmbed(form.ragMode) && !form.providerId.trim()) {
     return { canSubmit: false, buttonDisabled: false, reason: 'missing_required' };
   }
   return { canSubmit: true, buttonDisabled: false, reason: 'ready' };

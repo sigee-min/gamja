@@ -323,6 +323,30 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
     ),
     exact_r(
         M::Post,
+        "/console/api/user/autorag/provider/create",
+        contracts::iam_actions::rag::CREATE,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
+        "/console/api/user/autorag/provider/get",
+        contracts::iam_actions::rag::GET,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
+        "/console/api/user/autorag/provider/list",
+        contracts::iam_actions::rag::LIST,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
+        "/console/api/user/autorag/provider/delete",
+        contracts::iam_actions::rag::DELETE,
+        B::BodyScoped,
+    ),
+    exact_r(
+        M::Post,
         "/console/api/user/autorag",
         "storage:AutoRagManage",
         B::BodyScoped,

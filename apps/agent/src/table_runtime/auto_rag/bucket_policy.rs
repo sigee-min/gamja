@@ -2,10 +2,9 @@
 
 use contracts::auto_rag::{
     AutoRagPolicy, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP, DEFAULT_SPARSE_IDX,
-    DEFAULT_VECTOR_IDX, EmbedEndpointConfig, PolicyBinding, PolicyOwner, PutBucketAutoIndexReq,
+    DEFAULT_VECTOR_IDX, PolicyBinding, PolicyOwner, PutBucketAutoIndexReq,
 };
-use model::{Error, Result};
-use std::collections::BTreeMap;
+use model::Result;
 
 /// Compiled object-key filter for an enabled Auto-RAG policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,8 +53,6 @@ pub(super) fn build_toggle_policy(
     target_table: &str,
     req: &PutBucketAutoIndexReq,
     prev: Option<&AutoRagPolicy>,
-    observed: Option<&AutoRagPolicy>,
-    providers: &BTreeMap<String, EmbedEndpointConfig>,
     now: u64,
 ) -> Result<AutoRagPolicy> {
     let sparse_bm25 = req
@@ -66,27 +63,6 @@ pub(super) fn build_toggle_policy(
         .provider_id
         .clone()
         .or_else(|| prev.and_then(|p| p.provider_id.clone()));
-    let retaining = !req.enabled && req.provider_id.is_none();
-    let endpoint = if retaining {
-        prev.and_then(|p| p.dense_embed.as_ref())
-    } else {
-        provider_id.as_ref().and_then(|id| providers.get(id))
-    };
-    // Only a provider-free disable may carry an existing credential forward.
-    match (
-        observed.and_then(AutoRagPolicy::credentials),
-        endpoint.and_then(|e| e.credentials.as_ref()),
-    ) {
-        (None, None) => {}
-        (Some(old), Some(next)) if retaining && old == next => {}
-        _ => return Err(Error::Unauthorized),
-    }
-    if !retaining && provider_id.is_some() && endpoint.is_none() {
-        return Err(Error::InvalidArgument(
-            "unknown bucket auto-index provider".into(),
-        ));
-    }
-    let dense_embed = endpoint.cloned();
     let include_prefixes = match &req.include_prefixes {
         Some(v) => v.clone(),
         None => prev.map(|p| p.include_prefixes.clone()).unwrap_or_default(),
@@ -105,7 +81,7 @@ pub(super) fn build_toggle_policy(
     } else {
         None
     };
-    let vector_index_name = if dense_embed.is_some() {
+    let vector_index_name = if provider_id.is_some() {
         prev.and_then(|p| p.vector_index_name.clone())
             .or_else(|| Some(DEFAULT_VECTOR_IDX.to_owned()))
     } else {
@@ -130,7 +106,7 @@ pub(super) fn build_toggle_policy(
         chunk_tokens: prev.map(|p| p.chunk_tokens).unwrap_or(DEFAULT_CHUNK_TOKENS),
         chunk_overlap: prev.map(|p| p.chunk_overlap).unwrap_or(DEFAULT_OVERLAP),
         sparse_bm25,
-        dense_embed,
+        provider_dims: None,
         provider_id,
         include_prefixes,
         include_suffixes,

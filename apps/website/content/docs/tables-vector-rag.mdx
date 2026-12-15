@@ -12,7 +12,7 @@ When Auto-RAG is attached to an S3 bucket, every `PutObject` and `DeleteObject` 
 <AutoRagPipelineDiagram />
 
 - **Mode 1: Zero-Egress Local BM25 (`$0` cost):** Default Auto-RAG policies index Unicode + CJK 2-gram BM25 terms and metadata payloads completely locally with zero external API calls or internet egress.
-- **Mode 2: Optional `/v1/embeddings` Hybrid:** Pass `--embed-url` and `--embed-model` to compute dense embeddings via an OpenAI-compatible or local Ollama/vLLM endpoint. Endpoint URLs pass strict SSRF validation (blocking metadata/private IPs unless `--allow-local-loopback` is set), and API keys are zeroized in memory and redacted from logs.
+- **Mode 2 hybrid search** combines BM25 with vectors from an account-scoped provider. Use deterministic-v1 for offline indexing or an OpenAI-compatible HTTPS endpoint with a secret reference.
 - **Multi-stage cascade & pushdown:** Dense queries screen `1`-bit sign codes locally per shard (`87.56%` pruned), score `4`-bit `RaBitQ4` candidates via SIMD `FastScan32`, skip provably redundant raw vector reranks, and hydrate only the winning `top_k` items across partitions.
 
 ## Setup & usage
@@ -71,20 +71,20 @@ gamja table vector create docs_index \
 
 ### 2. Attach an Auto-RAG indexing policy to an S3 bucket
 
-Choose one policy for an existing `docs` bucket. Both use the default Auto-RAG index names. For hybrid search, replace the example URL and model with an endpoint that returns four components per embedding.
+Choose one policy for an existing `docs` bucket. Both use the default Auto-RAG index names. For hybrid search, register the four-dimensional offline provider first. Set `GAMJA_CONSOLE_URL`, `GAMJA_CONSOLE_SESSION` and `GAMJA_CONSOLE_CSRF` for authenticated HTTPS requests.
+
+`gamja rag provider create --spec '{"provider_id":"offline","kind":{"Deterministic":{"version":"V1","seed":42}},"dims":4,"max_input_tokens":8192}'`
 
 ```sh
 # Mode 1: Zero-Egress local BM25 ($0 external API calls)
 gamja rag create --id docs-bm25 --bucket docs --table docs_index --chunk-tokens 512 --overlap 64
 
-# Mode 2: Optional OpenAI-compatible /v1/embeddings dense + BM25 hybrid
+# Mode 2: Offline dense + BM25 hybrid
 gamja rag create \
   --id docs-hybrid \
   --bucket docs \
   --table docs_index \
-  --embed-url https://api.example.com/v1/embeddings \
-  --embed-model example-4d \
-  --embed-dims 4 \
+  --provider-id offline \
   --json
 
 # Inspect the hybrid policy (use docs-bm25 for Mode 1)

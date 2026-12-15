@@ -90,15 +90,7 @@ impl AutoRagRuntime {
                 if req.target_table.as_ref().is_some_and(|n| n != &target) {
                     return Err(Error::FeatureNotActive);
                 }
-                build_toggle_policy(
-                    &id,
-                    &target,
-                    req,
-                    observed.as_ref(),
-                    observed.as_ref(),
-                    &self.bucket_providers,
-                    now_ms(),
-                )
+                build_toggle_policy(&id, &target, req, observed.as_ref(), now_ms())
             })
             .transpose()?;
         if let Some(policy) = &mut next
@@ -106,11 +98,15 @@ impl AutoRagRuntime {
         {
             policy.source_owner = Some(self.live_owner(&c.name)?);
         }
-        // Credential-bearing changes require the Console authorization path.
-        if observed
-            .iter()
-            .chain(next.iter())
-            .any(|p| p.credentials().is_some())
+        if let Some(p) = &mut next {
+            self.bind_provider(p, false)?;
+        }
+        if let Some(p) = &observed
+            && let Some(id) = &p.provider_id
+            && self
+                .provider(self.provider_account(p)?, id)?
+                .credentials()
+                .is_some()
         {
             return Err(Error::FeatureNotActive);
         }
@@ -257,18 +253,23 @@ impl AutoRagRuntime {
             {
                 return Err(auto_index_legacy_table_not_owned(&target_table));
             }
-            let mut next_policy = build_toggle_policy(
-                &policy_id,
-                &target_table,
-                req,
-                existing_policy,
-                observed.as_ref(),
-                &self.bucket_providers,
-                now,
-            )?;
+            let mut next_policy =
+                build_toggle_policy(&policy_id, &target_table, req, existing_policy, now)?;
             if worker.has_source() {
                 next_policy.source_owner = Some(self.live_owner(&req.bucket)?);
             }
+            let retaining = !req.enabled && req.provider_id.is_none();
+            if !retaining
+                && let Some(p) = observed.as_ref()
+                && let Some(id) = &p.provider_id
+                && self
+                    .provider(self.provider_account(p)?, id)?
+                    .credentials()
+                    .is_some()
+            {
+                return Err(Error::Unauthorized);
+            }
+            self.bind_provider(&mut next_policy, retaining)?;
             let new_fp = next_policy.provider_fingerprint();
             if let Some(job) = &existing_job
                 && !job.owned

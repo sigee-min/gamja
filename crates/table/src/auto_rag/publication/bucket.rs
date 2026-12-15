@@ -16,6 +16,35 @@ pub(in crate::auto_rag) fn guard_bucket_stage(tx: &mut TableWriteTx, id: &str) -
 }
 
 impl AutoRagWorker {
+    /// A staged bucket update hides its old policy from ordinary listings.
+    /// Both sides of the decision must keep their provider until release.
+    pub fn staged_provider_in_use(&self, account: &str, provider_id: &str) -> Result<bool> {
+        let snap = self.engine.store().snapshot()?;
+        let prefix = policy_reservations_prefix();
+        let mut used = false;
+        crate::engine::store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |key, raw| {
+            let Some(id) = key[prefix.len()..].strip_suffix(b"/stack") else {
+                return Ok(true);
+            };
+            if id.contains(&b'/') {
+                return Ok(true);
+            }
+            let image = IndexImage::decode(
+                raw.get(32..)
+                    .ok_or_else(|| Error::corruption("invalid bucket stage"))?,
+            )?;
+            used = image.observed.iter().chain(&image.next).any(|policy| {
+                policy.provider_id.as_deref() == Some(provider_id)
+                    && policy
+                        .source_owner
+                        .as_ref()
+                        .is_some_and(|s| s.account_id == account)
+            });
+            Ok(!used)
+        })?;
+        Ok(used)
+    }
+
     pub fn owns_index(&self, id: &str, owner: &[u8; 32]) -> Result<bool> {
         let snap = self.engine.store().snapshot()?;
         Ok(snap
@@ -28,10 +57,7 @@ impl AutoRagWorker {
     pub fn stage_index(&self, bucket: &str, attempt: &[u8; 32], image: &IndexImage) -> Result<()> {
         let id = bucket_auto_index_policy_id(bucket)?;
         for policy in image.observed.iter().chain(&image.next) {
-            if policy.source_bucket != bucket
-                || policy.policy_id != id
-                || policy.binding.is_none()
-                || policy.credentials().is_some()
+            if policy.source_bucket != bucket || policy.policy_id != id || policy.binding.is_none()
             {
                 return Err(Error::Unauthorized);
             }

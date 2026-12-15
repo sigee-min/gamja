@@ -40,14 +40,19 @@ fn required_metadata(attr: &str) -> bool {
 /// Build a canonical Auto-RAG target [`TableSchema`] matching `policy`.
 pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Result<TableSchema> {
     policy.validate()?;
+    if policy.provider_id.is_some() && policy.provider_dims.is_none() {
+        return Err(Error::InvalidArgument(
+            "unresolved embedding provider".into(),
+        ));
+    }
     table_id.validate()?;
 
     let mut vector_indexes = Vec::new();
-    if let Some(dense) = &policy.dense_embed {
+    if let Some(dims) = policy.provider_dims {
         vector_indexes.push(VectorIndexSpec {
             name: policy.effective_vector_index_name().to_owned(),
             vector_attr: "emb".to_owned(),
-            dimension: u16::try_from(dense.dimensions)
+            dimension: u16::try_from(dims)
                 .map_err(|_| Error::InvalidArgument("vector dimension exceeds u16".into()))?,
             metric: VECTOR_METRIC,
             quantization: QuantizationKind::RaBitQ4,
@@ -199,7 +204,7 @@ pub(crate) fn resolve_table_attrs(
     } else {
         "body".to_owned()
     };
-    let vec_attr_dim = if let Some(dense) = &policy.dense_embed {
+    let vec_attr_dim = if let Some(dims) = policy.provider_dims {
         let vec_name = policy.effective_vector_index_name();
         let spec = schema
             .vector_indexes
@@ -208,7 +213,7 @@ pub(crate) fn resolve_table_attrs(
             .ok_or(Error::InvalidArgument(
                 "Auto-RAG target table missing configured vector index".into(),
             ))?;
-        if spec.dimension as usize != dense.dimensions {
+        if spec.dimension as usize != dims {
             return Err(Error::InvalidArgument(
                 "Auto-RAG target table vector index dimension mismatches policy".into(),
             ));
@@ -219,7 +224,7 @@ pub(crate) fn resolve_table_attrs(
                     .into(),
             ));
         }
-        Some((spec.vector_attr.clone(), dense.dimensions))
+        Some((spec.vector_attr.clone(), dims))
     } else {
         None
     };

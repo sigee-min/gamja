@@ -6,8 +6,7 @@ use crate::engine::store_io::scan_snapshot_prefix;
 use crate::{
     auto_rag::{
         indexer::{
-            AutoRagTableTarget, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, NoopEmbedder,
-            PolicyRevisionSuperseded,
+            AutoRagTableTarget, DEFAULT_EMBED_BATCH_SIZE, Embedder, PolicyRevisionSuperseded,
         },
         publication::Completion,
         store::{
@@ -88,31 +87,32 @@ pub struct AutoRagWorker {
     pub(super) dataset: Option<model::DatasetId>,
     pub(super) engine: TableEngine,
     pub(super) table_target: Arc<dyn AutoRagTableTarget>,
-    pub(super) embedder: Arc<dyn ChunkEmbedder>,
+    pub(super) embedder: Option<Arc<dyn Embedder>>,
     pub(super) fastcdc: FastCdcParams,
     pub(super) embed_batch_size: usize,
     pub(super) worker_lock: Arc<Mutex<()>>,
 }
 
 impl AutoRagWorker {
-    /// Create a worker wired with a custom [`ChunkEmbedder`] (Mode 1 or Mode 2).
-    pub fn new(engine: TableEngine, embedder: Arc<dyn ChunkEmbedder>) -> Self {
+    /// Create a worker wired with a custom [`Embedder`] (Mode 1 or Mode 2).
+    pub fn new(engine: TableEngine, embedder: Arc<dyn Embedder>) -> Self {
+        Self {
+            embedder: Some(embedder),
+            ..Self::zero_egress(engine)
+        }
+    }
+    pub fn zero_egress(engine: TableEngine) -> Self {
         let table_target: Arc<dyn AutoRagTableTarget> = Arc::new(engine.clone());
         Self {
             source: None,
             dataset: None,
             engine,
             table_target,
-            embedder,
+            embedder: None,
             fastcdc: FastCdcParams::default(),
             embed_batch_size: DEFAULT_EMBED_BATCH_SIZE,
             worker_lock: Arc::new(Mutex::new(())),
         }
-    }
-
-    /// Create a Mode 1 zero-egress worker backed by [`NoopEmbedder`].
-    pub fn zero_egress(engine: TableEngine) -> Self {
-        Self::new(engine, Arc::new(NoopEmbedder))
     }
 
     /// Route target table schema lookups and chunk writes through `target` (e.g. a multi-shard
@@ -229,6 +229,53 @@ impl AutoRagWorker {
         Ok(())
     }
 
+    /// Convert source-bound rows before dispatch. An interrupted write can
+    /// leave a provider row, so installation compares the complete spec.
+    /// Unbound rows stay quarantined for the existing reviewed rebind flow.
+    pub fn migrate_providers(
+        &self,
+        mut install: impl FnMut(&str, contracts::embedding::EmbeddingProviderSpec) -> Result<()>,
+    ) -> Result<()> {
+        let snap = self.engine.store().snapshot()?;
+        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |key, raw| {
+            if inspect_policy_credentials(raw)?.is_some() {
+                return Ok(true);
+            }
+            let Some((policy, spec)) = contracts::auto_rag::codec::provider_migration(raw, None)?
+            else {
+                return Ok(true);
+            };
+            if policy_key(&policy.policy_id) != key {
+                return Err(Error::corruption("Auto-RAG identity mismatch"));
+            }
+            let source = policy.source_owner.as_ref().ok_or(Error::Unauthorized)?;
+            if let Some(spec) = spec {
+                install(&source.account_id, spec)?;
+            }
+            let encoded = encode_policy_inline(&policy)?;
+            self.engine.commit_auto_rag_tx(|tx| {
+                super::publication::require_idle(tx, &policy.policy_id)?;
+                if tx.get(key)?.as_deref() != Some(raw) {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                if is_bucket_auto_index_policy_id(&policy.policy_id)
+                    && let Some(mut job) = super::store::load_job_snap(
+                        tx.snapshot_ref().ok_or(Error::NotFound)?,
+                        &policy.source_bucket,
+                    )?
+                {
+                    if job.pending_generation.is_some() {
+                        return Err(Error::conflict("finish reindex before provider migration"));
+                    }
+                    job.active_provider_fingerprint = policy.provider_fingerprint();
+                    tx.put_auto_rag_kv(&job_key(&job.bucket), encode_job_inline(&job)?)?;
+                }
+                tx.put_auto_rag_kv(key, encoded)
+            })?;
+            Ok(true)
+        })
+    }
+
     /// Load a single policy by `policy_id`.
     pub fn get_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
@@ -278,7 +325,10 @@ impl AutoRagWorker {
         id: &str,
         expected: model::ChunkId,
         write: &contracts::auto_rag::rpc::RecoveryWrite,
-    ) -> Result<AutoRagPolicy> {
+    ) -> Result<(
+        AutoRagPolicy,
+        Option<contracts::embedding::EmbeddingProviderSpec>,
+    )> {
         let snap = self.engine.store().snapshot()?;
         Self::require_isolated(&snap, id)?;
         let raw = snap.get(&policy_key(id))?.ok_or(Error::NotFound)?;
@@ -288,13 +338,16 @@ impl AutoRagWorker {
         {
             return Err(PolicyRevisionSuperseded.into_error());
         }
-        rebind_policy(
+        let policy = rebind_policy(
             &raw,
             write.source.clone(),
             write.credentials.clone(),
             write.binding.clone(),
             write.target_table.clone(),
-        )
+        )?;
+        let spec = contracts::auto_rag::codec::provider_migration(&raw, write.credentials.clone())?
+            .and_then(|(_, s)| s);
+        Ok((policy, spec))
     }
 
     /// Compare the exact preflighted preimage through commit. Old metadata is
@@ -304,6 +357,7 @@ impl AutoRagWorker {
         &self,
         expected: model::ChunkId,
         next: &AutoRagPolicy,
+        reference: Option<contracts::auto_rag::SecretRef>,
         observed: Option<&BucketAutoIndexJobRecord>,
         job: Option<&BucketAutoIndexJobRecord>,
     ) -> Result<()> {
@@ -319,21 +373,13 @@ impl AutoRagWorker {
                 return Err(PolicyRevisionSuperseded.into_error());
             }
             let owner = next.source_owner.clone().ok_or(Error::Unauthorized)?;
-            let mut verified = rebind_policy(
+            let verified = rebind_policy(
                 &raw,
                 owner,
-                next.credentials().cloned(),
+                reference,
                 next.binding.clone(),
                 next.target_table.clone(),
             )?;
-            // A v1 reserved policy predates provider IDs. Only the bucket
-            // owner can supply the unique trusted ID for the unchanged endpoint.
-            if is_bucket_auto_index_policy_id(id)
-                && verified.provider_id.is_none()
-                && verified.dense_embed.is_some()
-            {
-                verified.provider_id.clone_from(&next.provider_id);
-            }
             if &verified != next {
                 return Err(Error::Unauthorized);
             }
@@ -452,7 +498,7 @@ impl AutoRagWorker {
         next_dlq_policy(&self.engine.store().snapshot()?, after_policy)
     }
 
-    /// Fetch masked policy, cumulative stats, and the first page of pending DLQ entries.
+    /// Fetch policy, cumulative stats, and the first page of pending DLQ entries.
     pub fn status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
         let snap = self.engine.store().snapshot()?;
         let policy = load_policy_snap(&snap, policy_id)?.ok_or(Error::NotFound)?;
@@ -465,7 +511,7 @@ impl AutoRagWorker {
             None,
         )?;
         Ok(AutoRagStatusReply {
-            policy: policy.masked(),
+            policy,
             stats,
             dlq_entries: page.entries,
             dlq_next_cursor: page.next_cursor,

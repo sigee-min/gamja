@@ -61,6 +61,7 @@ pub struct RecoveryWrite {
 pub enum PolicyMutation {
     Upsert {
         policy: Box<AutoRagPolicy>,
+        provider_etag: Option<String>,
         principal: String,
         expected: Option<super::PolicyBinding>,
     },
@@ -85,6 +86,10 @@ pub enum PolicyMutation {
 /// Typed binary-framed request routed to `/v1/autorag/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcReq {
+    Provider {
+        account: String,
+        request: crate::embedding::ProviderRequest,
+    },
     Mutate {
         policy_id: String,
         change: PolicyMutation,
@@ -150,6 +155,7 @@ pub enum AutoRagRpcReq {
 /// Typed binary-framed reply returned by `/v1/autorag/call`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AutoRagRpcResp {
+    Providers(Vec<crate::embedding::EmbeddingProviderSpec>),
     Replayed(AutoRagDlqReplayReport, Box<AutoRagStatusReply>),
     Policies(Vec<AutoRagPolicy>),
     Status(Option<Box<AutoRagStatusReply>>),

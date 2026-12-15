@@ -587,7 +587,7 @@ mod tests {
             chunk_tokens: 64,
             chunk_overlap: 8,
             sparse_bm25: true,
-            dense_embed: None,
+            provider_id: None,
             max_object_bytes: 4 * 1024 * 1024,
             enabled: true,
         }
@@ -598,33 +598,20 @@ mod tests {
     #[test]
     fn credential_preflight_preserves_legacy_bytes_until_exact_replacement() -> Result<()> {
         use contracts::auto_rag::{
-            EmbedEndpointConfig, PolicyBinding, PolicyOwner, SecretRef, SourceOwner,
-            codec::AUTO_RAG_POLICY_MAGIC,
+            PolicyBinding, PolicyOwner, SecretRef, SourceOwner, codec::AUTO_RAG_POLICY_MAGIC,
         };
-        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+        use model::binary::seal_blake3_frame;
         for version in 1..=3u16 {
             let (_dir, store, _, engine) = fixture("credential-preflight.img")?;
             let worker = AutoRagWorker::zero_egress(engine.clone());
             install_dlq_policy(&worker)?;
             let mut policy = worker.get_policy("policy")?.unwrap();
-            policy.dense_embed = Some(EmbedEndpointConfig {
-                endpoint_url: "https://example.com/embed".into(),
-                model: "model-name".into(),
-                dimensions: 4,
-                allow_local_loopback: false,
-                credentials: None,
-            });
             let binding = PolicyBinding::new(PolicyOwner::User("operator".into()))?;
             if version == 3 {
                 policy.binding = Some(binding.clone());
             }
-            let clean = encode_policy_inline(&policy)?;
-            let mut body = verify_blake3_frame(&clean, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-            if version == 1 {
-                body.truncate(body.len() - 9);
-                body[..2].copy_from_slice(&version.to_be_bytes());
-            }
-            let offset = body.windows(10).position(|v| v == b"model-name").unwrap() + 10;
+            let mut body = contracts::auto_rag::codec::inline_fixture(&policy, version)?;
+            let offset = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
             body.splice(offset..=offset, [1, 0, 1, b'a']);
             let key = policy_key("policy");
             let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
@@ -674,8 +661,8 @@ mod tests {
                     binding: Some(next.clone()),
                     target_table: "new_embedding".into(),
                 };
-                let plan = worker.plan_rebind("policy", digest, &write)?;
-                worker.commit_rebind(digest, &plan, None, None)
+                let (plan, _) = worker.plan_rebind("policy", digest, &write)?;
+                worker.commit_rebind(digest, &plan, Some(reference.clone()), None, None)
             };
             assert!(replace(stale, source.clone()).is_err());
             let fresh = worker.credential_preflight()?.pop().unwrap().1;
@@ -694,8 +681,8 @@ mod tests {
             assert!(worker.credential_preflight()?.is_empty());
             assert!(replace(fresh, source).is_err());
             assert_eq!(
-                worker.get_policy("policy")?.unwrap().credentials(),
-                Some(&reference)
+                worker.get_policy("policy")?.unwrap().provider_id.as_deref(),
+                Some("policy-policy")
             );
         }
         Ok(())

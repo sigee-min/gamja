@@ -553,3 +553,14 @@ pub fn tx_decisions_spec() -> EnsurePlatformTableSpec {
     });
     spec
 }
+
+pub fn rag_providers_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Rag,
+        "_gamja.rag.providers",
+        ("pk", AttributeType::String),
+        Some(("sk", AttributeType::String)),
+        vec![],
+        None,
+    )
+}

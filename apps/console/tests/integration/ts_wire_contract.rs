@@ -14,9 +14,7 @@
 use bytes::Bytes;
 use contracts::{
     agent::{CapacityAnalysisDto, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
-    auto_rag::{
-        AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, EmbedEndpointConfig,
-    },
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply},
     branch::{
         BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchScope, BranchStatus, DiffKey,
         MemberService, MergeReport, MergeStrategy,
@@ -554,17 +552,8 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
         chunk_tokens: 512,
         chunk_overlap: 64,
         sparse_bm25: true,
-        dense_embed: Some(EmbedEndpointConfig {
-            endpoint_url: "https://embed.internal.example/v1/embeddings".to_owned(),
-            model: "text-embedding-3-small".to_owned(),
-            credentials: Some(contracts::auto_rag::SecretRef {
-                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
-                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
-            dimensions: 1536,
-            allow_local_loopback: false,
-        }),
-        provider_id: None,
+        provider_dims: Some(1536),
+        provider_id: Some("offline".into()),
         include_prefixes: Vec::new(),
         include_suffixes: Vec::new(),
         max_object_bytes: 16 * 1024 * 1024,
@@ -573,9 +562,8 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
         updated_at_ms: SAMPLE_TS_MS,
     };
     raw_policy.validate()?;
-    let masked = raw_policy.masked();
     let status = AutoRagStatusReply {
-        policy: masked.clone(),
+        policy: raw_policy.clone(),
         stats: AutoRagStats {
             policy_id: "kb-docs-sync".to_owned(),
             indexed_objects: 120,
@@ -607,7 +595,7 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
         replayed_ids: vec!["dlq-0001".to_owned()],
         status: status.clone(),
     };
-    Ok((masked, status, replay))
+    Ok((raw_policy, status, replay))
 }
 
 fn sample_branch_contracts() -> Result<(BranchRef, BranchDiffReplyWire, MergeReport)> {

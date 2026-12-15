@@ -6,17 +6,14 @@ use super::{
 };
 use crate::{
     auto_rag::{
-        AutoRagPolicy, EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_ID_BYTES,
+        AutoRagPolicy, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_ID_BYTES,
         MAX_AUTO_RAG_PROVIDER_ID_BYTES, PolicyBinding, PolicyOwner, SecretRef, SourceOwner,
     },
     validation::MAX_OBJECT_KEY_BYTES,
 };
 use model::{
     Error, Result,
-    binary::{
-        BinaryReader, BinaryWriter, Magic, checked_u32_len, seal_versioned_frame,
-        verify_blake3_frame,
-    },
+    binary::{BinaryReader, Magic, checked_u32_len, seal_versioned_frame, verify_blake3_frame},
 };
 
 /// Sealed frame magic for [`AutoRagPolicy`] records under `\x82rag_policy/`.
@@ -25,41 +22,19 @@ const REFERENCED_POLICY: u16 = 4;
 const OWNED_POLICY: u16 = 3;
 const POLICY_CODEC_V2: u16 = 2;
 
-fn write_embed_config(writer: &mut BinaryWriter, cfg: &EmbedEndpointConfig) -> Result<()> {
-    writer.write_str_u16(
-        &cfg.endpoint_url,
-        MAX_OBJECT_KEY_BYTES,
-        "embed_endpoint_url",
-        ENDIAN,
-    )?;
-    writer.write_str_u16(&cfg.model, MAX_MODEL_OR_TYPE_BYTES, "embed_model", ENDIAN)?;
-    if let Some(reference) = &cfg.credentials {
-        writer.write_u8(1);
-        writer.write_str_u16(
-            &reference.secret_arn,
-            MAX_OBJECT_KEY_BYTES,
-            "secret_arn",
-            ENDIAN,
-        )?;
-        writer.write_str_u16(
-            &reference.role_arn,
-            MAX_OBJECT_KEY_BYTES,
-            "role_arn",
-            ENDIAN,
-        )?;
-    } else {
-        writer.write_u8(0);
-    }
-    let dims = checked_u32_len(cfg.dimensions, "embed_dimensions")?;
-    writer.write_u32(dims, ENDIAN);
-    writer.write_bool(cfg.allow_local_loopback);
-    Ok(())
+const PROVIDER_POLICY: u16 = 5;
+
+struct InlineEndpoint {
+    endpoint_url: String,
+    model: String,
+    credentials: Option<SecretRef>,
+    dimensions: usize,
 }
 
 fn read_embed_config(
     version: u16,
     reader: &mut BinaryReader<'_>,
-) -> Result<(EmbedEndpointConfig, bool)> {
+) -> Result<(InlineEndpoint, bool)> {
     let endpoint_url = reader
         .read_str_u16(MAX_OBJECT_KEY_BYTES, "embed_endpoint_url", ENDIAN)?
         .to_owned();
@@ -86,14 +61,13 @@ fn read_embed_config(
             .read_opt_str_u16(MAX_OBJECT_KEY_BYTES, "legacy credential", ENDIAN)?
             .is_some();
     let dimensions = read_usize_u32(reader, "embed_dimensions")?;
-    let allow_local_loopback = reader.read_bool()?;
+    reader.read_bool()?; // Retired loopback flag does not grant egress.
     Ok((
-        EmbedEndpointConfig {
+        InlineEndpoint {
             endpoint_url,
             model,
             credentials,
             dimensions,
-            allow_local_loopback,
         },
         inline,
     ))
@@ -101,16 +75,10 @@ fn read_embed_config(
 
 /// Encode [`AutoRagPolicy`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
-    let version = if let Some(owner) = &policy.source_owner {
+    if let Some(owner) = &policy.source_owner {
         policy.check_source(owner)?;
-        REFERENCED_POLICY
-    } else if policy.credentials().is_some() {
-        return Err(Error::Unauthorized);
-    } else if policy.binding.is_some() {
-        OWNED_POLICY
-    } else {
-        POLICY_CODEC_V2
-    };
+    }
+    let version = PROVIDER_POLICY;
     seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, version, ENDIAN, 256, |w| {
         w.write_str_u16(
             &policy.policy_id,
@@ -157,13 +125,10 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
             ENDIAN,
         );
         w.write_bool(policy.sparse_bm25);
-        match &policy.dense_embed {
-            None => w.write_u8(0),
-            Some(cfg) => {
-                w.write_u8(1);
-                write_embed_config(w, cfg)?;
-            }
-        }
+        w.write_u32(
+            checked_u32_len(policy.provider_dims.unwrap_or_default(), "provider_dims")?,
+            ENDIAN,
+        );
         w.write_u64(policy.max_object_bytes, ENDIAN);
         w.write_bool(policy.enabled);
         w.write_u64(policy.created_at_ms, ENDIAN);
@@ -192,13 +157,14 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
         for sfx in &policy.include_suffixes {
             w.write_str_u16(sfx, MAX_OBJECT_KEY_BYTES, "include_suffix", ENDIAN)?;
         }
+        w.write_bool(policy.source_owner.is_some());
         if let Some(owner) = &policy.source_owner {
             w.write_str_u16(&owner.account_id, 63, "account_id", ENDIAN)?;
             w.write_u64(owner.dataset, ENDIAN);
             w.write_u64(owner.revision, ENDIAN);
             w.write_u64(owner.owner_generation, ENDIAN);
-            w.write_bool(policy.binding.is_some());
         }
+        w.write_bool(policy.binding.is_some());
         if let Some(binding) = &policy.binding {
             binding.validate()?;
             w.write_bool(matches!(binding.owner, PolicyOwner::Staged(_)));
@@ -225,9 +191,9 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
 
 /// Decode a BLAKE3-sealed binary [`AutoRagPolicy`] frame. Rejects legacy JSON fail-closed.
 pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
-    let (policy, inline) = parse_policy(bytes)?;
-    if inline {
-        return Err(Error::corruption("CredentialMigrationRequired"));
+    let (policy, _, _, version) = parse_policy(bytes)?;
+    if version != PROVIDER_POLICY {
+        return Err(Error::corruption("Auto-RAG provider migration required"));
     }
     Ok(policy)
 }
@@ -252,7 +218,7 @@ pub enum RecoveryReason {
 
 /// Return only safe metadata for unbound policies, including keyless records.
 pub fn inspect_policy_credentials(bytes: &[u8]) -> Result<Option<RecoveryRecord>> {
-    let (policy, inline) = parse_policy(bytes)?;
+    let (policy, inline, _, _) = parse_policy(bytes)?;
     policy.validate()?;
     Ok(policy.source_owner.is_none().then_some(RecoveryRecord {
         policy_id: policy.policy_id,
@@ -276,7 +242,7 @@ pub fn rebind_policy(
     binding: Option<PolicyBinding>,
     target: String,
 ) -> Result<AutoRagPolicy> {
-    let (mut policy, inline) = parse_policy(bytes)?;
+    let (mut policy, inline, _, _) = parse_policy(bytes)?;
     if policy.source_owner.is_some()
         || policy.target_table == target
         || inline != reference.is_some()
@@ -298,11 +264,6 @@ pub fn rebind_policy(
     }
     if let Some(reference) = reference {
         reference.verify_owner(&source.account_id)?;
-        policy
-            .dense_embed
-            .as_mut()
-            .ok_or(Error::Unauthorized)?
-            .credentials = Some(reference);
     }
     policy.target_table = target;
     policy.binding = binding;
@@ -311,7 +272,39 @@ pub fn rebind_policy(
     Ok(policy)
 }
 
-fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
+/// Only the offline conversion step may inspect the retired endpoint payload.
+pub fn provider_migration(
+    bytes: &[u8],
+    reference: Option<SecretRef>,
+) -> Result<
+    Option<(
+        AutoRagPolicy,
+        Option<crate::embedding::EmbeddingProviderSpec>,
+    )>,
+> {
+    let (policy, inline, config, version) = parse_policy(bytes)?;
+    if version == PROVIDER_POLICY {
+        return Ok(None);
+    }
+    if inline != reference.is_some() {
+        return Err(Error::Unauthorized);
+    }
+    let spec = config.map(|cfg| crate::embedding::EmbeddingProviderSpec {
+        provider_id: format!("policy-{}", policy.policy_id),
+        kind: crate::embedding::EmbeddingProviderKind::OpenAiCompatible {
+            endpoint_url: cfg.endpoint_url,
+            model: cfg.model,
+            credentials: reference.or(cfg.credentials),
+        },
+        dims: cfg.dimensions,
+        max_input_tokens: 8192,
+        created_at_ms: policy.created_at_ms,
+        row_etag: String::new(),
+    });
+    Ok(Some((policy, spec)))
+}
+
+fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool, Option<InlineEndpoint>, u16)> {
     let payload = verify_blake3_frame(bytes, AUTO_RAG_POLICY_MAGIC, 2)?;
     let mut r = BinaryReader::new(payload, "auto_rag policy");
     let version = r.read_u16(ENDIAN)?;
@@ -319,6 +312,7 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
         && version != POLICY_CODEC_V2
         && version != OWNED_POLICY
         && version != REFERENCED_POLICY
+        && version != PROVIDER_POLICY
     {
         return Err(Error::Corruption(
             format!("corrupt auto_rag policy: unsupported version {version}").into(),
@@ -345,16 +339,25 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
     let chunk_tokens = read_usize_u32(&mut r, "chunk_tokens")?;
     let chunk_overlap = read_usize_u32(&mut r, "chunk_overlap")?;
     let sparse_bm25 = r.read_bool()?;
-    let (dense_embed, inline) = match r.read_u8()? {
-        0 => (None, false),
-        1 => {
-            let (cfg, present) = read_embed_config(version, &mut r)?;
-            (Some(cfg), present)
-        }
-        other => {
-            return Err(Error::Corruption(
-                format!("corrupt auto_rag policy: invalid dense_embed tag {other}").into(),
-            ));
+    let dims = if version == PROVIDER_POLICY {
+        read_usize_u32(&mut r, "provider_dims")?
+    } else {
+        0
+    };
+    let (config, inline) = if version == PROVIDER_POLICY {
+        (None, false)
+    } else {
+        match r.read_u8()? {
+            0 => (None, false),
+            1 => {
+                let (cfg, present) = read_embed_config(version, &mut r)?;
+                (Some(cfg), present)
+            }
+            other => {
+                return Err(Error::Corruption(
+                    format!("corrupt auto_rag policy: invalid dense_embed tag {other}").into(),
+                ));
+            }
         }
     };
 
@@ -386,17 +389,18 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
     } else {
         (None, Vec::new(), Vec::new())
     };
-    let source_owner = if version == REFERENCED_POLICY {
-        Some(SourceOwner {
-            account_id: r.read_str_u16(63, "account_id", ENDIAN)?.into(),
-            dataset: r.read_u64(ENDIAN)?,
-            revision: r.read_u64(ENDIAN)?,
-            owner_generation: r.read_u64(ENDIAN)?,
-        })
-    } else {
-        None
-    };
-    let binding = if version == OWNED_POLICY || (source_owner.is_some() && r.read_bool()?) {
+    let source_owner =
+        if version == REFERENCED_POLICY || (version == PROVIDER_POLICY && r.read_bool()?) {
+            Some(SourceOwner {
+                account_id: r.read_str_u16(63, "account_id", ENDIAN)?.into(),
+                dataset: r.read_u64(ENDIAN)?,
+                revision: r.read_u64(ENDIAN)?,
+                owner_generation: r.read_u64(ENDIAN)?,
+            })
+        } else {
+            None
+        };
+    let binding = if version == OWNED_POLICY || (version >= REFERENCED_POLICY && r.read_bool()?) {
         let staged = r.read_bool()?;
         let owner = match (
             staged,
@@ -424,6 +428,11 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
         None
     };
     r.finish()?;
+    let provider_id = if config.is_some() {
+        Some(format!("policy-{policy_id}"))
+    } else {
+        provider_id
+    };
     let policy = AutoRagPolicy {
         source_owner,
         binding,
@@ -436,7 +445,10 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
         chunk_tokens,
         chunk_overlap,
         sparse_bm25,
-        dense_embed,
+        provider_dims: config
+            .as_ref()
+            .map(|cfg| cfg.dimensions)
+            .or((dims != 0).then_some(dims)),
         provider_id,
         include_prefixes,
         include_suffixes,
@@ -448,5 +460,5 @@ fn parse_policy(bytes: &[u8]) -> Result<(AutoRagPolicy, bool)> {
     if let Some(owner) = &policy.source_owner {
         policy.check_source(owner)?;
     }
-    Ok((policy, inline))
+    Ok((policy, inline, config, version))
 }
