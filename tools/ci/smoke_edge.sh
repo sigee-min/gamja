@@ -247,10 +247,23 @@ start_stack() (
   enroll GAMJA_GW_RDB_JOIN_TOKEN gateway-rdb gamja-gw-rdb-1
   enroll GAMJA_GW_KVSTORE_JOIN_TOKEN gateway-kvstore gamja-gw-kvstore-1
   enroll GAMJA_ID_VAULT_JOIN_TOKEN id-vault gamja-id-vault-1
-  if ! compose up -d --wait --wait-timeout 240; then
-    assert_stack_running
-    fail "compose up --wait failed (see diagnostics below)"
-  fi
+  # Each gateway hydrates platform state at boot. Bring up the backing
+  # services first and bound concurrent enrollments under one deadline.
+  local deadline=$((SECONDS + 240)) remaining wave
+  for wave in \
+    "gamja-agent" \
+    "gamja-id gamja-console-admin gamja-console-user" \
+    "gamja-gw-registry gamja-gw-webdav gamja-gw-function gamja-gw-s3" \
+    "gamja-gw-table gamja-gw-sqs gamja-gw-rdb gamja-gw-kvstore" \
+    "gamja-gw-nfs gamja-edge-control gamja-edge-data"; do
+    local -a services
+    read -ra services <<<"${wave}"
+    remaining=$((deadline - SECONDS))
+    if ((remaining <= 0)) || ! compose up -d --wait --wait-timeout "${remaining}" "${services[@]}"; then
+      assert_stack_running
+      fail "compose up --wait failed for ${wave} (see diagnostics below)"
+    fi
+  done
   assert_stack_running
   log "all long-running services up; none restarting or exited non-zero"
 )

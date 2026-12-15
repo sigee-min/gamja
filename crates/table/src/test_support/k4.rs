@@ -253,11 +253,11 @@ impl KvDurabilityPort for ReplicatedTableKvBridge {
 /// Reusable `K = DEFAULT_TEST_SHARD_COUNT` (`4`) multi-shard `TableEngine` cluster fixture
 /// with Primary/Follower replication, process restart, and real `SlabFabric` / `CasIndex`.
 pub struct K4TableCluster {
-    handles: K4<TableImages>,
+    pub(super) handles: K4<TableImages>,
     pub _owned_dir: Option<tempfile::TempDir>,
 }
-struct TableImages {
-    primary_paths: Vec<std::path::PathBuf>,
+pub(super) struct TableImages {
+    pub(super) primary_paths: Vec<std::path::PathBuf>,
     follower_paths: Vec<std::path::PathBuf>,
     slab: Arc<replication::slab::SlabFabric>,
 }
@@ -314,14 +314,6 @@ impl K4TableCluster {
             _owned_dir: dir,
         })
     }
-    pub fn primary_paths(&self) -> &[std::path::PathBuf] {
-        &self.handles.config().primary_paths
-    }
-
-    pub fn into_directory(mut self) -> Result<tempfile::TempDir> {
-        self.handles.stop()?;
-        Ok(self._owned_dir.unwrap())
-    }
     pub fn shard_count(&self) -> usize {
         self.primary_engines.len()
     }
@@ -331,11 +323,6 @@ impl K4TableCluster {
         (h.as_bytes()[0] as usize) % self.shard_count()
     }
 
-    /// Rebind stores and engines to the current roles within this process.
-    /// Process recovery uses `open_at` after the previous slab has released its disk locks.
-    pub fn restart(&mut self) {
-        self.handles.restart(|_| {}).unwrap();
-    }
     pub fn promote(&mut self) {
         self.handles
             .restart(|c| std::mem::swap(&mut c.primary_paths, &mut c.follower_paths))

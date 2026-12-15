@@ -1,329 +1,343 @@
-//! COW Branch & Time-Travel CLI subcommands: `gamja branch {create, list, diff, merge, delete}`
-//! directly over cluster mTLS `:7000` (`BranchClient` via `AgentPool`).
-
-use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
+//! Stack operations always use the public signed data surface.
+use crate::{output::OutputFormat, text};
 use contracts::{
-    branch::{
-        AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-        MergeBranchReq, MergeStrategy,
-    },
-    branch_rpc::{BranchRpcReq, BranchRpcResp},
+    branch::{AsOfPoint, MergeStrategy},
+    branch_stack::*,
 };
 use model::{Error, Result};
-use serde_json::json;
 use std::ffi::OsString;
+use transport::{http_client::Bytes, public_client::PublicClient};
 
-pub const BRANCH_USAGE: &str = "Usage:
-  gamja branch create <branch-id> --scope <bucket|table|volume|namespace>:<target> [--parent <branch>] [--as-of <latest|gen:<n>|ts:<ms>|<ms>>] [--json]
-  gamja branch list [--scope <bucket|table|volume|namespace>:<target>] [--json]
-  gamja branch diff --source <branch> [--target <branch>] [--cursor <token>] [--limit <n>] [--json]
-  gamja branch merge --source <branch> [--strategy fail-on-conflict|prefer-branch|prefer-main] [--merge-id <id>] [--json]
-  gamja branch delete <branch-id> [--json]
+pub(crate) const USAGE: &[&str] = &[
+    "branch create <name> [--at now|<rfc3339>|<point>] --include <svc:resource>... --addr <url>",
+    "branch list [--prefix <prefix>] --addr <url>",
+    "branch get <name> --addr <url>",
+    "branch diff <name> [--member <svc:resource>] [--format table|json] --addr <url>",
+    "branch merge <name> [--strategy fail|prefer-branch|prefer-main] --addr <url>",
+    "branch promote <name> --addr <url>",
+    "branch rollback <svc:resource>... --to <point|rfc3339> --addr <url>",
+    "branch restore-point create <point> --include <svc:resource>... --addr <url>",
+    "branch restore-point list --include <svc:resource>... --addr <url>",
+    "branch restore-point delete <point> --include <svc:resource>... --addr <url>",
+    "branch delete <name> --addr <url>",
+];
+fn usage() -> Error {
+    Error::InvalidArgument(USAGE.join("\n").into())
+}
 
-Target Flags (Cluster mTLS):
-  --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
-  --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
+fn member(s: &str) -> Result<MemberSpec> {
+    let (svc, resource) = s.split_once(':').ok_or_else(usage)?;
+    let spec = MemberSpec::new(MemberService::parse(svc).map_err(Error::from)?, resource);
+    spec.validate().map_err(Error::from)?;
+    Ok(spec)
+}
 
-pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut sub_os: Option<&OsString> = None;
-    let mut rest: Vec<OsString> = Vec::with_capacity(args.len());
-    let mut top_json = false;
-    for arg in args {
-        let s = text(arg)?;
-        if sub_os.is_none() && (s == "--help" || s == "-h" || s == "help") {
-            println!("{BRANCH_USAGE}");
-            return Ok(());
-        }
-        if sub_os.is_none() && s == "--json" {
-            top_json = true;
-            continue;
-        }
-        if sub_os.is_none() && !s.starts_with('-') {
-            sub_os = Some(arg);
-        } else {
-            rest.push(arg.clone());
-        }
+fn timestamp(s: &str) -> Result<Option<u64>> {
+    if !s.contains(':') {
+        return Ok(None);
     }
-    let Some(sub) = sub_os else {
-        println!("{BRANCH_USAGE}");
+    let seconds = model::time::parse_rfc3339_utc(s)?;
+    let fraction = s
+        .split_once('.')
+        .map(|(_, digits)| digits.trim_end_matches('Z'))
+        .unwrap_or("");
+    let millis = (0..3).fold(0u64, |n, i| {
+        n * 10
+            + fraction
+                .as_bytes()
+                .get(i)
+                .map_or(0, |d| u64::from(d - b'0'))
+    });
+    Ok(Some(
+        seconds
+            .checked_mul(1000)
+            .and_then(|n| n.checked_add(millis))
+            .ok_or_else(usage)?,
+    ))
+}
+
+pub(crate) fn run(args: &[OsString], mut format: OutputFormat) -> Result<()> {
+    let mut args = args.iter().map(text).collect::<Result<Vec<_>>>()?;
+    if matches!(args.as_slice(), ["help" | "--help" | "-h"]) {
+        for line in USAGE {
+            println!("gamja {line}")
+        }
         return Ok(());
-    };
-    let sub_str = text(sub)?;
-    if rest.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{BRANCH_USAGE}");
-        return Ok(());
     }
-    let effective_fmt = if top_json { OutputFormat::Json } else { format };
-    match sub_str {
-        "create" => cmd_create(conn, &rest, effective_fmt),
-        "list" => cmd_list(conn, &rest, effective_fmt),
-        "diff" => cmd_diff(conn, &rest, effective_fmt),
-        "merge" => cmd_merge(conn, &rest, effective_fmt),
-        "delete" => cmd_delete(conn, &rest, effective_fmt),
-        _ => Err(Error::InvalidArgument(BRANCH_USAGE.into())),
+    let addr = args.iter().position(|a| *a == "--addr").ok_or_else(usage)?;
+    args.remove(addr);
+    let endpoint = *args.get(addr).ok_or_else(usage)?;
+    args.remove(addr);
+    if let ["diff", _, ..] = args.as_slice()
+        && let Some(pos) = args.iter().position(|a| *a == "--format")
+    {
+        args.remove(pos);
+        format = OutputFormat::parse(args.get(pos).ok_or_else(usage)?)?;
+        args.remove(pos);
     }
+    let client = crate::edge_client(endpoint)?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(execute(&client, &args, format))
 }
 
-fn unexpected_reply(expected: &'static str) -> Error {
-    Error::Corruption(format!("unexpected branch RPC reply (expected {expected})").into())
+async fn call<T: serde::de::DeserializeOwned>(
+    client: &PublicClient,
+    req: BranchRequest,
+) -> Result<T> {
+    let response = client
+        .branch_call(Bytes::from(
+            serde_json::to_vec(&req).map_err(Error::backend)?,
+        ))
+        .await
+        .map_err(Error::backend)?;
+    if response.status == http::StatusCode::CONFLICT {
+        if let Ok(StackBranchError::MergeConflict { keys, .. }) =
+            serde_json::from_slice(&response.body)
+        {
+            eprintln!("{}", serde_json::to_string(&keys).map_err(Error::backend)?);
+        }
+        return Err(Error::conflict("branch operation conflict"));
+    }
+    serde_json::from_slice(&response.body).map_err(Error::backend)
 }
 
-fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut json_flag = false;
-    let mut branch_id: Option<String> = None;
-    let mut parent_branch: Option<String> = None;
-    let mut scope_raw: Option<String> = None;
-    let mut as_of_raw: Option<String> = None;
-
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--json" => json_flag = true,
-            "--scope" => scope_raw = Some(cursor.next_string("--scope requires <kind>:<target>")?),
-            "--parent" => {
-                parent_branch = Some(cursor.next_string("--parent requires a branch id")?);
-            }
-            "--as-of" => {
-                as_of_raw =
-                    Some(cursor.next_string("--as-of requires latest|gen:<n>|ts:<ms>|<ms>")?);
-            }
-            other if !other.starts_with('-') && branch_id.is_none() => {
-                branch_id = Some(other.to_owned());
-            }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
+async fn points(client: &PublicClient, members: &[MemberSpec]) -> Result<Vec<RestorePoint>> {
+    let mut all = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page: Page<RestorePoint> = call(
+            client,
+            BranchRequest::ListRestorePoints {
+                members: members.to_vec(),
+                request: ListRestorePoints {
+                    page: PageReq {
+                        cursor,
+                        limit: None,
+                    },
+                },
+            },
+        )
+        .await?;
+        all.extend(page.items);
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(all);
         }
     }
-    let branch_id = BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
-        "branch create requires <branch-id>".into(),
-    ))?)?;
-    let scope = parse_scope(scope_raw.as_deref().ok_or(Error::InvalidArgument(
-        "branch create requires --scope <kind>:<target>".into(),
-    ))?)?;
-    let parent_branch = parent_branch.map(BranchId::parse).transpose()?;
-    let as_of = as_of_raw.as_deref().map(parse_as_of).transpose()?;
-    let req = CreateBranchReq {
-        branch_id,
-        parent_branch,
-        scope,
-        as_of,
-        owner: None,
-    };
-    req.validate()?;
-
-    let out_fmt = if json_flag {
-        OutputFormat::Json
-    } else {
-        format
-    };
-    let client = conn.connect_agent_pool()?.branch_client()?;
-    match client.call(&BranchRpcReq::CreateBranch(req))? {
-        BranchRpcResp::CreatedBranch(branch) => out_fmt.present(&branch),
-        _ => Err(unexpected_reply("CreatedBranch")),
-    }
+}
+async fn point_id(client: &PublicClient, members: &[MemberSpec], name: &str) -> Result<String> {
+    points(client, members)
+        .await?
+        .into_iter()
+        .find(|p| p.name == name)
+        .map(|p| p.stack_id)
+        .ok_or(Error::NotFound)
 }
 
-fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut json_flag = false;
-    let mut scope_raw: Option<String> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--json" => json_flag = true,
-            "--scope" => scope_raw = Some(cursor.next_string("--scope requires <kind>:<target>")?),
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
+fn members(args: &[&str]) -> Result<Vec<MemberSpec>> {
+    let specs = args
+        .iter()
+        .filter(|s| **s != "--include")
+        .map(|s| member(s))
+        .collect::<Result<Vec<_>>>()?;
+    MainScope::new(specs.clone()).map_err(Error::from)?;
+    Ok(specs)
+}
+fn progress(stack: &StackRef) {
+    eprintln!(
+        "{} {} {}/{}",
+        stack.name,
+        stack.state,
+        stack.step,
+        stack.members.len()
+    );
+}
+
+async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> Result<()> {
+    use BranchRequest as B;
+    match args {
+        ["create", name, opts @ ..] => {
+            let (at, include) = match opts {
+                ["--at", at, "--include", rest @ ..] => (*at, rest),
+                ["--include", rest @ .., "--at", at] => (*at, rest),
+                ["--include", rest @ ..] => ("now", rest),
+                _ => return Err(usage()),
+            };
+            let members = members(include)?;
+            let name = (*name).to_owned();
+            let request = match at {
+                "now" => B::CreateBranch(CreateStackReq {
+                    name,
+                    members,
+                    as_of: AsOfPoint::Latest,
+                }),
+                _ => match timestamp(at)? {
+                    Some(ms) => B::CreateBranch(CreateStackReq {
+                        name,
+                        members,
+                        as_of: AsOfPoint::TimestampMs(ms),
+                    }),
+                    None => {
+                        let stack_id = point_id(client, &members, at).await?;
+                        B::CreateBranchFromPoint {
+                            members,
+                            request: ForkRestorePoint {
+                                destination: name,
+                                point: at.into(),
+                                stack_id,
+                            },
+                        }
+                    }
+                },
+            };
+            let stack: StackRef = call(client, request).await?;
+            progress(&stack);
+            for m in &stack.members {
+                let key = match m.service {
+                    MemberService::S3 => "x-gamja-branch: ",
+                    MemberService::Table | MemberService::Vector => "BranchName=",
+                    MemberService::Rdb => "branch=",
+                    MemberService::Kv => continue,
+                };
+                eprintln!("{}:{} {key}{}", m.service, m.resource, m.branch_id.as_str());
+            }
+            format.present(&stack)
         }
-    }
-    let scope = scope_raw.as_deref().map(parse_scope).transpose()?;
-    let out_fmt = if json_flag {
-        OutputFormat::Json
-    } else {
-        format
-    };
-    let client = conn.connect_agent_pool()?.branch_client()?;
-    match client.call(&BranchRpcReq::ListBranches { scope })? {
-        BranchRpcResp::Branches(branches) => out_fmt.present(&json!({ "branches": branches })),
-        _ => Err(unexpected_reply("Branches")),
-    }
-}
-
-fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut json_flag = false;
-    let mut source: Option<String> = None;
-    let mut target: Option<String> = None;
-    let mut page_cursor: Option<String> = None;
-    let mut limit: Option<usize> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--json" => json_flag = true,
-            "--source" => source = Some(cursor.next_string("--source requires branch id")?),
-            "--target" => target = Some(cursor.next_string("--target requires branch id")?),
-            "--cursor" => page_cursor = Some(cursor.next_string("--cursor requires token")?),
-            "--limit" => limit = Some(cursor.next_num("--limit requires count")?),
-            other if !other.starts_with('-') => {
-                if source.is_none() {
-                    source = Some(other.to_owned());
-                } else if target.is_none() {
-                    target = Some(other.to_owned());
-                } else {
-                    return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
+        ["get", name] => {
+            let stack: StackRef = call(client, B::GetBranch((*name).into())).await?;
+            progress(&stack);
+            format.present(&stack)
+        }
+        ["list"] | ["list", "--prefix", _] => {
+            let mut cursor = None;
+            let mut all = Vec::new();
+            loop {
+                let page: Page<StackRef> = call(
+                    client,
+                    B::ListBranches(ListStackReq {
+                        prefix: args.get(2).map(|s| s.to_string()),
+                        page: PageReq {
+                            limit: None,
+                            cursor,
+                        },
+                    }),
+                )
+                .await?;
+                all.extend(page.items);
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    return format.present(&all);
                 }
             }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
-    }
-    let req = DiffBranchReq {
-        source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
-            "branch diff requires --source <branch>".into(),
-        ))?)?,
-        target_branch: match target {
-            Some(t) => BranchId::parse(t)?,
-            None => BranchId::main(),
-        },
-        cursor: page_cursor,
-        limit,
-    };
-    req.validate()?;
-    let out_fmt = if json_flag {
-        OutputFormat::Json
-    } else {
-        format
-    };
-    let client = conn.connect_agent_pool()?.branch_client()?;
-    match client.call(&BranchRpcReq::DiffBranches(req))? {
-        BranchRpcResp::Diff(page) => out_fmt.present(&page),
-        _ => Err(unexpected_reply("Diff")),
-    }
-}
-
-fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut json_flag = false;
-    let mut source: Option<String> = None;
-    let mut strategy = MergeStrategy::FailOnConflict;
-    let mut merge_id: Option<String> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--json" => json_flag = true,
-            "--source" => source = Some(cursor.next_string("--source requires branch id")?),
-            "--strategy" => {
-                strategy = cursor.next_parsed(
-                    "--strategy requires fail-on-conflict|prefer-branch|prefer-main",
-                    parse_strategy,
-                )?;
+        ["delete", name] => call(client, B::DeleteBranch((*name).into())).await,
+        ["rollback", specs @ .., "--to", to] => {
+            let request = match timestamp(to)? {
+                Some(ms) => RollbackReq::AsOfMs(ms),
+                None => RollbackReq::RestorePoint((*to).into()),
+            };
+            format.present(
+                &call::<RollbackReport>(
+                    client,
+                    B::RollbackBranch {
+                        members: members(specs)?,
+                        request,
+                    },
+                )
+                .await?,
+            )
+        }
+        ["restore-point", "create", name, "--include", rest @ ..] => format.present(
+            &call::<RestorePoint>(
+                client,
+                B::CreateRestorePoint {
+                    members: members(rest)?,
+                    request: CreateRestorePoint {
+                        name: (*name).into(),
+                        ttl_secs: None,
+                    },
+                },
+            )
+            .await?,
+        ),
+        ["restore-point", "list", "--include", rest @ ..] => {
+            format.present(&points(client, &members(rest)?).await?)
+        }
+        ["restore-point", "delete", name, "--include", rest @ ..] => {
+            let members = members(rest)?;
+            let stack_id = point_id(client, &members, name).await?;
+            call(
+                client,
+                B::DeleteRestorePoint {
+                    members,
+                    request: DeleteRestorePoint {
+                        name: (*name).into(),
+                        stack_id,
+                    },
+                },
+            )
+            .await
+        }
+        [cmd @ ("merge" | "diff" | "promote"), name, opts @ ..] => {
+            let stack: StackRef = call(client, B::GetBranch((*name).into())).await?;
+            progress(&stack);
+            let scope = StackScope::from_stack(&stack);
+            match (*cmd, opts) {
+                ("promote", []) => call(client, B::PromoteBranch(scope)).await,
+                ("merge", [] | ["--strategy", _]) => {
+                    let strategy = match opts.get(1).copied().unwrap_or("fail") {
+                        "fail" => MergeStrategy::FailOnConflict,
+                        "prefer-branch" => MergeStrategy::PreferBranch,
+                        "prefer-main" => MergeStrategy::PreferMain,
+                        _ => return Err(usage()),
+                    };
+                    let merged: StackRef = call(
+                        client,
+                        B::MergeBranch(
+                            scope,
+                            MergeReq {
+                                merge_id: stack.stack_id,
+                                strategy,
+                            },
+                        ),
+                    )
+                    .await?;
+                    progress(&merged);
+                    format.present(&merged)
+                }
+                ("diff", [] | ["--member", _]) => {
+                    let selected = opts.get(1).map(|s| member(s)).transpose()?;
+                    let index = match &selected {
+                        Some(m) => scope
+                            .members
+                            .iter()
+                            .position(|v| v == m)
+                            .ok_or(Error::NotFound)?,
+                        None => 0,
+                    };
+                    let mut req = StackDiffReq {
+                        member: index as u32,
+                        cursor: None,
+                        limit: None,
+                    };
+                    let mut entries = Vec::new();
+                    loop {
+                        let page: StackDiffPage =
+                            call(client, B::DiffBranch(scope.clone(), req)).await?;
+                        entries.extend(page.page.entries);
+                        match page.next {
+                            Some(next) if selected.is_none() || next.member as usize == index => {
+                                req = next
+                            }
+                            _ => return format.present(&entries),
+                        }
+                    }
+                }
+                _ => Err(usage()),
             }
-            "--merge-id" => merge_id = Some(cursor.next_string("--merge-id requires id")?),
-            other if !other.starts_with('-') && source.is_none() => {
-                source = Some(other.to_owned());
-            }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
+        _ => Err(usage()),
     }
-    let req = MergeBranchReq {
-        source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
-            "branch merge requires --source <branch>".into(),
-        ))?)?,
-        target_branch: BranchId::main(),
-        strategy,
-        merge_id,
-    };
-    req.validate()?;
-    let out_fmt = if json_flag {
-        OutputFormat::Json
-    } else {
-        format
-    };
-    let client = conn.connect_agent_pool()?.branch_client()?;
-    match client.call(&BranchRpcReq::MergeBranch(req))? {
-        BranchRpcResp::Merge(report) => out_fmt.present(&report),
-        _ => Err(unexpected_reply("Merge")),
-    }
-}
-
-fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
-    let mut json_flag = false;
-    let mut branch_id: Option<String> = None;
-    let mut cursor = ArgCursor::new(args);
-    while let Some(flag) = cursor.next_flag()? {
-        match flag {
-            "--json" => json_flag = true,
-            other if !other.starts_with('-') && branch_id.is_none() => {
-                branch_id = Some(other.to_owned());
-            }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
-        }
-    }
-    let parsed_id = BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
-        "branch delete requires <branch-id>".into(),
-    ))?)?;
-    let req = DeleteBranchReq {
-        branch_id: parsed_id.clone(),
-    };
-    req.validate()?;
-    let out_fmt = if json_flag {
-        OutputFormat::Json
-    } else {
-        format
-    };
-    let client = conn.connect_agent_pool()?.branch_client()?;
-    match client.call(&BranchRpcReq::DeleteBranch(req))? {
-        BranchRpcResp::Unit => out_fmt.present(&json!({
-            "deleted": true,
-            "branch_id": parsed_id,
-        })),
-        _ => Err(unexpected_reply("Unit")),
-    }
-}
-
-pub fn parse_scope(raw: &str) -> Result<BranchScope> {
-    let trimmed = raw.trim();
-    let (kind, target) = trimmed.split_once(':').ok_or(Error::InvalidArgument(
-        "scope must use <bucket|table|volume|namespace>:<target> format".into(),
-    ))?;
-    let scope = match kind.trim().to_ascii_lowercase().as_str() {
-        "bucket" => BranchScope::Bucket(target.trim().to_owned()),
-        "table" => BranchScope::Table(target.trim().to_owned()),
-        "volume" => BranchScope::Volume(target.trim().to_owned()),
-        "namespace" => BranchScope::Namespace(target.trim().to_owned()),
-        _ => {
-            return Err(Error::InvalidArgument(
-                "scope kind must be bucket, table, volume, or namespace".into(),
-            ));
-        }
-    };
-    scope.validate()?;
-    Ok(scope)
-}
-
-pub fn parse_strategy(raw: &str) -> Result<MergeStrategy> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "fail-on-conflict" | "fail_on_conflict" => Ok(MergeStrategy::FailOnConflict),
-        "prefer-branch" | "prefer_branch" => Ok(MergeStrategy::PreferBranch),
-        "prefer-main" | "prefer_main" => Ok(MergeStrategy::PreferMain),
-        _ => Err(Error::InvalidArgument(
-            "invalid merge strategy (expected fail-on-conflict, prefer-branch, or prefer-main)"
-                .into(),
-        )),
-    }
-}
-
-pub fn parse_as_of(raw: &str) -> Result<AsOfPoint> {
-    let trimmed = raw.trim();
-    if trimmed.eq_ignore_ascii_case("latest") {
-        return Ok(AsOfPoint::Latest);
-    }
-    if let Some(gen_str) = trimmed.strip_prefix("gen:") {
-        let g = gen_str
-            .parse::<u64>()
-            .map_err(|e| Error::invalid_input("invalid gen:<n> as-of value", e))?;
-        return Ok(AsOfPoint::Generation(g));
-    }
-    let ts_str = trimmed.strip_prefix("ts:").unwrap_or(trimmed);
-    let ts = ts_str.parse::<u64>().map_err(|e| {
-        Error::invalid_input(
-            "invalid as-of value (expected latest, gen:<n>, ts:<ms>, or <ms>)",
-            e,
-        )
-    })?;
-    Ok(AsOfPoint::TimestampMs(ts))
 }

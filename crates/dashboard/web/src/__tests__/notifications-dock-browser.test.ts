@@ -461,7 +461,17 @@ function spawnChrome(userDataDir: string): ChildProcess {
       'about:blank',
     ],
     // Give this disposable browser and its helpers a test-owned process group.
-    { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
+    {
+      detached: true,
+      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+      // A hosted Linux runner has no desktop session. Avoid D-Bus
+      // autolaunch and desktop portal discovery during headless startup.
+      env: process.platform === 'linux' ? {
+        ...process.env,
+        DBUS_SESSION_BUS_ADDRESS: 'unix:path=/dev/null',
+        NO_AT_BRIDGE: '1',
+      } : process.env,
+    },
   );
 }
 
@@ -720,11 +730,15 @@ class HeadlessChromeSession {
       diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4096);
     });
     const ready = setTimeout(() => {
-      this.stopped.abort(new Error(`Chrome DevTools did not answer Target.createTarget.\n${diagnostics}`));
+      this.stopped.abort(new Error(`Chrome did not publish its startup page.\n${diagnostics}`));
     }, 15_000);
-    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' }).finally(() => clearTimeout(ready))) as {
-      targetId: string;
-    };
+    // Chrome already starts with about:blank. Subscribe before discovery
+    // so both an existing page and one created during startup are reported.
+    const [page] = await Promise.all([
+      this.waitForEvent('Target.targetCreated', 15_000),
+      this.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] }),
+    ]).finally(() => clearTimeout(ready));
+    const { targetInfo: { targetId } } = page as { targetInfo: { targetId: string } };
     const { sessionId } = (await this.send('Target.attachToTarget', {
       targetId,
       flatten: true,
@@ -912,8 +926,10 @@ class NavigationRejectingSocket extends EventTarget implements DevToolsSocket {
   send(data: string) {
     const { id, method, sessionId, params } = JSON.parse(data);
     switch (method) {
-      case 'Target.createTarget':
-        return this.respond({ id, result: { targetId: 'target' } });
+      case 'Target.setDiscoverTargets':
+        expect(params.filter).toEqual([{ type: 'page' }]);
+        this.respond({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'target' } } });
+        return this.respond({ id, result: {} });
       case 'Target.attachToTarget':
         expect(params.targetId).toBe('target');
         return this.respond({ id, result: { sessionId: 'attached' } });

@@ -134,6 +134,21 @@ impl PublicClient {
         self.send(ServiceId::Stack, request, true).await
     }
 
+    /// Keep the typed merge conflict response for the branch client.
+    pub async fn branch_call(&self, body: Bytes) -> Result<HttpResponse, PublicApiError> {
+        let nonce = contracts::request_id::Ulid::try_new().map_err(|_| PublicApiError::Signing)?;
+        let request = Request::post(format!("{}/{nonce}", contracts::public_api::BRANCH_PATH))
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)
+            .map_err(|_| PublicApiError::InvalidRequest("invalid branch request"))?;
+        let response = self.send(ServiceId::Branch, request, true).await?;
+        if response.status.is_success() || response.status == http::StatusCode::CONFLICT {
+            Ok(response)
+        } else {
+            Err(PublicApiError::from_response(ServiceId::Branch, &response))
+        }
+    }
+
     async fn send(
         &self,
         service: ServiceId,

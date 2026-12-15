@@ -13,6 +13,19 @@ use contracts::branch_stack::{
 use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
 use model::Error;
 
+fn backing_stack(name: &str) -> bool {
+    name.strip_prefix("restore-")
+        .is_some_and(|id| contracts::request_id::Ulid::parse_strict(id).is_ok())
+}
+
+fn public_name(name: &str) -> ApiResult<()> {
+    validate_stack_name(name).map_err(Error::from)?;
+    if backing_stack(name) {
+        return Err(Error::NotFound.into());
+    }
+    Ok(())
+}
+
 struct ConsoleStackAuthorizer<'a> {
     ops: &'a UserOpsService,
     caller: &'a UserHttpAuth,
@@ -36,7 +49,157 @@ impl StackBranchAuthorizer for ConsoleStackAuthorizer<'_> {
     }
 }
 
+// The signed route must enforce the STS session policy and inline policy
+// in addition to the role policy. Portal callers keep the cookie gate.
+struct SignedAuthorizer<'a> {
+    ops: &'a UserOpsService,
+    session: std::sync::Arc<auth::sts::SigningSession>,
+}
+impl StackBranchAuthorizer for SignedAuthorizer<'_> {
+    type Error = UserApiError;
+    async fn authorize(&self, permissions: &[RequiredPermission]) -> ApiResult<()> {
+        let session = self.session.clone();
+        let checks = permissions.to_vec();
+        self.ops
+            .authority
+            .run_authz_blocking(move || {
+                for p in checks {
+                    if !session.allows(p.action, &p.resource_arn)? {
+                        return Err(Error::Unauthorized);
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+}
+
 impl UserOpsService {
+    pub(crate) async fn public_branch(
+        &self,
+        caller: &UserHttpAuth,
+        session: auth::sts::SigningSession,
+        region: &str,
+        request: contracts::branch_stack::BranchRequest,
+    ) -> ApiResult<http::Response<crate::shared::http::BoxBody>> {
+        use crate::shared::http::json_response;
+        use contracts::branch_stack::{BranchRequest::*, MainScope, Promote};
+        let mut ctx = self.stack_context(caller).await?;
+        if !ctx.region.is_empty() && ctx.region != region {
+            return Err(Error::Unauthorized.into());
+        }
+        ctx.region = region.to_owned();
+        let auth = SignedAuthorizer {
+            ops: self,
+            session: std::sync::Arc::new(session),
+        };
+        macro_rules! admitted {
+            ($method:ident, $admission:expr) => {{
+                let admitted = $admission.await.map_err(Error::from)?;
+                let client = self.pool.branch_client()?;
+                let value = spawn_blocking_mutation(stringify!($method), move || {
+                    Ok(client.$method(admitted))
+                })
+                .await?;
+                match value {
+                    Ok(value) => Ok(json_response(&value)?),
+                    Err(
+                        conflict @ contracts::branch_stack::StackBranchError::MergeConflict {
+                            ..
+                        },
+                    ) => Err(UserApiError::Json {
+                        status: 409,
+                        body: serde_json::to_value(conflict).map_err(Error::backend)?,
+                        request_id: None,
+                    }),
+                    Err(error) => Err(Error::from(error).into()),
+                }
+            }};
+        }
+        let main = |members| MainScope::new(members).map_err(Error::from);
+        match request {
+            CreateBranch(req) => {
+                public_name(&req.name)?;
+                req.validate().map_err(Error::from)?;
+                auth.authorize(&required_create_permissions(&ctx, &req))
+                    .await?;
+                let client = self.pool.branch_client()?;
+                let value = spawn_blocking_mutation("create stack branch", move || {
+                    client.create(&ctx, req).map_err(Error::from)
+                })
+                .await?;
+                Ok(json_response(&value)?)
+            }
+            GetBranch(name) => {
+                public_name(&name)?;
+                auth.authorize(&[required_get_permission(&ctx, &name)])
+                    .await?;
+                let client = self.pool.branch_client()?;
+                let value = spawn_blocking_read("get stack branch", move || {
+                    client.get(&ctx, &name).map_err(Error::from)
+                })
+                .await?;
+                Ok(json_response(&value)?)
+            }
+            ListBranches(req) => {
+                auth.authorize(&[required_list_permission(&ctx)]).await?;
+                let client = self.pool.branch_client()?;
+                let mut page = spawn_blocking_read("list stack branches", move || {
+                    client.list(&ctx, req).map_err(Error::from)
+                })
+                .await?;
+                page.items.retain(|s| !backing_stack(&s.name));
+                Ok(json_response(&page)?)
+            }
+            DeleteBranch(name) => {
+                public_name(&name)?;
+                auth.authorize(&[required_delete_permission(&ctx, &name)])
+                    .await?;
+                let client = self.pool.branch_client()?;
+                spawn_blocking_mutation("delete stack branch", move || {
+                    client.delete(&ctx, &name).map_err(Error::from)
+                })
+                .await?;
+                Ok(json_response(&())?)
+            }
+            DiffBranch(scope, req) => {
+                public_name(&scope.name)?;
+                admitted!(diff, req.authorize(ctx, scope, &auth))
+            }
+            MergeBranch(scope, req) => {
+                public_name(&scope.name)?;
+                admitted!(merge, req.authorize(ctx, scope, &auth))
+            }
+            PromoteBranch(scope) => {
+                public_name(&scope.name)?;
+                admitted!(promote, Promote.authorize(ctx, scope, &auth))
+            }
+            CreateBranchFromPoint { members, request } => {
+                public_name(&request.destination)?;
+                admitted!(
+                    fork_restore_point,
+                    request.authorize_main(ctx, main(members)?, &auth)
+                )
+            }
+            RollbackBranch { members, request } => {
+                admitted!(rollback, request.authorize_main(ctx, main(members)?, &auth))
+            }
+            CreateRestorePoint { members, request } => admitted!(
+                create_restore_point,
+                request.authorize_main(ctx, main(members)?, &auth)
+            ),
+            ListRestorePoints { members, request } => admitted!(
+                list_restore_points,
+                request.authorize_main(ctx, main(members)?, &auth)
+            ),
+            DeleteRestorePoint { members, request } => admitted!(
+                delete_restore_point,
+                request.authorize_main(ctx, main(members)?, &auth)
+            ),
+        }
+    }
+
     async fn stack_context(&self, caller: &UserHttpAuth) -> ApiResult<StackAuthContext> {
         let (region, account, owner) = self.resolve_branch_identity(caller).await?;
         let ctx = StackAuthContext::new(owner.as_str(), account, region);
@@ -61,6 +224,7 @@ impl UserOpsService {
         caller: &UserHttpAuth,
         req: CreateStackReq,
     ) -> ApiResult<StackRef> {
+        public_name(&req.name)?;
         req.validate().map_err(Error::from)?;
         let ctx = self.authorize_stack_create(caller, &req).await?;
         let client = self.pool.branch_client()?;
@@ -75,7 +239,7 @@ impl UserOpsService {
         caller: &UserHttpAuth,
         name: String,
     ) -> ApiResult<StackRef> {
-        validate_stack_name(&name).map_err(Error::from)?;
+        public_name(&name)?;
         let ctx = self.stack_context(caller).await?;
         ConsoleStackAuthorizer { ops: self, caller }
             .authorize(&[required_get_permission(&ctx, &name)])
@@ -100,7 +264,9 @@ impl UserOpsService {
 
         let client = self.pool.branch_client()?;
         Ok(spawn_blocking_read("list stack branches", move || {
-            client.list(&ctx, req).map_err(Error::from)
+            let mut page = client.list(&ctx, req).map_err(Error::from)?;
+            page.items.retain(|s| !backing_stack(&s.name));
+            Ok(page)
         })
         .await?)
     }
@@ -110,7 +276,7 @@ impl UserOpsService {
         caller: &UserHttpAuth,
         name: String,
     ) -> ApiResult<()> {
-        validate_stack_name(&name).map_err(Error::from)?;
+        public_name(&name)?;
         let ctx = self.stack_context(caller).await?;
         ConsoleStackAuthorizer { ops: self, caller }
             .authorize(&[required_delete_permission(&ctx, &name)])

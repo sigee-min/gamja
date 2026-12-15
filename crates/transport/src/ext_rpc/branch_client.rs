@@ -13,9 +13,10 @@ use contracts::{
         encode_branch_rpc_req, encode_stack_branch_rpc_req,
     },
     branch_stack::{
-        Admitted, CreateRestorePoint, CreateStackReq, ListStackReq, MergeReq, Page, Promote,
-        RestorePoint, RollbackReport, RollbackReq, StackAuthContext, StackBranchError,
-        StackBranchPort, StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
+        Admitted, CreateRestorePoint, CreateStackReq, DeleteRestorePoint, ListRestorePoints,
+        ListStackReq, MergeReq, Page, Promote, RestorePoint, RollbackReport, RollbackReq,
+        StackAuthContext, StackBranchError, StackBranchPort, StackBranchResult, StackDiffPage,
+        StackDiffReq, StackRef,
     },
     rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
@@ -230,6 +231,25 @@ impl StackBranchPort for BranchClient {
             StackBranchRpcReq::CreateRestorePoint(req),
             RestorePoint
         )
+    }
+    fn list_restore_points(
+        &self,
+        req: Admitted<ListRestorePoints>,
+    ) -> StackBranchResult<Page<RestorePoint>> {
+        stack_reply!(
+            self,
+            StackBranchRpcReq::ListRestorePoints(req),
+            RestorePoints
+        )
+    }
+    fn delete_restore_point(&self, req: Admitted<DeleteRestorePoint>) -> StackBranchResult<()> {
+        stack_reply!(self, StackBranchRpcReq::DeleteRestorePoint(req), Unit)
+    }
+    fn fork_restore_point(
+        &self,
+        req: Admitted<contracts::branch_stack::ForkRestorePoint>,
+    ) -> StackBranchResult<StackRef> {
+        stack_reply!(self, StackBranchRpcReq::ForkRestorePoint(req), Stack)
     }
     fn rollback(&self, req: Admitted<RollbackReq>) -> StackBranchResult<RollbackReport> {
         stack_reply!(self, StackBranchRpcReq::Rollback(req), Rollback)
