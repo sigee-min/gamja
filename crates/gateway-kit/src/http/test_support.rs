@@ -443,3 +443,38 @@ pub async fn assert_stream_metrics(addr: SocketAddr, plane: &crate::PlaneIsolati
         );
     }
 }
+
+pub fn data_request(
+    path: &str,
+    body: &[u8],
+    host: &str,
+    ak: &str,
+    sk: &str,
+    headers: &[(&str, &str)],
+    signed_at: u64,
+) -> http::request::Builder {
+    SignedCall {
+        method: http::Method::POST,
+        path,
+        service: "rds-data",
+        region: "us-east-1",
+        headers,
+        body,
+    }
+    .signed_builder(host, ak, sk, signed_at)
+    .uri(path)
+    .header(http::header::HOST, host)
+    .header(http::header::CONTENT_TYPE, "application/json")
+}
+
+pub fn execute_body(sql: &str) -> serde_json::Value {
+    serde_json::json!({
+        "resourceArn": "arn:aws:rds:us-east-1:123456789012:cluster:default",
+        "secretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-cred",
+        "database": "postgres",
+        "sql": sql,
+        "includeResultMetadata": true
+    })
+}
+
+pub const DATA_API_ALLOW_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;

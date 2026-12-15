@@ -4,6 +4,10 @@
 //! and during `contracts`'s own `#[cfg(test)]` runs. Uses only dependencies already present in
 //! `contracts` (`std`, `model`, `blake3`) so default builds and MSA DAG isolation stay untouched.
 
+#[cfg(feature = "rdb")]
+mod rdb;
+#[cfg(feature = "rdb")]
+pub use rdb::NoopRdbPort;
 mod content_slab;
 mod durability;
 pub mod k4;

@@ -2,10 +2,10 @@
 from pathlib import Path
 import re
 
-# These tests link dashboard UI features even for --lib (including gw-rdb dev-deps).
+# These tests link dashboard UI features even for --lib.
 CONSOLE_PACKAGE = "gamja-console"
 METRICS_PACKAGE = "bench"
-UI_PACKAGES = {"dashboard", CONSOLE_PACKAGE, "gamja-gw-rdb"}
+UI_PACKAGES = {"dashboard", CONSOLE_PACKAGE, "gateway-e2e"}
 SANDBOX = {"function": "test:runtime_v8", "gamja-gw-function": "test:e2e_function"}
 # Console runs a sandbox worker inside its ordinary library tests. It needs
 # Bubblewrap whenever selected, without the opt-in filtering above for dedicated suites.
@@ -15,7 +15,6 @@ SANDBOX_TARGETS = {**SANDBOX, CONSOLE_PACKAGE: "lib"}
 MAIN_ONLY = {
     "gamja": {"test:integration"},
     "sqs": {"test:durable_failure_consistency"},
-    "gamja-id": {"test:cold_boot_blackout"},
 }
 # Nonstandard module trees whose names differ from the Cargo target.
 FIXTURES = {

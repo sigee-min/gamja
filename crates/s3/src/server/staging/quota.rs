@@ -73,18 +73,18 @@ impl Quota {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn used(&self) -> u64 {
         let c = self.counters.lock();
         c.durable.saturating_add(c.inflight)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn inflight(&self) -> u64 {
         self.counters.lock().inflight
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn durable(&self) -> u64 {
         self.counters.lock().durable
     }

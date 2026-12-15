@@ -33,20 +33,11 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-stack = { path = "../../crates/stack" }
-branch = { path = "../../crates/branch" }
-gamja-console = { path = "../console", features = ["test-support"] }
-ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
-jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 async-trait.workspace = true
-contracts = { path = "../../crates/contracts", features = ["object", "rdb", "sqs", "table", "control"] }
-dashboard = { path = "../../crates/dashboard" }
-gamja-agent = { path = "../agent" }
+contracts = { path = "../../crates/contracts", features = ["object", "rdb", "test-support", "table", "control"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
-pool = { path = "../../crates/pool" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
 [lints]
 workspace = true

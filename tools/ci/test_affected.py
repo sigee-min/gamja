@@ -26,10 +26,18 @@ from contextlib import redirect_stdout
 
 
 class DagTests(unittest.TestCase):
+    def test_manifest_inheritance(self):
+        import dag
+        self.assertEqual(list(dag.external_pins({
+            "dependencies": {"local": {"path": "."}, "ok": {"workspace": True}, "pin": "1"},
+            "target": {"cfg(unix)": {"dev-dependencies": {"bad": {"git": "url"}}}},
+            "build-dependencies": {"tool": {"version": "2"}},
+        })), ["pin", "tool", "bad"])
+
     def test_isolation_on_resolved_edges(self):
         import dag
 
-        packages = {name: dict(id=name, name=name, targets=[], dependencies=[], features={})
+        packages = {name: dict(id=name, name=name, manifest_path="Cargo.toml", targets=[], dependencies=[], features={})
                     for layer in dag.LAYERS for name in layer.split()}
         nodes = {name: dict(id=name, deps=[]) for name in packages}
         graph = dict(workspace_members=list(packages), packages=list(packages.values()),
@@ -48,11 +56,19 @@ class DagTests(unittest.TestCase):
         console.update(default=["user", "admin"], user=["dep:s3"], admin=["dep:placement", "identity/scim-admin"])
         packages["auth"]["features"]["scim-admin"] = []
         edge("gamja-gw-rdb", "dashboard", "dev")
-        edge("gamja-gw-rdb", "pool", "build")
+        edge("gateway-e2e", "gamja-agent", "dev")
+        for root in dag.PROTOCOL_TESTS:
+            edge(root, "contracts", "dev")
         edge("kvstore", "model")
         edge("kvstore", "auth", "dev")
         self.assertEqual(list(dag.violations(graph)), [])
 
+        edge("gamja-gw-rdb", "pool", "build")
+        edge("gamja-id", "gamja-controller", "dev", alias="fixture")
+        edge("gamja-gw-kvstore", "table", "dev")
+        edge("s3", "gamja-console", "dev")
+        edge("stack-client", "branch", "dev")
+        edge("branch", "volume")
         console["user"].extend(["dep:placement", "identity/scim-admin"])
         console["admin"].append("dep:s3")
         edge("gamja-agent", "auth", "dev")
@@ -65,7 +81,9 @@ class DagTests(unittest.TestCase):
         edge("streaming", "volume")
         edge("gamja-gw-rdb", "dashboard")
         errors = "\n".join(dag.violations(graph))
-        for message in ("gamja-console/user enables auth/scim-admin", "gamja-console/user enables placement",
+        for message in ("gamja-gw-rdb (all): forbidden pool", "gamja-id (all): forbidden gamja-controller",
+                        "gamja-gw-kvstore (all): forbidden table", "s3 (all): forbidden gamja-console",
+                        "stack-client (all): forbidden volume", "gamja-console/user enables auth/scim-admin", "gamja-console/user enables placement",
                         "gamja-console/admin enables s3", "gamja-agent (all): forbidden auth, hooks",
                         "gamja (direct normal): forbidden metadata", "kvstore (direct normal): forbidden streaming",
                         "model (layer)", "gamja-controller (layer)", "transport (domain): forbidden volume",
@@ -282,14 +300,22 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.metadata = affected.load_workspace_metadata()
 
+    def test_gateway_fixture_routing(self):
+        for path in ("apps/gw-rdb/src/lib.rs", "apps/gw-rdb/tests/integration/data_api_bounds.rs"):
+            scope = affected.ci_scope([path], self.metadata)
+            self.assertFalse(scope["build_ui"])
+            self.assertEqual(scope["test_packages"], ["gamja-gw-rdb"])
+        scope = affected.ci_scope(["apps/gateway-e2e/tests/integration/data_gateways.rs"], self.metadata)
+        self.assertTrue(scope["build_ui"])
+        self.assertEqual(scope["targets"], {"gateway-e2e": ["test:integration"]})
+
     def test_shared_contract_fixtures(self):
         fixture = "crates/contracts/src/test_support/table_port.rs"
         packages = affected.workspace_packages(self.metadata)
         direct = {p["name"] for p in packages if any(
             d["name"] == "contracts" and "test-support" in d["features"] for d in p["dependencies"]
         )}
-        # gw-rdb reaches contracts/test-support via gateway-kit. Bench runs on main.
-        expected = (direct | {"contracts", "gamja-gw-rdb"}) - {targets.METRICS_PACKAGE}
+        expected = (direct | {"contracts"}) - {targets.METRICS_PACKAGE}
         for path in (fixture, "crates/contracts/src/test_support/deleted.rs"):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(set(scope["test_packages"]), expected)
@@ -332,7 +358,7 @@ class RealWorkspaceScopeTest(unittest.TestCase):
     def test_shared_integration_flags_do_not_select_isolated_siblings(self):
         scope = affected.ci_scope([
             "apps/console/tests/integration/ts_wire_contract.rs",
-            "apps/gw-rdb/tests/common/mod.rs",
+            "apps/gw-rdb/tests/integration/data_api_plane_isolation.rs",
             "crates/auth/tests/integration/identity_flow.rs",
             "crates/function/tests/integration/aws_contract.rs",
             "crates/sqs/tests/integration/engine.rs",

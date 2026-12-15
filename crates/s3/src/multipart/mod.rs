@@ -18,6 +18,8 @@ mod quota_tests;
 mod reader;
 mod records;
 mod session;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 pub mod web;
 
 pub(crate) use combiner::MultipartCreateCombiner;

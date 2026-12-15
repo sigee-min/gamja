@@ -43,7 +43,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"]
 [dev-dependencies]
 kv = { path = "../../crates/kv" }
 metadata = { path = "../../crates/metadata" }
-gamja-agent = { path = "../agent" }
+gamja-agent = { path = "../agent", features = ["test-support"] }
 gamja-controller = { path = "../controller", features = ["test-support"] }
 pki = { path = "../../crates/pki" }
 transport = { path = "../../crates/transport" }

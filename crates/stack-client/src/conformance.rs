@@ -1,12 +1,8 @@
 //! Shared test fixtures for stack transports.
-use super::StackRegistryClient as TestAuthority;
 use super::*;
-#[path = "../../stack/tests/support/fake.rs"]
-pub mod fake;
-#[path = "../../stack/tests/support/property.rs"]
-pub mod property;
+pub use stack::test_support::{fake, property};
 
-impl StackRegistryClient {
+impl stack::test_support::TestAuthority for StackRegistryClient {
     fn with_lease<T>(&self, t: &StackTarget, l: &Lease, effect: impl FnOnce() -> T) -> Result<T> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(self.check_lease(t, l))

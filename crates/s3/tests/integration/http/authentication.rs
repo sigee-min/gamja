@@ -1,84 +1,7 @@
 #![allow(clippy::disallowed_types)]
 use super::*;
 
-const TOKEN: &str = "issued+/=session-token";
-const RENEWED: &str = "renewed-access";
-const RENEWED_SECRET: &str = "renewed-secret";
-const RENEWED_TOKEN: &str = "renewed-token";
-
-#[derive(Default)]
-struct Provider {
-    expired: AtomicBool,
-    revoked: AtomicBool,
-    denied: Mutex<Option<String>>,
-}
-
-#[async_trait::async_trait]
-impl s3::CredentialProvider for Provider {
-    async fn lookup(&self, access: &str) -> Result<Option<s3::SigningCredential>> {
-        if self.revoked.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        let (sk, tok) = match access {
-            ACCESS => (SECRET, TOKEN),
-            RENEWED => (RENEWED_SECRET, RENEWED_TOKEN),
-            _ => return Ok(None),
-        };
-        let exp = if self.expired.load(Ordering::SeqCst) {
-            1
-        } else {
-            now_secs() + 60
-        };
-        Ok(Some(s3::SigningCredential {
-            secret_key: sk.into(),
-            session_token: Some(tok.into()),
-            expires_at: Some(exp),
-            principal: "oidc:stable-test-principal".into(),
-        }))
-    }
-    async fn authorize(&self, ak: &str, tok: Option<&str>, act: &str, res: &str) -> Result<bool> {
-        let want = match ak {
-            ACCESS => TOKEN,
-            RENEWED => RENEWED_TOKEN,
-            _ => return Ok(false),
-        };
-        if tok != Some(want)
-            || self.revoked.load(Ordering::SeqCst)
-            || self.expired.load(Ordering::SeqCst)
-            || self.denied.lock().unwrap().as_deref() == Some(act)
-        {
-            return Ok(false);
-        }
-        let s3 = contracts::authz::parse_s3_arn(res).ok();
-        let in_b = s3.as_ref().is_some_and(|s3| s3.bucket == "test-bucket");
-        let priv_get = act == "s3:GetObject"
-            && s3
-                .as_ref()
-                .and_then(|s3| s3.key.as_deref())
-                .is_some_and(|k| k.starts_with("private/"));
-        Ok((act == "s3:ListAllMyBuckets" && res == "*") || (in_b && !priv_get))
-    }
-}
-
-async fn start(
-    store: Arc<dyn ObjectService>,
-    _path: &Path,
-    prov: Arc<Provider>,
-    pers: PersistentState,
-) -> Running {
-    let mut cfg = Config::new(
-        pers,
-        StaticDirectory::new([
-            ("test-bucket", DatasetId(1)),
-            ("hidden-bucket", DatasetId(2)),
-        ]),
-    );
-    cfg.security.credential_provider = Some(prov);
-    (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
-    cfg.limits.request_timeout = Duration::from_secs(10);
-    Running::serve_config(store, cfg).await
-}
-
+use s3::test_support::http::credentials::*;
 fn presigned(addr: SocketAddr, token: Option<&str>) -> String {
     let pct = |v: &str| -> String {
         v.bytes()
@@ -116,7 +39,7 @@ fn presigned(addr: SocketAddr, token: Option<&str>) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
+async fn temp_creds_presign_actions_dynamic_buckets() {
     let tmp = tempfile::tempdir().unwrap();
     let prov = Arc::new(Provider::default());
     let srv = start(
@@ -327,48 +250,4 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     let gw = srv.gateway.clone();
     srv.stop().await;
     gw.quiesce(Duration::from_secs(5)).await.unwrap();
-
-    let tmp = tempfile::tempdir().unwrap();
-    let img = tmp.path().join("raw.img");
-    let pool = pool::Pool::create_image(img, 128 << 20, volume::Limits::default()).unwrap();
-    let srv = start(
-        pool.offline_user_objects(),
-        &tmp.path().join("tr"),
-        Arc::new(Provider::default()),
-        native_state(&pool),
-    )
-    .await;
-    let id = srv.init_mpu("joined", &tok).await;
-    let ren = [(contracts::headers::amz::SECURITY_TOKEN, RENEWED_TOKEN)];
-    let cred = (RENEWED, Some(RENEWED_SECRET));
-    let p1 = format!("/test-bucket/joined?partNumber=1&uploadId={id}");
-    let part = request_using(srv.address, "PUT", &p1, b"renewed".to_vec(), &ren, cred).await;
-    assert_eq!(part.status, 200);
-    let lp = format!("/test-bucket/joined?uploadId={id}");
-    assert_eq!(
-        request_using(srv.address, "GET", &lp, vec![], &ren, cred)
-            .await
-            .status,
-        200
-    );
-    let ups = request_using(
-        srv.address,
-        "GET",
-        "/test-bucket?uploads",
-        vec![],
-        &ren,
-        cred,
-    )
-    .await;
-    assert!(ups.status == 200 && ups.text().contains(&id));
-    let xml = complete_xml(&[(1, &part.etag(), None)]);
-    assert_eq!(
-        request_using(srv.address, "POST", &lp, xml, &ren, cred)
-            .await
-            .status,
-        200
-    );
-    let get = srv.call("GET", "/test-bucket/joined", &[], &tok).await;
-    assert!(get.status == 200 && get.body == b"renewed");
-    srv.stop().await;
 }

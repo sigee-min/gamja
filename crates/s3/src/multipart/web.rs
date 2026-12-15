@@ -535,5 +535,36 @@ impl contracts::containers::UploadActivity for Activity {
     }
 }
 
+#[cfg(feature = "test-support")]
+#[allow(clippy::unwrap_used)]
+pub fn queue_completion(g: &Gateway, id: &str, digest: String) {
+    let mut u = load_upload(&g.state, id, "web:bucket:data:1", "durable.bin", "owner").unwrap();
+    let old_ttl = ttl_sk(&u.value);
+    u.value.web.as_mut().unwrap().completion = Some(digest);
+    u.value.session.touched = 1;
+    let (web_item, _) = build_multipart_item(MP_PK_WEB, id, id.as_bytes(), None).unwrap();
+    save_upload(
+        &g.state,
+        &mut u,
+        &old_ttl,
+        vec![contracts::table::TransactWriteAction::Put {
+            table_id: g.state.s3_tables.multipart,
+            item: web_item,
+            condition: Some(missing_cond("pk")),
+        }],
+    )
+    .unwrap();
+}
+
+#[cfg(feature = "test-support")]
+pub async fn finish_now(
+    uploads: &Uploads,
+    target: Target,
+    id: &str,
+    digest: String,
+) -> S3Result<()> {
+    uploads.finish(target, id, digest).await
+}
+
 #[cfg(test)]
 mod tests;

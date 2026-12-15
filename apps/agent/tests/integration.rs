@@ -14,15 +14,13 @@ mod branch_typed_merge;
 mod device_evacuation;
 #[path = "integration/k4_harness.rs"]
 mod k4_harness;
-#[path = "integration/replicated_pair.rs"]
-pub mod replicated_pair;
+pub use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{bind_ephemeral_listeners, gid, rid, sign_leaf, test_pki};
 #[path = "integration/legacy_lambda_guard.rs"]
 mod legacy_lambda_guard;
 #[path = "integration/lifecycle_workers.rs"]
 mod lifecycle_workers;
-#[path = "integration/outbox_fixture.rs"]
-mod outbox_fixture;
+use gamja_agent::test_support::outbox_fixture;
 #[path = "integration/platform_tables.rs"]
 mod platform_tables;
 #[path = "integration/quota_copy_tree.rs"]

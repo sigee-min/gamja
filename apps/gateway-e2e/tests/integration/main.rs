@@ -1,0 +1,11 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+mod cluster;
+mod cluster_feature_watch_tests;
+mod cold_boot_blackout;
+mod data_gateways;
+mod enrolled;
+mod native;
+mod platform_table_ids;
+mod postgres;
+mod resp;
+mod signed_outbox;

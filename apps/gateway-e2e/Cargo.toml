@@ -1,0 +1,64 @@
+[package]
+name = "gateway-e2e"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+allocation-counter.workspace = true
+async-trait.workspace = true
+auth = { path = "../../crates/auth" }
+base64.workspace = true
+branch = { path = "../../crates/branch" }
+bytes.workspace = true
+contracts = { path = "../../crates/contracts", features = ["test-support", "files", "rdb", "sqs", "table", "control", "object"] }
+dashboard = { path = "../../crates/dashboard" }
+ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
+flate2.workspace = true
+gamja-agent = { path = "../agent", features = ["test-support"] }
+gamja-console = { path = "../console", features = ["test-support"] }
+gamja-controller = { path = "../controller" }
+gamja-edge = { path = "../edge", features = ["test-support"] }
+gamja-gw-kvstore = { path = "../gw-kvstore" }
+gamja-gw-rdb = { path = "../gw-rdb" }
+gamja-gw-s3 = { path = "../gw-s3" }
+gamja-gw-sqs = { path = "../gw-sqs" }
+gamja-gw-table = { path = "../gw-table" }
+gamja-id = { path = "../id-vault" }
+gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support", "http-mtls"] }
+hmac.workspace = true
+http-body-util.workspace = true
+http.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+id-vault = { path = "../../crates/id-vault" }
+jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
+kvstore = { path = "../../crates/kvstore" }
+model = { path = "../../crates/model" }
+objects = { path = "../../crates/objects" }
+parking_lot.workspace = true
+pki = { path = "../../crates/pki" }
+pool = { path = "../../crates/pool" }
+ring.workspace = true
+rustls.workspace = true
+s3 = { path = "../../crates/s3", features = ["test-support"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+stack = { path = "../../crates/stack" }
+stack-client = { path = "../../crates/stack-client" }
+streaming = { path = "../../crates/streaming", features = ["http"] }
+table = { path = "../../crates/table" }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+tokio-rustls.workspace = true
+toml.workspace = true
+transport = { path = "../../crates/transport" }
+url.workspace = true
+volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
+xmltree.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

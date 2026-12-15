@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
-#[path = "../../../../apps/agent/tests/integration/replicated_pair.rs"]
-pub mod replicated_pair;
+pub use gamja_agent::test_support::replicated_pair;
 
 use autopilot::{
     engine::{AskOperation, outbox::Outcome},

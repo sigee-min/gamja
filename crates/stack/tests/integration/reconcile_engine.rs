@@ -2,8 +2,7 @@
 //! Comprehensive unit, failure-path, crash-resume, concurrency, latency, and property tests
 //! for `stack::engine` (Phase S2, #1501).
 
-#[path = "../support/mod.rs"]
-mod support;
+use stack::test_support as support;
 
 use model::time::Clock;
 use serde_json::json;
@@ -845,7 +844,7 @@ async fn concurrent_applies_allow_one_holder_and_reject_other_with_stack_busy() 
     let cluster = Arc::new(FakeCluster::new());
     cluster.set_mutation_latency(Duration::from_millis(60));
     let state = Arc::new(InMemoryStackState::new());
-    let drivers = cluster.registry(&state);
+    let drivers = cluster.registry(state.as_ref());
     let tgt = target();
 
     let graph = Arc::new(
@@ -1064,7 +1063,7 @@ async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates()
             Arc::clone(&clock) as Arc<dyn Clock>
         ));
         let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(&state));
+        let drivers = Arc::new(cluster.registry(state.as_ref()));
         let tgt = target();
 
         let reached = Arc::new(Notify::new());
@@ -1205,7 +1204,7 @@ async fn crash_after_every_driver_mutation_converges_with_no_duplicate_creates()
             Arc::clone(&clock) as Arc<dyn Clock>
         ));
         let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(&state));
+        let drivers = Arc::new(cluster.registry(state.as_ref()));
         let tgt = target();
 
         assert!(
@@ -1690,7 +1689,7 @@ async fn crash_mid_create_before_delete_replace_converges_without_duplicate_crea
             Arc::clone(&clock) as Arc<dyn Clock>
         ));
         let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(&state));
+        let drivers = Arc::new(cluster.registry(state.as_ref()));
         let tgt = target();
 
         assert!(
@@ -1825,7 +1824,7 @@ impl RecoveryFixture {
             Arc::clone(&clock) as Arc<dyn Clock>
         ));
         let cluster = Arc::new(FakeCluster::new());
-        let drivers = Arc::new(cluster.registry(&state));
+        let drivers = Arc::new(cluster.registry(state.as_ref()));
         Self {
             clock,
             state,
@@ -2176,7 +2175,8 @@ async fn leased_receipt_recovery_validates_before_journaling() {
     for replace in [false, true] {
         let mut f = RecoveryFixture::new();
         let (old, new, child) = replacement_pair();
-        let mut driver = support::fake::FakeDriver::new(f.cluster.clone(), new.addr.kind, &f.state);
+        let mut driver =
+            support::fake::FakeDriver::new(f.cluster.clone(), new.addr.kind, f.state.as_ref());
         driver.leased_recovery = true;
         Arc::make_mut(&mut f.drivers).register(Arc::new(driver));
         if replace {

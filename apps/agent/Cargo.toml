@@ -6,9 +6,11 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+test-support = ["dep:tempfile"]
 stack-test-support = []
 
 [dependencies]
+tempfile = { workspace = true, optional = true }
 arc-swap.workspace = true
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "sqs", "rdb"] }
 erasure = { path = "../../crates/erasure" }
@@ -39,6 +41,7 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+gamja-agent = { path = ".", features = ["test-support"] }
 replication = { path = "../../crates/replication", features = ["test-diagnostics"] }
 allocation-counter.workspace = true
 bytes.workspace = true

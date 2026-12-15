@@ -123,23 +123,9 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
+async fn content_encoding_copy_aws_chunked() {
     use base64::Engine;
-    let gz = model::hex::decode_vec("1f8b08000000000002ffcb2f482c2c4d5548afca2c5048aa2c492d56282e49ac5448cd4bce4f494de10200ab3787c41f000000").unwrap();
-    async fn assert_enc(srv: &Running, key: &str, enc: Option<&str>, gz: &[u8]) {
-        for m in ["GET", "HEAD"] {
-            let r = srv.req(m, &format!("/test-bucket/{key}")).await;
-            assert_eq!(r.status, 200);
-            let got = r
-                .headers
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok());
-            assert!(got == enc && r.hdr("content-length") == gz.len().to_string());
-            if m == "GET" {
-                assert_eq!(r.body, gz);
-            }
-        }
-    }
+    let gz = gzip_payload();
 
     let dir = tempfile::tempdir().unwrap();
     let srv = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
@@ -213,24 +199,6 @@ async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
         );
         assert_enc(&srv, k, want, &gz).await;
     }
-    srv.stop().await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let (img, tr) = (dir.path().join("pool.img"), dir.path().join("temporary"));
-    let pool = pool::Pool::create_image(&img, 32 << 20, volume::Limits::default()).unwrap();
-    let srv = Running::start_native(&pool, &tr).await;
-    let id = srv.init_mpu("mp-gz", &gh).await;
-    let etag = srv.part("mp-gz", &id, 1, &gz, &[]).await.etag();
-    srv.stop().await;
-    drop(pool);
-    if tr.exists() {
-        std::fs::remove_dir_all(&tr).unwrap();
-    }
-    let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
-    let srv = Running::start_native(&pool, &tr).await;
-    let xml = complete_xml(&[(1, &etag, None)]);
-    assert_eq!(srv.done_mpu("mp-gz", &id, &xml, &[]).await.status, 200);
-    assert_enc(&srv, "mp-gz", Some("gzip"), &gz).await;
     srv.stop().await;
 }
 

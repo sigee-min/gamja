@@ -79,7 +79,7 @@
 | (package(gamja-agent) & kind(lib) & test(/^lifecycle::approval::tests::durability::/))
 | (package(gamja-agent) & kind(lib) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
 | (package(gamja) & binary(integration) & (test(/^msa_e2e::/) | test(/^table_vector_e2e::/)))
-| (package(gamja-gw-kvstore) & binary(integration) & test(/^e2e_kvstore::kvstore_generation::/))
+| (package(gateway-e2e) & binary(integration) & test(/^resp::e2e_kvstore::kvstore_generation::/))
 | (package(rdb) & binary(integration) & test(/^commit_seq_order_522::branch_port::/))
 | (package(gamja-agent) & kind(lib) & (
     test(/^catalog::stack_branch::tests::failover::/)
