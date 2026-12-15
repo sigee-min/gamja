@@ -621,7 +621,7 @@ fn deleted_timestamp_hint_does_not_start_table_history() -> model::Result<()> {
 }
 
 #[test]
-fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> model::Result<()> {
+fn table_branch_history_index_zero_overhead_unbranched_reopen_and_gc() -> model::Result<()> {
     let fenced = Arc::new(contracts::test_support::LocalDurability::default());
     fenced
         .before
@@ -646,7 +646,7 @@ fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> mode
     assert!(!snap.may_contain_prefix(branch::keys::HIST));
     assert!(!snap.may_contain_prefix(branch::keys::HIST_GEN));
     assert!(!branch::is_history_index_ready(&snap)?);
-    assert!(!branch::needs_history_index_backfill(&snap)?);
+    assert!(branch::should_stamp_ready_marker(&snap)?);
     drop(snap);
 
     // 2. Recording a branch timestamp stamps the marker and enables atomic `_hist`+`hist_gen/` writes.
@@ -696,9 +696,7 @@ fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> mode
     );
     drop(snap);
 
-    // 4. Open-triggered backfill on a store with legacy `_hist` and no marker:
-    //    when fenced, `changed_since` fails closed with BranchHistoryIndexPending;
-    //    when opened unfenced, backfill populates `hist_gen/` and sets the marker.
+    // Reopening with or without a write fence must leave incomplete history untouched.
     let legacy_key = crate::keys::row_key(tid, &tkey("p9", Some(9)))?;
     let legacy_hk = branch::keys::branch_hist_key(&legacy_key, 999)?;
     store.commit_kv_ops(
@@ -710,6 +708,7 @@ fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> mode
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
 
+    let generation = store.generation()?;
     let fenced_engine = TableEngine::with_bridge_for_test(Arc::clone(&store), fenced);
     let pending_err = fenced_engine
         .changed_since(Some(&tbl_pfx), 0, None, 16)
@@ -717,13 +716,21 @@ fn table_branch_history_index_zero_overhead_unbranched_backfill_and_gc() -> mode
     assert!(branch::is_branch_history_index_pending(&pending_err));
 
     let reopened = TableEngine::new_for_test(Arc::clone(&store));
-    let backfilled = reopened.changed_since(Some(&tbl_pfx), 0, None, 16)?;
-    assert_eq!(backfilled.keys.len(), 1);
-    assert_eq!(backfilled.keys[0].generation, 999);
-    assert_eq!(backfilled.keys[0].key, legacy_key);
+    assert!(branch::is_branch_history_index_pending(
+        &reopened
+            .changed_since(Some(&tbl_pfx), 0, None, 16)
+            .unwrap_err()
+    ));
+    assert!(reopened.prune_branch_history_through(None).is_err());
+    assert!(reopened.record_branch_timestamp(2000).is_err());
+    assert_eq!(store.generation()?, generation);
     assert_eq!(
-        backfilled.keys[0].change,
-        branch::keys::HistoryChangeKind::Put
+        store.get(&legacy_hk)?.as_deref(),
+        Some([branch::keys::OVERLAY_TOMBSTONE].as_slice())
+    );
+    assert_eq!(
+        store.get(&legacy_key)?.as_deref(),
+        Some(b"legacy-live".as_slice())
     );
     Ok(())
 }

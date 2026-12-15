@@ -45,7 +45,7 @@ fn failed_rollback_retries_only_the_matching_non_force_operation() {
             .is_some()
     );
     // A second attempt with the same caller ID must not accept stale rollback.
-    let (old, rev) = resolve(&state, snapshot).unwrap().unwrap();
+    let (old, rev) = current(&state, &snapshot).unwrap();
     let (active, active_rev) = load_repo(&state, name).unwrap().unwrap();
     let (_, next) = deletion::fence(&state, active, active_rev, false, Some(&op)).unwrap();
     assert_ne!(rev, next);
@@ -72,7 +72,7 @@ fn failed_final_delete_can_resume_without_a_client_id_and_never_crosses_recreati
     ));
     let state = restart(state);
     let snapshot = lifecycle::read_marker(&state, name).unwrap().unwrap();
-    let (old, rev) = resolve(&state, snapshot).unwrap().unwrap();
+    let (old, rev) = current(&state, &snapshot).unwrap();
     assert!(load_repo(&state, name).is_err());
     let deleted = delete_repo(&state, name, false, None, None).unwrap();
     assert_eq!(deleted, old);
@@ -97,16 +97,16 @@ fn maintenance_skips_ambiguous_legacy_markers_and_invalid_force_revisions_across
     for name in ["aaa", "bbb", "ccc"] {
         let repo = ensure_repo(&state, name).unwrap();
         let rev = active_repo(&state, name, &repo.incarnation).unwrap();
-        let (mut pending, _) =
-            deletion::fence(&state, repo, rev, name != "ccc", Some(&op)).unwrap();
+        let (pending, _) = deletion::fence(&state, repo, rev, name != "ccc", Some(&op)).unwrap();
         if name == "bbb" {
             let mut item = repo_record_item(&pending).unwrap();
             item.insert("rev".into(), AttributeValue::B(vec![0; 32]));
             put(&state, item);
         }
         if name == "aaa" {
-            pending.delete_operation = Some(DeleteOperation::Legacy(op.clone()));
-            put(&state, repo_record_item(&pending).unwrap());
+            let mut json = serde_json::to_value(&pending).unwrap();
+            json["delete_operation"] = op.clone().into();
+            unsupported(&state, name, json);
             for force in [false, true] {
                 assert!(
                     delete_repo(&state, name, force, Some(&pending.incarnation), Some(&op))

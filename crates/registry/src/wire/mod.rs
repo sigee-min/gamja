@@ -261,6 +261,7 @@ pub(crate) fn digest_hex(digest: &str) -> &str {
 pub(crate) fn repo_key(repo: &str) -> String {
     format!("r/{}", model::hex::encode(repo.as_bytes()))
 }
+#[cfg(test)]
 pub(crate) fn blob_key(repo: &str, digest: &str) -> String {
     format!("{}/blobs/{}", repo_key(repo), digest_hex(digest))
 }

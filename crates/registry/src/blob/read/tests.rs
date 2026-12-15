@@ -79,7 +79,7 @@ async fn native_owned_read_and_canceled_worker_keep_exact_admission_across_quies
     drop(second);
     assert_eq!(store.activity().read_views, 0);
 
-    crate::storage::repos::tests::legacy(&gw.state, "repo");
+    crate::storage::repos::tests::publish_blob(&gw.state, "repo", &body);
     let mut hdrs = http::HeaderMap::new();
     hdrs.insert("range", http::HeaderValue::from_static("bytes=9000-"));
     assert!(

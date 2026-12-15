@@ -29,11 +29,39 @@ fn put(state: &State, item: Item) {
         .unwrap();
 }
 
-pub(crate) fn legacy(state: &State, name: &str) -> Item {
-    let raw = serde_json::to_vec(
-        &serde_json::json!({"name":name,"created_at_secs":42,"image_tag_mutability":"IMMUTABLE"}),
-    )
-    .unwrap();
+pub(crate) fn publish_blob(state: &Arc<State>, name: &str, bytes: &[u8]) {
+    let value = upload::create(state, name, "writer").unwrap();
+    let id = value.binding.id.clone();
+    if !bytes.is_empty() {
+        let (_, rev) = upload::get(state, name, &id, "writer").unwrap();
+        upload::append_inline(state, &id, value, rev, bytes, true).unwrap();
+    }
+    upload::finish(state, name, &id, "writer", &wire::sha(bytes)).unwrap();
+}
+
+pub(crate) fn tag_fixture(
+    tables: &impl contracts::table::TablePort,
+    table_id: TableId,
+    repo: &str,
+    tag: &crate::manifest::Tag,
+) -> Item {
+    let item = tables
+        .get_item(&GetItemReq {
+            table_id,
+            key: repo_key(repo),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let (record, _) = extract_val::<RepoRecord>(&item).unwrap();
+    storage::tag_index::tag_item(&record, tag).unwrap()
+}
+
+fn unsupported(state: &State, name: &str, json: serde_json::Value) -> Item {
+    let raw = encoded(&json).unwrap();
     let item = BTreeMap::from([
         ("repo".into(), AttributeValue::S(name.into())),
         ("catalog".into(), AttributeValue::S(REPO_CATALOG_PK.into())),
@@ -48,30 +76,72 @@ pub(crate) fn legacy(state: &State, name: &str) -> Item {
 }
 
 #[test]
-fn migration_cannot_overwrite_concurrent_creators() {
-    let state = test_state();
-    for explicit in [false, true] {
-        let name = if explicit {
-            "azimuth/mist"
-        } else {
-            "riverbed/lark"
-        };
-        let stale = legacy(&state, name);
-        let migrated = ensure_repo(&state, name).unwrap();
-        assert_eq!(migrated.created_at_secs, 42);
-        assert_eq!(migrated.image_tag_mutability, ImageTagMutability::Immutable);
-        assert_eq!(resolve(&state, stale.clone()).unwrap().unwrap().0, migrated);
-        delete_repo(&state, name, false, Some(&migrated.incarnation), None).unwrap();
-        let winner = if explicit {
-            create_repo(&state, name, ImageTagMutability::Mutable).unwrap()
-        } else {
-            ensure_repo(&state, name).unwrap()
-        };
-        assert_ne!(migrated.incarnation, winner.incarnation);
-        assert_eq!(resolve(&state, stale).unwrap().unwrap().0, winner);
-        assert!(delete_repo(&state, name, true, Some(&migrated.incarnation), None).is_err());
-        assert_eq!(ensure_repo(&state, name).unwrap(), winner);
+fn unsupported_records_leave_catalog_and_blob_bytes_untouched() {
+    let mut state = test_state();
+    state.objects = Arc::new(contracts::test_support::MemObjects::new());
+    let name = "azimuth/mist";
+    let digest = wire::sha(b"original");
+    let key = wire::blob_key(name, &digest);
+    let original_blob = state
+        .objects
+        .put_object_bytes(
+            state.config.dataset,
+            &key,
+            b"original",
+            model::ObjectCondition::Missing,
+            &[],
+        )
+        .unwrap()
+        .into_info();
+    let previous = ensure_repo(&state, name).unwrap();
+    let original = repo_record_item(&previous).unwrap();
+    let mut old = serde_json::to_value(&previous).unwrap();
+    old.as_object_mut().unwrap().remove("tag_index");
+    let mut partial = old.clone();
+    partial["tag_index"] = serde_json::json!({"After":"tag"});
+    let mut migrating = serde_json::to_value(&previous).unwrap();
+    migrating["migrating_blobs"] = true.into();
+    for json in [
+        serde_json::json!({"name":name,"created_at_secs":42,"image_tag_mutability":"IMMUTABLE"}),
+        old,
+        partial,
+        migrating,
+    ] {
+        let stale = unsupported(&state, name, json);
+        assert!(ensure_repo(&state, name).is_err());
+        assert!(list_repos(&state, "", None, 10).is_err());
+        assert!(delete_repo(&state, name, true, None, None).is_err());
+        assert!(storage::blobs::resolve(&state, name, &digest).is_err());
+        recover_deletes(&state, 10).unwrap();
+        assert_eq!(
+            state
+                .objects
+                .head_object(state.config.dataset, &key)
+                .unwrap()
+                .version,
+            original_blob.version
+        );
+        assert!(
+            state
+                .objects
+                .list_objects(state.config.dataset, "private/blobs/", None, 1)
+                .unwrap()
+                .objects
+                .is_empty()
+        );
+        assert_eq!(
+            lifecycle::read_marker(&state, name).unwrap(),
+            Some(stale.clone())
+        );
+        put(&state, original.clone());
+        assert!(current(&state, &stale).is_err());
+        assert_eq!(ensure_repo(&state, name).unwrap(), previous);
     }
+    delete_repo(&state, name, false, Some(&previous.incarnation), None).unwrap();
+    let winner = create_repo(&state, name, ImageTagMutability::Mutable).unwrap();
+    assert_ne!(previous.incarnation, winner.incarnation);
+    assert!(delete_repo(&state, name, true, Some(&previous.incarnation), None).is_err());
+    assert_eq!(ensure_repo(&state, name).unwrap(), winner);
 }
 
 #[test]
@@ -113,7 +183,10 @@ fn fence_and_reuse_reject_old_admission_intent_and_registration() {
     };
     let marker = ensure_repo(&state, repo).unwrap();
     let mut fenced = marker.clone();
-    fenced.delete_operation = Some(DeleteOperation::Legacy(wire::id().unwrap()));
+    fenced.delete_operation = Some(DeleteOperation::IfEmpty {
+        if_empty: wire::id().unwrap(),
+        client_operation: None,
+    });
     put(&state, repo_record_item(&fenced).unwrap());
     assert!(storage::commit_append_part(&state, &commit).is_err());
     assert!(upload::create(&state, repo, "u").is_err());
@@ -212,7 +285,7 @@ impl Node {
 }
 
 #[test]
-fn migration_survives_four_shard_restart_and_promotion() -> model::Result<()> {
+fn current_lookup_survives_four_shard_restart_and_promotion() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let mut expected = vec![];
     let order = {
@@ -235,9 +308,6 @@ fn migration_survives_four_shard_restart_and_promotion() -> model::Result<()> {
         let workers = primary.start();
         for (s, shard) in primary.router.shards().iter().enumerate() {
             let name = format!("orbits/cobalt-{s}");
-            if s % 2 == 0 {
-                legacy(&state, &name);
-            }
             let record = ensure_repo(&state, &name).unwrap();
             let item = lifecycle::read_marker(&state, &name).unwrap().unwrap();
             let bytes = serde_json::to_vec(&item).unwrap();
@@ -258,11 +328,25 @@ fn migration_survives_four_shard_restart_and_promotion() -> model::Result<()> {
         promoted.applier.promote_to_term(AuthorityTerm(2), order)?,
         order
     );
-    let restarted = test_state();
+    let tables = Arc::new(crate::console::tests::CountingTables::default());
+    let mut restarted = test_state();
+    restarted.tables = storage::RegistryTables::ensure(tables.client()).unwrap();
     for (shard, (key, record)) in promoted.router.shards().iter().zip(expected) {
         let bytes = shard.snapshot()?.get(&key)?.unwrap();
         put(&restarted, serde_json::from_slice(&bytes).unwrap());
+        *tables.fail_write_after.lock() = Some(0);
         assert_eq!(ensure_repo(&restarted, &record.name).unwrap(), record);
+        recover_deletes(&restarted, 10).unwrap();
+        assert_eq!(tables.fail_write_after.lock().take(), Some(0));
+        assert_eq!(
+            serde_json::to_vec(
+                &lifecycle::read_marker(&restarted, &record.name)
+                    .unwrap()
+                    .unwrap()
+            )
+            .unwrap(),
+            bytes.as_slice()
+        );
     }
     Ok(())
 }
@@ -346,17 +430,24 @@ fn interrupted_staging_retains_private_ownership_and_blocks_legacy_rows() {
             item: BTreeMap::from([
                 ("record_kind".into(), AttributeValue::S("upload".into())),
                 ("item_key".into(), AttributeValue::S(id.clone())),
-                ("val".into(), AttributeValue::B(raw)),
+                ("val".into(), AttributeValue::B(raw.clone())),
+                (
+                    "rev".into(),
+                    AttributeValue::B(ChunkId::from_bytes(&raw).0.to_vec()),
+                ),
             ]),
             condition: None,
             return_values: ReturnValues::None,
         })
         .unwrap();
     assert!(upload::get(&restart, repo, id, "writer").is_err());
-    assert!(
-        storage::load_upload_kv::<Upload>(&restart, &format!("upload/{id}"))
+    assert!(storage::load_upload_kv::<Upload>(&restart, &format!("upload/{id}")).is_err());
+    assert_eq!(
+        storage::load_upload_kv::<serde_json::Value>(&restart, &format!("upload/{id}"))
             .unwrap()
-            .is_some()
+            .unwrap()
+            .0,
+        ambiguous
     );
     assert!(
         storage::load_upload_kv::<Intent>(&restart, &key)
@@ -466,20 +557,20 @@ fn registered_part_tracks_its_owner_and_a_prepared_guard_cannot_cross_recreation
 }
 
 #[test]
-fn legacy_tag_projection_is_cut_over_only_on_final_page() {
+fn current_tag_projection_is_read_without_rewriting_pages() {
     use crate::console::tests::{CountingTables, seed_manifest_record, seed_tag_record};
     let tables = Arc::new(CountingTables::default());
     let mut state = test_state();
     state.tables = storage::RegistryTables::ensure(tables.client()).unwrap();
     let name = "legacy/app";
-    legacy(&state, name);
+    let marker = ensure_repo(&state, name).unwrap();
     let digest = wire::sha(b"test");
     seed_manifest_record(&tables, name, &digest, "live");
     for i in 0..17 {
         seed_tag_record(&tables, name, &format!("tag{i}"), &digest, "live");
     }
-    assert!(indexed_repo(&state, name).is_err());
-    let marker = indexed_repo(&state, name).unwrap().unwrap();
+    *tables.fail_write_after.lock() = Some(0);
+    assert_eq!(ensure_repo(&state, name).unwrap(), marker);
     let rec = crate::manifest::by_digest(&state, name, &digest).unwrap();
     assert_eq!(
         storage::digest_tags(&state, &marker, &rec, None, 20)
@@ -487,6 +578,47 @@ fn legacy_tag_projection_is_cut_over_only_on_final_page() {
             .len(),
         17
     );
+    assert_eq!(tables.fail_write_after.lock().take(), Some(0));
+
+    let tag = crate::manifest::Tag {
+        name: "old".into(),
+        digest: digest.clone(),
+        incarnation: "live".into(),
+    };
+    let mut row = storage::tag_index::tag_item(&marker, &tag).unwrap();
+    row.insert("digest".into(), AttributeValue::S(digest));
+    row.insert("repo_tag".into(), AttributeValue::S(format!("{name}\0old")));
+    let table_id = state.tables.tags().unwrap();
+    tables
+        .client()
+        .tables()
+        .put_item(&PutItemReq {
+            table_id,
+            item: row.clone(),
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+    assert!(storage::load_tag(&state, name, "old").is_err());
+    assert!(storage::list_tags(&state, name, None, 20).is_err());
+    assert!(delete_repo(&state, name, true, None, None).is_err());
+    recover_deletes(&state, 10).unwrap();
+    let stored = tables
+        .client()
+        .tables()
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(name.into()),
+                sk: Some(KeyScalar::String(storage::tag_sk("old"))),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item;
+    assert_eq!(stored, Some(row));
 }
 
 type Workers = Vec<std::thread::JoinHandle<model::Result<()>>>;
@@ -527,7 +659,10 @@ fn listing_advances_over_consecutive_fenced_names() {
     for name in ["aaa", "bbb", "ccc", "ddd"] {
         let mut marker = ensure_repo(&state, name).unwrap();
         if name < "ccc" {
-            marker.delete_operation = Some(DeleteOperation::Legacy(wire::id().unwrap()));
+            marker.delete_operation = Some(DeleteOperation::IfEmpty {
+                if_empty: wire::id().unwrap(),
+                client_operation: None,
+            });
             put(&state, repo_record_item(&marker).unwrap());
         }
     }

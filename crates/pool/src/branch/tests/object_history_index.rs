@@ -1,11 +1,11 @@
 use super::{
     AsOfPoint, BranchId, BranchStore, DatasetId, Limits, ObjectCondition, Pool, open_test_store,
 };
-use branch::keys::{HIST, HIST_GEN, HIST_GEN_CURSOR, HistoryChangeKind, branch_hist_pair_keys};
+use branch::keys::{HIST, HIST_GEN, HistoryChangeKind, branch_hist_pair_keys};
 use contracts::{
     BlobPort,
     branch_cow::{branch_obj_key, encode_live_overlay_value, encode_object_preimage_bytes},
-    storage::{KvCommitStatus, KvDurabilityPort},
+    storage::KvDurabilityPort,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -203,7 +203,7 @@ fn timestamp_cut_published_during_release_keeps_its_preimage() -> model::Result<
 }
 
 #[test]
-fn backfill_rejects_an_object_preimage_without_its_index_entry() -> model::Result<()> {
+fn reopen_rejects_an_object_preimage_without_its_index_entry() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let raw = open_test_store(&dir.path().join("object-legacy.img"), 64 << 20);
     let branches = BranchStore::new(Arc::clone(&raw));
@@ -230,25 +230,44 @@ fn backfill_rejects_an_object_preimage_without_its_index_entry() -> model::Resul
     assert!(branch::is_branch_history_index_pending(
         &branches
             .changed_since(None, 0, None, 8)
-            .expect_err("legacy history needs backfill"),
+            .expect_err("incomplete history"),
     ));
     drop(pending);
 
-    assert!(matches!(
-        branches.backfill_history_index_if_needed(),
-        Err(model::Error::Corruption(message))
-            if message.contains("object history pre-image is missing its generation index entry")
-    ));
+    let generation = raw.generation()?;
+    let reopened = BranchStore::new(raw.clone());
+    assert!(reopened.prune_history_through(None).is_err());
+    assert!(reopened.record_timestamp(1).is_err());
+    assert_eq!(generation, raw.generation()?);
     let failed = raw.snapshot()?;
     assert!(!branch::is_history_index_ready(&failed)?);
-    assert!(failed.get(HIST_GEN_CURSOR)?.is_none());
+    assert!(
+        failed
+            .scan_prefix(branch::keys::HIST_GEN_META, None, 1)?
+            .entries
+            .is_empty()
+    );
     assert!(failed.scan_prefix(HIST_GEN, None, 1)?.entries.is_empty());
     assert_eq!(failed.get(&hist)?.as_deref(), Some(encoded.as_slice()));
+    drop(failed);
+    raw.transaction(|tx| {
+        tx.put(
+            branch::keys::HIST_GEN_MARKER,
+            &branch::keys::HIST_GEN_MARKER_VALUE,
+        )
+    })?;
+    let generation = raw.generation()?;
+    assert!(matches!(
+        reopened.changed_since(None, 0, None, 8),
+        Err(model::Error::Corruption(_))
+    ));
+    assert!(reopened.prune_history_through(None).is_err());
+    assert_eq!(generation, raw.generation()?);
     Ok(())
 }
 
 #[test]
-fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Result<()> {
+fn first_pin_stamps_empty_index_and_preserves_object_writes() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(
         dir.path().join("object-pending.img"),
@@ -260,30 +279,24 @@ fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Resu
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "pending")?;
 
-    // A store awaiting index backfill can already hold a history pin.
     let base = raw.snapshot()?.generation();
-    let timestamp_key = branch::keys::branch_ts_key(1, base);
-    raw.commit_kv_ops(
-        &[volume::KvOp::Put(&timestamp_key, &base.to_be_bytes())],
-        volume::DEFAULT_KV_COMMIT_TIMEOUT,
-    )?;
     branches.pin_history(
         ds,
         base,
         contracts::branch_cow::pins::HistoryPinKind::PitSaga,
-        &BranchId::parse("pending-backfill")?,
+        &BranchId::parse("first-pin")?,
     )?;
     pool.user_objects()
         .put_object_bytes(ds, "pending", b"new", ObjectCondition::Any, &[])?;
 
     let pending = raw.snapshot()?;
-    assert!(!branch::is_history_index_ready(&pending)?);
+    assert!(branch::is_history_index_ready(&pending)?);
     let entries = pending.scan_prefix(HIST_GEN, None, 8)?.entries.clone();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].1, HistoryChangeKind::Put.encode());
     drop(pending);
 
-    branches.backfill_history_index_if_needed()?;
+    let branches = BranchStore::new(raw.clone());
     assert_eq!(
         raw.snapshot()?.scan_prefix(HIST_GEN, None, 8)?.entries,
         entries
@@ -294,102 +307,36 @@ fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Resu
     Ok(())
 }
 
-struct InjectBeforeConditionalCommit<F>(Mutex<Option<F>>);
-
-impl<F: FnOnce() -> model::Result<()> + Send> KvDurabilityPort
-    for InjectBeforeConditionalCommit<F>
-{
-    fn commit_conditional_kv_ops(
-        &self,
-        _scope_id: u64,
-        _encoded_ops: &[u8],
-    ) -> model::Result<KvCommitStatus> {
-        if let Some(inject) = self.0.lock().take() {
-            inject()?;
-        }
-        Ok(KvCommitStatus::Unbridged)
-    }
-}
-
 #[test]
-fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()> {
+fn missing_marker_blocks_release_of_pins_and_timestamp_cuts() -> model::Result<()> {
+    use contracts::branch_cow::pins::HistoryPinKind;
     let dir = tempfile::tempdir()?;
-    let pool = Pool::create_image(
-        dir.path().join("object-backfill-race.img"),
-        128 << 20,
-        Limits::default(),
-    )?;
-    let raw = pool.raw_store();
-    let branches = BranchStore::new(Arc::clone(&raw));
-    let base = raw.snapshot()?.generation();
+    let raw = open_test_store(&dir.path().join("missing.img"), 64 << 20);
+    let branches = BranchStore::new(raw.clone());
+    let base = branches.record_timestamp(100)?;
+    let id = BranchId::parse("pinned")?;
+    let kind = HistoryPinKind::PitSaga;
     let ds = DatasetId(77);
-    branches.pin_history(
-        ds,
-        base,
-        contracts::branch_cow::pins::HistoryPinKind::PitSaga,
-        &BranchId::parse("backfill-race")?,
-    )?;
-    let legacy_key = b"race-key";
-    let (hist, index) = branch_hist_pair_keys(legacy_key, base + 1)?;
-    let (other_hist, other_index) = branch_hist_pair_keys(b"other-key", base + 1)?;
-    let preimage = branch::keys::encode_tombstone();
+    branches.pin_history(ds, base, kind, &id)?;
+    branches.put_main(b"race-key", b"published")?;
     raw.commit_kv_ops(
-        &[
-            KvOp::Put(&hist, &preimage),
-            KvOp::Put(&other_hist, &preimage),
-        ],
+        &[KvOp::Delete(branch::keys::HIST_GEN_MARKER)],
         DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
-
-    let staged_entries = Arc::new(Mutex::new(None));
-    let capture = Arc::clone(&staged_entries);
-    let store = Arc::clone(&raw);
-    let objects = pool.user_objects();
-    let put = HistoryChangeKind::Put.encode();
-    let delete = HistoryChangeKind::Delete.encode();
-    let race = InjectBeforeConditionalCommit(Mutex::new(Some(move || {
-        // The plan inferred Delete for this legacy record. Publish the authoritative Put
-        // at that exact generation after the plan has already been encoded.
-        store.commit_kv_ops(
-            &[
-                KvOp::Put(legacy_key, b"published"),
-                KvOp::Put(&hist, &preimage),
-                KvOp::Put(&index, &put),
-            ],
-            DEFAULT_KV_COMMIT_TIMEOUT,
-        )?;
-        objects.put_object_bytes(ds, "racing", b"new", ObjectCondition::Any, &[])?;
-        objects.delete_object(ds, "racing", ObjectCondition::Any)?;
-        let snapshot = store.snapshot()?;
-        assert!(!branch::is_history_index_ready(&snapshot)?);
-        let staged = snapshot.scan_prefix(HIST_GEN, None, 8)?.entries.clone();
-        assert_eq!(staged.len(), 3);
-        *capture.lock() = Some(staged);
-        Ok(())
-    })));
-    branches
-        .with_durability(Arc::new(race))
-        .backfill_history_index()?;
-
-    let mut expected = staged_entries
-        .lock()
-        .take()
-        .expect("write injected before commit");
-    expected.push((other_index, delete.to_vec()));
-    expected.sort_unstable();
-    let snapshot = raw.snapshot()?;
-    assert!(branch::is_history_index_ready(&snapshot)?);
-    assert_eq!(snapshot.scan_prefix(HIST_GEN, None, 8)?.entries, expected);
-    let user_key = branch_obj_key(ds, "racing")?;
-    let changes = branch::changed_since(&snapshot, Some(&user_key), base, None, 8)?;
-    assert_eq!(
-        changes
-            .keys
-            .iter()
-            .map(|entry| entry.change)
-            .collect::<Vec<_>>(),
-        [HistoryChangeKind::Put, HistoryChangeKind::Delete]
+    let generation = raw.generation()?;
+    let reopened = BranchStore::new(raw.clone());
+    assert!(reopened.unpin_history(ds, base, kind, &id).is_err());
+    assert!(reopened.prune_history_through(None).is_err());
+    assert!(reopened.prune_unpinned_history().is_err());
+    assert!(reopened.changed_since(None, base, None, 8).is_err());
+    assert_eq!(generation, raw.generation()?);
+    let snap = raw.snapshot()?;
+    assert!(
+        snap.get(&contracts::branch_cow::pins::key(base, ds, kind, &id))?
+            .is_some()
     );
+    assert!(snap.get(&branch::keys::branch_ts_key(100, base))?.is_some());
+    assert_eq!(snap.scan_prefix(HIST_GEN, None, 8)?.entries.len(), 1);
     Ok(())
 }
 
@@ -490,8 +437,7 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
 }
 
 #[test]
-fn child_index_rebuild_protects_existing_cuts_and_leaf_skips_sibling_metadata() -> model::Result<()>
-{
+fn child_index_protects_existing_cuts_and_leaf_skips_sibling_metadata() -> model::Result<()> {
     use super::{BranchScope, create_branch};
     use branch::{
         keys::{branch_meta_key, branch_ohist_branch_prefix},
@@ -506,16 +452,11 @@ fn child_index_rebuild_protects_existing_cuts_and_leaf_skips_sibling_metadata() 
     create_branch(&branches, &parent, None, scope.clone())?;
     let child = create_branch(&branches, &leaf, Some(&parent), scope)?;
     let edge = child_edge(&child).unwrap();
-    // Simulate a catalog predating the child index.
-    store.transaction(|tx| {
-        tx.delete(CHILD_READY)?;
-        tx.delete(&edge)
-    })?;
     let view = branches.open_view(&parent, None)?;
-    view.put(b"before", b"backfill")?;
-    branches.backfill_history_index_if_needed()?;
+    view.put(b"before", b"restart")?;
+    let branches = BranchStore::new(store.clone());
     assert!(store.get(&edge)?.is_some());
-    view.put(b"after", b"backfill")?;
+    view.put(b"after", b"restart")?;
     let child_view = branches.open_view(&leaf, None)?;
     for key in [b"before".as_slice(), b"after"] {
         assert_eq!(child_view.get(key)?, None);
@@ -531,5 +472,19 @@ fn child_index_rebuild_protects_existing_cuts_and_leaf_skips_sibling_metadata() 
             .is_empty()
     );
     store.transaction(|tx| tx.delete(&unrelated))?;
+    store.transaction(|tx| {
+        tx.delete(CHILD_READY)?;
+        tx.delete(&edge)
+    })?;
+    let generation = store.generation()?;
+    let reopened = BranchStore::new(store.clone());
+    assert!(store.get(&edge)?.is_none());
+    assert!(store.get(CHILD_READY)?.is_none());
+    assert_eq!(generation, store.generation()?);
+    assert!(
+        reopened
+            .delete_branch(&contracts::branch::DeleteBranchReq { branch_id: parent })
+            .is_err()
+    );
     Ok(())
 }

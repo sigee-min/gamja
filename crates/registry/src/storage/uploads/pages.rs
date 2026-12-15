@@ -137,7 +137,7 @@ pub(crate) fn repo_uploads(
             continue;
         };
         if binding.repo == repo.name
-            && binding.dataset == Some(repo.dataset)
+            && binding.dataset == repo.dataset
             && binding.incarnation == repo.incarnation
         {
             if !matches!(item.get("item_key"), Some(AttributeValue::S(id)) if id == &binding.id) {

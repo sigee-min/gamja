@@ -12,9 +12,7 @@ pub(crate) fn delete_repo(
     let Some(item) = lifecycle::read_marker(state, repo)? else {
         return Err(RepoError::NotFound);
     };
-    let Some((record, rev)) = resolve(state, item)? else {
-        return Err(RepoError::NotFound);
-    };
+    let (record, rev) = current(state, &item)?;
     let mismatch = || Error::new(409, "NAME_INVALID", "repository delete identity mismatch");
     if record.name != repo
         || expected.is_some_and(|id| id != record.incarnation)
@@ -201,14 +199,10 @@ pub(crate) fn recover_deletes(state: &State, limit: usize) -> Result<()> {
         .map_err(map_table_err)?;
     *state.tables.repo_after.lock() = page.last_evaluated_key;
     for item in page.items {
-        let Ok(Some((record, rev))) = lifecycle::current(state, &item) else {
+        let Ok((record, rev)) = current(state, &item) else {
             continue;
         };
-        if !record.migrating_blobs
-            && matches!(
-                record.delete_operation,
-                Some(DeleteOperation::IfEmpty { .. } | DeleteOperation::Force { .. })
-            )
+        if record.delete_operation.is_some()
             && let Some(_guard) = state.try_lock_repository(&record.name)
         {
             // Failed writes leave the exact fence for the next pass.

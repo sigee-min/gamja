@@ -12,7 +12,7 @@ mod ddl;
 mod ddl_generation;
 pub mod gc_roots;
 #[cfg(test)]
-mod history_backfill_tests;
+mod history_index_tests;
 mod hot_cache;
 pub mod hybrid;
 pub mod hybrid_search;
@@ -94,7 +94,6 @@ pub struct TableEngine {
     pub(crate) kv_retirement_resume: Arc<Mutex<Option<Vec<u8>>>>,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
-    history_backfill_error: Arc<Mutex<Option<Arc<model::Error>>>>,
     ensure_lock: Arc<Mutex<()>>,
     schema_catalog: SchemaCatalog,
     vector_registry: VectorIndexRegistry,
@@ -157,7 +156,7 @@ impl TableEngine {
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]
         let spfresh_indexes = Arc::clone(vector_registry.spfresh_indexes());
-        let engine = Self {
+        Self {
             store,
             bridge,
             default_partition_id: PartitionId(1),
@@ -172,7 +171,6 @@ impl TableEngine {
             active_publications: Default::default(),
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
-            history_backfill_error: Arc::default(),
             ensure_lock: Arc::new(Mutex::new(())),
             schema_catalog,
             vector_registry,
@@ -184,11 +182,7 @@ impl TableEngine {
 
             #[cfg(test)]
             spfresh_indexes,
-        };
-        if let Err(error) = engine.backfill_branch_history_index_if_needed() {
-            *engine.history_backfill_error.lock() = Some(Arc::new(error));
         }
-        engine
     }
 
     /// Returns a cloned handle that enforces the given `(TableId, incarnation_fingerprint)`

@@ -295,17 +295,49 @@ fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
     assert_eq!(view.get(b"other")?.as_deref(), Some(b"stable".as_slice()));
     assert_eq!(view.get(b"other\0new")?, None);
     let (diff, _) = branches.diff_branches_with_stats(&DiffBranchReq {
-        source_branch: id,
+        source_branch: id.clone(),
         target_branch: BranchId::main(),
         cursor: None,
         limit: Some(32),
     })?;
     assert!(diff.entries.is_empty());
+
+    // Neither an empty overlay nor a cached scan proves absence after loss of the index.
+    let store = branches.store();
+    store.transaction(|tx| tx.delete(branch::keys::HIST_GEN_MARKER))?;
+    let generation = store.generation()?;
+    assert!(
+        branches
+            .diff_branches_with_stats(&DiffBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                cursor: None,
+                limit: Some(32),
+            })
+            .is_err()
+    );
+    assert!(
+        branches
+            .merge_branch(&MergeBranchReq {
+                source_branch: id.clone(),
+                target_branch: BranchId::main(),
+                strategy: MergeStrategy::FailOnConflict,
+                merge_id: None,
+            })
+            .is_err()
+    );
+    assert!(
+        branches
+            .delete_branch(&DeleteBranchReq { branch_id: id })
+            .is_err()
+    );
+    assert_eq!(store.generation()?, generation);
+    assert!(branch::min_active_pin_generation(&store.snapshot()?)?.is_some());
     Ok(())
 }
 
 #[test]
-fn ordered_history_migrates_both_spaces_and_pages_binary_neighbors() -> model::Result<()> {
+fn ordered_history_reopens_both_spaces_and_pages_binary_neighbors() -> model::Result<()> {
     use branch::keys as k;
     use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
     let dir = tempfile::tempdir()?;
@@ -338,37 +370,33 @@ fn ordered_history_migrates_both_spaces_and_pages_binary_neighbors() -> model::R
         for user in users {
             parent.put(user, b"replacement")?;
         }
-        let snap = store.snapshot()?;
-        // Recreate a pre-upgrade image, including the already-ready generation index.
-        for (hk, hv) in &snap.scan_prefix(k::HIST, None, 32)?.entries {
-            let (user, g) = k::decode_branch_hist_key(hk)?;
-            let old = [k::LEGACY_HIST, &user, &[0], &g.to_be_bytes()].concat();
-            store.commit_kv_ops(
-                &[KvOp::Put(&old, hv), KvOp::Delete(hk)],
-                DEFAULT_KV_COMMIT_TIMEOUT,
-            )?;
+        for prefix in [
+            b"\x82branch_hist/".as_slice(),
+            b"\x82branch_ohist/",
+            b"\x82branch_hgen_meta/cursor",
+        ] {
+            store.commit_kv_ops(&[KvOp::Put(prefix, b"obsolete")], DEFAULT_KV_COMMIT_TIMEOUT)?;
+            let generation = store.generation()?;
+            let reopened = BranchStore::new(store.clone());
+            assert!(
+                reopened
+                    .open_view(&main, Some(AsOfPoint::Generation(cut)))
+                    .is_err()
+            );
+            assert!(reopened.changed_since(None, 0, None, 8).is_err());
+            assert!(reopened.put_main(b"k", b"write").is_err());
+            assert!(reopened.prune_history_through(None).is_err());
+            assert_eq!(store.generation()?, generation);
+            assert_eq!(store.get(prefix)?.as_deref(), Some(b"obsolete".as_slice()));
+            store.commit_kv_ops(&[KvOp::Delete(prefix)], DEFAULT_KV_COMMIT_TIMEOUT)?;
         }
-        for (hk, hv) in &snap.scan_prefix(k::OHIST, None, 32)?.entries {
-            let (owner, user, g) = k::decode_branch_ohist_key(hk)?;
-            assert_eq!(owner, id);
-            let old = [k::LEGACY_OHIST, b"parent\0", &user, &[0], &g.to_be_bytes()].concat();
-            store.commit_kv_ops(
-                &[KvOp::Put(&old, hv), KvOp::Delete(hk)],
-                DEFAULT_KV_COMMIT_TIMEOUT,
-            )?;
-        }
-        assert!(!branch::backfill_history_index_step(&store, 1)?.finished);
-        assert!(
-            matches!(branches.open_view(&main,Some(AsOfPoint::Generation(cut))),Err(e) if branch::is_branch_history_index_pending(&e))
-        );
     }
     for _ in 0..2 {
         let store = Arc::new(Store::open(std::slice::from_ref(&path), Limits::default())?);
+        let generation = store.generation()?;
         let branches = BranchStore::new(store.clone());
+        assert_eq!(store.generation()?, generation);
         let snap = store.snapshot()?;
-        for prefix in [k::LEGACY_HIST, k::LEGACY_OHIST] {
-            assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
-        }
         assert!(!snap.scan_prefix(k::OHIST, None, 1)?.entries.is_empty());
         for (target, at) in [(&main, Some(AsOfPoint::Generation(cut))), (&child, None)] {
             let view = branch::View::open_branch(&snap, target, at)?;
@@ -428,13 +456,25 @@ fn exact_history_miss_visits_no_binary_neighbors() -> model::Result<()> {
                     &(batch * 100 + i).to_be_bytes(),
                 ]
                 .concat();
-                k::branch_hist_key(&user, 5)
+                k::branch_hist_pair_keys(&user, 5)
             })
             .collect::<model::Result<Vec<_>>>()?;
-        let ops = keys
+        let change = k::HistoryChangeKind::Put.encode();
+        let mut ops = keys
             .iter()
-            .map(|key| volume::KvOp::Put(key, &[k::OVERLAY_TOMBSTONE]))
+            .flat_map(|(key, index)| {
+                [
+                    volume::KvOp::Put(key, &[k::OVERLAY_TOMBSTONE]),
+                    volume::KvOp::Put(index, &change),
+                ]
+            })
             .collect::<Vec<_>>();
+        if batch == 0 {
+            ops.push(volume::KvOp::Put(
+                k::HIST_GEN_MARKER,
+                &k::HIST_GEN_MARKER_VALUE,
+            ));
+        }
         store.commit_kv_ops(&ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
     }
     let snap = store.snapshot()?;
@@ -614,9 +654,7 @@ fn interrupted_prune_persists_the_exact_committed_floor() -> model::Result<()> {
     branches.put_main(b"k", b"last")?;
     let interrupted =
         branch::prune_history_through_with(&store, branch::PruneOwner::Pool, None, 2, |ops| {
-            branch::commit_backfill_ops_with(&store, ops, |guards, batch| {
-                store.commit_kv_ops_checked(guards, batch, volume::DEFAULT_KV_COMMIT_TIMEOUT)
-            })?;
+            store.commit_kv_ops(ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)?;
             Err(model::Error::OutcomeUnknown(
                 "lost batch acknowledgement".into(),
             ))
@@ -2815,7 +2853,8 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
 }
 
 #[test]
-fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Result<()> {
+fn branch_store_history_index_tracks_drift_gc_and_rejects_incomplete_history() -> model::Result<()>
+{
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("branch-hgen.img"), 64 << 20);
     let branches = BranchStore::new(Arc::clone(&store));
@@ -2873,7 +2912,6 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
     );
     drop(snap);
 
-    // Simulate legacy pre-existing `_hist` without marker: opening BranchStore backfills automatically.
     let hk = branch::keys::branch_hist_key(b"ns1/legacy", 55)?;
     store.commit_kv_ops(
         &[
@@ -2883,12 +2921,16 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
         ],
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
+    let generation = store.generation()?;
     let reopened = BranchStore::new(Arc::clone(&store));
-    let drift = reopened.changed_since(Some(b"ns1/"), 0, None, 16)?;
-    assert_eq!(drift.keys.len(), 1);
-    assert_eq!(drift.keys[0].generation, 55);
-    assert_eq!(drift.keys[0].key, b"ns1/legacy");
-    assert_eq!(drift.keys[0].change, branch::keys::HistoryChangeKind::Put);
+    assert!(reopened.changed_since(Some(b"ns1/"), 0, None, 16).is_err());
+    assert!(reopened.prune_history_through(None).is_err());
+    assert!(reopened.put_main(b"ns1/legacy", b"overwrite").is_err());
+    assert_eq!(store.generation()?, generation);
+    assert_eq!(
+        store.get(&hk)?.as_deref(),
+        Some([branch::keys::OVERLAY_TOMBSTONE].as_slice())
+    );
     Ok(())
 }
 

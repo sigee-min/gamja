@@ -115,17 +115,14 @@ mod tests {
 
     #[tokio::test]
     async fn blob_head_reply_preserves_range_headers_without_streaming() {
-        let (gateway, objects, allow_stream) = head_reply_fixture();
-        let dataset = gateway.state.config.dataset;
-        crate::storage::repos::tests::legacy(&gateway.state, "repo");
+        let (gateway, _, allow_stream) = head_reply_fixture();
         let digest = wire::sha(b"abcdefg");
         let empty_digest = wire::sha(b"");
-        objects
-            .put_bytes(dataset, &wire::blob_key("repo", &digest), b"abcdefg")
-            .unwrap();
-        objects
-            .put_bytes(dataset, &wire::blob_key("repo", &empty_digest), b"")
-            .unwrap();
+        allow_stream.store(true, Ordering::Relaxed);
+        for bytes in [b"abcdefg".as_slice(), b""] {
+            crate::storage::repos::tests::publish_blob(&gateway.state, "repo", bytes);
+        }
+        allow_stream.store(false, Ordering::Relaxed);
         let blob = |method, digest: &str, headers| {
             gateway.blob("repo".into(), digest.into(), method, headers)
         };

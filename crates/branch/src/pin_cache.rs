@@ -388,7 +388,7 @@ impl<T> Domain<T> {
     }
 }
 
-/// History backfill and GC take this after the catalog lock and before storage.
+/// History GC takes this after the catalog lock and before storage.
 pub type HistoryMaintenanceLock = StoreLock<()>;
 pub type HistoryMaintenanceGuard<'a> = StoreGuard<'a, ()>;
 

@@ -3,9 +3,9 @@
 
 use bytes::Bytes;
 pub use contracts::branch_cow::{
-    FORK_TS, FORK_WRITE_TS, HIST_GEN, HistoryChangeKind, LEGACY_HIST, LEGACY_OHIST,
-    branch_hist_gen_key, branch_hist_key, branch_hist_pair_keys, branch_hist_prefix,
-    decode_history_change_kind, history_bound, history_namespace, history_prefix,
+    FORK_TS, FORK_WRITE_TS, HIST_GEN, HIST_GEN_MARKER, HistoryChangeKind, branch_hist_gen_key,
+    branch_hist_key, branch_hist_pair_keys, branch_hist_prefix, decode_history_change_kind,
+    history_bound, history_namespace, history_prefix,
 };
 use contracts::{
     branch::{BranchId, BranchRef},
@@ -29,7 +29,7 @@ pub const TS: &[u8] = BRANCH_TS_PREFIX;
 pub const OVERLAY: &[u8] = BRANCH_OVERLAY_PREFIX;
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hi2/<escaped_key>\0\0<gen_u64_be>`.
 pub const HIST: &[u8] = BRANCH_HIST_PREFIX;
-/// Metadata prefix for the generation-ordered branch history change index (`ready` marker & backfill cursor).
+/// Metadata prefix for the generation-ordered branch history change index.
 pub const HIST_GEN_META: &[u8] = b"\x82branch_hgen_meta/";
 // Pruning permanently invalidates earlier cuts, even if the change index
 // is dropped and rebuilt. Keep its per-owner floors outside index metadata.
@@ -45,10 +45,6 @@ pub fn history_floor(snap: &volume::Snapshot, key: &[u8]) -> Result<u64> {
         .unwrap_or_default())
 }
 
-/// Durable format-ready marker written once `\x82branch_hgen/` covers all retained `\x82branch_hi2/`.
-pub const HIST_GEN_MARKER: &[u8] = b"\x82branch_hgen_meta/ready";
-/// Durable resumable backfill cursor pointing to the last indexed `\x82branch_hi2/` key.
-pub const HIST_GEN_CURSOR: &[u8] = b"\x82branch_hgen_meta/cursor";
 /// Current on-disk format version stored in [`HIST_GEN_MARKER`].
 pub const HIST_GEN_FORMAT_VERSION: u16 = 1;
 /// Encoded marker bytes for [`HIST_GEN_FORMAT_VERSION`].
@@ -123,6 +119,13 @@ pub enum OverlayHistoryEntry<'a> {
     Absent,
 }
 
+// Reserve obsolete namespaces so user writes cannot create unreadable history.
+pub(crate) const UNSUPPORTED_HISTORY: [&[u8]; 3] = [
+    b"\x82branch_hist/",
+    b"\x82branch_ohist/",
+    b"\x82branch_hgen_meta/cursor",
+];
+
 /// Returns `true` if `key` belongs to internal branch catalog/overlay metadata.
 pub fn is_internal_branch_key(key: &[u8]) -> bool {
     key.starts_with(META)
@@ -133,8 +136,9 @@ pub fn is_internal_branch_key(key: &[u8]) -> bool {
         || key.starts_with(contracts::branch_cow::pins::PREFIX)
         || key.starts_with(contracts::branch_cow::pins::RETIRE_FENCE_PREFIX)
         || key.starts_with(OVERLAY)
-        || key.starts_with(LEGACY_HIST)
-        || key.starts_with(LEGACY_OHIST)
+        || UNSUPPORTED_HISTORY
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
         || key.starts_with(HIST)
         || key.starts_with(HIST_GEN)
         || key.starts_with(HIST_GEN_META)
@@ -423,8 +427,7 @@ pub fn decode_branch_hist_gen_key(key: &[u8]) -> Result<(u64, &[u8])> {
 pub use crate::change_index::{
     BranchHistoryIndexPending, ChangeEntry, ChangePage, ChangeScanStats,
     branch_history_index_pending, changed_since, changed_since_counted,
-    is_branch_history_index_pending, is_history_index_ready, needs_history_index_backfill,
-    should_stamp_ready_marker,
+    is_branch_history_index_pending, is_history_index_ready, should_stamp_ready_marker,
 };
 
 /// Prefix for all overlay pre-images belonging to `branch_id`: `\x82branch_oh2/<branch_id>\0`.

@@ -799,7 +799,7 @@ async fn ecr_images_batch_ops_and_oci_cross_protocol_roundtrip() {
 }
 
 #[tokio::test]
-async fn ecr_backward_compatible_with_legacy_repo_marker_rows() {
+async fn ecr_rejects_legacy_repo_marker_rows() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-legacy.img"));
     let srv = Running::start(&p).await;
@@ -836,11 +836,8 @@ async fn ecr_backward_compatible_with_legacy_repo_marker_rows() {
         Some("reader"),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(body["repositories"][0]["repositoryName"], "legacy/repo");
-    assert_eq!(body["repositories"][0]["imageTagMutability"], "MUTABLE");
-    assert_eq!(body["repositories"][0]["createdAt"], 0);
-
+    assert_eq!(status, 400);
+    assert_eq!(body["__type"], "InvalidParameterException");
     let (status, _, del) = ecr_call(
         &srv,
         "DeleteRepository",
@@ -848,8 +845,26 @@ async fn ecr_backward_compatible_with_legacy_repo_marker_rows() {
         Some("writer"),
     )
     .await;
-    assert_eq!(status, 200);
-    assert_eq!(del["repository"]["repositoryName"], "legacy/repo");
+    assert_eq!(status, 400);
+    assert_eq!(del["__type"], "InvalidParameterException");
+    let row = srv
+        .tables
+        .tables()
+        .get_item(&GetItemReq {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("repos".into()),
+                sk: Some(KeyScalar::String("legacy/repo".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    assert_eq!(row["val"], AttributeValue::B(b"legacy/repo".to_vec()));
+    assert_eq!(row["rev"], AttributeValue::B(rev.0.to_vec()));
 
     srv.stop().await;
 }

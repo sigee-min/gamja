@@ -827,7 +827,8 @@ fn delete_all_prefix(store: &Store, prefix: &[u8]) {
 }
 
 #[tokio::test]
-async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_index_or_toast() {
+async fn maintenance_lock_serializes_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_index_or_toast()
+ {
     let f = MultiShardFixture::new();
     let main_sess = MultiShardFixture::session("postgres");
 
@@ -866,20 +867,8 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
     assert_eq!(f.slab.live_refcounts(), 2);
 
     let shard = find_store_with_rdb_history(&f);
-    // Remove branch pin + clear `HIST_GEN` + delete `HIST_GEN_MARKER` to simulate a legacy
-    // unbackfilled shared shard where RDB history GC is eligible to delete the RDB pre-image.
     delete_all_prefix(&shard, bkeys::PIN);
-    delete_all_prefix(&shard, bkeys::HIST_GEN);
-    shard
-        .commit_kv_ops(
-            &[volume::KvOp::Delete(bkeys::HIST_GEN_MARKER)],
-            volume::DEFAULT_KV_COMMIT_TIMEOUT,
-        )
-        .unwrap();
-
-    // Direction A: Backfill plans first and pauses inside commit while RDB history GC arrives on
-    // another thread. Serialization via `history_maintenance_lock` must prevent RDB GC from
-    // deleting between planning and commit (which would otherwise resurrect an orphaned `hist_gen/`).
+    // Hold the same lock as a pruning pass on the shared store.
     let (commit_entered_tx, commit_entered_rx) = std::sync::mpsc::channel();
     let shard_gc = Arc::clone(&shard);
     let slab_gc = Arc::clone(&f.slab);
@@ -890,7 +879,8 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
 
     let hist_lock = branch::history_maintenance_lock(&shard);
     let before_waiters = hist_lock.contended_waiters();
-    let step = branch::backfill_history_index_step_with(&shard, 32, |ops| {
+    {
+        let _guard = hist_lock.lock();
         commit_entered_tx.send(()).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while hist_lock.contended_waiters() == before_waiters {
@@ -900,17 +890,15 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
             );
             std::thread::yield_now();
         }
-        let kv_ops: Vec<volume::KvOp<'_>> = ops
-            .iter()
-            .map(|op| match op {
-                branch::BackfillOp::Put(k, v) => volume::KvOp::Put(k.as_slice(), v.as_slice()),
-                branch::BackfillOp::Delete(k) => volume::KvOp::Delete(k.as_slice()),
-            })
-            .collect();
-        shard.commit_kv_ops(&kv_ops, volume::DEFAULT_KV_COMMIT_TIMEOUT)
-    })
-    .unwrap();
-    assert!(step.finished);
+        let snap = shard.snapshot().unwrap();
+        assert!(
+            !branch::changed_since(&snap, None, 0, None, 64)
+                .unwrap()
+                .keys
+                .is_empty()
+        );
+        assert_eq!(f.slab.live_refcounts(), 2);
+    }
 
     let pruned = gc_handle.join().expect("RDB GC thread must not panic");
     assert!(pruned >= 1);
@@ -922,7 +910,7 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
             .unwrap()
             .keys
             .is_empty(),
-        "zero orphaned hist_gen entries may remain after racing backfill and RDB GC"
+        "zero orphaned hist_gen entries may remain after RDB GC"
     );
     drop(snap);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);

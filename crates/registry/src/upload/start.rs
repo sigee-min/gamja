@@ -34,7 +34,7 @@ pub(crate) fn create(state: &State, repo: &str, owner: &str) -> Result<Upload> {
                 id: id.clone(),
                 repo: repo.into(),
                 incarnation: marker.incarnation.clone(),
-                dataset: Some(marker.dataset),
+                dataset: marker.dataset,
             },
             owner: owner.into(),
             bytes: 0,

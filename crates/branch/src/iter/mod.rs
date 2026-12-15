@@ -243,14 +243,40 @@ mod tests {
         for n in [64, 128] {
             let dir = tempfile::tempdir().unwrap();
             let group = Group::create_image(dir.path().join("paging.img"), 32 << 20).unwrap();
-            let store = Store::new(group, Limits::default()).unwrap();
+            let store = Store::new(
+                group,
+                Limits {
+                    max_write_operations: 1024,
+                    ..Limits::default()
+                },
+            )
+            .unwrap();
             let mut latest = Vec::new();
             let mut older = Vec::new();
             store
                 .transaction_wait(Duration::from_secs(5), |tx| {
+                    tx.put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE)?;
                     tx.put(keys::MAIN_LAST_GEN, &3_u64.to_be_bytes())?;
                     for i in 0..n {
                         let key = format!("k/{i:03}").into_bytes();
+                        let last = match i % 8 {
+                            0 | 2 => 3,
+                            1 => 2,
+                            _ => 1,
+                        };
+                        for generation in 1..=last {
+                            let change = if (i % 8 == 0 && generation == 3)
+                                || (i % 8 == 1 && generation == 1)
+                            {
+                                keys::HistoryChangeKind::Delete
+                            } else {
+                                keys::HistoryChangeKind::Put
+                            };
+                            tx.put(
+                                &keys::branch_hist_gen_key(generation, &key)?,
+                                &change.encode(),
+                            )?;
+                        }
                         tx.put(
                             &keys::branch_hist_key(&key, 1)?,
                             &keys::encode_live_value(b"stale")?,

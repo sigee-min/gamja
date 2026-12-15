@@ -352,7 +352,7 @@ fn concurrent_hot_stripe_refills() {
             binding: upload::Binding {
                 id: id.clone(),
                 repo: REPO.into(),
-                dataset: Some(marker.dataset),
+                dataset: marker.dataset,
                 incarnation: marker.incarnation.clone(),
             },
             owner: "writer".into(),
