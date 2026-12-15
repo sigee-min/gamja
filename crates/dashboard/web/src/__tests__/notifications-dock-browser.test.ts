@@ -458,7 +458,7 @@ function spawnChrome(userDataDir: string): ChildProcess {
       '--no-default-browser-check',
       '--remote-debugging-pipe',
       `--user-data-dir=${userDataDir}`,
-      'about:blank',
+      '--no-startup-window',
     ],
     // Give this disposable browser and its helpers a test-owned process group.
     {
@@ -553,7 +553,7 @@ class HeadlessChromeSession {
     number,
     { resolve: (value: unknown) => void; reject: (err: Error) => void }
   >();
-  private readonly eventListeners = new Map<string, Array<(params: unknown) => void>>();
+  private pageLoaded?: () => void;
   private readonly pageErrors: string[] = [];
 
   private constructor(private readonly userDataDir: string) {}
@@ -586,13 +586,7 @@ class HeadlessChromeSession {
         )?.exceptionDetails;
         this.pageErrors.push(details?.exception?.description ?? details?.text ?? 'Unknown page error');
       }
-      if (payload.method) {
-        const listeners = this.eventListeners.get(payload.method);
-        if (!listeners) return;
-        for (const listener of listeners) {
-          listener(payload.params);
-        }
-      }
+      if (payload.method === 'Page.loadEventFired') this.pageLoaded?.();
     });
     const disconnected = () => {
       const error = new Error('Chrome DevTools WebSocket disconnected');
@@ -730,15 +724,12 @@ class HeadlessChromeSession {
       diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4096);
     });
     const ready = setTimeout(() => {
-      this.stopped.abort(new Error(`Chrome did not publish its startup page.\n${diagnostics}`));
+      this.stopped.abort(new Error(`Chrome did not answer Target.createTarget.\n${diagnostics}`));
     }, 15_000);
-    // Chrome already starts with about:blank. Subscribe before discovery
-    // so both an existing page and one created during startup are reported.
-    const [page] = await Promise.all([
-      this.waitForEvent('Target.targetCreated', 15_000),
-      this.send('Target.setDiscoverTargets', { discover: true, filter: [{ type: 'page' }] }),
-    ]).finally(() => clearTimeout(ready));
-    const { targetInfo: { targetId } } = page as { targetInfo: { targetId: string } };
+    // A live pipe doesn't imply a page exists. Create the only tab and attach
+    // by the command's returned ID, independent of target discovery events.
+    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })
+      .finally(() => clearTimeout(ready))) as { targetId: string };
     const { sessionId } = (await this.send('Target.attachToTarget', {
       targetId,
       flatten: true,
@@ -750,7 +741,7 @@ class HeadlessChromeSession {
     await this.setViewport(1280, 800);
 
     await Promise.all([
-      this.waitForEvent('Page.loadEventFired', 20_000),
+      this.waitForPageLoad(),
       this.sendToPage('Page.navigate', { url }),
     ]);
 
@@ -773,31 +764,27 @@ class HeadlessChromeSession {
     `);
   }
 
-  private waitForEvent(method: string, timeoutMs: number): Promise<unknown> {
+  private waitForPageLoad(): Promise<void> {
     const signal = this.stopped.signal;
     signal.throwIfAborted();
-    return new Promise((resolveEvent, rejectEvent) => {
-      const timer = setTimeout(() => {
-        cleanup();
-        rejectEvent(new Error(`Timed out waiting for CDP event ${method}`));
-      }, timeoutMs);
-      const list = this.eventListeners.get(method) ?? [];
+    return new Promise<void>((resolveLoad, rejectLoad) => {
       const cleanup = () => {
         clearTimeout(timer);
         signal.removeEventListener('abort', abort);
-        const remaining = (this.eventListeners.get(method) ?? []).filter((fn) => fn !== handler);
-        this.eventListeners.set(method, remaining);
+        this.pageLoaded = undefined;
       };
       const abort = () => {
         cleanup();
-        rejectEvent(signal.reason);
+        rejectLoad(signal.reason);
       };
-      const handler = (params: unknown) => {
+      const timer = setTimeout(() => {
         cleanup();
-        resolveEvent(params);
+        rejectLoad(new Error('Timed out waiting for CDP event Page.loadEventFired'));
+      }, 20_000);
+      this.pageLoaded = () => {
+        cleanup();
+        resolveLoad();
       };
-      list.push(handler);
-      this.eventListeners.set(method, list);
       signal.addEventListener('abort', abort, { once: true });
     });
   }
@@ -926,10 +913,9 @@ class NavigationRejectingSocket extends EventTarget implements DevToolsSocket {
   send(data: string) {
     const { id, method, sessionId, params } = JSON.parse(data);
     switch (method) {
-      case 'Target.setDiscoverTargets':
-        expect(params.filter).toEqual([{ type: 'page' }]);
-        this.respond({ method: 'Target.targetCreated', params: { targetInfo: { targetId: 'target' } } });
-        return this.respond({ id, result: {} });
+      case 'Target.createTarget':
+        expect(params).toEqual({ url: 'about:blank' });
+        return this.respond({ id, result: { targetId: 'target' } });
       case 'Target.attachToTarget':
         expect(params.targetId).toBe('target');
         return this.respond({ id, result: { sessionId: 'attached' } });
