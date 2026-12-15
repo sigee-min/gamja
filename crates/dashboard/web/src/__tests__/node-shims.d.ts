@@ -44,7 +44,7 @@ declare module 'node:child_process' {
   export function spawn(
     command: string,
     args: readonly string[],
-    options?: { detached?: boolean; stdio?: readonly string[] },
+    options?: { detached?: boolean; stdio?: readonly string[]; env?: Record<string, string | undefined> },
   ): ChildProcess;
 }
 
@@ -64,6 +64,7 @@ declare module 'node:path' {
 
 declare const __dirname: string;
 declare const process: {
+  platform: string;
   execPath: string;
   env: Record<string, string | undefined>;
   kill(pid: number, signal: string | number): void;

@@ -111,13 +111,16 @@ pub(super) fn init_data_services(
         Arc::clone(&autorag_rpc),
         controller_enabled,
     ));
-    s3_event_registry.refresh()?;
-    router.attach_s3_event_subscribers(s3_event_registry.lookup_view())?;
+    // A rejoining follower cannot read leader-only platform tables. Use
+    // the same commit-time subscription policy as a role transition.
+    let subscribers = s3_event_registry.lookup_view();
+    subscribers.refresh()?;
+    router.attach_s3_event_subscribers(subscribers)?;
     let refresh = s3_event_registry.refresh_hook();
     table_router.attach_s3_notifications_hook(Arc::clone(&refresh));
     autorag_rpc.attach_policy_change_hook(refresh);
     // Release deferred approval checkpoints only after every shard's MetadataStore has the
-    // hydrated subscriber registry attached, so replayed journal entries emit outbox events.
+    // subscriber lookup attached, so replayed journal entries emit outbox events.
     storage.approval_workers.enable_checkpoints();
 
     let quota = Arc::new(AgentQuotaRuntime::new(Arc::clone(router), catalog.clone())?);
