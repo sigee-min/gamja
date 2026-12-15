@@ -25,7 +25,16 @@ declare module 'node:os' {
 }
 
 declare module 'node:child_process' {
+  interface ChildPipe {
+    destroy(): void;
+    on(event: 'error' | 'end', listener: () => void): void;
+    on(event: 'data', listener: (chunk: string) => void): void;
+  }
   export interface ChildProcess {
+    stdio: {
+      3?: ChildPipe & { write(data: string): boolean };
+      4?: ChildPipe & { setEncoding(encoding: 'utf8'): void };
+    };
     stderr: {
       on(event: 'data', listener: (chunk: { toString(encoding?: string): string }) => void): void;
     } | null;

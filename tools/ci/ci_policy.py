@@ -122,7 +122,7 @@ REPORT_ARTIFACT_YML = REPORT_ARTIFACT + "-${{ github.run_attempt }}-${{ matrix.j
 BUILD_REPORT_ARTIFACT_YML = "build-report-${{ github.run_attempt }}"
 REPORT_RETENTION_DAYS = 30
 
-# Tests owned by the metrics unit instead of the bench package's fast run.
+# Tests owned by the metrics unit during full runs.
 # Partition invariant (checked by `verify_partitions` and `sync_nextest_filters.sh --check`):
 #   fast runs use `-E "(default() - (<METRICS_TEST_FILTER>)) & (<packages>)"`, the metrics unit
 #   runs `-E "default() & (<METRICS_TEST_FILTER>)"` under profile.fast, and durability runs
@@ -130,7 +130,10 @@ REPORT_RETENTION_DAYS = 30
 #   a disjoint package set (or the disjoint `count:k/N` shards of one package) whose union is
 #   the workspace. Hence the union of all test jobs equals the unsharded run.
 METRICS_BINARY = "ci_metrics"
-METRICS_TEST_FILTER = f"package({METRICS_PACKAGE}) & binary({METRICS_BINARY})"
+# Archive ownership is binary-granular. Keep the slow LLM latency assertions
+# with their integration fixture, outside the concurrent smoke/fast run.
+METRICS_TARGETS = ((METRICS_PACKAGE, METRICS_BINARY), ("gamja-autopilot", "integration"))
+METRICS_TEST_FILTER = " | ".join(f"(package({pkg}) & binary({name}))" for pkg, name in METRICS_TARGETS)
 
 # The deployment manifest owns MSA binaries; the bench target is metrics-only.
 HOTPATH_BINARY = "gamja-ci-metrics"
@@ -155,6 +158,9 @@ def staged_binaries(scope: dict[str, Any]) -> tuple[str, ...]:
     return tuple(sorted(selected))
 
 
+# upload-artifact excludes dotfiles. Transport the original fingerprint
+# alongside the assets and restore its Cargo filename before running smoke.
+UI_STAMP = "gamja-inputs.ci"
 RUNTIME_FILES: dict[str, tuple[str, ...]] = {"dashboard": UI_DIST_DIRS}
 
 
