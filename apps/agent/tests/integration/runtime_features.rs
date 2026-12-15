@@ -1026,7 +1026,8 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         r#"{"policy_id":"console-dlq-1","source_bucket":"kbase","prefix_filter":"notes/","target_table":"rag_dlq_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
     .into_policy(1_700_000_000_000)?;
-    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(bm25_pol.clone()))?;
+    // Seed before subscribing so the object outbox and explicit enqueue cannot
+    // each create a DLQ entry for the same replay fixture.
     objs.put_object_bytes(
         ds,
         "notes/replay.md",
@@ -1035,6 +1036,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         &[],
     )?
     .into_info();
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(bm25_pol.clone()))?;
     let evt = CloudEvent::new(
         "evt-dlq-1",
         "gamja/gw-s3",
@@ -1048,9 +1050,7 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         event: evt,
         dataset_hint_id: Some(ds.0),
     })?;
-    assert!(wait_for(5, || rt
-        .list_auto_rag_dlq(Some("console-dlq-1"), DLQ_PAGE_SIZE, None)
-        .is_ok_and(|page| page.entries.len() == 1)));
+    rag_rpc.call(&AutoRagRpcReq::DrainNow)?;
     let dlq_via_rpc = match rag_rpc.call(&AutoRagRpcReq::ListPolicyDlq {
         policy_id: "console-dlq-1".into(),
         limit: None,
@@ -1503,15 +1503,6 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     // 2. Real Auto-RAG SSOT across Controller mTLS <-> Console mTLS <-> live AutoRagRuntime!
     let ctrl_rag = ctrl_pool.autorag_client(node.rpc_addr(), t)?;
     let con_rag = con_pool.autorag_client(node.rpc_addr(), t)?;
-    let preflight = AutoRagRpcReq::Mutate {
-        policy_id: "preflight".into(),
-        change: contracts::auto_rag::rpc::PolicyMutation::Preflight,
-    };
-    assert!(matches!(
-        ctrl_rag.call(&preflight),
-        Err(Error::Unauthorized)
-    ));
-    assert_eq!(con_rag.call(&preflight)?, AutoRagRpcResp::Preflight(vec![]));
     let s3_objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -1584,6 +1575,13 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     };
     assert_eq!(con_pols.len(), 1);
     assert_eq!(con_pols[0].policy_id, "ctrl-rag-3way");
+    let denied = AutoRagRpcReq::Mutate {
+        policy_id: con_pols[0].policy_id.clone(),
+        change: contracts::auto_rag::rpc::PolicyMutation::Delete {
+            expected: con_pols[0].binding.clone().unwrap(),
+        },
+    };
+    assert!(matches!(ctrl_rag.call(&denied), Err(Error::Unauthorized)));
 
     node.s3_event_dispatcher().unwrap().registry().refresh()?;
     s3_objs.put_object_bytes(

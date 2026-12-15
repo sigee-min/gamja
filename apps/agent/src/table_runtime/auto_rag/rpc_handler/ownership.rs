@@ -1,51 +1,26 @@
 use super::*;
 use crate::table_runtime::auto_rag::AutoRagRuntime;
-use contracts::auto_rag::{PolicyBinding, PolicyOwner, rpc::PolicyMutation};
+use contracts::auto_rag::{PolicyBinding, SourceOwner, rpc::PolicyMutation};
 
 impl AutoRagRuntime {
-    pub(in crate::table_runtime::auto_rag) fn require_migrated(&self) -> Result<()> {
-        if self
-            .zero_egress_worker()
-            .list_policies()?
-            .iter()
-            .any(|p| p.source_owner.is_some() && p.needs_adoption())
-        {
-            return Err(Error::conflict("Auto-RAG owner migration pending"));
-        }
-        Ok(())
+    pub(in crate::table_runtime::auto_rag) fn live_owner(
+        &self,
+        bucket: &str,
+    ) -> Result<SourceOwner> {
+        let reader = self.reader.load_full().ok_or(Error::Unauthorized)?;
+        let (account, instance) = reader.verified_owner(bucket)?.ok_or(Error::Unauthorized)?;
+        SourceOwner::verified(account, instance)
     }
 
-    fn migrate(&self, id: &str, change: PolicyMutation) -> Result<()> {
-        let mut epoch = self.policy_gate.write();
-        let old = self.get_policy(id)?.ok_or(Error::NotFound)?;
-        self.check_binding(&old)?;
-        let mut next = old.clone();
-        next.binding = Some(match change {
-            PolicyMutation::Adopt { principal } => {
-                let owner = PolicyOwner::Staged(principal);
-                if let Some(existing) = &old.binding {
-                    return if existing.owner == owner {
-                        Ok(())
-                    } else {
-                        Err(Error::conflict("ambiguous Auto-RAG owner"))
-                    };
-                }
-                PolicyBinding::new(owner)?
-            }
-            PolicyMutation::Activate { expected } => {
-                let active = expected.activate()?;
-                if old.binding.as_ref() == Some(&active) {
-                    return Ok(());
-                }
-                expected.check(&old)?;
-                active
-            }
-            _ => return Err(Error::Unauthorized),
-        });
-        self.zero_egress_worker()
-            .replace_policy(&next, Some(&old))?;
-        *epoch = epoch.saturating_add(1);
-        self.policy_epoch.store(*epoch, Ordering::Release);
+    pub(in crate::table_runtime::auto_rag) fn check_binding(
+        &self,
+        policy: &AutoRagPolicy,
+    ) -> Result<()> {
+        if policy.source_owner.is_some() {
+            policy.check_source(&self.live_owner(&policy.source_bucket)?)?;
+        } else if self.zero_egress_worker().has_source() {
+            return Err(Error::conflict("Auto-RAG source binding required"));
+        }
         Ok(())
     }
 }
@@ -86,13 +61,7 @@ impl AgentAutoRagRpc {
     }
 
     pub(super) fn mutate(&self, id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
-        validate_policy_id(id)?;
-        if !matches!(
-            &change,
-            PolicyMutation::Preflight | PolicyMutation::Rebind(_)
-        ) {
-            validate_free_form_policy_id(id)?;
-        }
+        validate_free_form_policy_id(id)?;
         let authority = self.authority_engine()?;
         let rt = authority.auto_rag();
         let status = |binding: &PolicyBinding| {
@@ -101,12 +70,6 @@ impl AgentAutoRagRpc {
             Ok::<_, Error>(Box::new(reply))
         };
         let response = match change {
-            PolicyMutation::Preflight => return self.preflight(rt),
-            PolicyMutation::Rebind(write) => return self.rebind(rt, id, *write),
-            change @ (PolicyMutation::Adopt { .. } | PolicyMutation::Activate { .. }) => {
-                rt.migrate(id, change)?;
-                AutoRagRpcResp::Unit
-            }
             PolicyMutation::Upsert {
                 provider_etag,
                 policy,

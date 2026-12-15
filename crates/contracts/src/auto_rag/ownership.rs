@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyOwner {
     User(String),
-    /// Durable adoption receipt. Never admissible until catalog coverage is verified.
-    Staged(String),
     /// Free-form policy created by a privileged non-Console peer.
     Operator,
 }
@@ -34,21 +32,11 @@ impl PolicyBinding {
     pub fn validate(&self) -> Result<()> {
         if self.incarnation.to_u128() == 0
             || self.revision == 0
-            || matches!(&self.owner,PolicyOwner::User(name)|PolicyOwner::Staged(name) if name.is_empty() || name.trim()!=name || name.len()>Self::MAX_OWNER_BYTES || name.chars().any(char::is_control))
+            || matches!(&self.owner,PolicyOwner::User(name) if name.is_empty() || name.trim()!=name || name.len()>Self::MAX_OWNER_BYTES || name.chars().any(char::is_control))
         {
             return Err(Error::Unauthorized);
         }
         Ok(())
-    }
-
-    pub fn activate(&self) -> Result<Self> {
-        let PolicyOwner::Staged(name) = &self.owner else {
-            return Err(Error::Unauthorized);
-        };
-        Ok(Self {
-            owner: PolicyOwner::User(name.clone()),
-            ..self.next_revision()?
-        })
     }
 
     pub fn next_revision(&self) -> Result<Self> {
@@ -84,15 +72,5 @@ impl PolicyBinding {
             return Err(Error::conflict("Auto-RAG policy changed"));
         }
         Ok(())
-    }
-}
-
-impl super::AutoRagPolicy {
-    pub fn needs_adoption(&self) -> bool {
-        !super::is_bucket_auto_index_policy_id(&self.policy_id)
-            && self
-                .binding
-                .as_ref()
-                .is_none_or(|b| matches!(b.owner, PolicyOwner::Staged(_)))
     }
 }

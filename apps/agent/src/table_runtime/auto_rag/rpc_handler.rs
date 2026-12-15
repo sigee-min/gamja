@@ -1,5 +1,4 @@
 mod ownership;
-mod recovery;
 use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
@@ -250,7 +249,6 @@ type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
 /// shard engine spawns.
 pub struct AgentAutoRagRpc {
     pub(super) providers: Arc<contracts::table::PlatformTableClient>,
-    reviews: parking_lot::Mutex<HashMap<contracts::Ulid, table::auto_rag::RecoverySnapshot>>,
     table_router: Arc<MicroStoreTableRouter>,
     table_target: Arc<dyn AutoRagTableTarget>,
     catalog_port: Arc<dyn AutoRagCatalogPort>,
@@ -276,7 +274,6 @@ impl AgentAutoRagRpc {
             table_router,
             table_target,
             catalog_port,
-            reviews: Default::default(),
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
@@ -319,13 +316,8 @@ impl AgentAutoRagRpc {
             rt.auto_rag()
                 .attach_catalog_port(Arc::clone(&self.catalog_port));
         }
-        let rag = rt.auto_rag();
-        if rag.migrated.get().is_none() {
-            let _gate = rag.policy_gate.write();
-            rag.zero_egress_worker()
-                .migrate_providers(|account, spec| rag.install_provider(account, spec).map(drop))?;
-            let _ = rag.migrated.set(());
-        }
+        // Reject an incompatible catalog before RPCs can create a target or publish a policy.
+        self.load_or_refresh_matcher(&rt)?;
         Ok(rt)
     }
 
@@ -557,7 +549,6 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
-                authority.auto_rag().require_migrated()?;
                 policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
                 if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
                     authority.auto_rag().check_binding(&old)?;

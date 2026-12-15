@@ -1,5 +1,5 @@
 use contracts::auto_rag::{
-    AutoRagStatusReply, PolicyBinding, PolicyOwner,
+    AutoRagStatusReply, PolicyBinding,
     rpc::{AutoRagDlqReplayReport, AutoRagRpcResp, PolicyMutation},
 };
 use model::{Error, Result};
@@ -11,28 +11,6 @@ pub fn mutate_fixture(
     change: PolicyMutation,
 ) -> Result<AutoRagRpcResp> {
     match change {
-        PolicyMutation::Preflight | PolicyMutation::Rebind(_) => Err(Error::Unauthorized),
-        PolicyMutation::Adopt { principal } => {
-            let rec = records.get_mut(id).ok_or(Error::NotFound)?;
-            let owner = PolicyOwner::Staged(principal);
-            if let Some(b) = &rec.policy.binding {
-                if b.owner != owner {
-                    return Err(Error::Unauthorized);
-                }
-            } else {
-                rec.policy.binding = Some(PolicyBinding::new(owner)?);
-            }
-            Ok(AutoRagRpcResp::Unit)
-        }
-        PolicyMutation::Activate { expected } => {
-            let rec = records.get_mut(id).ok_or(Error::NotFound)?;
-            let active = expected.activate()?;
-            if rec.policy.binding.as_ref() != Some(&active) {
-                expected.check(&rec.policy)?;
-                rec.policy.binding = Some(active);
-            }
-            Ok(AutoRagRpcResp::Unit)
-        }
         PolicyMutation::Upsert {
             provider_etag: _,
             policy,

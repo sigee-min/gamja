@@ -99,15 +99,7 @@ impl ConsoleUserNode {
     /// Bootstrap, wire the User Portal storage/upload/table/volume/webhook ports, and start
     /// `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
-        let (core, ()) = start_core(&config, None, |boot| {
-            let pool = boot.agent_pool();
-            let catalog =
-                crate::autorag_ops::AutoRagCatalogService::new(Some(pool.autorag_client()?));
-            catalog.migrate_owners(&crate::shared::owner_state::TableOwnerStateBackend::new(
-                pool.platform_tables(),
-            ))
-        })
-        .await?;
+        let (core, ()) = start_core(&config, None, |_| Ok(())).await?;
         let (uploads_engine, remote_uploads) = build_uploads(&config, &core.backends)?;
         let user_ops = Arc::new(build_user_ops(&config, &core)?);
         let backends = &core.backends;

@@ -37,24 +37,6 @@ pub struct AutoRagDlqReplayReport {
     pub replayed_ids: Vec<String>,
 }
 
-/// The opaque ticket binds the reviewed frame and job to this agent process.
-/// A restart or changed row requires another read-only inspection.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct RecoveryReview {
-    pub record: super::codec::RecoveryRecord,
-    pub ticket: crate::Ulid,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RecoveryWrite {
-    pub review: RecoveryReview,
-    pub source: super::SourceOwner,
-    pub credentials: Option<super::SecretRef>,
-    pub target_table: String,
-    pub binding: Option<super::PolicyBinding>,
-}
-
 /// Trusted Console supplies the authenticated principal on create only.
 /// All other mutations compare the complete binding from the authorized read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -73,14 +55,6 @@ pub enum PolicyMutation {
         entry_id: Option<String>,
         limit: usize,
     },
-    Activate {
-        expected: super::PolicyBinding,
-    },
-    Adopt {
-        principal: String,
-    },
-    Preflight,
-    Rebind(Box<RecoveryWrite>),
 }
 
 /// Typed binary-framed request routed to `/v1/autorag/call`.
@@ -170,7 +144,6 @@ pub enum AutoRagRpcResp {
     PolicyDlq(AutoRagPolicyDlqPage),
     BucketAutoIndexStatus(Box<BucketAutoIndexStatus>),
     ReconcileBucketAutoIndex(ReconcileBucketAutoIndexResp),
-    Preflight(Vec<RecoveryReview>),
 }
 
 pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {
@@ -193,6 +166,28 @@ pub fn decode_autorag_rpc_resp(bytes: &[u8]) -> Result<AutoRagRpcResp> {
 mod tests {
     use super::*;
     use model::binary::contract::assert_codec_contract;
+
+    #[test]
+    fn retired_mutations_and_replies_are_invalid_on_the_wire() -> Result<()> {
+        use serde_json::json;
+        for change in [
+            json!("Preflight"),
+            json!({"Adopt":{"principal":"alice"}}),
+            json!({"Activate":{"expected":{}}}),
+            json!({"Rebind":{}}),
+        ] {
+            let req = json!({"Mutate":{"policy_id":"docs","change":change}});
+            let wire = encode_rpc_wire(Magic::AutoRagRpcWire, &req)?;
+            assert!(decode_autorag_rpc_req(&wire).is_err());
+        }
+        let wire = encode_rpc_wire(Magic::AutoRagRpcWire, &json!({"Preflight":[]}))?;
+        assert!(decode_autorag_rpc_resp(&wire).is_err());
+        assert!(
+            serde_json::from_value::<crate::auto_rag::PolicyOwner>(json!({"Staged":"alice"}))
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn autorag_rpc_wire_codec_contract() {

@@ -44,40 +44,6 @@ pub(crate) struct TableOwnerStateBackend {
 }
 
 impl TableOwnerStateBackend {
-    /// Migration only. Normal Auto-RAG routes never access this partition.
-    pub(crate) fn legacy_rag_rows(&self) -> Result<BTreeMap<String, String>> {
-        let mut owners = BTreeMap::new();
-        let mut cursor = None;
-        for _ in 0..MAX_OWNER_SCAN_PAGES {
-            let page = self.record_page("autorag", cursor)?;
-            for row in page.rows {
-                let (id, raw) = row?;
-                contracts::auto_rag::validate_free_form_policy_id(&id)?;
-                let owner = String::from_utf8(raw)
-                    .map_err(|_| Error::corruption("invalid Auto-RAG owner"))?;
-                if owners.insert(id, owner).is_some() {
-                    return Err(Error::conflict("duplicate Auto-RAG owner"));
-                }
-            }
-            cursor = page.next;
-            if cursor.is_none() {
-                return Ok(owners);
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "incomplete Auto-RAG owner migration scan".into(),
-        ))
-    }
-
-    pub(crate) fn retire_rag_row(&self, id: &str) -> Result<()> {
-        self.delete_record("autorag", id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_rag_row(&self, id: &str, owner: &str) -> Result<()> {
-        self.put_record("autorag", id, owner.as_bytes())
-    }
-
     pub(crate) fn new(tables: PlatformTableClient) -> Self {
         Self { tables }
     }
