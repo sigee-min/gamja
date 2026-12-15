@@ -78,6 +78,7 @@ impl RegistryGatewayNode {
             authority.clone(),
             &config,
             Arc::clone(&sync_tracker),
+            gateway_kit::http::IdVaultStsClient::new(&config.id_vault_url, tls.clone())?,
         )?);
         let ecr_hook: Arc<dyn registry::ecr::EcrHook> = identity.ecr_hook();
         let authorizer: Arc<dyn registry::Authorizer> = custom_authorizer.unwrap_or(identity);

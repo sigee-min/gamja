@@ -8,6 +8,7 @@
 
 pub mod readiness;
 pub mod stack;
+pub mod web_identity;
 
 use super::ClusterTlsSlot;
 use bytes::Bytes;

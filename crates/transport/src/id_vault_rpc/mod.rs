@@ -5,7 +5,7 @@
 //! ([`dispatch`]) drive every id-vault peer RPC. These routes are internal transport routes,
 //! never the public SigV4/OIDC AWS Query XML endpoints.
 //!
-//! Extension point: a new id-vault peer RPC (for example `AssumeRoleWithWebIdentity`, #978)
+//! Extension point: a new id-vault peer RPC
 //! adds one [`IdVaultRpc`] variant (path + admitted roles, checked exhaustively at compile
 //! time), its `peer:RpcInvoke` grant in `PEER_POLICIES`, one wire DTO pair, and one
 //! [`IdVaultRpcHandler`] method. Authorization is never per-method: [`authorize`] is the only
@@ -16,9 +16,9 @@ mod wire;
 
 pub use server::{IdVaultRpcHandler, dispatch};
 pub use wire::{
-    AssumeRoleAsServiceRequest, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
-    ResolveServiceSecretRequest, ResolvedServiceSecret, RevokeStsCredentialRequest, Service,
-    ServiceStsCredentials,
+    AssumeRoleAsServiceRequest, AssumeRoleWithWebIdentityRequest, ImportAutoRagSecretRequest,
+    ImportedAutoRagSecret, ResolveServiceSecretRequest, ResolvedServiceSecret,
+    RevokeStsCredentialRequest, Service, ServiceStsCredentials,
 };
 
 use contracts::authz::{BEDROCK_SERVICE_PRINCIPAL, LAMBDA_SERVICE_PRINCIPAL};
@@ -29,6 +29,7 @@ use pki::{PeerPrincipal, PeerRole};
 pub const PATH_PREFIX: &str = "/v1/internal/id-vault/";
 pub const PATH_STS_ASSUME_ROLE_AS_SERVICE: &str =
     "/v1/internal/id-vault/sts/assume-role-as-service";
+pub const PATH_WEB_IDENTITY: &str = "/v1/internal/id-vault/sts/assume-role-with-web-identity";
 pub const PATH_STS_REVOKE_CREDENTIAL: &str = "/v1/internal/id-vault/sts/revoke-credential";
 pub const PATH_RESOLVE_SERVICE_SECRET: &str =
     "/v1/internal/id-vault/auto-rag/resolve-service-secret";
@@ -53,14 +54,24 @@ pub enum IdVaultRpc {
     ResolveServiceSecret,
     /// One-way migration of a legacy Auto-RAG embedding key.
     ImportAutoRagSecret,
+    AssumeRoleWithWebIdentity,
+}
+
+/// Required mint port for gateways accepting web-identity credentials.
+pub trait WebIdentityPort: Send + Sync {
+    fn assume_role_with_web_identity(
+        &self,
+        request: &AssumeRoleWithWebIdentityRequest,
+    ) -> impl Future<Output = Result<ServiceStsCredentials>> + Send;
 }
 
 impl IdVaultRpc {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::AssumeRoleAsService,
         Self::RevokeStsCredential,
         Self::ResolveServiceSecret,
         Self::ImportAutoRagSecret,
+        Self::AssumeRoleWithWebIdentity,
     ];
 
     pub const fn path(self) -> &'static str {
@@ -68,6 +79,7 @@ impl IdVaultRpc {
             Self::AssumeRoleAsService => PATH_STS_ASSUME_ROLE_AS_SERVICE,
             Self::RevokeStsCredential => PATH_STS_REVOKE_CREDENTIAL,
             Self::ResolveServiceSecret => PATH_RESOLVE_SERVICE_SECRET,
+            Self::AssumeRoleWithWebIdentity => PATH_WEB_IDENTITY,
             Self::ImportAutoRagSecret => PATH_IMPORT_AUTO_RAG_SECRET,
         }
     }
@@ -77,6 +89,9 @@ impl IdVaultRpc {
     pub const fn peer_roles(self) -> &'static [PeerRole] {
         match self {
             Self::AssumeRoleAsService | Self::RevokeStsCredential => ROLES_GATEWAY_FUNCTION,
+            Self::AssumeRoleWithWebIdentity => {
+                &[PeerRole::GatewayRegistry, PeerRole::GatewayWebdav]
+            }
             Self::ResolveServiceSecret | Self::ImportAutoRagSecret => ROLES_AGENT,
         }
     }

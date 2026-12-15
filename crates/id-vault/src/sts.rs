@@ -290,7 +290,14 @@ impl StsService {
             }));
         }
 
-        // 2. Authority external OIDC / Kubernetes workload OIDC issuers (`_gamja.auth.*`).
+        self.verify_external_web_identity(token).await
+    }
+
+    // Peer RPCs accept only external issuers, matching the gateways' verifier.
+    pub(crate) async fn verify_external_web_identity(
+        &self,
+        token: &str,
+    ) -> Result<VerifiedTokenIdentity> {
         let (identity, token_exp) = self
             .iam
             .authority
@@ -309,10 +316,10 @@ impl StsService {
     }
 }
 
-struct VerifiedTokenIdentity {
-    identity: Identity,
-    token_exp: u64,
-    email_verified: Option<bool>,
+pub(crate) struct VerifiedTokenIdentity {
+    pub(crate) identity: Identity,
+    pub(crate) token_exp: u64,
+    pub(crate) email_verified: Option<bool>,
 }
 
 struct TokenIdentityInput {

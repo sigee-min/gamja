@@ -3,7 +3,7 @@
 
 use auth::{
     authz::{Authorizer, AuthzRequest},
-    http::role_session::RoleSessionResolver,
+    http::role_session::RoleLookup,
     sigv4::{EMPTY_BODY_SHA256, SigV4PresignedRequest, UNSIGNED_PAYLOAD},
     sts::assume::SigV4SessionError,
 };
@@ -58,7 +58,7 @@ pub struct KvAuthVerifier {
     max_clock_skew_secs: u64,
     allow_loopback_plaintext_auth: bool,
     authority: Arc<auth::Authority>,
-    roles: RoleSessionResolver,
+    roles: RoleLookup,
     sync_tracker: Arc<SecuritySyncTracker>,
 }
 
@@ -68,7 +68,7 @@ impl KvAuthVerifier {
         authority: Arc<auth::Authority>,
         sync_tracker: Arc<SecuritySyncTracker>,
     ) -> Self {
-        let roles = RoleSessionResolver::new(Arc::clone(&authority), cfg.role_claim, "gw-kvstore");
+        let roles = RoleLookup::new(Arc::clone(&authority), cfg.role_claim);
         Self {
             region: cfg.region,
             cluster: cfg.cluster,

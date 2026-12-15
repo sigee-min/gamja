@@ -86,7 +86,7 @@ fn oci_actions(action: Action) -> (&'static str, &'static [&'static str]) {
 }
 
 pub struct IdentityAuthorizer {
-    roles: RoleSessionResolver,
+    roles: RoleSessionResolver<gateway_kit::http::IdVaultStsClient>,
     front_door: FrontDoor,
     region: String,
     ecr: Arc<EcrAuth>,
@@ -98,6 +98,7 @@ impl IdentityAuthorizer {
         authority: Arc<auth::Authority>,
         config: &RegistryGatewayConfig,
         sync_tracker: Arc<SecuritySyncTracker>,
+        vault: gateway_kit::http::IdVaultStsClient,
     ) -> Result<Self> {
         let front_door = FrontDoor::new(config)?;
         let ecr = Arc::new(EcrAuth::new(
@@ -111,6 +112,7 @@ impl IdentityAuthorizer {
                 authority,
                 config.authz.role_claim.clone(),
                 "gw-registry",
+                vault,
             ),
             front_door,
             region: config.region.clone(),

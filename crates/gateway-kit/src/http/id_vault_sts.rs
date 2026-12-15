@@ -105,11 +105,19 @@ impl IdVaultStsClient {
         rpc: IdVaultRpc,
         request: &Req,
     ) -> Result<Resp> {
+        let body = encode_json_bytes(request)?;
+        if rpc == IdVaultRpc::AssumeRoleWithWebIdentity
+            && body.len() > transport::id_vault_rpc::MAX_REQUEST_BYTES
+        {
+            return Err(Error::ResourceExhausted(
+                "web identity exceeds vault request bound".into(),
+            ));
+        }
         let request = Request::builder()
             .method(Method::POST)
             .uri(rpc_uri(&self.origin, rpc)?)
             .header(header::CONTENT_TYPE, JSON_CONTENT_TYPE)
-            .body(Full::new(Bytes::from(encode_json_bytes(request)?)))
+            .body(Full::new(Bytes::from(body)))
             .map_err(|_| Error::InvalidArgument("invalid id-vault peer RPC request".into()))?;
         let response = self.client.send(request).await.map_err(|error| {
             Error::ResourceExhausted(format!("id-vault STS peer RPC unavailable: {error}").into())
@@ -120,6 +128,16 @@ impl IdVaultStsClient {
         } else {
             Err(decode_domain_error(status.as_u16(), response.body()))
         }
+    }
+}
+
+impl transport::id_vault_rpc::WebIdentityPort for IdVaultStsClient {
+    async fn assume_role_with_web_identity(
+        &self,
+        request: &transport::id_vault_rpc::AssumeRoleWithWebIdentityRequest,
+    ) -> Result<ServiceStsCredentials> {
+        self.call(IdVaultRpc::AssumeRoleWithWebIdentity, request)
+            .await
     }
 }
 

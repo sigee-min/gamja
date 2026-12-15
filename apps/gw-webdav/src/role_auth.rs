@@ -20,7 +20,7 @@ use std::{net::IpAddr, sync::Arc};
 use tokio::sync::Semaphore;
 
 pub(crate) struct WebdavRoleGateway {
-    roles: RoleSessionResolver,
+    roles: RoleSessionResolver<gateway_kit::http::IdVaultStsClient>,
     dav: Arc<dyn DavService>,
     origin_guard: CsrfOriginGuard,
     allow_insecure_loopback: bool,
@@ -36,6 +36,7 @@ impl WebdavRoleGateway {
         plane: Arc<gateway_kit::PlaneIsolation>,
         config: &WebdavGatewayConfig,
         sync_tracker: Arc<SecuritySyncTracker>,
+        vault: gateway_kit::http::IdVaultStsClient,
     ) -> Result<Self> {
         let origin_guard = CsrfOriginGuard::new(&config.public_origin)
             .map_err(|_| Error::InvalidArgument("invalid webdav public_origin".into()))?;
@@ -44,6 +45,7 @@ impl WebdavRoleGateway {
                 authority,
                 config.authz.role_claim.clone(),
                 "gw-webdav",
+                vault,
             ),
             dav,
             origin_guard,

@@ -63,6 +63,7 @@ struct TestMtls {
     cli_key: Vec<u8>,
     edge_cert: Vec<u8>,
     edge_key: Vec<u8>,
+    vault_tls: gateway_kit::http::ClusterTlsSlot,
     client_tls_dir: std::path::PathBuf,
 }
 
@@ -101,6 +102,9 @@ fn test_mtls() -> Result<TestMtls> {
     let (srv_cert, srv_key) = issue(10, pki::PeerRole::Agent, "agent-1")?;
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayWebdav, "gw-webdav-1")?;
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
+    let (cert, key) = issue(13, pki::PeerRole::IdVault, "vault-1")?;
+    let vault_tls =
+        gateway_kit::http::ClusterTlsReloader::new().install_material(&cert, &key, &ca)?;
     let client_tls_dir = dir.path().join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -112,6 +116,7 @@ fn test_mtls() -> Result<TestMtls> {
         cli_key,
         edge_cert,
         edge_key,
+        vault_tls,
         client_tls_dir,
     })
 }
@@ -351,7 +356,6 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         creation_token: None,
     };
     let mem_tables = Arc::new(MemTable::new());
-    seed_credential_authority(&mem_tables).await?;
     let svcs = MultiplexServices::default()
         .with_files(
             FilesServices::new()
@@ -405,6 +409,17 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         allowed_algorithms: vec!["EdDSA".into()],
         approved_endpoint_origins: vec![],
     });
+    let authority = auth::Authority::new(
+        PlatformTableClient::from_unified(mem_tables.clone()),
+        cfg.build_auth_config()?,
+    )
+    .await?;
+    let vault = gateway_kit::http::test_support::web_identity::MockIdVault::spawn(
+        authority,
+        mtls.vault_tls.clone(),
+    )
+    .await;
+    cfg.id_vault_url = vault.url();
     let gw = WebdavGatewayNode::start(cfg).await?;
 
     let auth = gw.authority().unwrap();
@@ -471,6 +486,26 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     // The verified Edge hop must explicitly describe the HTTPS client transport.
     let client = mtls.edge_client();
     let base = format!("https://{}", gw.webdav_addr());
+    vault
+        .offline
+        .store(true, std::sync::atomic::Ordering::Release);
+    let unavailable = client
+        .send(
+            transport::http_client::HttpRequest::new(
+                transport::http_client::Method::HEAD,
+                format!("{base}/dav/acme/"),
+            )
+            .header("x-forwarded-proto", "https")
+            .unwrap()
+            .header("authorization", &bearer)
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unavailable.status, 503);
+    vault
+        .offline
+        .store(false, std::sync::atomic::Ordering::Release);
     for (idx, auth_hdr) in [&basic, &bearer].into_iter().enumerate() {
         let dir_path = format!("/dav/acme/folder-{idx}");
         let mk = client

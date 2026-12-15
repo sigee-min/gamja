@@ -16,6 +16,54 @@ use transport::id_vault_rpc::{
 };
 
 impl IdVaultRpcHandler for IdVaultService {
+    async fn assume_role_with_web_identity(
+        &self,
+        caller: &PeerPrincipal,
+        request: transport::id_vault_rpc::AssumeRoleWithWebIdentityRequest,
+    ) -> Result<ServiceStsCredentials> {
+        let session_name = match caller.role {
+            pki::PeerRole::GatewayRegistry => "gw-registry",
+            pki::PeerRole::GatewayWebdav => "gw-webdav",
+            _ => return Err(model::Error::Unauthorized),
+        };
+        if request.role_session_name != session_name {
+            return Err(model::Error::Unauthorized);
+        }
+        let verified = self
+            .sts
+            .verify_external_web_identity(request.token.expose_secret())
+            .await?;
+        let role = self
+            .iam
+            .get_role_by_arn(&request.role_arn)?
+            .filter(|r| r.enabled)
+            .ok_or(model::Error::Unauthorized)?;
+        self.audit.record(AuditInput {
+            tenant: &role.namespace,
+            actor: &peer_actor(caller),
+            action: sts_act::ASSUME_ROLE_WITH_WEB_IDENTITY,
+            target: &request.role_arn,
+            outcome: ISSUE_INTENT,
+        })?;
+        let assumed = self
+            .iam
+            .authority
+            .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
+                identity: verified.identity,
+                token_exp: verified.token_exp,
+                email_verified: verified.email_verified,
+                role_arn: &request.role_arn,
+                session_name,
+                duration_seconds: request.duration_seconds,
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?;
+        Ok(assumed.into())
+    }
+
     async fn assume_role_as_service(
         &self,
         caller: &PeerPrincipal,

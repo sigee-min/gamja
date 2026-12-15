@@ -103,6 +103,7 @@ pub(super) async fn route(
             wire::header(&mut response, "www-authenticate", &challenge);
             return Ok(response);
         }
+        Err(err @ model::Error::OutcomeUnknown(_)) => return Err(err.into()),
         Err(_) => {
             return Err(Error::new(
                 403,

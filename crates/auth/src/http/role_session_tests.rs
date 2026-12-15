@@ -54,7 +54,10 @@ fn session_cache_digest_domain_separator_prevents_boundary_collisions() {
 
 pub(super) async fn setup_resolver_fixture_with_tables(
     tables: contracts::table::PlatformTableClient,
-) -> (crate::test_support::MockOidcIdp, RoleSessionResolver) {
+) -> (
+    crate::test_support::MockOidcIdp,
+    RoleSessionResolver<TestVault>,
+) {
     use crate::{
         Config,
         authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
@@ -98,11 +101,19 @@ pub(super) async fn setup_resolver_fixture_with_tables(
         )
         .unwrap();
 
-    let resolver = RoleSessionResolver::new(authority, "gamja_role".into(), "test-gw");
+    let resolver = RoleSessionResolver::new(
+        authority.clone(),
+        "gamja_role".into(),
+        "test-gw",
+        TestVault(authority),
+    );
     (idp, resolver)
 }
 
-async fn setup_resolver_fixture() -> (crate::test_support::MockOidcIdp, RoleSessionResolver) {
+async fn setup_resolver_fixture() -> (
+    crate::test_support::MockOidcIdp,
+    RoleSessionResolver<TestVault>,
+) {
     setup_resolver_fixture_with_tables(crate::test_support::mem_tables()).await
 }
 
@@ -115,6 +126,31 @@ pub(super) fn basic_role_headers(role_alias: &str, jwt: &str) -> HeaderMap {
         ::http::HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
     );
     headers
+}
+
+#[test]
+fn jwt_extraction_reserves_vault_request_headroom() {
+    let jwt = "a".repeat(transport::id_vault_rpc::MAX_REQUEST_BYTES - 1);
+    let mut headers = basic_role_headers("reader", &jwt);
+    assert!(extract_role_jwt_credentials(&headers).is_none());
+    headers.insert(
+        ::http::header::AUTHORIZATION,
+        format!("Bearer {jwt}").parse().unwrap(),
+    );
+    assert!(extract_role_jwt_credentials(&headers).is_none());
+
+    let request = AssumeRoleWithWebIdentityRequest {
+        token: jwt[..MAX_JWT_BYTES].into(),
+        role_arn: format!(
+            "arn:gamja:iam::root:role/{}",
+            "a".repeat(MAX_ROLE_ALIAS_BYTES)
+        ),
+        role_session_name: "gw-registry".into(),
+        duration_seconds: None,
+    };
+    assert!(
+        serde_json::to_vec(&request).unwrap().len() <= transport::id_vault_rpc::MAX_REQUEST_BYTES
+    );
 }
 
 #[tokio::test]
@@ -295,4 +331,39 @@ async fn quarantine_checks_execute_on_warm_cached_sessions() {
         .unwrap()
         .expect("unquarantined principal should resume warm cache hit");
     assert!(Arc::ptr_eq(&warm, &after_unquarantine));
+}
+
+pub(super) struct TestVault(Arc<Authority>);
+
+impl WebIdentityPort for TestVault {
+    async fn assume_role_with_web_identity(
+        &self,
+        request: &AssumeRoleWithWebIdentityRequest,
+    ) -> Result<transport::id_vault_rpc::ServiceStsCredentials> {
+        let (identity, token_exp) = self
+            .0
+            .verify_external_workload_token(request.token.expose_secret())
+            .await?;
+        let email_verified = identity
+            .claims
+            .get("email_verified")
+            .and_then(|v| v.first())
+            .and_then(|s| s.parse().ok());
+        Ok(self
+            .0
+            .issue_verified_web_identity(crate::sts::VerifiedWebIdentityInput {
+                identity,
+                token_exp,
+                email_verified,
+                role_arn: &request.role_arn,
+                session_name: &request.role_session_name,
+                duration_seconds: request.duration_seconds,
+                session_policy_json: None,
+                tags: &[],
+                transitive_tag_keys: &[],
+                source_identity: None,
+            })
+            .await?
+            .into())
+    }
 }

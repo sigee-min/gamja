@@ -30,6 +30,10 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 /// Verifier-only `[auth]` block: gw-webdav never seeds auth state (no bootstrap admin).
 pub type AuthSettings = auth::VerifierAuthFileSettings;
 
+fn default_vault_origin() -> String {
+    "https://gamja-id:8084".to_owned()
+}
+
 /// Top-level configuration for `gamja-gw-webdav`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +70,8 @@ pub struct WebdavGatewayConfig {
     pub agent_wait_seconds: u64,
     #[serde(default)]
     pub auth: AuthSettings,
+    #[serde(default = "default_vault_origin")]
+    pub id_vault_url: String,
     #[serde(default)]
     pub authz: AuthzSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +100,7 @@ impl Default for WebdavGatewayConfig {
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
             auth: AuthSettings::default(),
+            id_vault_url: default_vault_origin(),
             authz: AuthzSettings::default(),
             bootstrap: base.bootstrap,
         }
@@ -190,6 +197,7 @@ impl WebdavGatewayConfig {
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
+        env.set_str(gamja_env::ID_VAULT_URL, &mut self.id_vault_url);
         self.authz.apply_env(&env, "GAMJA_WEBDAV_ROLE_CLAIM")?;
         env.set_parsed(
             "GAMJA_WEBDAV_MAX_FILE_BYTES",
@@ -213,6 +221,7 @@ impl WebdavGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        gateway_kit::http::IdVaultStsClient::validate_endpoint(&self.id_vault_url)?;
         self.authz
             .validate("invalid gamja-gw-webdav authz configuration")?;
         self.build_auth_config()?;

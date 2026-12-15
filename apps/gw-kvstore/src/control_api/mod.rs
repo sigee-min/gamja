@@ -17,7 +17,7 @@ pub mod native;
 use crate::executor::{ExecutorError, PlaneExecutors};
 use auth::{
     authz::AuthzRequest,
-    http::{front_door::FrontDoorTransport, role_session::RoleSessionResolver},
+    http::{front_door::FrontDoorTransport, role_session::RoleLookup},
     sigv4::SigV4Request,
 };
 use bytes::Bytes;
@@ -105,7 +105,7 @@ pub struct ControlApiApp {
     pub(crate) store: Arc<KvstoreControlStore>,
     pub(crate) sigv4: GatewaySigV4Authorizer,
     pub(crate) authority: Arc<auth::Authority>,
-    roles: RoleSessionResolver,
+    roles: RoleLookup,
     sync_tracker: Arc<SecuritySyncTracker>,
     pub(crate) region: String,
     pub(crate) default_tls_enabled: bool,
@@ -130,7 +130,7 @@ impl ControlApiApp {
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
-        let roles = RoleSessionResolver::new(Arc::clone(&authority), cfg.role_claim, "gw-kvstore");
+        let roles = RoleLookup::new(Arc::clone(&authority), cfg.role_claim);
         Arc::new(Self {
             store,
             sigv4,
