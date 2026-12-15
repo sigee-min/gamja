@@ -310,6 +310,8 @@ impl LiveKvStoreStack {
         atomic_write(&server_cert_path, &gc, None).unwrap();
         atomic_write(&server_key_path, &gk, None).unwrap();
 
+        let (cc, ck) = ca.leaf_bytes(PeerRole::Console, "console-kv-e2e");
+        write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
         let (edge_cert_pem, edge_key_pem) = ca.leaf_bytes(PeerRole::Edge, "gamja-edge-kv");
         let (wrong_role_cert_pem, wrong_role_key_pem) =
             ca.leaf_bytes(PeerRole::GatewayS3, "wrong-role");

@@ -278,44 +278,18 @@ pub(super) fn cmd_scan(
     if let Err(e) = ks.validate() {
         return e;
     }
-    let state = match parse_scan_cursor(engine, ks, &args[0]) {
-        Ok(s) => s,
+    let (mut stripe, mut start_sk) = match cursor(engine, ks, &args[0]) {
+        Ok(None) => (0, None),
+        Ok(Some(ScanCursorState::Keys {
+            stripe,
+            resume_after_sk,
+        })) => (stripe, resume_after_sk),
+        _ => return invalid_cursor(),
+    };
+    let (count, pattern) = match options(&args[1..]) {
+        Ok(opts) => opts,
         Err(e) => return e,
     };
-    let mut stripe = state.stripe;
-    let mut start_sk = state.resume_after_sk;
-
-    let mut pattern: Option<&[u8]> = None;
-    let mut count = DEFAULT_SCAN_COUNT;
-    let mut idx = 1;
-    while idx < args.len() {
-        let Ok(opt) = std::str::from_utf8(&args[idx]) else {
-            return RespValue::error("ERR syntax error");
-        };
-        match opt.to_ascii_uppercase().as_str() {
-            "MATCH" => {
-                if idx + 1 >= args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                pattern = Some(args[idx + 1].as_ref());
-                idx += 2;
-            }
-            "COUNT" => {
-                if idx + 1 >= args.len() {
-                    return RespValue::error("ERR syntax error");
-                }
-                let n = match schema::parse_i64_arg(&args[idx + 1]) {
-                    Ok(v) if v > 0 => (v as usize).min(MAX_QUERY_LIMIT),
-                    _ => return RespValue::error("ERR syntax error"),
-                };
-                count = n;
-                idx += 2;
-            }
-            _ => return RespValue::error("ERR syntax error"),
-        }
-    }
-
-    let pattern = pattern.map(pattern::ScanPattern::compile);
     let mut results = Vec::new();
     // Reserve the outer array and shortest cursor. The nested array grows
     // through push(), and a continuation can require extra cursor digits.
@@ -331,7 +305,10 @@ pub(super) fn cmd_scan(
             Err(e) => return e,
         };
         let exclusive_start = start_sk.take().map(|sk| schema::table_key(pk.clone(), sk));
-        let page_limit = budget.page_limit(count);
+        // Index rows contain a raw key and its hex sort key, never the
+        // stored value. Budget four key widths including index metadata.
+        // Charging MAX_ITEM_BYTES here reduces a 256 KiB window to one key.
+        let page_limit = (budget.remaining / (4 * schema::MAX_KEY_BYTES)).clamp(1, count);
 
         // The index snapshot falls between these samples. A rounded storage
         // TTL can leave a logically expired row in the same page as a new key.
@@ -392,7 +369,7 @@ pub(super) fn cmd_scan(
         }
         engine.scan_cursors.insert(
             (ks.clone(), token),
-            ScanCursorState {
+            ScanCursorState::Keys {
                 stripe,
                 resume_after_sk: start_sk,
             },
@@ -404,22 +381,136 @@ pub(super) fn cmd_scan(
     RespValue::Array(vec![cursor, RespValue::Array(results)])
 }
 
-fn parse_scan_cursor(
+fn invalid_cursor() -> RespValue {
+    RespValue::error("ERR invalid cursor")
+}
+
+fn cursor(
     engine: &KvEngine,
     ks: &Keyspace,
     raw: &[u8],
-) -> Result<ScanCursorState, RespValue> {
-    let s = std::str::from_utf8(raw).map_err(|_| RespValue::error("ERR invalid cursor"))?;
-    let token = s
-        .parse::<u64>()
-        .map_err(|_| RespValue::error("ERR invalid cursor"))?;
+) -> Result<Option<ScanCursorState>, RespValue> {
+    let token = std::str::from_utf8(raw)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(invalid_cursor)?;
     if token == 0 {
-        return Ok(ScanCursorState {
-            stripe: 0,
-            resume_after_sk: None,
-        });
+        return Ok(None);
     }
     engine
         .lookup_scan_cursor(ks, token)
-        .ok_or_else(|| RespValue::error("ERR invalid cursor"))
+        .map(Some)
+        .ok_or_else(invalid_cursor)
+}
+
+fn options(mut args: &[Bytes]) -> Result<(usize, Option<pattern::ScanPattern>), RespValue> {
+    let mut count = DEFAULT_SCAN_COUNT;
+    let mut pattern = None;
+    while let [opt, arg, rest @ ..] = args {
+        if opt.eq_ignore_ascii_case(b"MATCH") {
+            pattern = Some(arg)
+        } else if opt.eq_ignore_ascii_case(b"COUNT") {
+            count = match schema::parse_i64_arg(arg) {
+                Ok(v) if v > 0 => (v as usize).min(MAX_QUERY_LIMIT),
+                _ => return Err(RespValue::error("ERR syntax error")),
+            };
+        } else {
+            return Err(RespValue::error("ERR syntax error"));
+        }
+        args = rest;
+    }
+    if !args.is_empty() {
+        return Err(RespValue::error("ERR syntax error"));
+    }
+    Ok((count, pattern.map(|p| pattern::ScanPattern::compile(p))))
+}
+
+/// One storage query per HSCAN/SSCAN, including empty MATCH pages. The
+/// versioned prefix binds continuations to both kind and generation.
+pub(super) fn members(
+    engine: &KvEngine,
+    ks: &Keyspace,
+    args: &[Bytes],
+    mut budget: super::ReplyBudget,
+    name: &str,
+) -> Result<RespValue, RespValue> {
+    use schema::{ATTR_MEMBER, ATTR_VAL, KeyType};
+    let [key, raw, rest @ ..] = args else {
+        return Err(arity_err(name));
+    };
+    let (count, pattern) = options(rest)?;
+    let pk = schema::data_pk(ks, key)?;
+    let state = cursor(engine, ks, raw)?;
+    let mut next = RespValue::bulk("0");
+    budget.reserve_scan_frame(&next)?;
+    let mut values = Vec::new();
+    let Some(meta) = engine.get_live_meta(&pk)? else {
+        return Ok(RespValue::Array(vec![next, RespValue::Array(values)]));
+    };
+    let prefix = match (name, meta.kind) {
+        ("HSCAN", KeyType::Hash) => schema::hash_prefix(meta.version),
+        ("SSCAN", KeyType::Set) => schema::set_prefix(meta.version),
+        _ => return Err(RespValue::error(schema::ERR_WRONGTYPE)),
+    };
+    let start = match state {
+        None => None,
+        Some(ScanCursorState::Members {
+            pk: p,
+            prefix: v,
+            sk,
+        }) if p == pk && v == prefix => Some(schema::table_key(p, sk)),
+        _ => return Err(invalid_cursor()),
+    };
+    let page = engine.query_pk(
+        &pk,
+        QuerySkFilter::BeginsWith(&prefix),
+        budget.page_limit(count),
+        start,
+    )?;
+    let malformed = || RespValue::error("ERR malformed collection row");
+    for mut row in page.items {
+        let member = if meta.kind == KeyType::Hash {
+            let Some(AttributeValue::S(sk)) = row.remove(ATTR_SK) else {
+                return Err(malformed());
+            };
+            schema::decode_key_bytes(sk.strip_prefix(&prefix).ok_or_else(malformed)?)?
+        } else {
+            let Some(AttributeValue::B(m)) = row.remove(ATTR_MEMBER) else {
+                return Err(malformed());
+            };
+            m
+        };
+        if pattern.as_ref().is_some_and(|p| !p.matches(&member)) {
+            continue;
+        }
+        budget.push(&mut values, RespValue::bulk(member))?;
+        if meta.kind == KeyType::Hash {
+            let Some(AttributeValue::B(value)) = row.remove(ATTR_VAL) else {
+                return Err(malformed());
+            };
+            budget.push(&mut values, RespValue::bulk(value))?;
+        }
+    }
+    if let Some(last) = page.last_evaluated_key {
+        let Some(KeyScalar::String(sk)) = last.sk else {
+            return Err(malformed());
+        };
+        let token = engine.next_scan_token();
+        let replacement = RespValue::bulk(token.to_string());
+        budget.replace_scan_cursor(&next, &replacement, values.len())?;
+        engine.scan_cursors.insert(
+            (ks.clone(), token),
+            ScanCursorState::Members {
+                pk: pk.clone(),
+                prefix,
+                sk,
+            },
+        );
+        next = replacement;
+    }
+    Ok(engine.finish_collection(
+        &pk,
+        &meta,
+        RespValue::Array(vec![next, RespValue::Array(values)]),
+    ))
 }

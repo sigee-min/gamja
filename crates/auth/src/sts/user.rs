@@ -72,6 +72,8 @@ pub enum UserStsScope {
     RdsData,
     /// Internal, role-bound Console requests only.
     FunctionConsole,
+    /// Internal role intersection for named-cluster Console sessions.
+    KvConsole,
 }
 
 impl UserStsScope {
@@ -94,6 +96,7 @@ impl UserStsScope {
             Self::DynamoDb => "dynamodb",
             Self::RdsData => "rds-data",
             Self::FunctionConsole => "function-console",
+            Self::KvConsole => "kv-console",
         }
     }
 
@@ -107,6 +110,16 @@ impl UserStsScope {
             Self::All => POLICY_ALL_JSON.as_str(),
             Self::S3 => POLICY_S3_JSON.as_str(),
             Self::FunctionConsole => POLICY_FUNCTION_CONSOLE_JSON.as_str(),
+            Self::KvConsole => {
+                static POLICY: LazyLock<String> = LazyLock::new(|| {
+                    serde_json::json!({
+                        "Version":"2012-10-17","Statement":[{"Effect":"Allow",
+                        "Action":contracts::iam_actions::kvstore::CONNECT,"Resource":"*"}]
+                    })
+                    .to_string()
+                });
+                POLICY.as_str()
+            }
             Self::RdsData => POLICY_RDS_DATA_JSON.as_str(),
             Self::DynamoDb => POLICY_DYNAMODB_JSON.as_str(),
         }
@@ -150,7 +163,7 @@ impl FunctionStsLease {
 }
 
 fn lease_failure() -> Error {
-    Error::OutcomeUnknown("Function STS lease task stopped".into())
+    Error::OutcomeUnknown("Console STS lease task stopped".into())
 }
 
 impl Authority {
@@ -166,6 +179,24 @@ impl Authority {
         if !matches!(scope, UserStsScope::FunctionConsole | UserStsScope::S3) {
             return Err(Error::InvalidArgument("invalid Function STS scope".into()));
         }
+        self.lease_console_sts(cookie, csrf, scope).await
+    }
+
+    pub async fn lease_kv_sts(
+        self: &Arc<Self>,
+        cookie: &str,
+        csrf: &str,
+    ) -> Result<FunctionStsLease> {
+        self.lease_console_sts(cookie, csrf, UserStsScope::KvConsole)
+            .await
+    }
+
+    async fn lease_console_sts(
+        self: &Arc<Self>,
+        cookie: &str,
+        csrf: &str,
+        scope: UserStsScope,
+    ) -> Result<FunctionStsLease> {
         let permit = self.enter()?;
         let authority = self.clone();
         let (cookie, csrf) = (cookie.to_owned(), csrf.to_owned());
@@ -223,7 +254,7 @@ impl Authority {
             req,
             matches!(
                 req.scope,
-                UserStsScope::RdsData | UserStsScope::FunctionConsole
+                UserStsScope::RdsData | UserStsScope::FunctionConsole | UserStsScope::KvConsole
             ),
         )
         .await
@@ -479,6 +510,51 @@ mod tests {
                 .keys
                 .is_empty()
         );
+        let kv = UserStsScope::KvConsole;
+        assert!(UserStsScope::parse(kv.as_str()).is_err());
+        for public in ["all", "s3", "dynamodb"] {
+            assert!(
+                !UserStsScope::parse(public)?
+                    .policy_json()
+                    .contains("kvstore")
+            );
+        }
+        let request = IssueUserStsRequest {
+            cookie: &user_sess.cookie,
+            csrf: &user_sess.csrf_token,
+            duration_seconds: 900,
+            scope: kv,
+            role_session_name: None,
+        };
+        assert!(
+            auth.issue_user_sts(IssueUserStsRequest {
+                csrf: "wrong",
+                ..request
+            })
+            .await
+            .is_err()
+        );
+        assert!(matches!(
+            auth.issue_user_sts(IssueUserStsRequest {
+                cookie: &admin.cookie,
+                csrf: &admin.csrf_token,
+                ..request
+            })
+            .await,
+            Err(Error::Unauthorized)
+        ));
+        let issued = auth.issue_user_sts(request).await?;
+        let session = auth
+            .signing_session(&issued.credentials.access_key_id)
+            .await?
+            .expect("role");
+        assert!(session.inline_policy_json().is_none());
+        assert_eq!(session.session_policy_json(), Some(kv.policy_json()));
+        assert!(!session.allows(
+            contracts::iam_actions::kvstore::CONNECT,
+            "arn:gamja:kvstore:us-east-1:root:cluster:private"
+        )?);
+        assert!(!session.allows(secretsmanager::GET_SECRET_VALUE, secret)?);
         let rds = auth
             .issue_user_sts(IssueUserStsRequest {
                 cookie: &user_sess.cookie,

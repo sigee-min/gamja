@@ -2113,6 +2113,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
+ "kvstore",
  "model",
  "parking_lot 0.13.0",
  "pki",

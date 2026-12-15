@@ -42,6 +42,7 @@ const ADMIN_PAGE_DEFS = [
 const USER_PAGE_DEFS = [
   { id: 'buckets', labelKey: 'nav.buckets', icon: HardDrive, keywords: 's3 object storage presign copy' },
   { id: 'tables', labelKey: 'nav.tables', icon: Database, keywords: 'dynamodb vector rag hybrid colbert' },
+  { id: 'kv', labelKey: 'nav.kv', icon: KeyRound, keywords: 'kvstore redis keys cache ttl' },
   { id: 'rdb', labelKey: 'nav.rdb', icon: Database, keywords: 'rdb postgres sql database tables query' },
   { id: 'files', labelKey: 'nav.files', icon: FolderOpen, keywords: 'nfs webdav directory mount' },
   { id: 'registry', labelKey: 'nav.registry', icon: Package, keywords: 'oci docker images tags manifests' },

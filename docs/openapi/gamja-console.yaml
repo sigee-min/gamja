@@ -3533,6 +3533,91 @@ paths:
           description: Missing or invalid caller session
         '403':
           description: Missing `lambda:GetFunction` authorization on the requested function
+  /console/api/user/kv/containers:
+    post:
+      tags: [User Space]
+      summary: List configured clusters where the caller can connect
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      responses:
+        '200':
+          description: Accessible named clusters
+        '403':
+          description: Access denied
+  /console/api/user/kv/collections:
+    post:
+      tags: [User Space]
+      summary: List logical databases on a named KV cluster
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cluster]
+              properties:
+                cluster: {type: string, maxLength: 63}
+      responses:
+        '200':
+          description: Logical databases in the selected cluster
+        '403':
+          description: Access denied
+  /console/api/user/kv/page:
+    post:
+      tags: [User Space]
+      summary: Scan one bounded page of keys by glob
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cluster, db, pattern, limit]
+              properties:
+                cluster: {type: string, maxLength: 63}
+                db: {type: integer, minimum: 0, maximum: 15}
+                pattern: {type: string, description: MATCH glob up to 1024 bytes}
+                limit: {type: integer, minimum: 1, maximum: 200}
+                cursor: {type: string, pattern: '^[0-9]{1,20}$'}
+      responses:
+        '200':
+          description: Typed key rows and an optional next_cursor, including on empty pages
+        '403':
+          description: Access denied
+  /console/api/user/kv/item:
+    post:
+      tags: [User Space]
+      summary: Read a typed KV value and its remaining TTL
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [cluster, db, key]
+              properties:
+                cluster: {type: string, maxLength: 63}
+                db: {type: integer, minimum: 0, maximum: 15}
+                key: {type: object, description: DataSource string or bytes cell, required: [type, value]}
+                cursor: {type: string, pattern: '^[0-9]{1,20}$'}
+      responses:
+        '200':
+          description: The item is null for a missing key. Otherwise its cells contain type, PTTL in milliseconds, values, next cursor and a flag for truncation at 256 KiB. Hash fields alternate with their values and sorted set members alternate with scores.
+        '403':
+          description: Access denied
   /console/api/user/rdb:
     get:
       tags: [User Space]

@@ -302,9 +302,16 @@ const MAX_SCAN_CURSORS: usize = 4_096;
 
 /// Continuation state associated with a numeric `SCAN` cursor token.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ScanCursorState {
-    pub stripe: u8,
-    pub resume_after_sk: Option<String>,
+pub(crate) enum ScanCursorState {
+    Keys {
+        stripe: u8,
+        resume_after_sk: Option<String>,
+    },
+    Members {
+        pk: String,
+        prefix: String,
+        sk: String,
+    },
 }
 
 /// Single-authority `TablePort` KVStore command engine.
@@ -430,6 +437,9 @@ impl KvEngine {
             "TTL" => key_scan::cmd_ttl(self, &ks, args, false),
             "PTTL" => key_scan::cmd_ttl(self, &ks, args, true),
             "TYPE" => key_scan::cmd_type(self, &ks, args),
+            "HSCAN" | "SSCAN" => {
+                key_scan::members(self, &ks, args, budget, &name).unwrap_or_else(|e| e)
+            }
             "SCAN" => key_scan::cmd_scan(self, &ks, args, budget),
             // String commands
             "GET" => string::cmd_get(self, &ks, args),
