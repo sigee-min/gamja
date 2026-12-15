@@ -1,5 +1,13 @@
 # Gamja
 
+## Engineering constitution
+
+1. Subtract before adding: solve features and fixes by deleting redundant layers, dead branches, and duplicate paths first.
+2. Burden of proof on keeping: every rule, branch, abstraction, or compatibility gate must justify its existence.
+3. Single authority (SSOT): keep one canonical contract/path per concept; no parallel adapters or duplicate validators.
+4. Pre-release (`0.1.0`) single-tree hard cut: do NOT add legacy protocol/schema compatibility shims (`V1`-`V4`), rolling-upgrade migration gates, or dual-path fallbacks — replace in-place on the single current contract.
+5. Verify directly from code, tests, and outputs instead of guessing.
+
 ## Starting a change
 
 - Branches, commits and collaboration — [GitHub Flow](.agents/skills/github-flow/SKILL.md)
