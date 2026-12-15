@@ -114,7 +114,7 @@ pub struct TableRuntime {
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
     pub(crate) ensure_lock: parking_lot::Mutex<()>,
 
-    vector_format_term: parking_lot::Mutex<Option<u64>>,
+    index_recovery_term: parking_lot::Mutex<Option<u64>>,
 }
 
 impl TableRuntime {
@@ -187,7 +187,7 @@ impl TableRuntime {
             make_gsi_sink,
             maintenance,
         )?;
-        table_runtime.activate_owner_vector_format()?;
+        table_runtime.recover_owner_indexes()?;
         Ok(table_runtime)
     }
 
@@ -227,7 +227,7 @@ impl TableRuntime {
             auto_rag,
             ensure_lock: parking_lot::Mutex::new(()),
 
-            vector_format_term: parking_lot::Mutex::new(None),
+            index_recovery_term: parking_lot::Mutex::new(None),
         });
         let view_ref = Arc::downgrade(&view);
         let observer: TableKvProjectObserver = Arc::new(move |ops| {
@@ -247,15 +247,15 @@ impl TableRuntime {
         Ok(view)
     }
 
-    pub(crate) fn activate_owner_vector_format(&self) -> Result<()> {
+    pub(crate) fn recover_owner_indexes(&self) -> Result<()> {
         if self.runtime.is_follower() {
             return Ok(());
         }
         let term = self.runtime.last_term();
-        let mut activated = self.vector_format_term.lock();
-        if *activated != Some(term) {
-            self.engine.activate_vector_directory_format()?;
-            *activated = Some(term);
+        let mut recovered = self.index_recovery_term.lock();
+        if *recovered != Some(term) {
+            self.engine.recover_index_publications()?;
+            *recovered = Some(term);
         }
         Ok(())
     }

@@ -1323,7 +1323,7 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
         let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
             if shard % 2 == 1 {
-                engine.activate_vector_directory_format()?;
+                engine.recover_index_publications()?;
             }
             check(engine, shard)?;
             let deleted_id = if shard == DELETE_SHARD {
@@ -1490,7 +1490,7 @@ fn interrupted_delete_only_publication_recovers_before_maintenance() -> Result<(
         let root = std::path::PathBuf::from(root);
         let cluster = K4TableCluster::open_at(TAG, Some(&root), true)?;
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
-            engine.activate_vector_directory_format()?;
+            engine.recover_index_publications()?;
             for replica in [engine, &cluster.follower_engines[shard]] {
                 let snap = replica.store().snapshot()?;
                 assert!(snap.get(&keys::lire_commit_key(tid)?)?.is_none());

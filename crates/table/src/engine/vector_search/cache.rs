@@ -370,10 +370,6 @@ mod tests {
                 tx.put(&keys::vec_list_extent_key(tid, vidx, lid)?, &bytes)?;
             }
             tx.put(&keys::spfresh_dir_key(tid, vidx)?, &dir_bytes)?;
-            tx.put(
-                &keys::spfresh_dir_format_key(tid, vidx)?,
-                &vector::spfresh::codec::DIRECTORY_FORMAT_STAMP,
-            )?;
             tx.put(&keys::doc_seq_key(tid)?, &1000u32.to_be_bytes())
         })?;
         let snap = store.snapshot()?;

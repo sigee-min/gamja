@@ -3,7 +3,6 @@
 //! SIMD distance kernels) with durable shard `volume::Store` KV + zero-leak `SlabFabric`
 //! centroid directory extent persistence and automatic restart hydration.
 
-mod migration;
 mod persist;
 
 use crate::{
@@ -169,10 +168,10 @@ impl VectorIndexRegistry {
         if guard.contains_key(&key) {
             return Ok(true);
         }
-        migration::activate_directory(self, key, store, slab)?;
         let Some(hydrated) = hydrate_persisted_index(key, store, slab)? else {
             return Ok(false);
         };
+        persist::drain_directory_release(key, store, self.durability_for(store)?.as_ref(), slab)?;
         guard.entry(key).or_insert_with(|| LiveVectorIndex {
             method: hydrated.manifest.method,
             metric: hydrated.manifest.metric,
@@ -615,11 +614,10 @@ impl VectorIndexRegistry {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    mod migration;
     use super::*;
     use contracts::rdb::RdbErrorCode;
     use contracts::test_support::MemSlab;
-    use model::{Error, Result};
+    use model::Result;
     use volume::{Limits, device::Group};
 
     fn open_test_store(dir: &tempfile::TempDir, name: &str) -> Store {
@@ -928,5 +926,165 @@ mod tests {
             assert_eq!(slab.live_extents(), 0);
             assert_eq!(slab.live_refcounts(), 0);
         }
+    }
+    fn reopen(dir: &tempfile::TempDir, name: &str) -> Store {
+        Store::new(
+            Group::open(&[dir.path().join(name)]).unwrap(),
+            Limits::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn spfresh_reopen_preserves_updated_hits_without_rewriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let slab = MemSlab::default();
+        let meta = test_meta(IndexMethod::Spfresh, 99);
+        let key = (meta.db_id, meta.index_oid);
+        let query = [0.; 4];
+        let search = |registry: &VectorIndexRegistry, store: &Store| {
+            registry
+                .search_top_k(
+                    key,
+                    store,
+                    &slab,
+                    VectorQueryParams {
+                        query: &query,
+                        metric: DistanceMetric::L2,
+                        top_k: 5,
+                    },
+                )
+                .unwrap()
+                .unwrap()
+        };
+        let name = "spfresh.img";
+        let expected = {
+            let store = open_test_store(&dir, name);
+            let registry = VectorIndexRegistry::new();
+            registry
+                .build_index(&meta, 4, &sample_vectors(16), None, &store, &slab)
+                .unwrap();
+            registry
+                .upsert(
+                    key,
+                    15u32.to_be_bytes().to_vec(),
+                    query.to_vec(),
+                    &store,
+                    &slab,
+                )
+                .unwrap();
+            search(&registry, &store)
+        };
+        assert_eq!(expected[0].0, 15u32.to_be_bytes());
+        let store = reopen(&dir, name);
+        let generation = store.generation().unwrap();
+        let registry = VectorIndexRegistry::new();
+        assert_eq!(search(&registry, &store), expected);
+        assert_eq!(store.generation().unwrap(), generation);
+        registry.drop_index(key, &store, &slab).unwrap();
+        assert_eq!(rdb_kv_count(&store), 0);
+        assert_eq!(slab.live_refcounts(), 0);
+    }
+
+    #[test]
+    fn unsupported_posting_fails_hydration_without_rewriting() {
+        use vector::spfresh::POSTING_MAGIC;
+        let dir = tempfile::tempdir().unwrap();
+        let slab = MemSlab::default();
+        let meta = test_meta(IndexMethod::Spfresh, 99);
+        let key = (meta.db_id, meta.index_oid);
+        let name = "unsupported.img";
+        let store = open_test_store(&dir, name);
+        VectorIndexRegistry::new()
+            .build_index(&meta, 4, &sample_vectors(16), None, &store, &slab)
+            .unwrap();
+        let (posting, bytes) = store
+            .snapshot()
+            .unwrap()
+            .scan_prefix_iter(&persist::posting_prefix(key), 1)
+            .next()
+            .unwrap()
+            .unwrap();
+        let mut body = model::binary::verify_blake3_frame(&bytes, &POSTING_MAGIC, 0)
+            .unwrap()
+            .to_vec();
+        body[..4].copy_from_slice(&1u32.to_le_bytes());
+        let unsupported = model::binary::seal_blake3_frame(&POSTING_MAGIC, &body);
+        store
+            .commit_kv_ops(
+                &[volume::KvOp::Put(&posting, &unsupported)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap();
+        drop(store);
+        let store = reopen(&dir, name);
+        let registry = VectorIndexRegistry::new();
+        let generation = store.generation().unwrap();
+        let err = registry.hydrate_index(key, &store, &slab).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported SPFresh posting format version 1")
+        );
+        assert!(!registry.is_loaded(key));
+        assert_eq!(store.generation().unwrap(), generation);
+        assert_eq!(
+            store.get(&posting).unwrap().unwrap().as_ref(),
+            unsupported.as_slice()
+        );
+    }
+
+    #[test]
+    fn concurrent_duplicates_and_lost_pin_ack_have_one_effect() {
+        use super::persist::manifest_key;
+        use contracts::{slab::publication::Journal, storage::KvBatchOp};
+        let dir = tempfile::tempdir().unwrap();
+        let slab = MemSlab::default();
+        let store = open_test_store(&dir, "receipt.img");
+        let owner = manifest_key((1, 2));
+        let raw = b"same logical directory";
+        {
+            let j = Journal {
+                store: &store,
+                durability: &contracts::storage::NoopKvDurabilityPort,
+                slab: &slab,
+                scope: 0,
+            };
+            let mut initial = j.begin(&owner).unwrap();
+            initial.put(&j, raw).unwrap();
+            // Lose the response and destroy the entire caller before publication.
+        }
+        drop(store);
+        let reopened = reopen(&dir, "receipt.img");
+        let j = Journal {
+            store: &reopened,
+            durability: &contracts::storage::NoopKvDurabilityPort,
+            slab: &slab,
+            scope: 0,
+        };
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            let retry = || {
+                let mut write = j.begin(&owner).unwrap();
+                barrier.wait();
+                write.put(&j, raw).unwrap()
+            };
+            let a = s.spawn(retry);
+            let b = s.spawn(retry);
+            assert_eq!(a.join().unwrap(), b.join().unwrap());
+        });
+        assert_eq!(slab.live_refcounts(), 1);
+        let mut stale = j.begin(&owner).unwrap();
+        assert!(stale.put(&j, b"different").is_err());
+        let ptr = stale.put(&j, raw).unwrap();
+        stale.put(&j, raw).unwrap();
+        assert_eq!(slab.live_refcounts(), 2);
+        j.begin(&owner).unwrap().abandon(&j).unwrap();
+        assert!(
+            stale
+                .publish(&j, &[KvBatchOp::Put(&owner, &ptr.encode().unwrap())])
+                .is_err()
+        );
+        assert_eq!(slab.live_extents(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
     }
 }

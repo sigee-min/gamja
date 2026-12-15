@@ -10,14 +10,19 @@
 use crate::catalog::IndexMethod;
 use contracts::{
     rdb::{RdbError, RdbResult},
-    slab::{ExtentPtr, SlabPort},
-    storage::KvDurabilityPort,
+    slab::{
+        ExtentPtr, SlabPort,
+        publication::Journal,
+        release_intent::{build_release_intent_entry, directory_release_items},
+    },
+    storage::{KvBatchOp as Op, KvDurabilityPort},
 };
+use model::Error;
 use model::binary::{ByteCursor, checked_u32_len};
 use std::collections::BTreeMap;
 use vector::{
     DistanceMetric,
-    spfresh::{CentroidDirectory, PostingList, PostingListId, codec::DIRECTORY_FORMAT_STAMP},
+    spfresh::{CentroidDirectory, PostingList, PostingListId},
 };
 use volume::{KvOp, Snapshot, Store};
 
@@ -76,7 +81,7 @@ pub(super) struct DurableDeltaBatch<'a> {
     pub(super) delete_record_ids: &'a [u64],
 }
 
-pub(super) fn index_prefix(key: VectorIndexKey) -> Vec<u8> {
+fn index_prefix(key: VectorIndexKey) -> Vec<u8> {
     let mut out = Vec::with_capacity(VEC_IDX_PREFIX.len() + 8);
     out.extend_from_slice(VEC_IDX_PREFIX);
     out.extend_from_slice(&key.0.to_be_bytes());
@@ -87,12 +92,6 @@ pub(super) fn index_prefix(key: VectorIndexKey) -> Vec<u8> {
 pub(super) fn manifest_key(key: VectorIndexKey) -> Vec<u8> {
     let mut out = index_prefix(key);
     out.push(TAG_MANIFEST);
-    out
-}
-
-pub(super) fn directory_format_key(key: VectorIndexKey) -> Vec<u8> {
-    let mut out = index_prefix(key);
-    out.push(b'f');
     out
 }
 
@@ -108,7 +107,7 @@ pub(super) fn posting_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8
     out
 }
 
-pub(super) fn raw_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8> {
+fn raw_key(key: VectorIndexKey, list_id: PostingListId) -> Vec<u8> {
     let mut out = index_prefix(key);
     out.push(b'v');
     out.extend_from_slice(&list_id.to_be_bytes());
@@ -157,7 +156,7 @@ fn metric_from_u8(tag: u8) -> model::Result<DistanceMetric> {
     }
 }
 
-pub(super) fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
+fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
     let dim = checked_u32_len(m.dim, "vector index dim").map_err(RdbError::from_model_error)?;
     let mut out = Vec::with_capacity(64);
     out.push(MANIFEST_VERSION);
@@ -183,7 +182,7 @@ pub(super) fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
+fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
     let mut cur = ByteCursor::new(bytes);
     let version = cur.read_u8().map_err(RdbError::from_model_error)?;
     if version != MANIFEST_VERSION {
@@ -264,7 +263,7 @@ pub(super) fn encode_record(rec: &RecordMapping) -> RdbResult<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn decode_record(bytes: &[u8]) -> RdbResult<RecordMapping> {
+fn decode_record(bytes: &[u8]) -> RdbResult<RecordMapping> {
     let mut cur = ByteCursor::new(bytes);
     let version = cur.read_u8().map_err(RdbError::from_model_error)?;
     if version != RECORD_VERSION {
@@ -319,7 +318,7 @@ pub(super) fn read_manifest(
     read_manifest_at(&snap, key)
 }
 
-pub(super) fn read_manifest_at(
+fn read_manifest_at(
     snap: &Snapshot,
     key: VectorIndexKey,
 ) -> RdbResult<Option<VectorIndexManifest>> {
@@ -338,7 +337,7 @@ pub(super) fn persist_full_index(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<Option<ExtentPtr>> {
-    super::migration::drain_directory_release(batch.key, store, durability, slab)?;
+    drain_directory_release(batch.key, store, durability, slab)?;
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(batch.key);
     let old_entries = scan_prefix_entries(&snap, &pfx)?;
@@ -347,7 +346,7 @@ pub(super) fn persist_full_index(
         .encode()
         .map_err(RdbError::from_model_error)?;
     let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        Vec::with_capacity(old_entries.len() + 2 * batch.lists.len() + batch.records.len() + 2);
+        Vec::with_capacity(old_entries.len() + 2 * batch.lists.len() + batch.records.len() + 1);
     for (old_k, _) in old_entries {
         owned_ops.push((old_k, None));
     }
@@ -358,11 +357,7 @@ pub(super) fn persist_full_index(
         let encoded = encode_record(rec)?;
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
-    owned_ops.push((
-        directory_format_key(batch.key),
-        Some(DIRECTORY_FORMAT_STAMP.to_vec()),
-    ));
-    super::migration::publish_directory(
+    publish_directory(
         store,
         durability,
         slab,
@@ -406,7 +401,7 @@ pub(super) fn persist_delta(
     for &rec_id in batch.delete_record_ids {
         owned_ops.push((record_key(batch.key, rec_id), None));
     }
-    super::migration::publish_directory(
+    publish_directory(
         store,
         durability,
         slab,
@@ -425,8 +420,8 @@ pub(super) fn purge_persisted_index(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
 ) -> RdbResult<()> {
-    super::migration::drain_directory_release(key, store, durability, slab)?;
-    let journal = contracts::slab::publication::Journal {
+    drain_directory_release(key, store, durability, slab)?;
+    let journal = Journal {
         store,
         durability,
         slab,
@@ -446,9 +441,9 @@ pub(super) fn purge_persisted_index(
     if !entries.is_empty() {
         let mut owned_ops: Vec<(Vec<u8>, Option<Vec<u8>>)> =
             entries.into_iter().map(|(k, _)| (k, None)).collect();
-        super::migration::stage_directory_release(key, previous, &mut owned_ops)?;
+        stage_directory_release(key, previous, &mut owned_ops)?;
         commit_owned_ops(store, durability, &owned_ops)?;
-        super::migration::drain_directory_release(key, store, durability, slab)?;
+        drain_directory_release(key, store, durability, slab)?;
     }
     Ok(())
 }
@@ -464,16 +459,6 @@ pub(super) fn hydrate_persisted_index(
     let Some(manifest) = read_manifest_at(&snap, key)? else {
         return Ok(None);
     };
-    let stamped = snap
-        .get_with(&directory_format_key(key), |raw| {
-            Ok(raw == DIRECTORY_FORMAT_STAMP)
-        })
-        .map_err(RdbError::from_model_error)?;
-    if stamped != Some(true) {
-        return Err(RdbError::from_model_error(model::Error::corruption(
-            "RDB vector directory format has not been activated",
-        )));
-    }
     let Some(ptr) = manifest.dir_extent_ptr.as_ref() else {
         return Err(RdbError::from_model_error(model::Error::corruption(
             "persisted vector index manifest missing SlabFabric directory pointer",
@@ -481,6 +466,15 @@ pub(super) fn hydrate_persisted_index(
     };
     let dir_bytes = slab.get(ptr).map_err(RdbError::from_model_error)?;
     let directory = CentroidDirectory::decode(&dir_bytes).map_err(RdbError::from_model_error)?;
+
+    if directory.config.dim != manifest.dim
+        || directory.config.metric != manifest.metric
+        || directory.config.nlist_target != vector::spfresh::NlistTarget::Unconfigured
+    {
+        return Err(
+            Error::corruption("RDB vector directory disagrees with index configuration").into(),
+        );
+    }
 
     let p_prefix = posting_prefix(key);
     let mut lists = BTreeMap::new();
@@ -540,7 +534,7 @@ pub(super) fn hydrate_persisted_index(
     }))
 }
 
-pub(super) fn commit_owned_ops(
+fn commit_owned_ops(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     owned_ops: &[(Vec<u8>, Option<Vec<u8>>)],
@@ -557,4 +551,99 @@ pub(super) fn commit_owned_ops(
         .collect();
     crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &kv_ops)
         .map_err(RdbError::from_model_error)
+}
+
+fn directory_release_prefix(key: VectorIndexKey) -> Vec<u8> {
+    let mut prefix = index_prefix(key);
+    prefix.push(b'r');
+    prefix
+}
+
+pub(super) fn drain_directory_release(
+    key: VectorIndexKey,
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    slab: &dyn SlabPort,
+) -> RdbResult<()> {
+    // Keep the canonical intent key as a suffix in the replicated index keyspace.
+    let prefix = directory_release_prefix(key);
+    let page = store.snapshot()?.scan_prefix(&prefix, None, 1)?;
+    if page.next_cursor.is_some() {
+        return Err(Error::corruption("multiple RDB vector directory release intents").into());
+    }
+    if let Some((intent_key, value)) = page.entries.first() {
+        durability.before_write(0)?;
+        let items = directory_release_items(slab, &intent_key[prefix.len()..], value)?;
+        slab.release_idempotent_batch(&items)?;
+        crate::storage::commit_rdb_kv_ops_durable(
+            store,
+            durability,
+            0,
+            &[KvOp::Delete(intent_key)],
+        )?;
+    }
+    Ok(())
+}
+
+/// Rebuilds and incremental changes transfer exactly one
+/// logical directory reference, even on a content-addressed dedup hit.
+fn publish_directory(
+    store: &Store,
+    durability: &dyn KvDurabilityPort,
+    slab: &dyn SlabPort,
+    key: VectorIndexKey,
+    mut manifest: VectorIndexManifest,
+    bytes: &[u8],
+    mut edits: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> RdbResult<ExtentPtr> {
+    durability.before_write(0)?;
+    drain_directory_release(key, store, durability, slab)?;
+    let owner = manifest_key(key);
+    let journal = Journal {
+        store,
+        durability,
+        slab,
+        scope: 0,
+    };
+    let mut write = journal.begin(&owner)?;
+    let previous = store.get(&owner)?;
+    let old = previous.as_deref().map(decode_manifest).transpose()?;
+    let ptr = write.put_for_owner(&journal, bytes)?;
+    manifest.dir_extent_ptr = Some(ptr);
+    manifest.acquisition = Some(write.first_token()?);
+    edits.retain(|(k, _)| k != &owner);
+    edits.push((owner.clone(), Some(encode_manifest(&manifest)?)));
+    stage_directory_release(key, old, &mut edits)?;
+    let mut ops = vec![match &previous {
+        Some(v) => Op::AssertEq(&owner, v),
+        None => Op::AssertAbsent(&owner),
+    }];
+    ops.extend(edits.iter().map(|(k, v)| match v {
+        Some(v) => Op::Put(k, v),
+        None => Op::Delete(k),
+    }));
+    let generation = write.publish(&journal, &ops)?;
+    durability.after_commit(0, generation)?;
+    drain_directory_release(key, store, durability, slab)?;
+    Ok(ptr)
+}
+
+fn stage_directory_release(
+    key: VectorIndexKey,
+    old: Option<VectorIndexManifest>,
+    edits: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> RdbResult<()> {
+    if let Some(manifest) = old
+        && let Some(ptr) = manifest.dir_extent_ptr
+        && let Some((suffix, value)) =
+            build_release_intent_entry(b"rdb-vector-directory", &manifest_key(key), &[ptr])?
+    {
+        let mut scoped = directory_release_prefix(key);
+        scoped.extend_from_slice(&suffix);
+        if let Some(token) = manifest.acquisition {
+            scoped.extend_from_slice(&token);
+        }
+        edits.push((scoped, Some(value)));
+    }
+    Ok(())
 }

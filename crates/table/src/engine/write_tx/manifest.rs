@@ -141,39 +141,6 @@ fn binding(table: TableId, owner: ChunkId, ptr: ExtentPtr) -> Result<Vec<u8>> {
 }
 
 impl TableWriteTx {
-    /// LIRE can redirect an incomplete batch to staging keys. Transfer the
-    /// release only when the *live* posting is actually being overwritten.
-    pub(super) fn retire_migrated_postings(&mut self, table: TableId) -> Result<()> {
-        if self.pending_slab_releases.is_empty() || table.0 == 0 {
-            return Ok(());
-        }
-        let lists = keys::vec_list_extent_table_prefix(table)?;
-        let owners: Vec<_> = self
-            .staged
-            .keys()
-            .filter(|k| k.starts_with(&lists))
-            .cloned()
-            .collect();
-        for owner in owners {
-            let Some(raw) = self
-                .snapshot_ref()
-                .ok_or_else(|| Error::corruption("missing posting snapshot"))?
-                .get(&owner)?
-            else {
-                continue;
-            };
-            let prefix = keys::meta_key(table, MANIFEST_RELEASE_TAG)?;
-            for ptr in crate::engine::codec::decode_slab_row_ptrs(&raw)? {
-                if let Some(i) = self.pending_slab_releases.iter().position(|p| *p == ptr)
-                    && self.retire_pin(table, &owner, ptr, &prefix)?
-                {
-                    self.pending_slab_releases.swap_remove(i);
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Equal pointers within one owner are interchangeable, but each pin
     /// must retain a distinct receipt. Add new pins only after removing old
     /// ones so replacement with identical bytes retires the old lifetime.

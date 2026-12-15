@@ -7,12 +7,6 @@
 mod header;
 mod lists;
 
-/// Index activation covers both directory v2 and companion-only posting v2.
-/// Use a non-row prefix so table deletion cannot mistake the stamp for a slab pointer.
-pub const DIRECTORY_FORMAT_STAMP: [u8; 4] = *b"SPF3";
-pub const DIRECTORY_ONLY_STAMP: [u8; 4] = header::DIR_FORMAT_VERSION.to_le_bytes();
-pub mod migration;
-
 pub(crate) use lists::{decode_posting_list, encode_posting_list};
 
 use crate::{Error, Result};

@@ -120,6 +120,11 @@ pub(super) fn load_index_state(
     };
     let dir = match store_io::load_centroid_directory(snap, slab, target.table_id, target.vidx_id)?
     {
+        Some(d) if d.config.nlist_target != config.nlist_target => {
+            return Err(Error::corruption(
+                "SPFresh directory nlist disagrees with table schema",
+            ));
+        }
         Some(d) => d,
         None => CentroidDirectory::new(config)?,
     };

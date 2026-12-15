@@ -359,6 +359,15 @@ fn spfresh_codec_boundary_and_corruption_paths() {
     let dir_bytes = dir.encode().unwrap();
     let dir_body = &dir_bytes[8..dir_bytes.len() - BLAKE3_TRAILER_LEN];
 
+    for version in [1u32, u32::MAX] {
+        let mut body = dir_body.to_vec();
+        body[..4].copy_from_slice(&version.to_le_bytes());
+        let frame = model::binary::seal_blake3_frame(&DIRECTORY_MAGIC, &body);
+        assert!(
+            matches!(CentroidDirectory::decode(&frame), Err(Error::Corruption(msg)) if msg.contains("unsupported SPFresh directory format version"))
+        );
+    }
+
     let truncated_dir = seal_blake3_frame_with(&DIRECTORY_MAGIC, dir_body.len() - 1, |out| {
         out.extend_from_slice(&dir_body[..dir_body.len() - 1]);
         Ok::<(), Error>(())
@@ -403,6 +412,15 @@ fn spfresh_codec_boundary_and_corruption_paths() {
     assert_eq!(decoded_list.encode().unwrap(), list_bytes);
 
     let list_body = &list_bytes[8..list_bytes.len() - BLAKE3_TRAILER_LEN];
+
+    for version in [1u32, u32::MAX] {
+        let mut body = list_body.to_vec();
+        body[..4].copy_from_slice(&version.to_le_bytes());
+        let frame = model::binary::seal_blake3_frame(&POSTING_MAGIC, &body);
+        assert!(
+            matches!(PostingList::decode(&frame), Err(Error::Corruption(msg)) if msg.contains("unsupported SPFresh posting format version"))
+        );
+    }
 
     let truncated_list = seal_blake3_frame_with(&POSTING_MAGIC, list_body.len() - 1, |out| {
         out.extend_from_slice(&list_body[..list_body.len() - 1]);
