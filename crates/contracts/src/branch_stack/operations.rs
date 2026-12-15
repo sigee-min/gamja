@@ -4,6 +4,7 @@ use super::*;
 use crate::branch::{DiffPage, MergeStrategy, validate_merge_id};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StackScope {
     pub name: String,
     #[serde(deserialize_with = "request::members")]
@@ -32,7 +33,10 @@ impl StackScope {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StackDiffReq {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail: bool,
     pub member: u32,
     pub cursor: Option<String>,
     pub limit: Option<usize>,
@@ -42,10 +46,14 @@ pub struct StackDiffReq {
 pub struct StackDiffPage {
     pub member: StackMember,
     pub page: DiffPage,
+    /// In entry order, resolved on the same owner snapshot as the keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Vec<crate::branch::DiffImages>>,
     pub next: Option<StackDiffReq>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MergeReq {
     pub strategy: MergeStrategy,
     pub merge_id: String,
@@ -53,6 +61,40 @@ pub struct MergeReq {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Promote;
+
+impl Promote {
+    pub fn request() -> MergeReq {
+        MergeReq {
+            merge_id: "promote".into(),
+            strategy: MergeStrategy::FailOnConflict,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum PreviewReq {
+    Merge(MergeReq),
+    Promote,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemberConflicts {
+    pub service: MemberService,
+    pub resource: String,
+    pub count: u64,
+    pub keys: Vec<crate::branch::DiffKey>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergePreview {
+    pub stack_id: String,
+    pub strategy: MergeStrategy,
+    pub eligible: bool,
+    pub conflict_count: u64,
+    pub conflicts: Vec<MemberConflicts>,
+}
 
 /// Public protocol. Authority, main scope and operation admission never cross
 /// this boundary from the caller.
@@ -71,6 +113,7 @@ pub enum BranchRequest {
     DiffBranch(StackScope, StackDiffReq),
     MergeBranch(StackScope, MergeReq),
     PromoteBranch(StackScope),
+    PreviewBranch(StackScope, PreviewReq),
     RollbackBranch {
         #[serde(deserialize_with = "request::members")]
         members: Vec<MemberSpec>,
@@ -276,6 +319,7 @@ macro_rules! admission {
 }
 admission!(StackDiffReq, DIFF_BRANCH);
 admission!(MergeReq, MERGE_BRANCH);
+admission!(PreviewReq, MERGE_BRANCH);
 admission!(Promote, MERGE_BRANCH);
 admission!(CreateRestorePoint, CREATE_BRANCH);
 admission!(RollbackReq, ROLLBACK_BRANCH);

@@ -318,6 +318,7 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                         None => 0,
                     };
                     let mut req = StackDiffReq {
+                        detail: false,
                         member: index as u32,
                         cursor: None,
                         limit: None,

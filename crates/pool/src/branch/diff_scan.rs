@@ -14,8 +14,8 @@ use branch::{
 use bytes::Bytes;
 use contracts::{
     branch::{
-        BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchScope, DiffKey, MemberService,
-        TypedChange, TypedChangePayload,
+        BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchScope, DiffImage, DiffImages,
+        DiffKey, MemberService, TypedChange, TypedChangePayload,
     },
     table::TABLE_KEY_PREFIX,
 };
@@ -42,6 +42,8 @@ pub(super) struct ScanCtx<'a> {
     pub(super) snap: &'a Snapshot,
     pub(super) registry: &'a MergeApplierRegistry,
     pub(super) source_ref: &'a BranchRef,
+    pub(super) detail: bool,
+    pub(super) read_only: bool,
     pub(super) decode_payload: bool,
     pub(super) merge_candidates: bool,
     pub(super) restore_cut: Option<u64>,
@@ -379,11 +381,14 @@ fn classify_typed_change(
         // The overlay is fenced during apply. Revalidate history *after* HEAD so
         // a PUT since the page snapshot cannot become its own inferred base.
         // Later changes are guarded by this HEAD's version in merge_object.
-        // HEAD can expose a projected PUT. Drain that key under its approval
-        // barrier before relying on absence of a pinned preimage, even in preflight.
+        // HEAD can expose a projected PUT. A check rejects pending approvals under
+        // the barrier. Only publication may drain them.
         let fresh = ctx
             .merge_candidates
-            .then(|| ctx.catalog.merge_snapshot(dataset_id, obj_key))
+            .then(|| {
+                ctx.catalog
+                    .merge_snapshot(dataset_id, obj_key, ctx.read_only)
+            })
             .transpose()?;
         let snap = fresh.as_ref().unwrap_or(ctx.snap);
         if let Some(cut) = ctx.restore_cut
@@ -413,7 +418,7 @@ fn classify_typed_change(
         };
         return classify_s3_change(
             scope,
-            ctx.merge_candidates,
+            ctx,
             (dataset_id, obj_key),
             src_val,
             base.as_deref(),
@@ -442,13 +447,14 @@ fn classify_typed_change(
 
 fn classify_s3_change(
     scope: &BranchScope,
-    merge_candidates: bool,
+    ctx: &ScanCtx,
     (dataset_id, obj_key): (model::DatasetId, &str),
     src_val: OverlayHead<'_>,
     base: Option<&[u8]>,
     target: Option<&[u8]>,
     main_info: Option<model::ObjectInfo>,
 ) -> Result<Option<TypedChange>> {
+    let merge_candidates = ctx.merge_candidates;
     let bucket = match scope {
         BranchScope::Bucket(b) => b.clone(),
         _ => dataset_id.0.to_string(),
@@ -496,7 +502,28 @@ fn classify_s3_change(
         None => (main_etag.clone(), main_metadata),
     };
 
-    let base_etag = match base.map(decode_branch_entry).transpose()? {
+    let base_entry = base.map(decode_branch_entry).transpose()?;
+    let detail = ctx.detail.then(|| {
+        let main = main_info
+            .as_ref()
+            .map_or(DiffImage::Absent, |info| DiffImage::S3Bytes(info.size));
+        let base = match &base_entry {
+            Some(BranchObjectEntry::LiveReceipt { receipt, .. }) => {
+                DiffImage::S3Bytes(receipt.logical_bytes)
+            }
+            Some(BranchObjectEntry::Deleted) => DiffImage::Absent,
+            None => main.clone(),
+        };
+        let branch = if resolved.is_none() {
+            main.clone()
+        } else {
+            receipt
+                .as_ref()
+                .map_or(DiffImage::Absent, |r| DiffImage::S3Bytes(r.logical_bytes))
+        };
+        DiffImages { main, base, branch }
+    });
+    let base_etag = match base_entry {
         Some(BranchObjectEntry::LiveReceipt { receipt, .. }) => {
             Some(model::hex::encode(&receipt.content_hash.0))
         }
@@ -531,6 +558,7 @@ fn classify_s3_change(
         main_etag: target_etag,
     };
     Ok(Some(TypedChange {
+        detail,
         entry,
         payload: TypedChangePayload::S3Object {
             dataset_id,
@@ -615,6 +643,29 @@ fn classify_table_change(
         }
         None => return Ok(None),
     };
+    let detail = if ctx.detail {
+        let image = |raw: Option<&[u8]>| -> Result<DiffImage> {
+            let Some(raw) = raw else {
+                return Ok(DiffImage::Absent);
+            };
+            Ok(decoder
+                .decode_row(ctx.snap, user_key, Some(raw))?
+                .and_then(|row| row.item)
+                .map_or(DiffImage::Unavailable, |item| {
+                    DiffImage::Table(item).bounded()
+                }))
+        };
+        Some(DiffImages {
+            main: ctx
+                .snap
+                .get_with(user_key, |raw| image(Some(raw)))?
+                .unwrap_or(DiffImage::Absent),
+            base: image(base)?,
+            branch: image(branch)?,
+        })
+    } else {
+        None
+    };
     if decode_payload && branch.is_some() {
         decoded = decoder
             .decode_row(ctx.snap, user_key, branch)?
@@ -632,6 +683,7 @@ fn classify_table_change(
         main_etag: target_etag,
     };
     Ok(Some(TypedChange {
+        detail,
         entry,
         payload: TypedChangePayload::TableItem {
             table_id: decoded.table_id,

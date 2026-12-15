@@ -464,6 +464,9 @@ impl BranchRpcHandler for AgentBranchRpc {
 
     fn handle_stack_branch(&self, req: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
         Ok(match req {
+            StackBranchRpcReq::Preview(req) => {
+                StackBranchRpcResp::Preview(self.stack_service.preview(req))
+            }
             StackBranchRpcReq::Diff(req) => StackBranchRpcResp::Diff(self.stack_service.diff(req)),
             StackBranchRpcReq::Merge(req) => {
                 StackBranchRpcResp::Stack(self.stack_service.merge(req))

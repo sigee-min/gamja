@@ -426,3 +426,178 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         dyn_ok(&http, gw, &ak, &sk, "DynamoDB_20120810.PutItem", &json!({"TableName":"failover_tbl","Item":{"pk":{"S":"row-post"},"sk":{"N":"100"},"payload":{"S":"post-failover"},"emb":{"V":vecs[1]}}})).await;
     });
 }
+
+#[tokio::test]
+async fn signed_branch_preview_rechecks_concurrent_write_and_image_access() {
+    use contracts::{
+        branch_stack::{StackRef, StackScope},
+        public_api::ServiceId,
+    };
+    use pki::PeerRole;
+    use transport::bootstrap::write_pki_files_atomic;
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    fs::create_dir_all(&logs).unwrap();
+    let a = reserve_loopback_addrs(12);
+    let img = dir.path().join("branch.img");
+    run_bin_ok(
+        SiblingBin::Cli,
+        &["storage", "create-image", img.to_str().unwrap(), "67108864"],
+        &[],
+    );
+    let mut pki = super::TestPki::new("branch-preview");
+    let (cert, key) = pki.issue(PeerRole::Edge, "edge-1");
+    let edge = EdgePeerClient::from_pem(&cert, &key, &pki.ca_pem, Default::default());
+    let mut tls = |role, node: &str| {
+        let path = dir.path().join(node);
+        let (cert, key) = pki.issue(role, node);
+        write_pki_files_atomic(&path, &pki.ca_pem, &cert, &key).unwrap();
+        format!("GAMJA_TLS_DIR={}", path.display())
+    };
+    let _agent = spawn_svc(
+        SiblingBin::Agent,
+        "agent",
+        &["serve"],
+        &format!(
+            "GAMJA_NODE_ID=agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\n{}",
+            img.display(),
+            a[0],
+            a[1],
+            tls(PeerRole::Agent, "agent-1")
+        ),
+        a[1],
+        &logs,
+    );
+    let direct = |config: String| format!("GAMJA_AGENT={}\n{config}", a[0]);
+    let full = provision_e2e_sa(&edge,dir.path(),"full",a[2],a[3],&direct(tls(PeerRole::Console,"console-full")),&logs,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"}]}"#).await;
+    let limited = provision_e2e_sa(&edge,dir.path(),"limited",a[8],a[9],&direct(tls(PeerRole::Console,"console-limited")),&logs,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"branch:DiffBranch","Resource":"*"}]}"#).await;
+    let restricted = provision_e2e_sa(
+        &edge,
+        dir.path(),
+        "restricted",
+        a[10],
+        a[11],
+        &direct(tls(PeerRole::Console, "console-restricted")),
+        &logs,
+        r#"{"Version":"2012-10-17","Statement":[
+            {"Effect":"Allow","Action":["branch:*","dynamodb:*"],"Resource":"*"},
+            {"Effect":"Deny","Action":"dynamodb:GetItem","Resource":"*",
+             "Condition":{"ForAnyValue:StringEquals":{"dynamodb:LeadingKeys":["one"]}}}
+        ]}"#,
+    )
+    .await;
+    let _user = spawn_svc(
+        SiblingBin::ConsoleUser,
+        "user",
+        &["serve"],
+        &format!(
+            "GAMJA_NODE_ID=console-user\nGAMJA_CONSOLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_PUBLIC_ORIGIN=https://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",
+            a[4],
+            a[5],
+            a[4],
+            direct(tls(PeerRole::Console, "console-user"))
+        ),
+        a[5],
+        &logs,
+    );
+    let _table = spawn_svc(
+        SiblingBin::GwTable,
+        "table",
+        &["serve"],
+        &format!(
+            "GAMJA_NODE_ID=gw-table-1\nGAMJA_TABLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",
+            a[6],
+            a[7],
+            a[6],
+            direct(tls(PeerRole::GatewayTable, "gw-table-1"))
+        ),
+        a[7],
+        &logs,
+    );
+    let call = async |creds: &(String, String), body: Value, status: u16| {
+        let path = format!(
+            "/branch/v1/{}",
+            contracts::request_id::Ulid::try_new().unwrap()
+        );
+        let (code, bytes) = edge
+            .sigv4(
+                a[4],
+                ServiceId::Branch.sigv4_name(),
+                &creds.0,
+                &creds.1,
+                "POST",
+                &path,
+                None,
+                &serde_json::to_vec(&body).unwrap(),
+            )
+            .await;
+        assert_eq!(code, status);
+        if code != 200 {
+            assert!(!String::from_utf8_lossy(&bytes).contains("private-image"));
+            return Value::Null;
+        }
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    dyn_ok(&edge,a[6],&full.0,&full.1,"DynamoDB_20120810.CreateTable",&json!({"TableName":"orders","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"}],"BillingMode":"PAY_PER_REQUEST"})).await;
+    let stack: StackRef = serde_json::from_value(call(&full,json!({"CreateBranch":{"name":"draft","members":[{"service":"table","resource":"orders"}],"as_of":{"kind":"latest"}}}),200).await).unwrap();
+    let scope = StackScope::from_stack(&stack);
+    let put = async |item: Value| {
+        dyn_ok(
+            &edge,
+            a[6],
+            &full.0,
+            &full.1,
+            "DynamoDB_20120810.PutItem",
+            &item,
+        )
+        .await;
+    };
+    put(json!({"TableName":"orders","BranchName":stack.members[0].branch_id,"Item":{"pk":{"S":"one"},"val":{"S":"private-image"}}})).await;
+    let preview = json!({"PreviewBranch":[scope,"Promote"]});
+    let detail = json!({"DiffBranch":[scope,{"member":0,"detail":true}]});
+    call(&limited, preview.clone(), 401).await;
+    call(&limited, detail.clone(), 401).await;
+    // The member-wide allow alone must not bypass the denial on row "one".
+    let private: StackRef = serde_json::from_value(
+        call(
+            &restricted,
+            json!({"CreateBranch":{
+                "name":"restricted","members":scope.members,"as_of":{"kind":"latest"}
+            }}),
+            200,
+        )
+        .await,
+    )
+    .unwrap();
+    let private_scope = StackScope::from_stack(&private);
+    put(json!({"TableName":"orders","BranchName":private.members[0].branch_id,"Item":{"pk":{"S":"one"},"val":{"S":"private-image"}}})).await;
+    call(
+        &restricted,
+        json!({"DiffBranch":[private_scope,{"member":0,"detail":true}]}),
+        401,
+    )
+    .await;
+    let mut substituted = preview.clone();
+    substituted["PreviewBranch"][0]["members"][0]["resource"] = json!("other");
+    call(&full, substituted, 401).await;
+    let keys = call(&full, json!({"DiffBranch":[scope,{"member":0}]}), 200).await;
+    assert!(keys.get("details").is_none());
+    assert!(!keys.to_string().contains("private-image"));
+    let values = call(&full, detail, 200).await;
+    assert!(
+        values["details"][0]["branch"]
+            .to_string()
+            .contains("private-image")
+    );
+    let clean = call(&full, preview.clone(), 200).await;
+    assert_eq!(clean["eligible"], true);
+    assert_eq!(clean, call(&full, preview.clone(), 200).await);
+    put(json!({"TableName":"orders","Item":{"pk":{"S":"one"},"val":{"S":"concurrent"}}})).await;
+    call(&full, json!({"PromoteBranch":scope}), 409).await;
+    assert_eq!(call(&full, preview, 200).await["conflict_count"], 1);
+    let merge =
+        json!({"PreviewBranch":[scope,{"Merge":{"merge_id":"try","strategy":"prefer_main"}}]});
+    assert_eq!(call(&full, merge, 200).await["eligible"], true);
+}

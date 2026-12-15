@@ -441,6 +441,62 @@ pub struct BranchDiffEntry {
     pub main_etag: Option<String>,
 }
 
+/// Side names correspond to the ETags in the matching entry. Nulls are
+/// represented inside a present typed row, never as a missing side.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub enum DiffImage {
+    Absent,
+    Unavailable,
+    Oversized,
+    Table(crate::table::Item),
+    Rdb(Vec<(String, SqlValue)>),
+    S3Bytes(u64),
+}
+
+impl std::fmt::Debug for DiffImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted diff image]")
+    }
+}
+
+pub const MAX_IMAGE_BYTES: usize = 32 * 1024;
+pub const MAX_DETAIL_ENTRIES: usize = 8;
+pub const MAX_STACK_DIFF_BYTES: usize = 1024 * 1024;
+
+impl DiffImage {
+    pub fn bounded(self) -> Self {
+        // Bound the encoding scratch space even for a large slab-backed row.
+        // JSON cannot carry a non-finite SQL float as a typed number.
+        fn representable(value: &SqlValue) -> bool {
+            match value {
+                SqlValue::Float4(v) => v.is_finite(),
+                SqlValue::Float8(v) => v.is_finite(),
+                SqlValue::Vector(v) => v.iter().all(|v| v.is_finite()),
+                SqlValue::Array(v) => v.iter().all(representable),
+                _ => true,
+            }
+        }
+        if let Self::Rdb(row) = &self
+            && row.iter().any(|(_, v)| !representable(v))
+        {
+            return Self::Unavailable;
+        }
+        let mut buffer = vec![0; MAX_IMAGE_BYTES];
+        match serde_json::to_writer(buffer.as_mut_slice(), &self) {
+            Ok(()) => self,
+            Err(e) if e.io_error_kind() == Some(std::io::ErrorKind::WriteZero) => Self::Oversized,
+            Err(_) => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DiffImages {
+    pub base: DiffImage,
+    pub main: DiffImage,
+    pub branch: DiffImage,
+}
+
 /// One bounded page of typed branch diff entries (at most [`MAX_BRANCH_DIFF_LIMIT`] entries).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

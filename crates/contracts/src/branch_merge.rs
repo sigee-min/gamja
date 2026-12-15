@@ -9,17 +9,20 @@ use model::{DatasetId, ObjectVersion, PreparedReceipt, Result};
 
 /// Internal phase selected by the trusted stack coordinator. A preflight
 /// executes the same candidate and conflict checks without claiming a source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MergePass {
-    Check,
+pub enum MergePass<'a> {
+    Check(&'a mut dyn FnMut(&crate::branch::DiffKey) -> Result<()>),
     Apply,
     Restore { safety_generation: u64 },
 }
 
-impl MergePass {
-    pub fn restore_cut(self) -> Option<u64> {
+impl MergePass<'_> {
+    pub fn checking(&self) -> bool {
+        matches!(self, Self::Check(_))
+    }
+
+    pub fn restore_cut(&self) -> Option<u64> {
         match self {
-            Self::Restore { safety_generation } => Some(safety_generation),
+            Self::Restore { safety_generation } => Some(*safety_generation),
             _ => None,
         }
     }
@@ -59,6 +62,7 @@ pub enum TypedChangePayload {
 /// One typed entity change produced by branch diff and consumed by [`BranchMergeApplier`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypedChange {
+    pub detail: Option<crate::branch::DiffImages>,
     pub entry: BranchDiffEntry,
     pub payload: TypedChangePayload,
 }

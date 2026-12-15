@@ -134,6 +134,7 @@ impl fmt::Display for StackState {
 
 /// Caller specification for a single resource member to include in a stack branch.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemberSpec {
     #[serde(deserialize_with = "request::service")]
     pub service: MemberService,
@@ -370,6 +371,7 @@ pub struct ListStackReq {
 /// Typed error domain for [`StackBranchPort`] operations.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StackBranchError {
+    StaleCut,
     MergeConflict {
         service: MemberService,
         resource: String,
@@ -398,6 +400,7 @@ pub enum StackBranchError {
 impl fmt::Display for StackBranchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::StaleCut => f.write_str("stack changed during read"),
             Self::MergeConflict {
                 service, resource, ..
             } => write!(f, "merge conflict on {service}:{resource}"),
@@ -428,6 +431,7 @@ impl std::error::Error for StackBranchError {}
 impl From<StackBranchError> for Error {
     fn from(err: StackBranchError) -> Self {
         match err {
+            StackBranchError::StaleCut => Error::conflict("stack changed during read"),
             conflict @ StackBranchError::MergeConflict { .. } => {
                 Error::conflict(conflict.to_string())
             }
@@ -460,6 +464,7 @@ pub type StackBranchResult<T> = std::result::Result<T, StackBranchError>;
 
 /// Canonical port for creating, inspecting, listing, and deleting multi-resource stack branches.
 pub trait StackBranchPort: Send + Sync {
+    fn preview(&self, req: Admitted<PreviewReq>) -> StackBranchResult<MergePreview>;
     fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage>;
     fn merge(&self, req: Admitted<MergeReq>) -> StackBranchResult<StackRef>;
     fn promote(&self, req: Admitted<Promote>) -> StackBranchResult<()>;

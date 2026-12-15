@@ -63,8 +63,16 @@ fn hash(row: Option<&[SqlValue]>) -> Option<String> {
 
 impl RdbBranchAdapter<'_> {
     pub(super) fn diff(&self, req: &DiffBranchReq) -> Result<DiffPage> {
+        self.diff_page(req, None)
+    }
+
+    pub fn diff_page(
+        &self,
+        req: &DiffBranchReq,
+        images: Option<&mut Vec<DiffImages>>,
+    ) -> Result<DiffPage> {
         let _schema = self.engine.schema_guard.lock();
-        Ok(self.delta(req, None, None)?.1.page)
+        Ok(self.delta(req, None, None, images)?.1.page)
     }
 
     fn schema(
@@ -132,6 +140,7 @@ impl RdbBranchAdapter<'_> {
         req: &DiffBranchReq,
         restore_cut: Option<u64>,
         original: Option<u64>,
+        images: Option<&mut Vec<DiffImages>>,
     ) -> Result<(DeltaCut, Delta)> {
         req.validate()?;
         let meta = self.get_branch(&req.source_branch)?;
@@ -193,9 +202,19 @@ impl RdbBranchAdapter<'_> {
                 delta.page.next_cursor = Some(format!("ddl/{}", offset + limit));
             }
             delta.page.entries = drift.into_iter().skip(offset).take(limit).collect();
+            if let Some(images) = images {
+                images.resize(
+                    delta.page.entries.len(),
+                    DiffImages {
+                        base: DiffImage::Unavailable,
+                        branch: DiffImage::Unavailable,
+                        main: DiffImage::Unavailable,
+                    },
+                );
+            }
             return Ok((cut, delta));
         }
-        let delta = self.scan_rows(&cut, req.cursor.as_deref(), limit)?;
+        let delta = self.scan_rows(&cut, req.cursor.as_deref(), limit, images)?;
         Ok((cut, delta))
     }
 
@@ -204,6 +223,7 @@ impl RdbBranchAdapter<'_> {
         cut: &DeltaCut,
         cursor: Option<&str>,
         limit: usize,
+        mut images: Option<&mut Vec<DiffImages>>,
     ) -> Result<Delta> {
         let mut delta = Delta::default();
         let prefix = &cut.prefix;
@@ -258,7 +278,7 @@ impl RdbBranchAdapter<'_> {
                 } else {
                     key.to_vec()
                 };
-                if let Some((entry, row)) = self.row(cut, t, raw, value)? {
+                if let Some((entry, row)) = self.row(cut, t, raw, value, images.as_deref_mut())? {
                     let size = row.as_ref().map_or(0, |r| encode_order_key(r).len()) + key.len();
                     bytes = bytes.saturating_add(size);
                     if delta.page.entries.len() == limit
@@ -268,6 +288,9 @@ impl RdbBranchAdapter<'_> {
                             return Err(Error::resource_exhausted(
                                 "RDB diff row exceeds page budget",
                             ));
+                        }
+                        if let Some(out) = images {
+                            out.pop();
                         }
                         delta.page.next_cursor = cursor.as_deref().map(model::hex::encode);
                         return Ok(delta);
@@ -287,6 +310,7 @@ impl RdbBranchAdapter<'_> {
         t: &TableMeta,
         key: &[u8],
         value: Option<&[u8]>,
+        images: Option<&mut Vec<DiffImages>>,
     ) -> Result<Option<(BranchDiffEntry, Option<Vec<SqlValue>>)>> {
         let types = t
             .columns
@@ -341,6 +365,25 @@ impl RdbBranchAdapter<'_> {
         } else {
             BranchDiffKind::Modified
         };
+        if let Some(out) = images {
+            let image = |values: &Option<Vec<SqlValue>>| match values {
+                None => DiffImage::Absent,
+                Some(v) if v.len() != t.columns.len() => DiffImage::Unavailable,
+                Some(v) => DiffImage::Rdb(
+                    t.columns
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .zip(v.iter().cloned())
+                        .collect(),
+                )
+                .bounded(),
+            };
+            out.push(DiffImages {
+                base: image(&base),
+                main: image(&main),
+                branch: image(&row),
+            });
+        }
         Ok(Some((
             BranchDiffEntry {
                 service: MemberService::Rdb,

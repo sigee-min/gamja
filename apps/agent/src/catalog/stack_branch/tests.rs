@@ -2634,9 +2634,18 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let other = alice_in("https://issuer.test", "other", "us-east-1");
     let foreign = alice_in("https://foreign.test", "root", "us-east-1");
     let name = "scope-crash";
-    // Provision the persistent registry and history-index markers before measuring.
     let reg = &fx.stack.registry;
+    let initial = fx.kv_key_set_across_all_shards();
     assert!(reg.get(&east, name).unwrap().is_none());
+    assert_eq!(fx.kv_key_set_across_all_shards(), initial);
+    // Provision the persistent registry and history-index markers before measuring.
+    assert!(
+        fx.stack
+            .list(&east, ListStackReq::default())
+            .unwrap()
+            .items
+            .is_empty()
+    );
     for shard in fx.router.shards().iter() {
         shard.branch_store().backfill_history_index().unwrap();
     }

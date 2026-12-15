@@ -193,7 +193,9 @@ impl StackRegistry {
         ctx: &StackAuthContext,
         name: &str,
     ) -> StackBranchResult<Option<StackRow>> {
-        let table_id = self.table_id()?;
+        let Some(table_id) = self.existing_table_id()? else {
+            return Ok(None);
+        };
         let resp = self
             .table
             .get_item(&GetItemReq {

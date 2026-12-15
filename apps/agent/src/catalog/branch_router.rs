@@ -480,13 +480,23 @@ impl MicroStoreBranchRouter {
     }
 
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
+        self.diff_page(req, None)
+    }
+
+    pub(super) fn diff_page(
+        &self,
+        req: &DiffBranchReq,
+        images: Option<&mut Vec<contracts::branch::DiffImages>>,
+    ) -> Result<DiffPage> {
         let Destination::Shard(shard) = self.destination(Operation::Diff(req))? else {
-            return self.database_port(&Default::default())?.diff_branches(req);
+            return self
+                .database_port(&Default::default())?
+                .diff_page(req, images);
         };
         shard
             .branch_store()
             .with_merge_registry(Arc::clone(&self.merge_registry))
-            .diff_branches(req)
+            .diff_page(req, images)
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
