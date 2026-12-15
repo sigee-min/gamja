@@ -135,6 +135,9 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     assert!(slow_start.elapsed() < Duration::from_millis(350));
     f2.peer.set_delay_ms(0);
 
+    // Backfill can make beta durable before the primary commits it. Send the
+    // committed order through the fence before waiting for visibility on f2.
+    p.rt.read_fence()?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while (f2.rt.last_order() < p.rt.last_order()
         || f2.rt.visible_sequences() != p.rt.visible_sequences())
@@ -144,7 +147,6 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     }
     assert_eq!(f2.rt.last_order(), p.rt.last_order());
     assert_eq!(f2.rt.visible_sequences(), p.rt.visible_sequences());
-    p.rt.read_fence()?;
     assert_eq!(f2.rt.head_object(S3_DS, "alpha")?, obj_p);
     assert_eq!(f2.rt.head_object(S3_DS, "beta")?, obj_p2);
 

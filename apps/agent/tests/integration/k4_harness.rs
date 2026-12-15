@@ -301,6 +301,43 @@ fn deterministic_payload(len: usize, seed: u8) -> Vec<u8> {
 }
 
 #[test]
+fn s3_overwrite_and_delete_match_after_four_shard_promotion() -> Result<()> {
+    let mut pair = K4ReplicatedAgentPair::start("s3-journal", 41)?;
+    let buckets = allocate_bucket_on_every_shard(pair.primary(), "journal-b")?;
+    for (&id, (_, ds, _)) in &buckets {
+        let shard = pair.primary().microstore_router().shard_by_id(id).unwrap();
+        let objects = shard.user_objects();
+        for key in ["kept", "deleted"] {
+            objects.put_object_bytes(*ds, key, b"first", ObjectCondition::Missing, &[])?;
+        }
+        objects.put_object_bytes(*ds, "kept", &[id as u8; 4096], ObjectCondition::Any, &[])?;
+        objects.delete_object(*ds, "deleted", ObjectCondition::Any)?;
+        shard.runtime().read_fence()?;
+    }
+    let verify = |pair: &K4ReplicatedAgentPair| -> Result<()> {
+        for node in [pair.primary(), pair.follower()] {
+            for (&id, (_, ds, _)) in &buckets {
+                let shard = node.microstore_router().shard_by_id(id).unwrap();
+                let objects = shard.user_objects();
+                let info = objects.head_object(*ds, "kept")?;
+                let mut bytes = Vec::new();
+                objects.get_range(&info, 0, info.size, &mut bytes)?;
+                assert_eq!(bytes, [id as u8; 4096]);
+                assert!(matches!(
+                    objects.head_object(*ds, "deleted"),
+                    Err(Error::NotFound)
+                ));
+            }
+        }
+        Ok(())
+    };
+    verify(&pair)?;
+    pair.restart(true)?;
+    verify(&pair)?;
+    pair.shutdown()
+}
+
+#[test]
 fn wave18c_k4_agent_object_branch_retire_failover_and_zero_residual() -> Result<()> {
     // Part 1: K=4 Primary -> Follower replication, fencing, Primary loss, and Follower restart parity.
     {

@@ -4,7 +4,7 @@ use super::MAX_PEER_QUEUE;
 use crate::{ReplState, ReplicatedLog};
 use contracts::replication::{
     AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, ReadFenceRequest, ReplicaGroupId, ReplicaId,
-    ReplicatedBatch, StampDescriptorFormatRequest, SupersedeDescriptorsRequest,
+    ReplicatedBatch,
 };
 use model::{OrderedMutex, lock_order};
 #[allow(clippy::disallowed_types)]
@@ -139,15 +139,6 @@ pub(super) enum PeerCommand {
     ReadFence {
         request: ReadFenceRequest,
         votes: Arc<VoteState>,
-    },
-    SupersedeDescriptors {
-        request: Arc<SupersedeDescriptorsRequest>,
-        votes: Arc<VoteState>,
-    },
-    StampDescriptorFormat {
-        request: StampDescriptorFormatRequest,
-        votes: Arc<VoteState>,
-        peer_v1_remaining: Arc<AtomicBool>,
     },
     Barrier(Arc<BarrierState>),
     Shutdown,
@@ -290,10 +281,7 @@ impl PeerQueue {
         // Wake any still-queued callers immediately as failed before pushing Shutdown.
         while let Some(cmd) = queue.pop_front() {
             match cmd {
-                PeerCommand::Replicate { votes, .. }
-                | PeerCommand::ReadFence { votes, .. }
-                | PeerCommand::SupersedeDescriptors { votes, .. }
-                | PeerCommand::StampDescriptorFormat { votes, .. } => {
+                PeerCommand::Replicate { votes, .. } | PeerCommand::ReadFence { votes, .. } => {
                     votes.record_failure();
                 }
                 PeerCommand::Barrier(barrier) => barrier.arrive(),

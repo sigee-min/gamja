@@ -8,9 +8,9 @@ use super::{
 use contracts::agent::PromoteTermRequest;
 use contracts::controller::{VoteReply, VoteRequest};
 use contracts::replication::{
-    AuthorityTerm, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
-    QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
-    ReplicatedBatch, encode_shard_route,
+    AuthorityTerm, FetchLogReply, FetchLogRequest, LogCursor, MAX_FETCH_LOG_BYTES,
+    MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
+    ReplicaId, ReplicateReply, ReplicatedBatch, encode_shard_route,
 };
 use model::{Error, Result};
 use parking_lot::Mutex;
@@ -369,7 +369,7 @@ impl ReplicaApplier {
 
     /// Raft `AppendEntries`: accept `batch` only where this log matches the leader at
     /// `(prev_order, prev_term)`, replacing a conflicting uncommitted suffix.
-    pub(super) fn apply_batch(
+    fn apply_batch(
         &self,
         batch: &ReplicatedBatch,
         authority_term: Option<AuthorityTerm>,
@@ -504,8 +504,18 @@ impl ReplicaApplier {
             durable_order: matched_through,
         })
     }
+}
 
-    pub(crate) fn read_fence_rpc(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+impl QuorumReplica for ReplicaApplier {
+    fn replica_id(&self) -> ReplicaId {
+        self.replica_id()
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        self.apply_batch(batch, None)
+    }
+
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
         request.validate()?;
         if request.group != self.group {
             return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
@@ -542,7 +552,7 @@ impl ReplicaApplier {
         })
     }
 
-    pub(crate) fn request_vote_rpc(&self, request: VoteRequest) -> Result<VoteReply> {
+    fn request_vote(&self, request: VoteRequest) -> Result<VoteReply> {
         request.validate()?;
         if request.group != self.group {
             return Err(Error::InvalidArgument("vote request group mismatch".into()));
@@ -564,24 +574,37 @@ impl ReplicaApplier {
         })
     }
 
-    pub(crate) fn with_term_checked<R>(
-        &self,
-        term: AuthorityTerm,
-        on_stale: impl FnOnce(AuthorityTerm) -> Result<R>,
-        on_ready: impl FnOnce(AuthorityTerm, &dyn ApprovalApplyPort) -> Result<R>,
-    ) -> Result<R> {
-        let _guard = self.log.apply_lock.lock();
-        let mut meta = self
-            .state
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        request.validate()?;
+        if request.group != self.group() {
+            return Err(Error::InvalidArgument("FetchLog group mismatch".into()));
+        }
+        let meta = self
+            .repl_state()
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
-        if term < meta.current_term {
-            return on_stale(meta.current_term);
+        if request.min_term > meta.current_term {
+            return Err(Error::Conflict(
+                format!(
+                    "FetchLog min_term {} exceeds local current_term {}",
+                    request.min_term, meta.current_term
+                )
+                .into(),
+            ));
         }
-        if term > meta.current_term {
-            meta = self.state.advance_term(term)?;
-            self.notify_step_down(term);
-        }
-        on_ready(meta.current_term, self.runtime.as_ref())
+        // Only a leader push can ship speculative entries. The archive contains commits only.
+        let archive = self.replicated_log().archive();
+        let slice = archive.fetch(
+            request.after_order,
+            request.max_entries as usize,
+            request.max_bytes as usize,
+        )?;
+        Ok(FetchLogReply {
+            term: meta.current_term,
+            leader_commit: archive.last_order(),
+            earliest_retained_order: slice.earliest_retained_order,
+            batches: slice.batches,
+            has_more: slice.has_more,
+        })
     }
 }

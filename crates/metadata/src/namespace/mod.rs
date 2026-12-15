@@ -4,6 +4,7 @@ mod roots;
 pub use roots::{visit_snapshot_datasets, visit_snapshot_receipts};
 
 use contracts::branch_cow::HistoryChangeKind;
+use contracts::s3_events::{ObjectRemovedKind, S3EventPublicationSource, S3EventSeqGuard};
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
 use model::*;
 
@@ -324,17 +325,22 @@ impl MetadataStore {
         raw: volume::Transaction<'a>,
         dataset: DatasetId,
         key: &str,
+        source: Option<&S3EventPublicationSource<ObjectRemovedKind>>,
+        event_guards: &mut Vec<S3EventSeqGuard>,
     ) -> Result<volume::Transaction<'a>> {
         let tx = self.database.adopt_native_write(raw)?;
         let capture_cow = tx.with_raw_kv(crate::cow::has_branch_history_demand_raw)?;
-        self.stage_delete(
+        if self.stage_delete(
             &tx,
             dataset,
             key,
             &object_key(dataset, key)?,
             ObjectCondition::Any,
             capture_cow,
-        )?;
+        )? && let Some(source) = source
+        {
+            event_guards.push(self.stage_s3_removed_event_in(&tx, dataset, key, source)?);
+        }
         tx.into_staged_native()
     }
 
@@ -413,12 +419,10 @@ impl MetadataStore {
             if !self.stage_delete(&tx, dataset, key, &encoded, condition, capture_cow)? {
                 return Ok(());
             }
-            let _s3_event_guard = self.stage_s3_removed_event_in(
-                &tx,
-                dataset,
-                key,
-                contracts::s3_events::ObjectRemovedKind::Delete,
-            )?;
+            let _s3_event_guard = self
+                .capture_s3_source(dataset, key, ObjectRemovedKind::Delete)?
+                .map(|source| self.stage_s3_removed_event_in(&tx, dataset, key, &source))
+                .transpose()?;
             if tx.commit_checked()? {
                 return Ok(());
             }

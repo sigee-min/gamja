@@ -128,19 +128,19 @@ impl MetadataStore {
         dataset: DatasetId,
         key: &str,
     ) -> Result<Option<S3EventPublicationSource>> {
-        self.capture_s3_created_source(
+        self.capture_s3_source(
             dataset,
             key,
             contracts::s3_events::publication_kind().unwrap_or(ObjectCreatedKind::Put),
         )
     }
 
-    fn capture_s3_created_source(
+    pub fn capture_s3_source<K>(
         &self,
         dataset: DatasetId,
         key: &str,
-        kind: ObjectCreatedKind,
-    ) -> Result<Option<S3EventPublicationSource>> {
+        kind: K,
+    ) -> Result<Option<S3EventPublicationSource<K>>> {
         if !should_emit_s3_event_key(key) {
             return Ok(None);
         }
@@ -163,8 +163,7 @@ impl MetadataStore {
         application_metadata: &[u8],
         kind: ObjectCreatedKind,
     ) -> Result<Option<S3EventSeqGuard>> {
-        let Some(source) = self.capture_s3_created_source(object.dataset_id, &object.key, kind)?
-        else {
+        let Some(source) = self.capture_s3_source(object.dataset_id, &object.key, kind)? else {
             return Ok(None);
         };
         self.stage_s3_creation(
@@ -210,42 +209,33 @@ impl MetadataStore {
         Ok(guard)
     }
 
-    /// Stage a durable `ObjectRemoved` event in `tx` when `dataset` has an active subscriber.
-    ///
-    /// Returns an [`S3EventSeqGuard`] that the caller MUST keep alive until `tx.commit_checked()`
-    /// has returned.
+    /// The caller holds the sequence guard until the deletion transaction settles.
     pub(crate) fn stage_s3_removed_event_in(
         &self,
         tx: &kv::WriteTransaction<'_>,
         dataset: DatasetId,
         key: &str,
-        kind: ObjectRemovedKind,
-    ) -> Result<Option<S3EventSeqGuard>> {
-        if !should_emit_s3_event_key(key) {
-            return Ok(None);
-        }
-        let Some(bucket) = self.s3_events.subscribed_bucket(dataset)? else {
-            return Ok(None);
-        };
+        source: &S3EventPublicationSource<ObjectRemovedKind>,
+    ) -> Result<S3EventSeqGuard> {
         let guard = self.s3_events.sequencer.allocate()?;
         stage_event(
             tx,
             S3ObjectEvent {
                 seq: guard.seq(),
                 dataset,
-                bucket: bucket.as_ref().to_owned(),
+                bucket: source.bucket.clone(),
                 key: key.to_owned(),
                 version_id: None,
                 etag: None,
                 content_type: None,
                 size: 0,
-                event: S3ObjectEventKind::ObjectRemoved(kind),
-                owner: contracts::s3_events::publication_owner(),
-                principal: self.s3_events.current_principal(),
+                event: S3ObjectEventKind::ObjectRemoved(source.kind),
+                owner: source.owner.clone(),
+                principal: source.principal.clone(),
                 at_ms: now_ms(),
             },
         )?;
-        Ok(Some(guard))
+        Ok(guard)
     }
 }
 

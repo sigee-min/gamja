@@ -1,12 +1,8 @@
 //! Dual-lane order-preserving merge stream, checkpoint cursor coding, and `GJA2` header helpers.
 
-use super::{
-    Decision, LogReadLimit, Payload, REPLICATED_HEADER, REPLICATED_MAGIC,
-    supersede::verify_same_decision_envelope,
-};
+use super::{Decision, LogReadLimit, Payload, REPLICATED_HEADER, REPLICATED_MAGIC};
 use crate::journal::{Record, Shard, format::Cursor};
 use crate::{Error, Result};
-use std::{borrow::Cow, sync::Arc};
 
 pub(super) struct Replay<'a> {
     shard: &'a Shard,
@@ -68,19 +64,6 @@ impl<'a> Replay<'a> {
         record.cut = self.cursor;
         Ok(Some(record))
     }
-
-    // Lane lookahead must not load or hash a speculative successor's override.
-    fn resolve(&self, record: &mut Record) -> Result<Option<Arc<[u8]>>> {
-        if let Some(ov) = self.shard.read_slot_override(record.sequence())? {
-            verify_same_decision_envelope(record, &ov.mutation)?;
-            record.mutation = Cow::Owned(ov.mutation);
-            record.bytes = ov.payload.len() as u64;
-            record.payload_hash = *blake3::hash(&ov.payload).as_bytes();
-            Ok(Some(Arc::from(ov.payload)))
-        } else {
-            Ok(None)
-        }
-    }
 }
 
 pub(super) fn merge(
@@ -110,14 +93,13 @@ pub(super) fn merge_from(
         let Some(lane) = next_lane(&heads)? else {
             break;
         };
-        let Some(mut record) = heads[lane].take() else {
+        let Some(record) = heads[lane].take() else {
             return Err(Error::Corruption("missing selected approval record".into()));
         };
-        if limit.through != u64::MAX && Decision::decode(&record)?.order > limit.through {
+        let decision = Decision::decode(&record)?;
+        if decision.order > limit.through {
             break;
         }
-        let override_payload = streams[lane].resolve(&mut record)?;
-        let decision = Decision::decode(&record)?;
         if decision.order <= last_order {
             return Err(Error::Corruption(
                 "Store approval order repeated or reversed".into(),
@@ -133,7 +115,6 @@ pub(super) fn merge_from(
             shard: streams[lane].shard,
             extent: record.extent(),
             sequence: record.sequence(),
-            override_payload,
         };
         let mut cuts = ends;
         cuts[lane] = record.cut;

@@ -196,8 +196,8 @@ impl S3ObjectEventKind {
 
 /// Authenticated S3 source captured before approval and retained in the journal descriptor.
 #[derive(Debug)]
-pub struct S3EventPublicationSource {
-    pub kind: ObjectCreatedKind,
+pub struct S3EventPublicationSource<K = ObjectCreatedKind> {
+    pub kind: K,
     pub bucket: String,
     pub principal: String,
     pub owner: S3EventOwner,

@@ -42,7 +42,7 @@ pub use microstore::{
     DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, PrimaryDiskMicroStoreSpec,
     PrimaryMicroStoreSpec,
 };
-pub use objects::journal::{approval as object_approval, migration as object_descriptor_migration};
+pub use objects::journal::approval as object_approval;
 pub use owner::{
     BlobPurgeBatch, DatasetResidualCounts, Files, Objects, Pool, RetireDeferred, SharedPool,
     files_approval,
