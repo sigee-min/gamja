@@ -673,7 +673,19 @@ fn tier1_durability_bridge_tkv1_fencing_crash_replay_and_failover() -> Result<()
         tbl_f1.get_item(&get_req(tid, "alpha", 1, true)),
         Err(Error::Conflict(_))
     ));
-    for tbl in [&tbl_f1, &tbl_f2] {
+    // The primary's read fence needs only a quorum. Both local reads below
+    // need the committed writes projected on their respective followers.
+    let committed = c.coord.committed_order();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for (rt, tbl) in [(&c.rt_f1, &tbl_f1), (&c.rt_f2, &tbl_f2)] {
+        while rt.projected_order() < committed {
+            assert!(
+                Instant::now() < deadline,
+                "follower projected {} of {committed}",
+                rt.projected_order()
+            );
+            thread::yield_now();
+        }
         assert_eq!(
             tbl.get_item(&get_req(tid, "alpha", 1, false))?
                 .item
