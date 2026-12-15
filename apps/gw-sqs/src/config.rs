@@ -1,25 +1,20 @@
 //! Configuration for stateless `gamja-gw-sqs` (TOML + environment overrides).
 
 use crate::error::SqsWireFormat;
-use contracts::{
-    sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES},
-    validation::RejectUnknownFields,
-};
+use contracts::sqs::{MAX_SQS_DECODED_BYTES, MAX_SQS_WIRE_FRAME_BYTES};
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, default_connections,
     default_timeout_secs, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::Path};
+use std::path::Path;
 use transport::BootstrapConfig;
 
 /// Minimal identity authority settings for SigV4/STS verification.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-const fn default_bind() -> SocketAddr {
-    loopback_addr(8085)
-}
+const DEFAULT_PORT: u16 = 8085;
 fn default_region() -> String {
     "us-east-1".to_owned()
 }
@@ -100,9 +95,11 @@ pub type AuthzSettings = gateway_kit::AuthzSettings;
 
 /// Top-level configuration for `gamja-gw-sqs`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(from = "SqsGatewayConfigWire")]
 pub struct SqsGatewayConfig {
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
+    )]
     pub base: BaseConfig,
     #[serde(default = "default_region")]
     pub region: String,
@@ -133,66 +130,11 @@ pub struct SqsGatewayConfig {
     pub max_clock_skew_seconds: u64,
 }
 
-#[derive(Deserialize)]
-struct SqsGatewayConfigWire {
-    #[serde(flatten)]
-    base: BaseConfigWire,
-    #[serde(default = "default_region")]
-    region: String,
-    #[serde(default)]
-    auth: AuthSettings,
-    #[serde(default)]
-    authz: AuthzSettings,
-    #[serde(default = "default_connections")]
-    max_connections: usize,
-    #[serde(default = "default_active_requests")]
-    max_active_requests: usize,
-    #[serde(default = "default_blocking_workers")]
-    max_blocking_workers: usize,
-    #[serde(default)]
-    io_worker_threads: Option<usize>,
-    #[serde(default = "default_max_body_bytes")]
-    max_body_bytes: usize,
-    #[serde(default = "default_max_inflight_body_bytes")]
-    max_inflight_body_bytes: usize,
-    #[serde(default = "default_max_inflight_response_bytes")]
-    max_inflight_response_bytes: usize,
-    #[serde(default = "default_body_read_timeout_secs")]
-    body_read_timeout_seconds: u64,
-    #[serde(default = "default_timeout_secs")]
-    request_timeout_seconds: u64,
-    #[serde(default = "default_clock_skew_secs")]
-    max_clock_skew_seconds: u64,
-    #[serde(flatten)]
-    _deny_unknown: RejectUnknownFields,
-}
-
-impl From<SqsGatewayConfigWire> for SqsGatewayConfig {
-    fn from(w: SqsGatewayConfigWire) -> Self {
-        Self {
-            base: w.base.into_base(default_bind()),
-            region: w.region,
-            auth: w.auth,
-            authz: w.authz,
-            max_connections: w.max_connections,
-            max_active_requests: w.max_active_requests,
-            max_blocking_workers: w.max_blocking_workers,
-            io_worker_threads: w.io_worker_threads,
-            max_body_bytes: w.max_body_bytes,
-            max_inflight_body_bytes: w.max_inflight_body_bytes,
-            max_inflight_response_bytes: w.max_inflight_response_bytes,
-            body_read_timeout_seconds: w.body_read_timeout_seconds,
-            request_timeout_seconds: w.request_timeout_seconds,
-            max_clock_skew_seconds: w.max_clock_skew_seconds,
-        }
-    }
-}
-
 impl Default for SqsGatewayConfig {
     fn default() -> Self {
         let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
-            base: BaseConfig::with_bind(default_bind()),
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             region: default_region(),
             auth: AuthSettings::default(),
             authz: AuthzSettings::default(),
