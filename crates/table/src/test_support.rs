@@ -21,6 +21,22 @@ use volume::{Limits, Store, device::Group};
 mod k4;
 pub use k4::*;
 
+impl K4TableCluster {
+    pub fn primary_paths(&self) -> &[std::path::PathBuf] {
+        &self.handles.config().primary_paths
+    }
+
+    pub fn into_directory(mut self) -> Result<tempfile::TempDir> {
+        self.handles.stop()?;
+        Ok(self._owned_dir.unwrap())
+    }
+    /// Rebind stores and engines to the current roles within this process.
+    /// Process recovery uses `open_at` after the previous slab has released its disk locks.
+    pub fn restart(&mut self) {
+        self.handles.restart(|_| {}).unwrap();
+    }
+}
+
 pub fn temp_store(name: &str, size_bytes: u64) -> Result<(tempfile::TempDir, Arc<Store>)> {
     let dir = tempfile::tempdir()?;
     let group = Group::create_image(dir.path().join(name), size_bytes)?;
