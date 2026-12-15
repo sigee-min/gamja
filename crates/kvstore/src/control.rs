@@ -73,6 +73,13 @@ pub struct KvstoreClusterRecord {
     pub tags: BTreeMap<String, String>,
 }
 
+/// Public ownership evidence read with the cluster in one consistent GET.
+#[derive(Serialize)]
+pub struct ClusterIdentity {
+    pub incarnation: String,
+    pub revision: u64,
+}
+
 impl KvstoreClusterRecord {
     pub const fn aws_wire_engine(&self) -> &'static str {
         AWS_WIRE_ENGINE
@@ -194,8 +201,32 @@ impl KvstoreControlStore {
         namespace: &str,
         cluster_id: &str,
     ) -> Result<Option<KvstoreClusterRecord>> {
+        Ok(self
+            .cluster_snapshot(namespace, cluster_id)?
+            .map(|(record, _)| record))
+    }
+
+    pub fn cluster_snapshot(
+        &self,
+        namespace: &str,
+        cluster_id: &str,
+    ) -> Result<Option<(KvstoreClusterRecord, Option<ClusterIdentity>)>> {
         self.read_cluster(namespace, cluster_id)?
-            .map(|item| item_to_record(&item, &self.endpoint))
+            .map(|item| {
+                let identity = if [STACK_ID, STACK_SCOPE, STACK_REV]
+                    .iter()
+                    .any(|key| item.contains_key(*key))
+                {
+                    let (id, _, revision) = stack_binding(&item)?;
+                    Some(ClusterIdentity {
+                        incarnation: id.into(),
+                        revision,
+                    })
+                } else {
+                    None
+                };
+                Ok((item_to_record(&item, &self.endpoint)?, identity))
+            })
             .transpose()
     }
 

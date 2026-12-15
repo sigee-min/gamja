@@ -1,6 +1,7 @@
 //! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
 
+mod kv;
 use crate::cluster;
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
@@ -384,7 +385,7 @@ pki_dir={pki:?}"
     let registry = PublicClient::new(
         &format!("http://{}", listener.local_addr()?),
         REGION,
-        caller,
+        caller.clone(),
         Arc::new(auth::sigv4::SigV4Signer),
         HttpClient::new(HttpClientConfig::default())?,
     )?;
@@ -408,6 +409,26 @@ pki_dir={pki:?}"
         },
     ));
     let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
+    if restart.is_none() {
+        let (cert, key) = material(PeerRole::Edge, "edge-control")?;
+        let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
+        let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
+            api_bind: bind,
+            public_endpoint_host: "127.0.0.1".into(),
+            public_endpoint_port: 6379,
+            ..Default::default()
+        };
+        cfg.base.bind = bind;
+        cfg.base.metrics_bind = None;
+        cfg.base.bootstrap = Some(transport::BootstrapSettings {
+            agent_addr: Some(addr.to_string()),
+            tls_dir: Some(leaf(PeerRole::GatewayKvstore, "gw-kvstore-1")?),
+            ..Default::default()
+        });
+        cfg.auth.public_origin = origin.into();
+        cfg.auth.allow_insecure_loopback = true;
+        Box::pin(kv::lifecycle(cfg, tls, gateway.clone(), caller, &state)).await?;
+    }
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();

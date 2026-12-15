@@ -30,6 +30,8 @@ use kvstore::control::{CreateClusterPayload, PatchClusterPayload};
 
 #[derive(Serialize)]
 struct NativeClusterView {
+    #[serde(flatten)]
+    identity: Option<kvstore::control::ClusterIdentity>,
     arn: String,
     namespace: String,
     cluster_id: String,
@@ -46,6 +48,7 @@ impl NativeClusterView {
     fn from_record(region: &str, rec: KvstoreClusterRecord) -> Self {
         let arn = Arn::kvstore_cluster(region, &rec.namespace, &rec.cluster_id).to_gamja_arn();
         Self {
+            identity: None,
             arn,
             namespace: rec.namespace,
             cluster_id: rec.cluster_id,
@@ -410,12 +413,15 @@ async fn handle_get(
     let store = Arc::clone(&app.store);
     let id = cluster_id.to_owned();
     match app
-        .run_control_store(cp_permit, move || store.get_cluster(&ns, &id))
+        .run_control_store(cp_permit, move || store.cluster_snapshot(&ns, &id))
         .await
     {
-        Ok((Ok(Some(rec)), _cp_permit)) => json_ok(
+        Ok((Ok(Some((rec, identity))), _cp_permit)) => json_ok(
             StatusCode::OK,
-            &NativeClusterView::from_record(&app.region, rec),
+            &NativeClusterView {
+                identity,
+                ..NativeClusterView::from_record(&app.region, rec)
+            },
             req.req_id,
         ),
         Ok((Ok(None), _cp_permit)) => json_error(
