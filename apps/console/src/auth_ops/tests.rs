@@ -1158,33 +1158,8 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     cfg.providers.oidc = Some(oidc);
     cfg.providers.scim.enabled = true;
     cfg.providers.scim.static_bearer_token = Some(Zeroizing::new("initial-scim-token".into()));
-    let auth = Authority::new(test_tables(), cfg).await?;
-
-    let concurrent_snapshot = ExternalAuthRuntimeConfig {
-        primary_decision: None,
-        config: ExternalAuthConfig {
-            oidc: contracts::ops::OidcExternalAuthConfig {
-                enabled: true,
-                preset: OidcPreset::Okta,
-                issuer_url: "https://idp-b.example.test".into(),
-                client_id: "client-b".into(),
-                client_secret_masked: Some("****9999".into()),
-                admin_claim: "groups".into(),
-                admin_value: "admins".into(),
-            },
-            saml: Default::default(),
-            scim: contracts::ops::ScimExternalAuthConfig {
-                enabled: false,
-                token_masked: Some("****9999".into()),
-                scim_endpoint: Some(format!("{origin}/scim/v2")),
-            },
-            revision: 3,
-            workload_oidc_issuers: Vec::new(),
-            updated_at_ms: 999_999,
-        },
-        oidc_client_secret: Some(SecretString::new("concurrent-oidc-secret-9999")),
-        scim_static_bearer_token: Some(SecretString::new("concurrent-scim-token-9999")),
-    };
+    let tables = test_tables();
+    let auth = Authority::new(tables.clone(), cfg).await?;
 
     let inner = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig {
         revision: 1,
@@ -1194,11 +1169,31 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
         },
         ..Default::default()
     }));
-    let next = concurrent_snapshot.clone();
+    let peer = test_service(
+        Authority::new(tables, auth::Config::new(&origin)?).await?,
+        inner.clone(),
+        origin.clone(),
+        false,
+    );
     let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
         inner: inner.clone(),
         inject_after_upsert: parking_lot::Mutex::new(Some(Box::pin(async move {
-            inner.set_runtime(next);
+            // A real peer resolves A's durable decision before changing trust.
+            peer.rotate_scim_token().await?;
+            let disabled = peer.upsert_config(scim(3, false)).await?;
+            peer.upsert_config(settings(
+                disabled.revision,
+                ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
+                    enabled: true,
+                    preset: OidcPreset::Okta,
+                    issuer_url: "https://idp-b.example.test".into(),
+                    client_id: "client-b".into(),
+                    client_secret: Some(SecretString::new("concurrent-oidc-secret-9999")),
+                    admin_claim: "groups".into(),
+                    admin_value: "admins".into(),
+                }),
+            ))
+            .await?;
             Ok(())
         }))),
     });
@@ -1226,7 +1221,19 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     assert!(!saved.scim.enabled);
     assert_eq!(saved.oidc.issuer_url, "https://idp-b.example.test");
     assert_eq!(saved.oidc.client_id, "client-b");
-    assert_eq!(saved.updated_at_ms, 999_999);
+    let concurrent_snapshot = backend.get_runtime_config().await?;
+    assert_eq!(saved.revision, 5);
+    assert_eq!(
+        saved.updated_at_ms,
+        concurrent_snapshot.config.updated_at_ms
+    );
+    let rotated = concurrent_snapshot
+        .scim_static_bearer_token
+        .as_ref()
+        .unwrap()
+        .expose_secret();
+    assert_ne!(rotated, "initial-scim-token");
+    assert!(auth.pending_primary().await?.is_none());
 
     let active = auth.active_external_auth();
     assert!(
@@ -1239,7 +1246,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
             .static_bearer_token
             .as_deref()
             .map(String::as_str),
-        Some("concurrent-scim-token-9999")
+        Some(rotated)
     );
     let active_oidc = active.oidc.as_ref().expect("OIDC should be active");
     assert_eq!(active_oidc.issuer, "https://idp-b.example.test");
@@ -1258,7 +1265,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     );
     assert_eq!(
         svc.sync.secrets.scim_token().as_deref().map(String::as_str),
-        Some("concurrent-scim-token-9999")
+        Some(rotated)
     );
 
     // `last_synced` matches `concurrent_snapshot`, so a follow-up sync is a clean no-op
@@ -1267,10 +1274,18 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     assert!(!auth.active_external_auth().scim.enabled);
 
     // A subsequent Controller update (re-enabling SCIM) is still picked up on the next sync.
-    let mut later_snapshot = concurrent_snapshot;
-    later_snapshot.config.scim.enabled = true;
-    later_snapshot.config.updated_at_ms = 1_000_001;
-    backend.inner.set_runtime(later_snapshot);
+    assert_eq!(backend.get_runtime_config().await?, concurrent_snapshot);
+    backend
+        .inner
+        .upsert_config(ControllerExternalAuthUpsertReq {
+            expected_revision: saved.revision,
+            change: ExternalAuthSection::Scim(contracts::ops::ScimExternalAuthUpsertReq {
+                enabled: true,
+            }),
+            bootstrap_secrets: None,
+            primary_decision: None,
+        })
+        .await?;
     assert!(svc.sync.sync_from_backend().await?);
     assert!(auth.active_external_auth().scim.enabled);
     Ok(())
