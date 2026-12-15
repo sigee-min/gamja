@@ -211,6 +211,9 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
+            Self::DropBoundRagGeneration { policy_id, .. } => {
+                contracts::auto_rag::validate_policy_id(policy_id).map_err(map_invalid_arg)
+            }
             Self::DropGenerationTable { table_id, .. } => {
                 table_id.validate().map_err(map_invalid_arg)
             }

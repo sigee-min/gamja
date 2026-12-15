@@ -203,3 +203,187 @@ async fn compact_vectors_rejects_non_owning_roles_fail_closed() {
         assert_eq!(resp.status, 404, "{role:?} compact table {table}");
     }
 }
+
+#[tokio::test]
+async fn bound_generation_role_grant_is_exact_and_drop_has_no_id_selector() {
+    use PeerRole::*;
+    let dir = tempfile::tempdir().unwrap();
+    let consensus = leader(dir.path());
+    for role in [
+        Console,
+        GatewayS3,
+        GatewayNfs,
+        GatewayTable,
+        GatewayRegistry,
+        GatewayWebdav,
+        GatewaySqs,
+        GatewayRdb,
+        GatewayFunction,
+        GatewayKvstore,
+        IdVault,
+        Autopilot,
+        CsiNode,
+        CsiController,
+        CliAdmin,
+        Edge,
+        Agent,
+        Controller,
+    ] {
+        for path in [
+            transport::CREATE_BOUND_RAG_PATH,
+            transport::DROP_BOUND_RAG_PATH,
+        ] {
+            let res = call(
+                &consensus,
+                role,
+                path,
+                serde_json::json!({"policy_id":"bucket.docs","generation":0,"table_id":ORDERS}),
+            )
+            .await;
+            assert_eq!(
+                res.status,
+                if matches!(role, Agent | Controller) {
+                    400
+                } else {
+                    403
+                },
+                "{role:?} {path}"
+            );
+        }
+    }
+    for path in ["/v1/ctrl/tables/create", "/v1/ctrl/tables/delete"] {
+        assert_eq!(
+            call(&consensus, Agent, path, serde_json::json!({}))
+                .await
+                .status,
+            403
+        );
+    }
+    let platform = contracts::table::TableSpec::from(schema(
+        SQS_QUEUES,
+        "_gamja.sqs.queues",
+        Some(PlatformService::Sqs),
+    ));
+    let res=call(&consensus,Agent,transport::CREATE_BOUND_RAG_PATH,serde_json::json!({"policy_id":"bucket.docs","generation":0,"provider_fingerprint":"fp","schema":platform})).await;
+    assert!(matches!(res.status, 400 | 409));
+    assert!(consensus.store().table_catalog().rag_bindings.is_empty());
+}
+
+#[tokio::test]
+async fn enrolled_agent_bound_generation_routes_and_stale_primary() {
+    use crate::store::ControllerCommand;
+    use contracts::{
+        agent::NodeState,
+        controller::{AgentRecord, ReplicaGroupRecord},
+        replication::{AuthorityTerm, ReplicaRole},
+        table::TableSpec,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let consensus = leader(dir.path());
+    let commit = |cmd| {
+        consensus.propose(cmd).unwrap().into_result().unwrap();
+    };
+    let primary = ReplicaId([1; 16]);
+    let other = ReplicaId([2; 16]);
+    let group = |leader_replica| ControllerCommand::UpsertReplicaGroup {
+        record: Box::new(ReplicaGroupRecord {
+            group_id: ReplicaGroupId([4; 16]),
+            leader_replica,
+            term: AuthorityTerm(1),
+            members: vec![primary, other],
+            erasure: None,
+            last_promotion_ms: 0,
+            sub_quorum_fail_closed: false,
+        }),
+    };
+    commit(ControllerCommand::UpsertAgent {
+        record: Box::new(AgentRecord {
+            replica_id: primary,
+            node_id: "agent-1".into(),
+            pool_id: "01".repeat(16),
+            rack: String::new(),
+            rpc_addr: "127.0.0.1:7001".into(),
+            metrics_addr: None,
+            role: ReplicaRole::Primary,
+            node_state: NodeState::Active,
+            last_heartbeat_ms: 1,
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
+        }),
+    });
+    commit(group(primary));
+    let req = |generation| serde_json::json!({"policy_id":"bucket.docs","generation":generation,"schema":TableSpec::from(schema(1,"rag.docs",None)),"provider_fingerprint":format!("fp-{generation}")});
+    let create = async |generation| {
+        let r = call(
+            &consensus,
+            PeerRole::Agent,
+            transport::CREATE_BOUND_RAG_PATH,
+            req(generation),
+        )
+        .await;
+        assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+        serde_json::from_slice::<transport::RagTableReply>(&r.body)
+            .unwrap()
+            .schema
+            .id
+    };
+    let old = create(0).await;
+    assert_eq!(old, create(0).await);
+    let new = create(1).await;
+    assert_eq!(new, create(1).await);
+    let swap =
+        serde_json::json!({"table_name":"rag.docs","expected_old_table_id":old,"new_table_id":new});
+    assert_eq!(
+        call(
+            &consensus,
+            PeerRole::Agent,
+            transport::SWAP_TABLE_GENERATION_PATH,
+            swap
+        )
+        .await
+        .status,
+        200
+    );
+    let remove = serde_json::json!({"policy_id":"bucket.docs","generation":0});
+    commit(group(other));
+    assert_eq!(
+        call(
+            &consensus,
+            PeerRole::Agent,
+            transport::DROP_BOUND_RAG_PATH,
+            remove.clone()
+        )
+        .await
+        .status,
+        409
+    );
+    assert!(consensus.store().get_table_by_id(old).unwrap().is_some());
+    commit(group(primary));
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &consensus,
+                PeerRole::Agent,
+                transport::DROP_BOUND_RAG_PATH,
+                remove.clone()
+            )
+            .await
+            .status,
+            200
+        );
+    }
+    assert!(consensus.store().get_table_by_id(old).unwrap().is_none());
+    assert_eq!(
+        consensus
+            .store()
+            .get_table_by_name("rag.docs")
+            .unwrap()
+            .unwrap()
+            .id,
+        new
+    );
+}

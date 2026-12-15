@@ -23,13 +23,14 @@ pub use shield::{
     UnquarantineReply, UnquarantineRequest,
 };
 pub use tables::{
-    CREATE_GENERATION_TABLE_PATH, CreateGenerationTableRequest, CreateTableReply,
-    CreateTableRequest, DROP_GENERATION_TABLE_PATH, DeleteTableReply, DeleteTableRequest,
-    DescribeTableReply, DescribeTableRequest, DropGenerationTableReply, DropGenerationTableRequest,
-    ListTablesReply, ListTablesRequest, ListTablesScope, PlatformDirectoryReply,
-    SWAP_TABLE_GENERATION_PATH, SplitPartitionReply, SplitPartitionRequest,
-    SwapTableGenerationReply, SwapTableGenerationRequest, TABLE_PUBLICATION_PATH,
-    TableDirectoryRequest, UpdateTableSchemaRequest,
+    CREATE_BOUND_RAG_PATH, CREATE_GENERATION_TABLE_PATH, CreateBoundRagGeneration,
+    CreateGenerationTableRequest, CreateTableReply, CreateTableRequest, DROP_BOUND_RAG_PATH,
+    DROP_GENERATION_TABLE_PATH, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
+    DescribeTableRequest, DropBoundRagGeneration, DropGenerationTableReply,
+    DropGenerationTableRequest, ListTablesReply, ListTablesRequest, ListTablesScope,
+    PlatformDirectoryReply, RagTableReply, SWAP_TABLE_GENERATION_PATH, SplitPartitionReply,
+    SplitPartitionRequest, SwapTableGenerationReply, SwapTableGenerationRequest,
+    TABLE_PUBLICATION_PATH, TableDirectoryRequest, UpdateTableSchemaRequest,
 };
 pub use types::{
     ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply,

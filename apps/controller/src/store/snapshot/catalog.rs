@@ -6,10 +6,23 @@ use std::{collections::BTreeMap, sync::Arc};
 /// Wait-free read projection of all quorum-committed table schemas.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TableCatalog {
+    // Derived lookup only. The single persisted row remains keyed by policy.
+    pub(in crate::store) rag_by_id: PersistentMap<TableId, Arc<str>>,
+    pub rag_bindings: PersistentMap<Arc<str>, Arc<contracts::table::RagBinding>>,
     pub tables: PersistentMap<Arc<str>, Arc<TableSchema>>,
     pub table_ids: PersistentMap<TableId, Arc<str>>,
     /// Hidden staging/draining generation tables keyed by `TableId` (excluded from `list_tables`).
     pub generation_tables: PersistentMap<TableId, Arc<StoredGenerationTable>>,
+}
+
+impl TableCatalog {
+    pub(in crate::store) fn insert_binding(&mut self, row: contracts::table::RagBinding) {
+        let key: Arc<str> = Arc::from(row.policy_id.as_str());
+        for slot in row.slots() {
+            self.rag_by_id.insert(slot.table_id, Arc::clone(&key));
+        }
+        self.rag_bindings.insert(key, Arc::new(row));
+    }
 }
 
 /// Wait-free read projection of all quorum-committed table partition directories.
@@ -50,6 +63,7 @@ pub(in crate::store) struct CatalogSnapshot {
 /// Incremental table catalog, partition directory, split-op, and schema-publication mutations.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct CatalogSnapshotDelta {
+    pub(in crate::store) rag_bindings: BTreeMap<String, Option<contracts::table::RagBinding>>,
     pub(in crate::store) upsert_tables: Vec<TableSchema>,
     pub(in crate::store) delete_tables: Vec<(TableId, String)>,
     pub(in crate::store) upsert_generation_tables: Vec<StoredGenerationTable>,
@@ -66,6 +80,11 @@ pub(in crate::store) struct CatalogSnapshotDelta {
 impl CatalogSnapshotDelta {
     pub(in crate::store) fn merge(&mut self, other: Self) {
         // Later lifecycle deletes supersede earlier schema publications in a Raft batch.
+        self.rag_bindings.extend(other.rag_bindings);
+        self.upsert_generation_tables
+            .retain(|g| !other.delete_generation_tables.contains(&g.schema.id));
+        self.upsert_directories
+            .retain(|d| !other.delete_directories.contains(&d.table_id));
         self.upsert_tables
             .retain(|schema| !other.delete_tables.iter().any(|(id, _)| *id == schema.id));
         self.upsert_tables.extend(other.upsert_tables);
@@ -87,12 +106,23 @@ impl CatalogSnapshotDelta {
 
 impl CatalogSnapshot {
     pub(in crate::store) fn apply_delta(&mut self, delta: CatalogSnapshotDelta) {
-        if !delta.delete_tables.is_empty()
+        if !delta.rag_bindings.is_empty()
+            || !delta.delete_tables.is_empty()
             || !delta.upsert_tables.is_empty()
             || !delta.delete_generation_tables.is_empty()
             || !delta.upsert_generation_tables.is_empty()
         {
             let catalog = Arc::make_mut(&mut self.table_catalog);
+            for (policy, row) in delta.rag_bindings {
+                if let Some(old) = catalog.rag_bindings.remove(policy.as_str()) {
+                    for slot in old.slots() {
+                        catalog.rag_by_id.remove(&slot.table_id);
+                    }
+                }
+                if let Some(row) = row {
+                    catalog.insert_binding(row);
+                }
+            }
             for (table_id, name) in delta.delete_tables {
                 catalog.tables.remove(name.as_str());
                 catalog.table_ids.remove(&table_id);

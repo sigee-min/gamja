@@ -11,8 +11,7 @@ use contracts::{
         BucketAutoIndexStatus, DEFAULT_MAX_BYTES, GenerationRetirement,
         MAX_BUCKET_GENERATION_HISTORY, PendingGeneration, PutBucketAutoIndexReq,
         RetiringGeneration, auto_index_id_conflict, auto_index_legacy_table_not_owned,
-        auto_index_table_conflict, auto_index_unsupported_topology, bucket_auto_index_policy_id,
-        default_bucket_auto_index_table,
+        auto_index_table_conflict, bucket_auto_index_policy_id, default_bucket_auto_index_table,
     },
     table::{TableGeneration, TableId, TableName, TableSpec, allocate_table_incarnation},
     validation::validate_bucket_name,
@@ -142,9 +141,6 @@ impl AutoRagRuntime {
         &self,
         req: &PutBucketAutoIndexReq,
     ) -> Result<BucketAutoIndexStatus> {
-        if self.enrolled {
-            return Err(auto_index_unsupported_topology());
-        }
         req.validate()?;
         let policy_id = bucket_auto_index_policy_id(&req.bucket)?;
         let now = now_ms();
@@ -186,7 +182,22 @@ impl AutoRagRuntime {
 
             let table_name = TableName::parse(&target_table)?;
             let catalog = self.catalog_port();
-            let existing_table = match catalog.get_table_by_name(&table_name) {
+            if self.enrolled
+                && let (Some(policy), Some(job)) = (existing_policy, existing_job.as_mut())
+                && job.owned
+                && let super::backfill::BucketBinding::Broken(err) =
+                    self.recover_bucket_binding(policy, job)?
+            {
+                return Err(err);
+            }
+            let lookup = if self.enrolled {
+                catalog
+                    .read_bound(&policy_id, &table_name)
+                    .map(|r| r.schema)
+            } else {
+                catalog.get_table_by_name(&table_name)
+            };
+            let existing_table = match lookup {
                 Ok(schema) => Some(schema),
                 Err(Error::NotFound) => None,
                 Err(err) => return Err(err),
@@ -308,6 +319,14 @@ impl AutoRagRuntime {
                                 intent
                             }
                         };
+                        if self.enrolled {
+                            worker.replace_policy(&next_policy, observed.as_ref())?;
+                            *epoch_guard = epoch_guard.saturating_add(1);
+                            self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                            self.finish_initial_create(&next_policy, &intent)?;
+                            self.wake_signal.wake();
+                            return self.get_bucket_auto_index(&req.bucket);
+                        }
                         let active_schema = match existing_table {
                             Some(schema) => schema,
                             None => {
@@ -358,6 +377,18 @@ impl AutoRagRuntime {
                                     return Err(Error::ResourceExhausted(
                                         "bucket auto-index generation history is full".into(),
                                     ));
+                                }
+                                if self.enrolled {
+                                    worker.put_bucket_policy_and_job(
+                                        &next_policy,
+                                        &job,
+                                        observed.as_ref(),
+                                    )?;
+                                    *epoch_guard = epoch_guard.saturating_add(1);
+                                    self.policy_epoch.store(*epoch_guard, Ordering::Release);
+                                    self.prepare_pending(&next_policy, &mut job)?;
+                                    self.wake_signal.wake();
+                                    return self.get_bucket_auto_index(&req.bucket);
                                 }
                                 let next_meta = TableGeneration {
                                     n: next_gen,
@@ -553,7 +584,27 @@ impl AutoRagRuntime {
             self.check_binding(policy)?;
         }
         let mut job = worker.get_bucket_job(bucket)?;
-        let creation = worker.get_bucket_creation_intent(bucket)?;
+        let mut creation = worker.get_bucket_creation_intent(bucket)?;
+        if self.enrolled
+            && let (Some(policy), Some(intent)) = (&existing, &creation)
+        {
+            let name = TableName::parse(&intent.target_table)?;
+            match self.catalog_port().read_bound(&policy_id, &name) {
+                Ok(reply)
+                    if reply
+                        .binding
+                        .as_ref()
+                        .is_some_and(|r| r.policy_id == policy_id)
+                        && reply.schema.incarnation == intent.incarnation =>
+                {
+                    self.finish_initial_create(policy, intent)?;
+                    job = worker.get_bucket_job(bucket)?;
+                    creation = None;
+                }
+                Ok(_) | Err(Error::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+        }
         if existing.is_none() && job.is_none() && creation.is_none() {
             return Err(Error::NotFound);
         }
@@ -566,6 +617,13 @@ impl AutoRagRuntime {
         let catalog = self.catalog_port();
         if let Some(job) = &mut job {
             self.check_unshared_bucket_table(&policy_id, &job.target_table)?;
+            if self.enrolled
+                && let Some(policy) = &existing
+                && let super::backfill::BucketBinding::Broken(err) =
+                    self.recover_bucket_binding(policy, job)?
+            {
+                return Err(err);
+            }
             if existing.is_some() {
                 match catalog.get_table_by_id(job.active_table_id) {
                     Ok(_) => validate_bucket_table_binding(catalog.as_ref(), job)?,
@@ -593,6 +651,9 @@ impl AutoRagRuntime {
             self.remove_bucket_policy(&policy_id, existing, &mut epoch_guard)?;
         }
         if let Some(job) = job {
+            if self.enrolled {
+                return self.finish_deletion(&job);
+            }
             if let Some(pending) = &job.pending_generation {
                 match catalog.delete_hidden_generation_table(pending.table_id) {
                     Ok(()) | Err(Error::NotFound) => {}
@@ -606,6 +667,11 @@ impl AutoRagRuntime {
             worker.delete_bucket_job(bucket)?;
         } else if let Some(intent) = creation {
             let name = TableName::parse(&intent.target_table)?;
+            if self.enrolled {
+                // A committed create above was first converted to a durable job.
+                // A reservation alone never authorizes deleting a local table.
+                return worker.delete_bucket_creation_intent(bucket);
+            }
             match catalog.get_table_by_name(&name) {
                 Ok(schema) if schema.incarnation == intent.incarnation => {
                     self.check_unshared_bucket_table(&policy_id, &intent.target_table)?;

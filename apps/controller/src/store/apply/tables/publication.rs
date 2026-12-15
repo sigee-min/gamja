@@ -107,6 +107,7 @@ fn prepare(tx: &kv::WriteTransaction<'_>, meta: &mut RaftMeta, image: Image) -> 
     }
     let catalog = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     let dirs = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+    super::super::rag::refuse_bound_id(tx, s.id)?;
     let current = TABLE_CATALOG_TABLE.get_from(&catalog, s.name.as_bytes())?;
     let directory = PARTITION_DIRECTORIES_TABLE.get_from(&dirs, &key)?;
     schema_pub::ensure_no_pending_schema_publication(tx, s.id)?;

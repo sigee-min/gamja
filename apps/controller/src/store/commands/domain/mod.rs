@@ -287,7 +287,7 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
-    /// Create a hidden generation table outside `TABLE_CATALOG_TABLE` (invisible to `ListTables`).
+    /// Create a hidden generation or provision the initial active generation of a policy.
     CreateGenerationTable(Box<CreateGenerationTableCmd>),
     /// Atomically CAS-swap `table_name: expected_old_table_id -> new_table_id` in `TABLE_CATALOG_TABLE`.
     SwapTableGeneration {
@@ -297,7 +297,13 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
-    /// Drop an unbound (staging or retired) hidden generation table from `TABLE_GENERATIONS_TABLE`.
+    /// Resolve the table id only from the policy row in the applying transaction.
+    DropBoundRagGeneration {
+        policy_id: String,
+        generation: u64,
+        audit: Box<AuditInput>,
+    },
+    /// Drop a hidden generation outside the policy-owned namespace.
     DropGenerationTable {
         table_id: TableId,
         #[serde(default, skip_serializing_if = "Option::is_none")]

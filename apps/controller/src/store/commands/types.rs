@@ -87,6 +87,8 @@ pub struct RestoreWormSnapshotCmd {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateGenerationTableCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
     pub schema: contracts::table::TableSchema,
     pub generation: contracts::table::TableGeneration,
     pub directory: contracts::table::PartitionDirectorySnapshot,

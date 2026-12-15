@@ -19,6 +19,50 @@ pub struct PlatformDirectoryReply {
     pub groups: Vec<contracts::controller::ReplicaGroupRecord>,
 }
 
+pub const CREATE_BOUND_RAG_PATH: &str = "/v1/ctrl/tables/generation/bound/create";
+pub const DROP_BOUND_RAG_PATH: &str = "/v1/ctrl/tables/generation/bound/drop";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateBoundRagGeneration {
+    pub policy_id: String,
+    pub generation: u64,
+    pub provider_fingerprint: String,
+    pub schema: TableSpec,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropBoundRagGeneration {
+    pub policy_id: String,
+    pub generation: u64,
+}
+
+/// The Agent's describe response includes the row from the same catalog snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RagTableReply {
+    pub schema: TableSchema,
+    pub directory: PartitionDirectorySnapshot,
+    pub binding: Option<contracts::table::RagBinding>,
+}
+
+impl ControllerClient {
+    pub fn create_bound_rag_generation(
+        &self,
+        req: &CreateBoundRagGeneration,
+    ) -> Result<RagTableReply> {
+        self.post_json(CREATE_BOUND_RAG_PATH, req, None)
+    }
+    pub fn drop_bound_rag_generation(&self, req: &DropBoundRagGeneration) -> Result<()> {
+        self.post_json(DROP_BOUND_RAG_PATH, req, None)
+    }
+    pub fn describe_rag_table(&self, request: &DescribeTableRequest) -> Result<RagTableReply> {
+        request.validate()?;
+        self.query_json("/v1/ctrl/tables/describe", request, None)
+    }
+}
+
 pub const TABLE_PUBLICATION_PATH: &str = "/v1/ctrl/tables/publication";
 
 impl ControllerClient {
@@ -375,8 +419,10 @@ impl ControllerClient {
     }
 
     pub fn describe_table(&self, request: &DescribeTableRequest) -> Result<DescribeTableReply> {
-        request.validate()?;
-        self.query_json("/v1/ctrl/tables/describe", request, None)
+        let RagTableReply {
+            schema, directory, ..
+        } = self.describe_rag_table(request)?;
+        Ok(DescribeTableReply { schema, directory })
     }
 
     pub fn list_tables(&self, request: &ListTablesRequest) -> Result<ListTablesReply> {

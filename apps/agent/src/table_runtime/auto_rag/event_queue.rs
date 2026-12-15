@@ -213,11 +213,18 @@ impl AutoRagRuntime {
             } else {
                 full_evt.kind
             };
+            if self.enrolled
+                && contracts::auto_rag::is_bucket_auto_index_policy_id(&policy.policy_id)
+                && policy.policy_id
+                    == contracts::auto_rag::bucket_auto_index_policy_id(&policy.source_bucket)?
+                && let Some(intent) = self
+                    .zero_egress_worker()
+                    .get_bucket_creation_intent(&policy.source_bucket)?
+            {
+                self.finish_initial_create(&policy, &intent)?;
+            }
             let mut bucket_job = self.bucket_job_for_policy(&policy)?;
             if let Some(job) = bucket_job.as_mut() {
-                if self.enrolled {
-                    return Ok(None);
-                }
                 if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, job)? {
                     return failure_worker
                         .record_policy_failure(&policy, full_evt, &err)

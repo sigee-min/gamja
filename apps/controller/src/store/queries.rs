@@ -243,6 +243,34 @@ impl ControllerStore {
             .map(|s| (**s).clone()))
     }
 
+    pub(crate) fn rag_description(&self, id: TableId) -> Result<transport::RagTableReply> {
+        let snap = self.snapshot.load();
+        let catalog = &snap.catalog.table_catalog;
+        let schema = catalog
+            .table_ids
+            .get(&id)
+            .and_then(|name| catalog.tables.get(name.as_ref()))
+            .map(|s| (**s).clone())
+            .or_else(|| catalog.generation_tables.get(&id).map(|g| g.schema.clone()))
+            .ok_or(Error::NotFound)?;
+        let directory = snap
+            .catalog
+            .partition_directory
+            .partitions
+            .get(&id)
+            .ok_or(Error::NotFound)?;
+        let binding = catalog
+            .rag_by_id
+            .get(&id)
+            .and_then(|key| catalog.rag_bindings.get(key.as_ref()))
+            .map(|r| (**r).clone());
+        Ok(transport::RagTableReply {
+            schema,
+            directory: (**directory).clone(),
+            binding,
+        })
+    }
+
     pub fn get_table_by_id(&self, table_id: TableId) -> Result<Option<TableSchema>> {
         let snap = self.snapshot.load();
         if snap.catalog.pending_ddl.contains_key(&table_id) {

@@ -259,6 +259,7 @@ register_controller_commands! {
         ReservePlatformTableIds => ("reserve_platform_table_ids", optional),
         CreateGenerationTable(boxed) => ("create_generation_table", optional),
         SwapTableGeneration => ("swap_table_generation", optional),
+        DropBoundRagGeneration => ("drop_bound_rag_generation", required),
         DropGenerationTable => ("drop_generation_table", optional),
     },
     Ops => {
