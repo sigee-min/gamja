@@ -1941,8 +1941,54 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
     assert_eq!(state["applied"]["versionId"], "version-2");
     assert_eq!(state["revision"], 2);
-    c.action = Action::Delete(created["incarnation"].as_str().unwrap().into());
+    let mut db = c.clone();
+    db.kind = Kind::RdbDatabase;
+    db.name = "shop".into();
+    db.logical = "shop".into();
+    db.action = Action::Create;
+    db.expected_revision = None;
+    db.operation_id = "31".repeat(32);
+    let db_plan = json!({"type":"database","extensions":[]});
+    let db_created = send(db.clone(), db_plan.clone(), StatusCode::OK).await;
+    let mut pg = stack.connect_postgres_iam("shop").await;
+    let result = pg.simple_query("CREATE EXTENSION vector").await;
+    assert_eq!(result.error_sqlstate, None, "{:?}", result.error_message);
+    db.action = Action::Recover;
+    db.operation_id = "32".repeat(32);
+    let found = send(db.clone(), json!({"type":"observe"}), StatusCode::OK).await;
+    assert_eq!(found["incarnation"], db_created["incarnation"]);
+    assert_eq!(found["revision"], 2);
+    db.action = Action::Update(db_created["incarnation"].as_str().unwrap().into());
+    db.operation_id = "33".repeat(32);
+    db.expected_revision = Some(1);
+    send(db.clone(), db_plan.clone(), StatusCode::BAD_REQUEST).await;
+    db.expected_revision = Some(2);
+    send(db, db_plan, StatusCode::OK).await;
+    for (sql, revision) in [
+        ("GRANT rds_iam TO app", 3),
+        ("REVOKE rds_iam FROM app", 4),
+        ("ALTER ROLE app PASSWORD 'outside-stack'", 5),
+    ] {
+        let result = pg.simple_query(sql).await;
+        assert_eq!(result.error_sqlstate, None, "{:?}", result.error_message);
+        let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
+        assert_eq!(state["revision"], revision);
+        assert_eq!(state["incarnation"], created["incarnation"]);
+        if revision == 5 {
+            assert!(state["applied"].is_null());
+        } else {
+            assert_eq!(state["applied"]["versionId"], "version-2");
+        }
+    }
+    drop(pg);
+    c.operation_id = "34".repeat(32);
     c.expected_revision = Some(2);
+    send(c.clone(), plan(2), StatusCode::BAD_REQUEST).await;
+    c.expected_revision = Some(5);
+    send(c.clone(), plan(2), StatusCode::OK).await;
+    assert!(login("private-login-2").await);
+    c.action = Action::Delete(created["incarnation"].as_str().unwrap().into());
+    c.expected_revision = Some(6);
     c.operation_id = "aa".repeat(32);
     send(c, json!({"type":"dropRole"}), StatusCode::OK).await;
     let state = send(observe, read, StatusCode::OK).await;

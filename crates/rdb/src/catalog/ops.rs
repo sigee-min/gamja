@@ -39,7 +39,7 @@ impl RdbCatalog {
     pub fn put_database(&self, db: &DatabaseMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
         let item = build_database_item(db)?;
-        self.put_raw(tables.databases, item)?;
+        self.put_catalog_object(tables.databases, &db.cluster_id, &db.name, item)?;
         let epoch = self.bump_epoch(&db.cluster_id)?;
         self.db_cluster_cache
             .insert(db.db_id, db.cluster_id.clone());
@@ -291,7 +291,7 @@ impl RdbCatalog {
     pub fn put_role(&self, role: &RoleMeta) -> RdbResult<()> {
         let tables = self.ensure_tables()?;
         let item = build_role_item(role)?;
-        self.put_raw(tables.roles, item)
+        self.put_catalog_object(tables.roles, &role.cluster_id, &role.name, item)
     }
 
     pub(super) fn put_role_if_absent(&self, role: &RoleMeta) -> RdbResult<bool> {

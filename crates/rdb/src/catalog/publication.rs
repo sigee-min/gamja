@@ -71,6 +71,55 @@ fn record(row: &Item) -> Result<CatalogRecord> {
     decode_item_record(row).map_err(|_| Error::Unauthorized)
 }
 
+fn binding(row: &Item) -> Result<Binding> {
+    let Some(AttributeValue::B(bytes)) = row.get("stack_binding") else {
+        return Err(Error::Unauthorized);
+    };
+    stack_rpc::decode(bytes)
+}
+
+fn bind(item: &mut Item, stamp: &mut Binding) -> Result<()> {
+    stamp.revision = stamp.revision.checked_add(1).ok_or(Error::Unauthorized)?;
+    item.insert(
+        "stack_binding".into(),
+        AttributeValue::B(stack_rpc::encode(stamp)?),
+    );
+    Ok(())
+}
+
+impl RdbCatalog {
+    /// Ordinary DDL shares the stack writer's payload and incarnation CAS.
+    pub(super) fn put_catalog_object(
+        &self,
+        table: TableId,
+        cluster: &str,
+        name: &str,
+        mut item: Item,
+    ) -> RdbResult<()> {
+        let old = self.get_raw(table, cluster, Some(&name.to_ascii_lowercase()))?;
+        let update = || -> Result<()> {
+            if let Some(row) = old.as_ref().filter(|r| r.contains_key("stack_binding")) {
+                let mut stamp = binding(row)?;
+                match (record(row)?, record(&item)?) {
+                    (CatalogRecord::Database(a), CatalogRecord::Database(b))
+                        if a.db_id == b.db_id => {}
+                    (CatalogRecord::Role(a), CatalogRecord::Role(b))
+                        if a.role_oid == b.role_oid =>
+                    {
+                        if a.scram_verifier != b.scram_verifier {
+                            stamp.applied = None;
+                        }
+                    }
+                    _ => return Err(Error::conflict("RDB target changed")),
+                }
+                bind(&mut item, &mut stamp)?;
+            }
+            self.put_raw_conditional(table, item, Some(condition(old.as_ref(), "cluster_id")?))
+        };
+        update().map_err(RdbError::from_model_error)
+    }
+}
+
 struct Authority {
     cluster: ClusterMeta,
     cluster_id: TableId,
@@ -162,10 +211,7 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
         })
     }
     fn stamp(&self, row: &Item, logical: Option<&str>) -> Result<Binding> {
-        let Some(AttributeValue::B(bytes)) = row.get("stack_binding") else {
-            return Err(Error::Unauthorized);
-        };
-        let stamp: Binding = stack_rpc::decode(bytes)?;
+        let stamp = binding(row)?;
         let c = self.context;
         if stamp.account != c.target.account
             || stamp.stack != c.target.stack
@@ -239,7 +285,6 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
             },
             None => return Err(Error::conflict("RDB target missing")),
         };
-        stamp.revision = stamp.revision.checked_add(1).ok_or(Error::Unauthorized)?;
         let mut writes = vec![a.admin_check];
         let mut allocate = || -> Result<u32> {
             let id = a.cluster.next_oid;
@@ -354,10 +399,7 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
         };
         let condition = Some(condition(old.as_ref(), "cluster_id")?);
         writes.push(if let Some(mut item) = item {
-            item.insert(
-                "stack_binding".into(),
-                AttributeValue::B(stack_rpc::encode(&stamp)?),
-            );
+            bind(&mut item, &mut stamp)?;
             Write::Put {
                 table_id,
                 item,
