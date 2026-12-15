@@ -3,15 +3,22 @@ use super::{AgentPool, sqs::*};
 use crate::wire;
 use contracts::stack_rpc::{
     self,
-    mutation::{Action, Kind, ServiceCall, ServiceReply},
+    iam::{Observation, Observe},
+    mutation::{Action, Evaluated, Kind, PublicationRequest, ServiceCall, ServiceReply},
 };
 use model::Result;
 use pki::PeerRole;
 
-pub(crate) fn destination(call: &ServiceCall) -> (PeerRole, &'static str) {
-    let c = &call.evaluation.context;
+pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
+    request: &PublicationRequest<P>,
+) -> (PeerRole, &'static str) {
+    let iam = (PeerRole::Console, wire::table::PATH_PLATFORM_RPC);
+    let c = match request {
+        PublicationRequest::ObserveIam(_) => return iam,
+        PublicationRequest::Publish(call) => &call.borrow().evaluation.context,
+    };
     match c.kind {
-        Kind::IamPolicy | Kind::IamRole => (PeerRole::Console, wire::table::PATH_PLATFORM_RPC),
+        Kind::IamPolicy | Kind::IamRole => iam,
         Kind::Function | Kind::FunctionCode => {
             (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC)
         }
@@ -34,8 +41,22 @@ pub(crate) fn destination(call: &ServiceCall) -> (PeerRole, &'static str) {
 }
 
 impl AgentPool {
+    pub async fn observe_stack_iam(
+        &self,
+        read: Evaluated<Observe>,
+    ) -> Result<Option<Observation<Vec<u8>>>> {
+        let request = PublicationRequest::<ServiceCall>::ObserveIam(Box::new(read));
+        let (_, path) = destination(&request);
+        let reply = self
+            .primary_connection()?
+            .raw_binary_async(path, stack_rpc::encode(&request)?, wire::MAX_MESSAGE)
+            .await?;
+        stack_rpc::decode(&reply)
+    }
+
     pub async fn publish_stack_resource(&self, call: &ServiceCall) -> Result<ServiceReply> {
-        let (_, path) = destination(call);
+        let request = PublicationRequest::Publish(call);
+        let (_, path) = destination(&request);
         let c = &call.evaluation.context;
         let connection = if c.kind == Kind::Queue {
             self.connection_for_key(&format_sqs_shard_key(&c.target.account, &c.name))?
@@ -43,7 +64,7 @@ impl AgentPool {
             self.primary_connection()?
         };
         let reply = connection
-            .raw_binary_async(path, stack_rpc::encode(call)?, wire::MAX_MESSAGE)
+            .raw_binary_async(path, stack_rpc::encode(&request)?, wire::MAX_MESSAGE)
             .await?;
         stack_rpc::decode(&reply)
     }

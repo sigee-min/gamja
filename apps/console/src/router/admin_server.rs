@@ -649,12 +649,73 @@ mod tests {
                                 .item
                                 .unwrap())
                         };
+                        use contracts::stack_rpc::iam::{Observation, Observe};
+                        use http_body_util::{BodyExt, Full};
+                        let item = format!("{route}/root/orders");
+                        let read = Observe {
+                            target: context.target.clone(),
+                            lease: context.lease.clone(),
+                            kind,
+                            name: context.name.clone(),
+                        };
+                        let signed_get = |uri: &str,
+                                          binding: &str,
+                                          key: &Credentials|
+                         -> model::Result<_> {
+                            let mut req = Request::get(uri)
+                                .header("host", "console.example.test")
+                                .header(STACK_MUTATION, binding)
+                                .body(bytes::Bytes::new())
+                                .unwrap();
+                            sign_request(&mut req, key, region, "iam", model::time::now_secs())?;
+                            Ok(req)
+                        };
+                        let send = async |mut req: Request<bytes::Bytes>| -> model::Result<_> {
+                            if req.headers().contains_key(STACK_MUTATION) {
+                                let gate = super::stack_gate(&req, &cfg, region, transport)?;
+                                req.extensions_mut().insert(gate);
+                                req.extensions_mut().insert(pool.clone());
+                            }
+                            let response = auth
+                                .handle_buffered_http_request(req.map(Full::new), transport)
+                                .await;
+                            Ok((
+                                response.status(),
+                                response.into_body().collect().await.unwrap().to_bytes(),
+                            ))
+                        };
+                        let cookie_get = || {
+                            Request::get(&item)
+                                .header("cookie", format!("gamja_session={}", session.cookie))
+                                .body(bytes::Bytes::new())
+                                .unwrap()
+                        };
+                        let observe =
+                            async || -> model::Result<Option<Observation<serde_json::Value>>> {
+                                let before = (store.epoch()?, read_counts()?);
+                                let (status, raw) =
+                                    send(signed_get(&item, &read.encode()?, &creds)?).await?;
+                                assert!(status.is_success(), "{status}: {raw:?}");
+                                let live: Option<Observation<serde_json::Value>> =
+                                    serde_json::from_slice(&raw).unwrap();
+                                let (status, raw) = send(cookie_get()).await?;
+                                if let Some(row) = &live {
+                                    assert!(status.is_success(), "{status}: {raw:?}");
+                                    assert_eq!(
+                                        row.document,
+                                        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()
+                                    );
+                                    assert_eq!(row.arn, read.entity()?.arn);
+                                } else {
+                                    assert_eq!(status, http::StatusCode::NOT_FOUND);
+                                }
+                                assert_eq!(before, (store.epoch()?, read_counts()?));
+                                Ok(live)
+                            };
+                        assert!(observe().await?.is_none());
                         let initial = read_counts()?;
-                        let mut dispatch = req.clone().map(http_body_util::Full::new);
-                        dispatch.extensions_mut().insert(gate.clone());
-                        dispatch.extensions_mut().insert(pool.clone());
-                        let response = auth.handle_buffered_http_request(dispatch, transport).await;
-                        assert!(response.status().is_success(), "{response:?}");
+                        let (status, raw) = send(req.clone()).await?;
+                        assert!(status.is_success(), "{status}: {raw:?}");
                         let present = || -> model::Result<bool> {
                             Ok(if kind == Kind::IamRole {
                                 store.get_role("root", "orders")?.is_some()
@@ -670,6 +731,19 @@ mod tests {
                             "{}/{epoch}",
                             contracts::stack_rpc::iam::Target::new(&context)?.arn
                         );
+                        // A live row cannot satisfy receipt recovery on its own.
+                        let mut recover = context.clone();
+                        recover.action = Action::Recover;
+                        let (status, raw) =
+                            send(signed_get(&item, &recover.encode(&[])?, &creds)?).await?;
+                        assert!(status.is_success());
+                        assert!(matches!(
+                            contracts::stack_rpc::decode(&raw)?,
+                            contracts::stack_rpc::mutation::ServiceReply::Missing
+                        ));
+                        let live = observe().await?.unwrap();
+                        assert_eq!(live.incarnation.as_ref(), Some(&owner));
+                        assert_eq!(live.revision, epoch);
                         for (op, delete, revision, ok) in [
                             (2, false, epoch + 1, false),
                             (3, false, epoch, true),
@@ -705,17 +779,9 @@ mod tests {
                                 "iam",
                                 model::time::now_secs(),
                             )?;
-                            let gate = super::stack_gate(&change, &cfg, region, transport)?;
-                            change.extensions_mut().insert(gate);
-                            change.extensions_mut().insert(pool.clone());
                             let before = store.epoch()?;
-                            let result = auth
-                                .handle_buffered_http_request(
-                                    change.map(http_body_util::Full::new),
-                                    transport,
-                                )
-                                .await;
-                            assert_eq!(result.status().is_success(), ok, "{op}: {result:?}");
+                            let (status, raw) = send(change).await?;
+                            assert_eq!(status.is_success(), ok, "{op}: {status}: {raw:?}");
                             assert_eq!(store.epoch()?, before + u64::from(ok));
                             assert_eq!(present()?, !(ok && delete));
                             assert_eq!(
@@ -723,6 +789,131 @@ mod tests {
                                 if ok && delete { &initial } else { &counts }
                             );
                         }
+                        assert!(observe().await?.is_none());
+
+                        // A new create at the old path has its own incarnation.
+                        let mut replacement = context.clone();
+                        replacement.operation_id = format!("{:064x}", 6);
+                        let mut create = Request::post(route)
+                            .header("host", "console.example.test")
+                            .header("origin", origin)
+                            .header(STACK_MUTATION, replacement.encode(&body)?)
+                            .body(body.clone())
+                            .unwrap();
+                        sign_request(&mut create, &creds, region, "iam", model::time::now_secs())?;
+                        assert!(send(create).await?.0.is_success());
+                        let new = observe().await?.unwrap();
+                        assert_ne!(new.incarnation.as_ref(), Some(&owner));
+                        assert!(new.incarnation.is_some());
+                        assert!(new.revision > epoch);
+
+                        // An ordinary edit discards ownership and has no publication receipt.
+                        let mut edited: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        edited["description"] = "external-change".into();
+                        let edit = Request::put(&item)
+                            .header("origin", origin)
+                            .header("cookie", format!("gamja_session={}", session.cookie))
+                            .header("x-csrf-token", &session.csrf_token)
+                            .header("content-type", "application/json")
+                            .body(serde_json::to_vec(&edited).unwrap().into())
+                            .unwrap();
+                        let (status, raw) = send(edit).await?;
+                        assert!(status.is_success(), "{status}: {raw:?}");
+                        let external = observe().await?.unwrap();
+                        assert_eq!(external.document["description"], "external-change");
+                        assert!(external.incarnation.is_none());
+                        assert!(external.revision > new.revision);
+
+                        let denied = async |req| -> model::Result<()> {
+                            let (status, raw) = send(req).await?;
+                            assert!(status.is_client_error(), "{status}: {raw:?}");
+                            let text = String::from_utf8_lossy(&raw);
+                            assert!(
+                                !text.contains("external-change") && !text.contains("policy_json")
+                            );
+                            Ok(())
+                        };
+                        let binding = read.encode()?;
+                        let mut foreign = read.clone();
+                        foreign.target.account = "foreign".into();
+                        denied(signed_get(
+                            &format!("{route}/foreign/orders"),
+                            &foreign.encode()?,
+                            &creds,
+                        )?)
+                        .await?;
+                        denied(signed_get(
+                            &format!("{route}/root/other"),
+                            &binding,
+                            &creds,
+                        )?)
+                        .await?;
+                        denied(signed_get(
+                            &item,
+                            &binding.replace("observe.", "unknown."),
+                            &creds,
+                        )?)
+                        .await?;
+                        let mut unsigned = Request::get(&item)
+                            .header("host", "console.example.test")
+                            .body(bytes::Bytes::new())
+                            .unwrap();
+                        sign_request(
+                            &mut unsigned,
+                            &creds,
+                            region,
+                            "iam",
+                            model::time::now_secs(),
+                        )?;
+                        unsigned
+                            .headers_mut()
+                            .insert(STACK_MUTATION, binding.parse().unwrap());
+                        denied(unsigned).await?;
+                        let mut unbound = signed_get(&item, &binding, &creds)?;
+                        unbound.headers_mut().remove(STACK_MUTATION);
+                        denied(unbound).await?;
+                        for header in ["cookie", "x-csrf-token"] {
+                            let mut mixed = signed_get(&item, &binding, &creds)?;
+                            mixed.headers_mut().insert(header, "mixed".parse().unwrap());
+                            assert!(super::stack_gate(&mixed, &cfg, region, transport).is_err());
+                        }
+                        let arn = read.entity()?.arn;
+                        for (label, action, resource) in [
+                            (
+                                "writer",
+                                if kind == Kind::IamRole {
+                                    "iam:UpdateRole"
+                                } else {
+                                    "iam:UpdatePolicy"
+                                },
+                                arn.clone(),
+                            ),
+                            (
+                                "other",
+                                kind.iam_read_permission()?,
+                                arn.replace("orders", "other"),
+                            ),
+                        ] {
+                            let key = auth.create_static_key_as_root(CreateStaticKeyRequest {
+                                name: format!("{label}-{}", route.len()), description: String::new(), namespace: None, role_arn: None,
+                                policy_json: Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":resource}]}).to_string()), expires_at: None,
+                            }).await?;
+                            let limited = Credentials {
+                                access_key_id: key.access_key,
+                                secret_access_key: key.secret_access_key,
+                                session_token: None,
+                                expires_at: None,
+                            };
+                            denied(signed_get(&item, &binding, &limited)?).await?;
+                        }
+                        let cached = signed_get(&item, &binding, &creds)?;
+                        auth.revoke_static_key(
+                            &session.cookie,
+                            &session.csrf_token,
+                            &creds.access_key_id,
+                        )
+                        .await?;
+                        denied(cached).await?;
                     }
                     let stale = RouterConfig {
                         public_origin: origin.into(),

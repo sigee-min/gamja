@@ -51,6 +51,30 @@ impl Publications {
         c: &MutationContext,
         intent: &Intent,
     ) -> Result<(super::Lease, Option<super::Receipt>)> {
+        let db = self.db(scope, intent).map_err(unknown)?;
+        let header = self.header(&db).map_err(unknown)?;
+        if c.action != Action::Recover && header.require_apply().is_err() {
+            return Err(Error::Unauthorized);
+        }
+        // Apply can prune. Destroy can recover and retire but cannot create or update.
+        if header.destroy && matches!(c.action, Action::Create | Action::Update(_)) {
+            return Err(Error::Unauthorized);
+        }
+        let lease = self.verify_lease(scope, session, &intent.target, &c.lease, &header)?;
+        let prior = self
+            .replay_at(scope, &lease, intent, &db, &header)
+            .map_err(unknown)?;
+        Ok((lease, prior))
+    }
+
+    fn verify_lease(
+        &self,
+        scope: &Scope<'_>,
+        session: contracts::stack_rpc::publication::SigningSession,
+        target: &super::StackTarget,
+        public: &super::Lease,
+        header: &super::Header,
+    ) -> Result<super::Lease> {
         let Caller::Gateway {
             account,
             arn,
@@ -59,18 +83,9 @@ impl Publications {
         else {
             return Err(Error::Unauthorized);
         };
-        let db = self.db(scope, intent).map_err(unknown)?;
-        let header = self.header(&db).map_err(unknown)?;
-        if c.action != Action::Recover && header.require_apply().is_err() {
-            return Err(Error::Unauthorized);
-        }
         let live = header.lease.as_ref().ok_or(Error::Unauthorized)?;
         let now = self.0.router.decision_clock.now_ms();
-        // Apply can prune. Destroy can recover and retire but cannot create or update.
-        if live.holder != c.lease.holder
-            || now >= live.expires_at_ms
-            || now >= c.lease.expires_at_ms
-            || (header.destroy && matches!(c.action, Action::Create | Action::Update(_)))
+        if live.holder != public.holder || now >= live.expires_at_ms || now >= public.expires_at_ms
         {
             return Err(Error::Unauthorized);
         }
@@ -80,20 +95,61 @@ impl Publications {
             arn,
             userid,
             region: scope.region,
-            target: &intent.target,
+            target,
             destroy: header.destroy,
         }
-        .verify(&c.lease, &live.token)?;
+        .verify(public, &live.token)?;
         let mut lease = live.clone();
-        lease.expires_at_ms = lease.expires_at_ms.min(c.lease.expires_at_ms);
-        let prior = self
-            .replay_at(scope, &lease, intent, &db, &header)
-            .map_err(unknown)?;
-        Ok((lease, prior))
+        lease.expires_at_ms = lease.expires_at_ms.min(public.expires_at_ms);
+        Ok(lease)
     }
 }
 
 impl ServiceOwner for Owners {
+    fn observe_iam(
+        &self,
+        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,
+    ) -> Result<Option<contracts::stack_rpc::iam::Observation<Vec<u8>>>> {
+        use contracts::table::platform_specs::auth_policies_spec;
+        let c = e.context;
+        let entity = c.entity()?;
+        if e.account != c.target.account
+            || e.userid.is_empty()
+            || contracts::authz::parse_arn(&e.arn)?.namespace != e.account
+        {
+            return Err(Error::Unauthorized);
+        }
+        contracts::validation::validate_segment_id(&e.region)?;
+        let scope = Scope {
+            principal: Caller::Gateway {
+                account: &e.account,
+                arn: &e.arn,
+                userid: &e.userid,
+            },
+            region: &e.region,
+            guards: e.guards,
+        };
+        let svc = &self.registry;
+        let router = &svc.0.router;
+        let clock = router.decision_clock.as_ref();
+        scope.guards.check_deadline(clock)?;
+        let db = svc.target_db(&c.target).map_err(unknown)?;
+        let header = svc.header(&db).map_err(unknown)?;
+        let lease = svc.verify_lease(&scope, e.session, &c.target, &c.lease, &header)?;
+        let spec = auth_policies_spec();
+        let schema = router.get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
+        if !spec.matches_existing(&schema) {
+            return Err(Error::Unauthorized);
+        }
+        let row = entity.read(router.as_ref(), schema.id)?;
+        let current = svc.header(&db).map_err(unknown)?;
+        current
+            .check_snapshot(&lease, clock.now_ms())
+            .map_err(|_| Error::Unauthorized)?;
+        scope.guards.check_deadline(clock)?;
+        Ok(row)
+    }
+
     fn execute(&self, request: ServiceCall) -> Result<ServiceReply> {
         let e = request.evaluation;
         let c = e.context;

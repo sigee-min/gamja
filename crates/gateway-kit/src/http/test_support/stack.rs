@@ -177,6 +177,19 @@ impl Boundary {
 }
 
 impl ServiceOwner for Boundary {
+    fn observe_iam(
+        &self,
+        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,
+    ) -> Result<Option<contracts::stack_rpc::iam::Observation<Vec<u8>>>> {
+        assert_eq!(e.region, "eu-west-2");
+        e.context.entity()?.read(
+            self.tables.tables().as_ref(),
+            self.tables
+                .resolve_readonly(&auth_policies_spec().name)?
+                .ok_or(Error::Unauthorized)?,
+        )
+    }
+
     fn execute(&self, call: ServiceCall) -> Result<ServiceReply> {
         let e = call.evaluation;
         let c = e.context;
@@ -194,6 +207,12 @@ impl ServiceOwner for Boundary {
                 }
             );
             let (id, actions) = match call.effect {
+                Effect::Recover
+                    if c.action == Action::Recover
+                        && matches!(c.kind, Kind::IamPolicy | Kind::IamRole) =>
+                {
+                    return Ok(ServiceReply::Missing);
+                }
                 Effect::InspectReceipt => return Ok(ServiceReply::Missing),
                 Effect::Iam(image) => image.publication(
                     &c,
