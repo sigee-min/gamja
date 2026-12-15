@@ -104,8 +104,6 @@ MOLD_ARCHIVE = f"{MOLD_RELEASE}.tar.gz"
 MOLD_CACHE_PATH = "${{ runner.temp }}/" + MOLD_ARCHIVE
 MOLD_CACHE_KEY = f"mold-archive-v{MOLD_VERSION}-{MOLD_SHA256}-" + "${{ runner.os }}-${{ runner.arch }}"
 MOLD_INSTALL_STEP = "python3 tools/ci/pipeline.py install-mold"
-# Lint scope (#976): `pipeline.py ci-scope` picks the clippy crate set and the console audit gate.
-SCOPE_COMMAND = "python3 tools/ci/pipeline.py ci-scope"
 
 FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=mold"', "CARGO_INCREMENTAL": '"0"'}
 FINGERPRINT_VAR_RE = re.compile(

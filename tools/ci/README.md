@@ -47,7 +47,7 @@ All local workflows use **three top-level verbs (`build`, `test`, `check`) paire
 
 ### Architecture checks
 
-[The architecture target](../../crates/contracts/tests/architecture.rs) checks crate layers against Cargo metadata. Its [parity tests](../../crates/contracts/tests/architecture/parity_guards.rs) cover shared headers and nextest configuration.
+[The architecture target](../../crates/contracts/tests/architecture.rs) checks crate layers against Cargo metadata. Its [parity tests](../../crates/contracts/tests/architecture/parity_guards.rs) cover shared headers.
 
 Two concurrency rules rely on [Clippy](../../clippy.toml). The [CI lint command](lint.py) denies warnings, so the checks apply to resolved Rust paths even through aliases.
 
@@ -132,7 +132,7 @@ CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `mold`, Rust `1.99.1`
    - **Compiler cache**. Both host jobs use the same verified mold release, Rust toolchain, CI profile and flags. Only a main push can start sccache in write mode. The pinned v0.21.0 daemon receives the Actions v2 endpoint and token directly at startup. Other runs use READ_ONLY. Missing credentials or a failed daemon start disables the wrapper. Compose and scheduled tests have no remote compiler cache. Compiler input hashes separate toolchains, targets, flags, features and profile outputs. The summary counts hits, misses, uncacheable work, cache read and write time, aggregate link time and host traffic during the build (including dependency fetches). No target directories, compiler cache snapshots or passing verdicts are uploaded.
 2. **`nightly`** (`schedule` / `workflow_dispatch`, `.github/workflows/nightly.yml`): builds the workspace and runs the planned heavy profile (`--run-ignored only`) and durability profile with `GAMJA_TEST_FAST_SYNC=0`. It never runs on pull requests.
 
-#### Test deadlines and coverage
+Fast and metrics tests terminate at 90 seconds per test. Durability, E2E and default terminate at 60 seconds. No retries or per-case extensions are allowed.
 
 Main [run 48982446750](https://github.com/sigee-min/gamja/actions/runs/48982446750) on ubuntu-24.04 produced 4,855 JUnit cases. The five-million-row result cap, 10,000-document backfill and 20,000-write WAL soak took 95.422, 76.103 and 47.384 seconds. The standard workspace profiles exercise the same scenarios with 100,000 rows, 289 documents (restart after four 32-item pages with two checkpoints) and 1,200 writes with a smaller flush threshold. The longest remaining fast case took 65.105 seconds. Fast and metrics tests terminate at 90 seconds per test. Durability, E2E and default terminate at 60 seconds. No retries or per-case extensions are allowed. These are ceilings for outliers. In this sample 4,829 cases finished in under ten seconds.
 
@@ -167,75 +167,18 @@ Run `python3 tools/ci/pipeline.py plan --nightly` to inspect scheduled assignmen
 | timing.py and costs.py | Timing history and cold estimates feed LPT assignment including setup, archive delivery and fixed units. |
 | ci_policy.py and artifacts.py | Shared unit IDs, tool pins, filters and archive membership for archive_build.py |
 | lint.py, execution.py and runner.py | Scoped lint commands, archived nextest execution, deploy and metrics phases |
-| workflow_checks.py and build_checks.py | Workflow contract, build command AST and smoke isolation checks |
+| workflow_checks.py and build_checks.py | Workflow contract and smoke isolation checks |
 | components.py | Component queries for run.sh, deploy renderers, metrics and Helm tests |
 | deploy_compose.py, deploy_helm.py and deploy_release.py | Deployment checks reached through deploy.py, including release workflow validation |
 | measurements.py and metrics_report.py | Collection and comparison used by metrics.py |
 
 ### Entrypoint audit
 
-See the [helper and input inventory](AUDIT.md) for individual consumers, removed outputs and local commands.
-
-The predecessor pipeline mixed plan, measurement, delivery and subprocess policy. The table above maps those functions to current owners. The CLI dispatch in `pipeline.py` binds each command to its owner. The old standalone affected CI command, inline scope and web fan-out, duplicated release matrix extraction, cache archive switches, and separate tier discovery commands are gone. There are no repository composite actions.
-
 | Entrypoint | Reachable behavior |
 | --- | --- |
 | CI | `actions.py` checks current main, disk space and metrics handoff. `web.py` runs build and verification commands. `compiler_cache.cjs` receives runtime tokens only during cache startup. `sticky_comment.cjs` uses the PR write permission in the same-repository comment step. The Node tests import both directly. Review signals remain external. |
 | Scheduled | `nightly.py` validates the scheduled plan, then compares nextest lists to fresh JUnit IDs for heavy and durability. `tiers.py` owns inventory and deadline validation. Security uses cargo audit, the pinned deny action and npm audit. |
 | Release | `release.py` validates versions, emits the manifest matrix and validates both digest files before constructing Docker commands. `deploy_release.py` verifies workflow wiring. The release and Helm tests both call `package-helm.sh`. |
-| Local | Mise dispatches through `run.sh`. Manifest queries use `components.py`. The deployment smoke sources shell functions, and the Python suite dynamically imports the Helm test script. `workspace_hack.py` uses the host feature graph. `evidence.py` reads archived attempts offline. |
+| Local | Mise dispatches through `run.sh`. Manifest queries use `components.py`. The deployment smoke sources shell functions, and the Python suite dynamically imports the Helm test script. `workspace_hack.py` uses the host feature graph. |
 
-The standard plan carries process deadlines in `phase_seconds` from `ci_policy.py`. The runner kills the process group on expiry and records exit 124 with the unit, elapsed time and limit. Build and large lint phases allow 1,800 seconds based on the full baseline below. Discovery allows 120 seconds, archive phases 300, deploy and metrics phases 180 each, and a complete nextest invocation 1,200. Individual cases still use the shorter nextest deadlines. Smaller process limits are policy ceilings pending more live measurements.
-
-### Offline performance evidence
-
-Use one directory per successful attempt with the Actions jobs API response in `jobs.json`, downloaded JUnit files and optional `compiler.jsonl` containing the JSON from each compiler measurement line. Use each revision’s copy of `evidence.py` for its own job graph. Run `python3 tools/ci/evidence.py live baseline DIR...` and repeat with `live candidate` for matching change classes. Keep synthetic inputs in separate `replay` cohorts. Percentiles use nearest rank. Queue-free wall sums allocated job durations along the longest dependency path. Peak counts overlapping runner intervals. Host traffic includes fetches. Missing cache telemetry stays unknown.
-
-Main run 48982446750 (full scope, one live baseline sample) took 2,562 seconds queue-free at both p50 and p95. Six allocations peaked at two runners and consumed 48.30 runner-minutes. Lint (1,257s), archive build (885s), shard 1 (415s) and aggregation (5s) dominated. This full run cannot establish ordinary PR latency.
-
-#### Phase 2 hosted comparison
-
-**Trigger to gate fell by 14:46 (40.9%)** in this full-scope pair. Both runs passed with the same 51 packages, two test shards, deploy, metrics, Compose smoke and Console Web. The main push tested the PR’s exact base and started before the PR run. Their execution overlapped.
-
-- [Base · main push 49095043102](https://github.com/sigee-min/gamja/actions/runs/49095043102) at `87296324d6954840b2e086ffcc1b09a873388488`
-- [Head · PR #2218 run 49095864252](https://github.com/sigee-min/gamja/actions/runs/49095864252) at `e30b5619aaf9796696712f24cc98270eaf00c058` (before rebase), tested as merge revision `71094656643f5e6f0d18bcac88ba294161f14056`
-
-Use `gh run view RUN_ID --json createdAt,headSha,jobs` for timestamps and `gh run view RUN_ID --log` for package lists, caches and smoke phases. Times are UTC on 2026-12-13 with durations in minutes and seconds. Wall time runs from workflow creation through Test & Deploy completion, including queues. Peak counts overlapping job intervals, excluding end instants. Runner-minutes sum job runtimes before rounding.
-
-| Job or metric | Base | Head |
-| --- | --- | --- |
-| Trigger | 09:52:21 | 10:01:18 |
-| Plan CI | — | 10:01:21–10:01:39 (0:18) |
-| Lint | 09:52:56–10:13:12 (20:16) | 10:01:41–10:09:32 (7:51) |
-| Build test archive | 10:13:14–10:23:01 (9:47) | 10:01:41–10:10:41 (9:00) |
-| Console Web | 10:13:15–10:15:09 (1:54) | Passed in Lint |
-| test (1) | 10:23:04–10:28:17 (5:13) | 10:10:43–10:19:53 (9:10) |
-| test (2) | 10:23:03–10:27:14 (4:11) | 10:10:43–10:22:25 (11:42) |
-| Test & Deploy gate | 10:28:19–10:28:25 (0:06) | 10:22:27–10:22:36 (0:09) |
-| Lint / Build overlap | 0:00 | 7:51 |
-| First job start to gate | 35:29 | 21:15 |
-| Trigger to gate | 36:04 | 21:18 |
-| Jobs / peak runners | 6 / 2 | 6 / 2 |
-| Runner-minutes | 41.45 | 38.17 |
-
-**Cache state.** Both restored the same Cargo registry, mold and Helm keys and missed the same initial UI bundle key. On main, Lint saved the bundle and Build restored it. On the PR, Lint ran Web directly and parallel Build rebuilt the missing bundle. Only the PR restored a metrics baseline. Compiler hits/misses were 537/55 in both Builds and 1,102/180 versus 1,268/14 in Lint (main writable, PR read-only).
-
-**Critical path.** On main, Lint included 1,143.7s of Compose smoke before Build could start. Web passed alongside Build, and test (1) finished last among the shards. On the PR, Plan CI → Build → test (2) → gate took 21:15 including handoffs. Build covered all 7:51 of Lint. The deploy shard ran 613.9s of smoke within its 11:42 and finished 2:32 after test (1), which now ran metrics.
-
-**Target gap.** The measured 21:18 wall time exceeds 15 minutes by 6:18 and 12 minutes by 9:18. Even the observed Build and shorter shard alone total 18:10. Smoke duration, cache behavior and shard assignments also changed, so the pair cannot isolate scheduling gains, establish a new p50 or predict ordinary PR latency.
-
-#### Cache replay and limits of the sample
-
-The macOS loopback unit run used sccache 0.21.0 and three temporary Rust library targets. Each row is one observation. Transfer counts cover the fixture cache payloads. They exclude HTTP overhead. These figures measure the replay harness, separate from the full main baseline above.
-
-| Scenario | Hits / requests | Payload bytes | Seconds |
-| --- | ---: | ---: | ---: |
-| Cold | 0 / 3 | 14,819 | 0.477 |
-| Unchanged | 3 / 3 | 14,819 | 0.417 |
-| Leaf | 2 / 3 | 9,388 | 0.435 |
-| Shared | 0 / 3 | 13 | 0.472 |
-| Global flags | 0 / 3 | 13 | 0.500 |
-| Corrupt response | 0 / 3 | 31 | 0.493 |
-| Service outage | 0 / 3 | 13 | 0.475 |
-
-The read-only cases checked that the service received only lookup requests. Reproduce with `mise exec -- python -m unittest tools.ci.test_pipeline.CacheReplayTests` with the pinned compiler cache on PATH. Assess ordinary PR wall time and runner usage with repeated live samples grouped by change class and cache state.
+The standard plan carries process deadlines in `phase_seconds` from `ci_policy.py`. The runner kills the process group on expiry and records exit 124 with the unit, elapsed time and limit. Build and large lint phases allow 1,800 seconds. Discovery allows 120 seconds, archive phases 300, deploy and metrics phases 180 each, and a complete nextest invocation 1,200. Individual cases still use the shorter nextest deadlines. Smaller process limits are policy ceilings pending more live measurements.

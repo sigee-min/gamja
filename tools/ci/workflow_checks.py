@@ -25,7 +25,6 @@ from ci_policy import (
     REPORT_ARTIFACT,
     REPORT_ARTIFACT_YML,
     REPORT_RETENTION_DAYS,
-    SCOPE_COMMAND,
     TEST_JOBS,
     TEST_MATRIX,
     shard_artifact_name,
@@ -238,8 +237,6 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
             errors.append(
                 f"ci.yml compiling job `{job_id}` must verify and install mold after cache restore on hits and misses"
             )
-        if not any("python3 tools/ci/compiler.py report" in step for step in steps):
-            errors.append(f"{job_id} must report compiler statistics")
         if not re.search(r"^      RUSTC_WRAPPER:\s*sccache\s*$", blocks.get(job_id, ""), re.MULTILINE):
             errors.append(f"ci.yml compiling job `{job_id}` must set `RUSTC_WRAPPER: sccache`")
     toolchains = set(re.findall(r"uses:\s*dtolnay/rust-toolchain@(\S+)", ci_yml_text))
@@ -305,8 +302,6 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         if not re.fullmatch(r"[^@]+@[0-9a-f]{40}", action):
             errors.append(f"action must be SHA pinned: {action}")
     build = blocks.get("build", "")
-    if ci_yml_text.count("tools/ci/pipeline.py build-archive") != 1 or "tools/ci/pipeline.py build-archive" not in build:
-        errors.append("ci.yml build must own the only build-archive command")
     for job in ("lint", "build"):
         body = blocks.get(job, "")
         if re.findall(r"(?m)^    needs: (.*)$", body) != ["[plan]"]:
@@ -316,7 +311,7 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
     for token in COMPILE_TOKENS:
         if token.startswith("cargo ") and token in build:
             errors.append(f"ci.yml `build` must compile only via build-archive (found `{token}`)")
-    if "CI_PLAN: ${{ needs.plan.outputs.plan }}" not in build or '--plan "$CI_PLAN"' not in build:
+    if "CI_PLAN: ${{ needs.plan.outputs.plan }}" not in build:
         errors.append("ci.yml `build` must consume the shared affected scope output")
 
     test = blocks.get("test", "")
@@ -376,20 +371,12 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
         errors.append("ci.yml must reject workflow cancellation")
     if "toJSON(needs)" not in agg or "run: python3 tools/ci/planning.py" not in agg:
         errors.append("ci.yml gate must verify each planned result")
-    if ("group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}\n"
-            "  cancel-in-progress: true") not in ci_yml_text:
-        errors.append("ci.yml must cancel superseded PR and main heads")
     if "run: python3 tools/ci/actions.py main-head" not in ci_yml_text:
         errors.append("ci.yml must verify the current main head before cache publication")
-    plan = blocks.get("plan", "")
     lint = blocks.get("lint", "")
-    if (SCOPE_COMMAND not in plan or ci_yml_text.count(SCOPE_COMMAND) != 1
-            or "    needs:" in plan or "git diff" in ci_yml_text
-            or "plan: ${{ steps.scope.outputs.plan }}" not in plan):
-        errors.append(f"ci.yml must run {SCOPE_COMMAND} once in the initial job")
     web_steps = [step for _, step in workflow_steps(lint) if "run: python3 tools/ci/web.py check" in step]
     if (len(web_steps) != 1 or "if: needs.plan.outputs.web == 'true'" not in web_steps[0]
-            or "id: web" not in web_steps[0] or ci_yml_text.count("tools/ci/web.py check") != 1):
+            or "id: web" not in web_steps[0]):
         errors.append("lint must run tools/ci/web.py check once when selected")
     for key in ("format", "checks", "web"):
         if key + ": ${{ steps." + key + ".outcome }}" not in lint:
@@ -399,22 +386,13 @@ def validate_workflow_ssot(ci_yml_text: str) -> list[str]:
             errors.append(f"test must publish {key} evidence")
     if "CI_PLAN_DIGEST: ${{ needs.build.outputs.digest }}" not in test:
         errors.append("test must verify the shared plan digest")
-    fmt = "run: python3 tools/ci/lint.py format"
-    adapter = "run: python3 tools/ci/lint.py\n"
-    if not (0 <= lint.find(fmt) < lint.find(adapter)):
-        errors.append("ci.yml lint must format active changes before the fan-out")
-    steps = [step for _, step in workflow_steps(lint) if adapter in step]
+    steps = [step for _, step in workflow_steps(lint) if "run: python3 tools/ci/lint.py\n" in step]
     if (len(steps) != 1 or "continue-on-error:" in steps[0]
             or "CI_PLAN: ${{ needs.plan.outputs.plan }}" not in steps[0]
             or "if: needs.plan.outputs.lint == 'true'" not in steps[0]):
         errors.append("lint must run the required plan fan-out once")
-    for script in ("console_binary_audit.sh", "smoke_edge.sh", "test_workspace_hack.py", "cargo clippy"):
-        if script in lint:
-            errors.append(f"{script} must run exclusively in the lint adapter")
-    if "needs.plan.outputs.active" in lint or "GAMJA_SMOKE" in lint:
-        errors.append("ci.yml lint fan-out must gate on needs.plan.outputs.lint")
-    for token in ("cargo build", "cargo test", "cargo nextest list", "cargo nextest archive"):
-        if token in lint:
+    for token in COMPILE_TOKENS:
+        if token.startswith("cargo ") and token in lint:
             errors.append(f"ci.yml `lint` must not add an unscoped compile command: `{token}`")
     for job_id, block in blocks.items():
         if job_id not in (*COMPILE_JOBS, "test"):

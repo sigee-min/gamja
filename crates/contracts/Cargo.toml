@@ -33,7 +33,6 @@ tokio = { workspace = true, features = ["sync", "time", "macros"], optional = tr
 
 [dev-dependencies]
 serde_yaml_ng.workspace = true
-toml.workspace = true
 
 [lints]
 workspace = true

@@ -110,7 +110,6 @@ NON_RUST_PACKAGE_INPUTS = {
                     InputOwner(units=("deploy", "pipeline_tests"))),
     **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py",
                      "tools/ci/test_metrics.py"), InputOwner(units=("metrics_tests",))),
-    "tools/ci/evidence.py": InputOwner(units=("pipeline_tests",)),
     **dict.fromkeys(("tools/ci/sticky_comment.cjs", "tools/ci/test_sticky_comment.mjs"),
                     InputOwner(units=("sticky_tests",))),
     "tools/ci/seccomp_profile.py": InputOwner(units=("deploy",)),
@@ -126,7 +125,7 @@ NON_RUST_PACKAGE_INPUTS = {
     "docs/examples/": InputOwner(),
     **dict.fromkeys((
         "README.md", "AGENTS.md", ".github/SECURITY.md", "LICENSE", "LICENSE.md", "CONTRIBUTING.md",
-        "CHANGELOG.md", "tools/ci/README.md", "tools/ci/AUDIT.md", ".github/pull_request_template.md",
+        "CHANGELOG.md", "tools/ci/README.md", ".github/pull_request_template.md",
     ), InputOwner()),
 }
 

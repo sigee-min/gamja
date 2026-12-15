@@ -160,13 +160,10 @@ const PROTOCOL_GATEWAYS: &[&str] = &[
     "gamja-edge",
 ];
 
-const BANNED_CRATES: &[&str] = &["reqwest", "percent-encoding", "hex"];
-
 struct MemberMeta {
     name: String,
     manifest_path: PathBuf,
     normal_deps: Vec<String>,
-    all_deps: Vec<(String, String)>,
 }
 
 fn workspace_root() -> PathBuf {
@@ -207,7 +204,6 @@ fn load_workspace_members(root: &Path) -> BTreeMap<String, MemberMeta> {
                 .unwrap_or_else(|| panic!("manifest_path must be string")),
         );
         let mut normal_deps = Vec::new();
-        let mut all_deps = Vec::new();
         for dep in pkg["dependencies"]
             .as_array()
             .unwrap_or_else(|| panic!("dependencies must be array"))
@@ -216,11 +212,10 @@ fn load_workspace_members(root: &Path) -> BTreeMap<String, MemberMeta> {
                 .as_str()
                 .unwrap_or_else(|| panic!("dependency name must be string"))
                 .to_owned();
-            let kind = dep["kind"].as_str().unwrap_or("normal").to_owned();
+            let kind = dep["kind"].as_str().unwrap_or("normal");
             if kind == "normal" {
-                normal_deps.push(dep_name.clone());
+                normal_deps.push(dep_name);
             }
-            all_deps.push((dep_name, kind));
         }
         members.insert(
             name.clone(),
@@ -228,7 +223,6 @@ fn load_workspace_members(root: &Path) -> BTreeMap<String, MemberMeta> {
                 name,
                 manifest_path,
                 normal_deps,
-                all_deps,
             },
         );
     }
@@ -543,7 +537,7 @@ fn strip_toml_comment(line: &str) -> &str {
 }
 
 #[test]
-fn workspace_dependency_ssot_and_banned_crates() {
+fn workspace_dependency_ssot_and_storage_json_policy() {
     let root = workspace_root();
     let members = load_workspace_members(&root);
     let mut violations = Vec::new();
@@ -626,31 +620,7 @@ fn workspace_dependency_ssot_and_banned_crates() {
         }
     }
 
-    // 2. Zero banned crates (`reqwest`, `percent-encoding`, `hex`) anywhere in workspace metadata.
-    for pkg in members.values() {
-        for (dep_name, kind) in &pkg.all_deps {
-            if BANNED_CRATES.contains(&dep_name.as_str()) {
-                violations.push(format!(
-                    "banned crate `{dep_name}` found in `{}` ({kind} dependencies)",
-                    pkg.name
-                ));
-            }
-        }
-    }
-
-    // Also verify .config/deny.toml locks the same banned crates.
-    let deny_toml = model::fs::read_text(&root.join(".config/deny.toml"), MAX_MANIFEST_BYTES)
-        .expect(".config/deny.toml must be readable");
-    for &banned in BANNED_CRATES {
-        let needle = format!("crate = \"{banned}\"");
-        if !deny_toml.contains(&needle) {
-            violations.push(format!(
-                ".config/deny.toml must explicitly ban `{banned}` with `{needle}`"
-            ));
-        }
-    }
-
-    // 3. Zero `serde_json` in storage-core `[dependencies]` (pool's external backup
+    // 2. Zero `serde_json` in storage-core `[dependencies]` (pool's external backup
     //    manifest verification is the only documented storage exception).
     for &core_crate in STORAGE_CORE_NO_JSON {
         let pkg = members

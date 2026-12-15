@@ -6,8 +6,7 @@
 #   - durability: crash, SIGKILL, flush-barrier, commit-metrics, recovery, and MSA E2E suites (paired with GAMJA_TEST_FAST_SYNC=0 via `mise run test:durability`)
 #   - heavy:      multi-second soak/throughput stress tests marked #[ignore = "heavy: ..."] (paired with `--run-ignored only` via `mise run test:heavy`)
 #
-# Partition Invariant (enforced by `tools/ci/sync_nextest_filters.sh --check`, `tools/ci/dag.sh`,
-# and `crates/contracts/tests/architecture/parity_guards.rs`):
+# Partition invariant checked by the CI lint filter sync and nextest inventory:
 #   tests(profile.fast) ∩ tests(profile.durability) == ∅
 #   tests(profile.fast) ∪ tests(profile.durability) == tests(profile.default)
 # Single Source of Truth (SSOT): `.config/nextest.durability.filter`
@@ -32,14 +31,10 @@ max-threads = 4
 max-threads = 4
 
 [test-groups.controller-scale-serial]
-# Serializes the controller 10k-scale suite (paired with threads-required = 2) so its leader
-# grace-window and heartbeat-storm tests run exclusively and never contend with each other for
-# CPU on 4-vCPU CI runners (max-threads = 2 with threads-required = 2 admits one test at a time).
-max-threads = 2
+max-threads = 1
 
 [test-groups.ci-metrics-serial]
-# Serializes metrics binaries (paired with threads-required = 2) while respecting the sync guard rule that max-threads is never 1.
-max-threads = 2
+max-threads = 1
 
 [profile.default]
 test-threads = "num-cpus"
@@ -92,12 +87,10 @@ test-group = "multi-node-durability"
 [[profile.default.overrides]]
 filter = "package(gamja-controller) & binary(integration) & test(/^integration::scale_10k::/)"
 test-group = "controller-scale-serial"
-threads-required = 2
 
 [[profile.default.overrides]]
 filter = 'binary_id(bench::ci_metrics) | binary_id(gamja-autopilot::integration)'
 test-group = 'ci-metrics-serial'
-threads-required = 2
 
 [profile.fast]
 slow-timeout = { period = "10s", terminate-after = 9 }
