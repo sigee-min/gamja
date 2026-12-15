@@ -57,7 +57,9 @@ impl Persistence {
     }
 
     fn table_id(&self) -> Result<TableId> {
-        self.tables.ensure_table(&nfs_leases_spec()).map_err(error)
+        self.tables
+            .ensure_table(&nfs_leases_spec())
+            .map_err(|e| error("ensure leases table", e))
     }
 
     fn key(partition_key: &str, record_key: &str) -> TableKey {
@@ -79,7 +81,7 @@ impl Persistence {
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
             })
-            .map_err(error)?;
+            .map_err(|e| error("read lease row", e))?;
         let Some(item) = resp.item else {
             return Ok(None);
         };
@@ -158,7 +160,7 @@ impl Persistence {
         condition: Option<ConditionExpr>,
     ) -> Result<ChunkId> {
         self.put_bytes_raw(partition_key, record_key, bytes, ttl_secs, condition)
-            .map_err(error)
+            .map_err(|e| error("write lease row", e))
     }
 
     fn delete_row(&self, partition_key: &str, record_key: &str) -> Result<()> {
@@ -171,7 +173,7 @@ impl Persistence {
                 condition: None,
                 return_values: ReturnValues::None,
             })
-            .map_err(error)?;
+            .map_err(|e| error("delete lease row", e))?;
         Ok(())
     }
 
@@ -197,7 +199,7 @@ impl Persistence {
             return_values: ReturnValues::None,
         }) {
             Ok(_) | Err(model::Error::Conflict(_)) | Err(model::Error::NotFound) => Ok(()),
-            Err(err) => Err(error(err)),
+            Err(err) => Err(error("delete lease incarnation", err)),
         }
     }
 
@@ -244,7 +246,7 @@ impl Persistence {
                     limit: MAX_QUERY_LIMIT,
                     exclusive_start_key: cursor,
                 })
-                .map_err(error)?;
+                .map_err(|e| error("query recovery clients", e))?;
             for item in resp.items {
                 let Some(AttributeValue::S(record_key)) = item.get("record_key") else {
                     return Err(NfsError(SERVERFAULT));
@@ -351,7 +353,7 @@ impl Persistence {
             ) {
                 Ok(_) => return Ok(()),
                 Err(model::Error::Conflict(_)) => continue,
-                Err(err) => return Err(error(err)),
+                Err(err) => return Err(error("publish epoch", err)),
             }
         }
         Err(NfsError(STALE_CLIENTID))
@@ -368,7 +370,7 @@ impl Persistence {
                 Some(incarnation),
                 None,
             )
-            .map_err(error)?;
+            .map_err(|e| error("write client record", e))?;
         Ok(())
     }
 
@@ -388,7 +390,7 @@ impl Persistence {
                 Some(incarnation),
                 None,
             )
-            .map_err(error)?;
+            .map_err(|e| error("write client lease", e))?;
         Ok(())
     }
 
@@ -564,11 +566,11 @@ fn handoff_pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
 }
 
 /// Status of a protocol-state store failure.
-fn error(error: model::Error) -> NfsError {
+fn error(operation: &'static str, error: model::Error) -> NfsError {
     match error {
         model::Error::Conflict(_) => NfsError(STALE_CLIENTID),
         model::Error::Corruption(_) => NfsError(SERVERFAULT),
-        other => other.into(),
+        other => NfsError::from_operation(operation, other),
     }
 }
 
@@ -605,6 +607,22 @@ mod tests {
     }
 
     #[test]
+    fn lease_io_cause_stays_in_internal_logs() {
+        let logs = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let status = error(
+            "read lease row",
+            model::Error::outcome_unknown("RPC TCP mTLS handshake failed"),
+        );
+        assert_eq!(status.to_string(), "NFSv4 status 5");
+        assert!(
+            logs.snapshot()
+                .lines()
+                .any(|line| line.contains("read lease row")
+                    && line.contains("RPC TCP mTLS handshake failed"))
+        );
+    }
+
+    #[test]
     fn table_store_errors_pre_match_cas_and_corruption_then_use_the_authority() {
         for (store_error, status) in [
             (model::Error::conflict("revision moved"), STALE_CLIENTID),
@@ -621,7 +639,7 @@ mod tests {
             (model::Error::outcome_unknown("lost"), IO),
         ] {
             let label = store_error.to_string();
-            assert_eq!(error(store_error), NfsError(status), "{label}");
+            assert_eq!(error("test", store_error), NfsError(status), "{label}");
         }
     }
 

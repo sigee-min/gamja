@@ -67,7 +67,7 @@ impl From<std::io::Error> for NfsError {
             std::io::ErrorKind::PermissionDenied => ACCESS,
             std::io::ErrorKind::AlreadyExists => EXIST,
             std::io::ErrorKind::InvalidInput => INVAL,
-            _ => IO,
+            _ => Self::io_status("local I/O", &error),
         })
     }
 }

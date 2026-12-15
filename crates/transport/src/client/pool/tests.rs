@@ -185,6 +185,10 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     let ab1 = pool.agent_client_for("agent-b")?;
 
     assert!(ta1.shares_connection(&ta2));
+    assert!(
+        pool.table_client()?
+            .shares_connection(&pool.platform_table_client_at(addr_a)?)
+    );
     assert!(tb1.shares_connection(&tb_grp));
     assert!(!ta1.shares_connection(&tb1));
     assert!(aa1.shares_connection(&aa2));
@@ -196,6 +200,7 @@ fn agent_pool_peer_connections_share_across_table_and_agent_and_refresh_on_gener
     assert_eq!(pool.peer_connection_cache_len(), 1);
     let ta_after_evict = pool.table_client_at(addr_a)?;
     assert!(!ta1.shares_connection(&ta_after_evict));
+    assert!(pool.table_client()?.shares_connection(&ta_after_evict));
     assert!(tb1.shares_connection(&pool.table_client_at(addr_b)?));
 
     // Topology change bumps generation and refreshes peer_connections cleanly.

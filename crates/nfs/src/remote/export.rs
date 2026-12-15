@@ -113,7 +113,9 @@ impl FileSystem for RemoteExport {
     }
 
     fn getattr(&self, inode: u64) -> Result<FileAttributes> {
-        self.port.getattr(inode).map_err(NfsError::from)
+        self.port
+            .getattr(inode)
+            .map_err(|e| NfsError::from_operation("getattr", e))
     }
 
     fn lookup(&self, directory: u64, name: &str) -> Result<u64> {
