@@ -9,8 +9,7 @@ from ci_policy import (
     DEPLOY_UNIT,
     FIXED_UNITS,
     INCLUDE_KEY_PREFIX,
-    METRICS_BINARY,
-    METRICS_PACKAGE,
+    METRICS_TARGETS,
     METRICS_TEST_FILTER,
     METRICS_UNIT,
     RUNTIME_FILES,
@@ -25,11 +24,11 @@ def unit_archive_key(unit: str) -> str:
     return unit if unit in FIXED_UNITS else str(unit_package(unit))
 
 
-def binary_archive_key(binary_id: str, binary_name: str) -> str:
+def binary_archive_key(binary_id: str, binary_name: str, *, metrics_hotpath: bool = True) -> str:
     """The archive key of one nextest test binary (`<package>[::<target>]`): METRICS_TEST_FILTER
     binaries belong to the metrics unit, every other binary to its package."""
     package = binary_id.split("::", 1)[0]
-    return METRICS_UNIT if (package, binary_name) == (METRICS_PACKAGE, METRICS_BINARY) else package
+    return METRICS_UNIT if metrics_hotpath and (package, binary_name) in METRICS_TARGETS else package
 
 
 def archive_filterset(units: list[str], *, metrics_hotpath: bool = True) -> str:
@@ -71,7 +70,8 @@ def archive_content_keys(units: list[str], *, metrics_hotpath: bool = True, stag
     return sorted(keys) + [INCLUDE_KEY_PREFIX + p for p in includes]
 
 
-def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: Callable[[pathlib.Path], int]) -> dict[str, int]:
+def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: Callable[[pathlib.Path], int], *,
+                      metrics_hotpath: bool = True) -> dict[str, int]:
     """Uncompressed bytes per archive content key of one build.
 
     `binaries` is the `nextest list --list-type binaries-only` JSON (the archive's
@@ -81,7 +81,7 @@ def content_key_sizes(binaries: dict[str, Any], target_dir: pathlib.Path, size: 
     sizes: dict[str, int] = {}
     package_of: dict[str, str] = {}
     for binary_id, meta in binaries["rust-binaries"].items():
-        key = binary_archive_key(binary_id, meta["binary-name"])
+        key = binary_archive_key(binary_id, meta["binary-name"], metrics_hotpath=metrics_hotpath)
         package_of[meta["package-id"]] = binary_id.split("::", 1)[0]
         sizes[key] = sizes.get(key, 0) + size(pathlib.Path(meta["binary-path"]))
     for package_id, bins in binaries.get("rust-build-meta", {}).get("non-test-binaries", {}).items():
@@ -153,7 +153,7 @@ def archive_partition_errors(
         errors.append(f"{len(archived)} shard archives for {len(plan['assignments'])} test jobs")
     owners = archive_owners(plan, metrics_hotpath=metrics_hotpath)
     for binary_id in sorted(built):
-        key = binary_archive_key(binary_id, built[binary_id])
+        key = binary_archive_key(binary_id, built[binary_id], metrics_hotpath=metrics_hotpath)
         expected = owners.get(key, [])
         got = [j for j, ids in enumerate(archived, start=1) if binary_id in ids]
         if not expected and key not in build_only:

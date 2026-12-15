@@ -25,6 +25,8 @@ from ci_policy import (
     METRICS_TEST_FILTER,
     PLAN_FILE,
     PROFILES,
+    UI_DIST_DIRS,
+    UI_STAMP,
     metrics_filter_expr,
     profile_expr,
     package_filter_expr,
@@ -124,6 +126,10 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     plan = load_shard_plan(workspace / PLAN_FILE, args.job)
     scope = plan["scope"]
     units = plan["assignments"][args.job - 1]
+    for rel in UI_DIST_DIRS:
+        stamp = workspace / rel / UI_STAMP
+        if stamp.is_file():
+            stamp.replace(stamp.with_name(".gamja-inputs"))
     if os.getenv("GITHUB_JOB") == "test":
         expected = "success" if targets.needs_sandbox(scope, units) else "skipped"
         if os.getenv("CI_SANDBOX_OUTCOME") != expected:

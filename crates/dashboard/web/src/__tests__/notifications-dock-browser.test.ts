@@ -88,6 +88,8 @@ function findChromiumBinary(): string {
   const candidates = [
     process.env.CHROME_BIN,
     process.env.CHROMIUM_BIN,
+    // Skip the Linux desktop wrapper and its XDG setup on headless runners.
+    '/opt/google/chrome/chrome',
     '/usr/bin/google-chrome',
     '/usr/bin/google-chrome-stable',
     '/usr/bin/chromium',
@@ -454,12 +456,12 @@ function spawnChrome(userDataDir: string): ChildProcess {
       '--disable-extensions',
       '--no-first-run',
       '--no-default-browser-check',
-      '--remote-debugging-port=0',
+      '--remote-debugging-pipe',
       `--user-data-dir=${userDataDir}`,
       'about:blank',
     ],
     // Give this disposable browser and its helpers a test-owned process group.
-    { detached: true, stdio: ['ignore', 'ignore', 'pipe'] },
+    { detached: true, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
   );
 }
 
@@ -497,6 +499,38 @@ async function reapChromeProfile(
 
 type DevToolsSocket = EventTarget & Pick<WebSocket, 'readyState' | 'send' | 'close'>;
 type ConnectDevTools = (chrome: ChildProcess) => Promise<DevToolsSocket>;
+
+// Chrome reads NUL-delimited CDP requests on fd 3 and writes replies on fd 4.
+// Both descriptors belong to this launch, independent of port files and banners.
+function devToolsPipe(chrome: ChildProcess): DevToolsSocket {
+  const input = chrome.stdio[3];
+  const output = chrome.stdio[4];
+  if (!input || !output) {
+    throw new Error('Chrome DevTools pipes missing');
+  }
+  const socket = Object.assign(new EventTarget(), {
+    readyState: WebSocket.OPEN as WebSocket['readyState'],
+    send(data: string) { input.write(data + '\0'); },
+    close() {
+      socket.readyState = WebSocket.CLOSED;
+      input.destroy();
+      output.destroy();
+    },
+  });
+  let buffer = '';
+  output.setEncoding('utf8');
+  output.on('data', (chunk: string) => {
+    const frames = (buffer + chunk).split('\0');
+    buffer = frames.pop()!;
+    for (const data of frames) socket.dispatchEvent(new MessageEvent('message', { data }));
+  });
+  const disconnected = () => socket.dispatchEvent(new Event('close'));
+  input.on('error', disconnected);
+  output.on('error', disconnected);
+  output.on('end', disconnected);
+  chrome.once('error', disconnected);
+  return socket;
+}
 
 class HeadlessChromeSession {
   private chrome?: ChildProcess;
@@ -668,19 +702,27 @@ class HeadlessChromeSession {
   private async start(
     url: string,
     startChrome: typeof spawnChrome,
-    connect: ConnectDevTools = (chrome) => this.connectDevTools(chrome),
+    connect?: ConnectDevTools,
   ): Promise<void> {
     const chrome = startChrome(this.userDataDir);
     this.chrome = chrome;
     // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
     this.closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
 
-    const ws = await connect(chrome);
+    const ws = connect ? await connect(chrome)
+      : chrome.stdio[3] ? devToolsPipe(chrome) : await this.connectDevTools(chrome);
     this.ws = ws;
     this.stopped.signal.throwIfAborted();
     this.listen(ws);
 
-    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as {
+    let diagnostics = '';
+    chrome.stderr?.on('data', chunk => {
+      diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4096);
+    });
+    const ready = setTimeout(() => {
+      this.stopped.abort(new Error(`Chrome DevTools did not answer Target.createTarget.\n${diagnostics}`));
+    }, 15_000);
+    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' }).finally(() => clearTimeout(ready))) as {
       targetId: string;
     };
     const { sessionId } = (await this.send('Target.attachToTarget', {
