@@ -382,14 +382,14 @@ impl ObjectService for SharedObjects {
         self.runtime.require_writable()?;
         let footprint = self.runtime.scoped_footprint(dataset, key)?;
         let _barrier = self.runtime.enter_barrier(footprint)?;
-        self.runtime.settle_pending(|| {
-            self.runtime
-                .bound
-                .shared
-                .objects
-                .has_pending_key(dataset, key)
-        })?;
-        self.runtime.approve_delete(dataset, key, condition)
+        if self
+            .runtime
+            .preflight_namespace_change(dataset, key, condition, 0)?
+            .is_none()
+        {
+            return Ok(());
+        }
+        self.runtime.approve_delete(dataset, key)
     }
 
     fn list_objects(

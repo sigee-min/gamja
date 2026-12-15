@@ -83,24 +83,35 @@ impl Runtime {
             })
     }
 
-    // Caller holds the exact object barrier through checkpoint. Replicate the
-    // approved key using the same canonical dataset/key cursor as merge deletes.
-    pub(super) fn approve_delete(
+    // Hold the object barrier from this check through checkpoint. A rejected
+    // quota delta must never become a committed journal decision.
+    pub(super) fn preflight_namespace_change(
         &self,
         dataset: model::DatasetId,
         key: &str,
         condition: model::ObjectCondition,
-    ) -> Result<()> {
-        self.settle_merges()?;
+        new_size: u64,
+    ) -> Result<Option<ObjectInfo>> {
+        self.settle_object(dataset, key)?;
         let current = match self.head_object(dataset, key) {
             Ok(info) => Some(info),
             Err(Error::NotFound) => None,
             Err(error) => return Err(error),
         };
         crate::storage::check_condition(condition, current.as_ref())?;
-        if current.is_none() {
-            return Ok(());
+        if dataset != model::DatasetId::SYSTEM {
+            let old_size = current.as_ref().map_or(0, |o| o.size);
+            kv::check_guarded_u64_delta_preflight(
+                &self.bound.pool.store,
+                &contracts::ops::quota_dataset_bytes_key(dataset),
+                contracts::ops::QUOTA_BASELINE_READY_KEY,
+                contracts::ops::signed_usage_delta(new_size, old_size),
+            )?;
         }
+        Ok(current)
+    }
+
+    pub(super) fn approve_delete(&self, dataset: model::DatasetId, key: &str) -> Result<()> {
         let store = &self.bound.pool.store;
         let cursor = branch_obj_key(dataset, key)?;
         let source = self
@@ -174,13 +185,8 @@ impl Runtime {
         // The inline barrier owns the exact object through checkpoint. Its journal
         // submission only takes the merge resource, never a second object lock.
         let barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
-        self.settle_object(dataset, key)?;
-        let current = match self.head_object(dataset, key) {
-            Ok(info) => Some(info),
-            Err(Error::NotFound) => None,
-            Err(e) => return Err(e),
-        };
-        crate::storage::check_condition(condition, current.as_ref())?;
+        let size = receipt.map_or(0, |r| r.logical_bytes);
+        let current = self.preflight_namespace_change(dataset, key, condition, size)?;
         let pool = &self.bound.pool;
         let snap = pool.store.snapshot()?;
         let mut progress = snap
@@ -202,13 +208,6 @@ impl Runtime {
             .map_or(0, |o| o.generation)
             .checked_add(1)
             .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
-        let size = receipt.map_or(0, |r| r.logical_bytes);
-        kv::check_guarded_u64_delta_preflight(
-            &pool.store,
-            &contracts::ops::quota_dataset_bytes_key(dataset),
-            contracts::ops::QUOTA_BASELINE_READY_KEY,
-            contracts::ops::signed_usage_delta(size, current.as_ref().map_or(0, |o| o.size)),
-        )?;
         let (cursor, entry) = merge_frames(&pool.store, &progress, receipt, metadata)?;
         let overhead = cursor.len() + entry.len();
         let memory = pool.store.reserve_memory(overhead + size as usize)?;
