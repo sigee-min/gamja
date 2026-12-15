@@ -1,17 +1,13 @@
 //! Schedule commands over the Lambda event source mapping API.
 
-use std::{collections::BTreeMap, env, ffi::OsString, sync::Arc};
+use std::{collections::BTreeMap, ffi::OsString};
 
-use auth::sigv4::SigV4Signer;
 use http::{Method, Request};
 use model::{Error, Result, encoding::uri_encode};
 use serde_json::{Value, json};
 use transport::{
-    http_client::{Bytes, HttpClient, HttpClientConfig, TlsMode},
-    public_client::{
-        PublicClient, ServiceId,
-        credentials::{ProfileProvider, default_provider},
-    },
+    http_client::Bytes,
+    public_client::{PublicClient, ServiceId},
 };
 
 use crate::{
@@ -41,27 +37,7 @@ pub(crate) fn run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let command = text(command)?;
     let (mut options, positionals) = options(args)?;
     let endpoint = options.remove("--addr").ok_or_else(usage)?;
-    let region = env::var("AWS_REGION")
-        .or_else(|_| env::var("AWS_DEFAULT_REGION"))
-        .unwrap_or_else(|_| "us-east-1".into());
-    let client = HttpClient::new(HttpClientConfig {
-        tls: TlsMode::WebPki,
-        ..HttpClientConfig::default()
-    })?;
-    let credentials = default_provider(
-        client.clone(),
-        endpoint,
-        ProfileProvider::default_context(None),
-    )
-    .map_err(Error::backend)?;
-    let client = PublicClient::new(
-        endpoint,
-        region,
-        Arc::new(credentials),
-        Arc::new(SigV4Signer),
-        client,
-    )
-    .map_err(Error::backend)?;
+    let client = crate::edge_client(endpoint)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

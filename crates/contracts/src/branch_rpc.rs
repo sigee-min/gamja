@@ -104,6 +104,9 @@ pub enum StackBranchRpcReq {
         ctx: StackAuthContext,
         name: String,
     },
+    ListRestorePoints(crate::branch_stack::Admitted<crate::branch_stack::ListRestorePoints>),
+    DeleteRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::DeleteRestorePoint>),
+    ForkRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::ForkRestorePoint>),
 }
 
 /// Typed binary-framed reply returned by `/v1/branch/stack`.
@@ -115,6 +118,7 @@ pub enum StackBranchRpcResp {
     Stack(StackBranchResult<StackRef>),
     Page(StackBranchResult<Page<StackRef>>),
     Unit(StackBranchResult<()>),
+    RestorePoints(StackBranchResult<Page<crate::branch_stack::RestorePoint>>),
 }
 
 pub fn encode_stack_branch_rpc_req(req: &StackBranchRpcReq) -> Result<Vec<u8>> {

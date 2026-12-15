@@ -64,6 +64,13 @@ pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_et
         attrs::CUTS_PUBLISHED.into(),
         AttributeValue::Bool(row.cuts_published),
     );
+    if let Some(reader) = &row.reader {
+        item.insert("point_reader".into(), AttributeValue::S(reader.clone()));
+    }
+    if let Some((name, id)) = &row.source {
+        item.insert("point_stack".into(), AttributeValue::S(name.clone()));
+        item.insert("point_id".into(), AttributeValue::S(id.clone()));
+    }
     if let Some(op) = &row.operation {
         item.insert("operation".into(), AttributeValue::S(op.clone()));
     }
@@ -97,7 +104,22 @@ pub(in crate::catalog::stack_branch) fn decode_row(
     for cut in shard_cuts.iter_mut().take(anchored_count) {
         cut.anchored = true;
     }
+    let binding = |key: &str| {
+        item.contains_key(key)
+            .then(|| req_str(item, key))
+            .transpose()
+    };
     Ok(StackRow {
+        reader: binding("point_reader")?,
+        source: match (binding("point_stack")?, binding("point_id")?) {
+            (None, None) => None,
+            (Some(name), Some(id)) => Some((name, id)),
+            _ => {
+                return Err(StackBranchError::Internal(
+                    "incomplete restore point binding".into(),
+                ));
+            }
+        },
         operation: opt_str(item, "operation"),
         index,
         anchored_count,

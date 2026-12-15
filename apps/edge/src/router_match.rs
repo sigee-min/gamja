@@ -90,6 +90,7 @@ pub(super) fn service_upstream(service: ServiceId) -> Option<UpstreamService> {
         // Native id-vault paths impose their own scope/path pairing.
         ServiceId::Pki
         | ServiceId::Ssh
+        | ServiceId::Branch
         | ServiceId::Stack
         | ServiceId::Iam
         | ServiceId::Kvstore => return None,

@@ -111,6 +111,70 @@ impl SurfaceRouter for UserRouterState {
 }
 
 impl UserRouterState {
+    async fn signed_branch(
+        &self,
+        req: Request<Incoming>,
+    ) -> crate::user_ops::ApiResult<http::Response<super::codec::RouterBoxBody>> {
+        use crate::shared::auth_gate::display_principal;
+        use contracts::public_api::ServiceId;
+        if req.method() != http::Method::POST
+            || req.uri().query().is_some()
+            || req
+                .headers()
+                .get_all(http::header::AUTHORIZATION)
+                .iter()
+                .count()
+                != 1
+            || req.headers().contains_key("x-amz-target")
+        {
+            return Err(Error::Unauthorized.into());
+        }
+        let (parts, incoming) = req.into_parts();
+        let body = super::codec::read_json_body(Request::new(incoming)).await?;
+        let hash = auth::sigv4::sha256_hex(&body);
+        if parts
+            .headers
+            .get("x-amz-content-sha256")
+            .is_some_and(|value| value != hash.as_str())
+        {
+            return Err(Error::Unauthorized.into());
+        }
+        let (key, session) = self
+            .authority
+            .verify_sigv4_session_live(
+                auth::SigV4Request {
+                    method: "POST",
+                    path: parts.uri.path(),
+                    query: "",
+                    headers: &parts.headers,
+                    body: &body,
+                },
+                &self.function_region,
+                &[ServiceId::Branch.sigv4_name()],
+            )
+            .await?;
+        let principal = session
+            .authz_principal()
+            .cloned()
+            .ok_or(Error::Unauthorized)?;
+        let caller = user::UserHttpAuth {
+            principal: display_principal(&principal),
+            cookie: String::new(),
+            csrf_token: String::new(),
+            signing_access_key: Some(key),
+            signing_credential: None,
+            authz_principal: Some(principal),
+        };
+        self.user_ops
+            .public_branch(
+                &caller,
+                session,
+                &self.function_region,
+                super::codec::parse_json(&body)?,
+            )
+            .await
+    }
+
     async fn dispatch(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
         if reject_untrusted_transport(transport) {
             return into_http_reply(super::boxed_text(403, "untrusted transport"));
@@ -118,6 +182,12 @@ impl UserRouterState {
         let path = req.uri().path();
         if is_blocked_for_user(path) {
             return not_found_reply();
+        }
+        if contracts::public_api::is_branch_path(path) {
+            return into_http_reply(match self.signed_branch(req).await {
+                Ok(response) => response,
+                Err(err) => map_user_error_response(&err),
+            });
         }
         if user::is_user_space_route(path) {
             return into_http_reply(match self.handle_user_space_route(req).await {

@@ -442,6 +442,24 @@ fn route_data(
         };
     }
 
+    if path_is_or_under(req.path, contracts::public_api::BRANCH_PATH) {
+        return if req.method == "POST"
+            && contracts::public_api::is_branch_path(req.path)
+            && sigv4_svc == Some(ServiceId::Branch.sigv4_name())
+            && req.authorization.is_some()
+            && req.amz_target.is_none()
+            && req.query.is_none_or(str::is_empty)
+            && host_svc.is_none_or(|s| s == UpstreamService::ConsoleUser)
+        {
+            RouteTarget::Proxy(UpstreamService::ConsoleUser)
+        } else {
+            RouteTarget::Deny {
+                status: 404,
+                reason: "invalid branch routing signals",
+            }
+        };
+    }
+
     if path_is_or_under(req.path, contracts::public_api::STACK_PATH) {
         return if req.method == "POST"
             && contracts::public_api::is_stack_path(req.path)

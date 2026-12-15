@@ -319,6 +319,8 @@ pub mod branch {
     pub const ALL: &str = "branch:*";
     pub const CREATE_BRANCH: &str = "branch:CreateBranch";
     pub const GET_BRANCH: &str = "branch:GetBranch";
+    pub const LIST_RESTORE_POINTS: &str = "branch:ListRestorePoints";
+    pub const DELETE_RESTORE_POINT: &str = "branch:DeleteRestorePoint";
     pub const LIST_BRANCHES: &str = "branch:ListBranches";
     pub const DELETE_BRANCH: &str = "branch:DeleteBranch";
     pub const DIFF_BRANCH: &str = "branch:DiffBranch";

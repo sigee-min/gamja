@@ -141,6 +141,17 @@ fn one_table_conflict_prevents_all_promote_writes() {
         )
         .unwrap_err();
     assert!(err.to_string().contains("merge conflict on table"), "{err}");
+    use contracts::branch_rpc::{
+        StackBranchRpcResp, decode_stack_branch_rpc_resp, encode_stack_branch_rpc_resp,
+    };
+    assert!(
+        matches!(&err, contracts::branch_stack::StackBranchError::MergeConflict{keys,..} if keys.len()==1 && serde_json::to_string(&keys[0]).unwrap().contains("order"))
+    );
+    let resp = StackBranchRpcResp::Unit(Err(err));
+    assert_eq!(
+        decode_stack_branch_rpc_resp(&encode_stack_branch_rpc_resp(&resp).unwrap()).unwrap(),
+        resp
+    );
     assert_eq!(before, fx.kv_key_set_across_all_shards());
     assert_eq!(fx.stack.get(&alice_ctx(), "test").unwrap(), stack);
     assert_eq!(fx.read_object_bytes(ds, "photo").unwrap(), b"before");
@@ -1124,4 +1135,193 @@ fn sql_cross_page_unique_swap_and_transfer() {
         .unwrap();
     assert_eq!(sql(&main, "SELECT id FROM items WHERE id=v").len(), end);
     assert!(sql(&main, "SELECT id FROM items WHERE v>100").is_empty());
+}
+
+#[test]
+fn main_restore_points_page_and_retire_only_the_admitted_incarnation() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (fx, _, _) = setup();
+    let main = || MainScope::new(scope().members).unwrap();
+    assert!(validate_stack_name("main").is_err());
+    let mut duplicate = scope().members;
+    duplicate.push(duplicate[0].clone());
+    assert!(MainScope::new(duplicate).is_err());
+    let create = |name: &str| {
+        fx.stack
+            .create_restore_point(
+                rt.block_on(
+                    CreateRestorePoint {
+                        name: name.into(),
+                        ttl_secs: Some(60),
+                    }
+                    .authorize_main(alice_ctx(), main(), &ALLOW),
+                )
+                .unwrap(),
+            )
+            .unwrap()
+    };
+    let list = |ctx, cursor| {
+        fx.stack.list_restore_points(
+            rt.block_on(
+                ListRestorePoints {
+                    page: PageReq {
+                        cursor,
+                        limit: Some(1),
+                    },
+                }
+                .authorize_main(ctx, main(), &ALLOW),
+            )
+            .unwrap(),
+        )
+    };
+    let delete = |p: &RestorePoint| {
+        fx.stack.delete_restore_point(
+            rt.block_on(
+                DeleteRestorePoint {
+                    name: p.name.clone(),
+                    stack_id: p.stack_id.clone(),
+                }
+                .authorize_main(alice_ctx(), main(), &ALLOW),
+            )
+            .unwrap(),
+        )
+    };
+    let first = create("a");
+    let second = create("b");
+    let page = list(alice_ctx(), None).unwrap();
+    assert_eq!(page.items, std::slice::from_ref(&first));
+    assert!(page.next_cursor.is_some());
+    for foreign in [
+        StackAuthContext::new("alice", "other", "us-east-1"),
+        StackAuthContext::new("alice", "root", "eu-west-1"),
+    ] {
+        assert!(list(foreign.clone(), None).unwrap().items.is_empty());
+        assert!(list(foreign, page.next_cursor.clone()).is_err());
+    }
+    assert_eq!(list(alice_ctx(), page.next_cursor).unwrap().items, [second]);
+    let stale = fx
+        .stack
+        .registry
+        .get(&alice_ctx(), &first.stack)
+        .unwrap()
+        .unwrap();
+    delete(&first).unwrap();
+    assert!(
+        fx.stack
+            .registry
+            .get(&alice_ctx(), &first.stack)
+            .unwrap()
+            .is_none()
+    );
+    let successor = create("a");
+    assert_ne!(successor.stack_id, first.stack_id);
+    assert!(delete(&first).is_err());
+    assert!(
+        fx.stack
+            .registry
+            .retire_point(&alice_ctx(), "main", &first, stale, fx.clock.now_ms())
+            .is_err()
+    );
+    assert_eq!(
+        list(alice_ctx(), None).unwrap().items,
+        std::slice::from_ref(&successor)
+    );
+    fx.clock.advance(60_000);
+    assert!(list(alice_ctx(), None).unwrap().items.is_empty());
+    assert!(delete(&successor).is_err());
+}
+
+#[test]
+fn restore_point_fork_holds_original_cut_across_restart_and_lost_reply() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut fx, ds, tid) = setup();
+    let main = || MainScope::new(scope().members).unwrap();
+    let point = fx
+        .stack
+        .create_restore_point(
+            rt.block_on(
+                CreateRestorePoint {
+                    name: "seed".into(),
+                    ttl_secs: None,
+                }
+                .authorize_main(alice_ctx(), main(), &ALLOW),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let request = |scope| {
+        rt.block_on(
+            ForkRestorePoint {
+                point: point.name.clone(),
+                stack_id: point.stack_id.clone(),
+                destination: "fork".into(),
+            }
+            .authorize_main(alice_ctx(), scope, &ALLOW),
+        )
+        .unwrap()
+    };
+    let delete = || {
+        rt.block_on(
+            DeleteRestorePoint {
+                name: point.name.clone(),
+                stack_id: point.stack_id.clone(),
+            }
+            .authorize_main(alice_ctx(), main(), &ALLOW),
+        )
+        .unwrap()
+    };
+    let original = fx
+        .stack
+        .registry
+        .get(&alice_ctx(), &point.stack)
+        .unwrap()
+        .unwrap()
+        .stack;
+    write(&fx, ds, tid, "after");
+    assert!(matches!(
+        fx.stack.fork_restore_point(request(
+            MainScope::new(vec![scope().members[0].clone()]).unwrap()
+        )),
+        Err(StackBranchError::Unauthorized(_))
+    ));
+    let err = crash_service(&fx, |p| matches!(p, SagaFaultPoint::Claimed))
+        .fork_restore_point(request(main()))
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated"), "{err}");
+    assert!(matches!(
+        fx.stack.delete_restore_point(delete()),
+        Err(StackBranchError::StackBusy { .. })
+    ));
+    fx.reopen_clean();
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    let fork = fx.stack.fork_restore_point(request(main())).unwrap();
+    assert_eq!(fork.state, StackState::Ready);
+    assert_eq!(fx.stack.fork_restore_point(request(main())).unwrap(), fork);
+    assert_eq!(fork.as_of_ms, point.as_of_ms);
+    for (m, source) in fork.members.iter().zip(&original.members) {
+        assert_ne!(m.branch_id, source.branch_id);
+        assert_eq!(m.base_generation, source.base_generation);
+    }
+    fx.stack.delete_restore_point(delete()).unwrap();
+    let m = fork
+        .members
+        .iter()
+        .find(|m| m.service == MemberService::S3)
+        .unwrap();
+    let key = objects::encode_branch_object_key(
+        &BranchSelector {
+            branch_name: Some(m.branch_id.to_string()),
+            as_of_ms: None,
+        },
+        "photo",
+    )
+    .unwrap();
+    assert_eq!(fx.read_object_bytes(ds, &key).unwrap(), b"before");
+    verify(&fx, ds, tid, "after");
 }

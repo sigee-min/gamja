@@ -85,6 +85,8 @@ impl StackBranchService {
         };
 
         let mut row = StackRow {
+            reader: None,
+            source: None,
             operation: None,
             index,
             anchored_count: 0,
@@ -159,7 +161,7 @@ impl StackBranchService {
         Ok(())
     }
 
-    fn drive_create_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
+    pub(super) fn drive_create_saga(&self, mut row: StackRow) -> StackBranchResult<StackRef> {
         if !row.cuts_published {
             self.ensure_lease_active(&row)?;
             if let Err(err) = self.capture_latest_cut(&mut row) {
@@ -215,13 +217,27 @@ impl StackBranchService {
                     Ok(admissions) => admissions,
                     Err(err) => return self.enter_compensation(row, "anchor", err.to_string()),
                 };
-                match shard.branch_store().activate_stack_cut(
-                    &row.stack.stack_id,
-                    cut,
-                    row.lease_epoch,
-                    datasets,
-                    targets.non_dataset,
-                ) {
+                // A point already owns these exact generations. Its sampling proof
+                // belongs to the source stack, never to the destination.
+                let anchor = if row.source.is_some() {
+                    shard.branch_store().anchor_snapshot_cut_for_datasets(
+                        &row.stack.stack_id,
+                        AsOfPoint::Generation(cut.base_generation),
+                        Some(cut.base_timestamp_ms),
+                        row.lease_epoch,
+                        datasets,
+                        targets.non_dataset,
+                    )
+                } else {
+                    shard.branch_store().activate_stack_cut(
+                        &row.stack.stack_id,
+                        cut,
+                        row.lease_epoch,
+                        datasets,
+                        targets.non_dataset,
+                    )
+                };
+                match anchor {
                     Ok(anchor) => {
                         let was_anchored = row.shard_cuts[cut_idx].anchored;
                         let expected_gen = row.shard_cuts[cut_idx].base_generation;
@@ -343,7 +359,7 @@ impl StackBranchService {
         row.stack.state = StackState::Ready;
         row.stack.updated_at_ms = self.now_ms();
         row.stack.error = None;
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        self.registry.finish_create(&row)?;
         Ok(row.stack)
     }
 
@@ -370,7 +386,7 @@ impl StackBranchService {
         // Transition `Compensating -> Failed` only after all cleanup succeeded.
         row.stack.state = StackState::Failed;
         row.stack.updated_at_ms = self.now_ms();
-        row.row_etag = self.registry.cas_update(&row, row.row_etag)?;
+        self.registry.finish_create(&row)?;
         Ok(row.stack)
     }
 
@@ -387,11 +403,18 @@ impl StackBranchService {
 
     pub(super) fn resume_deleting_row(&self, mut row: StackRow) -> StackBranchResult<()> {
         let now = self.now_ms();
-        if matches!(
-            row.stack.state,
-            StackState::Merging | StackState::RollingBack
-        ) || !matches!(row.stack.state, StackState::Ready | StackState::Failed)
-            && !lease_expired(row.stack.updated_at_ms, now)
+        if row.reader.is_some()
+            || (row.source.is_some()
+                && matches!(
+                    row.stack.state,
+                    StackState::Creating | StackState::Compensating
+                ))
+            || matches!(
+                row.stack.state,
+                StackState::Merging | StackState::RollingBack
+            )
+            || !matches!(row.stack.state, StackState::Ready | StackState::Failed)
+                && !lease_expired(row.stack.updated_at_ms, now)
         {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,

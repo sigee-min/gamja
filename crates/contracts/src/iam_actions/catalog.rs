@@ -372,6 +372,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     // branch (stack branch control plane)
     spec(branch::CREATE_BRANCH, "stack", false, &[]),
     spec(branch::GET_BRANCH, "stack", true, &[]),
+    spec(branch::LIST_RESTORE_POINTS, "stack", true, &[]),
+    spec(branch::DELETE_RESTORE_POINT, "stack", false, &[]),
     spec(branch::LIST_BRANCHES, "stack", true, &[]),
     spec(branch::DELETE_BRANCH, "stack", false, &[]),
     spec(branch::DIFF_BRANCH, "stack", true, &[]),
