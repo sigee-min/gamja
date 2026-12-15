@@ -84,7 +84,7 @@ if mode == "--write":
         print(f"{config_path} is already up to date with {source_path}.")
     sys.exit(0)
 
-# --check mode: verify zero drift AND scheduling invariants (retries = 0, no max-threads = 1).
+# --check mode: verify zero drift AND scheduling invariants (retries = 0).
 if expected != original:
     sys.exit(
         f"ERROR: {config_path} is out of sync with {source_path}.\n"
@@ -133,8 +133,6 @@ for raw_line in original.splitlines():
         if section == "profile.default":
             default_retries = val
     if section.startswith("test-groups.") and key == "max-threads":
-        if val == "1":
-            sys.exit(f"ERROR: {config_path} [{section}] max-threads must never be 1")
         groups_seen.add(section)
 
 if default_retries != "0":

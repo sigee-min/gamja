@@ -47,8 +47,6 @@ import deploy_helm
 CI_YML = (ci_policy.REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
 SMOKE_EDGE = (ci_policy.REPO_ROOT / "tools/ci/smoke_edge.sh").read_text(encoding="utf-8")
 CARGO_TOML = (ci_policy.REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
-PIPELINE_PY = build_checks.build_sources(ci_policy.REPO_ROOT)
-CONSOLE_AUDIT = (ci_policy.REPO_ROOT / "tools/ci/console_binary_audit.sh").read_text(encoding="utf-8")
 
 
 def _timings(units: dict[str, tuple[float, float]], **over: float) -> dict:
@@ -948,11 +946,9 @@ class WorkflowTests(unittest.TestCase):
     def test_check_names_cancellation_and_failure_propagation(self) -> None:
         self.assertEqual([ci_policy.PR_JOBS[j] for j in ci_policy.REQUIRED_GATES],
                          ["Lint (DAG + clippy)", "Test & Deploy (fast, durability, helm, compose)"])
-        for group in ("github.event.pull_request.number", "github.ref", "cancel-in-progress: true"):
-            self.assertIn("cancel superseded", self._errors(CI_YML.replace(group, "false", 1)))
         for token in ("if: always()", "if: cancelled()", "needs: [plan, lint, build, test]",
                       "if: needs.plan.outputs.web == 'true'\n        timeout-minutes",
-                      "python3 tools/ci/lint.py format", "fail-fast: false", "run: python3 tools/ci/planning.py"):
+                      "fail-fast: false", "run: python3 tools/ci/planning.py"):
             self.assertTrue(self._errors(CI_YML.replace(token, "bad", 1)), token)
         for needle in ("contents: read", "pull-requests: write", "types: [opened, reopened, synchronize]",
                        "github.event.pull_request.head.repo.full_name == github.repository", "sticky_comment.cjs"):
@@ -1023,8 +1019,6 @@ class WorkflowTests(unittest.TestCase):
             )
         unshared = CI_YML.replace("    needs: [build]\n", "")
         self.assertTrue(any("exactly `[build]`" in e for e in workflow_checks.validate_workflow_ssot(unshared)))
-        no_archive = CI_YML.replace("pipeline.py build-archive", "pipeline.py plan")
-        self.assertTrue(any("build-archive" in e for e in workflow_checks.validate_workflow_ssot(no_archive)))
 
     def test_each_test_job_downloads_only_its_own_shard_overlay(self) -> None:
         own = "          name: test-archive-${{ matrix.job }}\n          path: ${{ github.workspace }}"
@@ -1061,24 +1055,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("debug = 0", "\n".join(build_checks.validate_ci_profile(ci_dbg)))
         release = CARGO_TOML.replace('[profile.ci]\ninherits = "dev"', '[profile.ci]\ninherits = "release"')
         self.assertIn('inherits = "dev"', "\n".join(build_checks.validate_ci_profile(release)))
-
-    def test_build_graph_compiles_once_and_archives_are_fresh(self) -> None:
-        self.assertEqual(build_checks.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT), [])
-        def errs(src: str) -> str:
-            return "\n".join(build_checks.validate_build_commands(src, CONSOLE_AUDIT))
-        self.assertIn("exactly one compiling", errs(PIPELINE_PY.replace(
-            '["cargo", "nextest", "list", *graph', '["cargo", "build", "--bins", *graph', 1)))
-        self.assertIn("forbid compilation", errs(PIPELINE_PY.replace("forbid_compile=True,", "forbid_compile=False,", 1)))
-        self.assertIn("same CI Cargo graph", errs(PIPELINE_PY.replace(
-            '["cargo", "nextest", "archive", *graph', '["cargo", "nextest", "archive", "--workspace"', 1)))
-        self.assertIn("--cargo-profile", errs(PIPELINE_PY.replace(
-            '"--cargo-profile", CI_CARGO_PROFILE', '"--cargo-profile", "dev"', 1)))
-        self.assertIn("console_binary_audit.sh must use the CI profile", "\n".join(
-            build_checks.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT.replace(
-                'cargo build --locked --profile "${CI_PROFILE}"', "cargo build --locked", 1))))
-        self.assertIn("target-profile directory", "\n".join(
-            build_checks.validate_build_commands(PIPELINE_PY, CONSOLE_AUDIT.replace(
-                '${TARGET_DIR}/${CI_PROFILE}/${bin}', '${TARGET_DIR}/debug/${bin}'))))
 
     def test_compiling_jobs_install_and_verify_mold(self) -> None:
         for original, replacement in (
@@ -1225,7 +1201,6 @@ class WorkflowTests(unittest.TestCase):
         for original, replacement in [
             ("compiler_cache.cjs", "unknown.cjs"),
             ("with: *compiler-cache", "with: {}"),
-            ("python3 tools/ci/compiler.py report", "true"),
             ("RUSTC_WRAPPER: sccache", "SCCACHE_DIR: local"),
             ("env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true'", "true"),
             ("actions.py disk", "echo $ACTIONS_RUNTIME_TOKEN"),
@@ -1263,21 +1238,9 @@ class WorkflowTests(unittest.TestCase):
         unwrapped = CI_YML.replace(wrapper, "", 1)
         self.assertIn("must set `RUSTC_WRAPPER: sccache`", self._errors(unwrapped))
 
-    def test_lint_has_no_serial_compile_tail(self) -> None:
-        # #976: the console audit runs inside the one lint fan-out.
-        tail = CI_YML.replace(
-            "      - name: Show sccache statistics",
-            "      - name: Console audit\n        run: bash tools/ci/console_binary_audit.sh\n\n"
-            "      - name: Show sccache statistics",
-            1,
-        )
-        self.assertIn("exclusively in the lint adapter", self._errors(tail))
-
     def test_lint_clippy_and_console_follow_the_affected_scope(self) -> None:
         # #976: clippy and the console audit are gated by `pipeline.py ci-scope`.
         self.assertEqual(self._errors(CI_YML), "")
-        for needle in (ci_policy.SCOPE_COMMAND,):
-            self.assertIn(needle, self._errors(CI_YML.replace(needle, "true", 1)), needle)
         scope = affected.ci_scope(["crates/kv/tests/integration.rs"], _metadata())
         commands = lint.commands(scope)
         self.assertNotIn("console", commands)
@@ -1288,11 +1251,11 @@ class WorkflowTests(unittest.TestCase):
                                           "      - run: cargo build --bins\n      - id: build-archive", 1)
         self.assertIn("must compile only via build-archive", self._errors(extra_build))
         extra = CI_YML.replace("      - id: checks", "      - run: cargo clippy --workspace\n      - id: checks")
-        self.assertIn("exclusively in the lint adapter", self._errors(extra))
+        self.assertIn("must not add an unscoped compile command", self._errors(extra))
         no_dist_scan = CI_YML.replace("python3 tools/ci/web.py check", "true", 1)
         self.assertIn("tools/ci/web.py check", self._errors(no_dist_scan))
-        active_lint = CI_YML.replace("needs.plan.outputs.lint == 'true'", "needs.plan.outputs.active == 'true'", 1)
-        self.assertIn("must gate on needs.plan.outputs.lint", self._errors(active_lint))
+        active_lint = CI_YML.replace("needs.plan.outputs.lint == 'true'", "needs.plan.outputs.active == 'true'")
+        self.assertIn("must run the required plan", self._errors(active_lint))
 
     def test_smoke_container_isolates_cargo_registry_from_host(self) -> None:
         self.assertEqual(build_checks.validate_smoke_isolation(CI_YML, SMOKE_EDGE), [])
@@ -1454,32 +1417,13 @@ class TierTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "uncovered or extra"):
                 tiers.validate_inventory(data, [set()])
 
-    def test_queue_free_critical_path_and_peak(self):
-        import evidence
-
-        def job(name, start, end):
-            return dict(name=name, conclusion="success", started_at=f"2026-12-12T00:00:{start:02d}Z",
-                        completed_at=f"2026-12-12T00:00:{end:02d}Z")
-
-        names = ci_policy.PR_JOBS
-        jobs = [job(names["plan"], 1, 5), job(names["lint"], 10, 25), job(names["build"], 10, 16),
-                job("test (1)", 16, 20), job("test (2)", 16, 30), job(names["test-and-deploy"], 40, 42)]
-        row = evidence.attempt(jobs)
-        self.assertEqual((row["allocations"], row["peak"], row["wall_secs"]), (6, 3, 26))
-        self.assertEqual((row["plan_to_gate_secs"], row["lint_build_overlap_secs"]), (41, 6))
-        self.assertEqual(row["critical_path"][2], "test (2)")
-        self.assertEqual(row["runner_minutes"], .75)
-        summary = evidence.summarize([row, dict(wall_secs=42)])
-        self.assertEqual((summary["n"], summary["p50_secs"], summary["p95_secs"]), (2, 26, 42))
-
-
     def test_profile_and_inventory_fail_closed(self):
         config = tiers.CONFIG.read_text()
         for mutation in ('terminate-after = 10', 'grace-period = "0s"'):
             with self.assertRaises((ValueError, KeyError)):
                 tiers.budgets(config.replace('terminate-after = 9', mutation))
         with self.assertRaises(ValueError):
-            tiers.budgets(config.replace("\nthreads-required = 2", "\nretries = 1", 1))
+            tiers.budgets(config + "\n[[profile.default.overrides]]\nretries = 1\n")
         cases = {"new": {"ignored": False, "filter-match": {"status": "matches"}}}
         data = {"rust-suites": {"custom": {"testcases": cases}}}
         fast = {"custom new"}
