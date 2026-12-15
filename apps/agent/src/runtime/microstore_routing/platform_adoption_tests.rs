@@ -1,11 +1,7 @@
-//! #889 review round 1: an enrolled agent binds every platform table it already holds before the
-//! first new id is allocated, fails closed while any shard is hidden, and adopts a table with a
-//! registered migration under its post-migration target schema.
-
-use super::platform_id_tests::{Node, StubController, ensure, spec};
+use super::platform_id_tests::{Node, StubController, ensure};
 use contracts::table::{
-    EmbeddedTableIdCatalog, EnsurePlatformTablesRequest, PlatformService, PlatformTableEnsurePort,
-    TableId, TableIdAuthorityPort,
+    EmbeddedTableIdCatalog, EnsurePlatformTablesRequest, PlatformTableEnsurePort,
+    TableIdAuthorityPort,
     platform_specs::{SQS_QUEUES_TABLE, sqs_queues_spec},
 };
 use model::{Error, Result};
@@ -69,53 +65,35 @@ fn ensure_fails_closed_while_any_shard_is_unhealthy() -> Result<()> {
     Ok(())
 }
 
-fn ensure_queues(tables: &impl PlatformTableEnsurePort) -> Result<(TableId, bool)> {
-    let reply = tables.ensure_platform_tables(&EnsurePlatformTablesRequest {
-        tables: vec![sqs_queues_spec()],
-    })?;
-    Ok((reply.tables[0].table_id, reply.tables[0].created))
-}
-
-/// A V1 `_gamja.sqs.queues` is adopted under the canonical V2 key schema before the in-place
-/// migration runs, so re-ensures (restart, other agents) stay idempotent; adoption triggered by
-/// an unrelated ensure binds the same V2 target; a spec with no registered migration fails
-/// closed before any local data is touched.
 #[test]
-fn v1_platform_table_is_adopted_under_its_migration_target() -> Result<()> {
+fn drift_rejected_before_adoption_leaves_local_binding_intact() -> Result<()> {
     let dir = TempDir::new()?;
-    let v1 = {
+    let ctrl = Arc::new(StubController::default());
+    let schema = {
         let node = Node::open(dir.path())?;
         let tables = node.tables(Arc::new(EmbeddedTableIdCatalog));
-        ensure(&tables, &[SQS_QUEUES_TABLE])?[0].0
+        let id = ensure(&tables, &[SQS_QUEUES_TABLE])?[0].0;
+        tables.get_table_schema(id)?
     };
-    let target = sqs_queues_spec().key_schema;
-    let ctrl = Arc::new(StubController::default());
-    {
-        // An unrelated ensure binds the still-V1 local table under its V2 target.
-        let node = Node::open(dir.path())?;
-        let tables = node.tables(stub(&ctrl));
-        ensure(&tables, &["_gamja.sqs.inbox"])?;
-        let bound = ctrl.bindings.lock()[SQS_QUEUES_TABLE].clone();
-        assert_eq!((bound.table_id(), bound.key_schema()), (v1, &target));
-        assert_ne!(tables.get_table_schema(v1)?.key_schema, target);
-
-        let mut conflicting = spec(SQS_QUEUES_TABLE, PlatformService::Sqs);
-        conflicting.key_schema.partition_key.name = "other".into();
-        let err = tables
-            .ensure_platform_tables(&EnsurePlatformTablesRequest {
-                tables: vec![conflicting],
-            })
-            .unwrap_err();
-        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
-        assert_ne!(tables.get_table_schema(v1)?.key_schema, target);
-
-        assert_eq!(ensure_queues(&tables)?, (v1, false));
-        assert_eq!(tables.get_table_schema(v1)?.key_schema, target);
-    }
     let node = Node::open(dir.path())?;
     let tables = node.tables(stub(&ctrl));
-    assert_eq!(ensure_queues(&tables)?, (v1, false));
-    ensure(&tables, &["_gamja.sqs.outbox"])?;
-    assert_eq!(ctrl.bindings.lock()[SQS_QUEUES_TABLE].key_schema(), &target);
+    let req = EnsurePlatformTablesRequest {
+        tables: vec![sqs_queues_spec()],
+    };
+    assert!(matches!(
+        tables.ensure_platform_tables(&req),
+        Err(Error::Conflict(_))
+    ));
+    assert!(ctrl.bindings.lock().is_empty());
+    assert_eq!(tables.get_table_schema(schema.id)?, schema);
+    ensure(&tables, &["_gamja.sqs.inbox"])?;
+    assert_eq!(
+        ctrl.bindings.lock()[SQS_QUEUES_TABLE].key_schema(),
+        &schema.key_schema
+    );
+    assert_eq!(
+        ensure(&tables, &[SQS_QUEUES_TABLE])?,
+        vec![(schema.id, false)]
+    );
     Ok(())
 }

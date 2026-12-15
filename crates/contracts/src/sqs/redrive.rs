@@ -1,4 +1,4 @@
-//! Typed redrive configuration shared by SQS persistence and platform row migration.
+//! Typed redrive configuration for SQS persistence.
 
 use super::{MAX_RECEIVE_COUNT, SqsError, SqsResult, canonical_queue_arn, wire_queue_arn};
 use serde::{Deserialize, Serialize};

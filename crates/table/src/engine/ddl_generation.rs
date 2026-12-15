@@ -56,7 +56,7 @@ impl TableEngine {
         let new_bytes = new_id.get().to_be_bytes();
         let ctx = WriteContext {
             table_id: new_id,
-            kind: WriteOpKind::MigrateTable,
+            kind: WriteOpKind::UpdateTableBinding,
         };
         self.bridge.before_write(&ctx)?;
         let (new_schema, commit_gen, pending) = {
@@ -116,7 +116,7 @@ impl TableEngine {
         let id_bytes = table_id.get().to_be_bytes();
         let ctx = WriteContext {
             table_id,
-            kind: WriteOpKind::MigrateTable,
+            kind: WriteOpKind::UpdateTableBinding,
         };
         self.bridge.before_write(&ctx)?;
         let (schema, commit_gen, pending) = {
@@ -159,7 +159,7 @@ impl TableEngine {
         let expected_bytes = expected_id.get().to_be_bytes();
         let ctx = WriteContext {
             table_id: expected_id,
-            kind: WriteOpKind::MigrateTable,
+            kind: WriteOpKind::UpdateTableBinding,
         };
         self.bridge.before_write(&ctx)?;
         let (removed, commit_gen, pending) = {

@@ -322,6 +322,20 @@ impl EnsurePlatformTableSpec {
         Ok(schema)
     }
 
+    /// Reject drift before binding a platform table or returning its ID.
+    pub fn validate_existing(&self, existing: &TableSchema) -> Result<()> {
+        if !self.matches_existing(existing) {
+            return Err(Error::Conflict(
+                format!(
+                    "platform table '{}' exists with conflicting schema",
+                    self.name
+                )
+                .into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `true` if `existing` already matches this spec idempotently.
     pub fn matches_existing(&self, existing: &TableSchema) -> bool {
         existing.name == self.name
@@ -333,6 +347,7 @@ impl EnsurePlatformTableSpec {
             && existing.lsis == self.lsis
             && existing.gsis == self.gsis
             && existing.ttl == self.ttl
+            && existing.stream_specification.is_none()
             && existing.vector_indexes.is_empty()
             && existing.sparse_indexes.is_empty()
             && existing.payload_indexes.is_empty()

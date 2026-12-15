@@ -8,7 +8,7 @@ use crate::engine::{
     },
     store_io::scan_snapshot_prefix,
 };
-use crate::keys::{ColdManifestKind, is_row_key};
+use crate::keys::{ColdManifestKind, is_stored_row};
 use branch::keys as bkeys;
 use contracts::{
     auto_rag::{AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX},
@@ -134,8 +134,8 @@ fn emit_table_value_extents(
     slab: &dyn SlabPort,
     sink: &mut dyn ExtentRootSink,
 ) -> Result<()> {
-    if contracts::slab::acquisition::row::owned(raw) && crate::keys::is_stored_row(user_key)
-        || row_is_expired(raw) && is_row_key(user_key)
+    if is_stored_row(user_key)
+        && (contracts::slab::acquisition::row::owned(raw) || row_is_expired(raw))
     {
         for ptr in decode_slab_row_ptrs(raw)? {
             emit_table_ptr(sink, ptr)?;

@@ -143,16 +143,11 @@ impl TableEngine {
             wtx.staged_extents.open()?;
         }
         let barrier = self.publication_barrier();
-        if wtx.migration.is_some() && ctx.kind != WriteOpKind::MigrateTable {
-            return Err(Error::Corruption(
-                "migration permit outside migration commit".into(),
-            ));
-        }
         let exclusive = matches!(
             ctx.kind,
             WriteOpKind::DeleteTable
                 | WriteOpKind::CreateTable
-                | WriteOpKind::MigrateTable
+                | WriteOpKind::UpdateTableBinding
                 | WriteOpKind::UpdateTableSchema
         );
         // Serialize fence changes against peer imports while keeping row
@@ -271,7 +266,7 @@ impl TableEngine {
                 WriteOpKind::CreateTable
                     | WriteOpKind::UpdateTableSchema
                     | WriteOpKind::DeleteTable
-                    | WriteOpKind::MigrateTable
+                    | WriteOpKind::UpdateTableBinding
             ) {
                 wtx.apply_to_store_cow(&self.store, self.write_timeout)
                     .map(|()| None)

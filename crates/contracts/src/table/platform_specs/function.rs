@@ -2,7 +2,6 @@ use super::{
     AttributeType, EnsurePlatformTableSpec, GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex,
     PlatformService, Projection, key_attr, spec,
 };
-use model::{Error, Result};
 
 pub const ESM_BY_POLL_STATE_INDEX: &str = "by_poll_state";
 
@@ -14,9 +13,6 @@ pub const FUNCTION_INVOCATIONS_TABLE: &str = "_gamja.function.invocations";
 pub const FUNCTION_INVOCATIONS_TTL_ATTR: &str = "ttl";
 /// Attribute holding the JSON-encoded record on every `_gamja.function.*` row.
 pub const FUNCTION_ROW_PAYLOAD_ATTR: &str = "record";
-/// JSON field of the alias record payload naming its target version (`$LATEST` or `N`).
-pub const FUNCTION_ALIAS_RECORD_TARGET_FIELD: &str = "target";
-const LATEST_TARGET: &str = "$LATEST";
 /// LSI over one function's aliases ordered by `(target version, alias name)`.
 pub const FUNCTION_ALIAS_BY_TARGET_INDEX: &str = "by_target";
 /// LSI sort-key attribute written by [`function_alias_target_key`].
@@ -26,24 +22,6 @@ pub const FUNCTION_ALIAS_TARGET_KEY_ATTR: &str = "target_key";
 /// contains `/`, so keys sharing a target form one contiguous range ordered by alias name.
 pub fn function_alias_target_key(target: &str, alias_name: &str) -> String {
     format!("{target}/{alias_name}")
-}
-
-/// Derives the [`function_alias_target_key`] of a persisted alias row from its JSON record
-/// payload, failing closed on any target that is not `$LATEST` or decimal digits.
-pub fn function_alias_target_key_from_payload(payload: &str, alias_name: &str) -> Result<String> {
-    let record: serde_json::Value = serde_json::from_str(payload)
-        .map_err(|e| Error::Corruption(format!("function alias payload: {e}").into()))?;
-    match record.get(FUNCTION_ALIAS_RECORD_TARGET_FIELD) {
-        Some(serde_json::Value::String(target))
-            if target == LATEST_TARGET
-                || (!target.is_empty() && target.bytes().all(|b| b.is_ascii_digit())) =>
-        {
-            Ok(function_alias_target_key(target, alias_name))
-        }
-        _ => Err(Error::Corruption(
-            "function alias payload has no valid target version".into(),
-        )),
-    }
 }
 
 /// Inclusive `BETWEEN` bounds covering every alias of `target` whose name is `>= start`

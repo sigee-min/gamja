@@ -1,6 +1,6 @@
 //! Sharded epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
-use super::ddl::lifecycle::{check_drop, check_visible, dropping_key};
+use super::ddl::lifecycle::{check_visible, dropping_key};
 use super::registry::{WRITE_LOCK_SHARDS, write_lock_shard_index};
 use crate::{
     engine::{TableEngine, store_io, write_tx::TableWriteTx},
@@ -303,7 +303,7 @@ impl SchemaCatalog {
         bridge: &super::bridge::BridgeSlot,
     ) -> Result<Arc<TableSchema>> {
         table_id.validate()?;
-        check_drop(snap, table_id)?;
+        check_visible(snap, table_id)?;
         let snap_gen = snap.generation();
         let (ddl_epoch, cached, hit) = self.lookup_entry(snap_gen, table_id);
         let key = keys::meta_key(table_id, b"schema")?;
@@ -341,10 +341,6 @@ impl SchemaCatalog {
             #[cfg(test)]
             self.record_lookup(tx.is_some());
             let schema = Arc::new(decode_persisted_table_schema(raw)?);
-            // Only platform-owned tables participate in checkpointed migrations.
-            if schema.is_platform_managed() {
-                super::platform_migration::check_migration(snap, table_id, tx.is_some())?;
-            }
             self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema, from_tree);
             Ok(schema)
         };
@@ -482,6 +478,17 @@ impl TableEngine {
         Ok(schema)
     }
 
+    pub(super) fn validate_plan(
+        &self,
+        snap: &volume::Snapshot,
+        prepared: &TableSchema,
+    ) -> Result<()> {
+        if self.point_read_schema(snap, prepared.id)? != *prepared {
+            return Err(Error::conflict("table schema changed after preparation"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_table_schema_from_snap(
         &self,
         snap: &volume::Snapshot,
@@ -538,22 +545,9 @@ impl TableEngine {
     // Hidden generations share the same schema name. Only the directory pointer
     // in this snapshot identifies the active generation, including peer swaps.
     fn resolve_name(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
-        let schema = self.bound_schema(snap, name)?;
-        super::platform_migration::check_migration(snap, schema.id, false)?;
-        Ok(schema)
-    }
-
-    pub(super) fn schema_for_ensure(&self, name: &TableName) -> Result<Arc<TableSchema>> {
-        let snap = self.store.snapshot()?;
-        self.bound_schema(&snap, name)
-    }
-
-    fn bound_schema(&self, snap: &volume::Snapshot, name: &TableName) -> Result<Arc<TableSchema>> {
         super::ddl::publication::check_name(snap, name.as_str())?;
         let id = bound_table_id(snap, name.as_str())?;
-        super::ddl::lifecycle::check_drop(snap, id)?;
-        let schema = SchemaCatalog::read_schema(snap, id)?.ok_or(Error::NotFound)?;
-        self.verify_schema_fence(&schema)?;
+        let schema = self.point_read_schema(snap, id)?;
         if schema.id != id || schema.name != name.as_str() {
             return Err(Error::corruption(
                 "table name binding disagrees with schema",
@@ -580,7 +574,6 @@ impl TableEngine {
             .get_key(&snap, &global_table_name_key(name.as_str())?)?
             .ok_or(Error::NotFound)?;
         let id = decode_name_binding(&raw_id)?;
-        super::platform_migration::check_migration(&snap, id, false)?;
         if view.get_key(&snap, &dropping_key(id)?)?.is_some() {
             return Err(Error::NotFound);
         }

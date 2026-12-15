@@ -10,7 +10,7 @@ arc-swap.workspace = true
 blake3.workspace = true
 branch = { path = "../branch" }
 bytes.workspace = true
-contracts = { path = "../contracts", features = ["object", "table", "control", "sqs"] }
+contracts = { path = "../contracts", features = ["object", "table", "control"] }
 model = { path = "../model" }
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }

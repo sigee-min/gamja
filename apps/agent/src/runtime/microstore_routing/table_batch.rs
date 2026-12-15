@@ -555,8 +555,6 @@ impl MicroStoreTableRouter {
         let name = TableName::parse(platform_specs::TX_DECISIONS_TABLE)?;
         match self.get_table_schema_by_name(&name) {
             Err(Error::NotFound) => return Ok(0),
-            // Let the decision authority resume an interrupted index migration.
-            Err(e) if TableConflict::of(&e) == Some(TableConflict::ItemLocked) => (),
             other => {
                 other?;
             }

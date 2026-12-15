@@ -93,7 +93,6 @@ pub struct TableWriteTx {
     pub(super) staged_extents: Staging,
     pending_slab_releases: Vec<ExtentPtr>,
     row_releases: Vec<rows::Release>,
-    pub(super) migration: Option<super::platform_migration::MigrationPermit>,
     savepoints: Vec<child::SavepointUndo>,
 }
 
@@ -148,7 +147,6 @@ impl TableWriteTx {
             },
             pending_slab_releases: Vec::new(),
             row_releases: Vec::new(),
-            migration: None,
             savepoints: Vec::new(),
         }
     }

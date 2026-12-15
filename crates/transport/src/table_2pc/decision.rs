@@ -57,15 +57,9 @@ impl DecisionStore<'_> {
     fn execute(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let spec = platform_specs::tx_decisions_spec();
         let name = TableName::parse(&spec.name)?;
-        // Only initial reservations and projection discovery provision a missing table. Existing authorities upgrade
-        // in place through the engine's checkpointed platform migration.
         let existing = self.directory.get_table_schema_by_name(&name);
         let provision = matches!(existing, Err(Error::NotFound)) && request.provisions_table();
-        let resume = existing
-            .as_ref()
-            .is_err_and(|e| TableConflict::of(e) == Some(TableConflict::ItemLocked));
-        let upgrade = existing.as_ref().is_ok_and(|s| s.lsis.is_empty());
-        let schema = if provision || upgrade || resume {
+        let schema = if provision {
             let reply = self
                 .ensure
                 .ensure_platform_tables(&EnsurePlatformTablesRequest {
@@ -74,14 +68,11 @@ impl DecisionStore<'_> {
             let [table] = reply.tables.as_slice() else {
                 return Err(Error::corruption("invalid decision ensure reply"));
             };
-            if (!provision && table.created) || existing.is_ok_and(|s| s.id != table.table_id) {
-                return Err(Error::corruption("decision table replaced"));
-            }
             self.directory.get_table_schema(table.table_id)?
         } else {
             existing?
         };
-        if !spec.matches_existing(&schema) || schema.stream_specification.is_some() {
+        if !spec.matches_existing(&schema) {
             return Err(Error::corruption("unexpected decision schema"));
         }
         let rows = Rows {
