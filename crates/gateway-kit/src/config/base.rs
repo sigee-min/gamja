@@ -219,6 +219,23 @@ pub struct BaseConfigWire {
 }
 
 impl BaseConfigWire {
+    /// Decode the final flattened field after the gateway has consumed its own keys.
+    /// Gateways with other flattened settings must collect those before rejecting leftovers.
+    pub fn deserialize_strict<'de, const PORT: u16, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<BaseConfig, D::Error> {
+        #[derive(Deserialize)]
+        struct StrictBase {
+            #[serde(flatten)]
+            base: BaseConfigWire,
+            #[serde(flatten)]
+            _unknown: contracts::validation::RejectUnknownFields,
+        }
+        Ok(StrictBase::deserialize(deserializer)?
+            .base
+            .into_base(crate::loopback_addr(PORT)))
+    }
+
     /// Materialize [`BaseConfig`], falling back to `default_bind` when `bind` was omitted.
     pub fn into_base(self, default_bind: SocketAddr) -> BaseConfig {
         self.into_base_with_drain(default_bind, default_drain_secs())

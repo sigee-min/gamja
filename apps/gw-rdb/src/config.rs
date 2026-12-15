@@ -1,6 +1,5 @@
 //! Configuration for stateless `gamja-gw-rdb` (`:5432` PostgreSQL v3 + `:8086` RDS Data API + `:9090` probes).
 
-use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, RuntimeLimits, check_distinct_port,
     default_connections, default_timeout_secs, load_env, loopback_addr, read_config,
@@ -15,9 +14,7 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 /// Minimal identity authority settings for SigV4/STS/IAM verification.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
-const fn default_pg_bind() -> SocketAddr {
-    loopback_addr(5432)
-}
+const DEFAULT_PORT: u16 = 5432;
 const fn default_data_api_bind() -> SocketAddr {
     loopback_addr(8086)
 }
@@ -79,10 +76,12 @@ pub struct PgTlsSettings {
 
 /// Top-level configuration for `gamja-gw-rdb`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(from = "RdbGatewayConfigWire")]
 pub struct RdbGatewayConfig {
     /// Shared base configuration (`bind` is the `:5432` PostgreSQL v3 `pgwire` TCP listener).
-    #[serde(flatten)]
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
+    )]
     pub base: BaseConfig,
     /// `:8086` AWS RDS Data API (`RDSDataService`) HTTP/1.1 listener address.
     #[serde(default = "default_data_api_bind")]
@@ -120,75 +119,11 @@ pub struct RdbGatewayConfig {
     pub max_clock_skew_seconds: u64,
 }
 
-#[derive(Deserialize)]
-struct RdbGatewayConfigWire {
-    #[serde(flatten)]
-    base: BaseConfigWire,
-    #[serde(default = "default_data_api_bind")]
-    data_api_bind: SocketAddr,
-    #[serde(default = "default_region")]
-    region: String,
-    #[serde(default = "default_cluster")]
-    cluster: String,
-    #[serde(default)]
-    id_vault_url: Option<String>,
-    #[serde(default)]
-    pg_tls: PgTlsSettings,
-    #[serde(default)]
-    auth: AuthSettings,
-    #[serde(default)]
-    authz: AuthzSettings,
-    #[serde(default = "default_connections")]
-    max_connections: usize,
-    #[serde(default = "default_active_requests")]
-    max_active_requests: usize,
-    #[serde(default = "default_blocking_workers")]
-    max_blocking_workers: usize,
-    #[serde(default)]
-    io_worker_threads: Option<usize>,
-    #[serde(default = "default_max_body_bytes")]
-    max_body_bytes: usize,
-    #[serde(default)]
-    max_inflight_body_bytes: Option<usize>,
-    #[serde(default)]
-    body_read_timeout_seconds: Option<u64>,
-    #[serde(default = "default_timeout_secs")]
-    request_timeout_seconds: u64,
-    #[serde(default = "default_clock_skew_secs")]
-    max_clock_skew_seconds: u64,
-    #[serde(flatten)]
-    _deny_unknown: RejectUnknownFields,
-}
-
-impl From<RdbGatewayConfigWire> for RdbGatewayConfig {
-    fn from(w: RdbGatewayConfigWire) -> Self {
-        Self {
-            base: w.base.into_base(default_pg_bind()),
-            data_api_bind: w.data_api_bind,
-            region: w.region,
-            cluster: w.cluster,
-            id_vault_url: w.id_vault_url,
-            pg_tls: w.pg_tls,
-            auth: w.auth,
-            authz: w.authz,
-            max_connections: w.max_connections,
-            max_active_requests: w.max_active_requests,
-            max_blocking_workers: w.max_blocking_workers,
-            io_worker_threads: w.io_worker_threads,
-            max_body_bytes: w.max_body_bytes,
-            max_inflight_body_bytes: w.max_inflight_body_bytes,
-            body_read_timeout_seconds: w.body_read_timeout_seconds,
-            request_timeout_seconds: w.request_timeout_seconds,
-            max_clock_skew_seconds: w.max_clock_skew_seconds,
-        }
-    }
-}
-
 impl Default for RdbGatewayConfig {
     fn default() -> Self {
         let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
-            base: BaseConfig::with_bind(default_pg_bind()),
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             data_api_bind: default_data_api_bind(),
             region: default_region(),
             cluster: default_cluster(),
