@@ -1735,8 +1735,13 @@ fn delta_reads(rows: i64) -> Result<()> {
         // lease check just after revalidation, before writing the source fence.
         // Measure that interval independently of the row and index work below.
         use contracts::branch::MergePass;
-        let (_, check) =
-            bs.merge_branch_checked(&request, 100, MergePass::Check, |_| Ok(()), || Ok(()))?;
+        let (_, check) = bs.merge_branch_checked(
+            &request,
+            100,
+            MergePass::Check(&mut |_| panic!("unexpected conflict")),
+            |_| Ok(()),
+            || Ok(()),
+        )?;
         let before = store.logical_key_reads();
         let admitted = std::cell::OnceCell::new();
         let (report, merge_stats) = bs.merge_branch_checked(

@@ -47,7 +47,7 @@ impl RdbBranchAdapter<'_> {
     pub fn merge_pass(
         &self,
         req: &MergeBranchReq,
-        pass: MergePass,
+        mut pass: MergePass,
         check_lease: impl Fn() -> Result<()>,
     ) -> Result<MergeReport> {
         req.validate()?;
@@ -80,7 +80,7 @@ impl RdbBranchAdapter<'_> {
             committed_generation: None,
             merged_at_ms: 0,
         };
-        let store = if pass == MergePass::Check {
+        let store = if pass.checking() {
             self.engine.store_for_database(db.db_id)
         } else {
             self.engine.pin_store_for_database(db.db_id)
@@ -151,6 +151,7 @@ impl RdbBranchAdapter<'_> {
                     Phase::Claim(seq) => Some(seq),
                     _ => None,
                 },
+                None,
             )?;
             if phase != Phase::Direct && progress.committed_generation != Some(cut.seq) {
                 return Err(Error::conflict("SQL merge cut changed between phases"));
@@ -168,16 +169,16 @@ impl RdbBranchAdapter<'_> {
             {
                 return Err(Error::conflict("RdbSchemaDrift"));
             }
-            if req.strategy == MergeStrategy::FailOnConflict {
+            if pass.checking() || req.strategy == MergeStrategy::FailOnConflict {
                 // Check the remaining rows once on the first publication cut.
                 // Later writes still need fresh page checks against concurrent DML.
-                let conflicts = self.merge_conflicts(&cut, &delta.page, preflight)?;
+                let conflicts = self.merge_conflicts(&cut, &delta.page, preflight, &mut pass)?;
                 if !conflicts.is_empty() {
                     return Ok(report(progress, conflicts));
                 }
                 preflight = false;
             }
-            if pass == MergePass::Check {
+            if pass.checking() {
                 return Ok(report(progress, vec![]));
             }
             if revision.is_none()
@@ -249,28 +250,30 @@ impl RdbBranchAdapter<'_> {
         cut: &DeltaCut,
         first: &DiffPage,
         preflight: bool,
+        pass: &mut MergePass,
     ) -> Result<Vec<BranchDiffEntry>> {
-        let conflicts = |page: &DiffPage| {
-            page.entries
-                .iter()
-                .filter(|e| conflict(e))
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let found = conflicts(first);
-        if !preflight || !found.is_empty() {
-            return Ok(found);
-        }
-        let mut cursor = first.next_cursor.clone();
-        while let Some(key) = cursor {
-            let page = self.scan_rows(cut, Some(&key), MAX_BRANCH_DIFF_LIMIT)?.page;
-            let found = conflicts(&page);
-            if !found.is_empty() {
-                return Ok(found);
+        let mut page = first;
+        let mut next;
+        loop {
+            let conflicts = page.entries.iter().filter(|e| conflict(e));
+            if let MergePass::Check(record) = pass {
+                for entry in conflicts {
+                    record(&entry.key)?;
+                }
+            } else {
+                let found: Vec<_> = conflicts.cloned().collect();
+                if !preflight || !found.is_empty() {
+                    return Ok(found);
+                }
             }
-            cursor = page.next_cursor;
+            let Some(key) = &page.next_cursor else {
+                return Ok(vec![]);
+            };
+            next = self
+                .scan_rows(cut, Some(key), MAX_BRANCH_DIFF_LIMIT, None)?
+                .page;
+            page = &next;
         }
-        Ok(vec![])
     }
 
     fn apply_page(

@@ -183,3 +183,43 @@ fn stack_ids_consume_validated_storage_and_reject_bad_segments() {
         assert!(stack_anchor_branch_id(bad).is_err());
     }
 }
+
+#[test]
+fn public_reads_never_accept_authority_or_promote_strategy() {
+    use serde_json::{from_slice, json, to_value, to_vec};
+    let scope = json!({"name":"test","members":[{"service":"table","resource":"orders"}]});
+    let keys = json!({"DiffBranch":[scope,{"member":0,"cursor":null,"limit":null}]});
+    let request = from_slice::<BranchRequest>(&to_vec(&keys).unwrap()).unwrap();
+    assert_eq!(to_value(request).unwrap(), keys);
+    for forged in [
+        json!({"PreviewBranch":[scope,{"Promote":{"strategy":"prefer_branch"}}]}),
+        json!({"PreviewBranch":[scope,{"Merge":{"strategy":"prefer_main","merge_id":"x","caller":"other"}}]}),
+        json!({"DiffBranch":[scope,{"member":0,"detail":true,"authorized":true}]}),
+    ] {
+        assert!(from_slice::<BranchRequest>(&to_vec(&forged).unwrap()).is_err());
+    }
+}
+
+#[test]
+fn diff_image_roundtrips_binary_and_numeric_types_without_logging_rows() {
+    use crate::branch::{DiffImage, SqlValue::*};
+    let row = DiffImage::Rdb(vec![
+        ("id".into(), Int8(i64::MAX)),
+        ("value".into(), Numeric("9007199254740993.123456789".into())),
+        ("raw".into(), Bytea(vec![0, 255])),
+        (
+            "ratio".into(),
+            Array((1..100).map(|i| Float8(1.0 / f64::from(i))).collect()),
+        ),
+        ("private".into(), Text("hidden value".into())),
+    ]);
+    assert!(!format!("{row:?}").contains("hidden value"));
+    assert_eq!(
+        DiffImage::Rdb(vec![("v".into(), Float8(f64::NAN))]).bounded(),
+        DiffImage::Unavailable
+    );
+    assert_eq!(
+        serde_json::from_slice::<DiffImage>(&serde_json::to_vec(&row).unwrap()).unwrap(),
+        row
+    );
+}

@@ -131,6 +131,76 @@ fn one_table_conflict_prevents_all_promote_writes() {
     let stack = fork(&fx.stack, scope());
 
     stage(&fx, ds, tid, &stack);
+    let preview = |operation: PreviewReq| {
+        use contracts::branch_rpc::*;
+        let before = fx.kv_key_set_across_all_shards();
+        let versions = || {
+            fx.router
+                .shards()
+                .iter()
+                .map(|s| s.raw_store().snapshot().unwrap().generation())
+                .collect::<Vec<_>>()
+        };
+        let cut = versions();
+        assert_eq!(cut.len(), 4);
+        let request = StackBranchRpcReq::Preview(
+            rt.block_on(operation.authorize(alice_ctx(), scope(), &ALLOW))
+                .unwrap(),
+        );
+        let StackBranchRpcReq::Preview(req) =
+            decode_stack_branch_rpc_req(&encode_stack_branch_rpc_req(&request).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let outcome = fx.stack.preview(req).unwrap();
+        let response = StackBranchRpcResp::Preview(Ok(outcome.clone()));
+        assert_eq!(
+            decode_stack_branch_rpc_resp(&encode_stack_branch_rpc_resp(&response).unwrap())
+                .unwrap(),
+            response
+        );
+        assert_eq!(fx.kv_key_set_across_all_shards(), before);
+        assert_eq!(versions(), cut);
+        assert_eq!(fx.stack.get(&alice_ctx(), "test").unwrap(), stack);
+        assert_eq!(
+            fx.stack
+                .list(
+                    &alice_ctx(),
+                    ListStackReq {
+                        prefix: None,
+                        page: PageReq::default()
+                    }
+                )
+                .unwrap()
+                .items,
+            vec![stack.clone()]
+        );
+        outcome
+    };
+    let other = alice_in("https://issuer.test", "other", "us-east-1");
+    let denied = fx.stack.preview(
+        rt.block_on(PreviewReq::Promote.authorize(other.clone(), scope(), &ALLOW))
+            .unwrap(),
+    );
+    assert!(matches!(denied, Err(StackBranchError::StackNotFound(_))));
+    let images = StackDiffReq {
+        member: 1,
+        detail: true,
+        cursor: None,
+        limit: None,
+    };
+    assert!(matches!(
+        fx.stack.diff(
+            rt.block_on(images.authorize(other, scope(), &ALLOW))
+                .unwrap()
+        ),
+        Err(StackBranchError::StackNotFound(_))
+    ));
+    let clean = preview(PreviewReq::Promote);
+    assert!(clean.eligible);
+    assert_eq!(clean.conflict_count, 0);
+    assert_eq!(clean.strategy, MergeStrategy::FailOnConflict);
+    assert_eq!(preview(PreviewReq::Promote), clean);
     fx.put_table_str(tid, "order", "concurrent");
     let before = fx.kv_key_set_across_all_shards();
     let err = fx
@@ -155,6 +225,33 @@ fn one_table_conflict_prevents_all_promote_writes() {
     assert_eq!(before, fx.kv_key_set_across_all_shards());
     assert_eq!(fx.stack.get(&alice_ctx(), "test").unwrap(), stack);
     assert_eq!(fx.read_object_bytes(ds, "photo").unwrap(), b"before");
+    let blocked = preview(PreviewReq::Promote);
+    assert!(!blocked.eligible);
+    assert_eq!(blocked.conflict_count, 1);
+    assert_eq!(blocked.conflicts[0].service, MemberService::Table);
+    assert_eq!(preview(PreviewReq::Promote), blocked);
+    fx.objects
+        .put_object_bytes(ds, "photo", b"racing", ObjectCondition::Any, &[])
+        .unwrap();
+    for strategy in [
+        MergeStrategy::PreferMain,
+        MergeStrategy::PreferBranch,
+        MergeStrategy::FailOnConflict,
+    ] {
+        let result = preview(PreviewReq::Merge(MergeReq {
+            strategy,
+            merge_id: "probe".into(),
+        }));
+        assert_eq!(result.eligible, strategy != MergeStrategy::FailOnConflict);
+        assert_eq!(result.conflict_count, 2);
+        assert_eq!(result.conflicts.len(), 2);
+        assert!(
+            result
+                .conflicts
+                .iter()
+                .all(|m| m.keys.len() == 1 && !m.truncated)
+        );
+    }
 }
 
 #[test]
@@ -166,6 +263,10 @@ fn missing_table_write_denies_before_safety_or_member_access() {
     let (fx, ds, tid) = setup();
     let before = fx.kv_key_set_across_all_shards();
     let deny = Access { deny_table: true };
+    assert!(matches!(
+        rt.block_on(PreviewReq::Promote.authorize(alice_ctx(), scope(), &deny)),
+        Err(StackBranchError::Unauthorized(_))
+    ));
     assert!(matches!(
         rt.block_on(
             MergeReq {
@@ -554,6 +655,7 @@ fn promote_and_restore_across_object_table_and_sql() {
         .unwrap();
 
     let mut next = Some(StackDiffReq {
+        detail: false,
         member: 0,
         cursor: None,
         limit: Some(1),
@@ -823,7 +925,16 @@ fn promote_rejects_concurrent_writer_before_claim() {
                 .unwrap(),
         )
         .unwrap_err();
-    assert!(err.to_string().contains("preflight"), "{err}");
+    assert_eq!(err, StackBranchError::StaleCut);
+    // The next check already sees a conflict. Change another revision during
+    // that check to prove a conflict cannot skip the final stability sample.
+    assert_eq!(
+        svc.preview(
+            rt.block_on(PreviewReq::Promote.authorize(alice_ctx(), scope(), &ALLOW))
+                .unwrap()
+        ),
+        Err(StackBranchError::StaleCut)
+    );
     assert_eq!(fx.objects.head_object(ds, "photo").unwrap().version, before);
     assert_eq!(svc.get(&alice_ctx(), "test").unwrap(), original);
     assert_eq!(
@@ -1339,4 +1450,302 @@ fn restore_point_fork_holds_original_cut_across_restart_and_lost_reply() {
     .unwrap();
     assert_eq!(fx.read_object_bytes(ds, &key).unwrap(), b"before");
     verify(&fx, ds, tid, "after");
+}
+
+#[test]
+fn detailed_diff_uses_pinned_images_and_rejects_stale_or_substituted_pages() {
+    use contracts::{
+        branch::{BranchDiffKind::*, DiffImage::*, MAX_STACK_DIFF_BYTES, SqlValue},
+        branch_rpc::*,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (fx, ds, tid) = setup();
+    fx.put_table_str(tid, "gone", "before");
+    let (stack, db) = sql_stack(
+        fx.router.clone(),
+        fx.slab.clone(),
+        fx.tables(),
+        fx.catalog.clone(),
+        &fx.clock,
+    );
+    let main = RdbSessionContext::default();
+    let sql = |session: &RdbSessionContext, statement: &str| {
+        rt.block_on(db.execute_statement(session, statement, &[]))
+            .unwrap();
+    };
+    sql(&main, "CREATE TABLE items (id INT PRIMARY KEY, body BYTEA)");
+    sql(&main, "INSERT INTO items VALUES (1,NULL),(2,NULL)");
+    let mut scope = scope();
+    scope
+        .members
+        .push(MemberSpec::new(MemberService::Rdb, &main.database));
+    let source = fork(&stack, scope.clone());
+    let child = RdbSessionContext {
+        database: source.members[2].branch_id.to_string(),
+        ..main.clone()
+    };
+    sql(&child, "DELETE FROM items WHERE id=2");
+    sql(&child, "INSERT INTO items VALUES (3,NULL)");
+    rt.block_on(db.execute_statement(
+        &child,
+        "UPDATE items SET body=$1 WHERE id=1",
+        &[SqlValue::Bytea(vec![0, 255])],
+    ))
+    .unwrap();
+    stage(&fx, ds, tid, &source);
+    fx.put_table_str(tid, "order", "main-now");
+    let key = objects::encode_branch_object_key(
+        &BranchSelector {
+            branch_name: Some(source.members[0].branch_id.to_string()),
+            as_of_ms: None,
+        },
+        "empty",
+    )
+    .unwrap();
+    fx.objects
+        .put_object_bytes(ds, &key, b"", ObjectCondition::Any, &[])
+        .unwrap();
+    let table = fx.table_router.engine_for_table(tid).unwrap();
+    let ctx = TableBranchContext {
+        branch_name: Some(source.members[1].branch_id.to_string()),
+        as_of_ms: None,
+    };
+    table
+        .delete_item_branch(
+            &contracts::table::DeleteItemReq {
+                table_id: tid,
+                key: TableKey {
+                    pk: KeyScalar::String("gone".into()),
+                    sk: None,
+                },
+                condition: None,
+                return_values: ReturnValues::None,
+            },
+            Some(&ctx),
+        )
+        .unwrap();
+    for (id, n) in [("new", 2), ("large", 40000)] {
+        table
+            .put_item_branch(
+                &PutItemReq {
+                    table_id: tid,
+                    item: Item::from([
+                        ("pk".into(), AttributeValue::S(id.into())),
+                        ("bin".into(), AttributeValue::B(vec![255; n])),
+                        ("null".into(), AttributeValue::Null),
+                        (
+                            "number".into(),
+                            AttributeValue::N("9007199254740993".into()),
+                        ),
+                    ]),
+                    condition: None,
+                    return_values: ReturnValues::None,
+                },
+                Some(&ctx),
+            )
+            .unwrap();
+    }
+    let read = |req: StackDiffReq| {
+        let req = rt
+            .block_on(req.authorize(alice_ctx(), scope.clone(), &ALLOW))
+            .unwrap();
+        let req = StackBranchRpcReq::Diff(req);
+        let StackBranchRpcReq::Diff(req) =
+            decode_stack_branch_rpc_req(&encode_stack_branch_rpc_req(&req).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        let resp = StackBranchRpcResp::Diff(stack.diff(req));
+        let decoded =
+            decode_stack_branch_rpc_resp(&encode_stack_branch_rpc_resp(&resp).unwrap()).unwrap();
+        assert_eq!(decoded, resp);
+        let StackBranchRpcResp::Diff(result) = decoded else {
+            panic!()
+        };
+        result
+    };
+    let first = StackDiffReq {
+        member: 0,
+        cursor: None,
+        limit: Some(1),
+        detail: true,
+    };
+    assert!(
+        read(StackDiffReq {
+            detail: false,
+            ..first.clone()
+        })
+        .unwrap()
+        .details
+        .is_none()
+    );
+    let mut next = Some(first);
+    let mut requests = Vec::new();
+    while let Some(req) = next {
+        requests.push(req.clone());
+        let result = read(req).unwrap();
+        assert!(serde_json::to_vec(&result).unwrap().len() <= MAX_STACK_DIFF_BYTES);
+        let [entry] = result.page.entries.as_slice() else {
+            panic!()
+        };
+        let [images] = result.details.as_deref().unwrap() else {
+            panic!()
+        };
+        for (image, tag) in [
+            (&images.base, &entry.base_etag),
+            (&images.main, &entry.main_etag),
+            (&images.branch, &entry.branch_etag),
+        ] {
+            assert_eq!(matches!(image, Absent), tag.is_none());
+        }
+        match (
+            entry.service,
+            entry.change,
+            &images.base,
+            &images.main,
+            &images.branch,
+        ) {
+            (MemberService::S3, Added, Absent, Absent, S3Bytes(0))
+            | (MemberService::S3, Modified, S3Bytes(6), S3Bytes(6), S3Bytes(5))
+            | (MemberService::Table, Added, Absent, Absent, Oversized)
+            | (MemberService::Table, Deleted, Table(_), Table(_), Absent)
+            | (MemberService::Rdb, Deleted, Rdb(_), Rdb(_), Absent) => {}
+            (MemberService::Rdb, Added, Absent, Absent, Rdb(row)) => {
+                assert_eq!(row[1], ("body".into(), SqlValue::Null))
+            }
+            (MemberService::Rdb, Modified, Rdb(base), Rdb(main), Rdb(row)) => {
+                assert_eq!(base, main);
+                assert_eq!(base[1].1, SqlValue::Null);
+                assert_eq!(row[1].1, SqlValue::Bytea(vec![0, 255]));
+            }
+            (MemberService::Table, Added, Absent, Absent, Table(item)) => {
+                assert_eq!(item["null"], AttributeValue::Null);
+                assert_eq!(item["bin"], AttributeValue::B(vec![255; 2]));
+                assert_eq!(item["number"], AttributeValue::N("9007199254740993".into()));
+            }
+            (MemberService::Table, Modified, Table(base), Table(main), Table(branch)) => {
+                assert_eq!(base["val"], AttributeValue::S("before".into()));
+                assert_eq!(main["val"], AttributeValue::S("main-now".into()));
+                assert_eq!(branch["val"], AttributeValue::S("after".into()));
+            }
+            _ => panic!(
+                "unexpected image for {:?} {:?}",
+                entry.service, entry.change
+            ),
+        }
+        next = result.next;
+    }
+    assert_eq!(requests.len(), 9);
+    assert_eq!(
+        read(StackDiffReq {
+            detail: false,
+            ..requests[1].clone()
+        }),
+        Err(StackBranchError::StaleCut)
+    );
+    assert_eq!(
+        read(StackDiffReq {
+            member: 1,
+            ..requests[1].clone()
+        }),
+        Err(StackBranchError::StaleCut)
+    );
+    sql(&main, "INSERT INTO items VALUES (4,NULL)");
+    for req in requests.into_iter().skip(1) {
+        assert_eq!(read(req), Err(StackBranchError::StaleCut));
+    }
+    sql(&main, "CREATE TABLE new_schema (id INT PRIMARY KEY)");
+    let drift = read(StackDiffReq {
+        member: 2,
+        cursor: None,
+        detail: true,
+        limit: None,
+    })
+    .unwrap();
+    assert!(!drift.page.entries.is_empty());
+    assert!(
+        drift
+            .details
+            .unwrap()
+            .iter()
+            .all(|v| v.base == Unavailable && v.main == Unavailable && v.branch == Unavailable)
+    );
+    let check = rt
+        .block_on(PreviewReq::Promote.authorize(alice_ctx(), scope.clone(), &ALLOW))
+        .unwrap();
+    assert_eq!(
+        stack.preview(check),
+        Err(StackBranchError::UnsupportedService(MemberService::Rdb))
+    );
+}
+
+#[test]
+fn sql_preview_counts_beyond_page_and_key_limits() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    let (stack, db) = sql_stack(
+        fx.router.clone(),
+        fx.slab.clone(),
+        fx.tables(),
+        fx.catalog.clone(),
+        &fx.clock,
+    );
+    let main = RdbSessionContext::default();
+    let sql = |session: &RdbSessionContext, statement: &str| {
+        rt.block_on(db.execute_statement(session, statement, &[]))
+            .unwrap();
+    };
+    sql(&main, "CREATE TABLE items (id INT PRIMARY KEY, v INT)");
+    let values = (1..=70)
+        .map(|i| format!("({i},0)"))
+        .collect::<Vec<_>>()
+        .join(",");
+    sql(&main, &format!("INSERT INTO items VALUES {values}"));
+    let scope = StackScope {
+        name: "sql".into(),
+        members: vec![MemberSpec::new(MemberService::Rdb, &main.database)],
+    };
+    let child = fork(&stack, scope.clone());
+    let session = RdbSessionContext {
+        database: child.members[0].branch_id.to_string(),
+        ..main.clone()
+    };
+    sql(&session, "UPDATE items SET v=1");
+    sql(&main, "UPDATE items SET v=2");
+    let report = stack
+        .preview(
+            rt.block_on(PreviewReq::Promote.authorize(alice_ctx(), scope.clone(), &ALLOW))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(!report.eligible);
+    assert_eq!(report.conflict_count, 70);
+    assert_eq!(report.conflicts[0].count, 70);
+    assert_eq!(report.conflicts[0].keys.len(), 64);
+    assert!(report.conflicts[0].truncated);
+    let page = stack
+        .diff(
+            rt.block_on(
+                StackDiffReq {
+                    member: 0,
+                    detail: true,
+                    cursor: None,
+                    limit: Some(1000),
+                }
+                .authorize(alice_ctx(), scope, &ALLOW),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        page.page.entries.len(),
+        contracts::branch::MAX_DETAIL_ENTRIES
+    );
+    assert!(page.next.is_some());
 }

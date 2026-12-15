@@ -117,9 +117,18 @@ impl Runtime {
         &self,
         dataset: model::DatasetId,
         key: &str,
+        read_only: bool,
     ) -> Result<volume::Snapshot> {
         let _barrier = self.enter_barrier(self.object_footprint(dataset, key)?)?;
-        self.settle_object(dataset, key)?;
+        if read_only {
+            if self.bound.shared.merges.slots.any(|_| true)?
+                || self.bound.shared.objects.has_pending_key(dataset, key)?
+            {
+                return Err(Error::conflict("object approval pending"));
+            }
+        } else {
+            self.settle_object(dataset, key)?;
+        }
         self.bound.pool.store.snapshot()
     }
 

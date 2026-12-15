@@ -163,6 +163,8 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
                 snap: &snap,
                 registry: &registry,
                 source_ref: &source,
+                detail: false,
+                read_only: true,
                 decode_payload,
                 restore_cut: None,
                 merge_candidates,

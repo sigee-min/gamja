@@ -59,7 +59,25 @@ impl StackBranchPort for StackBranchService {
         self.execute_delete(ctx, name)
     }
 
+    fn preview(&self, req: Admitted<PreviewReq>) -> StackBranchResult<MergePreview> {
+        let (ctx, scope, operation) = req.into_parts();
+        let request = match operation {
+            PreviewReq::Merge(req) => req,
+            PreviewReq::Promote => Promote::request(),
+        };
+        request.validate()?;
+        let row = self.checked_row(&ctx, &scope, &scope.name)?;
+        if row.operation.is_some() {
+            return Err(StackBranchError::StackBusy {
+                state: row.stack.state,
+            });
+        }
+        Self::ready(&row)?;
+        self.preflight(&ctx, &row, &request)
+    }
+
     fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage> {
+        use contracts::branch::{MAX_BRANCH_DIFF_LIMIT, MAX_DETAIL_ENTRIES, MAX_STACK_DIFF_BYTES};
         let (ctx, scope, req) = req.into_parts();
         let row = self.checked_row(&ctx, &scope, &scope.name)?;
         let member = row
@@ -68,22 +86,91 @@ impl StackBranchPort for StackBranchService {
             .get(req.member as usize)
             .ok_or_else(|| StackBranchError::InvalidArgument("member index out of range".into()))?
             .clone();
-        let page = self
-            .branch_router
-            .diff_branches(&DiffBranchReq {
-                source_branch: member.branch_id.clone(),
-                target_branch: BranchId::main(),
-                cursor: req.cursor,
-                limit: req.limit,
-            })
-            .map_err(internal)?;
-        let next_member = req.member + u32::from(page.next_cursor.is_none());
-        let next = ((next_member as usize) < row.stack.members.len()).then(|| StackDiffReq {
-            member: next_member,
-            cursor: page.next_cursor.clone(),
+        Self::ready(&row)?;
+        if req.detail
+            && !matches!(
+                member.service,
+                MemberService::Table | MemberService::Rdb | MemberService::S3
+            )
+        {
+            return Err(StackBranchError::UnsupportedService(member.service));
+        }
+        let before = self.sample(&ctx, &row)?;
+        // Bind even transitions to another member to the original stack-wide cut.
+        let bind = |index: u32, raw: &str| {
+            let mut hash = blake3::Hasher::new();
+            hash.update(before.as_bytes());
+            hash.update(&index.to_le_bytes());
+            hash.update(&[u8::from(req.detail)]);
+            hash.update(raw.as_bytes());
+            format!("{}:{raw}", hash.finalize().to_hex())
+        };
+        let cursor = if let Some(token) = &req.cursor {
+            let (_, raw) = token.split_once(':').ok_or(StackBranchError::StaleCut)?;
+            if bind(req.member, raw) != *token {
+                return Err(StackBranchError::StaleCut);
+            }
+            (!raw.is_empty()).then(|| raw.to_owned())
+        } else {
+            None
+        };
+        let mut query = DiffBranchReq {
+            source_branch: member.branch_id.clone(),
+            target_branch: BranchId::main(),
+            cursor,
             limit: req.limit,
-        });
-        Ok(StackDiffPage { member, page, next })
+        };
+        query
+            .validate()
+            .map_err(|e| StackBranchError::InvalidArgument(e.to_string()))?;
+        let mut limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
+        if req.detail {
+            limit = limit.min(MAX_DETAIL_ENTRIES);
+        }
+        let result = loop {
+            query.limit = Some(limit);
+            let mut details = req.detail.then(Vec::new);
+            let mut page = self
+                .branch_router
+                .diff_page(&query, details.as_mut())
+                .map_err(|_| internal("owner diff unavailable"))?;
+            if page
+                .next_cursor
+                .as_ref()
+                .is_some_and(|c| c.len() > contracts::branch::MAX_DIFF_CURSOR_BYTES)
+            {
+                return Err(internal("diff key exceeds cursor capacity"));
+            }
+            let next_member = req.member + u32::from(page.next_cursor.is_none());
+            page.next_cursor = page.next_cursor.map(|raw| bind(req.member, &raw));
+            let next = ((next_member as usize) < row.stack.members.len()).then(|| StackDiffReq {
+                detail: req.detail,
+                member: next_member,
+                cursor: Some(
+                    page.next_cursor
+                        .clone()
+                        .unwrap_or_else(|| bind(next_member, "")),
+                ),
+                limit: req.limit,
+            });
+            let result = StackDiffPage {
+                member: member.clone(),
+                page,
+                next,
+                details,
+            };
+            if serde_json::to_vec(&result).map_err(internal)?.len() <= MAX_STACK_DIFF_BYTES {
+                break result;
+            }
+            if limit == 1 {
+                return Err(internal("diff key exceeds page size"));
+            }
+            limit /= 2;
+        };
+        if self.sample(&ctx, &row)? != before {
+            return Err(StackBranchError::StaleCut);
+        }
+        Ok(result)
     }
 
     fn merge(&self, req: Admitted<MergeReq>) -> StackBranchResult<StackRef> {
@@ -96,16 +183,8 @@ impl StackBranchPort for StackBranchService {
 
     fn promote(&self, req: Admitted<Promote>) -> StackBranchResult<()> {
         let (ctx, scope, _) = req.into_parts();
-        self.start_merge(
-            ctx,
-            scope,
-            MergeReq {
-                merge_id: "promote".into(),
-                strategy: MergeStrategy::FailOnConflict,
-            },
-            true,
-        )
-        .map(|_| ())
+        self.start_merge(ctx, scope, Promote::request(), true)
+            .map(|_| ())
     }
 
     fn create_restore_point(
@@ -397,7 +476,7 @@ impl StackBranchService {
             });
         }
         Self::ready(&row)?;
-        self.preflight(&row, &request)?;
+        self.require_eligible(&ctx, &row, &request)?;
         let safety = self.execute_create(
             &ctx,
             CreateStackReq {
@@ -420,55 +499,144 @@ impl StackBranchService {
         self.drive_operation(row)
     }
 
-    // One stable read-only interval for all members, including the first
-    // member while later ones are being checked. No claim on a changed cut.
-    fn preflight(&self, row: &StackRow, req: &MergeReq) -> StackBranchResult<()> {
-        let sample = || {
-            let mut revisions = Vec::new();
-            for cut in &row.shard_cuts {
-                let shard = self.healthy_shard_by_id(cut.shard_id).map_err(internal)?;
-                let rt = shard.runtime();
-                rt.read_fence().map_err(internal)?;
-                // SQL main and overlay commits both advance the persisted
-                // sequence. Physical checkpoints do not change that cut.
-                let mut pool = false;
-                for m in row
-                    .stack
-                    .members
-                    .iter()
-                    .filter(|m| m.shard_id == cut.shard_id)
-                {
-                    if m.service == MemberService::Rdb {
-                        let seq = self
-                            .branch_router
-                            .database_port(&Default::default())
-                            .and_then(|db| db.stack_sequence(&m.resource, shard.store_id()))
-                            .map_err(internal)?;
-                        revisions.push((shard.store_id(), seq, None));
-                    } else {
-                        pool = true;
-                    }
-                }
-                if pool {
-                    revisions.push((
-                        shard.store_id(),
-                        shard.snapshot().map_err(internal)?.generation(),
-                        Some((rt.last_order(), rt.visible_sequences())),
-                    ));
+    fn require_eligible(
+        &self,
+        ctx: &StackAuthContext,
+        row: &StackRow,
+        request: &MergeReq,
+    ) -> StackBranchResult<()> {
+        let check = self.preflight(ctx, row, request)?;
+        if !check.eligible {
+            let first = check
+                .conflicts
+                .into_iter()
+                .next()
+                .ok_or_else(|| internal("missing conflict"))?;
+            return Err(StackBranchError::MergeConflict {
+                service: first.service,
+                resource: first.resource,
+                keys: first.keys,
+            });
+        }
+        Ok(())
+    }
+
+    fn sample(&self, ctx: &StackAuthContext, row: &StackRow) -> StackBranchResult<blake3::Hash> {
+        let current = self
+            .registry
+            .get(ctx, &row.stack.name)?
+            .ok_or(StackBranchError::StaleCut)?;
+        if current.stack.stack_id != row.stack.stack_id
+            || current.row_etag != row.row_etag
+            || current.lease_epoch != row.lease_epoch
+            || current.stack.members != row.stack.members
+        {
+            return Err(StackBranchError::StaleCut);
+        }
+        for m in &row.stack.members {
+            self.verify_member_identity(m).map_err(internal)?;
+            if !row.shard_cuts.iter().any(|cut| cut.shard_id == m.shard_id) {
+                return Err(internal("missing member cut"));
+            }
+        }
+        let mut revisions = Vec::new();
+        for cut in &row.shard_cuts {
+            let shard = self.healthy_shard_by_id(cut.shard_id).map_err(internal)?;
+            let rt = shard.runtime();
+            rt.read_fence().map_err(internal)?;
+            // SQL main and overlay commits both advance the persisted
+            // sequence. Physical checkpoints do not change that cut.
+            let mut pool = false;
+            for m in row
+                .stack
+                .members
+                .iter()
+                .filter(|m| m.shard_id == cut.shard_id)
+            {
+                if m.service == MemberService::Rdb {
+                    let seq = self
+                        .branch_router
+                        .database_port(&Default::default())
+                        .and_then(|db| db.stack_sequence(&m.resource, shard.store_id()))
+                        .map_err(internal)?;
+                    revisions.push((shard.store_id(), seq, None));
+                } else {
+                    pool = true;
                 }
             }
-            Ok::<_, StackBranchError>(revisions)
-        };
-        let before = sample()?;
+            if pool {
+                revisions.push((
+                    shard.store_id(),
+                    shard.snapshot().map_err(internal)?.generation(),
+                    Some((rt.last_order(), rt.visible_sequences())),
+                ));
+            }
+        }
+        Ok(blake3::hash(
+            &serde_json::to_vec(&(ctx, &row.stack, row.row_etag, row.lease_epoch, revisions))
+                .map_err(internal)?,
+        ))
+    }
+
+    // All owners must finish before the second sample, even on a conflict.
+    fn preflight(
+        &self,
+        ctx: &StackAuthContext,
+        row: &StackRow,
+        req: &MergeReq,
+    ) -> StackBranchResult<MergePreview> {
+        let before = self.sample(ctx, row)?;
+        let mut conflicts = Vec::new();
+        let mut conflict_count = 0;
+        let mut bytes = 32 * 1024usize;
+        let mut remaining = 64;
         for member in &row.stack.members {
-            self.run_member(row, member, req, MergePass::Check)?;
+            let mut group = MemberConflicts {
+                service: member.service,
+                resource: member.resource.clone(),
+                count: 0,
+                keys: Vec::new(),
+                truncated: false,
+            };
+            self.run_member(
+                row,
+                member,
+                req,
+                MergePass::Check(&mut |key| {
+                    group.count += 1;
+                    if remaining > 0 && bytes > 0 {
+                        let size = serde_json::to_vec(key)
+                            .map_err(model::Error::backend)?
+                            .len()
+                            + 1;
+                        if size <= bytes {
+                            bytes -= size;
+                            remaining -= 1;
+                            group.keys.push(key.clone());
+                            return Ok(());
+                        }
+                    }
+                    group.truncated = true;
+                    Ok(())
+                }),
+            )?;
+            if group.count > 0 {
+                conflict_count += group.count;
+                conflicts.push(group);
+            }
         }
         #[cfg(test)]
         self.crash_at(super::SagaFaultPoint::Checked)?;
-        if sample()? != before {
-            return Err(internal("stack changed during merge preflight"));
+        if self.sample(ctx, row)? != before {
+            return Err(StackBranchError::StaleCut);
         }
-        Ok(())
+        Ok(MergePreview {
+            stack_id: row.stack.stack_id.clone(),
+            strategy: req.strategy,
+            eligible: conflict_count == 0 || req.strategy != MergeStrategy::FailOnConflict,
+            conflict_count,
+            conflicts,
+        })
     }
 
     fn claim_operation(&self, row: &mut StackRow, op: &Operation) -> StackBranchResult<()> {
@@ -494,6 +662,7 @@ impl StackBranchService {
         hash.update(m.branch_id.as_bytes());
         hash.update(&[0]);
         hash.update(req.merge_id.as_bytes());
+        let checking = pass.checking();
         let report = self
             .branch_router
             .merge_pass(
@@ -515,7 +684,15 @@ impl StackBranchService {
                         .map_err(model::Error::from)
                 },
             )
-            .map_err(internal)?;
+            .map_err(|error| match error {
+                model::Error::InvalidArgument(_) if checking => {
+                    StackBranchError::UnsupportedService(m.service)
+                }
+                model::Error::Conflict(reason) if checking && reason == "RdbSchemaDrift" => {
+                    StackBranchError::UnsupportedService(m.service)
+                }
+                _ => internal(error),
+            })?;
         if !report.conflicts.is_empty() {
             return Err(StackBranchError::MergeConflict {
                 service: m.service,
@@ -656,12 +833,12 @@ impl StackBranchService {
         if op.restore != (row.stack.state == StackState::RollingBack) {
             return Err(internal("operation state mismatch"));
         }
+        let ctx = StackAuthContext::new(
+            &row.stack.owner_principal,
+            row.stack.qualified_owner()?.clone(),
+            &row.stack.region,
+        );
         let safety = if op.restore {
-            let ctx = StackAuthContext::new(
-                &row.stack.owner_principal,
-                row.stack.qualified_owner()?.clone(),
-                &row.stack.region,
-            );
             let safety = self.checked_row(&ctx, &StackScope::from_stack(&row.stack), &op.safety)?;
             if safety.stack.stack_id != op.request.merge_id
                 || safety.stack.state != StackState::Ready
@@ -687,7 +864,7 @@ impl StackBranchService {
             } else {
                 // A safety capture or takeover can outlive the original preflight.
                 let check = if i == 0 && op.request.strategy == MergeStrategy::FailOnConflict {
-                    self.preflight(&row, &op.request)
+                    self.require_eligible(&ctx, &row, &op.request)
                 } else {
                     Ok(())
                 };

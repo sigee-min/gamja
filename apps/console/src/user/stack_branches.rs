@@ -52,6 +52,7 @@ impl StackBranchAuthorizer for ConsoleStackAuthorizer<'_> {
 // The signed route must enforce the STS session policy and inline policy
 // in addition to the role policy. Portal callers keep the cookie gate.
 struct SignedAuthorizer<'a> {
+    images: bool,
     ops: &'a UserOpsService,
     session: std::sync::Arc<auth::sts::SigningSession>,
 }
@@ -60,6 +61,7 @@ impl StackBranchAuthorizer for SignedAuthorizer<'_> {
     async fn authorize(&self, permissions: &[RequiredPermission]) -> ApiResult<()> {
         let session = self.session.clone();
         let checks = permissions.to_vec();
+        let authorizer = self.images.then(|| self.ops.authority.authorizer().clone());
         self.ops
             .authority
             .run_authz_blocking(move || {
@@ -67,11 +69,78 @@ impl StackBranchAuthorizer for SignedAuthorizer<'_> {
                     if !session.allows(p.action, &p.resource_arn)? {
                         return Err(Error::Unauthorized);
                     }
+                    if let Some(ref authorizer) = authorizer {
+                        let principal = session.authz_principal().ok_or(Error::Unauthorized)?;
+                        let mut request =
+                            authorizer.control_plane_request(p.action, &p.resource_arn)?;
+                        request.email_verified = session.email_verified();
+                        request.inline_policy_json = session.inline_policy_json();
+                        request.session_policy_json = session.session_policy_json();
+                        // Full images have no projection or leading-key/tag evidence.
+                        // Reject policies needing that evidence before owner reads.
+                        request.tag_loader = Some(&|_| Err(Error::Unauthorized));
+                        if !authorizer.authorize(principal, &request)?.is_allow() {
+                            return Err(Error::Unauthorized);
+                        }
+                    }
                 }
                 Ok(())
             })
             .await?;
         Ok(())
+    }
+}
+
+impl SignedAuthorizer<'_> {
+    // A wildcard member check alone cannot exclude a per-object deny.
+    async fn authorize_images(
+        &self,
+        result: &contracts::branch_stack::StackDiffPage,
+    ) -> ApiResult<()> {
+        use contracts::{
+            authz::Arn, branch::DiffKey, branch_stack::MemberService, iam_actions::s3,
+        };
+        let member = &result.member;
+        if result.details.as_ref().map(Vec::len) != Some(result.page.entries.len()) {
+            return Err(Error::Unauthorized.into());
+        }
+        let mut checks = Vec::new();
+        for entry in &result.page.entries {
+            match &entry.key {
+                DiffKey::S3 { bucket, key, .. }
+                    if member.service == MemberService::S3 && bucket == &member.resource =>
+                {
+                    checks.push(RequiredPermission {
+                        action: s3::GET_OBJECT,
+                        resource_arn: Arn::s3_object(bucket, key).to_gamja_arn(),
+                    })
+                }
+                DiffKey::Table { table, .. }
+                    if member.service == MemberService::Table && table == &member.resource => {}
+                DiffKey::Rdb { database, .. } | DiffKey::RdbSchema { database, .. }
+                    if member.service == MemberService::Rdb && database == &member.resource => {}
+                _ => return Err(Error::Unauthorized.into()),
+            }
+        }
+        if !checks.is_empty() {
+            self.authorize(&checks).await?;
+        }
+        Ok(())
+    }
+}
+
+fn read_error(error: contracts::branch_stack::StackBranchError) -> UserApiError {
+    use contracts::branch_stack::StackBranchError::*;
+    let (status, body) = match error {
+        StaleCut => (409, serde_json::json!(StaleCut)),
+        UnsupportedService(service) => (422, serde_json::json!(UnsupportedService(service))),
+        Internal(_) => (503, serde_json::json!("Unavailable")),
+        other => return Error::from(other).into(),
+    };
+    UserApiError::Json {
+        status,
+        body,
+        request_id: None,
     }
 }
 
@@ -91,6 +160,7 @@ impl UserOpsService {
         }
         ctx.region = region.to_owned();
         let auth = SignedAuthorizer {
+            images: matches!(&request, DiffBranch(_, req) if req.detail),
             ops: self,
             session: std::sync::Arc::new(session),
         };
@@ -165,7 +235,33 @@ impl UserOpsService {
             }
             DiffBranch(scope, req) => {
                 public_name(&scope.name)?;
-                admitted!(diff, req.authorize(ctx, scope, &auth))
+                let admitted = req
+                    .authorize(ctx, scope, &auth)
+                    .await
+                    .map_err(Error::from)?;
+                let client = self.pool.branch_client()?;
+                let result = spawn_blocking_read("stack diff", move || Ok(client.diff(admitted)))
+                    .await?
+                    .map_err(read_error)?;
+                if auth.images {
+                    auth.authorize_images(&result).await?;
+                } else if result.details.is_some() {
+                    return Err(Error::Unauthorized.into());
+                }
+                Ok(json_response(&result)?)
+            }
+            PreviewBranch(scope, req) => {
+                public_name(&scope.name)?;
+                let admitted = req
+                    .authorize(ctx, scope, &auth)
+                    .await
+                    .map_err(Error::from)?;
+                let client = self.pool.branch_client()?;
+                let result =
+                    spawn_blocking_read("stack preview", move || Ok(client.preview(admitted)))
+                        .await?
+                        .map_err(read_error)?;
+                Ok(json_response(&result)?)
             }
             MergeBranch(scope, req) => {
                 public_name(&scope.name)?;

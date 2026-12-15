@@ -48,6 +48,7 @@ impl DiffReadStats {
 pub(super) fn diff_branches(
     catalog: &super::BranchStore,
     req: &DiffBranchReq,
+    mut details: Option<&mut Vec<contracts::branch::DiffImages>>,
 ) -> Result<(DiffPage, DiffReadStats)> {
     let registry = catalog.merge_registry();
     let snap = catalog.store().snapshot()?;
@@ -67,6 +68,8 @@ pub(super) fn diff_branches(
         snap: &snap,
         registry,
         source_ref: &source_ref,
+        detail: details.is_some(),
+        read_only: true,
         decode_payload: false,
         restore_cut: None,
         merge_candidates: false,
@@ -77,7 +80,18 @@ pub(super) fn diff_branches(
     } else {
         None
     };
-    let entries = page.changes.into_iter().map(|c| c.typed.entry).collect();
+    let mut entries = Vec::new();
+    for change in page.changes {
+        if let Some(out) = &mut details {
+            out.push(
+                change
+                    .typed
+                    .detail
+                    .ok_or_else(|| Error::corruption("missing diff image"))?,
+            );
+        }
+        entries.push(change.typed.entry);
+    }
     if next_cursor
         .as_ref()
         .is_some_and(|cursor| cursor.len() > contracts::branch::MAX_DIFF_CURSOR_BYTES)
@@ -104,14 +118,20 @@ pub(super) fn merge_branch_with_page_size(
     catalog: &super::BranchStore,
     req: &MergeBranchReq,
     now_ms: u64,
-    (page_size, pass, check_lease): (usize, contracts::branch::MergePass, impl Fn() -> Result<()>),
+    (page_size, mut pass, check_lease): (
+        usize,
+        contracts::branch::MergePass,
+        impl Fn() -> Result<()>,
+    ),
     check_identity: impl FnOnce(&str) -> Result<()>,
 ) -> Result<MergeReport> {
     use contracts::branch::MergePass;
     let store = catalog.store();
     let bridge = catalog.bridge();
     let registry = catalog.merge_registry();
-    bridge.before_write(0)?;
+    if !pass.checking() {
+        bridge.before_write(0)?;
+    }
     let page_limit = page_size.clamp(1, MAX_BRANCH_DIFF_LIMIT);
     let binding_key = keys::branch_merge_binding_key(&req.source_branch);
     // A caller without an explicit ID can retry an interrupted invocation by its durable source
@@ -190,7 +210,7 @@ pub(super) fn merge_branch_with_page_size(
 
         // The binding and Merging fence are committed only after admission.
         // Check-only calls still need a live conflict report.
-        if source.status == BranchStatus::Active || pass == MergePass::Check {
+        if source.status == BranchStatus::Active || pass.checking() {
             let mut conflicts = Conflicts::default();
             let mut cursor = progress.next_cursor.clone();
             let overflow = 'pages: loop {
@@ -201,6 +221,8 @@ pub(super) fn merge_branch_with_page_size(
                     snap: &snap,
                     registry,
                     source_ref: &source,
+                    detail: false,
+                    read_only: pass.checking(),
                     decode_payload: false,
                     restore_cut: pass.restore_cut(),
                     merge_candidates: true,
@@ -233,11 +255,14 @@ pub(super) fn merge_branch_with_page_size(
                             application_metadata,
                         )?;
                     }
-                    if req.strategy == MergeStrategy::FailOnConflict
-                        && change.main_changed
-                        && !conflicts.retain(change.typed.entry)?
-                    {
-                        break 'pages true;
+                    if change.main_changed {
+                        if let MergePass::Check(record) = &mut pass {
+                            record(&change.typed.entry.key)?;
+                        } else if req.strategy == MergeStrategy::FailOnConflict
+                            && !conflicts.retain(change.typed.entry)?
+                        {
+                            break 'pages true;
+                        }
                     }
                 }
                 if !page.has_more {
@@ -254,7 +279,7 @@ pub(super) fn merge_branch_with_page_size(
                 return Ok(report(&progress, conflicts.entries));
             }
         }
-        if pass == MergePass::Check {
+        if pass.checking() {
             return Ok(report(&progress, vec![]));
         }
         // Do not serialize unrelated catalog operations behind the scan. Recheck
@@ -322,6 +347,8 @@ pub(super) fn merge_branch_with_page_size(
             snap: &snap,
             registry,
             source_ref: &source_ref,
+            detail: false,
+            read_only: pass.checking(),
             decode_payload: true,
             restore_cut: pass.restore_cut(),
             merge_candidates: true,

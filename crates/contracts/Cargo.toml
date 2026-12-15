@@ -7,7 +7,7 @@ publish.workspace = true
 
 [features]
 default = []
-object = ["dep:tokio", "table"]
+object = ["dep:tokio", "table", "serde_json/float_roundtrip"]
 files = ["object", "dep:blake3"]
 block = []
 table = ["dep:base64", "control", "dep:blake3"]

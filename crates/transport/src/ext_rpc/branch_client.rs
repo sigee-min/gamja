@@ -14,9 +14,9 @@ use contracts::{
     },
     branch_stack::{
         Admitted, CreateRestorePoint, CreateStackReq, DeleteRestorePoint, ListRestorePoints,
-        ListStackReq, MergeReq, Page, Promote, RestorePoint, RollbackReport, RollbackReq,
-        StackAuthContext, StackBranchError, StackBranchPort, StackBranchResult, StackDiffPage,
-        StackDiffReq, StackRef,
+        ListStackReq, MergePreview, MergeReq, Page, PreviewReq, Promote, RestorePoint,
+        RollbackReport, RollbackReq, StackAuthContext, StackBranchError, StackBranchPort,
+        StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
     },
     rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
 };
@@ -263,6 +263,9 @@ impl StackBranchPort for BranchClient {
             name: name.to_owned(),
         };
         stack_reply!(self, wire, Unit)
+    }
+    fn preview(&self, req: Admitted<PreviewReq>) -> StackBranchResult<MergePreview> {
+        stack_reply!(self, StackBranchRpcReq::Preview(req), Preview)
     }
     fn diff(&self, req: Admitted<StackDiffReq>) -> StackBranchResult<StackDiffPage> {
         stack_reply!(self, StackBranchRpcReq::Diff(req), Diff)

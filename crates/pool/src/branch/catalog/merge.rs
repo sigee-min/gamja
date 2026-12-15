@@ -12,16 +12,31 @@ impl BranchStore {
         &self,
         dataset: model::DatasetId,
         key: &str,
+        read_only: bool,
     ) -> Result<volume::Snapshot> {
         if let Some(runtime) = &self.runtime {
-            return runtime.settled_object_snapshot(dataset, key);
+            return runtime.settled_object_snapshot(dataset, key, read_only);
         }
         self.store.snapshot()
     }
 
+    pub fn diff_page(
+        &self,
+        req: &DiffBranchReq,
+        images: Option<&mut Vec<contracts::branch::DiffImages>>,
+    ) -> Result<DiffPage> {
+        req.validate()?;
+        if images.is_some() && !req.target_branch.is_main() {
+            return Err(model::Error::InvalidArgument(
+                "images require a main target".into(),
+            ));
+        }
+        Ok(diff_merge::diff_branches(self, req, images)?.0)
+    }
+
     /// Compute `O(|delta|)` typed differences between `source_branch` and `target_branch`.
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage> {
-        Ok(self.diff_branches_with_stats(req)?.0)
+        self.diff_page(req, None)
     }
 
     /// Compute `O(|delta|)` typed differences and return exact data-key read counters.
@@ -31,7 +46,7 @@ impl BranchStore {
     ) -> Result<(DiffPage, DiffReadStats)> {
         req.validate()?;
         let before = self.store.logical_key_reads();
-        let (page, mut stats) = diff_merge::diff_branches(self, req)?;
+        let (page, mut stats) = diff_merge::diff_branches(self, req, None)?;
         stats.logical_key_reads = self.store.logical_key_reads().saturating_sub(before);
         Ok((page, stats))
     }
