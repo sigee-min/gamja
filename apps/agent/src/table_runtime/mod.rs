@@ -22,6 +22,7 @@ pub use auto_rag::{
     DEFAULT_BACKFILL_PAGE_LIMIT, PolicyKeyFilter,
 };
 pub use bridge::PoolDurabilityBridge;
+pub(crate) use embedder::EmbeddingSecrets;
 pub use embedder::HttpChunkEmbedder;
 pub use gsi_router::{
     ClusterGsiPartitionRouter, DynamicGsiPartitionRouter, GsiPartitionRouter, GsiPartitionTarget,

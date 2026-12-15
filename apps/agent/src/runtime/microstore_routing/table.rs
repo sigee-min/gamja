@@ -41,6 +41,7 @@ pub struct MicroStoreTableRouter {
     pub(super) name_index: Arc<ShardedCache<String, TableId>>,
     pub(super) gsi_router: Arc<ArcSwapOption<Arc<dyn GsiPartitionRouter>>>,
     pub(super) auto_rag_reader: Arc<ArcSwapOption<Arc<dyn AutoRagObjectReader>>>,
+    pub(super) secrets: Arc<ArcSwapOption<crate::table_runtime::EmbeddingSecrets>>,
     pub(super) auto_rag_tokio: Arc<ArcSwapOption<tokio::runtime::Handle>>,
     pub(super) auto_rag_wake: ShutdownSignal,
     pub(super) schema_fences: Arc<[(TableId, u64)]>,
@@ -117,6 +118,7 @@ impl MicroStoreTableRouter {
             name_index: Arc::new(ShardedCache::new(TABLE_NAME_CACHE_CAP)),
             gsi_router: Arc::new(ArcSwapOption::empty()),
             auto_rag_reader: Arc::new(ArcSwapOption::empty()),
+            secrets: Arc::new(ArcSwapOption::empty()),
             auto_rag_tokio: Arc::new(ArcSwapOption::empty()),
             auto_rag_wake: ShutdownSignal::new(),
             schema_fences: Arc::from([]),
@@ -223,6 +225,7 @@ impl MicroStoreTableRouter {
                 .auto_rag()
                 .attach_object_reader(Arc::clone(reader.as_ref()));
         }
+        runtime.auto_rag().secrets.store(self.secrets.load_full());
         if let Some(handle) = self.auto_rag_tokio.load_full() {
             runtime.attach_auto_rag_runtime((*handle).clone());
         }

@@ -23,7 +23,10 @@ pub use job::{
     AUTO_RAG_DOC_MAGIC, AUTO_RAG_JOB_MAGIC, decode_bucket_creation_intent, decode_bucket_job,
     decode_doc_meta, encode_bucket_creation_intent, encode_bucket_job, encode_doc_meta,
 };
-pub use policy::{AUTO_RAG_POLICY_MAGIC, decode_policy, encode_policy};
+pub use policy::{
+    AUTO_RAG_POLICY_MAGIC, RecoveryReason, RecoveryRecord, decode_policy, encode_policy,
+    inspect_policy_credentials, rebind_policy,
+};
 pub use stats::{AUTO_RAG_STATS_MAGIC, decode_stats, encode_stats};
 
 use model::{
@@ -123,6 +126,76 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn preflight_blocks_legacy_credentials_without_mutating_or_exposing_them() -> Result<()> {
+        use crate::auto_rag::{PolicyBinding, PolicyOwner};
+        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+        const MARKER: &str = "old-key-never-copy";
+        for version in [1u16, 2, 3] {
+            let mut policy = sample_policy(Some(EmbedEndpointConfig {
+                endpoint_url: "https://api.example.com/v1/embeddings".into(),
+                model: "bge-m3".into(),
+                credentials: None,
+                dimensions: 1024,
+                allow_local_loopback: false,
+            }));
+            if version == 3 {
+                policy.binding = Some(PolicyBinding::new(PolicyOwner::Operator)?);
+            }
+            let clean = encode_policy(&policy)?;
+            assert_eq!(
+                inspect_policy_credentials(&clean)?.unwrap().reason,
+                RecoveryReason::SourceBindingRequired
+            );
+            let mut body = verify_blake3_frame(&clean, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
+            if version == 1 {
+                // v2 appended an optional provider and two empty filter lengths.
+                body.truncate(body.len() - 9);
+                body[..2].copy_from_slice(&version.to_be_bytes());
+            }
+            let pos = body.windows(6).position(|w| w == b"bge-m3").unwrap() + 6;
+            assert_eq!(body[pos], 0);
+            let mut field = vec![1];
+            field.extend_from_slice(&(MARKER.len() as u16).to_be_bytes());
+            field.extend_from_slice(MARKER.as_bytes());
+            body.splice(pos..=pos, field);
+            let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
+            let before = model::ChunkId::from_bytes(&raw);
+            for _ in 0..2 {
+                let blocked = inspect_policy_credentials(&raw)?.ok_or(Error::NotFound)?;
+                assert_eq!(blocked.policy_id, policy.policy_id);
+                assert_eq!(blocked.source_bucket, policy.source_bucket);
+                assert_eq!(
+                    blocked.binding.as_ref().map(|b| b.revision),
+                    (version == 3).then_some(1)
+                );
+                assert_eq!(blocked.reason, RecoveryReason::CredentialMigrationRequired);
+                assert!(!format!("{blocked:?}").contains(MARKER));
+                assert!(decode_policy(&raw).is_err());
+                assert_eq!(before, model::ChunkId::from_bytes(&raw));
+            }
+            assert!(inspect_policy_credentials(&raw[..raw.len() - 1]).is_err());
+            policy.dense_embed.as_mut().unwrap().credentials = Some(crate::auto_rag::SecretRef {
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+            });
+            if version == 3 {
+                policy.source_owner = Some(crate::auto_rag::SourceOwner {
+                    account_id: "team-a".into(),
+                    dataset: 1,
+                    revision: 2,
+                    owner_generation: 3,
+                });
+                let fresh = encode_policy(&policy)?;
+                assert_eq!(decode_policy(&fresh)?, policy);
+                assert_eq!(inspect_policy_credentials(&fresh)?, None);
+            } else {
+                assert!(encode_policy(&policy).is_err());
+            }
+        }
+        Ok(())
+    }
+
     fn assert_versioned_sealed_contract<T: PartialEq + std::fmt::Debug>(
         sample: &T,
         magic: model::binary::Magic,
@@ -156,7 +229,7 @@ mod tests {
         let pol_dense = sample_policy(Some(EmbedEndpointConfig {
             endpoint_url: "https://api.example.com/v1/embeddings".into(),
             model: "bge-m3".into(),
-            api_key: Some("sk-secret-1234".into()),
+            credentials: None,
             dimensions: 1024,
             allow_local_loopback: false,
         }));

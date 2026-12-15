@@ -33,47 +33,6 @@ fn changed() -> Error {
     Error::Conflict("bucket policy preimage changed".into())
 }
 
-impl BucketOwnerRecord {
-    /// Control-plane callers that already check ownership must evaluate
-    /// against the same active record, never an independently resolved name.
-    pub fn active_instance(&self, name: &str) -> Result<BucketInstance> {
-        if self.state != BucketOwnerState::Active {
-            return Err(Error::Unauthorized);
-        }
-        self.bound_instance(name)
-    }
-
-    /// A stale catalog miss must never reclaim an owner whose parent
-    /// was published after that observation.
-    pub fn deleting_through(&self, name: &str, retired_through: u64) -> Result<bool> {
-        Ok(self.state == BucketOwnerState::Deleting
-            && self.bound_instance(name)?.revision <= retired_through)
-    }
-
-    fn bound_instance(&self, name: &str) -> Result<BucketInstance> {
-        let id = self.bucket_id.as_deref().ok_or(Error::Unauthorized)?;
-        let (ds, rev) = id.split_once(':').ok_or(Error::Unauthorized)?;
-        let instance = BucketInstance {
-            owner_generation: self.generation,
-            dataset: model::DatasetId(ds.parse().map_err(|_| Error::Unauthorized)?),
-            revision: rev.parse().map_err(|_| Error::Unauthorized)?,
-        };
-        if self
-            .creation_token
-            .as_deref()
-            .and_then(|token| contracts::containers::bucket_owner_generation(name, token))
-            != Some(self.generation)
-            || self.bucket != name
-            || instance.revision == 0
-            || instance.id() != id
-            || self.generation == 0
-        {
-            return Err(Error::Unauthorized);
-        }
-        Ok(instance)
-    }
-}
-
 fn verify_binding(
     bucket: &str,
     row: &ResourcePolicyRecord,

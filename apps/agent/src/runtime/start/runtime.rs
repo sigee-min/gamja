@@ -92,6 +92,7 @@ pub(super) fn start_rpc_and_metrics(
     data: &DataServices,
     repl_shield: &ReplicationAndShield,
     services: MultiplexServices,
+    id_vault_client: Option<gateway_kit::http::IdVaultStsClient>,
     prebound_listener: Option<PreboundListener>,
 ) -> Result<RpcAndMetrics> {
     let credits = storage.credits.take();
@@ -171,7 +172,7 @@ pub(super) fn start_rpc_and_metrics(
 
     let server = start_multiplex_tls(server_cfg, services, cert, key, ca)?;
     data.table_router
-        .attach_auto_rag_runtime(server.runtime_handle().clone());
+        .attach_auto_rag_runtime(server.runtime_handle().clone(), id_vault_client);
     repl_shield
         .s3_event_dispatcher
         .attach_tokio_handle(server.runtime_handle().clone());

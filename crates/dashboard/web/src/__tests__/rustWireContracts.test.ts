@@ -328,8 +328,8 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
   });
 
   it('verifies Auto-RAG secret masking, Branch, and Unified Projection tagged unions', () => {
-    expect(autoRagPolicy.dense_embed?.api_key).toBeTruthy();
-    expect(autoRagPolicy.dense_embed?.api_key).not.toContain('sk-live-secret-token-9999');
+    expect(autoRagPolicy.dense_embed?.credentials?.secret_arn).toBe('arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
+    expect(autoRagPolicy.dense_embed?.credentials).not.toHaveProperty('role_arn');
     expect(autoRagStatusReply.dlq_entries).toHaveLength(1);
     expect(autoRagReplayReply.replayed_ids).toEqual(['dlq-0001']);
 

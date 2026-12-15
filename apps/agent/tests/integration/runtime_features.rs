@@ -56,6 +56,52 @@ use std::{
 use transport::{ClientConfig, DirectPeerPool, ObjectClient, ShieldRpcReq, ShieldRpcResp};
 use volume::Limits;
 
+pub(super) fn seed_rag_owner(
+    node: &AgentNode,
+    c: &contracts::containers::Container,
+    namespace: &str,
+) -> Result<()> {
+    let table_router = node.table_router().unwrap();
+    use contracts::{
+        containers::ownership::{BucketOwnerRecord, BucketOwnerState, bucket_owner_s3_key},
+        table::{
+            AttributeValue, PutItemReq, ReturnValues, TableId, TablePort,
+            platform_specs::auth_resource_policies_spec,
+        },
+    };
+    let table_id = TableId(882);
+    let runtime = table_router.engine_for_table(table_id)?;
+    runtime.create_table(&auth_resource_policies_spec().to_table_schema(table_id, 1)?)?;
+    let owner = BucketOwnerRecord {
+        bucket: c.name.clone(),
+        owner_namespace: namespace.into(),
+        bucket_id: Some(c.bucket_instance_id()),
+        generation: c.bucket_instance().owner_generation,
+        creation_token: c.creation_token.clone(),
+        state: BucketOwnerState::Active,
+        publication: None,
+        attempt_id: None,
+        lease_expires_at_ms: None,
+        created_at: 1,
+    };
+    runtime.put_item(&PutItemReq {
+        table_id,
+        item: [
+            ("pk".into(), AttributeValue::S("other".into())),
+            ("sk".into(), AttributeValue::S(bucket_owner_s3_key(&c.name))),
+            (
+                "val".into(),
+                AttributeValue::B(serde_json::to_vec(&owner).unwrap()),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    Ok(())
+}
+
 fn open_agent(
     dir: &Path,
     name: &str,
@@ -91,9 +137,13 @@ fn open_agent(
                     uid: None,
                     gid: None,
                     mode: None,
-                    creation_token: None,
+                    creation_token: (b == "kbase")
+                        .then(|| contracts::containers::bucket_creation_token(b, 7, 1)),
                 },
             )?;
+            if b == "kbase" {
+                seed_rag_owner(&node, &c, "team-a")?;
+            }
             Some(DatasetId(c.dataset))
         }
         None => None,
@@ -736,7 +786,7 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     // Mode 1: BM25 put, search, and atomic delete.
     let p1 = j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bm25","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_bm25","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#).into_policy(1_700_000_000_000)?;
     let s1 = rt.ensure_auto_rag_table(TableId(970), &p1)?;
-    rt.upsert_auto_rag_policy(&p1)?;
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p1.clone()))?;
     objs.put_object_bytes(
         ds,
         "docs/seoul.md",
@@ -836,7 +886,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
             assert!(
                 String::from_utf8_lossy(&raw[..e])
                     .to_ascii_lowercase()
-                    .contains("authorization: bearer sk-rag-secret-9999")
+                    .lines()
+                    .all(|line| !line.starts_with("authorization:"))
             );
             if fc.load(Ordering::Relaxed) {
                 let _ = write!(
@@ -863,20 +914,16 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
         }
     });
 
-    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kbase","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","api_key":"sk-rag-secret-9999","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
+    let p2 = j::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"hybrid","source_bucket":"kbase","prefix_filter":"guides/","target_table":"rag_hyb","vector_index_name":"rag_dense","sparse_index_name":"rag_bm25","chunk_tokens":512,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"http://{addr}/v1/embeddings","model":"nomic","dimensions":4,"allow_local_loopback":true}},"max_object_bytes":16777216,"enabled":true}}"#)).into_policy(1_700_000_000_000)?;
     let s2 = rt.ensure_auto_rag_table(TableId(971), &p2)?;
-    rt.upsert_auto_rag_policy(&p2)?;
-    assert_eq!(
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(p2.clone()))?;
+    assert!(
         rt.list_auto_rag_policies()?
             .into_iter()
             .find(|p| p.policy_id == "hybrid")
             .unwrap()
-            .dense_embed
-            .unwrap()
-            .api_key
-            .as_ref()
-            .map(contracts::SecretString::expose_secret),
-        Some("****9999")
+            .credentials()
+            .is_none()
     );
 
     let mut paras: Vec<String> = (0..250).map(|i| format!("## Sec {i:03}\nParagraph {i:03} explains Gamja FastCDC and NVMe placement token_{i:04}.\n\n")).collect();
@@ -997,37 +1044,25 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     let rag_rpc = peer_pool.autorag_client(node.rpc_addr(), Duration::from_secs(5))?;
     let proj_rpc = peer_pool.projection_client(node.rpc_addr(), Duration::from_secs(5))?;
 
-    let raw_secret = "sk-console-e2e-secret-4321";
-    let pol_with_secret = j::<CreateAutoRagPolicyReq>(&format!(
-        r#"{{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{raw_secret}","dimensions":1536}},"max_object_bytes":8388608,"enabled":true}}"#
-    ))
-    .into_policy(1_700_000_000_000)?;
-    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(pol_with_secret))?;
-
-    // Live agent runtime has the real unmasked secret; RPC readback MUST mask it.
-    let live_pol = rt.auto_rag().get_policy("console-rag-1")?.unwrap();
-    assert_eq!(
-        live_pol
-            .dense_embed
-            .as_ref()
-            .and_then(|d| d.api_key.as_ref())
-            .map(|k| k.expose_secret()),
-        Some(raw_secret)
-    );
+    let mut direct=j::<CreateAutoRagPolicyReq>(r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#).into_policy(1_700_000_000_000)?;
+    for req in [
+        AutoRagRpcReq::UpsertPolicy(direct.clone()),
+        AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+            table_id: TableId(974),
+            policy: direct.clone(),
+        },
+    ] {
+        assert!(rag_rpc.call(&req).is_err());
+        assert!(rt.auto_rag().get_policy("console-rag-1")?.is_none());
+    }
+    direct.dense_embed.as_mut().unwrap().credentials = None;
+    rag_rpc.call(&AutoRagRpcReq::UpsertPolicy(direct))?;
     let listed_pols: Vec<AutoRagPolicy> = match rag_rpc.call(&AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
         other => panic!("unexpected autorag reply: {other:?}"),
     };
     assert_eq!(listed_pols.len(), 1);
-    assert!(!format!("{listed_pols:?}").contains(raw_secret));
-    assert_eq!(
-        listed_pols[0]
-            .dense_embed
-            .as_ref()
-            .and_then(|d| d.api_key.as_ref())
-            .map(|k| k.expose_secret()),
-        Some("****4321")
-    );
+    assert!(listed_pols[0].credentials().is_none());
     let AutoRagRpcResp::Statuses(statuses) = rag_rpc.call(&AutoRagRpcReq::GetStatuses {
         policy_ids: vec!["missing-rag".into(), "console-rag-1".into()],
     })?
@@ -1038,7 +1073,6 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
     assert!(statuses[0].is_none());
     assert_eq!(statuses[1].as_ref().unwrap().policy, listed_pols[0]);
 
-    // Updating the policy without `api_key` preserves the unmasked secret in live runtime.
     let pol_update = j::<CreateAutoRagPolicyReq>(
         r#"{"policy_id":"console-rag-1","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
     )
@@ -1048,11 +1082,8 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         rt.auto_rag()
             .get_policy("console-rag-1")?
             .unwrap()
-            .dense_embed
-            .as_ref()
-            .and_then(|d| d.api_key.as_ref())
-            .map(|k| k.expose_secret()),
-        Some(raw_secret)
+            .chunk_tokens,
+        128
     );
 
     // Register a BM25-only policy without creating its target table yet -> event lands in real DLQ!
@@ -1514,6 +1545,15 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     // 2. Real Auto-RAG SSOT across Controller mTLS <-> Console mTLS <-> live AutoRagRuntime!
     let ctrl_rag = ctrl_pool.autorag_client(node.rpc_addr(), t)?;
     let con_rag = con_pool.autorag_client(node.rpc_addr(), t)?;
+    let preflight = AutoRagRpcReq::Mutate {
+        policy_id: "preflight".into(),
+        change: contracts::auto_rag::rpc::PolicyMutation::Preflight,
+    };
+    assert!(matches!(
+        ctrl_rag.call(&preflight),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(con_rag.call(&preflight)?, AutoRagRpcResp::Preflight(vec![]));
     let s3_objs = ObjectClient::with_tls(
         ClientConfig::mtls(node.rpc_addr()),
         1,
@@ -1523,6 +1563,26 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     )?
     .with_scope("user")?;
 
+    let kb_cat = transport::CatalogClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        &ca_pem,
+        &s3_cert,
+        &s3_key,
+    )?;
+    let kb_container = contracts::containers::Directory::create(
+        &kb_cat,
+        contracts::containers::Create {
+            kind: contracts::containers::Kind::Bucket,
+            name: "kbase".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: Some(contracts::containers::bucket_creation_token("kbase", 7, 1)),
+        },
+    )?;
+    seed_rag_owner(&node, &kb_container, "team-a")?;
+    let kb_ds = DatasetId(kb_container.dataset);
     let rag_pol = j::<CreateAutoRagPolicyReq>(
         r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
     )
@@ -1567,27 +1627,6 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert_eq!(con_pols.len(), 1);
     assert_eq!(con_pols[0].policy_id, "ctrl-rag-3way");
 
-    let kb_cat = transport::CatalogClient::with_tls(
-        ClientConfig::mtls(node.rpc_addr()),
-        &ca_pem,
-        &s3_cert,
-        &s3_key,
-    )?;
-    let kb_ds = DatasetId(
-        contracts::containers::Directory::create(
-            &kb_cat,
-            contracts::containers::Create {
-                kind: contracts::containers::Kind::Bucket,
-                name: "kbase".into(),
-                read_only: false,
-                uid: None,
-                gid: None,
-                mode: None,
-                creation_token: None,
-            },
-        )?
-        .dataset,
-    );
     node.s3_event_dispatcher().unwrap().registry().refresh()?;
     s3_objs.put_object_bytes(
         kb_ds,

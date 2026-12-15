@@ -109,6 +109,7 @@ pub struct AutoRagRuntime {
     embedder_factory: ArcSwapOption<AutoRagEmbedderFactory>,
     pub(super) enrolled: bool,
     pub(super) bucket_providers: Arc<BTreeMap<String, EmbedEndpointConfig>>,
+    pub(crate) secrets: ArcSwapOption<crate::table_runtime::EmbeddingSecrets>,
     tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     pub(super) process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
@@ -139,6 +140,7 @@ impl AutoRagRuntime {
             embedder_factory: ArcSwapOption::empty(),
             enrolled: false,
             bucket_providers: Arc::default(),
+            secrets: ArcSwapOption::empty(),
             tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
@@ -268,6 +270,7 @@ impl AutoRagRuntime {
         self.catalog_port.store(None);
         self.embedder_factory.store(None);
         self.tokio_handle.store(None);
+        self.secrets.store(None);
     }
 
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
@@ -314,6 +317,7 @@ impl AutoRagRuntime {
         policy: &AutoRagPolicy,
         expected_epoch: u64,
     ) -> Result<AutoRagWorker> {
+        self.check_binding(policy)?;
         let dense = if self.bucket_job_for_policy(policy)?.is_some() {
             match (&policy.provider_id, &policy.dense_embed) {
                 (None, None) => None,
@@ -325,6 +329,7 @@ impl AutoRagRuntime {
                             config.endpoint_url == previous.endpoint_url
                                 && config.model == previous.model
                                 && config.dimensions == previous.dimensions
+                                && config.credentials == previous.credentials
                         })
                         .ok_or_else(|| {
                             Error::conflict("bucket embedding provider configuration has changed")
@@ -341,36 +346,43 @@ impl AutoRagRuntime {
             policy.dense_embed.as_ref()
         };
         let cdc = **self.fastcdc.load();
-        let embedder: Arc<dyn ChunkEmbedder> =
-            if let Some(factory) = self.embedder_factory.load_full() {
-                let inner = (factory.as_ref())(policy)?;
-                Arc::new(PolicyFencedEmbedder {
-                    inner,
-                    policy_gate: Arc::clone(&self.policy_gate),
-                    expected_epoch,
-                })
-            } else {
-                match dense {
-                    Some(cfg) => {
-                        let handle = self
-                            .tokio_handle
-                            .load_full()
-                            .map(|h| (*h).clone())
-                            .or_else(|| tokio::runtime::Handle::try_current().ok())
-                            .ok_or_else(|| {
-                                Error::backend_message("auto-rag Tokio runtime handle not attached")
-                            })?;
-                        let inner: Arc<dyn ChunkEmbedder> =
-                            Arc::new(HttpChunkEmbedder::new(cfg, handle)?);
-                        Arc::new(PolicyFencedEmbedder {
-                            inner,
-                            policy_gate: Arc::clone(&self.policy_gate),
-                            expected_epoch,
-                        })
+        let embedder: Arc<dyn ChunkEmbedder> = if let Some(factory) =
+            self.embedder_factory.load_full()
+        {
+            let inner = (factory.as_ref())(policy)?;
+            Arc::new(PolicyFencedEmbedder {
+                inner,
+                policy_gate: Arc::clone(&self.policy_gate),
+                expected_epoch,
+            })
+        } else {
+            match dense {
+                Some(cfg) => {
+                    let handle = self
+                        .tokio_handle
+                        .load_full()
+                        .map(|h| (*h).clone())
+                        .or_else(|| tokio::runtime::Handle::try_current().ok())
+                        .ok_or_else(|| {
+                            Error::backend_message("auto-rag Tokio runtime handle not attached")
+                        })?;
+                    let mut client = HttpChunkEmbedder::new(cfg, handle)?;
+                    if let (Some(secrets), Some(source)) =
+                        (self.secrets.load_full(), &policy.source_owner)
+                    {
+                        client =
+                            client.with_credentials(secrets, &policy.source_bucket, source.clone());
                     }
-                    None => Arc::new(table::auto_rag::NoopEmbedder),
+                    let inner: Arc<dyn ChunkEmbedder> = Arc::new(client);
+                    Arc::new(PolicyFencedEmbedder {
+                        inner,
+                        policy_gate: Arc::clone(&self.policy_gate),
+                        expected_epoch,
+                    })
                 }
-            };
+                None => Arc::new(table::auto_rag::NoopEmbedder),
+            }
+        };
         self.attach_target_to_worker(
             AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc),
         )
@@ -426,7 +438,11 @@ impl AutoRagRuntime {
         next.binding = Some(binding.clone());
         if let Some(prev) = &prev {
             next.created_at_ms = prev.created_at_ms;
-            next.preserve_secrets_from(prev);
+            if prev.source_owner != next.source_owner
+                || (prev.source_owner.is_some() && prev.source_bucket != next.source_bucket)
+            {
+                return Err(Error::Unauthorized);
+            }
         }
         if self
             .zero_egress_worker()
@@ -439,6 +455,7 @@ impl AutoRagRuntime {
         {
             return Err(Error::conflict("table belongs to a bucket auto-index"));
         }
+        self.check_binding(&next)?;
         next.validate()?;
         if let Some(dense) = &next.dense_embed {
             dense.validate()?;
@@ -477,6 +494,7 @@ impl AutoRagRuntime {
         let mut epoch_guard = self.policy_gate.write();
         self.require_migrated()?;
         let current = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
+        self.check_binding(&current)?;
         if let Some(binding) = expected {
             binding.check(&current)?;
         }

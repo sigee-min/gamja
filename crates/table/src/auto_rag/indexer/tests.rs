@@ -388,7 +388,7 @@ fn dense_reorder_reuses_the_queried_payload_allocations_across_batches() -> Resu
     policy.dense_embed = Some(EmbedEndpointConfig {
         endpoint_url: "https://embeddings.example.com/v1".into(),
         model: "fixture".into(),
-        api_key: None,
+        credentials: None,
         dimensions: DENSE_DIM,
         allow_local_loopback: false,
     });
@@ -1101,7 +1101,7 @@ fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
         dense_embed: dense_dim.map(|dimensions| EmbedEndpointConfig {
             endpoint_url: "https://embeddings.example.com/v1".into(),
             model: "fixture".into(),
-            api_key: None,
+            credentials: None,
             dimensions,
             allow_local_loopback: false,
         }),
@@ -1116,6 +1116,12 @@ fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
     use contracts::auto_rag::codec::{decode_chunk_index, encode_chunk_index};
 
     let mut policy = recovery_policy(Some(3))?;
+    policy.source_owner = Some(contracts::auto_rag::SourceOwner {
+        account_id: "team-a".into(),
+        dataset: 1,
+        revision: 1,
+        owner_generation: 2,
+    });
     let target = PartialAckTarget::new(&policy, None)?;
     let embedder = CountingDenseEmbedder::new(3);
     let indexer = AutoRagIndexer::new(&target, &embedder, FastCdcParams::default());
@@ -1125,8 +1131,10 @@ fn document_and_chunk_reuse_require_current_derivation() -> Result<()> {
     let mut record = decode_chunk_index(&encode_chunk_index(&first.record)?)?;
     assert!(record.committed);
 
-    policy.dense_embed.as_mut().unwrap().api_key =
-        Some(contracts::SecretString::new("rotated-key".to_owned()));
+    policy.dense_embed.as_mut().unwrap().credentials = Some(contracts::auto_rag::SecretRef {
+        role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+        secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:rotation".into(),
+    });
     let retry = indexer.index_object(IndexObjectRequest {
         prev_record: Some(&record),
         ..exact_chunk_request(&policy, &chunks)

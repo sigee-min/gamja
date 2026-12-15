@@ -256,7 +256,7 @@ export interface TableItemsResponse {
 export interface EmbedEndpointConfig {
   endpoint_url: string;
   model: string;
-  api_key?: string | null;
+  credentials?: { secret_arn: string; role_arn?: string } | null;
   dimensions: number;
   allow_local_loopback?: boolean;
 }

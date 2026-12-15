@@ -10,8 +10,67 @@ fn unexpected_reply(expected: &'static str) -> Error {
     Error::Corruption(format!("unexpected Auto-RAG RPC reply (expected {expected})").into())
 }
 
+fn console_create(
+    req: &contracts::auto_rag::CreateAutoRagPolicyReq,
+    url: &str,
+    session: &str,
+    csrf: &str,
+    post: impl FnOnce(
+        &str,
+        &str,
+        &[(&str, &str)],
+        &[u8],
+        std::time::Duration,
+    ) -> Result<crate::http_client::HttpResponse>,
+) -> Result<crate::http_client::HttpResponse> {
+    req.validate()?;
+    let origin = crate::http_client::origin_of(url)?;
+    if !origin.starts_with("https://") || session.is_empty() || csrf.is_empty() {
+        return Err(Error::Unauthorized);
+    }
+    let cookie = format!("{}={session}", contracts::headers::CONSOLE_SESSION_COOKIE);
+    post(
+        "POST",
+        &format!("{origin}/console/api/user/autorag/upsert"),
+        &[
+            ("Origin", &origin),
+            ("Cookie", &cookie),
+            ("X-CSRF-Token", csrf),
+            ("Content-Type", "application/json"),
+        ],
+        &serde_json::to_vec(req).map_err(Error::backend)?,
+        std::time::Duration::from_secs(15),
+    )
+}
+
 pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
+    if let RagAction::Create(req) = &cmd.action
+        && req
+            .dense_embed
+            .as_ref()
+            .is_some_and(|cfg| cfg.credentials.is_some())
+    {
+        use crate::output::{env_non_empty, print_json_bytes};
+        let required = |name: &str| {
+            env_non_empty(name)
+                .ok_or_else(|| Error::InvalidArgument(format!("missing {name}").into()))
+        };
+        let reply = console_create(
+            req,
+            &required("GAMJA_CONSOLE_URL")?,
+            &required("GAMJA_CONSOLE_SESSION")?,
+            &required("GAMJA_CONSOLE_CSRF")?,
+            crate::http_client::http_request,
+        )?;
+        return match reply.status {
+            200 => print_json_bytes(format, &reply.body, "invalid Auto-RAG response"),
+            401 | 403 => Err(Error::Unauthorized),
+            status => Err(Error::backend_message(format!(
+                "Console Auto-RAG returned HTTP {status}"
+            ))),
+        };
+    }
     let client = conn.connect_agent_pool()?.autorag_client()?;
     match cmd.action {
         RagAction::Create(req) => {
@@ -106,4 +165,42 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
             }
         }
     }
+}
+
+#[test]
+fn console_credential_write_uses_authenticated_https_and_exact_policy() -> Result<()> {
+    let req=serde_json::from_value(json!({"policy_id":"rag","source_bucket":"docs","target_table":"chunks","dense_embed":{
+        "endpoint_url":"https://example.com/embed","model":"embedding","dimensions":4,
+        "credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"}
+    }})).map_err(Error::backend)?;
+    assert!(
+        console_create(
+            &req,
+            "http://example.com",
+            "sid",
+            "csrf",
+            |_, _, _, _, _| unreachable!()
+        )
+        .is_err()
+    );
+    console_create(
+        &req,
+        "https://console.example.com",
+        "sid",
+        "csrf",
+        |method, url, headers, body, _| {
+            assert_eq!(method, "POST");
+            assert_eq!(
+                url,
+                "https://console.example.com/console/api/user/autorag/upsert"
+            );
+            assert!(headers.contains(&("Cookie", "gamja_session=sid")));
+            assert!(headers.contains(&("Origin", "https://console.example.com")));
+            assert!(headers.contains(&("X-CSRF-Token", "csrf")));
+            assert_eq!(body, serde_json::to_vec(&req).map_err(Error::backend)?);
+            Err(Error::Unauthorized)
+        },
+    )
+    .expect_err("a Console denial must propagate");
+    Ok(())
 }

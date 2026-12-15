@@ -4,7 +4,7 @@
 //! Forwards all Auto-RAG operations directly to `gamja-agent`'s live `AutoRagRuntime`
 //! over typed binary `:7000` `/v1/autorag/*` RPCs, or fails closed
 //! via [`UnavailableAutoRagBackend`] when no agent client is configured.
-//! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
+//! All read/status replies ALWAYS return `.masked()` policies to omit execution roles.
 
 use crate::shared::{controller_unavailable, now_ms};
 #[cfg(any(test, feature = "admin"))]
@@ -290,6 +290,28 @@ pub struct AutoRagCatalogService {
 }
 
 impl AutoRagCatalogService {
+    #[cfg(feature = "admin")]
+    pub(crate) fn preflight(&self) -> Result<Vec<contracts::auto_rag::rpc::RecoveryReview>> {
+        match self
+            .backend
+            .mutate("preflight", PolicyMutation::Preflight)?
+        {
+            AutoRagRpcResp::Preflight(reviews) => Ok(reviews),
+            _ => Err(unexpected_rpc_reply("Auto-RAG preflight")),
+        }
+    }
+    #[cfg(feature = "admin")]
+    pub(crate) fn rebind(&self, write: contracts::auto_rag::rpc::RecoveryWrite) -> Result<()> {
+        let id = write.review.record.policy_id.clone();
+        match self
+            .backend
+            .mutate(&id, PolicyMutation::Rebind(Box::new(write)))?
+        {
+            AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(unexpected_rpc_reply("Auto-RAG rebind")),
+        }
+    }
+
     pub fn new(client: Option<AutoRagClient>) -> Self {
         let backend: Arc<dyn AutoRagBackend> = match client {
             Some(c) => Arc::new(RpcAutoRagBackend::new(c)),
@@ -366,13 +388,36 @@ impl AutoRagCatalogService {
         }
     }
 
+    #[cfg(test)]
     pub fn upsert_policy(
         &self,
         req: &CreateAutoRagPolicyReq,
         principal: &str,
         expected: Option<PolicyBinding>,
     ) -> Result<AutoRagStatusReply> {
-        let policy = req.clone().into_policy(now_ms())?;
+        self.publish(req, principal, expected, None)
+    }
+
+    pub(crate) async fn authorized_upsert(
+        &self,
+        authority: &auth::Authority,
+        caller: &crate::shared::auth_gate::ConsoleHttpAuth,
+        req: &CreateAutoRagPolicyReq,
+        expected: Option<PolicyBinding>,
+    ) -> Result<AutoRagStatusReply> {
+        let source = crate::shared::auth_gate::authorize_embedding(authority, caller, req).await?;
+        self.publish(req, &caller.principal, expected, Some(source))
+    }
+
+    fn publish(
+        &self,
+        req: &CreateAutoRagPolicyReq,
+        principal: &str,
+        expected: Option<PolicyBinding>,
+        source: Option<contracts::auto_rag::SourceOwner>,
+    ) -> Result<AutoRagStatusReply> {
+        let mut policy = req.clone().into_policy(now_ms())?;
+        policy.source_owner = source;
         if expected.is_none() && self.backend.list_policies()?.len() >= MAX_AUTORAG_POLICIES {
             return Err(Error::ResourceExhausted(
                 "Auto-RAG policy catalog limit reached".into(),
@@ -521,7 +566,7 @@ mod tests {
     #[test]
     fn rpc_autorag_catalog_batches_statuses_and_propagates_a_late_error() -> Result<()> {
         let req: CreateAutoRagPolicyReq = serde_json::from_str(
-            r#"{"policy_id":"rag-0","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"sk-test-9988","dimensions":1536}}"#,
+            r#"{"policy_id":"rag-0","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#,
         )
         .unwrap();
         let template = req.into_policy(1)?;
@@ -559,9 +604,9 @@ mod tests {
                 .policy
                 .dense_embed
                 .as_ref()
-                .and_then(|embed| embed.api_key.as_ref())
-                .map(|key| key.expose_secret())
-                == Some("****9988")
+                .and_then(|embed| embed.credentials.as_ref())
+                .map(|r| r.role_arn.as_str())
+                == Some("")
         }));
         let batch_sizes = std::mem::take(&mut *fixture.batch_sizes.lock());
         assert_eq!(batch_sizes.iter().sum::<usize>(), MAX_AUTORAG_POLICIES);
@@ -598,7 +643,7 @@ mod tests {
         );
 
         let create_req: CreateAutoRagPolicyReq = serde_json::from_str(
-            r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"sk-secret-9988","dimensions":1536}}"#,
+            r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","credentials":{"secret_arn":"arn:gamja:secretsmanager:us-east-1:team-a:secret:embed","role_arn":"arn:gamja:iam::team-a:role/embed"},"dimensions":1536}}"#,
         )
         .unwrap();
 
@@ -609,9 +654,9 @@ mod tests {
                 .policy
                 .dense_embed
                 .as_ref()
-                .and_then(|d| d.api_key.as_ref())
-                .map(|k| k.expose_secret()),
-            Some("****9988")
+                .and_then(|d| d.credentials.as_ref())
+                .map(|r| r.role_arn.as_str()),
+            Some("")
         );
         let listed = svc.list_statuses(Some("bucket-a"), None)?;
         assert_eq!(listed.len(), 1);

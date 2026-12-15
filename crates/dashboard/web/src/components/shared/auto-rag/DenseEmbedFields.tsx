@@ -9,16 +9,12 @@ export interface DenseEmbedFieldsProps {
   form: AutoRagFormState;
   locale: Locale;
   onPatch: (patch: Partial<AutoRagFormState>) => void;
-  existingApiKeyMask?: string | null;
-  endpointChanged?: boolean;
 }
 
 export function DenseEmbedFields({
   form,
   locale,
   onPatch,
-  existingApiKeyMask,
-  endpointChanged = false,
 }: DenseEmbedFieldsProps) {
   return (
     <div className="space-y-3 rounded-lg border border-line bg-canvas p-3">
@@ -61,29 +57,26 @@ export function DenseEmbedFields({
           )}
         </FormField>
       </div>
-      <FormField label={t('autorag.embed_key', undefined, locale)} className="space-y-1">
+      <FormField label={t('autorag.secret_arn', undefined, locale)} className="space-y-1">
         {({ id }) => (
-          <>
-            <Input
-              id={id}
-              type="password"
-              value={form.embedKey}
-              onChange={(e) => onPatch({ embedKey: e.target.value })}
-              placeholder="sk-..."
-              autoComplete="off"
-              aria-describedby={existingApiKeyMask ? `${id}-hint` : undefined}
-              className="font-code text-xs"
-            />
-            {existingApiKeyMask && (
-              <p id={`${id}-hint`} className="text-xs text-muted">
-                {t(
-                  endpointChanged ? 'autorag.embed_key_cleared_on_url' : 'autorag.embed_key_keep',
-                  { mask: existingApiKeyMask },
-                  locale,
-                )}
-              </p>
-            )}
-          </>
+          <Input
+            id={id}
+            value={form.secretArn}
+            required={Boolean(form.roleArn.trim())}
+            onChange={(e) => onPatch({ secretArn: e.target.value })}
+            className="font-code text-xs"
+          />
+        )}
+      </FormField>
+      <FormField label={t('autorag.role_arn', undefined, locale)} className="space-y-1">
+        {({ id }) => (
+          <Input
+            id={id}
+            value={form.roleArn}
+            required={Boolean(form.secretArn.trim())}
+            onChange={(e) => onPatch({ roleArn: e.target.value })}
+            className="font-code text-xs"
+          />
         )}
       </FormField>
       <FormField

@@ -222,9 +222,11 @@ impl Container {
 
 #[cfg(feature = "table")]
 pub mod ownership {
+    mod record;
     use super::Container;
     use crate::table::{GetItemReq, GetItemResp, PlatformTableEnsurePort, TransactWriteAction};
     use model::Result;
+    pub use record::*;
     use std::sync::Arc;
 
     type OwnerRead = dyn Fn(&GetItemReq) -> Result<GetItemResp> + Send + Sync;
@@ -329,7 +331,7 @@ pub mod ownership {
             action: TransactWriteAction,
         ) -> Result<Self> {
             use crate::table::AttributeValue::{B, S};
-            let key = format!("{BUCKET_OWNER_S3_PREFIX}{bucket}");
+            let key = bucket_owner_s3_key(bucket);
             if let TransactWriteAction::Put {
                 item,
                 condition: Some(condition),

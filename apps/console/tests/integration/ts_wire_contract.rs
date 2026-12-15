@@ -13,7 +13,6 @@
 
 use bytes::Bytes;
 use contracts::{
-    SecretString,
     agent::{CapacityAnalysisDto, DeviceTelemetry, DiskGcStats, ElasticMemoryStats, NodeState},
     auto_rag::{
         AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, EmbedEndpointConfig,
@@ -544,6 +543,7 @@ fn sample_cluster_telemetry() -> Result<ClusterTelemetrySummary> {
 
 fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplayReply)> {
     let raw_policy = AutoRagPolicy {
+        source_owner: None,
         binding: None,
         policy_id: "kb-docs-sync".to_owned(),
         source_bucket: "knowledge-base".to_owned(),
@@ -557,7 +557,10 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
         dense_embed: Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.internal.example/v1/embeddings".to_owned(),
             model: "text-embedding-3-small".to_owned(),
-            api_key: Some(SecretString::new("sk-live-secret-token-9999".to_owned())),
+            credentials: Some(contracts::auto_rag::SecretRef {
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+            }),
             dimensions: 1536,
             allow_local_loopback: false,
         }),

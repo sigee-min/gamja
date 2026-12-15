@@ -1410,8 +1410,50 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         uid: None,
         gid: None,
         mode: None,
-        creation_token: None,
+        creation_token: Some(contracts::containers::bucket_creation_token(
+            "docs-kb", 7, 1,
+        )),
     })?;
+    {
+        let c = &bucket;
+        use contracts::{
+            containers::ownership::{BucketOwnerRecord, BucketOwnerState, bucket_owner_s3_key},
+            table::{
+                AttributeValue, PutItemReq, ReturnValues, TableId, TablePort,
+                platform_specs::auth_resource_policies_spec,
+            },
+        };
+        let table_id = TableId(882);
+        let runtime = table_router.engine_for_table(table_id)?;
+        runtime.create_table(&auth_resource_policies_spec().to_table_schema(table_id, 1)?)?;
+        let owner = BucketOwnerRecord {
+            bucket: c.name.clone(),
+            owner_namespace: "team-a".into(),
+            bucket_id: Some(c.bucket_instance_id()),
+            generation: 7,
+            creation_token: c.creation_token.clone(),
+            state: BucketOwnerState::Active,
+            publication: None,
+            attempt_id: None,
+            lease_expires_at_ms: None,
+            created_at: 1,
+        };
+        runtime.put_item(&PutItemReq {
+            table_id,
+            item: [
+                ("pk".into(), AttributeValue::S("other".into())),
+                ("sk".into(), AttributeValue::S(bucket_owner_s3_key(&c.name))),
+                (
+                    "val".into(),
+                    AttributeValue::B(serde_json::to_vec(&owner).unwrap()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+    }
     let ds = DatasetId(bucket.dataset);
 
     let p0: CreateAutoRagPolicyReq = serde_json::from_str(

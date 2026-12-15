@@ -158,6 +158,11 @@ pub(super) const ADMIN_ROUTES: &[RouteRule] = &[
     ),
     get("/console/api/admin/autorag", "storage:AutoRagList"),
     post("/console/api/admin/autorag", "storage:AutoRagManage"),
+    post(
+        "/console/api/admin/autorag/preflight",
+        "storage:AutoRagManage",
+    ),
+    post("/console/api/admin/autorag/rebind", "storage:AutoRagManage"),
     post("/console/api/admin/autorag/create", "storage:AutoRagManage"),
     post("/console/api/admin/autorag/upsert", "storage:AutoRagManage"),
     get("/console/api/admin/autorag/dlq", "storage:AutoRagList"),

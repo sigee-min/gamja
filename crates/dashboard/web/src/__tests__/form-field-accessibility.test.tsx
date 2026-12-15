@@ -275,15 +275,16 @@ describe('FormField accessibility', () => {
     await expectNativeField(user, dialog, 'Overlap Tokens', 'spinbutton');
     const enabled = expectLabelledControl(dialog, 'switch', 'Enabled');
     expect(enabled).toBeChecked();
-    expect(
-      dialog.queryByRole('textbox', { name: 'Embedding Endpoint URL' }),
-    ).not.toBeInTheDocument();
+    const denseFields = ['Embedding Endpoint URL', 'Embedding Model', 'Secret ARN', 'Execution role ARN'];
+    for (const name of denseFields) {
+      expect(dialog.queryByRole('textbox', { name })).not.toBeInTheDocument();
+    }
 
     await selectOption(user, dialog, 'Indexing Mode', 'Hybrid (BM25 + Vector)');
-    await expectNativeField(user, dialog, 'Embedding Endpoint URL');
-    await expectNativeField(user, dialog, 'Embedding Model');
+    for (const name of denseFields) {
+      await expectNativeField(user, dialog, name);
+    }
     await expectNativeField(user, dialog, 'Dimensions', 'spinbutton');
-    await expectNativeField(user, dialog, 'API Key (optional)', 'password');
     expectLabelledControl(dialog, 'switch', 'Allow local loopback');
   });
 

@@ -164,7 +164,7 @@ impl Catalog {
     }
 }
 
-fn owner_source(tables: &Arc<MicroStoreTableRouter>) -> OwnerSource {
+pub(crate) fn owner_source(tables: &Arc<MicroStoreTableRouter>) -> OwnerSource {
     let router = tables.clone();
     OwnerSource {
         schema: Arc::new(ExistingPolicyTables(tables.clone())),

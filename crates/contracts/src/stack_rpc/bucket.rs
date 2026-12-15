@@ -4,7 +4,7 @@ use super::mutation::EpochGuards;
 use crate::{
     containers::{
         Container,
-        ownership::{BUCKET_OWNER_S3_PREFIX, PolicyClose, PolicyPlan, revision_condition},
+        ownership::{PolicyClose, PolicyPlan, bucket_owner_s3_key, revision_condition},
     },
     table::{
         AttributeValue::{B, N, S},
@@ -212,7 +212,7 @@ impl Projection {
         {
             return Err(Error::Unauthorized);
         }
-        let owner_key = format!("{BUCKET_OWNER_S3_PREFIX}{name}");
+        let owner_key = bucket_owner_s3_key(name);
         let owner = |r: &Record| r.action(table, "other", &owner_key, &owner_key, None);
         let (next, index) = guards.resource_advance()?;
         let policy = |r: &Record| {

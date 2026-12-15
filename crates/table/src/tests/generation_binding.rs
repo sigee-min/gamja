@@ -187,6 +187,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
 
     let policy_id = "bucket.docs".to_owned();
     let policy0 = AutoRagPolicy {
+        source_owner: None,
         binding: None,
         policy_id: policy_id.clone(),
         source_bucket: "docs".into(),
@@ -203,7 +204,7 @@ fn generation_manifest_keys_and_zero_residual_cleanup() -> Result<()> {
         dense_embed: Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.example/v1".into(),
             model: "m-4".into(),
-            api_key: None,
+            credentials: None,
             dimensions: 4,
             allow_local_loopback: false,
         }),

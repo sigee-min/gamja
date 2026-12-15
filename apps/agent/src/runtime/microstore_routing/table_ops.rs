@@ -258,9 +258,13 @@ impl MicroStoreTableRouter {
     }
 
     /// Attach `catalog` + sharded `user_objects` to every current and future shard `TableRuntime`.
-    pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
+    pub fn attach_auto_rag_objects(
+        self: &Arc<Self>,
+        catalog: Arc<Catalog>,
+        objects: Arc<dyn ObjectService>,
+    ) {
         let reader: Arc<dyn crate::table_runtime::AutoRagObjectReader> =
-            Arc::new(CatalogAutoRagObjectReader::new(catalog, objects));
+            Arc::new(CatalogAutoRagObjectReader::new(catalog, objects).with_tables(self));
         self.auto_rag_reader.store(Some(Arc::new(reader.clone())));
         let engines: Vec<Arc<TableRuntime>> = self.engines.lock().values().cloned().collect();
         for rt in engines {
@@ -269,10 +273,35 @@ impl MicroStoreTableRouter {
     }
 
     /// Attach the Tokio runtime handle to every current and future shard `TableRuntime`.
-    pub fn attach_auto_rag_runtime(&self, handle: tokio::runtime::Handle) {
+    pub fn attach_auto_rag_runtime(
+        self: &Arc<Self>,
+        handle: tokio::runtime::Handle,
+        vault: Option<gateway_kit::http::IdVaultStsClient>,
+    ) {
+        let weak = Arc::downgrade(self);
+        self.secrets.store(vault.map(|client| {
+            Arc::new(crate::table_runtime::EmbeddingSecrets::new(
+                client,
+                handle.clone(),
+                move |bucket, source| {
+                    let router = weak.upgrade().ok_or(Error::Unauthorized)?;
+                    let reader = router
+                        .auto_rag_reader
+                        .load_full()
+                        .ok_or(Error::Unauthorized)?;
+                    let (account, instance) =
+                        reader.verified_owner(bucket)?.ok_or(Error::Unauthorized)?;
+                    if contracts::auto_rag::SourceOwner::verified(account, instance)? != *source {
+                        return Err(Error::Unauthorized);
+                    }
+                    Ok(())
+                },
+            ))
+        }));
         self.auto_rag_tokio.store(Some(Arc::new(handle.clone())));
         let engines: Vec<Arc<TableRuntime>> = self.engines.lock().values().cloned().collect();
         for rt in engines {
+            rt.auto_rag().secrets.store(self.secrets.load_full());
             rt.attach_auto_rag_runtime(handle.clone());
         }
     }
@@ -286,6 +315,7 @@ impl MicroStoreTableRouter {
     pub fn shutdown(&self) {
         self.auto_rag_reader.store(None);
         self.auto_rag_tokio.store(None);
+        self.secrets.store(None);
         self.auto_rag_wake.wake();
         let engines: Vec<Arc<TableRuntime>> =
             self.engines.lock().drain().map(|(_, rt)| rt).collect();

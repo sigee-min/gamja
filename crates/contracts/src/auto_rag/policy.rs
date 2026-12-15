@@ -7,7 +7,7 @@ use super::{
     MAX_AUTO_RAG_OBJECT_BYTES, MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
 };
 use crate::{
-    secret::{SecretString, mask_secret},
+    authz::{canonical_role_key, normalize_account_to_namespace, parse_arn},
     serde_defaults::default_true,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
@@ -81,25 +81,58 @@ pub fn default_bucket_auto_index_table(bucket: &str) -> Result<String> {
     Ok(name)
 }
 
-/// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
+/// References are the only accepted credential input. Status projections omit the role.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecretRef {
+    pub secret_arn: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub role_arn: String,
+}
+
+impl SecretRef {
+    pub fn namespace(&self) -> Result<String> {
+        let (namespace, name) = canonical_role_key(&self.role_arn)?;
+        let secret = parse_arn(&self.secret_arn)?;
+        if name.is_empty()
+            || secret.service != "secretsmanager"
+            || secret.namespace != namespace
+            || !secret
+                .resource
+                .strip_prefix("secret:")
+                .is_some_and(|v| !v.is_empty())
+            || [&self.secret_arn, &self.role_arn]
+                .iter()
+                .any(|v| v.len() > MAX_OBJECT_KEY_BYTES || v.contains(['*', '?']))
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(namespace)
+    }
+
+    pub fn verify_owner(&self, account_id: &str) -> Result<()> {
+        if self.namespace()? != normalize_account_to_namespace(account_id) {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+}
+
+/// Optional external HTTP embedding service configuration with SSRF validation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbedEndpointConfig {
     pub endpoint_url: String,
     pub model: String,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "crate::secret::serialize_option_exposed"
-    )]
-    pub api_key: Option<SecretString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credentials: Option<SecretRef>,
     pub dimensions: usize,
     #[serde(default)]
     pub allow_local_loopback: bool,
 }
 
 impl EmbedEndpointConfig {
-    /// Validate endpoint URL (SSRF), model name, vector dimensionality, and optional API key.
+    /// Validate endpoint URL (SSRF), model name, vector dimensionality, and optional credential reference.
     pub fn validate(&self) -> Result<()> {
         validate_embed_url(&self.endpoint_url, self.allow_local_loopback)?;
         non_empty_text(&self.model, 256, "invalid embed model name")?;
@@ -108,42 +141,18 @@ impl EmbedEndpointConfig {
                 "embed dimensions must be within 1..=16384".into(),
             ));
         }
-        if let Some(key) = &self.api_key {
-            non_empty_text(
-                key.expose_secret(),
-                MAX_OBJECT_KEY_BYTES,
-                "embed api_key must be 1..=4096 non-control bytes",
-            )?;
+        if let Some(reference) = &self.credentials {
+            reference.namespace()?;
         }
         Ok(())
     }
 
-    /// Return a copy suitable for status/UI responses with `api_key` masked.
     pub fn masked(&self) -> Self {
-        Self {
-            endpoint_url: self.endpoint_url.clone(),
-            model: self.model.clone(),
-            api_key: self
-                .api_key
-                .as_ref()
-                .map(|k| SecretString::new(mask_secret(k.expose_secret()))),
-            dimensions: self.dimensions,
-            allow_local_loopback: self.allow_local_loopback,
+        let mut visible = self.clone();
+        if let Some(reference) = &mut visible.credentials {
+            reference.role_arn.clear();
         }
-    }
-
-    /// Preserve `prev.api_key` when updating the same endpoint and the incoming request
-    /// either omits `api_key` or echoes the previously masked placeholder.
-    pub fn preserve_secret_from(&mut self, prev: &Self) {
-        if self.endpoint_url != prev.endpoint_url {
-            return;
-        }
-        let masked_prev = prev.masked().api_key;
-        let keep_secret =
-            self.api_key.is_none() || (self.api_key.is_some() && self.api_key == masked_prev);
-        if keep_secret {
-            self.api_key = prev.api_key.clone();
-        }
+        visible
     }
 }
 
@@ -191,10 +200,41 @@ impl DerivationFingerprint {
     }
 }
 
+/// Captured from the active catalog and ownership record together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceOwner {
+    pub account_id: String,
+    pub dataset: u64,
+    pub revision: u64,
+    pub owner_generation: u64,
+}
+
+impl SourceOwner {
+    pub fn verified(
+        account_id: String,
+        instance: crate::containers::BucketInstance,
+    ) -> Result<Self> {
+        crate::authz::validate_namespace(&account_id)?;
+        if instance.owner_generation == 0 {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Self {
+            account_id,
+            dataset: instance.dataset.0,
+            revision: instance.revision,
+            owner_generation: instance.owner_generation,
+        })
+    }
+}
+
 /// Bucket-to-Table Storage-Native Auto-RAG indexing policy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AutoRagPolicy {
+    /// Absent on drafts and unbound historical records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_owner: Option<SourceOwner>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding: Option<super::PolicyBinding>,
     pub policy_id: String,
@@ -224,6 +264,21 @@ pub struct AutoRagPolicy {
 }
 
 impl AutoRagPolicy {
+    pub fn credentials(&self) -> Option<&SecretRef> {
+        self.dense_embed.as_ref()?.credentials.as_ref()
+    }
+
+    pub fn check_source(&self, verified: &SourceOwner) -> Result<()> {
+        if self.source_owner.as_ref() != Some(verified) || verified.owner_generation == 0 {
+            return Err(Error::Unauthorized);
+        }
+        crate::authz::validate_namespace(&verified.account_id)?;
+        if let Some(reference) = self.credentials() {
+            reference.verify_owner(&verified.account_id)?;
+        }
+        Ok(())
+    }
+
     /// Validate policy bounds, target identifiers, chunk overlap, and embedder SSRF safety.
     pub fn validate(&self) -> Result<()> {
         validate_policy_id(&self.policy_id)?;
@@ -299,15 +354,6 @@ impl AutoRagPolicy {
             non_empty_text(sfx, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG include_suffix")?;
         }
         Ok(())
-    }
-
-    /// Preserve `prev`'s embedded API secret when updating the same endpoint without a new secret.
-    pub fn preserve_secrets_from(&mut self, prev: &Self) {
-        if let (Some(next_dense), Some(prev_dense)) =
-            (self.dense_embed.as_mut(), prev.dense_embed.as_ref())
-        {
-            next_dense.preserve_secret_from(prev_dense);
-        }
     }
 
     /// Return the configured sparse index name or [`DEFAULT_SPARSE_IDX`].
@@ -388,7 +434,7 @@ impl AutoRagPolicy {
         true
     }
 
-    /// Return a copy with any dense embedding `api_key` masked for UI/API responses.
+    /// Return a copy with the execution role omitted for UI/API responses.
     pub fn masked(&self) -> Self {
         let mut copy = self.clone();
         copy.dense_embed = self.dense_embed.as_ref().map(EmbedEndpointConfig::masked);
@@ -440,6 +486,7 @@ impl CreateAutoRagPolicyReq {
             self.vector_index_name
         };
         let policy = AutoRagPolicy {
+            source_owner: None,
             binding: None,
             policy_id: self.policy_id,
             source_bucket: self.source_bucket,

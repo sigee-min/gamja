@@ -425,7 +425,7 @@ impl AdminRouterState {
                 &path,
                 query.as_deref().unwrap_or(""),
                 &body_bytes,
-                &session.principal,
+                &session,
             )
             .await?
         } else if path == "/console/api/admin/platform-tables"

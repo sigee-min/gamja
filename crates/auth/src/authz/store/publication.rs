@@ -9,10 +9,10 @@ use crate::{
     cas::{CasStep, DEFAULT_CAS_RETRIES, cas_mutate},
     table_store::AuthRecordMutation,
 };
+use contracts::containers::ownership::{Barrier, Holder};
 use contracts::{containers::BucketInstance, s3_events::S3EventOwner};
 use model::{Error, Result};
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -33,33 +33,16 @@ fn nonce() -> Result<Id> {
 
 pub(super) use contracts::containers::ownership::publication_pending as pending;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct Holder {
-    session: Id,
-    admission: Id,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Barrier {
-    // Prevent preimage reuse after publication or a voluntary holder release.
-    incarnation: Id,
-    // Zero denotes an outgoing absence. Only the policy row assigns revisions.
-    closing: Option<u64>,
-    holders: BTreeSet<Holder>,
-}
-
-impl Barrier {
-    fn open() -> Result<Self> {
-        Ok(Self {
-            incarnation: nonce()?,
-            closing: None,
-            holders: BTreeSet::new(),
-        })
-    }
+fn open_barrier() -> Result<Barrier> {
+    Ok(Barrier {
+        incarnation: nonce()?,
+        closing: None,
+        holders: BTreeSet::new(),
+    })
 }
 
 pub(crate) struct Grant {
+    admission: Id,
     holder: Holder,
     instance: BucketInstance,
     revision: u64,
@@ -67,7 +50,7 @@ pub(crate) struct Grant {
 
 impl Grant {
     pub(crate) fn identity(&self) -> (Id, u64) {
-        (self.holder.admission, self.revision)
+        (self.admission, self.revision)
     }
 }
 
@@ -171,10 +154,8 @@ impl AuthzStore {
             }
             slot.used = true;
         }
-        let holder = Holder {
-            session: self.publication.session,
-            admission: nonce()?,
-        };
+        let admission = nonce()?;
+        let holder = Holder::new(self.publication.session, admission);
         let registered = cas_mutate(
             &self.resources,
             DEFAULT_CAS_RETRIES,
@@ -190,13 +171,13 @@ impl AuthzStore {
                     return Ok(CasStep::Done(false));
                 }
                 if owner.publication.is_none() {
-                    owner.publication = Some(Barrier::open()?);
+                    owner.publication = Some(open_barrier()?);
                 }
                 let barrier = owner.publication.as_mut().ok_or_else(pending)?;
                 if barrier.closing.is_some() {
                     return Err(pending());
                 }
-                if barrier.holders.iter().any(|h| h.session == holder.session) {
+                if barrier.holders.iter().any(|h| h.same_session(holder)) {
                     return Err(pending());
                 }
                 if barrier.holders.len() >= MAX_HOLDERS {
@@ -216,6 +197,7 @@ impl AuthzStore {
         }
         let initial = self.publication_snapshot(bucket, Some(instance))?;
         let grant = Arc::new(Grant {
+            admission,
             holder,
             instance,
             revision: initial.0.as_ref().map_or(0, |row| row.revision),
@@ -283,7 +265,7 @@ impl AuthzStore {
                 ));
             }
         }
-        owner.publication = Some(Barrier::open()?);
+        owner.publication = Some(open_barrier()?);
         Ok(std::ops::ControlFlow::Continue(owner))
     }
 

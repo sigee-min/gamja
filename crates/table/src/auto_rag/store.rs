@@ -373,7 +373,7 @@ pub(super) fn scan_visible<T>(
     Ok(out)
 }
 
-fn staged(snap: &Snapshot, id: &str) -> Result<bool> {
+pub(super) fn staged(snap: &Snapshot, id: &str) -> Result<bool> {
     Ok(contracts::auto_rag::is_bucket_auto_index_policy_id(id)
         && snap
             .get_with(&super::publication::stage_key(id), |_| Ok(()))?
@@ -593,6 +593,112 @@ mod tests {
         }
         .into_policy(1)?;
         worker.upsert_policy(&policy)
+    }
+
+    #[test]
+    fn credential_preflight_preserves_legacy_bytes_until_exact_replacement() -> Result<()> {
+        use contracts::auto_rag::{
+            EmbedEndpointConfig, PolicyBinding, PolicyOwner, SecretRef, SourceOwner,
+            codec::AUTO_RAG_POLICY_MAGIC,
+        };
+        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+        for version in 1..=3u16 {
+            let (_dir, store, _, engine) = fixture("credential-preflight.img")?;
+            let worker = AutoRagWorker::zero_egress(engine.clone());
+            install_dlq_policy(&worker)?;
+            let mut policy = worker.get_policy("policy")?.unwrap();
+            policy.dense_embed = Some(EmbedEndpointConfig {
+                endpoint_url: "https://example.com/embed".into(),
+                model: "model-name".into(),
+                dimensions: 4,
+                allow_local_loopback: false,
+                credentials: None,
+            });
+            let binding = PolicyBinding::new(PolicyOwner::User("operator".into()))?;
+            if version == 3 {
+                policy.binding = Some(binding.clone());
+            }
+            let clean = encode_policy_inline(&policy)?;
+            let mut body = verify_blake3_frame(&clean, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
+            if version == 1 {
+                body.truncate(body.len() - 9);
+                body[..2].copy_from_slice(&version.to_be_bytes());
+            }
+            let offset = body.windows(10).position(|v| v == b"model-name").unwrap() + 10;
+            body.splice(offset..=offset, [1, 0, 1, b'a']);
+            let key = policy_key("policy");
+            let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
+            engine.commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, raw.clone()))?;
+            let (record, stale, _) = worker.credential_preflight()?.pop().unwrap();
+            for _ in 0..2 {
+                assert_eq!(worker.credential_preflight()?.len(), 1);
+                assert!(worker.get_policy("policy").is_err());
+                assert!(worker.subscribed_policies()?.is_empty());
+                assert!(worker.list_policies().is_err());
+                assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], raw);
+            }
+            drop(worker);
+            drop(engine);
+            let (_slab, engine) = open_engine(&store)?;
+            let worker = AutoRagWorker::zero_egress(engine.clone());
+            assert_eq!(worker.credential_preflight()?.len(), 1);
+            assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], raw);
+            body[offset + 3] = b'b';
+            let changed = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
+            engine.commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, changed.clone()))?;
+            let reference = SecretRef {
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+            };
+            let source = SourceOwner {
+                account_id: "team-a".into(),
+                dataset: 3,
+                revision: 1,
+                owner_generation: 7,
+            };
+            let next = if version == 3 {
+                binding.next_revision()?
+            } else {
+                PolicyBinding::new(PolicyOwner::Staged("operator".into()))?
+            };
+            use contracts::auto_rag::rpc::{RecoveryReview, RecoveryWrite};
+            let review = RecoveryReview {
+                record,
+                ticket: contracts::Ulid::try_new().map_err(Error::backend)?,
+            };
+            let replace = |digest, owner| {
+                let write = RecoveryWrite {
+                    review: review.clone(),
+                    source: owner,
+                    credentials: Some(reference.clone()),
+                    binding: Some(next.clone()),
+                    target_table: "new_embedding".into(),
+                };
+                let plan = worker.plan_rebind("policy", digest, &write)?;
+                worker.commit_rebind(digest, &plan, None, None)
+            };
+            assert!(replace(stale, source.clone()).is_err());
+            let fresh = worker.credential_preflight()?.pop().unwrap().1;
+            assert!(
+                replace(
+                    fresh,
+                    SourceOwner {
+                        account_id: "team-b".into(),
+                        ..source.clone()
+                    }
+                )
+                .is_err()
+            );
+            assert_eq!(&store.snapshot()?.get(&key)?.unwrap()[..], changed);
+            replace(fresh, source.clone())?;
+            assert!(worker.credential_preflight()?.is_empty());
+            assert!(replace(fresh, source).is_err());
+            assert_eq!(
+                worker.get_policy("policy")?.unwrap().credentials(),
+                Some(&reference)
+            );
+        }
+        Ok(())
     }
 
     #[test]

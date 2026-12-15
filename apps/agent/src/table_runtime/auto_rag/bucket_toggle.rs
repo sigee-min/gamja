@@ -61,6 +61,9 @@ impl AutoRagRuntime {
         use contracts::stack_rpc::mutation::Action;
         let id = bucket_auto_index_policy_id(&c.name)?;
         let observed = self.get_policy(&id)?;
+        if let Some(old) = &observed {
+            self.check_binding(old)?;
+        }
         match (&c.action, &observed) {
             (Action::Create, None) => {}
             (Action::Update(_) | Action::Delete(_), Some(old)) => {
@@ -83,7 +86,7 @@ impl AutoRagRuntime {
             .or_else(|| request.and_then(|r| r.target_table.clone()))
             .unwrap_or(default_bucket_auto_index_table(&c.name)?);
         self.check_unshared_bucket_table(&id, &target)?;
-        let next = request
+        let mut next = request
             .map(|req| {
                 if req.target_table.as_ref().is_some_and(|n| n != &target) {
                     return Err(Error::FeatureNotActive);
@@ -93,16 +96,22 @@ impl AutoRagRuntime {
                     &target,
                     req,
                     observed.as_ref(),
+                    observed.as_ref(),
                     &self.bucket_providers,
                     now_ms(),
                 )
             })
             .transpose()?;
-        // Never carry an inline credential into a publication descriptor.
+        if let Some(policy) = &mut next
+            && self.zero_egress_worker().has_source()
+        {
+            policy.source_owner = Some(self.live_owner(&c.name)?);
+        }
+        // Credential-bearing changes require the Console authorization path.
         if observed
             .iter()
             .chain(next.iter())
-            .any(|p| p.dense_embed.as_ref().is_some_and(|e| e.api_key.is_some()))
+            .any(|p| p.credentials().is_some())
         {
             return Err(Error::FeatureNotActive);
         }
@@ -145,6 +154,9 @@ impl AutoRagRuntime {
             let mut epoch_guard = self.policy_gate.write();
             let worker = self.zero_egress_worker();
             let observed = worker.get_policy(&policy_id)?;
+            if let Some(prev) = &observed {
+                self.check_binding(prev)?;
+            }
             let mut existing_policy = observed.as_ref();
             if let Some(prev) = existing_policy
                 && prev.source_bucket != req.bucket
@@ -234,14 +246,18 @@ impl AutoRagRuntime {
             {
                 return Err(auto_index_legacy_table_not_owned(&target_table));
             }
-            let next_policy = build_toggle_policy(
+            let mut next_policy = build_toggle_policy(
                 &policy_id,
                 &target_table,
                 req,
                 existing_policy,
+                observed.as_ref(),
                 &self.bucket_providers,
                 now,
             )?;
+            if worker.has_source() {
+                next_policy.source_owner = Some(self.live_owner(&req.bucket)?);
+            }
             let new_fp = next_policy.provider_fingerprint();
             if let Some(job) = &existing_job
                 && !job.owned
@@ -369,6 +385,7 @@ impl AutoRagRuntime {
                         job
                     }
                 };
+                self.check_binding(&next_policy)?;
                 worker.put_bucket_policy_and_job(&next_policy, &job, observed.as_ref())?;
                 *epoch_guard = epoch_guard.saturating_add(1);
                 self.policy_epoch.store(*epoch_guard, Ordering::Release);
@@ -396,6 +413,9 @@ impl AutoRagRuntime {
         let toggle_policy = all_policies
             .into_iter()
             .find(|p| p.policy_id == policy_id && p.source_bucket == bucket);
+        if let Some(policy) = &toggle_policy {
+            self.check_binding(policy)?;
+        }
         let job = worker.get_bucket_job(bucket)?;
 
         let Some(policy) = toggle_policy else {
@@ -528,6 +548,9 @@ impl AutoRagRuntime {
                 "policy '{}' belongs to bucket '{}', not '{}'",
                 policy_id, prev.source_bucket, bucket
             )));
+        }
+        if let Some(policy) = &existing {
+            self.check_binding(policy)?;
         }
         let mut job = worker.get_bucket_job(bucket)?;
         let creation = worker.get_bucket_creation_intent(bucket)?;

@@ -59,7 +59,7 @@ fn mk_pol(
     ov: usize,
     dense: Option<EmbedEndpointConfig>,
 ) -> AutoRagPolicy {
-    CreateAutoRagPolicyReq {
+    let mut policy = CreateAutoRagPolicyReq {
         policy_id: id.into(),
         source_bucket: bkt.into(),
         prefix_filter: pfx.into(),
@@ -74,7 +74,14 @@ fn mk_pol(
         enabled: true,
     }
     .into_policy(1_700_000_000_000)
-    .unwrap()
+    .unwrap();
+    policy.source_owner = Some(contracts::auto_rag::SourceOwner {
+        account_id: "team-a".into(),
+        dataset: 1,
+        revision: 1,
+        owner_generation: 2,
+    });
+    policy
 }
 
 fn s3_ev(id: &str, kind: &str, ts: u64, bkt: &str, key: &str, etag: Option<&str>) -> CloudEvent {
@@ -267,7 +274,10 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
         Some(EmbedEndpointConfig {
             endpoint_url: "http://127.0.0.1:11434/api/embeddings".into(),
             model: "nomic".into(),
-            api_key: Some("secret-token-9999".into()),
+            credentials: Some(contracts::auto_rag::SecretRef {
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-main".into(),
+            }),
             dimensions: 4,
             allow_local_loopback: true,
         }),
@@ -329,13 +339,9 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
     let delta = emb.2.load(Ordering::Relaxed) - init;
     assert!(v2[0].succeeded && delta > 0 && delta < init && v2[0].skipped_unchanged_chunks > 0);
     let st = worker.status("hybrid-diff")?;
-    assert_eq!(
-        st.policy.dense_embed.as_ref().and_then(|d| d
-            .api_key
-            .as_ref()
-            .map(contracts::SecretString::expose_secret)),
-        Some("****9999")
-    );
+    let visible = st.policy.credentials().unwrap();
+    assert!(visible.role_arn.is_empty());
+    assert!(visible.secret_arn.ends_with(":embed-main"));
 
     // 3. Zero-egress BM25 put, Korean/English search, and atomic delete.
     let bpol = mk_pol("bm25-pol", "kb", "docs/", "rag_bm25_tbl", 64, 12, None);
@@ -407,7 +413,10 @@ fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
         Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.example.com/v1/embeddings".into(),
             model: "bge-m3".into(),
-            api_key: Some("sk-dlq".into()),
+            credentials: Some(contracts::auto_rag::SecretRef {
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-dlq".into(),
+            }),
             dimensions: 4,
             allow_local_loopback: false,
         }),
@@ -563,7 +572,10 @@ fn auto_rag_worker_mutations_commit_via_wal_zero_cow_gen_bump_and_recover() -> R
         Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.example.com/v1/embeddings".into(),
             model: "bge-m3".into(),
-            api_key: Some("sk-wal".into()),
+            credentials: Some(contracts::auto_rag::SecretRef {
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-wal".into(),
+            }),
             dimensions: 4,
             allow_local_loopback: false,
         }),
@@ -741,7 +753,10 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
         Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.example.com/v1/embeddings".into(),
             model: "bge-m3".into(),
-            api_key: Some("sk-bridge".into()),
+            credentials: Some(contracts::auto_rag::SecretRef {
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:sk-bridge".into(),
+            }),
             dimensions: 4,
             allow_local_loopback: false,
         }),
@@ -899,7 +914,7 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
         Some(EmbedEndpointConfig {
             endpoint_url: "http://127.0.0.1:18081/v1/embeddings".into(),
             model: "model-a".into(),
-            api_key: None,
+            credentials: None,
             dimensions: 4,
             allow_local_loopback: true,
         }),
@@ -914,7 +929,7 @@ fn process_event_for_policy_scopes_strictly_to_target_policy() -> Result<()> {
         Some(EmbedEndpointConfig {
             endpoint_url: "http://127.0.0.1:18082/v1/embeddings".into(),
             model: "model-b".into(),
-            api_key: None,
+            credentials: None,
             dimensions: 3,
             allow_local_loopback: true,
         }),
@@ -1020,7 +1035,7 @@ fn ordinary_conflict_error_still_records_dlq_and_retry_count() -> Result<()> {
         Some(EmbedEndpointConfig {
             endpoint_url: "http://127.0.0.1:18089/v1/embeddings".into(),
             model: "model-conflict".into(),
-            api_key: None,
+            credentials: None,
             dimensions: 4,
             allow_local_loopback: true,
         }),
@@ -1118,7 +1133,7 @@ fn auto_rag_dlq_failure_reopen_and_successful_replay_indexes_vectors_and_rejects
         Some(EmbedEndpointConfig {
             endpoint_url: "https://embed.example.com/v1/embeddings".into(),
             model: "bge-m3".into(),
-            api_key: None,
+            credentials: None,
             dimensions: 4,
             allow_local_loopback: false,
         }),

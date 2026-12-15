@@ -466,6 +466,39 @@ components:
         rbac_scope:
           type: object
           additionalProperties: true
+    AutoRagRecoveryReview:
+      type: object
+      additionalProperties: false
+      required: [ticket, record]
+      properties:
+        ticket:
+          type: string
+          description: Opaque review ticket bound to the original policy record.
+        record:
+          type: object
+          required: [policy_id, source_bucket, target_table, prefix_filter, binding, reason]
+          properties:
+            policy_id: {type: string}
+            source_bucket: {type: string}
+            target_table: {type: string}
+            prefix_filter: {type: string}
+            reason: {enum: [CredentialMigrationRequired, SourceBindingRequired]}
+            binding:
+              type: [object, 'null']
+              required: [owner, incarnation, revision]
+              properties:
+                owner:
+                  oneOf:
+                    - enum: [Operator]
+                    - type: object
+                      minProperties: 1
+                      maxProperties: 1
+                      additionalProperties: false
+                      properties:
+                        User: {type: string}
+                        Staged: {type: string}
+                incarnation: {type: string}
+                revision: {type: integer, minimum: 1}
     AutoRagUpsertReq:
       type: object
       required: [policy_id, bucket, target_table]
@@ -2093,6 +2126,65 @@ paths:
       responses:
         '200':
           description: Saved Auto-RAG policy
+  /console/api/admin/autorag/preflight:
+    post:
+      tags: [Admin Data Management]
+      summary: List Auto-RAG policies requiring operator intervention
+      description: Requires storage:AutoRagManage. The body is ignored. An empty JSON object is accepted. Cookie sessions require a matching Origin and CSRF token.
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+        - BearerSts: []
+      responses:
+        '200':
+          description: Review tickets and policy metadata without credentials
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AutoRagRecoveryReview'
+  /console/api/admin/autorag/rebind:
+    post:
+      tags: [Admin Data Management]
+      summary: Replace a reviewed Auto-RAG policy against its original revision
+      description: Requires storage:AutoRagManage, policy and resource access, and iam:PassRole for a supplied role. Cookie sessions require a matching Origin and CSRF token.
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+        - BearerSts: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [review, target_table]
+              properties:
+                review:
+                  $ref: '#/components/schemas/AutoRagRecoveryReview'
+                target_table:
+                  type: string
+                  description: Fresh destination for the rebuilt index.
+                credentials:
+                  description: A fresh secret reference is required for CredentialMigrationRequired.
+                  type: object
+                  additionalProperties: false
+                  required: [secret_arn, role_arn]
+                  properties:
+                    secret_arn: {type: string}
+                    role_arn: {type: string}
+      responses:
+        '200':
+          description: Policy rebound to the verified live source
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rebound]
+                properties:
+                  rebound: {const: true}
   /console/api/admin/autorag/create:
     post:
       tags: [Admin Data Management]

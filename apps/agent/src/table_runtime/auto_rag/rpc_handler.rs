@@ -1,4 +1,5 @@
 mod ownership;
+mod recovery;
 use super::{PolicyKeyFilter, UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
@@ -212,6 +213,7 @@ type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
 /// non-matching S3 `CloudEvent`s short-circuit in `O(1)` with zero shard scans or eager
 /// shard engine spawns.
 pub struct AgentAutoRagRpc {
+    reviews: parking_lot::Mutex<HashMap<contracts::Ulid, table::auto_rag::RecoverySnapshot>>,
     table_router: Arc<MicroStoreTableRouter>,
     table_target: Arc<dyn AutoRagTableTarget>,
     catalog_port: Arc<dyn AutoRagCatalogPort>,
@@ -232,6 +234,7 @@ impl AgentAutoRagRpc {
             table_router,
             table_target,
             catalog_port,
+            reviews: Default::default(),
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
@@ -284,7 +287,10 @@ impl AgentAutoRagRpc {
 
     fn refresh_matcher(&self, authority: &Arc<TableRuntime>) -> Result<Arc<PolicyMatcherSnapshot>> {
         let epoch = authority.auto_rag().policy_epoch();
-        let policies = authority.auto_rag().list_policies_masked()?;
+        let policies = authority
+            .auto_rag()
+            .zero_egress_worker()
+            .subscribed_policies()?;
         let snap = Arc::new(PolicyMatcherSnapshot::from_policies(
             Arc::as_ptr(authority) as usize,
             epoch,
@@ -418,6 +424,12 @@ fn read_status_batch(
 impl AutoRagRpcHandler for AgentAutoRagRpc {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         match req {
+            AutoRagRpcReq::UpsertPolicy(ref policy)
+            | AutoRagRpcReq::EnsureTableAndUpsertPolicy { ref policy, .. }
+                if policy.credentials().is_some() =>
+            {
+                Err(Error::Unauthorized)
+            }
             AutoRagRpcReq::Mutate { policy_id, change } => self.mutate(&policy_id, change),
             AutoRagRpcReq::ListPolicies => {
                 let authority = self.authority_engine()?;
@@ -474,15 +486,19 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                     queue_len: s.queue_len,
                 }))
             }
-            AutoRagRpcReq::UpsertPolicy(policy) => {
+            AutoRagRpcReq::UpsertPolicy(mut policy) => {
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
+                policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
                 self.upsert(&authority, &policy, None)?;
                 self.refresh_matcher(&authority)?;
                 self.notify_policy_change();
                 Ok(AutoRagRpcResp::Unit)
             }
-            AutoRagRpcReq::EnsureTableAndUpsertPolicy { table_id, policy } => {
+            AutoRagRpcReq::EnsureTableAndUpsertPolicy {
+                table_id,
+                mut policy,
+            } => {
                 if !self.table_router.owns_local_ddl() {
                     return Err(Error::Conflict(
                         "Auto-RAG target must be created with CreateTable on enrolled agents"
@@ -492,6 +508,10 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
                 authority.auto_rag().require_migrated()?;
+                policy.source_owner = Some(authority.auto_rag().live_owner(&policy.source_bucket)?);
+                if let Some(old) = authority.auto_rag().get_policy(&policy.policy_id)? {
+                    authority.auto_rag().check_binding(&old)?;
+                }
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
                 self.validate_policy_target(&policy)?;

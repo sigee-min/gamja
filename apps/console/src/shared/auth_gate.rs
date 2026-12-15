@@ -323,6 +323,74 @@ pub(crate) async fn authorize_batch(
     Ok(allowed)
 }
 
+/// Bind the exact write to the bucket account. The agent independently
+/// compares the catalog instance with the active owner before committing.
+pub(crate) async fn authorize_embedding(
+    authority: &Authority,
+    caller: &ConsoleHttpAuth,
+    req: &contracts::auto_rag::CreateAutoRagPolicyReq,
+) -> Result<contracts::auto_rag::SourceOwner> {
+    req.validate()?;
+    authorize_reference(
+        authority,
+        caller,
+        req.source_bucket.clone(),
+        req.dense_embed
+            .as_ref()
+            .and_then(|d| d.credentials.as_ref()),
+    )
+    .await
+}
+
+pub(crate) async fn authorize_reference(
+    authority: &Authority,
+    caller: &ConsoleHttpAuth,
+    bucket: String,
+    reference: Option<&contracts::auto_rag::SecretRef>,
+) -> Result<contracts::auto_rag::SourceOwner> {
+    let store = authority.authz_store().clone();
+    let owner = authority
+        .run_authz_blocking(move || {
+            let record = store
+                .get_bucket_owner(&bucket)?
+                .ok_or(Error::Unauthorized)?;
+            let instance = record.active_instance(&bucket)?;
+            contracts::auto_rag::SourceOwner::verified(record.owner_namespace, instance)
+        })
+        .await?;
+    let Some(reference) = reference else {
+        return Ok(owner);
+    };
+    reference.verify_owner(&owner.account_id)?;
+    let role = reference.role_arn.clone();
+    let allowed = if let Some(principal) = caller.authz_principal.clone() {
+        let authorizer = authority.authorizer().clone();
+        authority
+            .run_authz_blocking(move || {
+                let mut check = authorizer.control_plane_request("iam:PassRole", &role)?;
+                check.passed_to_service = Some(contracts::authz::BEDROCK_SERVICE_PRINCIPAL);
+                Ok(authorizer.authorize(&principal, &check)?.is_allow())
+            })
+            .await?
+    } else {
+        let checks = [("iam:PassRole".to_string(), role)];
+        authority
+            .evaluate_session_capabilities(
+                &caller.cookie,
+                Some(&caller.csrf_token),
+                console_role(caller),
+                &checks,
+            )
+            .await?
+            .as_slice()
+            == [true]
+    };
+    if !allowed {
+        return Err(Error::Unauthorized);
+    }
+    Ok(owner)
+}
+
 fn console_role(caller: &ConsoleHttpAuth) -> Option<&'static str> {
     (caller.principal == "admin").then_some("arn:gamja:iam::root:role/Administrator")
 }
