@@ -5,7 +5,7 @@
 use auth::{
     Authority,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SIGV4_ALGORITHM, SigV4Credentials, derive_signing_key, sha256_hex},
+    sigv4::{SIGV4_ALGORITHM, derive_signing_key, sha256_hex},
     static_key::CreateStaticKeyRequest,
     sts::assume::AssumeRoleRequest,
 };
@@ -14,9 +14,10 @@ use bytes::{BufMut, BytesMut};
 use contracts::{controller::PeerRole, sqs::SqsPort};
 use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gw_rdb::{PgTlsMode, PgTlsSettings, RdbGatewayConfig, RdbGatewayNode};
+use gateway_kit::http::test_support::ClusterTestPki;
 use hmac::{Hmac, KeyInit, Mac};
 use model::{encoding::uri_encode, time::format_amz_date};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
+use pki::now_secs;
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
@@ -103,11 +104,10 @@ impl LiveRdbStack {
             dir.path().join("agent-rdb-shards")
         };
 
-        let now = now_secs();
-        let (_, ca) = CaAuthority::generate("rdb-e2e-ca", now).unwrap();
-        let ca_pem = ca.cert_pem().as_bytes().to_vec();
+        let ca = ClusterTestPki::new();
+        let ca_pem = ca.ca_pem().as_bytes().to_vec();
 
-        let (ac, ak) = sign_leaf(&ca, now, 10, PeerRole::Agent, "agent-rdb-e2e", "127.0.0.1");
+        let (ac, ak) = ca.leaf_bytes(PeerRole::Agent, "agent-rdb-e2e");
         let agent_tls_dir = dir.path().join("agent-pki");
         write_pki_files_atomic(&agent_tls_dir, &ca_pem, &ac, &ak).unwrap();
 
@@ -130,29 +130,14 @@ impl LiveRdbStack {
         assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();
 
-        let (gc, gk) = sign_leaf(
-            &ca,
-            now,
-            20,
-            PeerRole::GatewayRdb,
-            "gw-rdb-e2e",
-            "127.0.0.1",
-        );
+        let (gc, gk) = ca.leaf_bytes(PeerRole::GatewayRdb, "gw-rdb-e2e");
         let gw_tls_dir = dir.path().join("gw-rdb-pki");
         write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
 
-        let (cc, ck) = sign_leaf(
-            &ca,
-            now,
-            21,
-            PeerRole::Console,
-            "console-rdb-e2e",
-            "127.0.0.1",
-        );
+        let (cc, ck) = ca.leaf_bytes(PeerRole::Console, "console-rdb-e2e");
         write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
 
-        let (edge_cert_pem, edge_key_pem) =
-            sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
+        let (edge_cert_pem, edge_key_pem) = ca.leaf_bytes(PeerRole::Edge, "gamja-edge-e2e");
         let mut gw_cfg = RdbGatewayConfig {
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
             region: "us-east-1".into(),
@@ -171,21 +156,14 @@ impl LiveRdbStack {
             ..Default::default()
         });
         gw_cfg.auth.allow_insecure_loopback = true;
-        let (sc, sk) = sign_leaf(
-            &ca,
-            now,
-            30,
-            PeerRole::GatewaySqs,
-            "gw-sqs-e2e",
-            "127.0.0.1",
-        );
+        let (sc, sk) = ca.leaf_bytes(PeerRole::GatewaySqs, "gw-sqs-e2e");
         let sqs_pool = AgentPool::direct(
             AgentEndpoint::direct(rpc_addr),
             AgentPoolConfig::mtls(&ca_pem, &sc, &sk).unwrap(),
         )
         .unwrap();
 
-        let (ic, ik) = sign_leaf(&ca, now, 31, PeerRole::IdVault, "id-vault-e2e", "127.0.0.1");
+        let (ic, ik) = ca.leaf_bytes(PeerRole::IdVault, "id-vault-e2e");
         let id_pool = AgentPool::direct(
             AgentEndpoint::direct(rpc_addr),
             AgentPoolConfig::mtls(&ca_pem, &ic, &ik).unwrap(),
@@ -372,31 +350,6 @@ impl LiveRdbStack {
         drop(self.sqs_pool);
         self.agent.shutdown().unwrap();
     }
-}
-
-fn sign_leaf(
-    ca: &CaAuthority,
-    now: u64,
-    serial: u64,
-    role: PeerRole,
-    node_id: &str,
-    ip: &str,
-) -> (Vec<u8>, Vec<u8>) {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-    let ip_addr: std::net::IpAddr = ip.parse().unwrap();
-    let leaf = ca
-        .sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[ip_addr],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })
-        .unwrap();
-    (leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
 }
 
 /// Mint an `AKIA...` static IAM key with a custom inline policy JSON.
@@ -1082,48 +1035,74 @@ pub async fn send_rds_data_request(
     secret_key: &str,
     session_token: Option<&str>,
 ) -> (u16, Option<String>, JsonValue) {
-    let body = serde_json::to_vec(body_json).unwrap();
-    let payload_hash = sha256_hex(&body);
-    let host = addr.to_string();
-    let amz_date = format_amz_date(now_secs());
-    let mut headers = vec![
-        ("host", host.as_str()),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date.as_str()),
-    ];
-    if let Some(tok) = session_token {
-        headers.push(("x-amz-security-token", tok));
-    }
-    let auth_header = auth::sigv4::sign_v4(
-        SigV4Credentials {
-            access_key,
-            secret_key,
-            region: "us-east-1",
-            service: "rds-data",
-        },
-        "POST",
+    let (status, headers, body) = live_data_request(
+        stack,
+        addr,
         path,
-        "",
-        &headers,
-        &amz_date,
-        &payload_hash,
-    );
+        body_json,
+        (access_key, secret_key, session_token),
+        &[],
+    )
+    .await;
+    let error = headers
+        .into_iter()
+        .find(|(k, _)| k == "x-amzn-errortype")
+        .map(|(_, v)| v);
+    (status, error, serde_json::from_slice(&body).unwrap())
+}
 
-    let mut req = format!(
-        "POST {path} HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         X-Amz-Date: {amz_date}\r\n\
-         X-Amz-Content-Sha256: {payload_hash}\r\n\
-         Authorization: {auth_header}\r\n",
-        body.len()
-    );
-    if let Some(tok) = session_token {
-        req.push_str(&format!("X-Amz-Security-Token: {tok}\r\n"));
+pub fn data_request(
+    path: &str,
+    body: &[u8],
+    host: &str,
+    ak: &str,
+    sk: &str,
+    headers: &[(&str, &str)],
+    signed_at: u64,
+) -> http::request::Builder {
+    gateway_kit::http::test_support::SignedCall {
+        method: http::Method::POST,
+        path,
+        service: "rds-data",
+        region: "us-east-1",
+        headers,
+        body,
+    }
+    .signed_builder(host, ak, sk, signed_at)
+    .uri(path)
+    .header(http::header::HOST, host)
+    .header(http::header::CONTENT_TYPE, "application/json")
+}
+
+pub async fn live_data_request(
+    stack: &LiveRdbStack,
+    addr: SocketAddr,
+    path: &str,
+    body_json: &JsonValue,
+    (ak, sk, token): (&str, &str, Option<&str>),
+    extra_headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let body = serde_json::to_vec(body_json).unwrap();
+    let session = token.map(|value| ("x-amz-security-token", value));
+    let signed = data_request(
+        path,
+        &body,
+        &addr.to_string(),
+        ak,
+        sk,
+        session.as_slice(),
+        now_secs(),
+    )
+    .body(())
+    .unwrap();
+    let mut req = format!("POST {path} HTTP/1.1\r\nContent-Length: {}\r\n", body.len());
+    for (k, v) in signed.headers() {
+        req.push_str(&format!("{k}: {}\r\n", v.to_str().unwrap()));
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str("Connection: close\r\n\r\n");
-
     let material = pki::tls::ClusterPeerMaterial::from_pem(
         &stack.edge_cert_pem,
         &stack.edge_key_pem,
@@ -1154,11 +1133,13 @@ pub async fn send_rds_data_request(
         .unwrap()
         .parse()
         .unwrap();
-    let err_type = head.lines().find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        k.eq_ignore_ascii_case("x-amzn-errortype")
-            .then(|| v.trim().to_owned())
-    });
-    let resp_json: JsonValue = serde_json::from_slice(&raw[split + 4..]).unwrap();
-    (status, err_type, resp_json)
+    let resp_headers = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
+        })
+        .collect();
+    (status, resp_headers, raw[split + 4..].to_vec())
 }

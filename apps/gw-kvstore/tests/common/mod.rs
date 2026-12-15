@@ -20,10 +20,10 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gw_kvstore::{KvGatewayConfig, KvGatewayNode, KvTlsMode, KvTlsSettings};
+use gateway_kit::http::test_support::ClusterTestPki;
 use hmac::{Hmac, KeyInit, Mac};
 use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::Response;
 use kvstore::{
     Keyspace, RespDecoder, RespValue, RespVersion, encode_frame,
     engine::{
@@ -32,7 +32,7 @@ use kvstore::{
     },
 };
 use model::{encoding::uri_encode, fs::atomic_write, time::format_amz_date};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
+use pki::now_secs;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::{
     ClientConfig, RootCertStore,
@@ -71,8 +71,6 @@ impl Drop for MockOidcIdp {
 
 impl MockOidcIdp {
     pub async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
         let seed = [11u8; 32];
         let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
         let x = URL_SAFE_NO_PAD.encode(keypair.public_key().as_ref());
@@ -86,37 +84,27 @@ impl MockOidcIdp {
                 "x": x,
             }]
         });
-        let iss = issuer.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = streaming::net::accept_resilient(&listener).await;
-                let (iss, jwks) = (iss.clone(), jwks.clone());
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let (iss, jwks) = (iss.clone(), jwks.clone());
-                        async move {
-                            let body = match req.uri().path() {
-                                "/.well-known/openid-configuration" => json!({
-                                    "issuer": iss,
-                                    "authorization_endpoint": format!("{iss}/authorize"),
-                                    "token_endpoint": format!("{iss}/token"),
-                                    "jwks_uri": format!("{iss}/jwks"),
-                                    "code_challenge_methods_supported": ["S256"],
-                                }),
-                                "/jwks" => jwks,
-                                _ => json!({}),
-                            };
-                            Ok::<_, std::convert::Infallible>(Response::new(Full::new(
-                                Bytes::from(body.to_string()),
-                            )))
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
+        let (addr, task) =
+            gateway_kit::http::test_support::spawn_http(true, move |addr, _, req| {
+                let jwks = jwks.clone();
+                async move {
+                    let iss = format!("http://{addr}");
+                    let body = match req.uri().path() {
+                        "/.well-known/openid-configuration" => json!({
+                            "issuer": iss,
+                            "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token"),
+                            "jwks_uri": format!("{iss}/jwks"),
+                            "code_challenge_methods_supported": ["S256"],
+                        }),
+                        "/jwks" => jwks,
+                        _ => json!({}),
+                    };
+                    Response::new(Full::new(Bytes::from(body.to_string())))
+                }
+            })
+            .await;
+        let issuer = format!("http://{addr}");
         Self {
             issuer,
             keypair,
@@ -214,29 +202,47 @@ pub struct LiveKvStoreStack {
 
 impl LiveKvStoreStack {
     pub async fn start() -> Self {
-        Box::pin(Self::start_with_options(false, |_| {})).await
+        Box::pin(Self::start_with_options(
+            false,
+            |_| {},
+            Arc::new(model::time::SystemClock),
+        ))
+        .await
     }
 
     /// Start the stack with a bootstrapped local admin password for credential revocation tests.
     pub async fn start_with_admin() -> Self {
-        Box::pin(Self::start_with_options(true, |_| {})).await
+        Box::pin(Self::start_with_options(
+            true,
+            |_| {},
+            Arc::new(model::time::SystemClock),
+        ))
+        .await
     }
 
     /// Start the stack applying `tune` to both gateway pod configs before launch.
     pub async fn start_with(tune: impl Fn(&mut KvGatewayConfig)) -> Self {
-        Box::pin(Self::start_with_options(false, tune)).await
+        Box::pin(Self::start_with_options(
+            false,
+            tune,
+            Arc::new(model::time::SystemClock),
+        ))
+        .await
     }
 
-    async fn start_with_options(enable_admin: bool, tune: impl Fn(&mut KvGatewayConfig)) -> Self {
+    pub async fn start_with_options(
+        enable_admin: bool,
+        tune: impl Fn(&mut KvGatewayConfig),
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = dir.path().join("agent-kv-k4.img");
         drop(pool::Pool::create_image(&img, 128 << 20, Limits::default()).unwrap());
 
-        let now = now_secs();
-        let (_, ca) = CaAuthority::generate("kvstore-e2e-ca", now).unwrap();
-        let ca_pem = ca.cert_pem().as_bytes().to_vec();
+        let ca = ClusterTestPki::new();
+        let ca_pem = ca.ca_pem().as_bytes().to_vec();
 
-        let (ac, ak) = sign_leaf(&ca, now, 10, PeerRole::Agent, "agent-kv-k4", "127.0.0.1");
+        let (ac, ak) = ca.leaf_bytes(PeerRole::Agent, "agent-kv-k4");
         let agent_tls_dir = dir.path().join("agent-pki");
         write_pki_files_atomic(&agent_tls_dir, &ca_pem, &ac, &ak).unwrap();
 
@@ -255,7 +261,7 @@ impl LiveKvStoreStack {
         );
         atomic_write(&agent_toml, cfg_text.as_bytes(), None).unwrap();
         let agent_cfg = AgentConfig::read(&agent_toml).unwrap();
-        let agent = AgentNode::start(agent_cfg).unwrap();
+        let agent = AgentNode::start_with_clock(agent_cfg, clock.clone()).unwrap();
         assert!(
             agent.microstore_router().shards().len() >= 4,
             "K >= 4 multi-shard requirement failed: got {} shards",
@@ -265,7 +271,7 @@ impl LiveKvStoreStack {
 
         let oidc = MockOidcIdp::start().await;
 
-        let (ic, ik) = sign_leaf(&ca, now, 15, PeerRole::IdVault, "id-vault-kv", "127.0.0.1");
+        let (ic, ik) = ca.leaf_bytes(PeerRole::IdVault, "id-vault-kv");
         let id_pool = AgentPool::direct(
             AgentEndpoint::direct(rpc_addr),
             AgentPoolConfig::mtls(&ca_pem, &ic, &ik).unwrap(),
@@ -290,14 +296,7 @@ impl LiveKvStoreStack {
             .unwrap();
 
         // Provision GatewayKvstore mTLS identity + ServerTls cert/key + Edge client cert.
-        let (gc, gk) = sign_leaf(
-            &ca,
-            now,
-            20,
-            PeerRole::GatewayKvstore,
-            "gw-kvstore-a",
-            "127.0.0.1",
-        );
+        let (gc, gk) = ca.leaf_bytes(PeerRole::GatewayKvstore, "gw-kvstore-a");
         let gw_tls_dir = dir.path().join("gw-kv-pki");
         write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
         let gw_pool = AgentPool::direct(
@@ -311,10 +310,9 @@ impl LiveKvStoreStack {
         atomic_write(&server_cert_path, &gc, None).unwrap();
         atomic_write(&server_key_path, &gk, None).unwrap();
 
-        let (edge_cert_pem, edge_key_pem) =
-            sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-kv", "127.0.0.1");
+        let (edge_cert_pem, edge_key_pem) = ca.leaf_bytes(PeerRole::Edge, "gamja-edge-kv");
         let (wrong_role_cert_pem, wrong_role_key_pem) =
-            sign_leaf(&ca, now, 23, PeerRole::GatewayS3, "wrong-role", "127.0.0.1");
+            ca.leaf_bytes(PeerRole::GatewayS3, "wrong-role");
 
         let public_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let public_addr = public_listener.local_addr().unwrap();
@@ -344,7 +342,9 @@ impl LiveKvStoreStack {
         };
         cfg_a.auth.allow_insecure_loopback = true;
         tune(&mut cfg_a);
-        let pod_a = KvGatewayNode::start(cfg_a).await.unwrap();
+        let pod_a = KvGatewayNode::start_with_clock(cfg_a, clock.clone())
+            .await
+            .unwrap();
 
         // Pod B: EdgeMtls mode (:6379 mTLS behind edge).
         let mut cfg_b = KvGatewayConfig {
@@ -371,7 +371,7 @@ impl LiveKvStoreStack {
         };
         cfg_b.auth.allow_insecure_loopback = true;
         tune(&mut cfg_b);
-        let pod_b = KvGatewayNode::start(cfg_b).await.unwrap();
+        let pod_b = KvGatewayNode::start_with_clock(cfg_b, clock).await.unwrap();
         let public_resp = PublicRespEndpoint::start(public_listener, pod_a.resp_addr());
 
         let stack = Self {
@@ -689,31 +689,6 @@ fn root_store(ca_pem: &[u8]) -> RootCertStore {
         roots.add(cert.unwrap()).unwrap();
     }
     roots
-}
-
-fn sign_leaf(
-    ca: &CaAuthority,
-    now: u64,
-    serial: u64,
-    role: PeerRole,
-    node_id: &str,
-    ip: &str,
-) -> (Vec<u8>, Vec<u8>) {
-    let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
-    let ip_addr: std::net::IpAddr = ip.parse().unwrap();
-    let leaf = ca
-        .sign_leaf(&LeafCertSpec {
-            serial,
-            role,
-            node_id,
-            dns_names: &["localhost".into()],
-            ip_addrs: &[ip_addr],
-            pubkey_sec1: &kp.pubkey_sec1,
-            ttl_secs: LEAF_CERT_TTL_SECS,
-            now_unix_secs: now,
-        })
-        .unwrap();
-    (leaf.cert_pem.into_bytes(), kp.key_pem.as_bytes().to_vec())
 }
 
 pub fn ensure_namespace(authority: &Authority, namespace: &str) {

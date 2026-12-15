@@ -13,7 +13,7 @@ use crate::{
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
+    drain_async_gateway, remaining_drain, security::open_readonly_gateway_authority_with_tables,
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
@@ -61,6 +61,14 @@ impl KvGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent`, ensure `_gamja.kvstore.*`
     /// platform tables, and start `:6379` RESP2/RESP3 + `:9090` probes.
     pub async fn start(config: KvGatewayConfig) -> Result<Self> {
+        Self::start_with_clock(config, Arc::new(SystemClock)).await
+    }
+
+    /// Use the same decision clock as the embedded storage owner.
+    pub async fn start_with_clock(
+        config: KvGatewayConfig,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Result<Self> {
         let pod_id = resolve_origin(config.validate_with_origin()?, |bytes| {
             getrandom::fill(bytes).map_err(Error::backend)
         })?;
@@ -93,15 +101,15 @@ impl KvGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (probes, start_authority) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
             &pool,
             config.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
+            clock.clone(),
         )?;
-        let (authority, sync_tracker) = start_authority.await?;
+        let (authority, _, sync_tracker) = start_authority.await?;
 
-        let clock = Arc::new(SystemClock);
         let table_port = Arc::clone(platform_tables.tables());
         let engine = Arc::new(KvEngine::new(
             data_table_id,

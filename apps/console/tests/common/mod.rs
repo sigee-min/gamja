@@ -20,18 +20,15 @@ use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
     config::{AuthSettings, BootstrapSettings},
 };
-use gateway_kit::http::test_support::{ClusterTestPki, cluster_peer_http_client};
+use gateway_kit::http::test_support::{ClusterTestPki, cluster_peer_http_client, spawn_http};
 use http_body_util::{BodyExt, Full};
-use hyper::{Method, Response, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::{Method, Response};
 use model::{DatasetId, Error, Result};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    convert::Infallible,
-    future::Future,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     sync::{
@@ -104,33 +101,6 @@ pub fn http_get_raw(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
     ))
 }
 
-async fn spawn_http<F, Fut>(ka: bool, handler: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
-where
-    F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response<Full<Bytes>>> + Send + 'static,
-{
-    let (l, handler) = (
-        tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap(),
-        Arc::new(handler),
-    );
-    let addr = l.local_addr().unwrap();
-    let h = tokio::spawn(async move {
-        while let Ok((stream, _)) = l.accept().await {
-            let hf = handler.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req| {
-                    let hf = hf.clone();
-                    async move { Ok::<_, Infallible>(hf(req).await) }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .keep_alive(ka)
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
-        }
-    });
-    (addr, h)
-}
 fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(st)
@@ -1678,7 +1648,7 @@ pub type CapturedApRequests = Arc<Mutex<Vec<(String, String, Option<String>, Str
 pub async fn start_mock_webhook_server(
     rx: WebhookReceived,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    spawn_http(false, move |req| {
+    spawn_http(false, move |_, _, req| {
         let rx = rx.clone();
         async move {
             let sig = req
@@ -1803,12 +1773,10 @@ pub struct MockOidcMode {
 }
 pub async fn start_mock_oidc_idp(mode: MockOidcMode) -> (String, tokio::task::JoinHandle<()>) {
     let mode = Arc::new(parking_lot::Mutex::new(mode));
-    let iss_cell: Arc<std::sync::OnceLock<String>> = Default::default();
-    let ic = iss_cell.clone();
-    let (addr, h) = spawn_http(true, move |req| {
-        let (ic, mode) = (ic.clone(), mode.clone());
+    let (addr, h) = spawn_http(true, move |addr, _,req| {
+        let mode = mode.clone();
         async move {
-            let (iss, path, q) = (ic.get().unwrap().as_str(), req.uri().path().to_owned(), req.uri().query().unwrap_or("").to_owned());
+            let (iss, path, q) = (format!("http://{addr}"), req.uri().path().to_owned(), req.uri().query().unwrap_or("").to_owned());
             match path.as_str() {
                 "/.well-known/openid-configuration" => json_http(200, format!(r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/authorize","token_endpoint":"{iss}/token","jwks_uri":"{iss}/jwks","code_challenge_methods_supported":["S256"]}}"#)),
                 "/jwks" | "/openid/v1/jwks" => json_http(200, format!(r#"{{"keys":[{{"kty":"RSA","kid":"rsa-test-1","alg":"RS256","use":"sig","n":"{}","e":"{}"}}]}}"#, rs256::N_B64, rs256::E_B64)),
@@ -1829,7 +1797,6 @@ pub async fn start_mock_oidc_idp(mode: MockOidcMode) -> (String, tokio::task::Jo
         }
     }).await;
     let issuer = format!("http://{addr}");
-    let _ = iss_cell.set(issuer.clone());
     (issuer, h)
 }
 
@@ -1929,6 +1896,37 @@ impl Session {
         csrf: Option<&str>,
         body: Option<&str>,
     ) -> transport::http_client::HttpResponse {
+        self.request(m, path, origin, csrf, &[], body.map(str::as_bytes))
+            .await
+    }
+    pub async fn req_with_headers(
+        &self,
+        m: transport::http_client::Method,
+        path: &str,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> transport::http_client::HttpResponse {
+        let cookie = self.access_key_id.is_none();
+        self.request(
+            m,
+            path,
+            cookie.then_some(self.origin.as_str()),
+            cookie.then_some(self.csrf.as_str()),
+            extra,
+            body,
+        )
+        .await
+    }
+
+    async fn request(
+        &self,
+        m: transport::http_client::Method,
+        path: &str,
+        origin: Option<&str>,
+        csrf: Option<&str>,
+        extra: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> transport::http_client::HttpResponse {
         let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
         if let Some(ref ak) = self.access_key_id {
             r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
@@ -1943,36 +1941,6 @@ impl Session {
         }
         if let Some(c) = csrf {
             r = r.header("X-CSRF-Token", c).unwrap();
-        }
-        if let Some(b) = body {
-            r = r
-                .header("content-type", "application/json")
-                .unwrap()
-                .body(b.to_owned());
-        }
-        self.client.send(r).await.unwrap()
-    }
-    pub async fn req_with_headers(
-        &self,
-        m: transport::http_client::Method,
-        path: &str,
-        extra: &[(&str, &str)],
-        body: Option<&[u8]>,
-    ) -> transport::http_client::HttpResponse {
-        let mut r = transport::http_client::HttpRequest::new(m, route_url(&self.origin, path));
-        if let Some(ref ak) = self.access_key_id {
-            r = r.header("Authorization", &format!("Bearer {ak}")).unwrap();
-            if let Some(ref tok) = self.session_token {
-                r = r.header("X-Amz-Security-Token", tok).unwrap();
-            }
-        } else {
-            r = r
-                .header("Cookie", &self.cookie)
-                .unwrap()
-                .header("Origin", &self.origin)
-                .unwrap()
-                .header("X-CSRF-Token", &self.csrf)
-                .unwrap();
         }
         for &(k, v) in extra {
             r = r.header(k, v).unwrap();
@@ -2079,8 +2047,7 @@ pub fn cluster_ca_pem() -> Vec<u8> {
 
 /// Issue a cluster `role` leaf `(cert_pem, key_pem)` (`localhost` / `127.0.0.1` SANs).
 pub fn cluster_leaf(role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
-    let (cert, key) = CLUSTER_PKI.leaf(role, node_id);
-    (cert.into_bytes(), key.into_bytes())
+    CLUSTER_PKI.leaf_bytes(role, node_id)
 }
 
 /// HTTP/1.1 `PeerRole::Edge` mTLS client for the console listener (`https://` origins).
