@@ -265,6 +265,19 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         scope = affected.ci_scope(["crates/sqs/tests/integration/catalog_delete_race/support.rs"], self.metadata)
         self.assertEqual(scope["targets"], {"sqs": ["test:integration"]})
 
+    def test_global_consolidation_diff_with_removed_fixture_paths(self):
+        paths = ["Cargo.lock", "crates/sqs/tests/catalog_delete_race/main.rs",
+                 "crates/sqs/tests/catalog_delete_race/support.rs",
+                 "crates/sqs/tests/integration/catalog_delete_race/support.rs",
+                 "crates/function/tests/aws_contract.rs",
+                 "crates/function/tests/integration/aws_contract.rs"]
+        scope = affected.ci_scope(paths, self.metadata)
+        self.assertTrue(scope["fallback"])
+        self.assertEqual(scope["targets"]["sqs"], ["lib", "test:integration"])
+        self.assertEqual(scope["targets"]["function"], ["lib", "test:integration"])
+        paths.append("crates/function/tests/runtime_v8/sandbox.rs")
+        self.assertIn("test:runtime_v8", affected.ci_scope(paths, self.metadata)["targets"]["function"])
+
     def test_shared_integration_flags_do_not_select_isolated_siblings(self):
         scope = affected.ci_scope([
             "apps/console/tests/integration/ts_wire_contract.rs",

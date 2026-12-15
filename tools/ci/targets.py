@@ -42,7 +42,7 @@ def inventory(pkg):
     return result
 
 
-def fixture_targets(pkg, paths, available):
+def fixture_targets(pkg, paths, available, *, broad=False):
     """Match integration entry points and their module trees. Shared fixtures
     belong to the crate's integration targets, never its reverse dependents."""
     tests = {key for key in available if key.startswith("test:")}
@@ -65,6 +65,11 @@ def fixture_targets(pkg, paths, available):
             if path == str(source) or modules in Path(path).parents:
                 exact.add(key)
         if not exact and len(tests) != 1 and path.split("/")[1] != "common":
+            # Global diffs skip base metadata and include deleted module paths.
+            # All ordinary targets are already selected. Only exact current
+            # fixtures may opt into a dedicated sandbox binary.
+            if broad:
+                continue
             raise ValueError(f"unmapped test input {pkg['name']}/{path}")
         selected.update(exact or tests)
     return selected
@@ -77,7 +82,9 @@ def fast_targets(packages, direct, consumers, fixtures, runtime, broad, sandbox,
         if name == METRICS_PACKAGE or (name in UI_PACKAGES and name not in ui):
             continue
         available = inventory(pkg)
-        owned = fixture_targets(pkg, fixtures[name], available) if name in fixtures and name not in direct else set()
+        owned = set()
+        if name in fixtures and name not in direct and (not broad or name in SANDBOX):
+            owned = fixture_targets(pkg, fixtures[name], available, broad=broad)
         if broad or name in direct:
             chosen = set(available)
         else:
