@@ -3,6 +3,7 @@
 mod autorag;
 pub(crate) mod branch_migration;
 mod branches;
+pub(crate) mod kv;
 mod projections;
 pub(crate) mod rdb;
 #[cfg(test)]

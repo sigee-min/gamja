@@ -122,6 +122,18 @@ async fn run_engine_chunk(conn: &mut ConnState, class: PlaneClass) -> SessionAct
         .limits
         .max_output_buffer_bytes
         .saturating_sub(conn.write_buf.len());
+    // One hash field or list element can exceed the output high-water
+    // mark. A standalone page can stream up to one bounded RESP frame.
+    // Keep the combined allowance unchanged for buffered/pipelined replies.
+    if conn.write_buf.is_empty()
+        && pending.len() == 1
+        && let Some(PipelineEntry::Command { args, .. }) = pending.front()
+        && args.first().is_some_and(|op| {
+            op.eq_ignore_ascii_case(b"HSCAN") || op.eq_ignore_ascii_case(b"LRANGE")
+        })
+    {
+        remaining = kvstore::resp::MAX_FRAME_BYTES;
+    }
     let version = conn.session.resp_version;
     let engine = Arc::clone(&conn.server.engine);
     let plane = Arc::clone(&conn.server.plane);

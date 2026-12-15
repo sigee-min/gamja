@@ -44,6 +44,9 @@ pub struct ConsoleConfig {
     pub registry_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rdb_endpoint: Option<String>,
+    /// One TLS gateway and the named clusters to probe with the caller's Connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kvstore: Option<KvConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub function_endpoint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,6 +66,15 @@ pub struct ConsoleConfig {
         deserialize_with = "BaseConfigWire::deserialize_without_planes::<DEFAULT_PORT, _>"
     )]
     pub base: BaseConfig,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct KvConfig {
+    pub host: String,
+    pub port: u16,
+    pub region: String,
+    pub clusters: Vec<String>,
+    pub ca_file: Option<std::path::PathBuf>,
 }
 
 impl Default for ConsoleConfig {
@@ -86,6 +98,7 @@ impl Default for ConsoleConfig {
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
             rdb_endpoint: endpoints.rdb_endpoint,
+            kvstore: None,
             function_endpoint: endpoints.function_endpoint,
             rdb_region: endpoints.rdb_region,
             max_upload_bytes: uploads.max_upload_bytes,

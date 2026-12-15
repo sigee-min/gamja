@@ -61,7 +61,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
         core.controller.clone(),
         config.allow_insecure_loopback,
     )?);
-    Ok(UserOpsService::new(UserOpsParams {
+    let mut ops = UserOpsService::new(UserOpsParams {
         authority: Arc::clone(&core.authority),
         pool: core.pool.clone(),
         controller: core.controller.clone(),
@@ -82,7 +82,13 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
         config.rdb_endpoint.clone(),
         config.rdb_region.as_deref().unwrap_or("us-east-1"),
         config.allow_insecure_loopback,
-    ))
+    );
+    ops.kv = config
+        .kvstore
+        .as_ref()
+        .map(crate::user::kv::Gateway::new)
+        .transpose()?;
+    Ok(ops)
 }
 
 /// Running `gamja-console-user` server handle.

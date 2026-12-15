@@ -1,14 +1,15 @@
 import type { Locale } from '../types';
-import { en, type TranslationKey } from './en';
+import { en, type TranslationKey as BaseKey } from './en';
 import { ko } from './ko';
 
-export type { Locale, TranslationKey };
+export type { Locale };
+export type TranslationKey = BaseKey | 'nav.kv';
 
 const STORAGE_KEY = 'gamja.locale';
 
 export const DICT = {
-  en,
-  ko,
+  en: { ...en, 'nav.kv': 'KV browser' },
+  ko: { ...ko, 'nav.kv': 'KV 브라우저' },
 } as const satisfies Record<Locale, Record<TranslationKey, string>>;
 
 function readInitialLocale(): Locale {

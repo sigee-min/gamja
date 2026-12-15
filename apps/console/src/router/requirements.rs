@@ -192,11 +192,58 @@ pub(super) const fn psfx(
     )
 }
 
+#[cfg(feature = "user")]
+const KV_ROUTES: &[RouteRule] = &[
+    rule(
+        MethodMatch::Post,
+        PathMatch::Exact("/console/api/user/kv/containers"),
+        PolicyCheck::Authenticated,
+    ),
+    rule(
+        MethodMatch::Post,
+        PathMatch::Exact("/console/api/user/kv/collections"),
+        PolicyCheck::Authenticated,
+    ),
+    rule(
+        MethodMatch::Post,
+        PathMatch::Exact("/console/api/user/kv/page"),
+        PolicyCheck::Authenticated,
+    ),
+    rule(
+        MethodMatch::Post,
+        PathMatch::Exact("/console/api/user/kv/item"),
+        PolicyCheck::Authenticated,
+    ),
+];
+
+#[cfg(all(test, feature = "user"))]
+#[test]
+fn kv_routes_are_exact_authenticated_posts() {
+    for rule in KV_ROUTES {
+        let PathMatch::Exact(path) = rule.path else {
+            panic!("expected exact path")
+        };
+        assert_eq!(
+            resolve_route_requirement(&Method::POST, path, ""),
+            Some(ResolvedRequirement::Authenticated)
+        );
+        for method in [Method::GET, Method::HEAD, Method::PUT, Method::DELETE] {
+            assert_eq!(resolve_route_requirement(&method, path, ""), None);
+        }
+        assert_eq!(
+            resolve_route_requirement(&Method::POST, &format!("{path}/extra"), ""),
+            None
+        );
+    }
+}
+
 /// Requirement tables compiled into this build: shared session routes plus each enabled surface.
 pub(super) const ROUTE_TABLES: &[&[RouteRule]] = &[
     SESSION_ROUTES,
     #[cfg(feature = "user")]
     USER_ROUTES,
+    #[cfg(feature = "user")]
+    KV_ROUTES,
     #[cfg(feature = "user")]
     STACK_ROUTES,
     #[cfg(feature = "admin")]

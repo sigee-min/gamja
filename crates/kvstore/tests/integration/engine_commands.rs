@@ -24,6 +24,86 @@ fn make_engine(
 }
 
 #[test]
+fn member_scan_bounds_scope_and_match() {
+    let (engine, _, _) = make_engine(1000, None);
+    let mut s = SessionState::new(1, "ns", "alpha", false);
+    let mut other = SessionState::new(2, "ns", "beta", false);
+    for (cmd, seed, width) in [
+        ("HSCAN", vec!["HSET", "h", "a", "1", "b", "2", "c", "3"], 2),
+        ("SSCAN", vec!["SADD", "s", "a", "b", "c"], 1),
+    ] {
+        let key = seed[1];
+        assert_eq!(exec(&engine, &mut s, &seed), RespValue::integer(3));
+        assert_eq!(exec(&engine, &mut other, &seed), RespValue::integer(3));
+        let mut token = "0".to_string();
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let RespValue::Array(parts) = exec(
+                &engine,
+                &mut s,
+                &[cmd, key, &token, "COUNT", "1", "MATCH", "[ac]"],
+            ) else {
+                panic!()
+            };
+            let [RespValue::BulkString(next), RespValue::Array(values)] = parts.as_slice() else {
+                panic!()
+            };
+            assert!(values.len() <= width);
+            seen.extend_from_slice(values);
+            token = String::from_utf8(next.to_vec()).unwrap();
+            if token == "0" {
+                break;
+            }
+            assert_eq!(
+                exec(&engine, &mut other, &[cmd, key, &token]),
+                RespValue::error("ERR invalid cursor")
+            );
+            assert_eq!(
+                exec(&engine, &mut s, &["SCAN", &token]),
+                RespValue::error("ERR invalid cursor")
+            );
+        }
+        assert_eq!(token, "0");
+        let expected = if width == 2 {
+            vec!["a", "1", "c", "3"]
+        } else {
+            vec!["a", "c"]
+        };
+        assert_eq!(
+            seen,
+            expected
+                .into_iter()
+                .map(RespValue::bulk)
+                .collect::<Vec<_>>()
+        );
+        for bad in ["0", "-1", "bad"] {
+            assert!(matches!(
+                exec(&engine, &mut s, &[cmd, key, "0", "COUNT", bad]),
+                RespValue::SimpleError(_)
+            ));
+        }
+        let args = [
+            bytes::Bytes::copy_from_slice(cmd.as_bytes()),
+            bytes::Bytes::copy_from_slice(key.as_bytes()),
+            bytes::Bytes::from_static(b"0"),
+        ];
+        let mut budget = 16;
+        assert!(matches!(
+            engine.execute_with_budget(&mut s, &args, &mut budget),
+            RespValue::SimpleError(_)
+        ));
+    }
+    assert_eq!(
+        exec(&engine, &mut s, &["SSCAN", "h", "0"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+    assert_eq!(
+        exec(&engine, &mut s, &["HSCAN", "s", "0"]),
+        RespValue::error(ERR_WRONGTYPE)
+    );
+}
+
+#[test]
 fn connection_auth_hello_select_client_and_quit() {
     let auth = Arc::new(StaticPasswordAuth::new("default", "s3cr3t"));
     let (engine, _table, _clock) = make_engine(1_000, Some(auth));

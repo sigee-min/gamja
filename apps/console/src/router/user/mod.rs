@@ -247,6 +247,15 @@ impl UserRouterState {
                 ctx.reject_unsupported_branch()?;
                 self.dispatch_user_functions(ctx, sub_path).await
             }
+            UserDomain::Kv => {
+                ctx.reject_unsupported_branch()?;
+                if !ctx.method.is_post() {
+                    return Err(Error::NotFound.into());
+                }
+                self.user_ops
+                    .kv_request(ctx.auth, sub_path, ctx.body_bytes)
+                    .await
+            }
             UserDomain::Rdb => {
                 ctx.reject_unsupported_branch()?;
                 self.dispatch_user_rdb(ctx, sub_path).await

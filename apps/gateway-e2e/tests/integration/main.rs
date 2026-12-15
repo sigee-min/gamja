@@ -6,6 +6,7 @@ mod data_gateways;
 mod enrolled;
 mod native;
 mod platform_table_ids;
+mod portal;
 mod postgres;
 mod resp;
 mod signed_outbox;
