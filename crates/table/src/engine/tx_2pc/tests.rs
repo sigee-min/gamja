@@ -1980,11 +1980,17 @@ fn history_projection_indexed_vote() -> Result<()> {
     const EXACT: usize = 17_814;
     let mut narrow = None;
     let mut unpinned = None;
-    for (pinned, max_write_bytes, width) in [
-        (false, EXACT - 1, 3800),
-        (true, EXACT, 128),
-        (true, EXACT, 3800),
-        (true, EXACT - 1, 3800),
+    // History keys escape each zero byte in the GC expiry timestamps.
+    // Fix both phases to the same instant so the projected charge is stable.
+    const NOW: u64 = 1_800_000_000_000;
+    for (pinned, max_write_bytes, width, now, reject) in [
+        (false, EXACT - 1, 3800, NOW, false),
+        (true, EXACT, 128, NOW, false),
+        (true, EXACT, 3800, NOW, false),
+        (true, EXACT - 1, 3800, NOW, true),
+        // An extra trailing zero in the prepare or done expiry costs one byte.
+        (true, EXACT, 3800, NOW + 208, true),
+        (true, EXACT, 3800, NOW + 64, true),
     ] {
         let dir = tempfile::tempdir()?;
         let store = Arc::new(volume::Store::new(
@@ -1997,7 +2003,8 @@ fn history_projection_indexed_vote() -> Result<()> {
         let (_dir, follower) = crate::test_support::temp_store("follower", 32 << 20)?;
         let bridge =
             crate::test_support::ReplicatedTableKvBridge::primary(store.clone(), follower.clone());
-        let engine = TableEngine::with_bridge_for_test(store.clone(), bridge);
+        let engine = TableEngine::with_bridge_for_test(store.clone(), bridge)
+            .with_clock(Arc::new(move || now));
         engine.create_table(&schema)?;
         put(
             &engine,
@@ -2045,7 +2052,7 @@ fn history_projection_indexed_vote() -> Result<()> {
         engine.attach_decisions(decisions.clone())?;
         decisions.reserve(tx_id, table_id, partition_id);
         let vote = engine.prepare_transact_item(&req);
-        if pinned && max_write_bytes < EXACT {
+        if reject {
             assert!(vote.is_err_and(|e| TableEngine::is_write_byte_limit_error(&e)));
             for prefix in [b"2pc/".as_slice(), b"2pc_lock/", b"2pc_gc/"] {
                 assert_eq!(count_global_prefix(&engine, prefix)?, 0);
