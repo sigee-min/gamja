@@ -77,7 +77,7 @@ FIXED_CONSUMERS = frozenset({"deploy", "metrics"})
 class InputOwner:
     packages: tuple[str, ...] = ()
     units: tuple[str, ...] = ()
-    # These CI tests read non-Rust or rendered artifacts, not Rust source: no clippy or reverse closure.
+    # Runtime inputs require tests without Clippy or reverse expansion.
     runtime_tests: tuple[str, ...] = ()
 
 
@@ -353,7 +353,10 @@ def select(paths, graphs, *, local=False, changed_only=False):
                 except (KeyError, TypeError):
                     users = []
                 if users and all(users):
-                    shared.update({name} if changed_only else set.union(*users))
+                    # Only the fixture owner changed. Its dev users still run their test suites.
+                    shared.add(name)
+                    if not changed_only:
+                        runtime.update((set.union(*users) - {name}) & workspace_names(graphs[-1]))
                     continue
                 # Unproven support code is production input, even a nested tests.rs.
                 reasons[name] = path
@@ -380,11 +383,11 @@ def select(paths, graphs, *, local=False, changed_only=False):
     for name in shared:
         direct.add(name)
         reasons.setdefault(name, "test support")
-    return direct, reasons, tests, runtime, unknown
+    return direct, reasons, tests, runtime, unknown, shared
 
 
 def compute_affected(changed_files, metadata, *, changed_only):
-    direct, reasons, _, tests, _ = select(changed_files, [metadata], local=True, changed_only=changed_only)
+    direct, reasons, _, tests, _, _ = select(changed_files, [metadata], local=True, changed_only=changed_only)
     names = workspace_names(metadata)
     full = not changed_only and any(map(is_workspace_trigger, changed_files))
     selected = names if full else (set(reasons) | tests) & names
@@ -404,7 +407,7 @@ def dag_required(paths, full):
 def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallback=""):
     paths = sorted(set(changed_files))
     graphs = [metadata] if base_metadata is None else [base_metadata, metadata]
-    direct, reasons, tests, runtime, unknown = select(paths, graphs)
+    direct, reasons, tests, runtime, unknown, shared = select(paths, graphs)
     names = workspace_names(metadata)
     if base_metadata is not None and tests:
         # --no-renames reports both names. A removed integration entry point
@@ -439,7 +442,7 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         fallback = "no surviving owner"
     broad = bool(fallback) or full
     ui = UI_PACKAGES & (edited | runtime)
-    sandbox = set(SANDBOX) if "sandbox" in units else direct & SANDBOX.keys()
+    sandbox = set(SANDBOX) if "sandbox" in units else (direct | runtime) & SANDBOX.keys()
     if "sandbox" in units and sandbox - names:
         raise ValueError("missing Function sandbox owner")
     members = workspace_packages(metadata)
@@ -470,8 +473,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
     signals = {
         "web": web, "console": console, "smoke": full,
         "workflow": workflow, "pipeline_tests": workflow or "pipeline_tests" in units,
-        "sticky_tests": workflow or "sticky_tests" in units,
-        "metrics_tests": workflow or "metrics_tests" in units,
+        "sticky_tests": broad or "sticky_tests" in units,
+        "metrics_tests": broad or "metrics_tests" in units,
         "affected_tests": workflow or "affected_tests" in units,
     }
     signals["lint"] = bool(dag or clippy or console or any(v for k, v in signals.items() if k.endswith("_tests")))
@@ -504,6 +507,8 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
         "packages": sorted(packages),
         "test_packages": sorted(packages),
         "clippy_packages": sorted(clippy),
+        "fixture_features": sorted(p["name"] for p in members if p["name"] in shared & clippy
+                                   and "test-support" in p["features"]),
         "build_packages": sorted(build),
         "build_only": sorted(build - packages),
         "fixed_units": sorted(fixed),

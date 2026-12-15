@@ -28,7 +28,6 @@ from ci_policy import (
     UI_DIST_DIRS,
     UI_STAMP,
     ARCHIVE_FILE,
-    ARCHIVE_ZSTD_LEVEL,
     CI_BINS_DIR,
     CI_CARGO_PROFILE,
     CI_TARGET_DIR,
@@ -93,9 +92,10 @@ def partition_archive(source, workspace, archives, specs, plan, staged, spawned)
                 pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
             payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
             writer = stack.enter_context(subprocess.Popen(
-                ["zstd", "-q", f"-{ARCHIVE_ZSTD_LEVEL}", "--long", "-o", archives[i]], stdin=subprocess.PIPE))
+                ["zstd", "-q", "--long", "-o", archives[i]], stdin=subprocess.PIPE))
             writers.append(writer)
-            out = stack.enter_context(tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=1024**2))
+            # Match tar copy and stream blocks so each write flushes without rebuilding a MiB buffer.
+            out = stack.enter_context(tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=65536, copybufsize=65536))
             header = tarfile.TarInfo(first.name)
             header.size = len(payload)
             out.addfile(header, io.BytesIO(payload))

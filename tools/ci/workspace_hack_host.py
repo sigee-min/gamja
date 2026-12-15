@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic host (build-dep & proc-macro) feature resolver over `cargo metadata`.
+"""Deterministic target and host feature resolver over `cargo metadata`.
 
 `cargo tree --target=<triple>` always evaluates build-dependencies and proc-macros
 against the *current* host OS rather than `<triple>`. Resolving the host subgraph
@@ -98,23 +98,24 @@ def eval_cfg(expr: str | None, target: str) -> bool:
             idx += 1
             _, sval = tokens[idx]
             idx += 1
+            if val == "target_has_atomic":
+                return sval in {"8", "16", "32", "64", "ptr"}
             return prof["kv"].get(val) == sval
         return val in prof["flags"]
 
     return parse()
 
 
-def resolve_host_features(
-    metadata: dict, roots: list[str], target: str, workspace_names: set[str]
-) -> FeatureMap:
-    """Deterministically resolve host (build-dep & proc-macro) features for `target`."""
-    active = resolve_features(metadata, roots, target)
-    pkg_by_id = {p["id"]: p for p in metadata["packages"]}
-    return {
-        (pkg_by_id[pid]["name"], pkg_by_id[pid]["version"]): frozenset(feats)
-        for (pid, is_host), feats in active.items()
-        if is_host and pkg_by_id[pid]["name"] not in workspace_names
-    }
+def feature_maps(metadata, roots, target, workspace_names) -> tuple[FeatureMap, FeatureMap]:
+    """Separate third-party target and host features from one resolution."""
+    packages = {p["id"]: p for p in metadata["packages"]}
+    target_map, host_map = {}, {}
+    for (pid, host), features in resolve_features(metadata, roots, target).items():
+        pkg = packages[pid]
+        if pkg["name"] not in workspace_names:
+            bucket = host_map if host else target_map
+            bucket[pkg["name"], pkg["version"]] = frozenset(features)
+    return target_map, host_map
 
 
 def resolve_features(metadata, roots, target, *, feature=None, normal=False):
@@ -213,6 +214,8 @@ def resolve_features(metadata, roots, target, *, feature=None, normal=False):
                                     and dep["optional"]
                                     and dep["kind"] != "dev"
                                 ):
+                                    if dk in pkg["features"] and eval_cfg(dep["target"], target):
+                                        queue.append((pid, is_host, dk))
                                     activate_edge(pid, is_host, dep)
                         for cid, child_host in active_edges.get((pid, is_host, dk), ()):
                             queue.append((cid, child_host, rhs))

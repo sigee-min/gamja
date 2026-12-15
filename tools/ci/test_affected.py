@@ -317,6 +317,12 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         for path in (fixture, "crates/contracts/src/test_support/deleted.rs"):
             scope = affected.ci_scope([path], self.metadata)
             self.assertEqual(set(scope["test_packages"]), expected)
+            self.assertEqual(scope["clippy_packages"], ["contracts", "workspace-hack"])
+            self.assertEqual(set(scope["sandbox_inputs"]), set(targets.SANDBOX))
+            for package, binary in targets.SANDBOX.items():
+                self.assertIn(binary, scope["targets"][package])
+            self.assertIn("contracts/test-support", targets.cargo_flags(scope, lint=True))
+            self.assertFalse(scope["lint_ui"])
             self.assertIn("lib", scope["targets"]["contracts"])
             self.assertIn("test:integration", scope["targets"]["gamja-agent"])
             self.assertFalse(scope["fallback"])
@@ -407,6 +413,10 @@ class RealWorkspaceScopeTest(unittest.TestCase):
             expected = not path or path.endswith(("Cargo.toml", "Cargo.lock")) or "workspace-hack" in path
             self.assertEqual("dag" in commands, expected, path)
             self.assertEqual("workspace-hack" in commands, expected, path)
+            if path == "apps/agent/Cargo.toml":
+                self.assertIn("workflow", commands)
+                self.assertNotIn("sticky", commands)
+                self.assertNotIn("metrics-tests", commands)
 
     def test_console_and_dashboard_inputs(self):
         for path, console, web in (
@@ -426,6 +436,10 @@ class RealWorkspaceScopeTest(unittest.TestCase):
         scope = affected.ci_scope([edge], self.metadata)
         self.assertIn("gamja-console", scope["test_packages"])
         self.assertNotIn("gamja-agent", scope["test_packages"])
+        self.assertEqual(scope["clippy_packages"], ["gamja-edge", "workspace-hack"])
+        self.assertIn("gamja-edge/test-support", targets.cargo_flags(scope, lint=True))
+        self.assertTrue(scope["build_ui"])
+        self.assertFalse(scope["lint_ui"])
         graph = json.loads(json.dumps(self.metadata))
         user = next(p for p in graph["packages"] if p["name"] == "gamja-console")
         next(d for d in user["dependencies"] if d["name"] == "gamja-edge")["kind"] = None

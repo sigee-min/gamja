@@ -82,99 +82,32 @@ class WorkspaceHackUnitTest(unittest.TestCase):
             self.assertEqual(wh.main(["--check"]), 0)
 
     def test_workspace_hack_preserves_full_graph_and_unifies_narrowed_scopes(self) -> None:
-        real_members, has_hack = wh.load_real_workspace_members()
-        self.assertTrue(has_hack)
-        all_ws = set(real_members) | {wh.WORKSPACE_HACK_PACKAGE}
-        native_target = wh.MACOS_TARGET if sys.platform == "darwin" else wh.LINUX_TARGET
-
-        def assert_scope_pair(
-            label: str,
-            original: wh.FeatureMap,
-            final: wh.FeatureMap,
-            narrowed_list: list[tuple[str, wh.FeatureMap]],
-        ) -> None:
-            with self.subTest(scope="full", kind=label):
-                # Exact equality includes keys, features, and even banned direct crates:
-                # adding the synthetic member must not change the original main graph.
-                self.assertEqual(original, final)
-            for package, selected in narrowed_list:
-                with self.subTest(scope=package, kind=label):
-                    # Narrowed graphs can omit crates, but cannot introduce new ones or
-                    # change shared features. Directly banned crates cannot be forced
-                    # into the synthetic member and remain covered by full equality.
-                    actual = {
-                        k: features
-                        for k, features in selected.items()
-                        if k[0] not in wh.BANNED_DIRECT_CRATES
-                    }
-                    expected = {k: original[k] for k in actual if k in original}
-                    self.assertEqual(expected, actual)
-
-        # Native target checks both target and host graphs directly via `cargo tree`
-        # (on Linux CI, `native_target == LINUX_TARGET`).
-        base_t, base_h = wh.query_tree(
-            ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
-            native_target,
-            all_ws,
-        )
-        aug_t, aug_h = wh.query_tree(["--workspace"], native_target, all_ws)
-        self.assertIn("dashboard", real_members)
-        narrow_t: list[tuple[str, wh.FeatureMap]] = []
-        narrow_h: list[tuple[str, wh.FeatureMap]] = []
-        for package in real_members:
-            nt, nh = wh.query_tree(
-                ["-p", package, "-p", wh.WORKSPACE_HACK_PACKAGE],
-                native_target,
-                all_ws,
-            )
-            narrow_t.append((package, nt))
-            narrow_h.append((package, nh))
-        assert_scope_pair("target", base_t, aug_t, narrow_t)
-        assert_scope_pair("host", base_h, aug_h, narrow_h)
-
-        # Verify the metadata host resolver matches `cargo tree` on this host and also
-        # preserves the Linux host graph regardless of whether tests run on macOS or Linux.
         metadata = wh.load_workspace_metadata()
-        self.assertEqual(
-            wh.resolve_host_features(metadata, real_members, native_target, all_ws),
-            base_h,
-        )
-        if native_target != wh.LINUX_TARGET:
-            linux_base_t, _ = wh.query_tree(
-                ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE],
-                wh.LINUX_TARGET,
-                all_ws,
-            )
-            linux_aug_t, _ = wh.query_tree(["--workspace"], wh.LINUX_TARGET, all_ws)
-            linux_narrow_t = [
-                (
-                    pkg,
-                    wh.query_tree(
-                        ["-p", pkg, "-p", wh.WORKSPACE_HACK_PACKAGE],
-                        wh.LINUX_TARGET,
-                        all_ws,
-                    )[0],
-                )
-                for pkg in real_members
-            ]
-            assert_scope_pair("linux-target", linux_base_t, linux_aug_t, linux_narrow_t)
+        all_ws = {p["name"] for p in metadata["packages"] if p["id"] in metadata["workspace_members"]}
+        self.assertIn(wh.WORKSPACE_HACK_PACKAGE, all_ws)
+        real_members = sorted(all_ws - {wh.WORKSPACE_HACK_PACKAGE})
+        native = wh.MACOS_TARGET if sys.platform == "darwin" else wh.LINUX_TARGET
 
-            linux_base_h = wh.resolve_host_features(
-                metadata, real_members, wh.LINUX_TARGET, all_ws
-            )
-            linux_aug_h = wh.resolve_host_features(
-                metadata, [*real_members, wh.WORKSPACE_HACK_PACKAGE], wh.LINUX_TARGET, all_ws
-            )
-            linux_narrow_h = [
-                (
-                    pkg,
-                    wh.resolve_host_features(
-                        metadata, [pkg, wh.WORKSPACE_HACK_PACKAGE], wh.LINUX_TARGET, all_ws
-                    ),
-                )
-                for pkg in real_members
-            ]
-            assert_scope_pair("linux-host", linux_base_h, linux_aug_h, linux_narrow_h)
+        for target in dict.fromkeys((native, wh.LINUX_TARGET)):
+            def checked(roots, args):
+                # Cross-target cargo tree still uses the native build host.
+                actual = wh.query_tree(args, target, all_ws)
+                resolved = wh.feature_maps(metadata, roots, target, all_ws)
+                self.assertEqual(actual[0], resolved[0])
+                if target == native:
+                    self.assertEqual(actual[1], resolved[1])
+                return resolved
+
+            baseline = checked(real_members, ["--workspace", "--exclude", wh.WORKSPACE_HACK_PACKAGE])
+            self.assertEqual(baseline, checked(sorted(all_ws), ["--workspace"]))
+            for name in real_members:
+                with self.subTest(target=target, package=name):
+                    roots = [name, wh.WORKSPACE_HACK_PACKAGE]
+                    narrowed = checked(roots, ["-p", name, "-p", wh.WORKSPACE_HACK_PACKAGE])
+                    for base, subset in zip(baseline, narrowed):
+                        for key, features in subset.items():
+                            if key[0] not in wh.BANNED_DIRECT_CRATES:
+                                self.assertEqual(base.get(key), features, key)
 
 
 if __name__ == "__main__":

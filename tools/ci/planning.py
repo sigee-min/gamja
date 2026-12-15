@@ -113,7 +113,7 @@ def _validate(plan, timings, tier):
 
 def _validate_scope(scope):
     for key in ("edited", "consumers", "runtime_tests", "sandbox_inputs", "build_only", "test_packages",
-                "clippy_packages", "build_packages", "fixed_units", "changed_paths",
+                "clippy_packages", "fixture_features", "build_packages", "fixed_units", "changed_paths",
                 "deploy_binaries", "metrics_binaries", "packages", "excluded", "excluded_checks"):
         values = scope[key]
         if (not isinstance(values, list) or not all(isinstance(v, str) and v for v in values)
@@ -125,6 +125,8 @@ def _validate_scope(scope):
             raise SystemExit(f"Invalid scope flag: {key}")
     if scope["lint_compile"] != bool(scope["clippy_packages"] or scope["console"] or scope["pipeline_tests"]):
         raise SystemExit("Invalid lint compiler setup")
+    if not set(scope["fixture_features"]) <= set(scope["edited"]) & set(scope["clippy_packages"]):
+        raise SystemExit("Invalid fixture feature owner")
     if scope["dag"] != affected.dag_required(scope["changed_paths"], scope["full"]):
         raise SystemExit("Missing DAG validation")
     if scope["lint"] != bool(scope["dag"] or scope["lint_compile"] or scope["workflow"]

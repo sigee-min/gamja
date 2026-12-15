@@ -51,8 +51,6 @@ SHARD_STAGE_DIR = "target/ci-shards"
 # download cost is measured from this step's log span).
 INCLUDE_KEY_PREFIX = "include:"
 DOWNLOAD_STEP = "Download this job's shard archive, plan and runtime files"
-# Compress the transport shards with long-distance matching across repeated crates.
-ARCHIVE_ZSTD_LEVEL = 6
 CI_CARGO_PROFILE = "ci"
 CI_TARGET_DIR = f"target/{CI_CARGO_PROFILE}"
 CI_BINS_DIR = "target/ci-bins"  # test-graph binaries staged for deploy and metrics
