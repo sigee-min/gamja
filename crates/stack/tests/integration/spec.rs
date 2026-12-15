@@ -992,6 +992,41 @@ fn auto_index_preserves_omission_false_and_bucket_contract_limits() {
 }
 
 #[test]
+fn role_outputs_preserve_component_boundaries_and_lengths() {
+    use stack::{lower::MainTarget, outputs::Outputs};
+    let mut input = value();
+    let alias = "d".repeat(255);
+    let role = "r".repeat(128);
+    input["rdb"] = json!({
+        "a.b": {"adminSecret": {"secretArn": ARN}, "roles": {"c": {}}},
+        "a": {"adminSecret": {"secretArn": ARN}, "roles": {
+            "b.c": {}, "b_c": {}, "bx2ec": {}, "B.c": {}
+        }},
+        (&alias): {"name": "short", "adminSecret": {"secretArn": ARN}, "roles": {(&role): {}}}
+    });
+    let target = MainTarget {
+        region: "us-east-1",
+        account: "acme",
+    };
+    let stack = validate(&decode(input)).unwrap();
+    let graph = stack::lower::lower(&stack, &target).unwrap();
+    let env = Outputs::for_target(&stack, &graph, &target, "https://edge", target.region);
+    let longest = format!("{}_{}", "D".repeat(255), "R".repeat(128));
+    for (suffix, logical) in [
+        ("Ax2EB_C", "a.b:c"),
+        ("A_Bx2EC", "a:b.c"),
+        ("A_Bx5FC", "a:b_c"),
+        ("A_BX2EC", "a:bx2ec"),
+        ("A_x42x2EC", "a:B.c"),
+        (&longest, &format!("{alias}:{role}")),
+    ] {
+        let key = format!("GAMJA_RDBROLE_{suffix}");
+        assert_eq!(env[&key], logical);
+        assert!(env[&format!("{key}_ARN")].ends_with(logical));
+    }
+}
+
+#[test]
 fn main_outputs_follow_lowered_names_and_reject_env_collisions() {
     use stack::{lower::MainTarget, outputs::Outputs};
     let target = MainTarget {

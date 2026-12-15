@@ -6,15 +6,32 @@ use crate::{
 };
 use std::collections::BTreeMap;
 
-/// Normalize the complete address, including the database/role separator.
+/// Only the database/role separator becomes '_'. Lowercase 'x' introduces
+/// a byte escape and cannot occur in the uppercased plain text.
+fn role_key(logical: &str) -> String {
+    let mut key = String::from("GAMJA_RDBROLE_");
+    for byte in logical.bytes() {
+        match byte {
+            b':' => key.push('_'),
+            b'a'..=b'z' | b'0'..=b'9' => key.push(byte.to_ascii_uppercase() as char),
+            _ => key.push_str(&format!("x{byte:02X}")),
+        }
+    }
+    key
+}
+
 /// The ARN suffix also occupies a key in this same namespace.
 pub(crate) fn keys(addr: &ResourceAddr) -> [String; 2] {
-    let key = format!(
-        "GAMJA_{}",
-        addr.to_key()
-            .to_ascii_uppercase()
-            .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
-    );
+    let key = if addr.kind == ResourceKind::RdbRole {
+        role_key(&addr.logical)
+    } else {
+        format!(
+            "GAMJA_{}",
+            addr.to_key()
+                .to_ascii_uppercase()
+                .replace(|c: char| !c.is_ascii_alphanumeric(), "_")
+        )
+    };
     let arn = format!("{key}_ARN");
     [key, arn]
 }
