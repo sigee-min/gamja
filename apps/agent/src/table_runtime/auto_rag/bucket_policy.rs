@@ -102,6 +102,7 @@ pub(super) fn build_toggle_policy(
         None
     };
     let policy = AutoRagPolicy {
+        source_owner: None,
         binding: Some(match prev {
             None => PolicyBinding::new(PolicyOwner::Operator)?,
             Some(old) => match &old.binding {

@@ -89,7 +89,7 @@ const HYBRID_DLQ_STATUS: AutoRagStatusReply = {
     dense_embed: {
       endpoint_url: 'https://api.example.com/v1/embeddings',
       model: 'text-embedding-3-small',
-      api_key: '****4321',
+      credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
       dimensions: 1536,
       allow_local_loopback: false,
     },

@@ -45,6 +45,7 @@ impl AutoRagRuntime {
         let (policy, mut job, expected_epoch) = {
             let mut epoch = self.policy_gate.write();
             let mut policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
+            self.check_binding(&policy)?;
             if policy.source_bucket != bucket {
                 return Err(Error::NotFound);
             }

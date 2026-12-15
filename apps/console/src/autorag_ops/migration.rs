@@ -8,23 +8,31 @@ use std::collections::BTreeMap;
 
 impl AutoRagCatalogService {
     pub(crate) fn migrate_owners(&self, source: &TableOwnerStateBackend) -> Result<()> {
-        let pending = || -> Result<BTreeMap<String, Option<PolicyBinding>>> {
+        let pending = || -> Result<_> {
+            let mut isolated = std::collections::BTreeSet::new();
             let mut result = BTreeMap::new();
             for policy in self.backend.list_policies()? {
+                if policy.source_owner.is_none() {
+                    isolated.insert(policy.policy_id);
+                    continue;
+                }
                 if policy.needs_adoption()
                     && result.insert(policy.policy_id, policy.binding).is_some()
                 {
                     return Err(Error::conflict("ambiguous Auto-RAG policy"));
                 }
             }
-            Ok(result)
+            Ok((result, isolated))
         };
-        let policies = pending()?;
+        let (policies, isolated) = pending()?;
         if policies.is_empty() {
             return Ok(());
         }
         let rows = source.legacy_rag_rows()?;
-        if rows.keys().any(|id| !policies.contains_key(id)) {
+        if rows
+            .keys()
+            .any(|id| !policies.contains_key(id) && !isolated.contains(id))
+        {
             return Err(Error::conflict("unmatched Auto-RAG owner"));
         }
         let mut plan = BTreeMap::new();
@@ -47,7 +55,7 @@ impl AutoRagCatalogService {
             _ => Err(unexpected_rpc_reply("Auto-RAG owner migration")),
         };
         for (id, principal) in &rows {
-            if policies[id].is_none() {
+            if matches!(policies.get(id), Some(None)) {
                 apply(
                     id,
                     PolicyMutation::Adopt {
@@ -56,8 +64,9 @@ impl AutoRagCatalogService {
                 )?;
             }
         }
-        let staged = pending()?;
-        if staged.len() != plan.len()
+        let (staged, still_isolated) = pending()?;
+        if isolated != still_isolated
+            || staged.len() != plan.len()
             || staged
                 .iter()
                 .any(|(id, b)| b.as_ref().map(|b| &b.owner) != plan.get(id))
@@ -65,7 +74,7 @@ impl AutoRagCatalogService {
         {
             return Err(Error::conflict("incomplete Auto-RAG owner migration"));
         }
-        for id in rows.keys() {
+        for id in rows.keys().filter(|id| staged.contains_key(*id)) {
             source.retire_rag_row(id)?;
         }
         for (id, binding) in staged {

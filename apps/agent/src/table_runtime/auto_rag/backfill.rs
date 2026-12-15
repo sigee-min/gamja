@@ -79,6 +79,7 @@ impl AutoRagRuntime {
         let Some(policy) = self.get_policy(&job.policy_id)? else {
             return Ok(work);
         };
+        self.check_binding(&policy)?;
         match self.recover_bucket_binding(&policy, &mut job)? {
             BucketBinding::Active => {}
             BucketBinding::Recovered => return Ok(1),

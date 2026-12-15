@@ -31,10 +31,7 @@ impl AutoRagWorker {
             if policy.source_bucket != bucket
                 || policy.policy_id != id
                 || policy.binding.is_none()
-                || policy
-                    .dense_embed
-                    .as_ref()
-                    .is_some_and(|e| e.api_key.is_some())
+                || policy.credentials().is_some()
             {
                 return Err(Error::Unauthorized);
             }

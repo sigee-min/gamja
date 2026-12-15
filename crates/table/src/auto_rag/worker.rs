@@ -22,7 +22,10 @@ use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagPolicyDlqPage, AutoRagStats, AutoRagStatusReply, BucketAutoIndexJobRecord,
     DLQ_PAGE_SIZE, DocChunkIndexRecord,
-    codec::{AutoRagDlqRecord, DlqSource, bound_dlq_error, decode_policy},
+    codec::{
+        AutoRagDlqRecord, DlqSource, RecoveryRecord, bound_dlq_error, decode_policy,
+        inspect_policy_credentials, rebind_policy,
+    },
     is_bucket_auto_index_policy_id,
 };
 #[cfg(test)]
@@ -70,6 +73,12 @@ pub struct ReplayDlqReport {
     pub recovered: usize,
     pub still_failing: usize,
 }
+
+pub type RecoverySnapshot = (
+    RecoveryRecord,
+    model::ChunkId,
+    Option<BucketAutoIndexJobRecord>,
+);
 
 /// Pure async/offline P2 consumer driving Auto-RAG indexing, atomic deletes, and DLQ replay.
 #[derive(Clone)]
@@ -223,6 +232,168 @@ impl AutoRagWorker {
     pub fn get_policy(&self, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
         load_policy_snap(&snap, policy_id)
+    }
+
+    /// No provisioning or work scheduling during inspection. A malformed row
+    /// invalidates the entire result, including reports gathered so far.
+    pub fn credential_preflight(&self) -> Result<Vec<RecoverySnapshot>> {
+        let snap = self.engine.store().snapshot()?;
+        let mut blocked = Vec::new();
+        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |key, raw| {
+            if let Some(report) = inspect_policy_credentials(raw)? {
+                if policy_key(&report.policy_id) != key {
+                    return Err(Error::corruption("Auto-RAG identity mismatch"));
+                }
+                let job = if is_bucket_auto_index_policy_id(&report.policy_id) {
+                    super::store::load_job_snap(&snap, &report.source_bucket)?
+                } else {
+                    None
+                };
+                blocked.push((report, model::ChunkId::from_bytes(raw), job));
+            } else if policy_key(&decode_policy(raw)?.policy_id) != key {
+                return Err(Error::corruption("Auto-RAG identity mismatch"));
+            }
+            Ok(true)
+        })?;
+        Ok(blocked)
+    }
+
+    fn require_isolated(snap: &volume::Snapshot, id: &str) -> Result<()> {
+        for prefix in [
+            super::store::idx_policy_prefix(id),
+            super::store::doc_policy_prefix(id),
+            super::catchup::dirty_policy_prefix(id),
+            super::store::dlq_policy_prefix(id),
+        ] {
+            if !snap.scan_prefix(&prefix, None, 1)?.entries.is_empty() {
+                return Err(Error::conflict("previous Auto-RAG data requires isolation"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn plan_rebind(
+        &self,
+        id: &str,
+        expected: model::ChunkId,
+        write: &contracts::auto_rag::rpc::RecoveryWrite,
+    ) -> Result<AutoRagPolicy> {
+        let snap = self.engine.store().snapshot()?;
+        Self::require_isolated(&snap, id)?;
+        let raw = snap.get(&policy_key(id))?.ok_or(Error::NotFound)?;
+        if model::ChunkId::from_bytes(&raw) != expected
+            || inspect_policy_credentials(&raw)?.as_ref() != Some(&write.review.record)
+            || write.review.record.policy_id != id
+        {
+            return Err(PolicyRevisionSuperseded.into_error());
+        }
+        rebind_policy(
+            &raw,
+            write.source.clone(),
+            write.credentials.clone(),
+            write.binding.clone(),
+            write.target_table.clone(),
+        )
+    }
+
+    /// Compare the exact preflighted preimage through commit. Old metadata is
+    /// never inherited. An unresolved publication or any residual work blocks
+    /// the change, leaving the old table, job and policy untouched.
+    pub fn commit_rebind(
+        &self,
+        expected: model::ChunkId,
+        next: &AutoRagPolicy,
+        observed: Option<&BucketAutoIndexJobRecord>,
+        job: Option<&BucketAutoIndexJobRecord>,
+    ) -> Result<()> {
+        let id = &next.policy_id;
+        let _guard = self.worker_lock.lock();
+        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(id)].lock();
+        let key = policy_key(id);
+        let encoded = encode_policy_inline(next)?;
+        self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::require_idle(tx, id)?;
+            let raw = tx.get(&key)?.ok_or(Error::NotFound)?;
+            if model::ChunkId::from_bytes(&raw) != expected {
+                return Err(PolicyRevisionSuperseded.into_error());
+            }
+            let owner = next.source_owner.clone().ok_or(Error::Unauthorized)?;
+            let mut verified = rebind_policy(
+                &raw,
+                owner,
+                next.credentials().cloned(),
+                next.binding.clone(),
+                next.target_table.clone(),
+            )?;
+            // A v1 reserved policy predates provider IDs. Only the bucket
+            // owner can supply the unique trusted ID for the unchanged endpoint.
+            if is_bucket_auto_index_policy_id(id)
+                && verified.provider_id.is_none()
+                && verified.dense_embed.is_some()
+            {
+                verified.provider_id.clone_from(&next.provider_id);
+            }
+            if &verified != next {
+                return Err(Error::Unauthorized);
+            }
+            let snap = tx.snapshot_ref().ok_or(Error::NotFound)?;
+            Self::require_isolated(snap, id)?;
+            if is_bucket_auto_index_policy_id(id) {
+                let job = job.ok_or(Error::Unauthorized)?;
+                if job.bucket != next.source_bucket
+                    || job.policy_id != *id
+                    || job.target_table != next.target_table
+                    || !job.owned
+                    || job.backfill_cursor_after_key.is_some()
+                    || job.backfill_done
+                    || job.pending_generation.is_some()
+                    || !job.retiring_generations.is_empty()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let jkey = job_key(&job.bucket);
+                if super::store::load_job_snap(snap, &job.bucket)?.as_ref() != observed
+                    || tx.contains_key(&bucket_creation_key(&job.bucket))?
+                {
+                    return Err(PolicyRevisionSuperseded.into_error());
+                }
+                tx.guard_key(&jkey, None)?;
+                tx.guard_key(&bucket_creation_key(&job.bucket), None)?;
+                tx.put_auto_rag_kv(&jkey, encode_job_inline(job)?)?;
+            } else if observed.is_some() || job.is_some() {
+                return Err(Error::Unauthorized);
+            }
+            tx.guard_key(&key, None)?;
+            tx.put_auto_rag_kv(
+                &stats_key(id),
+                encode_stats_inline(&AutoRagStats {
+                    policy_id: id.clone(),
+                    ..Default::default()
+                })?,
+            )?;
+            tx.put_auto_rag_kv(&key, encoded)
+        })?;
+        Ok(())
+    }
+
+    /// Subscriber registration runs before admin RPC startup. Only verified,
+    /// activated policies may register, even while a legacy row blocks user startup.
+    pub fn subscribed_policies(&self) -> Result<Vec<AutoRagPolicy>> {
+        let snap = self.engine.store().snapshot()?;
+        let mut policies = Vec::new();
+        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |key, raw| {
+            if inspect_policy_credentials(raw)?.is_none() {
+                let policy = decode_policy(raw)?;
+                if key != policy_key(&policy.policy_id) {
+                    return Err(Error::corruption("Auto-RAG identity mismatch"));
+                }
+                if policy.enabled && !policy.needs_adoption() && !super::store::staged(&snap,&policy.policy_id)? {
+                    policies.push(policy);
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(policies)
     }
 
     /// List visible Auto-RAG policies.

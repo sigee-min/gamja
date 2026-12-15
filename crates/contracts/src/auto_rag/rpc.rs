@@ -37,6 +37,24 @@ pub struct AutoRagDlqReplayReport {
     pub replayed_ids: Vec<String>,
 }
 
+/// The opaque ticket binds the reviewed frame and job to this agent process.
+/// A restart or changed row requires another read-only inspection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryReview {
+    pub record: super::codec::RecoveryRecord,
+    pub ticket: crate::Ulid,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecoveryWrite {
+    pub review: RecoveryReview,
+    pub source: super::SourceOwner,
+    pub credentials: Option<super::SecretRef>,
+    pub target_table: String,
+    pub binding: Option<super::PolicyBinding>,
+}
+
 /// Trusted Console supplies the authenticated principal on create only.
 /// All other mutations compare the complete binding from the authorized read.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,6 +78,8 @@ pub enum PolicyMutation {
     Adopt {
         principal: String,
     },
+    Preflight,
+    Rebind(Box<RecoveryWrite>),
 }
 
 /// Typed binary-framed request routed to `/v1/autorag/call`.
@@ -144,6 +164,7 @@ pub enum AutoRagRpcResp {
     PolicyDlq(AutoRagPolicyDlqPage),
     BucketAutoIndexStatus(Box<BucketAutoIndexStatus>),
     ReconcileBucketAutoIndex(ReconcileBucketAutoIndexResp),
+    Preflight(Vec<RecoveryReview>),
 }
 
 pub fn encode_autorag_rpc_req(req: &AutoRagRpcReq) -> Result<Vec<u8>> {

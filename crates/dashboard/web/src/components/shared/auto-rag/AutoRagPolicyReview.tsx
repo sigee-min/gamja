@@ -52,8 +52,8 @@ function formatFieldLabel(field: AutoRagChangeField, locale: Locale): string {
       return t('autorag.embed_model', undefined, locale);
     case 'embed_dims':
       return t('autorag.embed_dims', undefined, locale);
-    case 'embed_key':
-      return t('autorag.embed_key', undefined, locale);
+    case 'secret_arn':
+      return t('autorag.secret_arn', undefined, locale);
     case 'allow_loopback':
       return t('autorag.allow_loopback', undefined, locale);
   }
@@ -86,7 +86,7 @@ function formatFieldValue(
       return t('autorag.value_none', undefined, locale);
     case 'removed':
       return t('autorag.value_removed', undefined, locale);
-    case 'secret_masked':
+    case 'secret_arn':
       return value.value;
     case 'secret_unset':
       return t('autorag.value_secret_unset', undefined, locale);
@@ -130,9 +130,9 @@ function PolicySettingsSummary({ policy, locale }: { policy: AutoRagPolicy; loca
           <dd className="truncate font-code text-ink">{policy.dense_embed.model}</dd>
           <dt className="text-muted">{t('autorag.embed_dims', undefined, locale)}</dt>
           <dd className="tabular-nums text-ink">{policy.dense_embed.dimensions}</dd>
-          <dt className="text-muted">{t('autorag.embed_key', undefined, locale)}</dt>
+          <dt className="text-muted">{t('autorag.secret_arn', undefined, locale)}</dt>
           <dd className="font-code text-ink">
-            {policy.dense_embed.api_key ?? t('autorag.value_secret_unset', undefined, locale)}
+            {policy.dense_embed.credentials?.secret_arn ?? t('autorag.value_secret_unset', undefined, locale)}
           </dd>
           <dt className="text-muted">{t('autorag.allow_loopback', undefined, locale)}</dt>
           <dd className="text-ink">

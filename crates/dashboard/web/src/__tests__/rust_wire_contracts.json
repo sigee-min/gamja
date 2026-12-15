@@ -1047,7 +1047,9 @@
     "dense_embed": {
       "endpoint_url": "https://embed.internal.example/v1/embeddings",
       "model": "text-embedding-3-small",
-      "api_key": "****9999",
+      "credentials": {
+        "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
+      },
       "dimensions": 1536,
       "allow_local_loopback": false
     },
@@ -1070,7 +1072,9 @@
       "dense_embed": {
         "endpoint_url": "https://embed.internal.example/v1/embeddings",
         "model": "text-embedding-3-small",
-        "api_key": "****9999",
+        "credentials": {
+          "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
+        },
         "dimensions": 1536,
         "allow_local_loopback": false
       },
@@ -1125,7 +1129,9 @@
         "dense_embed": {
           "endpoint_url": "https://embed.internal.example/v1/embeddings",
           "model": "text-embedding-3-small",
-          "api_key": "****9999",
+          "credentials": {
+            "secret_arn": "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding"
+          },
           "dimensions": 1536,
           "allow_local_loopback": false
         },

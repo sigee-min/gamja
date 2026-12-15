@@ -39,6 +39,19 @@ impl InMemoryObjectReader {
 }
 
 impl AutoRagObjectReader for InMemoryObjectReader {
+    fn verified_owner(
+        &self,
+        _: &str,
+    ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
+        Ok(Some((
+            "team-a".into(),
+            contracts::containers::BucketInstance {
+                dataset: DatasetId(1),
+                revision: 1,
+                owner_generation: 7,
+            },
+        )))
+    }
     fn read_object(
         &self,
         bucket: &str,
@@ -811,6 +824,20 @@ mod durability {
     struct Reader(RwLock<Source>);
 
     impl AutoRagObjectReader for Reader {
+        fn verified_owner(
+            &self,
+            _: &str,
+        ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
+            Ok(Some((
+                "team-a".into(),
+                contracts::containers::BucketInstance {
+                    // Ownership remains pinned while the underlying object route changes.
+                    dataset: DatasetId(42),
+                    revision: 1,
+                    owner_generation: 7,
+                },
+            )))
+        }
         fn authority(self: Arc<Self>) -> Option<Arc<dyn SourceAuthority>> {
             Some(self)
         }

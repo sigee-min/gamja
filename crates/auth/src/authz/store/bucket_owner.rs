@@ -498,18 +498,7 @@ impl AuthzStore {
     /// when the bucket is in `Creating` or `Deleting` state.
     pub fn get_bucket_owner(&self, bucket: &str) -> Result<Option<BucketOwnerRecord>> {
         validate_bucket_name(bucket)?;
-        let record = self
-            .resources
-            .load(&bucket_owner_s3_key(bucket))?
-            .map(|raw| decode_json::<BucketOwnerRecord>(&raw))
-            .transpose()?;
-        Ok(record
-            .filter(|rec| rec.state == BucketOwnerState::Active && rec.bucket_id.is_some())
-            .map(|mut rec| {
-                // Internal holder membership is not part of the public ownership view.
-                rec.publication = None;
-                rec
-            }))
+        self.resources.active_bucket_owner(bucket)
     }
 
     /// Load the raw `BucketOwnerRecord` regardless of lifecycle state (for recovery diagnostics

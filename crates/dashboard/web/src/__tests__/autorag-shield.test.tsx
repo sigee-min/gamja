@@ -137,7 +137,8 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       embedUrl: '  http://127.0.0.1:8080/v1/embeddings  ',
       embedModel: '  bge-small  ',
       embedDims: '0',
-      embedKey: '   ',
+      secretArn: '   ',
+      roleArn: '',
       allowLoopback: true,
     });
     expect(hybridPayload.dense_embed).toEqual({
@@ -270,7 +271,8 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
       'http://127.0.0.1:11434/v1/embeddings',
     );
     await user.type(within(dialog).getByPlaceholderText('text-embedding-3-small'), 'nomic-embed');
-    await user.type(within(dialog).getByPlaceholderText('sk-...'), 'sk-secret');
+    await user.type(within(dialog).getByLabelText('Secret ARN'), 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
+    await user.type(within(dialog).getByLabelText('Execution role ARN'), 'arn:gamja:iam::team-a:role/embed');
     await user.click(within(dialog).getByRole('switch', { name: 'Allow local loopback' }));
 
     // 403 keeps sheet open
@@ -293,7 +295,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
           dense_embed: expect.objectContaining({
             endpoint_url: 'http://127.0.0.1:11434/v1/embeddings',
             model: 'nomic-embed',
-            api_key: 'sk-secret',
+            credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding', role_arn: 'arn:gamja:iam::team-a:role/embed' },
             allow_local_loopback: true,
           }),
         }),
@@ -612,7 +614,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         dense_embed: {
           endpoint_url: 'https://embed.example.com/v1/embeddings',
           model: 'text-embedding-3-large',
-          api_key: '****9876',
+          credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
           dimensions: 3072,
           allow_local_loopback: true,
         },
@@ -692,7 +694,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
         dense_embed: {
           endpoint_url: 'https://embed.example.com/v1/embeddings',
           model: 'text-embedding-3-large',
-          api_key: '****9876',
+          credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
           dimensions: 3072,
           allow_local_loopback: true,
         },
@@ -723,7 +725,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     expect(review).toHaveTextContent('ml_custom_vec');
     expect(review).toHaveTextContent('Hybrid (BM25 + Vector)');
     expect(review).toHaveTextContent('256 tokens / 32 overlap');
-    expect(review).toHaveTextContent('****9876');
+    expect(review).toHaveTextContent('arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
     expect(review).toHaveTextContent('No settings changed yet.');
 
     const updateBtn = within(dialog).getByRole('button', { name: 'Update Policy' });
@@ -741,7 +743,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     expect(review).toHaveTextContent(
       'Embedding Endpoint URL:https://embed.example.com/v1/embeddings(removed)',
     );
-    expect(review).toHaveTextContent('API Key (optional):****9876(removed)');
+    expect(review).toHaveTextContent('Secret ARN:arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding(removed)');
     expect(updateBtn).toBeEnabled();
 
     await user.click(updateBtn);
@@ -761,22 +763,13 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     );
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
 
-    // Path 2: direct table Edit preserves secret on same endpoint, warns on URL change.
+    // Editing keeps the visible ARN and requires an explicit role for resubmission.
     await user.click(screen.getByRole('button', { name: 'Edit rag-ml-data' }));
     const editDialog = await screen.findByRole('dialog');
-    expect(
-      within(editDialog).getByText('Leave blank to keep the stored API key (****9876).'),
-    ).toBeInTheDocument();
-    const embedUrl = within(editDialog).getByRole('textbox', { name: 'Embedding Endpoint URL' });
-    await user.clear(embedUrl);
-    await user.type(embedUrl, 'https://embed-v2.example.com/v1/embeddings');
-    expect(
-      within(editDialog).getByText(
-        'Endpoint URL changed. Enter an API key or the stored key (****9876) will be cleared.',
-      ),
-    ).toBeInTheDocument();
-    const editReview = within(editDialog).getByRole('region', { name: 'Policy update review' });
-    expect(editReview).toHaveTextContent('API Key (optional):****9876(cleared on endpoint change)');
+    expect(within(editDialog).getByLabelText('Secret ARN')).toHaveValue('arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding');
+    const roleInput = within(editDialog).getByLabelText('Execution role ARN');
+    expect(roleInput).toHaveValue('');
+    expect(roleInput).toBeRequired();
   });
 
   it('does not silently claim no collision when catalog is loading, unavailable, or stale', async () => {
@@ -880,7 +873,7 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
     existing.dense_embed = {
       endpoint_url: 'https://embed.example.com/v1/embeddings',
       model: 'text-embedding-3-small',
-      api_key: '****1234',
+      credentials: { secret_arn: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
       dimensions: 1536,
       allow_local_loopback: false,
     };
@@ -929,12 +922,12 @@ describe('AutoRagPanel & autoRagForm helpers', () => {
 
     const secretUpdatedChanges = computeAutoRagPolicyChanges(existing, {
       ...loadedForm,
-      embedKey: 'sk-new-secret',
+      roleArn: 'arn:gamja:iam::team-a:role/embed',
     });
     expect(secretUpdatedChanges).toEqual([
       {
-        field: 'embed_key',
-        before: { kind: 'secret_masked', value: '****1234' },
+        field: 'secret_arn',
+        before: { kind: 'secret_arn', value: 'arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding' },
         after: { kind: 'secret_updated' },
       },
     ]);

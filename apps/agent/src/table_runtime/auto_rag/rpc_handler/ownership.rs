@@ -8,7 +8,7 @@ impl AutoRagRuntime {
             .zero_egress_worker()
             .list_policies()?
             .iter()
-            .any(AutoRagPolicy::needs_adoption)
+            .any(|p| p.source_owner.is_some() && p.needs_adoption())
         {
             return Err(Error::conflict("Auto-RAG owner migration pending"));
         }
@@ -18,6 +18,7 @@ impl AutoRagRuntime {
     fn migrate(&self, id: &str, change: PolicyMutation) -> Result<()> {
         let mut epoch = self.policy_gate.write();
         let old = self.get_policy(id)?.ok_or(Error::NotFound)?;
+        self.check_binding(&old)?;
         let mut next = old.clone();
         next.binding = Some(match change {
             PolicyMutation::Adopt { principal } => {
@@ -78,13 +79,20 @@ impl AgentAutoRagRpc {
             }
         }
 
+        authority.auto_rag().check_binding(policy)?;
         authority
             .auto_rag()
             .publish_policy(policy, precondition, caller)
     }
 
     pub(super) fn mutate(&self, id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
-        validate_free_form_policy_id(id)?;
+        validate_policy_id(id)?;
+        if !matches!(
+            &change,
+            PolicyMutation::Preflight | PolicyMutation::Rebind(_)
+        ) {
+            validate_free_form_policy_id(id)?;
+        }
         let authority = self.authority_engine()?;
         let rt = authority.auto_rag();
         let status = |binding: &PolicyBinding| {
@@ -93,6 +101,8 @@ impl AgentAutoRagRpc {
             Ok::<_, Error>(Box::new(reply))
         };
         let response = match change {
+            PolicyMutation::Preflight => return self.preflight(rt),
+            PolicyMutation::Rebind(write) => return self.rebind(rt, id, *write),
             change @ (PolicyMutation::Adopt { .. } | PolicyMutation::Activate { .. }) => {
                 rt.migrate(id, change)?;
                 AutoRagRpcResp::Unit

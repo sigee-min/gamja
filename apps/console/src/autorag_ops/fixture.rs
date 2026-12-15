@@ -11,6 +11,7 @@ pub fn mutate_fixture(
     change: PolicyMutation,
 ) -> Result<AutoRagRpcResp> {
     match change {
+        PolicyMutation::Preflight | PolicyMutation::Rebind(_) => Err(Error::Unauthorized),
         PolicyMutation::Adopt { principal } => {
             let rec = records.get_mut(id).ok_or(Error::NotFound)?;
             let owner = PolicyOwner::Staged(principal);
@@ -46,7 +47,6 @@ pub fn mutate_fixture(
             )?);
             if let Some(prev) = previous {
                 next.created_at_ms = prev.policy.created_at_ms;
-                next.preserve_secrets_from(&prev.policy);
             }
             next.validate()?;
             let mut status = AutoRagStatusReply {

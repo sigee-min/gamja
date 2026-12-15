@@ -2,7 +2,7 @@
 //! IAM-scoped User Space Auto-RAG policy ACLs and operations for `gamja-console`.
 //!
 //! Enforces fail-closed caller ACLs on BOTH `source_bucket` AND `target_table`
-//! (denying cross-tenant access with `403 Forbidden`), and ALWAYS masks `api_key`.
+//! (denying cross-tenant access with `403 Forbidden`), and omits execution roles.
 
 use crate::{
     autorag_ops::AutoRagReplayReply,
@@ -216,7 +216,9 @@ impl UserOpsService {
             true,
         )
         .await?;
-        Ok(catalog.upsert_policy(&req, &auth.principal, expected)?)
+        Ok(catalog
+            .authorized_upsert(&self.authority, auth, &req, expected)
+            .await?)
     }
 
     pub async fn user_delete_autorag(&self, auth: &UserHttpAuth, policy_id: &str) -> ApiResult<()> {
@@ -303,6 +305,9 @@ mod tests {
     fn tenant_auth(ops: &UserOpsService) -> UserHttpAuth {
         let actor = auth::authz::ActorAuthority::root();
         let store = ops.authority.authorizer().store();
+        store
+            .record_bucket_owner("public-bucket", "team-a", "3:1")
+            .unwrap();
         store
             .upsert_namespace(
                 &actor,
@@ -626,6 +631,21 @@ mod tests {
         let catalog = AutoRagCatalogService::with_backend(backend.clone());
         let mut old = record(OWNER);
         old.policy.binding = None;
+        let mut isolated = old.clone();
+        isolated.policy.policy_id = "isolated".into();
+        backend
+            .records
+            .lock()
+            .insert("isolated".into(), isolated.clone());
+        source.seed_rag_row("isolated", "carol")?;
+        catalog.migrate_owners(&source)?;
+        assert_eq!(catalog.get_status("isolated")?, isolated);
+        old.policy.source_owner = Some(contracts::auto_rag::SourceOwner {
+            account_id: "team-a".into(),
+            dataset: 3,
+            revision: 1,
+            owner_generation: 7,
+        });
         old.policy = decode_policy(&encode_policy(&old.policy)?)?;
         backend.records.lock().insert(POLICY_ID.into(), old.clone());
         assert!(catalog.migrate_owners(&source).is_err());
@@ -649,6 +669,12 @@ mod tests {
         catalog.migrate_owners(&source)?;
         old.policy.binding = Some(staged.activate()?);
         assert_eq!(catalog.get_status(POLICY_ID)?, old);
+        assert_eq!(
+            source.legacy_rag_rows()?,
+            std::collections::BTreeMap::from([("isolated".into(), "carol".into())])
+        );
+        assert_eq!(catalog.get_status("isolated")?, isolated);
+        source.retire_rag_row("isolated")?;
         assert!(source.legacy_rag_rows()?.is_empty());
         let second = catalog.get_status("rag-2")?.policy.binding.unwrap();
         assert_eq!(second.owner, PolicyOwner::User("bob".into()));

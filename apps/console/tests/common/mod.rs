@@ -685,6 +685,7 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
 mod autorag_fixture;
 #[derive(Default)]
 pub struct MockAutoRagStateHandler {
+    pub legacy: Mutex<Option<(contracts::Ulid, Vec<u8>)>>,
     records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
 }
 
@@ -696,12 +697,60 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
     fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
         use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
         match req {
+            AutoRagRpcReq::Mutate {
+                change: rpc::PolicyMutation::Preflight,
+                ..
+            } => {
+                let mut reviews = vec![];
+                if let Some((ticket, raw)) = self.legacy.lock().unwrap().as_ref() {
+                    reviews.push(rpc::RecoveryReview {
+                        ticket: *ticket,
+                        record: codec::inspect_policy_credentials(raw)?.ok_or(Error::NotFound)?,
+                    });
+                }
+                Ok(AutoRagRpcResp::Preflight(reviews))
+            }
+            AutoRagRpcReq::Mutate {
+                policy_id,
+                change: rpc::PolicyMutation::Rebind(write),
+            } => {
+                let mut legacy = self.legacy.lock().unwrap();
+                let (ticket, raw) = legacy.as_ref().ok_or(Error::NotFound)?;
+                if *ticket != write.review.ticket
+                    || policy_id != write.review.record.policy_id
+                    || codec::inspect_policy_credentials(raw)?.as_ref()
+                        != Some(&write.review.record)
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let policy = codec::rebind_policy(
+                    raw,
+                    write.source,
+                    write.credentials,
+                    write.binding,
+                    write.target_table,
+                )?;
+                self.records.lock().unwrap().insert(
+                    policy_id,
+                    AutoRagStatusReply {
+                        policy,
+                        stats: Default::default(),
+                        dlq_entries: vec![],
+                        dlq_next_cursor: None,
+                    },
+                );
+                *legacy = None;
+                Ok(AutoRagRpcResp::Unit)
+            }
             AutoRagRpcReq::Mutate { policy_id, change } => autorag_fixture::mutate_fixture(
                 &mut self.records.lock().unwrap(),
                 &policy_id,
                 change,
             ),
             AutoRagRpcReq::ListPolicies => {
+                if let Some((_, raw)) = self.legacy.lock().unwrap().as_ref() {
+                    codec::decode_policy(raw)?;
+                }
                 let g = self.records.lock().unwrap();
                 Ok(AutoRagRpcResp::Policies(
                     g.values().map(|r| r.policy.masked()).collect(),
@@ -795,7 +844,6 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                 let mut g = self.records.lock().unwrap();
                 let (stats, dlq_entries) = if let Some(prev) = g.get(&pid) {
                     next.created_at_ms = prev.policy.created_at_ms;
-                    next.preserve_secrets_from(&prev.policy);
                     (prev.stats.clone(), prev.dlq_entries.clone())
                 } else {
                     (
@@ -2092,6 +2140,7 @@ pub fn route_url(origin: &str, path: &str) -> String {
 
 /// Both console binaries composed over one bootstrap, sharing a public origin.
 pub struct ConsoleNodes {
+    pub user_config: Box<ConsoleConfig>,
     pub admin: ConsoleAdminNode,
     pub user: ConsoleUserNode,
 }
@@ -2158,15 +2207,23 @@ async fn start_console(
         autopilot_url: None,
         ..cfg
     };
-    let user = ConsoleUserNode::start(user_cfg).await.unwrap();
+    let user = ConsoleUserNode::start(user_cfg.clone()).await.unwrap();
     USER_NODES
         .lock()
         .unwrap()
         .insert(origin.clone(), user.http_addr());
-    (ConsoleNodes { admin, user }, origin)
+    (
+        ConsoleNodes {
+            admin,
+            user,
+            user_config: Box::new(user_cfg),
+        },
+        origin,
+    )
 }
 
 pub struct DirectHarness {
+    pub autorag: Arc<MockAutoRagStateHandler>,
     pub _dir: tempfile::TempDir,
     pub node: ConsoleNodes,
     pub rpc_server: ServerHandle,
@@ -2207,12 +2264,13 @@ impl DirectHarness {
             .with_directory(combined.clone())
             .with_stream(combined.clone())
             .with_platform_ensure(combined);
+        let autorag = Arc::new(MockAutoRagStateHandler::default());
         let svcs = MultiplexServices::default()
             .with_objects(objs)
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
             .with_agent_admin(agent.clone())
             .with_table(tbls)
-            .with_extension(&autorag_extension())?;
+            .with_extension(&AutoRagRpcExtension::new(autorag.clone()))?;
         let rpc_server = start_multiplex_tls(sc, svcs, &ac, &ak, &ca_pem)?;
         *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
@@ -2234,6 +2292,7 @@ impl DirectHarness {
             _dir: dir,
             node,
             rpc_server,
+            autorag,
             agent,
             origin,
             ap_handle,

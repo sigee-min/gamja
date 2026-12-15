@@ -114,12 +114,6 @@ export function AutoRagPolicySheet({
       ? t('autorag.save_unverified', undefined, locale)
       : t('autorag.create_submit', undefined, locale);
 
-  const existingApiKeyMask = isUpdate ? (existingPolicy?.dense_embed?.api_key ?? null) : null;
-  const endpointChanged =
-    isUpdate &&
-    Boolean(existingPolicy?.dense_embed) &&
-    form.embedUrl.trim() !== existingPolicy?.dense_embed?.endpoint_url;
-
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
@@ -337,8 +331,6 @@ export function AutoRagPolicySheet({
                 form={form}
                 locale={locale}
                 onPatch={onPatch}
-                existingApiKeyMask={existingApiKeyMask}
-                endpointChanged={endpointChanged}
               />
             )}
 

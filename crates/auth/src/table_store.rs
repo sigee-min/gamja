@@ -210,6 +210,18 @@ impl AuthTable {
         self.inline_calls.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(crate) fn active_bucket_owner(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<contracts::containers::ownership::BucketOwnerRecord>> {
+        let Some(id) = self.resolve_ro()? else {
+            return Ok(None);
+        };
+        contracts::containers::ownership::read_active_owner(id, bucket, |req| {
+            self.client.tables().get_item(req)
+        })
+    }
+
     pub(crate) fn resolve_ro(&self) -> Result<Option<TableId>> {
         self.client.ensure_or_resolve(&self.spec)
     }

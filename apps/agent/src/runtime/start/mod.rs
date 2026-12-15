@@ -81,6 +81,7 @@ impl AgentNode {
             &data,
             &repl_shield,
             mux_services,
+            id_vault_client.clone(),
             prebound_listener,
         )?;
         let workers = runtime::spawn_background_workers(&config, &storage, &data, &repl_shield)?;

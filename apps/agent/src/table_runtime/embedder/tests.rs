@@ -38,7 +38,10 @@ fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbedEndpointConfig {
     EmbedEndpointConfig {
         endpoint_url: url,
         model: "nomic-embed-text".into(),
-        api_key: key.map(contracts::SecretString::from),
+        credentials: key.map(|_| contracts::auto_rag::SecretRef {
+            secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed".into(),
+            role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+        }),
         dimensions: dim,
         allow_local_loopback: true,
     }
@@ -130,8 +133,10 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
     let dbg = format!("{emb:?}");
     assert!(!dbg.contains("sk-secret-1234") && dbg.contains("[REDACTED]"));
     assert!(
-        !emb.scrub_secret("Bearer sk-secret-1234 denied".into())
-            .contains("sk-secret-1234")
+        emb.embed_batch(&["missing resolver"])
+            .unwrap_err()
+            .to_string()
+            .contains("CredentialError")
     );
 
     let res = |https, lp, ips: Vec<SocketAddr>, h: &str| {
@@ -238,7 +243,21 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             4,
         ),
         handle.clone(),
-    )?;
+    )?
+    .with_credentials(
+        EmbeddingSecrets::fixture(|_| {
+            Ok(transport::id_vault_rpc::ResolvedServiceSecret {
+                value: Zeroizing::new(br#"{"api_key":"sk-test-9876"}"#.to_vec()),
+            })
+        }),
+        "bucket",
+        contracts::auto_rag::SourceOwner {
+            account_id: "team-a".into(),
+            dataset: 1,
+            revision: 1,
+            owner_generation: 2,
+        },
+    );
     assert_eq!(
         emb.embed_batch(&["a", "b"])?,
         vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]

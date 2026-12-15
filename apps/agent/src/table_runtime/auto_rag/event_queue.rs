@@ -194,9 +194,13 @@ impl AutoRagRuntime {
             let Some(policy) = self.get_policy(policy_id)? else {
                 return Ok(None);
             };
-            if !policy.matches_object(&full_evt.bucket, &full_evt.object_key) {
+            if !policy.matches_object(&full_evt.bucket, &full_evt.object_key)
+                || (policy.source_owner.is_none() && self.zero_egress_worker().has_source())
+                || policy.needs_adoption()
+            {
                 return Ok(None);
             }
+            self.check_binding(&policy)?;
             let failure_worker = self.zero_egress_worker().with_dataset(dataset);
             if let Some(error) = read_error {
                 return failure_worker

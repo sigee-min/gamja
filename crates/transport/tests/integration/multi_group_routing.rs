@@ -1132,6 +1132,7 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
     for i in 0..16 {
         let policy_id = format!("policy-{i}");
         rag_cli.call(&AutoRagRpcReq::UpsertPolicy(AutoRagPolicy {
+            source_owner: None,
             binding: None,
             policy_id: policy_id.clone(),
             source_bucket: "docs".into(),

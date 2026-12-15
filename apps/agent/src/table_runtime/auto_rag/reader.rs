@@ -1,5 +1,12 @@
-use crate::catalog::Catalog;
-use contracts::{ObjectService, containers::Directory, object_meta};
+use crate::{
+    catalog::{Catalog, bucket::owner_source},
+    runtime::microstore_routing::MicroStoreTableRouter,
+};
+use contracts::{
+    ObjectService,
+    containers::{BucketInstance, Directory},
+    object_meta,
+};
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 
@@ -15,6 +22,11 @@ pub struct AutoRagListedObject {
 /// Abstracts object payload reads and key-ordered bucket listing for Auto-RAG ingest,
 /// resumable backfill, and reconciliation.
 pub trait AutoRagObjectReader: Send + Sync {
+    /// Offline readers cannot attest to bucket ownership.
+    fn verified_owner(&self, _bucket: &str) -> Result<Option<(String, BucketInstance)>> {
+        Err(Error::Unauthorized)
+    }
+
     /// Offline payload readers have no catalog authority.
     fn authority(self: Arc<Self>) -> Option<Arc<dyn table::auto_rag::SourceAuthority>> {
         None
@@ -47,11 +59,20 @@ pub trait AutoRagObjectReader: Send + Sync {
 pub struct CatalogAutoRagObjectReader {
     catalog: Arc<Catalog>,
     objects: Arc<dyn ObjectService>,
+    tables: std::sync::Weak<MicroStoreTableRouter>,
 }
 
 impl CatalogAutoRagObjectReader {
     pub fn new(catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) -> Self {
-        Self { catalog, objects }
+        Self {
+            catalog,
+            objects,
+            tables: Default::default(),
+        }
+    }
+    pub(crate) fn with_tables(mut self, tables: &Arc<MicroStoreTableRouter>) -> Self {
+        self.tables = Arc::downgrade(tables);
+        self
     }
 }
 
@@ -102,6 +123,16 @@ impl table::auto_rag::SourceAuthority for CatalogAutoRagObjectReader {
 }
 
 impl AutoRagObjectReader for CatalogAutoRagObjectReader {
+    fn verified_owner(&self, bucket: &str) -> Result<Option<(String, BucketInstance)>> {
+        let current = match self.catalog.bucket_instance(bucket) {
+            Ok(instance) => instance,
+            Err(Error::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        owner_source(&self.tables.upgrade().ok_or(Error::Unauthorized)?)
+            .verified_owner(bucket, current)
+    }
+
     fn authority(self: Arc<Self>) -> Option<Arc<dyn table::auto_rag::SourceAuthority>> {
         Some(self)
     }

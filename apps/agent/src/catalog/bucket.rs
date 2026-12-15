@@ -33,6 +33,7 @@ mod index;
 #[cfg(test)]
 pub(crate) use index::{CUT, Cut};
 mod policy;
+pub(crate) use policy::owner_source;
 const PENDING: &str = "bucket-publication/";
 
 fn reservation(intent: &Intent) -> Result<Reservation> {

@@ -14,7 +14,7 @@ use std::ffi::OsString;
 const DEFAULT_EMBED_DIMS: usize = 1536;
 
 pub const RAG_USAGE: &str = "Usage:
-  gamja rag create --id <id> --bucket <bucket> --table <table> [--prefix <pfx>] [--chunk-tokens 512] [--overlap 64] [--embed-url <url> --embed-model <model> [--embed-dims 1536] [--embed-key <key>] [--allow-local-loopback]] [--no-bm25] [--max-object-bytes <n>] [--disabled] [--json]
+  gamja rag create --id <id> --bucket <bucket> --table <table> [--prefix <pfx>] [--chunk-tokens 512] [--overlap 64] [--embed-url <url> --embed-model <model> [--embed-dims 1536] [--secret-arn <arn> --role-arn <arn>] [--allow-local-loopback]] [--no-bm25] [--max-object-bytes <n>] [--disabled] [--json]
   gamja rag list [--bucket <bucket>] [--json]
   gamja rag status <id> [--json]
   gamja rag delete <id> [--json]
@@ -24,6 +24,7 @@ pub const RAG_USAGE: &str = "Usage:
   gamja rag bucket reconcile <bucket> [--json]
   gamja rag bucket delete <bucket> [--json]
 
+Credential writes use GAMJA_CONSOLE_URL (HTTPS), GAMJA_CONSOLE_SESSION and GAMJA_CONSOLE_CSRF.
 Target Flags (Cluster mTLS):
   --controller <https://host:7443> --pki-dir <dir>   Discover cluster agents via controller mTLS
   --agent <host:port> --tls-dir <dir>                Connect directly to an agent :7000 over mTLS";
@@ -107,7 +108,8 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
     let mut embed_url: Option<String> = None;
     let mut embed_model: Option<String> = None;
     let mut embed_dims = DEFAULT_EMBED_DIMS;
-    let mut embed_key: Option<String> = None;
+    let mut secret = None;
+    let mut role = None;
     let mut allow_local_loopback = false;
     let mut sparse_bm25 = true;
     let mut max_object_bytes = DEFAULT_MAX_BYTES;
@@ -138,9 +140,8 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
             "--embed-dims" => {
                 embed_dims = cursor.next_num("--embed-dims requires vector dimensions")?;
             }
-            "--embed-key" => {
-                embed_key = Some(cursor.next_string("--embed-key requires an API key")?);
-            }
+            "--secret-arn" => secret = Some(cursor.next_string("--secret-arn requires an ARN")?),
+            "--role-arn" => role = Some(cursor.next_string("--role-arn requires an ARN")?),
             "--allow-local-loopback" => allow_local_loopback = true,
             "--no-bm25" => sparse_bm25 = false,
             "--max-object-bytes" => {
@@ -164,11 +165,25 @@ fn parse_create(args: &[OsString], format: OutputFormat) -> Result<ParsedRagComm
         "rag create requires --table <table>".into(),
     ))?;
 
+    let credentials = match (secret, role) {
+        (None, None) => None,
+        (Some(secret_arn), Some(role_arn)) if embed_url.is_some() => {
+            Some(contracts::auto_rag::SecretRef {
+                secret_arn,
+                role_arn,
+            })
+        }
+        _ => {
+            return Err(Error::InvalidArgument(
+                "provide --secret-arn and --role-arn together with --embed-url".into(),
+            ));
+        }
+    };
     let dense_embed = match (embed_url, embed_model) {
         (Some(url), Some(model)) => Some(EmbedEndpointConfig {
             endpoint_url: url,
             model,
-            api_key: embed_key.map(contracts::SecretString::new),
+            credentials,
             dimensions: embed_dims,
             allow_local_loopback,
         }),
@@ -407,6 +422,32 @@ mod tests {
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn credential_flags_require_a_complete_pair() -> Result<()> {
+        let mut args = os(&[
+            "create",
+            "--id",
+            "index",
+            "--bucket",
+            "docs",
+            "--table",
+            "rag_table",
+            "--embed-url",
+            "https://example.com/embed",
+            "--embed-model",
+            "embedding",
+            "--secret-arn",
+            "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed",
+        ]);
+        assert!(parse_args(&args, OutputFormat::Table).is_err());
+        args.extend(os(&["--role-arn", "arn:gamja:iam::team-a:role/embed"]));
+        let RagAction::Create(req) = parse_args(&args, OutputFormat::Table)?.unwrap().action else {
+            panic!("expected create");
+        };
+        assert!(req.into_policy(1)?.credentials().is_some());
+        Ok(())
     }
 
     // Keep the engine fixture identical to the requests emitted by both published commands.

@@ -28,9 +28,9 @@ pub use bucket::{
 };
 pub use policy::{
     AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, DerivationFingerprint,
-    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES,
-    bucket_auto_index_policy_id, default_bucket_auto_index_table, is_bucket_auto_index_policy_id,
-    validate_free_form_policy_id, validate_policy_id,
+    EmbedEndpointConfig, MAX_AUTO_RAG_FILTER_RULES, MAX_AUTO_RAG_PROVIDER_ID_BYTES, SecretRef,
+    SourceOwner, bucket_auto_index_policy_id, default_bucket_auto_index_table,
+    is_bucket_auto_index_policy_id, validate_free_form_policy_id, validate_policy_id,
 };
 pub use status::{
     AutoRagDlqEntry, AutoRagDlqPage, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicyDlqPage,
@@ -116,7 +116,6 @@ mod tests {
     use super::*;
     #[cfg(feature = "control")]
     use crate::events::CloudEvent;
-    use crate::secret::SecretString;
 
     #[test]
     fn literal_prefix_filters_preserve_spaces_and_reject_controls()
@@ -196,51 +195,24 @@ mod tests {
         let valid = EmbedEndpointConfig {
             endpoint_url: "https://api.example.com/v1/embeddings".into(),
             model: "text-embedding-3-small".into(),
-            api_key: Some("sk-super-secret-123456".into()),
+            credentials: Some(SecretRef {
+                secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
+                role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+            }),
             dimensions: 1536,
             allow_local_loopback: false,
         };
         valid.validate()?;
-        let dbg = format!("{valid:?}");
-        assert!(!dbg.contains("sk-super-secret-123456") && dbg.contains("[REDACTED]"));
-        assert_eq!(
-            valid
-                .masked()
-                .api_key
-                .as_ref()
-                .map(SecretString::expose_secret),
-            Some("****3456")
-        );
-
-        // Secret preservation SSOT: omit or echo masked -> preserve on same endpoint, never leak on new endpoint.
-        let mut omitted = EmbedEndpointConfig {
-            api_key: None,
-            ..valid.clone()
-        };
-        omitted.preserve_secret_from(&valid);
-        assert_eq!(omitted.api_key, valid.api_key);
-
-        let mut echoed = valid.masked();
-        echoed.preserve_secret_from(&valid);
-        assert_eq!(echoed.api_key, valid.api_key);
-
-        let mut rotated = EmbedEndpointConfig {
-            api_key: Some("sk-rotated-key-9999".into()),
-            ..valid.clone()
-        };
-        rotated.preserve_secret_from(&valid);
-        assert_eq!(
-            rotated.api_key.as_ref().map(SecretString::expose_secret),
-            Some("sk-rotated-key-9999")
-        );
-
-        let mut moved = EmbedEndpointConfig {
-            endpoint_url: "https://other.example.com/v1/embeddings".into(),
-            api_key: None,
-            ..valid.clone()
-        };
-        moved.preserve_secret_from(&valid);
-        assert!(moved.api_key.is_none());
+        let reference = valid.credentials.as_ref().unwrap();
+        reference.verify_owner("team-a")?;
+        assert!(reference.verify_owner("team-b").is_err());
+        let visible = serde_json::to_string(&valid.masked()).unwrap();
+        assert!(visible.contains(&reference.secret_arn));
+        assert!(!visible.contains("role_arn"));
+        assert!(valid.masked().validate().is_err());
+        let mut wrong = reference.clone();
+        wrong.role_arn = "arn:gamja:iam::team-b:role/embed".into();
+        assert!(wrong.namespace().is_err());
 
         for bad in [
             "http://169.254.169.254/latest/meta-data/",
@@ -262,7 +234,7 @@ mod tests {
             let cfg = EmbedEndpointConfig {
                 endpoint_url: bad.into(),
                 model: "m".into(),
-                api_key: None,
+                credentials: None,
                 dimensions: 4,
                 allow_local_loopback: true,
             };
@@ -276,7 +248,7 @@ mod tests {
             let mut cfg = EmbedEndpointConfig {
                 endpoint_url: local.into(),
                 model: "m".into(),
-                api_key: None,
+                credentials: None,
                 dimensions: 768,
                 allow_local_loopback: false,
             };

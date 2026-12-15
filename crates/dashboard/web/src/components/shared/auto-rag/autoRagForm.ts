@@ -37,7 +37,8 @@ export interface AutoRagFormState {
   embedUrl: string;
   embedModel: string;
   embedDims: string;
-  embedKey: string;
+  secretArn: string;
+  roleArn: string;
   allowLoopback: boolean;
   enabled: boolean;
 }
@@ -53,7 +54,7 @@ export type AutoRagChangeField =
   | 'embed_url'
   | 'embed_model'
   | 'embed_dims'
-  | 'embed_key'
+  | 'secret_arn'
   | 'allow_loopback';
 
 export type AutoRagFieldValue =
@@ -64,7 +65,7 @@ export type AutoRagFieldValue =
   | { kind: 'number'; value: number }
   | { kind: 'none' }
   | { kind: 'removed' }
-  | { kind: 'secret_masked'; value: string }
+  | { kind: 'secret_arn'; value: string }
   | { kind: 'secret_unset' }
   | { kind: 'secret_updated' }
   | { kind: 'secret_cleared' };
@@ -111,7 +112,8 @@ export function createInitialAutoRagForm(
     embedUrl: '',
     embedModel: '',
     embedDims: '1536',
-    embedKey: '',
+    secretArn: '',
+    roleArn: '',
     allowLoopback: false,
     enabled: true,
   };
@@ -129,7 +131,8 @@ export function createAutoRagFormFromPolicy(policy: AutoRagPolicy): AutoRagFormS
     embedUrl: policy.dense_embed?.endpoint_url ?? '',
     embedModel: policy.dense_embed?.model ?? '',
     embedDims: String(policy.dense_embed?.dimensions ?? 1536),
-    embedKey: '',
+    secretArn: policy.dense_embed?.credentials?.secret_arn ?? '',
+    roleArn: '',
     allowLoopback: Boolean(policy.dense_embed?.allow_local_loopback),
     enabled: policy.enabled,
   };
@@ -164,7 +167,9 @@ export function buildAutoRagPolicyPayload(
             endpoint_url: form.embedUrl.trim(),
             model: form.embedModel.trim(),
             dimensions: Math.max(1, Number(form.embedDims) || 1536),
-            ...(form.embedKey.trim() ? { api_key: form.embedKey.trim() } : {}),
+            ...(form.secretArn.trim() || form.roleArn.trim()
+              ? { credentials: { secret_arn: form.secretArn.trim(), role_arn: form.roleArn.trim() } }
+              : {}),
             allow_local_loopback: form.allowLoopback,
           },
         }
@@ -305,9 +310,9 @@ export function computeAutoRagPolicyChanges(
       before: { kind: 'none' },
       after: { kind: 'number', value: nextDense.dimensions },
     });
-    if (nextDense.api_key) {
+    if (nextDense.credentials?.secret_arn) {
       changes.push({
-        field: 'embed_key',
+        field: 'secret_arn',
         before: { kind: 'secret_unset' },
         after: { kind: 'secret_updated' },
       });
@@ -335,10 +340,10 @@ export function computeAutoRagPolicyChanges(
       before: { kind: 'number', value: prevDense.dimensions },
       after: { kind: 'removed' },
     });
-    if (prevDense.api_key) {
+    if (prevDense.credentials?.secret_arn) {
       changes.push({
-        field: 'embed_key',
-        before: { kind: 'secret_masked', value: prevDense.api_key },
+        field: 'secret_arn',
+        before: { kind: 'secret_arn', value: prevDense.credentials?.secret_arn },
         after: { kind: 'removed' },
       });
     }
@@ -371,18 +376,21 @@ export function computeAutoRagPolicyChanges(
         after: { kind: 'number', value: nextDense.dimensions },
       });
     }
-    const prevKeyValue: AutoRagFieldValue = prevDense.api_key
-      ? { kind: 'secret_masked', value: prevDense.api_key }
+    const prevKeyValue: AutoRagFieldValue = prevDense.credentials?.secret_arn
+      ? { kind: 'secret_arn', value: prevDense.credentials?.secret_arn }
       : { kind: 'secret_unset' };
-    if (nextDense.api_key) {
+    if (
+      nextDense.credentials?.secret_arn &&
+      (nextDense.credentials.secret_arn !== prevDense.credentials?.secret_arn || form.roleArn.trim())
+    ) {
       changes.push({
-        field: 'embed_key',
+        field: 'secret_arn',
         before: prevKeyValue,
         after: { kind: 'secret_updated' },
       });
-    } else if (prevDense.api_key && prevDense.endpoint_url !== nextDense.endpoint_url) {
+    } else if (prevDense.credentials?.secret_arn && !nextDense.credentials) {
       changes.push({
-        field: 'embed_key',
+        field: 'secret_arn',
         before: prevKeyValue,
         after: { kind: 'secret_cleared' },
       });

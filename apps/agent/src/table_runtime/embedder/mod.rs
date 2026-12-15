@@ -11,6 +11,9 @@ use transport::http_client::{
     Bytes, HttpClient, HttpClientConfig, HttpClientError, HttpRequest, SsrfSafeResolver, TlsMode,
 };
 use zeroize::Zeroizing;
+mod credentials;
+use credentials::Credential;
+pub(crate) use credentials::EmbeddingSecrets;
 
 const MAX_EMBED_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_EMBED_TIMEOUT: Duration = Duration::from_secs(15);
@@ -59,7 +62,7 @@ fn build_http_client(
 pub struct HttpChunkEmbedder {
     endpoint_url: String,
     model: String,
-    api_key: Option<Zeroizing<String>>,
+    credential: Option<Credential>,
     dimensions: usize,
     allow_local_loopback: bool,
     timeout: Duration,
@@ -78,10 +81,10 @@ impl HttpChunkEmbedder {
         Ok(Self {
             endpoint_url: config.endpoint_url.clone(),
             model: config.model.clone(),
-            api_key: config
-                .api_key
-                .as_ref()
-                .map(|k| Zeroizing::new(k.expose_secret().to_owned())),
+            credential: config.credentials.clone().map(|reference| Credential {
+                reference,
+                scope: None,
+            }),
             dimensions: config.dimensions,
             allow_local_loopback: config.allow_local_loopback,
             timeout: DEFAULT_EMBED_TIMEOUT,
@@ -109,8 +112,16 @@ impl HttpChunkEmbedder {
         Ok(self)
     }
 
-    fn scrub_secret(&self, msg: String) -> String {
-        scrub_secret_with(&self.api_key, msg)
+    pub(crate) fn with_credentials(
+        mut self,
+        client: Arc<EmbeddingSecrets>,
+        bucket: &str,
+        source: contracts::auto_rag::SourceOwner,
+    ) -> Self {
+        if let Some(credential) = &mut self.credential {
+            credential.scope = Some((client, bucket.into(), source));
+        }
+        self
     }
 
     fn post_json(&self, body: Vec<u8>) -> Result<Bytes> {
@@ -122,10 +133,11 @@ impl HttpChunkEmbedder {
             .body(Bytes::from(body))
             .timeout(self.timeout)
             .max_response_bytes(MAX_EMBED_RESPONSE_BYTES);
-        if let Some(token) = &self.api_key {
+        if let Some(credential) = &self.credential {
+            let token = credential.resolve()?;
             req = req
                 .bearer_auth(token.as_str())
-                .map_err(|e| Error::Backend(self.scrub_secret(e.to_string()).into()))?;
+                .map_err(|_| Error::backend_message("CredentialError"))?;
         }
 
         let resp = self
@@ -138,32 +150,15 @@ impl HttpChunkEmbedder {
                 HttpClientError::Timeout => Error::backend_message("embed request timed out"),
                 // The size limit carries no caller text, so transport's mapping is exact.
                 HttpClientError::BodyTooLarge(_) => Error::from(err),
-                // Everything else may echo request details; scrub the bearer secret.
-                other => Error::Backend(
-                    self.scrub_secret(format!("embed request failed: {other}"))
-                        .into(),
-                ),
+                _ => Error::backend_message("embed request failed"),
             })?;
 
         if !resp.status.is_success() {
-            let preview_len = resp.body.len().min(256);
-            let preview = String::from_utf8_lossy(&resp.body[..preview_len]);
             return Err(Error::Backend(
-                self.scrub_secret(format!(
-                    "embed endpoint returned HTTP {}: {preview}",
-                    resp.status.as_u16()
-                ))
-                .into(),
+                format!("embed endpoint returned HTTP {}", resp.status.as_u16()).into(),
             ));
         }
         Ok(resp.body)
-    }
-}
-
-fn scrub_secret_with(api_key: &Option<Zeroizing<String>>, msg: String) -> String {
-    match api_key {
-        Some(secret) if !secret.is_empty() => msg.replace(secret.as_str(), "[REDACTED]"),
-        _ => msg,
     }
 }
 
@@ -172,7 +167,10 @@ impl fmt::Debug for HttpChunkEmbedder {
         f.debug_struct("HttpChunkEmbedder")
             .field("endpoint_url", &self.endpoint_url)
             .field("model", &self.model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("dimensions", &self.dimensions)
             .field("allow_local_loopback", &self.allow_local_loopback)
             .field("timeout", &self.timeout)
@@ -194,9 +192,8 @@ impl ChunkEmbedder for HttpChunkEmbedder {
         .map_err(Error::backend)?;
 
         let resp_bytes = self.post_json(req_bytes)?;
-        let decoded: OpenAiEmbedResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
-            Error::Backend(self.scrub_secret(format!("invalid embed JSON: {e}")).into())
-        })?;
+        let decoded: OpenAiEmbedResponse = serde_json::from_slice(&resp_bytes)
+            .map_err(|_| Error::backend_message("invalid embed JSON"))?;
         if decoded.data.len() != texts.len() {
             return Err(Error::backend_message(
                 "embedding server returned mismatched vector count",
@@ -270,7 +267,7 @@ mod runtime_hygiene_tests {
             &EmbedEndpointConfig {
                 endpoint_url: format!("http://{addr}/v1/embeddings"),
                 model: "test-embed".into(),
-                api_key: None,
+                credentials: None,
                 dimensions: 2,
                 allow_local_loopback: true,
             },
