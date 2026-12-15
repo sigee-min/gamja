@@ -15,173 +15,45 @@ pub const PLATFORM_TABLE_PREFIX: &str = "_gamja.";
 /// Maximum number of tables accepted by a single `EnsurePlatformTables` request.
 pub const MAX_ENSURE_PLATFORM_TABLES: usize = 64;
 
-/// Canonical owning platform service for a `PlatformManaged` system table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PlatformService {
-    Idp,
-    Vault,
-    Auth,
-    S3,
-    Nfs,
-    Registry,
-    Webdav,
-    Autorag,
-    Shield,
-    Autopilot,
-    Sqs,
-    Rdb,
-    Csi,
-    Console,
-    Function,
-    Kvstore,
-    Table,
-    Branch,
-    Stack,
-    Rag,
-    System,
+macro_rules! services {
+    ($($variant:ident $name:literal $tag:literal $batch:tt $rows:tt)*) => {
+        /// Canonical owning platform service for a platform-managed system table.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum PlatformService {
+            $(#[serde(rename = $name)] $variant,)*
+        }
+
+        impl PlatformService {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $name,)* }
+            }
+
+            pub fn parse(raw: &str) -> Result<Self> {
+                match raw {
+                    $($name => Ok(Self::$variant),)*
+                    _ => Err(Error::InvalidArgument(
+                        format!("unknown platform service '{raw}'").into(),
+                    )),
+                }
+            }
+
+            pub(crate) const fn to_tag(self) -> u8 {
+                match self { $(Self::$variant => $tag,)* }
+            }
+
+            pub(crate) fn from_tag(tag: u8) -> Result<Self> {
+                match tag {
+                    $($tag => Ok(Self::$variant),)*
+                    _ => Err(Error::corruption("unknown platform service wire tag")),
+                }
+            }
+        }
+    };
 }
 
-impl PlatformService {
-    /// Complete ordered list of all platform services.
-    pub const ALL: &'static [Self] = &[
-        Self::Idp,
-        Self::Vault,
-        Self::Auth,
-        Self::S3,
-        Self::Nfs,
-        Self::Registry,
-        Self::Webdav,
-        Self::Autorag,
-        Self::Shield,
-        Self::Autopilot,
-        Self::Sqs,
-        Self::Rdb,
-        Self::Csi,
-        Self::Console,
-        Self::Function,
-        Self::Kvstore,
-        Self::Table,
-        Self::Branch,
-        Self::Stack,
-        Self::Rag,
-        Self::System,
-    ];
-
-    /// Canonical lowercase service identifier used in `_gamja.<service>.<table>` and ARNs.
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Idp => "idp",
-            Self::Vault => "vault",
-            Self::Auth => "auth",
-            Self::S3 => "s3",
-            Self::Nfs => "nfs",
-            Self::Registry => "registry",
-            Self::Webdav => "webdav",
-            Self::Autorag => "autorag",
-            Self::Shield => "shield",
-            Self::Autopilot => "autopilot",
-            Self::Sqs => "sqs",
-            Self::Rdb => "rdb",
-            Self::Csi => "csi",
-            Self::Console => "console",
-            Self::Function => "function",
-            Self::Kvstore => "kvstore",
-            Self::Table => "table",
-            Self::Branch => "branch",
-            Self::Stack => "stack",
-            Self::Rag => "rag",
-            Self::System => "system",
-        }
-    }
-
-    /// Parses a service name from its canonical lowercase identifier.
-    pub fn parse(raw: &str) -> Result<Self> {
-        match raw {
-            "idp" => Ok(Self::Idp),
-            "vault" => Ok(Self::Vault),
-            "auth" => Ok(Self::Auth),
-            "s3" => Ok(Self::S3),
-            "nfs" => Ok(Self::Nfs),
-            "registry" => Ok(Self::Registry),
-            "webdav" => Ok(Self::Webdav),
-            "autorag" => Ok(Self::Autorag),
-            "shield" => Ok(Self::Shield),
-            "autopilot" => Ok(Self::Autopilot),
-            "sqs" => Ok(Self::Sqs),
-            "rdb" => Ok(Self::Rdb),
-            "csi" => Ok(Self::Csi),
-            "console" => Ok(Self::Console),
-            "function" => Ok(Self::Function),
-            "kvstore" => Ok(Self::Kvstore),
-            "table" => Ok(Self::Table),
-            "branch" => Ok(Self::Branch),
-            "stack" => Ok(Self::Stack),
-            "rag" => Ok(Self::Rag),
-            "system" => Ok(Self::System),
-            _ => Err(Error::InvalidArgument(
-                format!("unknown platform service '{raw}'").into(),
-            )),
-        }
-    }
-
-    /// Canonical 1-byte wire tag used by `GJTB01` binary schema codecs.
-    #[inline]
-    pub(crate) const fn to_tag(self) -> u8 {
-        match self {
-            Self::Idp => 0,
-            Self::Vault => 1,
-            Self::Auth => 2,
-            Self::S3 => 3,
-            Self::Nfs => 4,
-            Self::Registry => 5,
-            Self::Webdav => 6,
-            Self::Autorag => 7,
-            Self::Shield => 8,
-            Self::Autopilot => 9,
-            Self::Sqs => 10,
-            Self::Rdb => 11,
-            Self::System => 12,
-            Self::Csi => 13,
-            Self::Console => 14,
-            Self::Function => 15,
-            Self::Kvstore => 16,
-            Self::Table => 17,
-            Self::Branch => 18,
-            Self::Stack => 19,
-            Self::Rag => 20,
-        }
-    }
-
-    /// Decodes a `GJTB01` wire tag into a [`PlatformService`].
-    pub(crate) fn from_tag(tag: u8) -> Result<Self> {
-        match tag {
-            0 => Ok(Self::Idp),
-            1 => Ok(Self::Vault),
-            2 => Ok(Self::Auth),
-            3 => Ok(Self::S3),
-            4 => Ok(Self::Nfs),
-            5 => Ok(Self::Registry),
-            6 => Ok(Self::Webdav),
-            7 => Ok(Self::Autorag),
-            8 => Ok(Self::Shield),
-            9 => Ok(Self::Autopilot),
-            10 => Ok(Self::Sqs),
-            11 => Ok(Self::Rdb),
-            12 => Ok(Self::System),
-            13 => Ok(Self::Csi),
-            14 => Ok(Self::Console),
-            15 => Ok(Self::Function),
-            16 => Ok(Self::Kvstore),
-            17 => Ok(Self::Table),
-            18 => Ok(Self::Branch),
-            19 => Ok(Self::Stack),
-            20 => Ok(Self::Rag),
-            _ => Err(Error::corruption("unknown platform service wire tag")),
-        }
-    }
-}
+super::super::platform_specs::catalog!(services);
 
 impl fmt::Display for PlatformService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
