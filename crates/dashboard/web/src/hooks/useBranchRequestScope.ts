@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
+import { parseAsOfMs } from '@/lib/asOf';
 import type { BranchRequestOptions } from '@/lib/types';
 import { useRequestScope } from './useLatestRequest';
 

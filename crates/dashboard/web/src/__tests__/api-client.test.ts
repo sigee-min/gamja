@@ -18,7 +18,6 @@ import {
   listAdminBranches,
   listAdminProjections,
   listUserAutoRag,
-  listUserBranches,
   listUserProjections,
   putUserTableItem,
   updateUserTableItem,
@@ -461,8 +460,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
       '/console/api/admin/branches?kind=bucket&target=ml-data',
     );
 
-    fetchMock.mockResolvedValueOnce(makeJsonResponse({ branches: [] }));
-    expect(await listUserBranches()).toEqual([]);
+
 
     fetchMock.mockResolvedValueOnce(makeJsonResponse({ projections: [] }));
     expect(await listAdminProjections('s3_bucket')).toEqual([]);
@@ -473,7 +471,6 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
 
   it.each([
     { label: 'admin branches', field: 'branches', list: () => listAdminBranches() },
-    { label: 'user branches', field: 'branches', list: () => listUserBranches() },
     { label: 'admin projections', field: 'projections', list: () => listAdminProjections() },
     { label: 'user projections', field: 'projections', list: () => listUserProjections() },
     { label: 'admin Auto-RAG', field: 'policies', list: () => listAdminAutoRag() },

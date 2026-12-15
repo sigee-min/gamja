@@ -37,6 +37,14 @@ stack_routes! {
     List: Get "/console/api/user/stack-branches" => LIST_BRANCHES,
     Get: Get "/console/api/user/stack-branches/get" => GET_BRANCH,
     Delete: Post "/console/api/user/stack-branches/delete" => DELETE_BRANCH,
+    Diff: Post "/console/api/user/stack-branches/diff" => DIFF_BRANCH,
+    Preview: Post "/console/api/user/stack-branches/preview" => MERGE_BRANCH,
+    Merge: Post "/console/api/user/stack-branches/merge" => MERGE_BRANCH,
+    Promote: Post "/console/api/user/stack-branches/promote" => MERGE_BRANCH,
+    Rollback: Post "/console/api/user/stack-branches/rollback" => ROLLBACK_BRANCH,
+    Points: Post "/console/api/user/stack-branches/points" => LIST_RESTORE_POINTS,
+    Fork: Post "/console/api/user/stack-branches/fork" => CREATE_BRANCH,
+
 }
 
 /// User Portal routes, compiled only into `gamja-console-user`.
@@ -253,42 +261,6 @@ pub(super) const USER_ROUTES: &[RouteRule] = &[
         "/delete",
         "cluster:HooksManage",
         B::HookPathSegment,
-    ),
-    exact_r(
-        M::Get,
-        "/console/api/user/branches",
-        contracts::iam_actions::branch::LIST_BRANCHES,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Post,
-        "/console/api/user/branches",
-        contracts::iam_actions::branch::CREATE_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::GetOrPost,
-        "/console/api/user/branches/diff",
-        contracts::iam_actions::branch::DIFF_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Post,
-        "/console/api/user/branches/merge",
-        contracts::iam_actions::branch::MERGE_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::Post,
-        "/console/api/user/branches/delete",
-        contracts::iam_actions::branch::DELETE_BRANCH,
-        B::BodyScoped,
-    ),
-    exact_r(
-        M::GetOrPost,
-        "/console/api/user/branches/resolve-as-of",
-        contracts::iam_actions::branch::GET_BRANCH,
-        B::BodyScoped,
     ),
     exact_r(
         M::Get,

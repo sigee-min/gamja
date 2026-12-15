@@ -1,3 +1,4 @@
+import { StackWorkspace, type Picker } from './StackWorkspace';
 import { useState, useEffect } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -20,6 +21,7 @@ import type { RdbTargetInput } from '@/lib/types/rdb';
 
 type Props = { locale: Locale; csrf: string; bucket: string | null; table: string | null };
 type TreeProps = {
+  picker?: Picker;
   current?: Selection;
   source: Source;
   search: string;
@@ -149,15 +151,22 @@ function ServiceTree(props: TreeProps) {
         <>
           {list.refreshing && <span>Loading…</span>}
           {list.error && <BrowserError error={list.error} />}
-          {list.data?.map((c) =>
-            source.service === 'RDB' && c.kind === 'cluster' ? (
-              <p className="pl-4 text-muted" key={c.id}>
-                {c.name}
-              </p>
-            ) : (
-              <Branch load={load} key={c.id} {...props} container={c} />
-            ),
-          )}
+          {list.data
+            ?.filter((c) => !props.picker || !search || c.name.toLowerCase().includes(search))
+            .map((c) =>
+              source.service === 'RDB' && c.kind === 'cluster' ? (
+                <p className="pl-4 text-muted" key={c.id}>
+                  {c.name}
+                </p>
+              ) : props.picker ? (
+                <label key={c.id} className={node}>
+                  <input type="checkbox" {...props.picker(source.service, c.id)} />
+                  {c.name}
+                </label>
+              ) : (
+                <Branch load={load} key={c.id} {...props} container={c} />
+              ),
+            )}
           {!list.refreshing && !list.error && !list.data?.length && (
             <p className="pl-4 text-muted">No accessible resources</p>
           )}
@@ -168,11 +177,10 @@ function ServiceTree(props: TreeProps) {
 }
 
 export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
-  const [target, setTarget] = useState<RdbTargetInput>();
   const [selection, select] = useState<Selection>();
-  const [search, setSearch] = useState('');
-  const [rdbOpen, setRdbOpen] = useState(false);
-  const [connection, reconnect] = useState(0);
+  const initialStack =
+    new URLSearchParams(window.location.hash.split('?')[1]).get('stack') ?? undefined;
+  const [workspace, setWorkspace] = useState(!!initialStack);
   const grid = selection && (
     <Grid
       key={JSON.stringify([selection.source.service, selection.collection])}
@@ -180,114 +188,172 @@ export default function DataBrowser({ locale, csrf, bucket, table }: Props) {
     />
   );
   return (
-    <section className="grid items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
-      <nav
-        aria-label="Data sources"
-        className="space-y-2 rounded-xl border border-line bg-surface p-3"
-      >
-        <form
-          className="flex gap-1"
-          onSubmit={(e) => {
-            e.preventDefault();
-            setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase());
-          }}
+    <>
+      <div className="mb-3 flex gap-2">
+        <Button
+          aria-pressed={!workspace}
+          variant={workspace ? 'ghost' : 'secondary'}
+          onClick={() => setWorkspace(false)}
         >
-          <Input
-            name="search"
-            aria-label="Resource name"
-            placeholder="Resource name"
-            type="search"
-            onChange={(e) => {
-              if (!e.target.value) setSearch('');
-            }}
-          />
-          <Button size="sm" type="submit">
-            Search
-          </Button>
-        </form>
-        {services.map((service) => {
-          const initial = service === 'S3' ? bucket : service === 'Table' ? table : null;
-          const props = {
-            current: selection,
-            source: { service, csrf, target: service === 'RDB' ? target : undefined },
-            initial,
-            search,
-            select,
-          };
-          if (service !== 'RDB') return <ServiceTree key={service} {...props} />;
-          return (
-            <div key={service}>
-              <button
-                className={node + ' font-medium'}
-                aria-expanded={rdbOpen || !!search}
-                onClick={() => setRdbOpen(!rdbOpen)}
-              >
-                <Disclosure open={rdbOpen || !!search} />
-                RDB
-              </button>
-              {(rdbOpen || search) && (
-                <div className="pl-3">
-                  <form
-                    className="space-y-1"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      const data = new FormData(e.currentTarget);
-                      setTarget({
-                        resource_arn: String(data.get('resource')),
-                        secret_arn: String(data.get('secret')),
-                        database: String(data.get('database')) || undefined,
-                      });
-                      reconnect(connection + 1);
-                      select(undefined);
-                    }}
-                  >
-                    <Input
-                      name="resource"
-                      aria-label="Resource ARN"
-                      placeholder="Resource ARN"
-                      defaultValue={target?.resource_arn}
-                      required
-                    />
-                    <Input
-                      name="secret"
-                      aria-label="Secret ARN"
-                      placeholder="Secret ARN"
-                      defaultValue={target?.secret_arn}
-                      required
-                    />
-                    <Input
-                      name="database"
-                      aria-label="Database"
-                      placeholder="postgres"
-                      defaultValue={target?.database}
-                    />
-                    <Button type="submit" size="sm">
-                      Connect
-                    </Button>
-                  </form>
-                  {target && <ServiceTree key={connection} {...props} />}
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </nav>
-      {selection?.source.service === 'S3' ? (
-        <BucketTools
-          key={selection.collection.container_id}
-          csrfToken={csrf}
+          Data browser
+        </Button>
+        <Button
+          aria-pressed={workspace}
+          variant={workspace ? 'secondary' : 'ghost'}
+          onClick={() => setWorkspace(true)}
+        >
+          Branch stacks
+        </Button>
+      </div>
+      {workspace ? (
+        <StackWorkspace
+          initialStack={initialStack}
+          csrf={csrf}
           locale={locale}
-          selectedBucket={selection.collection.container_id}
-        >
-          {grid}
-        </BucketTools>
+          resources={(picker) => (
+            <Sources csrf={csrf} bucket={null} table={null} select={() => {}} picker={picker} />
+          )}
+        />
       ) : (
-        (grid ?? (
-          <div className="rounded-xl border border-line bg-surface p-8 text-muted">
-            Select a collection to browse its rows.
-          </div>
-        ))
+        <section className="grid items-start gap-4 text-sm lg:grid-cols-[17rem_minmax(0,1fr)]">
+          <Sources
+            csrf={csrf}
+            bucket={bucket}
+            table={table}
+            selection={selection}
+            select={select}
+          />
+          {selection?.source.service === 'S3' ? (
+            <BucketTools
+              key={selection.collection.container_id}
+              csrfToken={csrf}
+              locale={locale}
+              selectedBucket={selection.collection.container_id}
+            >
+              {grid}
+            </BucketTools>
+          ) : (
+            (grid ?? (
+              <div className="rounded-xl border border-line bg-surface p-8 text-muted">
+                Select a collection to browse its rows.
+              </div>
+            ))
+          )}
+        </section>
       )}
-    </section>
+    </>
+  );
+}
+
+function Sources({
+  csrf,
+  bucket,
+  table,
+  selection,
+  select,
+  picker,
+}: Omit<Props, 'locale'> & {
+  selection?: Selection;
+  select: (s?: Selection) => void;
+  picker?: Picker;
+}) {
+  const [target, setTarget] = useState<RdbTargetInput>();
+  const [search, setSearch] = useState('');
+  const [rdbOpen, setRdbOpen] = useState(false);
+  const [connection, reconnect] = useState(0);
+  return (
+    <nav
+      aria-label="Data sources"
+      className="space-y-2 rounded-xl border border-line bg-surface p-3"
+    >
+      <form
+        className="flex gap-1"
+        onSubmit={(e) => {
+          e.preventDefault();
+          setSearch(String(new FormData(e.currentTarget).get('search')).trim().toLowerCase());
+        }}
+      >
+        <Input
+          name="search"
+          aria-label="Resource name"
+          placeholder="Resource name"
+          type="search"
+          onChange={(e) => {
+            if (!e.target.value) setSearch('');
+          }}
+        />
+        <Button size="sm" type="submit">
+          Search
+        </Button>
+      </form>
+      {services.map((service) => {
+        if (picker && service === 'KV') return null;
+        const initial = service === 'S3' ? bucket : service === 'Table' ? table : null;
+        const props = {
+          current: selection,
+          picker,
+          source: { service, csrf, target: service === 'RDB' ? target : undefined },
+          initial,
+          search,
+          select,
+        };
+        if (service !== 'RDB') return <ServiceTree key={service} {...props} />;
+        return (
+          <div key={service}>
+            <button
+              className={node + ' font-medium'}
+              aria-expanded={rdbOpen || !!search}
+              onClick={() => setRdbOpen(!rdbOpen)}
+            >
+              <Disclosure open={rdbOpen || !!search} />
+              RDB
+            </button>
+            {(rdbOpen || search) && (
+              <div className="pl-3">
+                <form
+                  className="space-y-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const data = new FormData(e.currentTarget);
+                    setTarget({
+                      resource_arn: String(data.get('resource')),
+                      secret_arn: String(data.get('secret')),
+                      database: String(data.get('database')) || undefined,
+                    });
+                    reconnect(connection + 1);
+                    select(undefined);
+                  }}
+                >
+                  <Input
+                    name="resource"
+                    aria-label="Resource ARN"
+                    placeholder="Resource ARN"
+                    defaultValue={target?.resource_arn}
+                    required
+                  />
+                  <Input
+                    name="secret"
+                    aria-label="Secret ARN"
+                    placeholder="Secret ARN"
+                    defaultValue={target?.secret_arn}
+                    required
+                  />
+                  <Input
+                    name="database"
+                    aria-label="Database"
+                    placeholder="postgres"
+                    defaultValue={target?.database}
+                  />
+                  <Button type="submit" size="sm">
+                    Connect
+                  </Button>
+                </form>
+                {target && <ServiceTree key={connection} {...props} />}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </nav>
   );
 }

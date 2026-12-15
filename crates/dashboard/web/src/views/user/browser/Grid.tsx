@@ -1,3 +1,4 @@
+import { putUserTableItem } from '@/lib/api/tables';
 import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -191,6 +192,10 @@ export function Grid({ selection }: { selection: Selection }) {
           selection={selection}
           row={selected}
           fields={fields}
+          saved={() => {
+            select(undefined);
+            void reload();
+          }}
           close={() => select(undefined)}
         />
       )}
@@ -203,11 +208,13 @@ function Detail({
   row,
   fields,
   close,
+  saved,
 }: {
   selection: Selection;
   row: Cell[];
   fields: Page['schema']['fields'];
   close: () => void;
+  saved: () => void;
 }) {
   const [cursor, setCursor] = useState<string>();
   const [message, setMessage] = useState('');
@@ -217,6 +224,7 @@ function Detail({
       jsonPost<{ item: Cell[] | null }>(url, body, selection.source.csrf, {
         signal,
         timeoutMs: 16000,
+        branchName: selection.source.branchName,
       }),
     [cursor],
     { key: cursor },
@@ -236,6 +244,9 @@ function Detail({
   const quote = (s: string) => "'" + s.replaceAll("'", "'\\''") + "'";
   const cli =
     'curl -H ' +
+    (selection.source.branchName
+      ? quote('x-gamja-branch: ' + selection.source.branchName) + ' -H '
+      : '') +
     quote('Origin: ' + window.location.origin) +
     ' --cookie "$CONSOLE_COOKIE" -H "X-CSRF-Token: $CSRF_TOKEN" --json ' +
     quote(JSON.stringify(body)) +
@@ -275,6 +286,9 @@ function Detail({
               <pre className="whitespace-pre-wrap break-all rounded bg-canvas p-3 text-xs">
                 {json}
               </pre>
+              {selection.source.branchName && !!item.item && (
+                <BranchEditor selection={selection} value={item.item} saved={saved} />
+              )}
               {next && next.type === 'string' && (
                 <Button onClick={() => setCursor(next.value)}>More values</Button>
               )}
@@ -283,5 +297,52 @@ function Detail({
         </SheetBody>
       </SheetContent>
     </Sheet>
+  );
+}
+
+function BranchEditor({
+  selection,
+  value,
+  saved,
+}: {
+  selection: Selection;
+  value: unknown;
+  saved: () => void;
+}) {
+  const [error, setError] = useState<Error>();
+  const [busy, setBusy] = useState(false);
+  const { branchName, csrf } = selection.source;
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={async (e) => {
+        e.preventDefault();
+        if (!branchName || busy) return;
+        setBusy(true);
+        try {
+          const item = JSON.parse(String(new FormData(e.currentTarget).get('item')));
+          await putUserTableItem(selection.collection.container_id, item, csrf, { branchName });
+          saved();
+        } catch (e) {
+          setError(toError(e));
+          setBusy(false);
+        }
+      }}
+    >
+      <label>
+        Branch item (DynamoDB JSON)
+        <textarea
+          className="w-full rounded border border-line bg-canvas p-2 font-mono text-xs"
+          name="item"
+          rows={12}
+          required
+          defaultValue={JSON.stringify(value, null, 2)}
+        />
+      </label>
+      {error && <BrowserError error={error} />}
+      <Button type="submit" disabled={busy}>
+        Save to branch
+      </Button>
+    </form>
   );
 }

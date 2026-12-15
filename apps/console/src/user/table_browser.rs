@@ -19,6 +19,7 @@ struct Tables<'a> {
     auth: &'a UserHttpAuth,
     vector: bool,
     partition: Option<String>,
+    branch: Option<&'a str>,
 }
 
 impl UserOpsService {
@@ -27,6 +28,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         path: Option<&str>,
         vector: bool,
+        branch: Option<&str>,
         req: Request,
     ) -> ApiResult<Json> {
         let (table, partition) = match &req {
@@ -51,6 +53,7 @@ impl UserOpsService {
             auth,
             vector,
             partition,
+            branch,
         })
         .await
         .map_err(map_data_source_error)
@@ -207,7 +210,7 @@ impl DataSource for Tables<'_> {
             sk: None,
             cursor: r.cursor.clone(),
             limit: Some(r.limit as usize),
-            branch_name: None,
+            branch_name: self.branch.map(str::to_owned),
             as_of_ms: None,
         };
         let (s, page) = self
@@ -245,7 +248,7 @@ impl DataSource for Tables<'_> {
             sk: part("sk"),
             cursor: None,
             limit: Some(1),
-            branch_name: None,
+            branch_name: self.branch.map(str::to_owned),
             as_of_ms: None,
         };
         let (s, page) = self

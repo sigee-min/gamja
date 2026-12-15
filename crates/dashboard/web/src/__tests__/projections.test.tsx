@@ -19,7 +19,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getSnapshot: vi.fn(),
     request: vi.fn(),
     listAdminBranches: vi.fn(),
-    listUserBranches: vi.fn(),
     listAdminProjections: vi.fn(),
     deleteAdminProjection: vi.fn(),
     listUserProjections: vi.fn(),
@@ -216,7 +215,6 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminBranches).mockResolvedValue([]);
-    vi.mocked(api.listUserBranches).mockResolvedValue([]);
     vi.mocked(api.getUserEndpoints).mockResolvedValue({
       s3: 'https://s3.gamja.local',
       nfs: '10.0.0.10:2049',

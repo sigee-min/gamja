@@ -52,7 +52,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     presignUserObject: vi.fn(),
     getUserTables: vi.fn(),
     getUserEndpoints: vi.fn(),
-    listUserBranches: vi.fn().mockResolvedValue([]),
     queryUserTableItems: vi.fn(),
     putUserTableItem: vi.fn(),
     updateUserTableItem: vi.fn(),

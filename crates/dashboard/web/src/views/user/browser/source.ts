@@ -15,7 +15,12 @@ import type {
 export type { Container, Collection, Cell, Page };
 export const services = ['S3', 'Table', 'RDB', 'KV', 'Vector'] as const;
 export type Service = (typeof services)[number];
-export type Source = { service: Service; csrf: string; target?: RdbTargetInput };
+export type Source = {
+  service: Service;
+  csrf: string;
+  target?: RdbTargetInput;
+  branchName?: string;
+};
 export type Selection = { source: Source; collection: Collection };
 const root = '/console/api/user/';
 function path(service: Service, id?: string) {
@@ -96,7 +101,7 @@ export async function page(
     path(service, c.container_id),
     { operation: 'page', request: { collection: c, limit, cursor }, partition: query || undefined },
     csrf,
-    { signal },
+    { signal, branchName: selection.source.branchName },
   );
 }
 

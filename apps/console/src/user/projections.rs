@@ -170,7 +170,7 @@ impl UserOpsService {
                 if &proof.branch.branch_id != branch_id {
                     return Err(model::Error::conflict("projection origin changed").into());
                 }
-                self.authorize_persisted_branch(auth, &proof.branch, &caller, is_admin, false)
+                self.authorize_persisted_branch(auth, &proof.branch, &caller, is_admin)
                     .await?;
                 Some(proof)
             }

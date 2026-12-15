@@ -17,7 +17,6 @@ vi.mock('@/lib/api', async (importOriginal) => {
     getSnapshot: vi.fn(),
     request: vi.fn(),
     listAdminBranches: vi.fn(),
-    listUserBranches: vi.fn(),
     listAdminProjections: vi.fn(),
     listUserProjections: vi.fn(),
     listAdminAutoRag: vi.fn(),
@@ -121,7 +120,6 @@ describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminBranches).mockResolvedValue([]);
-    vi.mocked(api.listUserBranches).mockResolvedValue([]);
     vi.mocked(api.listAdminProjections).mockResolvedValue([]);
     vi.mocked(api.listUserProjections).mockResolvedValue([]);
     vi.mocked(api.getUserEndpoints).mockResolvedValue({ s3: 'https://s3.gamja.local' });

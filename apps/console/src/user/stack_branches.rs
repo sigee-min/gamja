@@ -5,13 +5,78 @@ use crate::{
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
 use contracts::branch_stack::{
-    CreateStackReq, ListStackReq, Page, RequiredPermission, StackAuthContext,
-    StackBranchAuthorizer, StackBranchPort, StackRef, required_create_permissions,
-    required_delete_permission, required_get_permission, required_list_permission,
-    validate_stack_name,
+    Page, RequiredPermission, StackAuthContext, StackBranchAuthorizer, StackBranchPort,
+    StackMember, StackRef, required_create_permissions, required_delete_permission,
+    required_get_permission, required_list_permission, validate_stack_name,
 };
 use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
 use model::Error;
+
+use serde::{Serialize, Serializer, ser::SerializeMap};
+// Console responses historically use lexicographic JSON keys. Borrow the fields
+// in that order without changing the contract's serialization for other clients.
+struct Ordered<'a, T>(&'a T);
+
+impl<T> Serialize for Ordered<'_, Vec<T>>
+where
+    for<'a> Ordered<'a, T>: Serialize,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(Ordered))
+    }
+}
+
+// Exhaustive destructuring makes new contract fields a compile-time decision.
+macro_rules! ordered_record {
+    ($record:ty, $pattern:ident {  $($field:ident $(: $wrap:ident)?),+ $(,)? $(; skip $hidden:ident)? }) => {
+        impl Serialize for Ordered<'_, $record> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let $pattern { $($field),+ $(, $hidden: _)? } = self.0;
+                let mut map = serializer.serialize_map(None)?;
+                $(map.serialize_entry(stringify!($field), &$($wrap)?($field))?;)+
+                map.end()
+            }
+        }
+    };
+}
+
+ordered_record!(
+    Page<StackRef>,
+    Page {
+        items: Ordered,
+        next_cursor
+    }
+);
+ordered_record!(
+    StackRef,
+    StackRef {
+        account,
+        arn,
+        as_of_ms,
+        created_at_ms,
+        error,
+        members: Ordered,
+        name,
+        owner_principal,
+        region,
+        stack_id,
+        state,
+        step,
+        updated_at_ms; skip owner
+    }
+);
+ordered_record!(
+    StackMember,
+    StackMember {
+        base_generation,
+        base_timestamp_ms,
+        branch_id,
+        resource,
+        resource_id,
+        service,
+        shard_id,
+    }
+);
 
 fn backing_stack(name: &str) -> bool {
     name.strip_prefix("restore-")
@@ -26,56 +91,66 @@ fn public_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-struct ConsoleStackAuthorizer<'a> {
-    ops: &'a UserOpsService,
-    caller: &'a UserHttpAuth,
-}
-
-impl StackBranchAuthorizer for ConsoleStackAuthorizer<'_> {
-    type Error = UserApiError;
-
-    async fn authorize(&self, permissions: &[RequiredPermission]) -> ApiResult<()> {
-        let checks = permissions
-            .iter()
-            .map(|p| (p.action, p.resource_arn.clone()))
-            .collect::<Vec<_>>();
-        crate::shared::auth_gate::require_ordered(
-            &self.ops.authority,
-            self.caller,
-            checks,
-            "stack branch access denied by IAM policy",
-        )
-        .await
-    }
-}
-
 // The signed route must enforce the STS session policy and inline policy
 // in addition to the role policy. Portal callers keep the cookie gate.
-struct SignedAuthorizer<'a> {
+struct BranchAuthorizer<'a> {
+    caller: &'a UserHttpAuth,
     images: bool,
     ops: &'a UserOpsService,
-    session: std::sync::Arc<auth::sts::SigningSession>,
+    session: Option<std::sync::Arc<auth::sts::SigningSession>>,
 }
-impl StackBranchAuthorizer for SignedAuthorizer<'_> {
+impl StackBranchAuthorizer for BranchAuthorizer<'_> {
     type Error = UserApiError;
     async fn authorize(&self, permissions: &[RequiredPermission]) -> ApiResult<()> {
         let session = self.session.clone();
+        let cookie_principal = if session.is_none() {
+            let checks = permissions
+                .iter()
+                .map(|p| (p.action, p.resource_arn.clone()))
+                .collect::<Vec<_>>();
+            crate::shared::auth_gate::require_ordered(
+                &self.ops.authority,
+                self.caller,
+                checks,
+                "stack branch access denied by IAM policy",
+            )
+            .await?;
+            if !self.images {
+                return Ok(());
+            }
+            Some(
+                self.ops
+                    .authority
+                    .console_action_principal(&self.caller.cookie, &self.caller.csrf_token, None)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let checks = permissions.to_vec();
         let authorizer = self.images.then(|| self.ops.authority.authorizer().clone());
         self.ops
             .authority
             .run_authz_blocking(move || {
                 for p in checks {
-                    if !session.allows(p.action, &p.resource_arn)? {
+                    if let Some(session) = &session
+                        && !session.allows(p.action, &p.resource_arn)?
+                    {
                         return Err(Error::Unauthorized);
                     }
                     if let Some(ref authorizer) = authorizer {
-                        let principal = session.authz_principal().ok_or(Error::Unauthorized)?;
+                        let principal = session
+                            .as_ref()
+                            .and_then(|s| s.authz_principal())
+                            .or(cookie_principal.as_ref())
+                            .ok_or(Error::Unauthorized)?;
                         let mut request =
                             authorizer.control_plane_request(p.action, &p.resource_arn)?;
-                        request.email_verified = session.email_verified();
-                        request.inline_policy_json = session.inline_policy_json();
-                        request.session_policy_json = session.session_policy_json();
+                        if let Some(session) = &session {
+                            request.email_verified = session.email_verified();
+                            request.inline_policy_json = session.inline_policy_json();
+                            request.session_policy_json = session.session_policy_json();
+                        }
                         // Full images have no projection or leading-key/tag evidence.
                         // Reject policies needing that evidence before owner reads.
                         request.tag_loader = Some(&|_| Err(Error::Unauthorized));
@@ -91,7 +166,7 @@ impl StackBranchAuthorizer for SignedAuthorizer<'_> {
     }
 }
 
-impl SignedAuthorizer<'_> {
+impl BranchAuthorizer<'_> {
     // A wildcard member check alone cannot exclude a per-object deny.
     async fn authorize_images(
         &self,
@@ -152,17 +227,31 @@ impl UserOpsService {
         region: &str,
         request: contracts::branch_stack::BranchRequest,
     ) -> ApiResult<http::Response<crate::shared::http::BoxBody>> {
+        self.dispatch_branch(caller, Some(session), Some(region), request)
+            .await
+    }
+
+    async fn dispatch_branch(
+        &self,
+        caller: &UserHttpAuth,
+        session: Option<auth::sts::SigningSession>,
+        region: Option<&str>,
+        request: contracts::branch_stack::BranchRequest,
+    ) -> ApiResult<http::Response<crate::shared::http::BoxBody>> {
         use crate::shared::http::json_response;
         use contracts::branch_stack::{BranchRequest::*, MainScope, Promote};
         let mut ctx = self.stack_context(caller).await?;
-        if !ctx.region.is_empty() && ctx.region != region {
-            return Err(Error::Unauthorized.into());
+        if let Some(region) = region {
+            if !ctx.region.is_empty() && ctx.region != region {
+                return Err(Error::Unauthorized.into());
+            }
+            ctx.region = region.to_owned();
         }
-        ctx.region = region.to_owned();
-        let auth = SignedAuthorizer {
+        let auth = BranchAuthorizer {
             images: matches!(&request, DiffBranch(_, req) if req.detail),
             ops: self,
-            session: std::sync::Arc::new(session),
+            caller,
+            session: session.map(std::sync::Arc::new),
         };
         macro_rules! admitted {
             ($method:ident, $admission:expr) => {{
@@ -187,6 +276,16 @@ impl UserOpsService {
                 }
             }};
         }
+        // Preserve the public API's qualified owner and the portal's audit label only.
+        macro_rules! stack_response {
+            ($value:expr) => {
+                if region.is_some() {
+                    Ok(json_response(&$value)?)
+                } else {
+                    Ok(json_response(&Ordered(&$value))?)
+                }
+            };
+        }
         let main = |members| MainScope::new(members).map_err(Error::from);
         match request {
             CreateBranch(req) => {
@@ -199,7 +298,7 @@ impl UserOpsService {
                     client.create(&ctx, req).map_err(Error::from)
                 })
                 .await?;
-                Ok(json_response(&value)?)
+                stack_response!(value)
             }
             GetBranch(name) => {
                 public_name(&name)?;
@@ -210,7 +309,7 @@ impl UserOpsService {
                     client.get(&ctx, &name).map_err(Error::from)
                 })
                 .await?;
-                Ok(json_response(&value)?)
+                stack_response!(value)
             }
             ListBranches(req) => {
                 auth.authorize(&[required_list_permission(&ctx)]).await?;
@@ -220,7 +319,7 @@ impl UserOpsService {
                 })
                 .await?;
                 page.items.retain(|s| !backing_stack(&s.name));
-                Ok(json_response(&page)?)
+                stack_response!(page)
             }
             DeleteBranch(name) => {
                 public_name(&name)?;
@@ -231,7 +330,11 @@ impl UserOpsService {
                     client.delete(&ctx, &name).map_err(Error::from)
                 })
                 .await?;
-                Ok(json_response(&())?)
+                if region.is_some() {
+                    Ok(json_response(&())?)
+                } else {
+                    Ok(json_response(&serde_json::json!({ "deleted":true }))?)
+                }
             }
             DiffBranch(scope, req) => {
                 public_name(&scope.name)?;
@@ -303,92 +406,105 @@ impl UserOpsService {
         Ok(ctx)
     }
 
-    async fn authorize_stack_create(
+    pub(crate) async fn console_branch(
         &self,
         caller: &UserHttpAuth,
-        req: &CreateStackReq,
-    ) -> ApiResult<StackAuthContext> {
-        let ctx = self.stack_context(caller).await?;
-        ConsoleStackAuthorizer { ops: self, caller }
-            .authorize(&required_create_permissions(&ctx, req))
-            .await?;
-        Ok(ctx)
-    }
-
-    pub(crate) async fn user_create_stack_branch(
-        &self,
-        caller: &UserHttpAuth,
-        req: CreateStackReq,
-    ) -> ApiResult<StackRef> {
-        public_name(&req.name)?;
-        req.validate().map_err(Error::from)?;
-        let ctx = self.authorize_stack_create(caller, &req).await?;
-        let client = self.pool.branch_client()?;
-        Ok(spawn_blocking_mutation("create stack branch", move || {
-            client.create(&ctx, req).map_err(Error::from)
-        })
-        .await?)
-    }
-
-    pub(crate) async fn user_get_stack_branch(
-        &self,
-        caller: &UserHttpAuth,
-        name: String,
-    ) -> ApiResult<StackRef> {
-        public_name(&name)?;
-        let ctx = self.stack_context(caller).await?;
-        ConsoleStackAuthorizer { ops: self, caller }
-            .authorize(&[required_get_permission(&ctx, &name)])
-            .await?;
-
-        let client = self.pool.branch_client()?;
-        Ok(spawn_blocking_read("get stack branch", move || {
-            client.get(&ctx, &name).map_err(Error::from)
-        })
-        .await?)
-    }
-
-    pub(crate) async fn user_list_stack_branches(
-        &self,
-        caller: &UserHttpAuth,
-        req: ListStackReq,
-    ) -> ApiResult<Page<StackRef>> {
-        let ctx = self.stack_context(caller).await?;
-        ConsoleStackAuthorizer { ops: self, caller }
-            .authorize(&[required_list_permission(&ctx)])
-            .await?;
-
-        let client = self.pool.branch_client()?;
-        Ok(spawn_blocking_read("list stack branches", move || {
-            let mut page = client.list(&ctx, req).map_err(Error::from)?;
-            page.items.retain(|s| !backing_stack(&s.name));
-            Ok(page)
-        })
-        .await?)
-    }
-
-    pub(crate) async fn user_delete_stack_branch(
-        &self,
-        caller: &UserHttpAuth,
-        name: String,
-    ) -> ApiResult<()> {
-        public_name(&name)?;
-        let ctx = self.stack_context(caller).await?;
-        ConsoleStackAuthorizer { ops: self, caller }
-            .authorize(&[required_delete_permission(&ctx, &name)])
-            .await?;
-
-        let client = self.pool.branch_client()?;
-        Ok(spawn_blocking_mutation("delete stack branch", move || {
-            client.delete(&ctx, &name).map_err(Error::from)
-        })
-        .await?)
+        request: contracts::branch_stack::BranchRequest,
+    ) -> ApiResult<http::Response<crate::shared::http::BoxBody>> {
+        let session = match caller.signing_access_key.as_deref() {
+            Some(key) => Some(
+                self.authority
+                    .signing_session(key)
+                    .await?
+                    .ok_or(Error::Unauthorized)?,
+            ),
+            None if !caller.cookie.is_empty() => None,
+            None => return Err(Error::Unauthorized.into()),
+        };
+        self.dispatch_branch(caller, session, None, request)
+            .await
+            .map_err(|error| match error {
+                UserApiError::Core(Error::Unauthorized) => {
+                    UserApiError::Forbidden("stack branch access denied by IAM policy")
+                }
+                other => other,
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::http::json_response;
+    use contracts::{
+        branch::BranchId,
+        branch_stack::{BranchRequest, CreateStackReq, MAX_STACK_PAGE_LIMIT, StackState},
+    };
+    use http_body_util::BodyExt;
+    fn stack_page(rows: usize, members: usize) -> Page<StackRef> {
+        Page {
+            items: (0..rows)
+                .map(|i| StackRef {
+                    stack_id: format!("id-{i}"),
+                    name: format!("stack-{i}"),
+                    account: "account".into(),
+                    region: "region".into(),
+                    arn: format!("arn:gamja:branch:region:account:stack/{i}"),
+                    as_of_ms: 12,
+                    state: StackState::Ready,
+                    step: 3,
+                    members: (0..members)
+                        .map(|j| StackMember {
+                            service: MemberService::Table,
+                            resource: format!("table-{j}"),
+                            shard_id: (j % 4) as u32,
+                            resource_id: format!("resource-{j}"),
+                            branch_id: BranchId::parse("preview").unwrap(),
+                            base_timestamp_ms: 10,
+                            base_generation: 11,
+                        })
+                        .collect(),
+                    created_at_ms: 13,
+                    updated_at_ms: 14,
+                    owner_principal: "owner".into(),
+                    owner: None,
+                    error: None,
+                })
+                .collect(),
+            next_cursor: (rows == 2).then(|| "a&b=c".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn stack_page_preserves_wire_bytes_without_tree_allocations() {
+        for (rows, members) in [
+            (0, 0),
+            (2, 4),
+            (MAX_STACK_PAGE_LIMIT as usize, MAX_STACK_MEMBERS),
+        ] {
+            let page = stack_page(rows, members);
+            let mut expected = None;
+            let baseline = allocation_counter::measure(|| {
+                expected = Some(json_response(&serde_json::to_value(&page).unwrap()).unwrap());
+            });
+            let mut actual = None;
+            let direct = allocation_counter::measure(|| {
+                actual = Some(json_response(&Ordered(&page)).unwrap());
+            });
+            let (expected, actual) = (expected.unwrap(), actual.unwrap());
+            assert_eq!(actual.status(), expected.status());
+            assert_eq!(actual.headers(), expected.headers());
+            let bytes = actual.into_body().collect().await.unwrap().to_bytes();
+            assert!(bytes == expected.into_body().collect().await.unwrap().to_bytes());
+            assert!(direct.count_total < baseline.count_total);
+            assert!(direct.bytes_total < baseline.bytes_total);
+            eprintln!(
+                "{rows} rows: allocations {} -> {}, bytes {} -> {}",
+                baseline.count_total, direct.count_total, baseline.bytes_total, direct.bytes_total
+            );
+        }
+    }
+
     use crate::shared::auth_gate::{
         AUTHORIZATION_TRACE, AuthorizationTrace, ensure_root_admin_role,
     };
@@ -483,13 +599,23 @@ mod tests {
                     gateway_kit::http::with_request_id_span(id, async {
                         if deny.is_some() {
                             assert!(matches!(
-                                ops.user_create_stack_branch(&caller, req).await,
+                                ops.console_branch(&caller, BranchRequest::CreateBranch(req))
+                                    .await,
                                 Err(UserApiError::Forbidden(
                                     "stack branch access denied by IAM policy"
                                 ))
                             ));
                         } else {
-                            ops.authorize_stack_create(&caller, &req).await.unwrap();
+                            let ctx = ops.stack_context(&caller).await.unwrap();
+                            BranchAuthorizer {
+                                images: false,
+                                session: None,
+                                ops: &ops,
+                                caller: &caller,
+                            }
+                            .authorize(&required_create_permissions(&ctx, &req))
+                            .await
+                            .unwrap();
                         }
                     }),
                 )
@@ -514,7 +640,9 @@ mod tests {
         }
 
         use contracts::branch_stack::{Promote, RollbackReq, StackBranchError, StackScope};
-        let auth = ConsoleStackAuthorizer {
+        let auth = BranchAuthorizer {
+            images: false,
+            session: None,
             ops: &ops,
             caller: &caller,
         };

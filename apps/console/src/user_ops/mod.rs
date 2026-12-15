@@ -494,10 +494,7 @@ pub(crate) mod tests {
         use crate::{branch_ops::InMemoryBranchBackend, router::user::UserHttpAuth};
         use contracts::{
             authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-            branch::{
-                AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
-                MergeBranchReq, MergeStrategy,
-            },
+            branch::{BranchId, BranchScope, CreateBranchReq},
             unified_view::{
                 CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
                 ProjectionRbacScope, ProjectionSource,
@@ -637,25 +634,27 @@ pub(crate) mod tests {
             authz_principal: None,
         };
 
-        // Tenant A creates a bucket branch on `shared-bucket` AND a namespace branch on `tenant-a`.
-        let a_bucket_id = BranchId::parse("tenant-a/b1").unwrap();
-        let a_created = ops
-            .user_create_branch(
-                &tenant_a,
-                CreateBranchReq {
-                    branch_id: a_bucket_id.clone(),
+        let seed = |caller: &UserHttpAuth, id: &str| {
+            ops.catalogs
+                .branches
+                .create_branch(&CreateBranchReq {
+                    branch_id: BranchId::parse(id).unwrap(),
                     parent_branch: None,
                     scope: BranchScope::Bucket("shared-bucket".into()),
                     as_of: None,
-                    owner: None,
-                },
-            )
-            .await
-            .expect("tenant-a must create its own bucket branch");
-        assert_eq!(
-            a_created.owner.as_ref().map(|o| o.subject_id()),
-            Some(tenant_a.principal.as_str())
-        );
+                    owner: Some(
+                        contracts::branch::BranchOwner::try_from(
+                            caller.authz_principal.as_ref().unwrap(),
+                        )
+                        .unwrap(),
+                    ),
+                })
+                .unwrap()
+        };
+        let a_created = seed(&tenant_a, "tenant-a/b1");
+        let b_created = seed(&tenant_b, "tenant-b/b2");
+        let a_bucket_id = &a_created.branch_id;
+        let b_bucket_id = &b_created.branch_id;
 
         // Display still falls back to the session name. It grants no branch access.
         let invalid = mk_auth("tenant-a", "dev-a", "alice", " alice", "https://idp");
@@ -665,61 +664,6 @@ pub(crate) mod tests {
                 .await,
             Err(UserApiError::Forbidden(_))
         ));
-        assert!(matches!(
-            ops.user_list_branches(&invalid, None).await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ops.user_delete_branch(
-                &invalid,
-                &DeleteBranchReq {
-                    branch_id: a_bucket_id.clone()
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(
-                "invalid authenticated principal for branch authorization"
-            ))
-        ));
-        assert_eq!(
-            ops.catalogs.branches.get_branch(&a_bucket_id).unwrap(),
-            a_created
-        );
-
-        let a_ns_id = BranchId::parse("tenant-a/ns-b").unwrap();
-        ops.user_create_branch(
-            &tenant_a,
-            CreateBranchReq {
-                branch_id: a_ns_id.clone(),
-                parent_branch: None,
-                scope: BranchScope::Namespace("tenant-a".into()),
-                as_of: None,
-                owner: None,
-            },
-        )
-        .await
-        .expect("tenant-a must create its own namespace branch");
-
-        // Tenant B creates its own branch on `shared-bucket`.
-        let b_bucket_id = BranchId::parse("tenant-b/b2").unwrap();
-        let b_created = ops
-            .user_create_branch(
-                &tenant_b,
-                CreateBranchReq {
-                    branch_id: b_bucket_id.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Bucket("shared-bucket".into()),
-                    as_of: None,
-                    owner: None,
-                },
-            )
-            .await
-            .expect("tenant-b must create its own branch");
-        assert_eq!(
-            b_created.owner.as_ref().map(|o| o.subject_id()),
-            Some(tenant_b.principal.as_str())
-        );
-
         // Each caller can perform every branch action in tenant-b and use
         // the shared bucket. Only the qualified owner differs.
         for (caller, expected) in [
@@ -740,36 +684,6 @@ pub(crate) mod tests {
             assert!(matches!(
                 ops.validate_user_branch_selector(&caller, Some(id.as_str()))
                     .await,
-                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ));
-            assert!(
-                ops.user_list_branches(&caller, None)
-                    .await
-                    .unwrap()
-                    .iter()
-                    .all(|b| &b.branch_id != id)
-            );
-            assert!(matches!(
-                ops.user_merge_branch(
-                    &caller,
-                    MergeBranchReq {
-                        source_branch: id.clone(),
-                        target_branch: BranchId::main(),
-                        strategy: MergeStrategy::FailOnConflict,
-                        merge_id: None
-                    }
-                )
-                .await,
-                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ));
-            assert!(matches!(
-                ops.user_delete_branch(
-                    &caller,
-                    &DeleteBranchReq {
-                        branch_id: id.clone()
-                    }
-                )
-                .await,
                 Err(UserApiError::Forbidden("cross-tenant branch access denied"))
             ));
             assert_eq!(&ops.catalogs.branches.get_branch(id).unwrap(), expected);
@@ -815,44 +729,6 @@ pub(crate) mod tests {
             ops.user_create_projection(&tenant_b, attach, false).await,
             Err(UserApiError::Forbidden(_))
         ));
-        assert!(matches!(
-            ops.user_delete_branch(&tenant_b, &DeleteBranchReq { branch_id: legacy })
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        // Forging an owner field in CreateBranchReq is ignored; owner always comes from the caller.
-        let spoof_id = BranchId::parse("tenant-b/spoofed").unwrap();
-        let spoof_created = ops
-            .user_create_branch(
-                &tenant_b,
-                CreateBranchReq {
-                    branch_id: spoof_id.clone(),
-                    parent_branch: None,
-                    scope: BranchScope::Bucket("shared-bucket".into()),
-                    as_of: None,
-                    owner: a_created.owner.clone(),
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            spoof_created.owner.as_ref().map(|o| o.subject_id()),
-            Some("bob")
-        );
-        assert!(matches!(
-            ops.validate_user_branch_selector(&tenant_a, Some(spoof_id.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        ops.user_delete_branch(
-            &tenant_b,
-            &DeleteBranchReq {
-                branch_id: spoof_id,
-            },
-        )
-        .await
-        .unwrap();
-
         // 1. Selector validation: Tenant B MUST be denied on Tenant A's branch even though both can access `shared-bucket`.
         assert!(matches!(
             ops.validate_user_branch_selector(&tenant_b, Some(a_bucket_id.as_str()))
@@ -863,106 +739,14 @@ pub(crate) mod tests {
             .await
             .expect("tenant-b must be allowed to select its own branch");
 
-        // 2. List branches: Tenant B sees ONLY `tenant-b/b2`, never Tenant A's branches!
-        let b_listed = ops.user_list_branches(&tenant_b, None).await.unwrap();
-        assert_eq!(b_listed.len(), 1);
-        assert_eq!(b_listed[0].branch_id, b_bucket_id);
-
-        // Tenant B without `branch:ListBranches` fails closed with 403.
         assert!(matches!(
-            ops.user_list_branches(&no_branch_b, None).await,
-            Err(UserApiError::Forbidden(_))
-        ));
-
-        // 3. Cross-tenant namespace scope check fails closed.
-        assert!(matches!(
-            ops.user_list_branches(&tenant_b, Some(&BranchScope::Namespace("tenant-a".into())))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-
-        // 4. Create with cross-tenant `parent_branch` is denied.
-        assert!(matches!(
-            ops.user_create_branch(
-                &tenant_b,
-                CreateBranchReq {
-                    branch_id: BranchId::parse("tenant-b/child").unwrap(),
-                    parent_branch: Some(a_bucket_id.clone()),
-                    scope: BranchScope::Bucket("shared-bucket".into()),
-                    as_of: None,
-                    owner: None,
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-
-        // 5. Diff against Tenant A's branch is denied.
-        assert!(matches!(
-            ops.user_diff_branches(
-                &tenant_b,
-                &DiffBranchReq {
-                    source_branch: a_bucket_id.clone(),
-                    target_branch: BranchId::main(),
-                    cursor: None,
-                    limit: Some(16),
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-
-        // 6. Tenant B cannot merge Tenant A's source branch.
-        assert!(matches!(
-            ops.user_merge_branch(
-                &tenant_b,
-                MergeBranchReq {
-                    source_branch: a_bucket_id.clone(),
-                    target_branch: BranchId::main(),
-                    strategy: MergeStrategy::FailOnConflict,
-                    merge_id: None,
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        // Only main can be a merge target, regardless of the caller's identity.
-        assert!(
-            MergeBranchReq {
-                source_branch: b_bucket_id.clone(),
-                target_branch: a_bucket_id.clone(),
-                strategy: MergeStrategy::FailOnConflict,
-                merge_id: None,
-            }
-            .validate()
-            .is_err()
-        );
-
-        // 7. Delete Tenant A's branch is denied.
-        assert!(matches!(
-            ops.user_delete_branch(
-                &tenant_b,
-                &DeleteBranchReq {
-                    branch_id: a_bucket_id.clone(),
-                }
-            )
-            .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-
-        // 8. `user_resolve_as_of` enforces `branch:GetBranch` and missing identity fails closed.
-        assert!(matches!(
-            ops.user_resolve_as_of(&no_branch_b, AsOfPoint::Latest)
+            ops.validate_user_branch_selector(&no_branch_b, Some(b_bucket_id.as_str()))
                 .await,
             Err(UserApiError::Forbidden(_))
         ));
         assert!(matches!(
             ops.validate_user_branch_selector(&unauthed, Some(a_bucket_id.as_str()))
                 .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ops.user_list_branches(&unauthed, None).await,
             Err(UserApiError::Forbidden(_))
         ));
     }

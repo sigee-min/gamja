@@ -1,13 +1,12 @@
 #![forbid(unsafe_code)]
 //! IAM- and owner-scoped User Portal catalog routes
-//! (`/console/api/user/{branches,projections,autorag}*`).
+//! (`/console/api/user/{projections,autorag}*`).
 
 use super::{
     super::{
         UserRouterState,
         catalog_codec::{
-            ReplayAutoRagDlqBody, parse_as_of_from_body, parse_as_of_from_query,
-            parse_delete_policy_id, parse_delete_projection_id, parse_diff_from_query,
+            ReplayAutoRagDlqBody, parse_delete_policy_id, parse_delete_projection_id,
             parse_dlq_get_policy_id, parse_dlq_limit, parse_dlq_replay_policy_id,
         },
         codec::{parse_json, parse_optional_json, parse_query, query_param, to_val},
@@ -15,87 +14,13 @@ use super::{
     UserHttpAuth,
 };
 use crate::{
-    autorag_ops::parse_upsert_autorag_payload, branch_ops::parse_scope_query,
-    projection_ops::parse_create_projection_payload, user_ops::ApiResult,
+    autorag_ops::parse_upsert_autorag_payload, projection_ops::parse_create_projection_payload,
+    user_ops::ApiResult,
 };
-use contracts::{
-    auto_rag::validate_policy_id,
-    branch::{CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq},
-};
+use contracts::auto_rag::validate_policy_id;
 use model::Error;
 
 impl UserRouterState {
-    pub(super) async fn handle_user_branches(
-        &self,
-        auth: &UserHttpAuth,
-        is_get: bool,
-        is_post: bool,
-        path: &str,
-        query: &str,
-        body_bytes: &[u8],
-    ) -> ApiResult<serde_json::Value> {
-        match (is_get, is_post, path) {
-            (true, false, "/console/api/user/branches") => {
-                let params = parse_query(query)?;
-                let scope = parse_scope_query(&params)?;
-                let list = self
-                    .user_ops
-                    .user_list_branches(auth, scope.as_ref())
-                    .await?;
-                Ok(serde_json::json!({ "branches": list }))
-            }
-            (false, true, "/console/api/user/branches") => {
-                let req: CreateBranchReq = parse_json(body_bytes)?;
-                Ok(to_val(self.user_ops.user_create_branch(auth, req).await?)?)
-            }
-            (true, false, "/console/api/user/branches/diff") => {
-                let params = parse_query(query)?;
-                let req = parse_diff_from_query(&params)?;
-                let page = self.user_ops.user_diff_branches(auth, &req).await?;
-                Ok(serde_json::json!({
-                    "source_branch": req.source_branch,
-                    "target_branch": req.target_branch,
-                    "entries": page.entries,
-                    "next_cursor": page.next_cursor,
-                }))
-            }
-            (false, true, "/console/api/user/branches/diff") => {
-                let req: DiffBranchReq = parse_json(body_bytes)?;
-                let page = self.user_ops.user_diff_branches(auth, &req).await?;
-                Ok(serde_json::json!({
-                    "source_branch": req.source_branch,
-                    "target_branch": req.target_branch,
-                    "entries": page.entries,
-                    "next_cursor": page.next_cursor,
-                }))
-            }
-            (false, true, "/console/api/user/branches/merge") => {
-                let req: MergeBranchReq = parse_json(body_bytes)?;
-                Ok(to_val(self.user_ops.user_merge_branch(auth, req).await?)?)
-            }
-            (false, true, "/console/api/user/branches/delete") => {
-                let req: DeleteBranchReq = parse_json(body_bytes)?;
-                self.user_ops.user_delete_branch(auth, &req).await?;
-                Ok(serde_json::json!({
-                    "deleted": true,
-                    "branch_id": req.branch_id,
-                }))
-            }
-            (true, false, "/console/api/user/branches/resolve-as-of") => {
-                let params = parse_query(query)?;
-                let pt = parse_as_of_from_query(&params)?;
-                let generation = self.user_ops.user_resolve_as_of(auth, pt).await?;
-                Ok(serde_json::json!({ "generation": generation }))
-            }
-            (false, true, "/console/api/user/branches/resolve-as-of") => {
-                let pt = parse_as_of_from_body(body_bytes)?;
-                let generation = self.user_ops.user_resolve_as_of(auth, pt).await?;
-                Ok(serde_json::json!({ "generation": generation }))
-            }
-            _ => Err(Error::NotFound.into()),
-        }
-    }
-
     pub(super) async fn handle_user_projections(
         &self,
         auth: &UserHttpAuth,

@@ -297,6 +297,7 @@ type StackList = dyn Fn(
     + Sync;
 
 pub struct MockBranchStateHandler {
+    stacks: Mutex<BTreeMap<String, contracts::branch_stack::StackRef>>,
     pub stack_list: Mutex<Option<Box<StackList>>>,
     inner: Mutex<MockBranchState>,
     pub stack_calls: AtomicU64,
@@ -308,6 +309,7 @@ impl MockBranchStateHandler {
         timestamps.insert(1_700_000_000_000, 1);
         Self {
             stack_calls: AtomicU64::new(0),
+            stacks: Mutex::default(),
             stack_list: Mutex::new(None),
             inner: Mutex::new(MockBranchState {
                 next_gen: 1,
@@ -1038,6 +1040,98 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
                 ctx, req
             )));
         }
+        use contracts::{
+            branch::{DiffImage, DiffImages, MergeBranchReq},
+            branch_stack::{MergePreview, Promote, StackDiffPage},
+        };
+        let lookup = |name: &str| {
+            self.branch
+                .stacks
+                .lock()
+                .unwrap()
+                .get(name)
+                .cloned()
+                .ok_or(Error::NotFound)
+        };
+        match req {
+            StackBranchRpcReq::Get { name, .. } => {
+                return Ok(StackBranchRpcResp::Stack(Ok(lookup(&name)?)));
+            }
+            StackBranchRpcReq::Preview(a) => {
+                let (_, scope, _) = a.into_parts();
+                return Ok(StackBranchRpcResp::Preview(Ok(MergePreview {
+                    stack_id: lookup(&scope.name)?.stack_id,
+                    strategy: Promote::request().strategy,
+                    eligible: true,
+                    conflict_count: 0,
+                    conflicts: vec![],
+                })));
+            }
+            StackBranchRpcReq::Diff(a) => {
+                let (_, scope, request) = a.into_parts();
+                let member = lookup(&scope.name)?.members[request.member as usize].clone();
+                let state = self.branch.inner.lock().unwrap();
+                let tables = state.table_state.lock().unwrap();
+                let table = tables
+                    .by_name
+                    .get(&member.resource)
+                    .ok_or(Error::NotFound)?;
+                let mut page = contracts::branch::DiffPage::default();
+                let mut details = Vec::new();
+                for (key, row) in tables
+                    .branch_overlays
+                    .get(&(member.branch_id.as_str().to_owned(), table.id.0))
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(item) = row else { continue };
+                    let main = tables.items[&table.id.0]
+                        .get(key)
+                        .cloned()
+                        .map_or(DiffImage::Absent, DiffImage::Table);
+                    details.push(DiffImages {
+                        base: main.clone(),
+                        main,
+                        branch: DiffImage::Table(item.clone()),
+                    });
+                    page.entries.push(contracts::branch::BranchDiffEntry {
+                        service: member.service,
+                        key: contracts::branch::DiffKey::Table {
+                            table: member.resource.clone(),
+                            pk: item
+                                .iter()
+                                .filter(|(k, _)| matches!(k.as_str(), "pk" | "sk"))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect(),
+                        },
+                        change: contracts::branch::BranchDiffKind::Modified,
+                        base_etag: None,
+                        main_etag: None,
+                        branch_etag: None,
+                    });
+                }
+                return Ok(StackBranchRpcResp::Diff(Ok(StackDiffPage {
+                    member,
+                    page,
+                    details: request.detail.then_some(details),
+                    next: None,
+                })));
+            }
+            StackBranchRpcReq::Promote(a) => {
+                let (_, scope, _) = a.into_parts();
+                for m in lookup(&scope.name)?.members {
+                    self.branch
+                        .handle_branch(BranchRpcReq::MergeBranch(MergeBranchReq {
+                            source_branch: m.branch_id,
+                            target_branch: contracts::branch::BranchId::main(),
+                            strategy: Promote::request().strategy,
+                            merge_id: Some("promote".into()),
+                        }))?;
+                }
+                return Ok(StackBranchRpcResp::Unit(Ok(())));
+            }
+            _ => {}
+        }
         let StackBranchRpcReq::Create { ctx, req } = req else {
             return Err(Error::NotFound);
         };
@@ -1045,11 +1139,15 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
         let stack_id = generate_stack_ulid(now).map_err(Error::from)?;
         let mut members = Vec::new();
         for (idx, spec) in req.members.into_iter().enumerate() {
-            if spec.service != contracts::branch_stack::MemberService::S3 {
-                return Err(Error::from(StackBranchError::UnsupportedService(
-                    spec.service,
-                )));
-            }
+            let scope = match spec.service {
+                contracts::branch_stack::MemberService::S3 => {
+                    BranchScope::Bucket(spec.resource.clone())
+                }
+                contracts::branch_stack::MemberService::Table => {
+                    BranchScope::Table(spec.resource.clone())
+                }
+                service => return Err(Error::from(StackBranchError::UnsupportedService(service))),
+            };
             let branch_id =
                 stack_member_branch_id(&stack_id, spec.service, idx).map_err(Error::from)?;
             let owner = ctx.owner.clone();
@@ -1057,7 +1155,7 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
                 .branch
                 .handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
                     branch_id,
-                    scope: BranchScope::Bucket(spec.resource.clone()),
+                    scope,
                     parent_branch: None,
                     as_of: Some(req.as_of),
                     owner: Some(owner),
@@ -1075,7 +1173,7 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
                 base_timestamp_ms: branch.base_timestamp_ms,
             });
         }
-        Ok(StackBranchRpcResp::Stack(Ok(StackRef {
+        let stack = StackRef {
             arn: stack_arn(&ctx.region, &ctx.account, &req.name),
             stack_id,
             name: req.name,
@@ -1090,7 +1188,13 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
             owner_principal: ctx.principal,
             owner: Some(ctx.owner),
             error: None,
-        })))
+        };
+        self.branch
+            .stacks
+            .lock()
+            .unwrap()
+            .insert(stack.name.clone(), stack.clone());
+        Ok(StackBranchRpcResp::Stack(Ok(stack)))
     }
 }
 
