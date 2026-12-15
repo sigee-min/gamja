@@ -32,8 +32,10 @@ impl AutoRagWorker {
         object_key: &str,
     ) -> Result<()> {
         let key = dirty_key(policy_id, generation, object_key);
-        self.engine
-            .commit_auto_rag_tx(|tx| tx.put_auto_rag_kv(&key, Vec::new()))
+        self.engine.commit_auto_rag_tx(|tx| {
+            super::publication::guard_bucket_stage(tx, policy_id)?;
+            tx.put_auto_rag_kv(&key, Vec::new())
+        })
     }
 
     /// Successfully repaired keys leave this prefix, so each pass starts at the front.

@@ -49,19 +49,45 @@ impl s3::bucket::StackPort for StackS3 {
             .await?;
         let principal = allow.caller().clone();
         let instance = allow.instance();
-        let recover = allow.context().action == Action::Recover;
+        let context = allow.context();
+        let recover = context.action == Action::Recover;
+        let effect = if recover {
+            Effect::Recover
+        } else if context.kind == Kind::AutoIndex {
+            let effect = if matches!(context.action, Action::Delete(_)) {
+                Effect::Delete
+            } else {
+                let input: contracts::auto_rag::PutBucketAutoIndexReq =
+                    serde_json::from_slice(request.body).map_err(|_| {
+                        Error::InvalidArgument("invalid stack Auto-Index request".into())
+                    })?;
+                input.validate()?;
+                if input.bucket != context.name
+                    || serde_json::to_vec(&input).map_err(Error::backend)? != request.body
+                {
+                    return Err(Error::Unauthorized);
+                }
+                Effect::AutoIndex(Box::new(input))
+            };
+            let catalog = self.catalog.clone();
+            let name = context.name.clone();
+            tokio::task::spawn_blocking(move || {
+                catalog.release_cached_admission(contracts::containers::Kind::Bucket, &name)
+            })
+            .await
+            .map_err(Error::backend)??;
+            effect
+        } else {
+            Effect::InspectBucket
+        };
         let mut call = ServiceCall {
             evaluation: allow.into_evaluation(),
-            effect: if recover {
-                Effect::Recover
-            } else {
-                Effect::InspectBucket
-            },
+            effect,
         };
         let reply = self.pool.publish_stack_resource(&call).await?;
         let authorizer = self.authority.authorizer().clone();
         let reply = match reply {
-            ServiceReply::Candidate(bucket) if !recover => {
+            ServiceReply::Candidate(bucket) if matches!(call.effect, Effect::InspectBucket) => {
                 if bucket.name != call.evaluation.context.name {
                     return Err(Error::Unauthorized);
                 }

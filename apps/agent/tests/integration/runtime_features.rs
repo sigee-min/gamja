@@ -1883,6 +1883,10 @@ fn self_contained_multidisk_7000_routing_and_per_disk_fencing_isolation() -> Res
     assert!(!node.local_backend().is_disk_fenced(r1));
     assert!(!node.local_backend().is_disk_fenced(r2));
     assert_eq!(router.healthy_shards().len(), 2);
+    node.s3_event_dispatcher()
+        .unwrap()
+        .registry()
+        .refresh_periodic(&router.primary_shard())?;
 
     obj_client.put_object_bytes(
         bucket_ids[0],

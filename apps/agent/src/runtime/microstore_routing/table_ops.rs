@@ -453,6 +453,13 @@ impl MicroStoreTableRouter {
                     count += self.recover_partition(&raw)?;
                     return Ok(());
                 }
+                // The bucket reservation owns both generation and policy recovery.
+                if let Ok(parent) = serde_json::from_slice::<stack::publication::Preparation>(&raw)
+                    && parent.descriptor.intent.address.kind
+                        == stack::engine::ResourceKind::AutoIndex
+                {
+                    return Ok(());
+                }
                 let image = decode_direct(&raw)?;
                 if let Ok(outcome) = service.projection(&image.reference) {
                     let owner = self.embedded_publication(image.plan.schema.id)?;

@@ -148,8 +148,12 @@ impl TableEngine {
     fn project_ddl(&self, tx: &mut TableWriteTx, plan: &Plan) -> Result<()> {
         let s = &plan.schema;
         match plan.change {
-            Change::Create => {
-                self.stage_create(tx, s, None, true, &|| plan.transition_ms)?;
+            Change::Create | Change::CreateIndex(_) => {
+                let generation = match &plan.change {
+                    Change::CreateIndex(generation) => Some(generation),
+                    _ => None,
+                };
+                self.stage_create(tx, s, generation, true, &|| plan.transition_ms)?;
                 tx.put(
                     &keys::meta_key(s.id, b"split_state")?,
                     &codec::SplitFenceState::default().encode()?,
@@ -159,7 +163,7 @@ impl TableEngine {
                 let next = plan.target()?.ok_or(Error::NotFound)?;
                 self.stage_revision(tx, s, &next, plan.transition_ms)
             }
-            Change::Delete => Ok(()),
+            Change::Delete | Change::RetainIndex => Ok(()),
         }
     }
     fn ddl_transaction(
@@ -212,7 +216,7 @@ impl TableEngine {
             self.ensure_no_prepared_rows(s.id)?;
             let name = snap.get(&global_table_name_key(&s.name)?)?;
             let current = snap.get_with(&keys::meta_key(s.id, b"schema")?, decode_table_schema)?;
-            if plan.change == Change::Create {
+            if plan.change.creates() {
                 let watermark = snap
                     .get_with(&table_id_watermark_key()?, decode_table_id_watermark)?
                     .unwrap_or(0);
@@ -303,7 +307,7 @@ impl TableEngine {
             }
             a.release(tx, s, outcome)
         })?;
-        if plan.change == Change::Create {
+        if plan.change.creates() {
             self.initialize_created_indexes(s);
         }
         Ok(())
@@ -353,7 +357,7 @@ impl DirectDdlStore for TableEngine {
             }
             a.release(tx, s, outcome)
         })?;
-        if outcome == Outcome::Commit && plan.change == Change::Create {
+        if outcome == Outcome::Commit && plan.change.creates() {
             self.initialize_created_indexes(s)
         }
         Ok(())

@@ -840,13 +840,21 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
     for (index, (kind, path, body)) in [
         (Kind::Bucket, "/orders", b"".as_slice()),
         (Kind::BucketPolicy, "/orders?policy", policy.as_bytes()),
+        (
+            Kind::AutoIndex,
+            "/orders?gamja-auto-index",
+            br#"{"bucket":"orders","enabled":true}"#,
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let mut c = context(kind, Action::Create, body);
         c.operation_id = format!("{:064x}", index + 1);
-        if kind == Kind::BucketPolicy {
+        if kind == Kind::AutoIndex {
+            c.dependencies.insert("bucketGeneration".into(), "1".into());
+        }
+        if matches!(kind, Kind::BucketPolicy | Kind::AutoIndex) {
             c.dependencies.insert("bucket".into(), "10:1".into());
         }
         let header = c.encode(body)?;
@@ -986,7 +994,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         if index == 0 {
             assert!(store.get_bucket_owner("orders")?.is_none());
         }
-        assert!(store.get_resource_policy("orders")?.is_none());
+        assert_eq!(store.get_resource_policy("orders")?.is_some(), index == 2);
         let response = send().await;
         assert!(response.status().is_success(), "{response:?}");
         assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
@@ -998,7 +1006,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
                 .as_deref(),
             Some("10:1")
         );
-        assert_eq!(store.get_resource_policy("orders")?.is_some(), index == 1);
+        assert_eq!(store.get_resource_policy("orders")?.is_some(), index >= 1);
         c.target.account = "root".into();
         c.action = Action::Recover;
         let read_header = c.encode(b"")?;
@@ -1015,11 +1023,7 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
                 ],
             })
         };
-        let path = if index == 0 {
-            "/orders?location"
-        } else {
-            "/orders?policy"
-        };
+        let path = if index == 0 { "/orders?location" } else { path };
         expire.store(true, SeqCst);
         let expired = h2_send(&h.edge_tls, h.gw.s3_addr(), read(path)).await;
         assert!(!expire.load(SeqCst));
@@ -1051,6 +1055,77 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         h.boundary.deny(false)?;
         assert_eq!(h.boundary.committed.load(SeqCst), index + 1);
     }
+    // Re-sign each combination. These must be rejected by authorization even
+    // with a valid signature and a shared PUT/DELETE permission.
+    let verifier = gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+        "us-east-1",
+        &["s3"],
+        900,
+        Some(h.seed_auth.clone()),
+    );
+    let live = contracts::containers::BucketInstance {
+        dataset: DatasetId(10),
+        revision: 1,
+        owner_generation: 1,
+    };
+    let arn = contracts::authz::Arn::s3_bucket("orders").to_gamja_arn();
+    for (action, method, generation, revision, ok) in [
+        (Action::Create, http::Method::PUT, 1, 1, true),
+        (Action::Recover, http::Method::GET, 1, 1, true),
+        (Action::Delete(live.id()), http::Method::DELETE, 1, 1, true),
+        (Action::Delete(live.id()), http::Method::PUT, 1, 1, false),
+        (Action::Update(live.id()), http::Method::DELETE, 1, 1, false),
+        (Action::Create, http::Method::PUT, 2, 1, false),
+        (Action::Recover, http::Method::GET, 1, 2, false),
+        (Action::Create, http::Method::PUT, 0, 1, false),
+    ] {
+        let mut c = context(Kind::AutoIndex, action, b"");
+        c.dependencies.insert("bucket".into(), live.id());
+        c.dependencies.insert("bucketGeneration".into(), "1".into());
+        let header = c.encode(b"")?;
+        let mut req = signed_h2_request(
+            h.gw.s3_addr().port(),
+            &creds.access_key_id,
+            creds.secret_access_key.expose_secret(),
+            &SignedCall {
+                method,
+                path: "/orders?gamja-auto-index",
+                service: "s3",
+                region: "us-east-1",
+                headers: &[
+                    (STACK_MUTATION, &header),
+                    ("x-amz-security-token", &creds.session_token),
+                ],
+                body: b"",
+            },
+        );
+        let host = req.uri().authority().unwrap().as_str().parse().unwrap();
+        req.headers_mut().insert(http::header::HOST, host);
+        let allowed = verifier
+            .authorize_stack(
+                auth::SigV4Request {
+                    method: req.method().as_str(),
+                    path: req.uri().path(),
+                    query: req.uri().query().unwrap(),
+                    headers: req.headers(),
+                    body: b"",
+                },
+                auth::authz::AuthzRequest::new(c.permission()?, &arn),
+                |_, _| async move {
+                    Ok(Some(contracts::containers::BucketInstance {
+                        owner_generation: generation,
+                        revision,
+                        ..live
+                    }))
+                },
+            )
+            .await;
+        if ok {
+            assert_eq!(allowed?.instance(), Some(live));
+        } else {
+            assert!(matches!(allowed, Err(Error::Unauthorized)));
+        }
+    }
     // Lose the successful delete response. Only the matching receipt may be
     // replayed after retirement or recreation, never a new delete attempt.
     let delete = |id: &str, op: u8| {
@@ -1079,9 +1154,9 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
         delete("11:1", 4).await.status(),
         http::StatusCode::FORBIDDEN
     );
-    let committed = delete("10:1", 3).await;
+    let committed = delete("10:1", 5).await;
     assert!(committed.status().is_success(), "{committed:?}");
-    assert_eq!(h.boundary.committed.load(SeqCst), 3);
+    assert_eq!(h.boundary.committed.load(SeqCst), 4);
     h.catalog.delete(ContainerKind::Bucket, "orders", 1)?;
     for recreated in [false, true] {
         if recreated {
@@ -1089,14 +1164,14 @@ async fn stack_bucket_and_policy_recheck_each_epoch_over_mtls() -> Result<()> {
             bucket.dataset = 11;
             h.catalog.0.lock().unwrap().push(bucket);
         }
-        let replay = delete("10:1", 3).await;
+        let replay = delete("10:1", 5).await;
         assert!(replay.status().is_success(), "{replay:?}");
         assert_eq!(replay.body(), committed.body());
         assert_eq!(
             delete("10:1", 4).await.status(),
             http::StatusCode::FORBIDDEN
         );
-        assert_eq!(h.boundary.committed.load(SeqCst), 3);
+        assert_eq!(h.boundary.committed.load(SeqCst), 4);
     }
     assert_eq!(h.catalog.bucket("orders")?, DatasetId(11));
     system.shutdown().await?;

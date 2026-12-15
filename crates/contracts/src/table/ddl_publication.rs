@@ -12,6 +12,10 @@ pub enum Change {
     Create,
     Stream(TableSchemaUpdate),
     Delete,
+    /// Embedded bucket participant only. Reserve an existing generation
+    /// without changing its schema, or bind its first generation on create.
+    RetainIndex,
+    CreateIndex(super::TableGeneration),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,6 +26,12 @@ pub struct Plan {
     pub transition_ms: u64,
 }
 
+impl Change {
+    pub fn creates(&self) -> bool {
+        matches!(self, Self::Create | Self::CreateIndex(_))
+    }
+}
+
 impl Plan {
     pub fn target(&self) -> Result<Option<TableSchema>> {
         let mut s = self.schema.clone();
@@ -30,10 +40,11 @@ impl Plan {
             return Err(Error::Unauthorized);
         }
         match &self.change {
-            Change::Create if s.schema_version != 0 || s.incarnation == 0 => {
+            change if change.creates() && (s.schema_version != 0 || s.incarnation == 0) => {
                 return Err(Error::conflict("invalid initial table revision"));
             }
-            Change::Create => {}
+            Change::Create | Change::RetainIndex => {}
+            Change::CreateIndex(generation) => generation.validate()?,
             Change::Stream(update) => {
                 s.apply_schema_update(s.schema_version, update)?;
                 s.validate()?;

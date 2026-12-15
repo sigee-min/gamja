@@ -2114,6 +2114,7 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
             Change::Create => Mutation::Create,
             Change::Stream(_) => Mutation::Update(physical),
             Change::Delete => Mutation::Delete(physical),
+            Change::CreateIndex(_) | Change::RetainIndex => panic!("embedded-only Auto-Index plan"),
         };
         let intent = Intent {
             target: StackTarget::new("acme", "shop", "main"),

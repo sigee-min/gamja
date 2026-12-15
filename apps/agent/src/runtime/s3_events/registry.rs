@@ -143,10 +143,28 @@ impl S3EventSubscriberRegistry {
     /// Refresh the cached subscriber snapshot from `Catalog`, `_gamja.s3.notifications` (via
     /// O(1) `TablePort::get_item` per live bucket), and enabled Auto-RAG policies.
     pub fn refresh(&self) -> Result<()> {
+        self.reload(None)
+    }
+
+    /// A periodic scan cannot read metadata on a fenced primary. Keep the last
+    /// snapshot for healthy disks. Mutation and promotion hooks still refresh
+    /// unconditionally and invalidate on any failure.
+    pub fn refresh_periodic(&self, primary: &pool::MicroStoreShard) -> Result<()> {
+        if primary.is_fenced() || primary.owner.runtime().is_follower() {
+            return Ok(());
+        }
+        self.reload(Some(primary))
+    }
+
+    fn reload(&self, periodic: Option<&pool::MicroStoreShard>) -> Result<()> {
         let _guard = self.refresh_lock.lock();
         match self.load_snapshot() {
             Ok(snapshot) => {
                 self.snapshot.store(Some(Arc::new(snapshot)));
+                Ok(())
+            }
+            // The disk may have been fenced during the scan.
+            Err(Error::ResourceExhausted(_)) if periodic.is_some_and(|shard| shard.is_fenced()) => {
                 Ok(())
             }
             Err(err) => {

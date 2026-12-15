@@ -16,7 +16,7 @@ use crate::{
             next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
-    engine::{TableEngine, store_io::scan_snapshot_prefix},
+    engine::TableEngine,
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
@@ -205,7 +205,9 @@ impl AutoRagWorker {
                     tx.delete_auto_rag_kv(&creation_key)?;
                 }
                 let reservation_key = disabled_reservation_key(&policy.policy_id);
-                if tx.contains_key(&reservation_key)? {
+                // Empty marks an ordinary disabled reservation. A stack stamp
+                // continues to fence the original table incarnation after edits.
+                if tx.get(&reservation_key)?.is_some_and(|v| v.is_empty()) {
                     tx.delete_auto_rag_kv(&reservation_key)?;
                 }
             }
@@ -223,15 +225,12 @@ impl AutoRagWorker {
         load_policy_snap(&snap, policy_id)
     }
 
-    /// List all persisted Auto-RAG policies.
+    /// List visible Auto-RAG policies.
     pub fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
-        let mut out = Vec::new();
-        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
-            out.push(decode_policy(v)?);
-            Ok(true)
-        })?;
-        Ok(out)
+        super::store::scan_visible(&snap, AUTO_RAG_POLICY_PREFIX, decode_policy, |row| {
+            &row.policy_id
+        })
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.

@@ -139,9 +139,7 @@ impl S3EventDispatcherRuntime {
         let reg_ref = Arc::clone(&self.registry);
         let router_ref = Arc::clone(&self.router);
         workers.spawn_periodic("gamja-s3-evt-reg", REGISTRY_REFRESH_INTERVAL, move || {
-            if !router_ref.primary_shard().owner.runtime().is_follower() {
-                let _ = reg_ref.refresh();
-            }
+            let _ = reg_ref.refresh_periodic(&router_ref.primary_shard());
             Ok(())
         })?;
 

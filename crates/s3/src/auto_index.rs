@@ -614,6 +614,8 @@ mod tests {
                 return Err(auto_index_id_conflict("conflict"));
             }
             Ok(BucketAutoIndexStatus {
+                revision: 1,
+                incarnation: None,
                 bucket: req.bucket.clone(),
                 policy_id: format!("bucket.{}", req.bucket),
                 enabled: req.enabled,
@@ -636,6 +638,8 @@ mod tests {
         fn get_bucket_auto_index(&self, bucket: &str) -> Result<BucketAutoIndexStatus> {
             self.calls.lock().push(format!("get:{bucket}"));
             Ok(BucketAutoIndexStatus {
+                revision: 1,
+                incarnation: None,
                 bucket: bucket.to_owned(),
                 policy_id: format!("bucket.{bucket}"),
                 enabled: true,
@@ -877,6 +881,7 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         let status_json: BucketAutoIndexStatus = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status_json.revision, 1);
         assert_eq!(status_json.other_policies, vec!["legacy-1"]);
 
         for (m, b) in [

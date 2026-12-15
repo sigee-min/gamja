@@ -95,6 +95,13 @@ impl Publications {
         Self(Service::new(router))
     }
 
+    pub(crate) fn bucket_owner<'a>(
+        &self,
+        catalog: &'a crate::catalog::Catalog,
+    ) -> crate::catalog::bucket::Buckets<'a> {
+        crate::catalog::bucket::Buckets::recovery(catalog).with_indexes(self.0.router.clone())
+    }
+
     fn db<'a>(&'a self, scope: &Scope<'_>, intent: &'a Intent) -> Result<Db<'a>> {
         intent.validate(scope).map_err(storage)?;
         segment(&intent.target.account)?;

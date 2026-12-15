@@ -85,3 +85,23 @@ conditions, lease CAS and receipt share a single Table decision. After a crash
 the decision settles before recovery, so there is no independently committed
 DDL prefix to resume. Unsupported compound operations and signed database
 deletion are rejected before publication. Database deletion belongs to #2491.
+
+## Bucket Auto-Index
+
+Sign the exact S3 route `/{bucket}?gamja-auto-index` for kind `AutoIndex`.
+Bind `bucket` to the live bucket physical ID and `bucketGeneration` to its
+decimal owner generation in the signed dependencies. For PUT, serialize
+`PutBucketAutoIndexReq` with `serde_json::to_vec` and sign those exact bytes.
+Use the authorized status GET to obtain the current configuration revision
+and incarnation. For updates and deletes, set `expected_revision` to that
+revision and include the configuration's `incarnation` in the dependencies.
+Filter edits and disabling also advance the revision.
+
+For stack removal, PUT `enabled=false` before orphaning to retain indexed
+data. An explicit empty DELETE removes exclusively owned toggle resources.
+Enrolled clusters support reads only on this signed route.
+
+Use an empty GET with `Recover` only for a lost create reply. For a lost
+update or delete reply, re-sign the identical operation with a current lease.
+Preserve the original revision, incarnation, payload and operation ID.
+Only a matching receipt proves success, even if the configuration is gone.

@@ -29,12 +29,15 @@ use stack::{
 };
 use std::sync::Arc;
 
+mod index;
+#[cfg(test)]
+pub(crate) use index::{CUT, Cut};
 mod policy;
 const PENDING: &str = "bucket-publication/";
 
 fn reservation(intent: &Intent) -> Result<Reservation> {
     match (&intent.address.kind, &intent.mutation) {
-        (ResourceKind::BucketPolicy, _) => Ok(Reservation::Policy),
+        (ResourceKind::BucketPolicy | ResourceKind::AutoIndex, _) => Ok(Reservation::Policy),
         (ResourceKind::Bucket, Mutation::Create) => Ok(Reservation::Create),
         (ResourceKind::Bucket, Mutation::Delete(_)) => Ok(Reservation::Delete),
         _ => Err(changed()),
@@ -88,6 +91,7 @@ struct Plan {
 pub(crate) struct Buckets<'a> {
     catalog: &'a Catalog,
     plan: Option<Plan>,
+    index: Option<index::IndexOwner>,
 }
 
 impl Catalog {
@@ -196,6 +200,7 @@ impl<'a> Buckets<'a> {
     ) -> Self {
         Self {
             catalog,
+            index: None,
             plan: Some(Plan {
                 descriptor,
                 record,
@@ -208,6 +213,7 @@ impl<'a> Buckets<'a> {
     pub(crate) fn recovery(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
+            index: None,
             plan: None,
         }
     }
@@ -289,6 +295,7 @@ impl<'a> Buckets<'a> {
         };
         Ok(Self {
             catalog,
+            index: None,
             plan: Some(Plan {
                 descriptor,
                 record,
@@ -326,6 +333,66 @@ impl PublicationParticipant for Buckets<'_> {
     }
 
     fn prepare(&self, p: &Preparation) -> Result<()> {
+        if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
+            return self
+                .index
+                .as_ref()
+                .ok_or_else(changed)?
+                .runtime()?
+                // Staging hides an existing subscription. Both commit and abort
+                // must invalidate matchers built while it was hidden.
+                .with_index_owner(true, |w| self.reserve(p, Some(w)));
+        }
+        self.reserve(p, None)
+    }
+
+    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
+        if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
+            return self
+                .index
+                .as_ref()
+                .ok_or_else(changed)?
+                .runtime()?
+                .with_index_owner(true, |w| self.settle(p, outcome, Some(w)));
+        }
+        self.settle(p, outcome, None)
+    }
+
+    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
+        let after = after
+            .map(std::str::from_utf8)
+            .transpose()
+            .map_err(|_| changed())?;
+        let (keys, next) = self.catalog.records.list(PENDING, after, limit)?;
+        let mut entries = Vec::new();
+        for key in keys {
+            if let Some(raw) = self.catalog.records.load(&key)? {
+                let p: Preparation = decode(&raw)?;
+                if key != pending_key(p.descriptor.intent.name.as_str()) {
+                    return Err(changed());
+                }
+                entries.push(p);
+            }
+        }
+        Ok(PendingPage {
+            entries,
+            next: next.map(String::into_bytes),
+        })
+    }
+
+    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
+        Ok(!self
+            .load(d.intent.name.as_str())?
+            .is_some_and(|p| p.decision == id))
+    }
+}
+
+impl Buckets<'_> {
+    fn reserve(
+        &self,
+        p: &Preparation,
+        worker: Option<&table::auto_rag::AutoRagWorker>,
+    ) -> Result<()> {
         let plan = self
             .plan
             .as_ref()
@@ -390,6 +457,9 @@ impl PublicationParticipant for Buckets<'_> {
             }
         }
         cat.observe_commit(&result?);
+        if let Some(worker) = worker {
+            self.index.as_ref().ok_or_else(changed)?.stage(worker, p)?;
+        }
         if creating {
             // Bucket initialization has no writes. Validate placement here,
             // and install its node-local pin only for a committed image.
@@ -399,7 +469,12 @@ impl PublicationParticipant for Buckets<'_> {
         Ok(())
     }
 
-    fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
+    fn settle(
+        &self,
+        p: &Preparation,
+        outcome: Outcome,
+        worker: Option<&table::auto_rag::AutoRagWorker>,
+    ) -> Result<()> {
         let cat = self.catalog;
         let _guard = cat.mutation.lock();
         cat.refresh_from_store_locked()?;
@@ -418,6 +493,12 @@ impl PublicationParticipant for Buckets<'_> {
             || c.bucket_instance_id() != d.incarnation.as_str()
         {
             return Err(changed());
+        }
+        if let Some(worker) = worker {
+            self.index
+                .as_ref()
+                .ok_or_else(changed)?
+                .settle(worker, p, outcome)?;
         }
         let ds = DatasetId(c.dataset);
         let mut changes = vec![remove(pending_key(name))];
@@ -453,33 +534,5 @@ impl PublicationParticipant for Buckets<'_> {
         }
         cat.observe_commit(&committed);
         Ok(())
-    }
-
-    fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
-        let after = after
-            .map(std::str::from_utf8)
-            .transpose()
-            .map_err(|_| changed())?;
-        let (keys, next) = self.catalog.records.list(PENDING, after, limit)?;
-        let mut entries = Vec::new();
-        for key in keys {
-            if let Some(raw) = self.catalog.records.load(&key)? {
-                let p: Preparation = decode(&raw)?;
-                if key != pending_key(p.descriptor.intent.name.as_str()) {
-                    return Err(changed());
-                }
-                entries.push(p);
-            }
-        }
-        Ok(PendingPage {
-            entries,
-            next: next.map(String::into_bytes),
-        })
-    }
-
-    fn released(&self, d: &Descriptor, id: DecisionId) -> Result<bool> {
-        Ok(!self
-            .load(d.intent.name.as_str())?
-            .is_some_and(|p| p.decision == id))
     }
 }

@@ -65,7 +65,7 @@ impl MicroStoreTableRouter {
                 engine.stage_partition_ddl(plan, decision, &bytes)?;
             }
             PartitionRequest::Install(_) => {
-                if plan.change == Change::Create && !engine.released_ddl(decision)? {
+                if plan.change.creates() && !engine.released_ddl(decision)? {
                     let shard = self.router.pin_key_healthy(&key)?;
                     if !Arc::ptr_eq(&runtime, &self.resolve_shard_engine(&shard)?) {
                         return Err(Error::conflict("partition placement changed"));
@@ -103,6 +103,13 @@ pub(crate) struct EmbeddedPublication<'a> {
 }
 
 impl MicroStoreTableRouter {
+    pub(crate) fn next_index_table_id(&self) -> Result<TableId> {
+        if !self.owns_local_ddl() {
+            return Err(Error::Unauthorized);
+        }
+        self.table_ids.user_table_id(self)
+    }
+
     pub(crate) fn embedded_publication(&self, id: TableId) -> Result<EmbeddedPublication<'_>> {
         if !self.owns_local_ddl() {
             return Err(Error::Unauthorized);
@@ -119,7 +126,7 @@ impl DirectDdlStore for EmbeddedPublication<'_> {
         let router = self.router;
         let _guard = router.ddl_lock.lock();
         let engine = self.runtime.engine();
-        if plan.change == Change::Create && engine.ddl_image(id)?.is_none() {
+        if plan.change.creates() && engine.ddl_image(id)?.is_none() {
             if router.table_ids.user_table_id(router)? != plan.schema.id {
                 return Err(Error::conflict("embedded allocation changed"));
             }
@@ -138,25 +145,7 @@ impl DirectDdlStore for EmbeddedPublication<'_> {
         image: &[u8],
         outcome: Outcome,
     ) -> Result<()> {
-        let router = self.router;
-        let _guard = router.ddl_lock.lock();
-        let engine = self.runtime.engine();
-        let key = plan.schema.id.get().to_be_bytes();
-        if outcome == Outcome::Commit
-            && plan.change == Change::Create
-            && engine.ddl_image(id)?.is_some()
-        {
-            let shard = router.router.pin_key_healthy(&key)?;
-            if !Arc::ptr_eq(&self.runtime, &router.resolve_shard_engine(&shard)?) {
-                return Err(Error::conflict("embedded table placement changed"));
-            }
-        }
-        engine.settle_ddl(plan, id, image, outcome)?;
-        if outcome == Outcome::Commit && plan.change == Change::Delete {
-            router.router.unpin_key(&key)?;
-            router.name_index.remove(&plan.schema.name);
-        }
-        Ok(())
+        self.project(plan, id, image, outcome, false)
     }
     fn pending_ddl(&self, after: Option<&[u8]>, limit: usize) -> Result<ImagePage> {
         self.runtime.engine().pending_ddl(after, limit)
@@ -166,5 +155,45 @@ impl DirectDdlStore for EmbeddedPublication<'_> {
     }
     fn released_ddl(&self, id: DecisionId) -> Result<bool> {
         self.runtime.engine().released_ddl(id)
+    }
+}
+
+impl EmbeddedPublication<'_> {
+    pub(crate) fn install_index(&self, plan: &Plan, id: DecisionId, image: &[u8]) -> Result<()> {
+        self.project(plan, id, image, Outcome::Commit, true)
+    }
+    pub(crate) fn release_index(&self, plan: &Plan, id: DecisionId, image: &[u8]) -> Result<()> {
+        let _guard = self.router.ddl_lock.lock();
+        self.runtime
+            .engine()
+            .release_partition_ddl(plan, id, image, Outcome::Commit)
+    }
+    fn project(
+        &self,
+        plan: &Plan,
+        id: DecisionId,
+        image: &[u8],
+        outcome: Outcome,
+        retain: bool,
+    ) -> Result<()> {
+        let router = self.router;
+        let _guard = router.ddl_lock.lock();
+        let engine = self.runtime.engine();
+        let key = plan.schema.id.get().to_be_bytes();
+        if outcome == Outcome::Commit && plan.change.creates() && engine.ddl_image(id)?.is_some() {
+            let shard = router.router.pin_key_healthy(&key)?;
+            if !Arc::ptr_eq(&self.runtime, &router.resolve_shard_engine(&shard)?) {
+                return Err(Error::conflict("embedded table placement changed"));
+            }
+        }
+        if retain {
+            return engine.install_partition_ddl(plan, id, image);
+        }
+        engine.settle_ddl(plan, id, image, outcome)?;
+        if outcome == Outcome::Commit && plan.change == Change::Delete {
+            router.router.unpin_key(&key)?;
+            router.name_index.remove(&plan.schema.name);
+        }
+        Ok(())
     }
 }

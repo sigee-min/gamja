@@ -296,7 +296,11 @@ pub(crate) fn load_job_snap(
     snap: &Snapshot,
     bucket: &str,
 ) -> Result<Option<BucketAutoIndexJobRecord>> {
-    snap.get_with(&job_key(bucket), decode_bucket_job)
+    let job = snap.get_with(&job_key(bucket), decode_bucket_job)?;
+    if let Some(j) = &job {
+        require_visible(snap, &j.policy_id)?;
+    }
+    Ok(job)
 }
 
 pub(crate) fn decode_doc_meta_inline(raw: &[u8]) -> Result<AutoRagDocMeta> {
@@ -343,7 +347,44 @@ pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRa
 }
 
 pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
-    snap.get_with(&policy_key(policy_id), decode_policy)
+    let policy = snap.get_with(&policy_key(policy_id), decode_policy)?;
+    if policy.is_some() {
+        require_visible(snap, policy_id)?;
+    }
+    Ok(policy)
+}
+
+/// A point read must report the fence. A scan omits just the staged bucket
+/// from the same snapshot and still propagates decoding and storage errors.
+pub(super) fn scan_visible<T>(
+    snap: &Snapshot,
+    prefix: &[u8],
+    decode: fn(&[u8]) -> Result<T>,
+    policy_id: fn(&T) -> &str,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    crate::engine::store_io::scan_snapshot_prefix(snap, prefix, None, true, |_, raw| {
+        let entry = decode(raw)?;
+        if !staged(snap, policy_id(&entry))? {
+            out.push(entry);
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+fn staged(snap: &Snapshot, id: &str) -> Result<bool> {
+    Ok(contracts::auto_rag::is_bucket_auto_index_policy_id(id)
+        && snap
+            .get_with(&super::publication::stage_key(id), |_| Ok(()))?
+            .is_some())
+}
+
+fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
+    if staged(snap, id)? {
+        return Err(Error::conflict("Auto-Index publication pending"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

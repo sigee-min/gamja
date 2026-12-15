@@ -238,6 +238,8 @@ mod tests {
             max_object_bytes: Some(1 << 20),
         });
         let resp = AutoRagRpcResp::BucketAutoIndexStatus(Box::new(BucketAutoIndexStatus {
+            revision: 1,
+            incarnation: None,
             bucket: "docs".into(),
             policy_id: "bucket.docs".into(),
             enabled: true,

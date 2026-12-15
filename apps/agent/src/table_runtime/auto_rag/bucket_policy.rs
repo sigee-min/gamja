@@ -2,7 +2,7 @@
 
 use contracts::auto_rag::{
     AutoRagPolicy, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP, DEFAULT_SPARSE_IDX,
-    DEFAULT_VECTOR_IDX, EmbedEndpointConfig, PutBucketAutoIndexReq,
+    DEFAULT_VECTOR_IDX, EmbedEndpointConfig, PolicyBinding, PolicyOwner, PutBucketAutoIndexReq,
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -102,10 +102,14 @@ pub(super) fn build_toggle_policy(
         None
     };
     let policy = AutoRagPolicy {
-        binding: prev
-            .and_then(|p| p.binding.as_ref())
-            .map(contracts::auto_rag::PolicyBinding::next_revision)
-            .transpose()?,
+        binding: Some(match prev {
+            None => PolicyBinding::new(PolicyOwner::Operator)?,
+            Some(old) => match &old.binding {
+                Some(binding) => binding.next_revision()?,
+                // An unbound legacy policy is exposed as revision one.
+                None => PolicyBinding::new(PolicyOwner::Operator)?.next_revision()?,
+            },
+        }),
         policy_id: policy_id.to_owned(),
         source_bucket: req.bucket.clone(),
         prefix_filter: prev.map(|p| p.prefix_filter.clone()).unwrap_or_default(),

@@ -72,7 +72,7 @@ impl BucketOwnership for Fixture {
         let mut row = item("test", &c.bucket_instance_id());
         row.insert("sk".into(), AttributeValue::S(c.name.clone()));
         Ok((
-            "test-token".into(),
+            contracts::containers::bucket_creation_token(&c.name, 1, 1),
             TransactWriteAction::Put {
                 table_id: owner_table(source)?,
                 item: row,
@@ -213,7 +213,11 @@ fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
     assert!(cat.containers(Kind::Bucket)?.is_empty());
     assert!(cat.enter(ds).is_err());
     assert!(cat.create(ordinary()).is_err());
-    if p.descriptor.intent.address.kind == ResourceKind::BucketPolicy && !cat.is_follower() {
+    if matches!(
+        p.descriptor.intent.address.kind,
+        ResourceKind::BucketPolicy | ResourceKind::AutoIndex
+    ) && !cat.is_follower()
+    {
         let contracts::containers::BucketLifecycle::Reserved(parent) =
             cat.bucket_lifecycle("orders")?
         else {
@@ -248,7 +252,11 @@ impl PublicationParticipant for Pause<'_> {
         self.owner.prepare(p)?;
         hidden(self.catalog, p)?;
         assert_eq!(pins, self.tables.router.pinned_route_count());
-        assert!(visible_owner(self.tables).is_err());
+        if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
+            assert!(visible_owner(self.tables)?.is_some());
+        } else {
+            assert!(visible_owner(self.tables).is_err());
+        }
         match &self.fault {
             Fault::Crash(commit) => {
                 if *commit {
@@ -564,3 +572,644 @@ fn failed_bucket_finalize_allows_page_progress_and_retries_on_wraparound() -> Re
 }
 
 mod policy;
+
+fn commit_index_intent(t: &MicroStoreTableRouter, delete: bool, enabled: bool) -> Result<Vec<u8>> {
+    use wire::{Effect, ServiceReply};
+    let rpc = crate::table_runtime::AgentAutoRagRpc::new(Arc::new(t.clone()));
+    let runtime = rpc.authority_engine()?;
+    let status = || runtime.auto_rag().get_bucket_auto_index("orders");
+    let lease = acquire(t, "first");
+    let principal = principal();
+    let scope = scope(&principal);
+    let cat = catalog(t)?;
+    let id = cat
+        .publish_bucket(Arc::new(t.clone()), &scope, &lease, &intent(), &Fixture)
+        .unwrap();
+    let create = |op: &str| -> Result<_> {
+        let mut e = evaluation(&lease, wire::Kind::AutoIndex);
+        e.context.operation_id = op.repeat(32);
+        e.context.dependencies.insert("bucket".into(), id.0.clone());
+        e.context.dependencies.insert(
+            "bucketGeneration".into(),
+            cat.bucket_instance("orders")?.owner_generation.to_string(),
+        );
+        let mut req: contracts::auto_rag::PutBucketAutoIndexReq =
+            serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
+        req.enabled = enabled;
+        e.context.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
+        Ok((e, req))
+    };
+    let (create_call, req) = create("51")?;
+    assert!(
+        matches!(forward(t,create_call,Effect::AutoIndex(Box::new(req)))?,ServiceReply::Published(found) if found==id.0)
+    );
+    assert!(matches!(
+        recover_create(t, create("51")?.0)?,
+        ServiceReply::Recovered { revision: 1, .. }
+    ));
+    let initial = status()?;
+    assert_eq!(initial.revision, 1);
+    assert_eq!(initial.enabled, enabled);
+    let table =
+        || t.get_table_schema_by_name(&contracts::table::TableName::parse(&initial.target_table)?);
+    let job = || {
+        runtime
+            .auto_rag()
+            .with_index_owner(false, |w| w.get_bucket_job("orders"))
+    };
+    let first_job = job()?;
+    assert_eq!(first_job.is_some(), enabled);
+    if let Some(j) = &first_job {
+        assert_eq!(table()?.id, j.active_table_id);
+        assert!(j.owned);
+    } else {
+        assert!(matches!(table(), Err(Error::NotFound)));
+    }
+    let (mut e, mut req) = create("52")?;
+    let c = &mut e.context;
+    c.dependencies.insert(
+        "incarnation".into(),
+        initial.incarnation.unwrap().to_string(),
+    );
+    c.expected_revision = Some(initial.revision);
+    let effect = if delete {
+        c.action = wire::Action::Delete(id.0.clone());
+        c.payload = model::ChunkId::from_bytes(b"").0;
+        Effect::Delete
+    } else {
+        c.action = wire::Action::Update(id.0.clone());
+        req.include_prefixes = Some(vec!["docs/".into()]);
+        c.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
+        Effect::AutoIndex(Box::new(req))
+    };
+    let bytes = serde_json::to_vec(&(&e, &effect)).unwrap();
+    let (mut foreign, other): (wire::Evaluated, wire::Effect) =
+        serde_json::from_slice(&bytes).unwrap();
+    foreign.context.logical = "unrelated".into();
+    foreign.context.operation_id = "55".repeat(32);
+    assert!(matches!(
+        forward(t, foreign, other),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(status()?, initial);
+    assert!(matches!(forward(t,e,effect)?,ServiceReply::Published(found) if found==id.0));
+    if delete {
+        assert_eq!(status()?.revision, 0);
+        assert!(job()?.is_none());
+        assert!(matches!(table(), Err(Error::NotFound)));
+        let (replacement, req) = create("53")?;
+        forward(t, replacement, Effect::AutoIndex(Box::new(req)))?;
+        assert_ne!(status()?.incarnation, initial.incarnation);
+    } else {
+        assert_eq!(status()?.revision, 2);
+        assert_eq!(job()?, first_job);
+        assert_eq!(status()?.include_prefixes, ["docs/"]);
+    }
+    let (mut stale, effect): (wire::Evaluated, wire::Effect) =
+        serde_json::from_slice(&bytes).unwrap();
+    stale.context.operation_id = "54".repeat(32);
+    assert!(forward(t, stale, effect).is_err());
+    Ok(bytes)
+}
+
+fn replay_index_intent(t: &MicroStoreTableRouter, bytes: Vec<u8>) -> Result<()> {
+    let original = || serde_json::from_slice::<(wire::Evaluated, wire::Effect)>(&bytes).unwrap();
+    let (e, effect) = original();
+    assert!(release(t, &e.context.lease));
+    let lease = acquire(t, "takeover");
+    assert!(forward(t, e, effect).is_err());
+    let retry = || {
+        let (mut e, effect) = original();
+        e.context.lease = lease.clone();
+        (e, effect)
+    };
+    let generations = || {
+        t.router
+            .shards()
+            .iter()
+            .map(|s| {
+                // A lease write can still be in the approval journal when its RPC
+                // returns. Compare fully checkpointed cuts on both sides of replay.
+                s.runtime().settle_all_pending_objects()?;
+                s.pool().raw_store().generation()
+            })
+            .collect::<Result<Vec<_>>>()
+    };
+    let before = generations()?;
+    assert_eq!(before.len(), 4);
+    for _ in 0..2 {
+        let (e, effect) = retry();
+        let expected = e.context.dependencies["bucket"].clone();
+        assert!(matches!(forward(t,e,effect)?,wire::ServiceReply::Published(id) if id == expected));
+    }
+    let (mut changed, effect) = retry();
+    changed.context.expected_revision = Some(4);
+    assert!(forward(t, changed, effect).is_err());
+    let (mut e, effect) = retry();
+    e.context.dependencies.insert(
+        "incarnation".into(),
+        contracts::Ulid::from_parts(2, 3, 5).to_string(),
+    );
+    assert!(forward(t, e, effect).is_err());
+    assert_eq!(generations()?, before);
+    Ok(())
+}
+
+#[test]
+fn auto_index_receipt_replay_after_promotion() -> Result<()> {
+    for delete in [false, true] {
+        with_promotion(
+            |t| commit_index_intent(t, delete, true),
+            |t, state| {
+                let (e, effect) = serde_json::from_slice(&state).unwrap();
+                assert!(forward(t, e, effect).is_err());
+                Ok(state)
+            },
+            replay_index_intent,
+        )?;
+    }
+    Ok(())
+}
+#[test]
+fn auto_index_receipt_replay_after_restart() -> Result<()> {
+    for (delete, enabled) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = TempDir::new()?;
+        let state = {
+            let node = Node::open(dir.path())?;
+            commit_index_intent(
+                &node.tables(Arc::new(EmbeddedTableIdCatalog)),
+                delete,
+                enabled,
+            )?
+        };
+        let node = Node::open(dir.path())?;
+        replay_index_intent(&node.tables(Arc::new(EmbeddedTableIdCatalog)), state)?;
+    }
+    Ok(())
+}
+
+use crate::catalog::bucket::{CUT, Cut};
+
+fn interrupt_index(
+    t: &MicroStoreTableRouter,
+    commit: bool,
+    cut: Option<Cut>,
+) -> Result<Preparation> {
+    let principal = principal();
+    let scope = scope(&principal);
+    let req: contracts::auto_rag::PutBucketAutoIndexReq =
+        serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
+    let cat = catalog(t)?;
+    let lease = acquire(t, "first");
+    let tables = Arc::new(t.clone());
+    let id = cat
+        .publish_bucket(tables.clone(), &scope, &lease, &intent(), &Fixture)
+        .unwrap();
+    let svc = StackPublicationService::new(tables);
+    let mut c = evaluation(&lease, wire::Kind::AutoIndex).context;
+    c.operation_id = "61".repeat(32);
+    c.dependencies.insert("bucket".into(), id.0);
+    c.dependencies.insert("bucketGeneration".into(), "1".into());
+    c.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
+    let i = Intent {
+        address: ResourceAddr::new(ResourceKind::AutoIndex, "orders"),
+        operation_id: stack::engine::Digest(c.operation_id.clone()),
+        digest: stack::engine::Digest(model::hex::encode(&c.intent_digest()?)),
+        ..intent()
+    };
+    let pause = Pause {
+        owner: svc
+            .bucket_owner(&cat)
+            .index_plan(&scope, &i, &c, Some(&req))?,
+        catalog: &cat,
+        tables: t,
+        fault: Fault::Crash(commit),
+    };
+    let d = pause.owner.descriptor()?;
+    let early = cut.filter(|v| matches!(v, Cut::Parent | Cut::Image));
+    CUT.set(early);
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        svc.publish(&scope, &lease, d, &pause)
+    }));
+    let failure = crash.unwrap_err();
+    if let Some(point) = early {
+        assert_eq!(failure.downcast_ref::<Cut>(), Some(&point));
+    } else {
+        assert!(failure.is::<Crash>());
+    }
+    let runtime = t.metadata_authority_engine()?;
+    assert_eq!(
+        runtime.auto_rag().get_bucket_auto_index("orders")?.revision,
+        0
+    );
+    if cut != Some(Cut::Parent) {
+        assert!(runtime.auto_rag().put_bucket_auto_index(&req).is_err());
+    }
+    assert!(
+        runtime
+            .auto_rag()
+            .with_index_owner(false, |w| w.get_bucket_job("orders"))?
+            .is_none()
+    );
+    Ok(pause.pending(None, 1)?.entries.remove(0))
+}
+
+fn interrupt_projection(t: &MicroStoreTableRouter, p: &Preparation, point: Cut) -> Result<()> {
+    let cat = catalog(t)?;
+    let svc = StackPublicationService::new(Arc::new(t.clone()));
+    let owner = svc.bucket_owner(&cat);
+    t.recover_decisions(&mut DecisionCursor {
+        bucket: p.decision.bucket(),
+        after: None,
+    })?;
+    CUT.set(Some(point));
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        svc.reconcile(&owner, &mut None)
+    }))
+    .unwrap_err();
+    assert_eq!(failure.downcast_ref::<Cut>(), Some(&point));
+    hidden(&cat, p)?;
+    let runtime = t.metadata_authority_engine()?;
+    let rag = runtime.auto_rag();
+    if matches!(point, Cut::Installed | Cut::Projected) {
+        let name = contracts::auto_rag::default_bucket_auto_index_table("orders")?;
+        assert!(
+            t.get_table_schema_by_name(&contracts::table::TableName::parse(&name)?)
+                .is_err()
+        );
+    }
+    if point == Cut::Projected {
+        assert!(rag.get_bucket_auto_index("orders").is_err());
+        assert!(
+            rag.with_index_owner(false, |w| w.get_bucket_job("orders"))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_index_promotion_completes_interrupted_projection() -> Result<()> {
+    with_promotion(
+        |t| {
+            let p = interrupt_index(t, true, None)?;
+            interrupt_projection(t, &p, Cut::Projected)?;
+            Ok(p)
+        },
+        |t, p| {
+            let cat = catalog(t)?;
+            let svc = StackPublicationService::new(Arc::new(t.clone()));
+            let owner = svc.bucket_owner(&cat);
+            assert!(owner.finalize(&p, Outcome::Commit).is_err());
+            assert_eq!(owner.pending(None, 1)?.entries, vec![p.clone()]);
+            Ok(p)
+        },
+        |t, p| {
+            let cat = catalog(t)?;
+            let svc = StackPublicationService::new(Arc::new(t.clone()));
+            let owner = svc.bucket_owner(&cat);
+            assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
+            assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+            assert!(owner.pending(None, 1)?.entries.is_empty());
+            let rt = t.metadata_authority_engine()?;
+            let rag = rt.auto_rag();
+            let status = rag.get_bucket_auto_index("orders")?;
+            assert!(status.enabled);
+            assert_eq!(status.revision, 1);
+            let job = rag
+                .with_index_owner(false, |w| w.get_bucket_job("orders"))?
+                .unwrap();
+            assert_eq!(
+                t.get_table_schema(job.active_table_id)?.name,
+                status.target_table
+            );
+            assert_eq!(
+                svc.lookup(&scope(&principal()), &p.descriptor.intent)
+                    .unwrap(),
+                Some(p.descriptor.incarnation)
+            );
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Result<()> {
+    use crate::{runtime::S3EventSubscriberRegistry, table_runtime::AgentAutoRagRpc};
+    let dir = TempDir::new()?;
+    {
+        let node = Node::open(dir.path())?;
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let rpc = AgentAutoRagRpc::new(Arc::new(t.clone()));
+        let runtime = rpc.authority_engine()?;
+        let p = interrupt_index(&t, true, None)?;
+        interrupt_projection(&t, &p, Cut::Projected)?;
+        let cat = catalog(&t)?;
+        cat.create(Create {
+            name: "invoices".into(),
+            ..ordinary()
+        })?;
+        runtime.auto_rag().put_bucket_auto_index(
+            &serde_json::from_str(r#"{"bucket":"invoices","enabled":true}"#).unwrap(),
+        )?;
+    }
+    let node = Node::open(dir.path())?;
+    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let cat = catalog(&t)?;
+    let rpc = Arc::new(AgentAutoRagRpc::new(t.clone()));
+    let registry = S3EventSubscriberRegistry::new(
+        cat.clone(),
+        contracts::table::PlatformTableClient::from_unified(t.clone()),
+        rpc.clone(),
+        false,
+    );
+    // Startup hydrates subscribers before spawning publication recovery.
+    registry.refresh()?;
+    let runtime = rpc.authority_engine()?;
+    let rag = runtime.auto_rag();
+    let jobs = || rag.with_index_owner(false, |w| w.list_bucket_jobs());
+    let visible = jobs()?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].policy_id, "bucket.invoices");
+    assert!(
+        registry
+            .bucket_config("invoices")?
+            .unwrap()
+            .matches_auto_rag_key("invoice.txt")
+    );
+    assert!(!rpc.enabled_policy_filters()?.contains_key("orders"));
+    assert!(matches!(
+        rag.get_policy("bucket.orders"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rag.with_index_owner(false, |w| w.get_bucket_job("orders")),
+        Err(Error::Conflict(_))
+    ));
+    let svc = StackPublicationService::new(t);
+    assert_eq!(
+        svc.reconcile(&svc.bucket_owner(&cat), &mut None).unwrap(),
+        1
+    );
+    registry.refresh()?;
+    assert_eq!(jobs()?.len(), 2);
+    for bucket in ["invoices", "orders"] {
+        assert!(
+            registry
+                .bucket_config(bucket)?
+                .unwrap()
+                .matches_auto_rag_key("invoice.txt")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_index_restart_before_or_after_decision() -> Result<()> {
+    for (commit, cut) in [
+        (false, None),
+        (true, None),
+        (false, Some(Cut::Parent)),
+        (false, Some(Cut::Image)),
+        (true, Some(Cut::Installed)),
+        (true, Some(Cut::Projected)),
+        (true, Some(Cut::Released)),
+        (true, Some(Cut::Settled)),
+    ] {
+        let dir = TempDir::new()?;
+        let principal = principal();
+        let scope = scope(&principal);
+        let req: contracts::auto_rag::PutBucketAutoIndexReq =
+            serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
+        let p = {
+            let node = Node::open(dir.path())?;
+            let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+            interrupt_index(&t, commit, cut)?
+        };
+        if let Some(point) = cut.filter(|_| commit) {
+            let node = Node::open(dir.path())?;
+            interrupt_projection(&node.tables(Arc::new(EmbeddedTableIdCatalog)), &p, point)?;
+        }
+        let node = Node::open(dir.path())?;
+        let mut t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        if !commit {
+            t.decision_clock = Arc::new(Fixed(u64::MAX));
+        }
+        let cat = catalog(&t)?;
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let owner = svc.bucket_owner(&cat);
+        hidden(&cat, &p)?;
+        if !(commit && cut.is_some()) {
+            assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+        }
+        t.recover_decisions(&mut DecisionCursor {
+            bucket: p.decision.bucket(),
+            after: None,
+        })?;
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 1);
+        assert_eq!(svc.reconcile(&owner, &mut None).unwrap(), 0);
+        assert!(owner.pending(None, 1)?.entries.is_empty());
+        assert_eq!(cat.bucket("orders")?, dataset(&p.descriptor));
+        assert_eq!(
+            svc.lookup(&scope, &p.descriptor.intent).unwrap().is_some(),
+            commit
+        );
+        let runtime = t.metadata_authority_engine()?;
+        let rag = runtime.auto_rag();
+        assert_eq!(
+            rag.get_bucket_auto_index("orders")?.revision,
+            u64::from(commit)
+        );
+        assert_eq!(
+            rag.put_bucket_auto_index(&req)?.revision,
+            u64::from(commit) + 1
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn auto_index_disable_retains_data_and_delete_requires_exclusive_ownership() -> Result<()> {
+    use contracts::auto_rag::{AutoRagEventKind, AutoRagObjectEvent};
+    use wire::{Action, Effect, ServiceReply};
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let rpc = crate::table_runtime::AgentAutoRagRpc::new(Arc::new(t.clone()));
+    let runtime = rpc.authority_engine()?;
+    let rag = runtime.auto_rag();
+    let baseline = usage(&t);
+    let bytes = commit_index_intent(&t, false, true)?;
+    let (mut call, Effect::AutoIndex(mut req)) =
+        serde_json::from_slice::<(wire::Evaluated, Effect)>(&bytes).unwrap()
+    else {
+        panic!("expected update")
+    };
+    let status = || rag.get_bucket_auto_index("orders");
+    let current = status()?;
+    let policy = rag.get_policy(&current.policy_id)?.unwrap();
+    let worker = rag.with_index_owner(false, |w| Ok(w.clone()))?;
+    let job = worker.get_bucket_job("orders")?.unwrap();
+    let table = || t.get_table_schema(job.active_table_id);
+    let schema = table()?;
+    let event = AutoRagObjectEvent {
+        event_id: "put-1".into(),
+        kind: AutoRagEventKind::Put,
+        bucket: "orders".into(),
+        object_key: "docs/one.txt".into(),
+        etag: Some("v1".into()),
+        content_type: Some("text/plain".into()),
+        timestamp_ms: 123,
+        payload: Some(b"customer orders".to_vec()),
+        source_chunks: None,
+    };
+    let result = worker.process_event_for_generation(
+        &policy,
+        &event,
+        Some(schema.id),
+        job.active_generation,
+        false,
+    )?;
+    assert!(result.succeeded && result.indexed_chunks > 0);
+    let manifest = || {
+        worker.get_index_record_for_generation(
+            &current.policy_id,
+            job.active_generation,
+            "orders",
+            &event.object_key,
+        )
+    };
+    let indexed = manifest()?.unwrap();
+    req.enabled = false;
+    call.context.expected_revision = Some(current.revision);
+    call.context.operation_id = "71".repeat(32);
+    call.context.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
+    let submit = |e: &wire::Evaluated, effect| {
+        forward(
+            &t,
+            serde_json::from_slice(&serde_json::to_vec(e).unwrap()).unwrap(),
+            effect,
+        )
+    };
+    assert!(matches!(
+        submit(&call, Effect::AutoIndex(req))?,
+        ServiceReply::Published(_)
+    ));
+    let disabled = status()?;
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.revision, current.revision + 1);
+    assert_eq!(disabled.incarnation, current.incarnation);
+    assert_eq!(table()?, schema);
+    assert_eq!(manifest()?, Some(indexed.clone()));
+    assert_eq!(worker.get_bucket_job("orders")?, Some(job.clone()));
+    call.context.action = Action::Delete(call.context.dependencies["bucket"].clone());
+    call.context.operation_id = "72".repeat(32);
+    call.context.payload = model::ChunkId::from_bytes(b"").0;
+    assert!(submit(&call, Effect::Delete).is_err());
+    call.context.expected_revision = Some(disabled.revision);
+    let mut other = policy.clone();
+    other.policy_id = "other".into();
+    other.binding = None;
+    worker.upsert_policy(&other)?;
+    assert!(submit(&call, Effect::Delete).is_err());
+    assert_eq!(worker.get_policy("other")?, Some(other.clone()));
+    other.target_table = "independent".into();
+    worker.upsert_policy(&other)?;
+    let mut borrowed = job.clone();
+    borrowed.owned = false;
+    worker.compare_and_put_bucket_job(&job, &borrowed)?;
+    assert!(submit(&call, Effect::Delete).is_err());
+    assert_eq!(manifest()?, Some(indexed));
+    assert_eq!(table()?, schema);
+    worker.compare_and_put_bucket_job(&borrowed, &job)?;
+    assert!(matches!(
+        submit(&call, Effect::Delete)?,
+        ServiceReply::Published(_)
+    ));
+    assert_eq!(worker.get_policy("other")?, Some(other));
+    assert!(manifest()?.is_none());
+    assert!(worker.get_policy(&current.policy_id)?.is_none());
+    assert!(worker.get_bucket_job("orders")?.is_none());
+    assert!(worker.get_bucket_creation_intent("orders")?.is_none());
+    assert!(!worker.has_disabled_bucket_reservation(&current.policy_id)?);
+    assert!(matches!(table(), Err(Error::NotFound)));
+    // A successful receipt still requires the original live parent.
+    let cat = catalog(&t)?;
+    let principal = principal();
+    let scope = scope(&principal);
+    let drop_bucket = Intent {
+        mutation: Mutation::Delete(PhysicalId(call.context.dependencies["bucket"].clone())),
+        operation_id: canonical_json_digest(&"delete parent").unwrap(),
+        ..intent()
+    };
+    cat.publish_bucket(
+        Arc::new(t.clone()),
+        &scope,
+        &call.context.lease,
+        &drop_bucket,
+        &Fixture,
+    )
+    .unwrap();
+    cat.retire_all_until_done(64)?;
+    let successor = cat.create(ordinary())?;
+    assert_ne!(
+        successor.bucket_instance_id(),
+        call.context.dependencies["bucket"]
+    );
+    assert!(submit(&call, Effect::Delete).is_err());
+    assert_eq!(cat.bucket("orders")?, DatasetId(successor.dataset));
+    assert_eq!(usage(&t), baseline);
+    Ok(())
+}
+
+#[test]
+fn auto_index_delete_cannot_cross_a_concurrent_ordinary_replacement() -> Result<()> {
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let rpc = crate::table_runtime::AgentAutoRagRpc::new(t.clone());
+    let runtime = rpc.authority_engine()?;
+    let rag = runtime.auto_rag();
+    let bytes = commit_index_intent(&t, false, true)?;
+    let (e, wire::Effect::AutoIndex(req)) =
+        serde_json::from_slice::<(wire::Evaluated, wire::Effect)>(&bytes).unwrap()
+    else {
+        panic!("expected update")
+    };
+    let cat = catalog(&t)?;
+    let principal = principal();
+    let scope = scope(&principal);
+    let svc = StackPublicationService::new(t.clone());
+    let mut c = e.context;
+    let id = c.dependencies["bucket"].clone();
+    let before = rag.get_bucket_auto_index("orders")?;
+    c.action = wire::Action::Delete(id.clone());
+    c.expected_revision = Some(before.revision);
+    c.operation_id = "83".repeat(32);
+    c.payload = model::ChunkId::from_bytes(b"").0;
+    let i = Intent {
+        address: ResourceAddr::new(ResourceKind::AutoIndex, "orders"),
+        mutation: Mutation::Delete(PhysicalId(id)),
+        operation_id: stack::engine::Digest(c.operation_id.clone()),
+        digest: stack::engine::Digest(model::hex::encode(&c.intent_digest()?)),
+        ..intent()
+    };
+    let planned = svc.bucket_owner(&cat).index_plan(&scope, &i, &c, None)?;
+    let name = contracts::table::TableName::parse(&before.target_table)?;
+    let prior = t.get_table_schema_by_name(&name)?;
+    // Deterministic interleaving between planning and the actual owner vote.
+    rag.delete_bucket_auto_index("orders")?;
+    let replacement = rag.put_bucket_auto_index(&req)?;
+    let successor = t.get_table_schema_by_name(&name)?;
+    assert_ne!(prior.incarnation, successor.incarnation);
+    assert_ne!(replacement.incarnation, before.incarnation);
+    assert!(
+        svc.publish(&scope, &c.lease, planned.descriptor()?, &planned)
+            .is_err()
+    );
+    assert!(svc.lookup(&scope, &i).unwrap().is_none());
+    assert!(planned.pending(None, 1)?.entries.is_empty());
+    assert_eq!(rag.get_bucket_auto_index("orders")?, replacement);
+    assert_eq!(t.get_table_schema_by_name(&name)?, successor);
+    Ok(())
+}
