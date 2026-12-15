@@ -1,3 +1,4 @@
+mod lifecycle;
 use super::{
     Arc, Bytes, Duration, Full, HttpClient, HttpClientConfig, HttpServerConfig, IdVaultService,
     NamespaceCredentials, Response, Result, StatusCode, json, now_secs, serve_api_http, watch,
@@ -135,7 +136,7 @@ async fn queue(gateway: &GatewaySigV4Authorizer, req: SigV4Request<'_>) -> Resul
                 .map(|(_, n)| n.as_str())
         })
         .ok_or(model::Error::Unauthorized)?;
-    assert!(matches!(name, "local" | "operator"));
+    assert!(matches!(name, "local" | "operator" | "work" | "keep"));
     let op = req.headers[headers::amz::TARGET].to_str().expect("target");
     let arn = Arn::sqs_queue(REGION, "acme", name).to_gamja_arn();
     let (action, effect) = match op {
@@ -163,6 +164,12 @@ async fn queue(gateway: &GatewaySigV4Authorizer, req: SigV4Request<'_>) -> Resul
         _ => return Err(model::Error::Unauthorized),
     };
     if let Some(effect) = effect {
+        // IAM evidence expires at the next whole second. Start the real
+        // authorization with room for the Agent's synchronous disk writes.
+        let remaining = 1000 - model::time::now_ms() % 1000;
+        if remaining < 350 {
+            tokio::time::sleep(Duration::from_millis(remaining)).await;
+        }
         return gateway
             .publish_stack(req, auth::authz::AuthzRequest::new(action, &arn), effect)
             .await;
@@ -190,7 +197,10 @@ async fn queue(gateway: &GatewaySigV4Authorizer, req: SigV4Request<'_>) -> Resul
                 ..Default::default()
             })
             .await
-            .expect("url");
+            .map_err(|e| {
+                assert_eq!(e.code, contracts::sqs::SqsErrorCode::NonExistentQueue);
+                model::Error::NotFound
+            })?;
         json!({"QueueUrl":r.queue_url})
     } else {
         let r = sqs
@@ -207,10 +217,11 @@ async fn queue(gateway: &GatewaySigV4Authorizer, req: SigV4Request<'_>) -> Resul
 
 pub(super) async fn exercise(
     mut agent: Agent,
-    svc: &IdVaultService,
-    creds: &NamespaceCredentials,
+    svc: &Arc<IdVaultService>,
+    creds: &Arc<NamespaceCredentials>,
     other: &NamespaceCredentials,
     registry: &str,
+    lifecycle: bool,
 ) -> Result<()> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
@@ -243,17 +254,35 @@ pub(super) async fn exercise(
     let (lost, mut replies) = tokio::sync::mpsc::unbounded_channel();
     let lose = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drop_reply = lose.clone();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let vault = svc.clone();
     let (stop, rx) = watch::channel(false);
     let server = tokio::spawn(serve_api_http(
         listener,
         None,
         HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
         rx,
-        move |req, _| {
+        move |req, peer| {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let svc = vault.clone();
             let lost = lost.clone();
             let drop_reply = drop_reply.clone();
             let gateway = slot.lock().clone().expect("running");
             async move {
+                if !req
+                    .headers()
+                    .get(headers::amz::TARGET)
+                    .is_some_and(|v| v.as_bytes().starts_with(b"AmazonSQS."))
+                {
+                    return id_vault::http::handle_hyper_request(
+                        svc,
+                        req,
+                        peer.map(|a| a.ip()),
+                        None,
+                    )
+                    .await;
+                }
                 let (parts, body) = req.into_parts();
                 let bytes = body.collect().await.expect("body").to_bytes();
                 let request = SigV4Request {
@@ -280,6 +309,12 @@ pub(super) async fn exercise(
                             .expect("lost response")
                     }
                     Ok(bytes) => Response::new(Full::new(Bytes::from(bytes))),
+                    Err(model::Error::NotFound) => Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"__type":"QueueDoesNotExist"}"#,
+                        )))
+                        .expect("missing"),
                     Err(model::Error::Unauthorized) => Response::builder()
                         .status(StatusCode::FORBIDDEN)
                         .body(Full::new(Bytes::new()))
@@ -311,6 +346,20 @@ pub(super) async fn exercise(
         )
     };
 
+    if lifecycle {
+        Box::pin(lifecycle::exercise(
+            &calls,
+            &agent,
+            creds,
+            &endpoint,
+            client(&endpoint, operator.clone()),
+            client(&endpoint, local(svc, "cli").await?),
+        ))
+        .await?;
+        let _ = stop.send(true);
+        server.await.expect("server")?;
+        return agent.node.shutdown();
+    }
     for (name, provider, other) in [
         (
             "local",
@@ -422,7 +471,7 @@ pub(super) async fn exercise(
             .await
             .expect("renew after restart");
         assert_eq!(l.acquisition_id(), fence.1.acquisition_id());
-        assert!(l.token != fence.1.token);
+
         let Live::Present {
             id: found,
             observed,

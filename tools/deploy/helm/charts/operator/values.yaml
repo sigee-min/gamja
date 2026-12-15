@@ -10,6 +10,8 @@ replicaCount: 2
 config:
   # Required. Use the public HTTPS origin that serves STS, e.g. https://sts.gamja.example.com.
   gamjaEndpoint: ""
+  # UID of kube-system registered with the workload issuer.
+  clusterUID: ""
   region: "us-east-1"
   stsAudience: "gamja-sts"
   resyncIntervalSeconds: 300
@@ -49,3 +51,5 @@ resources:
 nodeSelector: {}
 tolerations: []
 affinity: {}
+
+installCRDs: true

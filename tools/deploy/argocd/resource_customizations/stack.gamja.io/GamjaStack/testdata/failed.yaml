@@ -1,0 +1,13 @@
+apiVersion: stack.gamja.io/v1alpha1
+kind: GamjaStack
+metadata:
+  name: shop
+  generation: 2
+status:
+  observedGeneration: 2
+  conditions:
+    - type: Ready
+      status: "True"
+    - type: Synced
+      status: "False"
+      reason: ApplyFailed

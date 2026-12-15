@@ -1,4 +1,4 @@
-//! `gamja-operator` Kubernetes operator binary skeleton.
+//! `gamja-operator` Kubernetes operator.
 //!
 //! Provides the kube-rs runtime, `coordination.k8s.io/v1` Lease leader election,
 //! `:8080` `/healthz`, `/readyz`, and `/metrics` endpoints, and per-namespace
@@ -6,11 +6,16 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod crd;
 pub mod identity;
 mod leader;
 pub mod metrics;
 pub mod runtime;
+pub mod secret_resolver;
 pub mod server;
+pub mod stack_controller;
 
 pub use config::OperatorConfig;
 pub use identity::{
@@ -56,6 +61,13 @@ fn serve_blocking(config: OperatorConfig) -> Result<()> {
         })?;
         let http_client = HttpClient::new(HttpClientConfig::default())?;
         let runtime = OperatorRuntime::new(client, config, http_client);
-        runtime.run(Vec::new()).await
+        let cluster_uid = std::env::var("GAMJA_CLUSTER_UID")
+            .map_err(|_| Error::InvalidArgument("GAMJA_CLUSTER_UID is required".into()))?;
+        contracts::validation::validate_segment_id(&cluster_uid)?;
+        runtime
+            .run(vec![Box::new(stack_controller::StackController {
+                cluster_uid,
+            })])
+            .await
     })
 }

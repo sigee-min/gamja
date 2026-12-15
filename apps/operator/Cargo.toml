@@ -14,6 +14,13 @@ name = "gamja-operator"
 path = "src/main.rs"
 
 [dependencies]
+auth = { path = "../../crates/auth" }
+flate2.workspace = true
+tokio-stream.workspace = true
+futures-util = { workspace = true }
+stack-client = { path = "../../crates/stack-client" }
+base64.workspace = true
+stack = { path = "../../crates/stack" }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 contracts = { path = "../../crates/contracts" }
@@ -23,7 +30,7 @@ http = { workspace = true }
 http-body-util = { workspace = true }
 k8s-openapi = { workspace = true }
 kube = { workspace = true }
-kube-runtime = { workspace = true }
+kube-runtime = { workspace = true, features = ["unstable-runtime-stream-control", "unstable-runtime-reconcile-on"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 parking_lot = { workspace = true }
@@ -38,14 +45,10 @@ gamja-agent = { path = "../agent" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
-flate2.workspace = true
-stack = { path = "../../crates/stack" }
-stack-client = { path = "../../crates/stack-client" }
-auth = { path = "../../crates/auth" }
-base64 = { workspace = true }
+mlua = { workspace = true }
+jsonschema = { workspace = true }
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
-futures-util = { workspace = true }
 id-vault = { path = "../../crates/id-vault" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 tokio = { workspace = true, features = ["test-util"] }

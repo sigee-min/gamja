@@ -76,6 +76,8 @@ spec:
             - serve
             - /etc/gamja/operator.toml
           env:
+            - name: GAMJA_CLUSTER_UID
+              value: {{ required "operator.config.clusterUID is required" .Values.config.clusterUID | quote }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:

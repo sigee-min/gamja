@@ -193,6 +193,7 @@ resolve and reach, and include only its scheme and authority.
 STS_INGRESS_HOST=sts.gamja.example.com
 helm upgrade --install gamja ./tools/deploy/helm -n storage -f storage-values.yaml \
   --set ingress.idVaultHost="$STS_INGRESS_HOST" \
+  --set-string operator.config.clusterUID="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')" \
   --set operator.enabled=true \
   --set operator.config.gamjaEndpoint="https://$STS_INGRESS_HOST" \
   --set 'operator.tenantNamespaces={team-a,team-b}'

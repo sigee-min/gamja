@@ -634,6 +634,21 @@ pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
     validator.execution_resources(spec);
     validator.identity_resources(spec);
     let dependencies = validator.graph.check(&mut validator.errors);
+    let mut output_keys = std::collections::BTreeSet::new();
+    for path in dependencies.keys() {
+        if let Ok(addr) = crate::lower::address(path) {
+            for key in crate::outputs::keys(&addr) {
+                if !output_keys.insert(key.clone()) {
+                    validator.errors.push(SpecError::new(
+                        path,
+                        SpecErrorKind::InvalidName,
+                        format!("duplicate output key {key}"),
+                    ));
+                    break;
+                }
+            }
+        }
+    }
     if validator.errors.is_empty() {
         let mut validated = spec.clone();
         let mut parsed = parsed.into_iter();
