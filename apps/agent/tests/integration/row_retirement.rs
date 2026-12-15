@@ -348,8 +348,9 @@ fn offline_owner_applies_retirement_on_catchup() -> Result<()> {
     router.delete_item(&delete)?;
     let rt = router.engine_for_table(id)?;
     rt.pool_runtime().read_fence()?;
-    rt.pool_runtime()
-        .checkpoint(rt.pool_runtime().checkpoint_batch_limit())?;
+    // The background checkpointer may already own this batch. Wait for the
+    // journal to settle before checking the retired row on both replicas.
+    rt.pool_runtime().settle_all_pending_objects()?;
     drop((rt, router));
     assert_released(&pair, id)?;
     pair.primary_cfg.replication.as_mut().unwrap().peers[0].replica_id =
