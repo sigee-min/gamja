@@ -8,7 +8,7 @@ pub enum WriteOpKind {
     CreateTable,
     UpdateTableSchema,
     DeleteTable,
-    MigrateTable,
+    UpdateTableBinding,
     PutItem,
     UpdateItem,
     DeleteItem,

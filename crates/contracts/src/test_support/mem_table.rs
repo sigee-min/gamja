@@ -1107,9 +1107,7 @@ impl PlatformTableEnsurePort for MemTable {
         for spec in &req.tables {
             if let Some(&id) = st.names.get(&spec.name) {
                 let existing = st.schemas.get(&id).ok_or(Error::NotFound)?;
-                if !spec.matches_existing(existing) {
-                    return Err(Error::Conflict("conflicting platform table schema".into()));
-                }
+                spec.validate_existing(existing)?;
                 ensured.push(EnsuredPlatformTable {
                     table_id: id,
                     name: existing.name.clone(),

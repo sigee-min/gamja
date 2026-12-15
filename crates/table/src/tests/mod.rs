@@ -5,6 +5,7 @@ mod generation_binding;
 mod gsi_batch;
 mod hybrid;
 mod lsi_projection;
+mod platform;
 mod split_durability;
 mod stream_generations;
 mod vector_migration;

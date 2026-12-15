@@ -7,7 +7,7 @@
 use super::table::MicroStoreTableRouter;
 use contracts::table::{
     EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable, LocalTableIds,
-    PlatformTableEnsurePort, TableSchema, is_table_id_conflict,
+    PlatformTableEnsurePort, TableName, TableSchema, is_table_id_conflict,
 };
 use model::{Error, Result, io::Class, log::Field};
 use pool::MicroStoreShard;
@@ -18,7 +18,6 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use table::engine::TableEngine;
 
 static TABLE_ID_CONFLICTS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
@@ -78,9 +77,7 @@ impl MicroStoreTableRouter {
     }
 
     /// Binds every local platform table in the authority before any new id is allocated, so an
-    /// id held on disk can never be handed to another table. Requested tables are bound under
-    /// their verified post-migration target schema; a spec that neither matches nor has a
-    /// registered migration fails closed here, before any local data is mutated.
+    /// id held on disk can never be handed to another table.
     fn adopt_local_platform_tables(
         &self,
         local: &BTreeMap<String, TableSchema>,
@@ -89,11 +86,12 @@ impl MicroStoreTableRouter {
         if local.is_empty() {
             return Ok(());
         }
-        let mut targets = Vec::with_capacity(local.len());
-        for schema in local.values() {
-            let spec = req.tables.iter().find(|spec| spec.name == schema.name);
-            targets.push(TableEngine::platform_adoption_schema(schema, spec)?);
+        for spec in &req.tables {
+            if let Some(schema) = local.get(&spec.name) {
+                spec.validate_existing(schema)?;
+            }
         }
+        let targets: Vec<_> = local.values().cloned().collect();
         self.table_ids
             .adopt_platform_tables(&targets)
             .map_err(|err| {
@@ -136,15 +134,16 @@ impl PlatformTableEnsurePort for MicroStoreTableRouter {
             let mut ensured = Vec::with_capacity(req.tables.len());
             for spec in &req.tables {
                 if let Some(found) = local.get(&spec.name) {
-                    // Adoption already bound the post-migration target, so the in-place
-                    // migration (and any retry of an interrupted one) keeps the bound id.
                     self.fence_table(found.id, None)?;
                     let eng = self.engine_for_table(found.id)?;
-                    let migrated = eng.ensure_platform_table_migrated(found, spec)?;
-                    self.name_index.insert(migrated.name.clone(), migrated.id);
+                    let name = TableName::parse(&spec.name)?;
+                    if &eng.get_table_schema_by_name(&name)? != found {
+                        return Err(Error::conflict("platform table changed during ensure"));
+                    }
+                    self.name_index.insert(found.name.clone(), found.id);
                     ensured.push(EnsuredPlatformTable {
-                        table_id: migrated.id,
-                        name: migrated.name,
+                        table_id: found.id,
+                        name: found.name.clone(),
                         service: spec.service,
                         created: false,
                     });

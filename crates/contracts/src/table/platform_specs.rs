@@ -36,11 +36,10 @@ pub use branch::{
     branch_stack_pk, branch_stacks_spec,
 };
 pub use function::{
-    ESM_BY_POLL_STATE_INDEX, FUNCTION_ALIAS_BY_TARGET_INDEX, FUNCTION_ALIAS_RECORD_TARGET_FIELD,
-    FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_INVOCATIONS_TABLE,
-    FUNCTION_INVOCATIONS_TTL_ATTR, FUNCTION_ROW_PAYLOAD_ATTR, function_alias_target_key,
-    function_alias_target_key_from_payload, function_alias_target_range, function_aliases_spec,
-    function_esm_checkpoints_spec, function_event_invoke_configs_spec,
+    ESM_BY_POLL_STATE_INDEX, FUNCTION_ALIAS_BY_TARGET_INDEX, FUNCTION_ALIAS_TARGET_KEY_ATTR,
+    FUNCTION_ALIASES_TABLE, FUNCTION_INVOCATIONS_TABLE, FUNCTION_INVOCATIONS_TTL_ATTR,
+    FUNCTION_ROW_PAYLOAD_ATTR, function_alias_target_key, function_alias_target_range,
+    function_aliases_spec, function_esm_checkpoints_spec, function_event_invoke_configs_spec,
     function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
     function_functions_spec, function_invocations_spec, function_platform_table_specs,
     function_policies_spec, function_versions_spec,

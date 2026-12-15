@@ -10,8 +10,6 @@ pub const SQS_QUEUES_TABLE: &str = "_gamja.sqs.queues";
 /// Canonical SQS DLQ message move tasks table name.
 pub const SQS_MOVE_TASKS_TABLE: &str = "_gamja.sqs.move_tasks";
 
-// Index identities distinguish the canonical ARN schema from the pre-hard-cut
-// AWS-key schema, ensuring durable re-keying completes before readers go live.
 pub const SQS_QUEUE_ARN_INDEX: &str = "by_canonical_arn";
 pub const SQS_DLQ_TARGET_INDEX: &str = "by_canonical_dlq_target";
 pub const SQS_MOVE_HANDLE_INDEX: &str = "by_canonical_handle";

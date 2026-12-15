@@ -10,11 +10,6 @@ pub(in crate::engine) fn dropping_key(id: TableId) -> Result<Vec<u8>> {
 }
 
 pub(in crate::engine) fn check_visible(snap: &Snapshot, id: TableId) -> Result<()> {
-    check_drop(snap, id)?;
-    crate::engine::platform_migration::check_migration(snap, id, false)
-}
-
-pub(in crate::engine) fn check_drop(snap: &Snapshot, id: TableId) -> Result<()> {
     publication::check_id(snap, id)?;
     let key = dropping_key(id)?;
     if snap.may_contain_key(&key) && snap.get_with(&key, |_| Ok(()))?.is_some() {
@@ -40,7 +35,7 @@ impl<'a> Retirement<'a> {
 
     pub(in crate::engine) fn verify(self, snap: &Snapshot) -> Result<()> {
         match self {
-            Self::Maintenance(ctx) => check_drop(snap, ctx.table_id),
+            Self::Maintenance(ctx) => check_visible(snap, ctx.table_id),
             Self::Drop(_, plan) => plan.verify_current(snap),
         }
     }
@@ -219,7 +214,6 @@ impl TableEngine {
         let before = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
         if ctx.kind == WriteOpKind::DeleteTable {
             let now = self.store.snapshot()?;
-            crate::engine::platform_migration::check_migration(&now, ctx.table_id, true)?;
             gsi::check_write(&now, ctx.table_id)?;
             let marker = dropping_key(ctx.table_id)?;
             unchanged(before, &now, &marker)?;
@@ -276,10 +270,7 @@ impl TableEngine {
         let capture = |id| -> Result<_> {
             let key = keys::meta_key(id, b"schema")?;
             let digest = before.get_with(&key, |raw| Ok(blake3::hash(raw)))?;
-            // The final digest comparison fences both decisions. Without an
-            // exact schema match, retain both lifecycle checks.
             let schema = self.schema_catalog.verified_schema(id, digest);
-            let check_migration = schema.as_ref().is_none_or(|s| s.is_platform_managed());
             let split = if schema.as_ref().is_none_or(|s| s.has_async_gsi()) {
                 let state = keys::meta_key(id, gsi::STATE)?;
                 let generation = before.get(&state)?;
@@ -287,7 +278,7 @@ impl TableEngine {
             } else {
                 None
             };
-            Ok((id, key, digest, check_migration, split))
+            Ok((id, key, digest, split))
         };
         let primary = (ctx.table_id.get() != 0)
             .then(|| capture(ctx.table_id))
@@ -320,7 +311,6 @@ impl TableEngine {
                 }
             }
         }
-        let migration = tx.migration.take();
         tx.drop_snapshot();
         let now = self.store.snapshot()?;
         if let Some((key, expected)) = fence
@@ -330,7 +320,7 @@ impl TableEngine {
                 "split ownership changed before commit".into(),
             ));
         }
-        for (id, key, expected, check_migration, split) in primary.into_iter().chain(secondary) {
+        for (id, key, expected, split) in primary.into_iter().chain(secondary) {
             if let Some((state, generation)) = split {
                 if now.get(&state)?.as_deref() != generation.as_deref() {
                     return Err(Error::conflict("GSI generation changed before commit"));
@@ -344,16 +334,8 @@ impl TableEngine {
                     gsi::check_write(&now, id)?;
                 }
             }
-            if let Some(permit) = &migration {
-                check_drop(&now, id)?;
-                permit.validate(self, &now, id)?;
-            } else {
-                if !settling || id != ctx.table_id {
-                    check_drop(&now, id)?;
-                }
-                if check_migration {
-                    crate::engine::platform_migration::check_migration(&now, id, true)?;
-                }
+            if !settling || id != ctx.table_id {
+                check_visible(&now, id)?;
             }
             if now.get_with(&key, |raw| Ok(blake3::hash(raw)))? != expected {
                 return Err(Error::Conflict(

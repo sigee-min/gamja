@@ -696,10 +696,7 @@ use contracts::{
         acquisition::{TableAcquisitions, TableBatch},
     },
     storage::KvDurabilityPort,
-    table::{
-        AttributeValue, GetItemReq, Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort,
-        platform_specs::function_aliases_spec,
-    },
+    table::{AttributeValue, Item, KeyScalar, PutItemReq, ReturnValues, TableKey, TablePort},
 };
 use std::sync::Arc;
 
@@ -769,121 +766,6 @@ impl TableAcquisitions for LostPublication {
 }
 
 #[test]
-fn spilled_migration_lost_reply_across_promotion() -> Result<()> {
-    for applied in [false, true] {
-        let mut pair = K4ReplicatedAgentPair::start("lost-migration", 86)?;
-        let router = pair.primary().table_router().unwrap();
-        let mut spec = super::replicated_pair::k4_table_spec("migration_fixture".into());
-        spec.lsis.clear();
-        let id = router.create_table(&spec)?.id;
-        router.delete_table(id)?;
-        let target = function_aliases_spec();
-        let mut source = target.clone();
-        source.lsis.clear();
-        let schema = source.to_table_schema(id, 1_700_000_000_002)?;
-        let rt = router.engine_for_table(id)?;
-        rt.engine().create_table(&schema)?;
-        let schema = rt.engine().get_table_schema(id)?;
-        let payload = serde_json::json!({
-            "namespace": "acme",
-            "function_name": "orders",
-            "name": "live",
-            "target": "3",
-            "description": "d".repeat(6144),
-            "revision_id": "rev",
-        })
-        .to_string();
-        let item = Item::from([
-            (
-                "function_key".into(),
-                AttributeValue::S("acme/orders".into()),
-            ),
-            ("alias_name".into(), AttributeValue::S("live".into())),
-            ("record".into(), AttributeValue::S(payload.clone())),
-            ("revision_id".into(), AttributeValue::S("rev".into())),
-            ("row_etag".into(), AttributeValue::S("0".repeat(32))),
-        ]);
-        let cid = ContentId::from_bytes(&table::engine::codec::encode_item_bytes(&item)?);
-        rt.engine().put_item(&PutItemReq {
-            table_id: id,
-            item,
-            condition: None,
-            return_values: ReturnValues::None,
-        })?;
-        rt.pool_runtime().read_fence()?;
-        counts(&pair, cid, 1, 1);
-        let engine = table::engine::TableEngine::with_bridge(
-            rt.engine().store().clone(),
-            Arc::new(LostReply {
-                runtime: rt.pool_runtime().clone(),
-                applied,
-            }),
-            rt.engine().slab_port().clone(),
-        );
-        let before = rt.pool_runtime().last_order();
-        let error = engine
-            .ensure_platform_table_migrated(&schema, &target)
-            .unwrap_err();
-        assert!(
-            matches!(error, model::Error::OutcomeUnknown(_)),
-            "{error:?}"
-        );
-        rt.pool_runtime().read_fence()?;
-        assert!(rt.pool_runtime().last_order() >= before + 2 + u64::from(applied));
-        let prefix = table::keys::mig_prefix(id)?;
-        assert_eq!(
-            engine.store().scan_prefix(&prefix, None, 2)?.entries.len(),
-            usize::from(applied)
-        );
-        drop((rt, engine, router));
-        pair.restart(true)?;
-        let rt = pair
-            .primary()
-            .table_router()
-            .unwrap()
-            .engine_for_table(id)?;
-        rt.engine()
-            .ensure_platform_table_migrated(&schema, &target)?;
-        rt.pool_runtime().read_fence()?;
-        counts(&pair, cid, 0, 0);
-        let req = GetItemReq {
-            table_id: id,
-            key: TableKey {
-                pk: KeyScalar::String("acme/orders".into()),
-                sk: Some(KeyScalar::String("live".into())),
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: Default::default(),
-        };
-        let row = rt.engine().get_item(&req)?.item.unwrap();
-        assert_eq!(row["record"], AttributeValue::S(payload));
-        let migrated = ContentId::from_bytes(&table::engine::codec::encode_item_bytes(&row)?);
-        counts(&pair, migrated, 1, 1);
-        drop(rt);
-        pair.restart(false)?;
-        let rt = pair
-            .primary()
-            .table_router()
-            .unwrap()
-            .engine_for_table(id)?;
-        assert_eq!(rt.engine().get_item(&req)?.item, Some(row));
-        rt.engine().delete_table(id)?;
-        rt.pool_runtime().read_fence()?;
-        drop(rt);
-        counts(&pair, migrated, 0, 0);
-        for node in [pair.primary(), pair.follower()] {
-            super::replicated_pair::assert_zero_residual_storage(
-                node,
-                &[&table::keys::table_prefix(id)?],
-            )?;
-        }
-        pair.shutdown()?;
-    }
-    Ok(())
-}
-
-#[test]
 fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
     let mut pair = K4ReplicatedAgentPair::start("lost-import", 87)?;
     let raw = b"one slab, independent imported and newly staged owners";
@@ -916,13 +798,17 @@ fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
             );
         }
         assert!(lane.last_order() >= before + 4);
-        let key = [
-            b"\x82tbl/".as_slice(),
-            &u64::from(shard + 1).to_be_bytes(),
-            b"/mig/test",
-        ]
-        .concat();
-        let second = [key.as_slice(), b"2"].concat();
+        let row = |pk: &str| {
+            table::keys::row_key(
+                contracts::table::TableId(u64::from(shard + 1)),
+                &TableKey {
+                    pk: KeyScalar::String(pk.into()),
+                    sk: None,
+                },
+            )
+        };
+        let key = row("first")?;
+        let second = row("second")?;
         let encoded = source.encode()?;
         let batch = encode_tkv1_ops(
             [
@@ -1000,7 +886,10 @@ fn imported_and_new_duplicate_pins_survive_lost_replies() -> Result<()> {
     }
     pair.restart(false)?;
     for node in [pair.primary(), pair.follower()] {
-        let prefixes: Vec<_> = keys.iter().map(|(_, k, _)| k.as_slice()).collect();
+        let prefixes: Vec<_> = keys
+            .iter()
+            .flat_map(|(_, k, second)| [k.as_slice(), second.as_slice()])
+            .collect();
         super::replicated_pair::assert_zero_residual_storage(node, &prefixes)?;
     }
     pair.shutdown()

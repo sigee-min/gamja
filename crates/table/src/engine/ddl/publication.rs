@@ -62,7 +62,7 @@ pub(super) fn validate_catalog_write(
         ctx.kind,
         WriteOpKind::CreateTable
             | WriteOpKind::UpdateTableSchema
-            | WriteOpKind::MigrateTable
+            | WriteOpKind::UpdateTableBinding
             | WriteOpKind::SplitImport
     ) {
         return Ok(false);

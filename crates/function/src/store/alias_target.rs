@@ -53,39 +53,3 @@ impl PlatformFunctionMetadataStore {
         )
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use contracts::table::platform_specs::function_alias_target_key_from_payload;
-
-    use super::*;
-
-    // The platform-table migration derives the index key of persisted alias rows from
-    // their payload; it must agree with the key every alias write stores.
-    #[test]
-    fn migrated_payload_key_matches_written_key() {
-        for target in [VersionRef::Latest, VersionRef::Published(12)] {
-            let record = AliasRecord {
-                namespace: "acme".into(),
-                function_name: "fn".into(),
-                name: "live".into(),
-                target,
-                description: String::new(),
-                revision_id: "r".into(),
-            };
-            let payload = serde_json::to_string(&record).unwrap();
-            assert_eq!(
-                function_alias_target_key_from_payload(&payload, &record.name).unwrap(),
-                function_alias_target_key(&target.to_string(), &record.name)
-            );
-        }
-        for bad in [
-            r#"{"target":"1/x"}"#,
-            r#"{"target":""}"#,
-            r#"{}"#,
-            "not json",
-        ] {
-            assert!(function_alias_target_key_from_payload(bad, "live").is_err());
-        }
-    }
-}

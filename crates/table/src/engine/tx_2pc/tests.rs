@@ -1264,44 +1264,24 @@ mod secondary_keys {
     }
 
     #[test]
-    fn sparse_pending_index_backfills_only_unsettled_evidence() -> Result<()> {
-        let mut cluster = crate::test_support::K4TableCluster::new("pending-upgrade")?;
-        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
-            let shard = counted(engine);
-            let mut old = platform_specs::tx_decisions_spec();
-            old.lsis.clear();
-            let id = shard
-                .engine
-                .ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![old] })?
-                .tables[0]
-                .table_id;
-            let bucket = i as u8;
-            let rows = reservations(bucket, 2);
-            let pending_row = decision::DecisionRecord::reserved(rows[0].clone(), 100);
-            let mut terminal = decision::DecisionRecord::reserved(rows[1].clone(), 100);
-            terminal.decision = Some(decision::Outcome::Commit);
-            terminal.revision += 1;
-            for p in &rows[1].participants {
-                terminal.record_ack(*p, 200)?;
-            }
-            for record in [&pending_row, &terminal] {
-                let mut item = record.decision_item(record.encode()?);
-                item.remove(platform_specs::TX_PENDING_ID);
-                crate::test_support::put(&shard.engine, id, item)?;
-            }
-            let store = decision_store(&shard);
-            assert_eq!(pending(&store, bucket)?, [rows[0].id]);
-            assert_eq!(shard.scanned.load(Ordering::Relaxed), 1);
-            assert_eq!(
-                store.decision(&DecisionRequest::Lookup(rows[1].id))?,
-                DecisionReply::Record(terminal)
-            );
-            assert_eq!(store.decision(&abort(&rows[1]))?, DecisionReply::Rejected);
-            assert!(
-                platform_specs::tx_decisions_spec()
-                    .matches_existing(shard.engine.get_table_schema(id)?.as_ref())
-            );
-        }
+    fn decision_recovery_rejects_missing_pending_index_without_writes() -> Result<()> {
+        let (_dir, _store, engine) = crate::test_support::temp_engine("pending-drift")?;
+        let shard = counted(engine);
+        let mut spec = platform_specs::tx_decisions_spec();
+        spec.lsis.clear();
+        let id = shard
+            .engine
+            .ensure_platform_tables(&EnsurePlatformTablesRequest {
+                tables: vec![spec.clone()],
+            })?
+            .tables[0]
+            .table_id;
+        assert!(matches!(
+            pending(&decision_store(&shard), 0),
+            Err(Error::OutcomeUnknown(_))
+        ));
+        assert_eq!(shard.scanned.load(Ordering::Relaxed), 0);
+        assert!(spec.matches_existing(shard.engine.get_table_schema(id)?.as_ref()));
         Ok(())
     }
 

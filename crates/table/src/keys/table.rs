@@ -7,17 +7,13 @@ use super::{
 use contracts::table::{KeyScalar, TableId, TableKey, item::ValidatedKeyScalar};
 use model::{Error, Result, binary::read_u64_be};
 
+use contracts::table::ROW_TAG;
 pub(crate) use contracts::table::is_stored_row;
-use contracts::table::{MIG_TAG, ROW_TAG};
 fn row_parts(raw: &[u8]) -> Option<(TableId, &[u8])> {
     let rest = raw.strip_prefix(contracts::table::TABLE_KEY_PREFIX)?;
     let (id, suffix) = rest.split_first_chunk::<8>()?;
     let key = suffix.strip_prefix(ROW_TAG)?;
     Some((TableId(u64::from_be_bytes(*id)), key))
-}
-
-pub(crate) fn is_row_key(key: &[u8]) -> bool {
-    row_parts(key).is_some()
 }
 
 /// Classify before routing. A recognized row must have a valid ID and key.
@@ -38,8 +34,6 @@ const LSI_TAG: &[u8] = b"/lsi/";
 const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";
 const CDC_TAG: &[u8] = b"/cdc/";
-
-const MIG_REL_TAG: &[u8] = b"/mig_rel/";
 
 /// Returns `\x82tbl/<table_id_be>/row/`.
 pub fn row_prefix(table_id: TableId) -> Result<Vec<u8>> {
@@ -198,45 +192,6 @@ pub fn cdc_release_prefix(table_id: TableId) -> Result<Vec<u8>> {
 /// Returns `\x82tbl/<table_id_be>/cdc/<seq_be>`.
 pub fn cdc_key(table_id: TableId, seq: u64) -> Result<Vec<u8>> {
     table_header(table_id, &[CDC_TAG, &seq.to_be_bytes()], 0)
-}
-
-/// Returns `\x82tbl/<table_id_be>/mig/`.
-pub fn mig_prefix(table_id: TableId) -> Result<Vec<u8>> {
-    table_header(table_id, &[MIG_TAG], 0)
-}
-
-/// Returns `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>`.
-pub fn mig_key(table_id: TableId, key: &TableKey) -> Result<Vec<u8>> {
-    table_pk_sk_key(table_id, MIG_TAG, key)
-}
-
-/// Decodes `\x82tbl/<table_id_be>/mig/<pk_ord>/<sk_ord>` into `TableKey`.
-pub fn decode_mig_key(table_id: TableId, raw: &[u8]) -> Result<TableKey> {
-    let prefix = mig_prefix(table_id)?;
-    let rest = raw
-        .strip_prefix(prefix.as_slice())
-        .ok_or_else(|| Error::Corruption("mig key prefix mismatch".into()))?;
-    decode_pk_slash_sk(rest)
-}
-
-/// Returns `\x82tbl/<table_id_be>/mig_rel/`.
-pub fn mig_release_prefix(table_id: TableId) -> Result<Vec<u8>> {
-    table_header(table_id, &[MIG_REL_TAG], 0)
-}
-
-/// Returns `\x82tbl/<table_id_be>/mig_rel/<seq_be>`.
-pub fn mig_release_key(table_id: TableId, seq: u64) -> Result<Vec<u8>> {
-    table_header(table_id, &[MIG_REL_TAG, &seq.to_be_bytes()], 0)
-}
-
-/// Decodes `\x82tbl/<table_id_be>/mig_rel/<seq_be>` into its `u64` sequence number.
-pub fn decode_mig_release_key(table_id: TableId, raw: &[u8]) -> Result<u64> {
-    decode_fixed_suffix(
-        raw,
-        &mig_release_prefix(table_id)?,
-        "mig_rel sequence key",
-        read_u64_be,
-    )
 }
 
 /// Decodes `\x82tbl/<table_id_be>/row/<pk_ord>/<sk_ord>` into `TableKey`.

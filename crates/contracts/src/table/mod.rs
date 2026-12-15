@@ -41,12 +41,11 @@ pub const TKV1_MAGIC: &[u8; 4] = &model::binary::Magic::TableKvMutation.as_4();
 pub use crate::storage::TABLE_KEY_PREFIX;
 
 pub const ROW_TAG: &[u8] = b"/row/";
-pub const MIG_TAG: &[u8] = b"/mig/";
 
 pub fn is_stored_row(key: &[u8]) -> bool {
     key.strip_prefix(TABLE_KEY_PREFIX)
         .and_then(|k| k.get(size_of::<u64>()..))
-        .is_some_and(|k| k.starts_with(ROW_TAG) || k.starts_with(MIG_TAG))
+        .is_some_and(|k| k.starts_with(ROW_TAG))
 }
 
 #[cfg(test)]

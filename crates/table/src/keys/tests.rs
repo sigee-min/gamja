@@ -69,10 +69,6 @@ fn numeric_keys_match_golden_bytes() -> Result<()> {
         b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/ttl/\xf1\x02\x03\x04\x05\x06\x07\x08/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
     );
     assert_eq!(
-        mig_key(TABLE_ID, &key)?,
-        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/mig/\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
-    );
-    assert_eq!(
         vec_delta_key(TABLE_ID, INDEX_ID, &key)?,
         b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/vec_delta/\x11\x22\x33//\x20\x01\x7f\xff\xff\xfd\xce\xcd\xcc\xff/\x20\x03\x7f\xff\xff\xff125\0",
     );
@@ -132,7 +128,6 @@ fn scalar_encoders_enforce_decimal_bounds() -> Result<()> {
             gsi_key(TABLE_ID, INDEX_ID, &pk, None, &invalid_pk),
             gsi_key(TABLE_ID, INDEX_ID, &pk, None, &key),
             ttl_key(TABLE_ID, SEQUENCE, &key),
-            mig_key(TABLE_ID, &key),
             vec_delta_key(TABLE_ID, INDEX_ID, &key),
         ] {
             assert!(
@@ -177,7 +172,6 @@ fn pair_encoders_keep_partition_and_sort_key_limits() -> Result<()> {
                 &key,
             ),
             ttl_key(TABLE_ID, SEQUENCE, &key),
-            mig_key(TABLE_ID, &key),
             vec_delta_key(TABLE_ID, INDEX_ID, &key),
         ] {
             assert!(matches!(encoded, Err(Error::InvalidArgument(_))));
@@ -313,12 +307,6 @@ fn sequence_suffix_keys_match_golden_bytes_and_reject_malformed_keys() -> Result
         b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/cdc/\xf1\x02\x03\x04\x05\x06\x07\x08",
         SEQUENCE,
         |key| decode_cdc_key(TABLE_ID, key),
-    )?;
-    assert_fixed_suffix(
-        mig_release_key(TABLE_ID, SEQUENCE)?,
-        b"\x82tbl/\x01\x02\x03\x04\x05\x06\x07\x08/mig_rel/\xf1\x02\x03\x04\x05\x06\x07\x08",
-        SEQUENCE,
-        |key| decode_mig_release_key(TABLE_ID, key),
     )
 }
 

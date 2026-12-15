@@ -1275,6 +1275,13 @@ fn platform_managed_schema_item_bounds_and_codecs() {
         Some("arn:gamja:platform-table:::service/idp/_gamja.idp.directory")
     );
     assert!(spec.matches_existing(&platform_schema));
+    let mut drift = platform_schema.clone();
+    drift.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewAndOldImages),
+        label_ms: 1234,
+    });
+    assert!(!spec.matches_existing(&drift));
 
     // Binary codec contract for PlatformManaged TableSchema (GJTB01).
     model::binary::assert_unchecksummed_codec_contract(
