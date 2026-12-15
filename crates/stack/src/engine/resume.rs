@@ -37,7 +37,7 @@ pub(crate) async fn project_pending(
     // Defer removals until the ordered pass releases its mutable borrow.
     let start = projected.entries.len();
     for (probe, id, recorded) in projected.record.retirement_probes() {
-        match describe(&probe, id, drivers, &names).await? {
+        match describe(&probe, id, drivers, &names, fence).await? {
             Live::Absent => projected.entries.push(JournalEntry::Retired {
                 addr: probe.addr,
                 id: id.clone(),
@@ -56,10 +56,18 @@ async fn describe(
     id: &PhysicalId,
     drivers: &DriverRegistry,
     names: &super::state::BindingNames<'_>,
+    fence: Option<&dyn super::MutationFence>,
 ) -> Result<Live, EngineError> {
     let mut live = drivers
         .get(node.addr.kind)?
-        .describe(node, Some(id))
+        .describe(
+            node,
+            Some(id),
+            &mut super::Review {
+                fence,
+                ..Default::default()
+            },
+        )
         .await
         .map_err(|source| EngineError::Driver {
             addr: node.addr.clone(),
@@ -119,7 +127,7 @@ async fn resolve_one(
             Live::Absent => Ok(removed()),
         },
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
-            match describe(&probe, id, drivers, names).await? {
+            match describe(&probe, id, drivers, names, fence).await? {
                 Live::Present {
                     id,
                     observed,
@@ -144,7 +152,10 @@ async fn resolve_one(
                 Live::Absent => Ok(removed()),
             }
         }
-        PendingOp::Delete { id } => match describe(&probe, id, drivers, names).await? {
+        PendingOp::Delete { .. } if driver.replay_pending_delete() => {
+            Err(EngineError::ApplyRequired(pending.addr.clone()))
+        }
+        PendingOp::Delete { id } => match describe(&probe, id, drivers, names, fence).await? {
             Live::Absent => Ok(removed()),
             Live::Present { .. } => Ok(record
                 .inventory()
@@ -175,7 +186,15 @@ async fn resolve_one(
             }
             // A failed or interrupted delete-before-create retains old ownership if the
             // exact old identity is still present. The next plan can retry the replacement.
-            match describe(&old.probe(pending.addr.clone()), &old.id, drivers, names).await? {
+            match describe(
+                &old.probe(pending.addr.clone()),
+                &old.id,
+                drivers,
+                names,
+                fence,
+            )
+            .await?
+            {
                 Live::Present { .. } => Ok(old.clone().committed(pending.addr.clone())),
                 Live::Absent => Ok(removed()),
             }

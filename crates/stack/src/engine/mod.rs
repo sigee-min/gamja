@@ -17,7 +17,7 @@ pub mod types;
 
 pub use apply::apply;
 pub use digest::{canonical_json_bytes, canonical_json_digest};
-pub use driver::{Driver, DriverRegistry, MutationFence};
+pub use driver::{Driver, DriverRegistry, MutationFence, Review};
 pub use error::{DriverError, EngineError, GraphError, PlanError, StateError};
 pub use graph::ResourceGraph;
 pub use plan::{drift, plan};

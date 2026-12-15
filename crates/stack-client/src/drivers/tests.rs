@@ -171,3 +171,70 @@ fn bucket_errors_keep_the_action_and_never_empty_a_bucket() {
         }
     ));
 }
+
+#[test]
+fn catalog_requires_complete_evidence_and_explicit_drop() {
+    let mut db = resource(
+        ResourceKind::RdbDatabase,
+        json!({"publication":{"cluster":"default","adminSecretArn":"arn:gamja:secretsmanager:us-east-1:root:secret:admin"},"extensions":["vector"]}),
+    );
+    let mut view = json!({"incarnation":null,"revision":null,"currentVersionId":null,"catalog":null,"applied":null});
+    assert!(rdb::snapshot(&db, &view).unwrap().is_none());
+    view["incarnation"] = json!("owned");
+    view["revision"] = json!(1);
+    assert!(rdb::snapshot(&db, &view).is_err());
+    view["catalog"] = json!({"type":"database"});
+    assert!(rdb::snapshot(&db, &view).is_err());
+    view["catalog"]["extensions"] = json!([]);
+    let live = rdb::snapshot(&db, &view).unwrap().unwrap();
+    assert!(!rdb::diff(&db, &live.fields)[0].immutable);
+    let delete = Action::Delete(live.id.0);
+    assert!(rdb::request(&db, &delete, &[]).is_err());
+    db.deletion = DeletionPolicy::Delete;
+    let body = rdb::request(&db, &delete, &[]).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(body.body()).unwrap()["plan"],
+        json!({"type":"dropDatabase","deletionPolicy":"delete"})
+    );
+    let role = resource(ResourceKind::RdbRole, json!({}));
+    view["catalog"] = json!({"type":"role","login":false,"hasPassword":false});
+    assert!(rdb::snapshot(&role, &view).is_err());
+    view["catalog"]["memberOf"] = json!([]);
+    assert!(rdb::snapshot(&role, &view).unwrap().is_some());
+}
+
+#[test]
+fn native_cluster_requires_identity_and_only_patches_tls_and_tags() {
+    let mut node = resource(
+        ResourceKind::KvCluster,
+        json!({"engine":"kvstore","port":6379,"tls":true,"tags":{"tier":"cache"}}),
+    );
+    let mut view = json!({"cluster_id":"orders","namespace":"root","arn":Arn::kvstore_cluster("us-east-1","root","orders").to_gamja_arn(),"engine":"kvstore","endpoint_port":6379,"tls_enabled":false,"tags":{}});
+    assert!(kv::snapshot(&node, "us-east-1", &view).is_err());
+    view["incarnation"] = json!("original");
+    assert!(kv::snapshot(&node, "us-east-1", &view).is_err());
+    view["revision"] = json!(5);
+    let live = kv::snapshot(&node, "us-east-1", &view).unwrap();
+    let changes = kv::diff(&node, &live.fields);
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|c| !c.immutable));
+    let req = kv::request(&node, &Action::Update(live.id.0.clone())).unwrap();
+    assert_eq!(req.method(), Method::PATCH);
+    assert_eq!(req.uri(), "/v1/kvstore/clusters/orders");
+    assert_eq!(
+        serde_json::from_slice::<Value>(req.body()).unwrap(),
+        json!({"tls_enabled":true,"tags":{"tier":"cache"}})
+    );
+    node.desired["engine"] = json!("redis");
+    node.desired["port"] = json!(6380);
+    assert_eq!(
+        kv::diff(&node, &live.fields)
+            .iter()
+            .filter(|c| c.immutable)
+            .count(),
+        2
+    );
+    let delete = kv::request(&node, &Action::Delete(live.id.0)).unwrap();
+    assert_eq!(delete.method(), Method::DELETE);
+    assert!(delete.body().is_empty());
+}

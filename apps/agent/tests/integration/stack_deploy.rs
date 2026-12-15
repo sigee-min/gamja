@@ -89,6 +89,7 @@ fn dotted_and_maximum_roles_round_trip_over_gjrpc() -> Result<(), Box<dyn std::e
             .filter(|n| n.addr.kind == ResourceKind::RdbRole)
         {
             let entry = JournalEntry::Committed {
+                context: Default::default(),
                 adopted: false,
                 addr: node.addr.clone(),
                 id: node.addr.logical.clone().into(),

@@ -17,6 +17,7 @@ pub fn addr(i: usize) -> ResourceAddr {
 pub fn item(id: impl Into<PhysicalId>) -> InventoryItem {
     let id = id.into();
     InventoryItem {
+        context: Default::default(),
         adopted: false,
         id: id.clone(),
         physical: id.0.into(),
@@ -29,6 +30,7 @@ pub fn item(id: impl Into<PhysicalId>) -> InventoryItem {
 pub fn publish(i: usize, id: impl Into<PhysicalId>) -> JournalEntry {
     let v = item(id);
     JournalEntry::Committed {
+        context: Default::default(),
         adopted: false,
         addr: addr(i),
         id: v.id,

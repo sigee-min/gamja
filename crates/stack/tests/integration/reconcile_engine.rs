@@ -2926,6 +2926,7 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
             &target(),
             &lease,
             JournalEntry::Committed {
+                context: Default::default(),
                 adopted: false,
                 addr: b.clone(),
                 id: id.clone(),
@@ -3655,6 +3656,7 @@ async fn drift_shares_nested_fields_and_apply_moves_driver_diff() {
 
 fn replacement(addr: &ResourceAddr, old: &str, new: &str) -> JournalEntry {
     let item = |id: &str| stack::engine::InventoryItem {
+        context: Default::default(),
         adopted: false,
         id: id.into(),
         digest: Default::default(),
@@ -3876,3 +3878,44 @@ async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
 
 #[path = "reconcile_engine/performance.rs"]
 mod performance;
+
+#[tokio::test]
+async fn cancelled_or_expired_observation_releases_without_applying() {
+    let clock = Arc::new(ManualClock::new(1));
+    let state = InMemoryStackState::with_clock(clock.clone());
+    let mut cluster = FakeCluster::new();
+    cluster.observation_gate = Some((Notify::new(), Notify::new()));
+    let cluster = Arc::new(cluster);
+    let (entered, resume) = cluster.observation_gate.as_ref().unwrap();
+    let drivers = cluster.registry(&state);
+    let graph = ResourceGraph::new(vec![node(
+        ResourceKind::RdbDatabase,
+        "shop",
+        json!({}),
+        vec![],
+        DeletionPolicy::Retain,
+    )])
+    .unwrap();
+    let t = target();
+    let opts = PlanOptions::default();
+    for cancel in [true, false] {
+        let mut task = Box::pin(plan(&t, &graph, &state, &drivers, &opts));
+        tokio::select! {
+            _=entered.notified()=>{},
+            early=&mut task=>panic!("unexpected observation {early:?}"),
+        }
+        if cancel {
+            drop(task);
+        } else {
+            clock.advance(DEFAULT_LEASE_TTL);
+            resume.notify_one();
+            assert!(matches!(
+                task.await,
+                Err(EngineError::State(StateError::LeaseLost { .. }))
+            ));
+        }
+        state.released.notified().await;
+        assert_eq!(state.load(&t).await.unwrap(), DeploymentRecord::default());
+        assert_eq!(cluster.total_mutations(), 0);
+    }
+}

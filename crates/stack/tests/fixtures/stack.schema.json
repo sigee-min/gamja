@@ -315,6 +315,15 @@
         "onBranch": {
           "$ref": "#/$defs/OnBranch"
         },
+        "port": {
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "tags": {
           "additionalProperties": {
             "type": "string"

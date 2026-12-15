@@ -211,16 +211,11 @@ pub struct SnapshotMeta {
 
 impl ExtensionMeta {
     pub(crate) fn supported(name: &str) -> contracts::rdb::RdbResult<Self> {
-        let version = match name {
-            "vector" => "0.7.4",
-            "aws_commons" => "1.2",
-            "aws_sqs" => "1.1",
-            _ => {
-                return Err(contracts::rdb::RdbError::feature_not_supported(format!(
-                    "extension \"{name}\" is not available"
-                )));
-            }
-        };
+        let version = contracts::stack_rpc::rdb::extension_version(name).ok_or_else(|| {
+            contracts::rdb::RdbError::feature_not_supported(format!(
+                "extension \"{name}\" is not available"
+            ))
+        })?;
         Ok(Self {
             name: name.into(),
             version: version.into(),

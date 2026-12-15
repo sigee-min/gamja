@@ -25,6 +25,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) struct EvaluatedPlan {
+    pub(crate) prepared: BTreeMap<ResourceAddr, super::ResourceNode>,
     pub(crate) plan: Plan,
     pub(crate) record: DeploymentRecord,
     pub(crate) recovery: Vec<JournalEntry>,
@@ -40,6 +41,8 @@ type CleanupDigestKey<'a> = (&'a ResourceAddr, &'a PhysicalId, Option<ChangeActi
 struct PlanDigestInput<'a> {
     original: &'a DeploymentRecord,
     recovered: &'a DeploymentRecord,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    prepared: Vec<&'a super::ResourceNode>,
     observations: Vec<(&'a ResourceAddr, &'a Live)>,
     changes: &'a [Change],
     errors: &'a [PlanError],
@@ -49,8 +52,9 @@ struct PlanDigestInput<'a> {
     spec_digest: &'a Digest,
 }
 
-/// Computes a deterministic reconcile plan without mutating drivers or state.
-pub async fn plan<S: StackStatePort + ?Sized>(
+/// Computes a deterministic reconcile plan. Signed reads coordinate a lease
+/// without publishing resources, journal entries or inventory.
+pub async fn plan<S: StackStatePort + Clone + 'static>(
     target: &StackTarget,
     graph: &ResourceGraph,
     state: &S,
@@ -58,6 +62,27 @@ pub async fn plan<S: StackStatePort + ?Sized>(
     opts: &PlanOptions,
 ) -> Result<Plan, EngineError> {
     let record = state.load(target).await?;
+    if graph
+        .nodes()
+        .keys()
+        .chain(
+            record
+                .inventory()
+                .iter()
+                .filter(|(_, item)| {
+                    item.deletion == super::DeletionPolicy::Delete || !record.retiring().is_empty()
+                })
+                .map(|(addr, _)| addr),
+        )
+        .chain(record.pending().keys())
+        .any(|addr| {
+            drivers
+                .get(addr.kind)
+                .is_ok_and(|d| d.observation_requires_lease())
+        })
+    {
+        return leased_plan(target, graph, state.clone(), drivers, opts).await;
+    }
     Ok(
         plan_with_record(graph, &record, drivers, opts.concurrency, None)
             .await?
@@ -65,7 +90,7 @@ pub async fn plan<S: StackStatePort + ?Sized>(
     )
 }
 
-pub async fn drift<S: StackStatePort + ?Sized>(
+pub async fn drift<S: StackStatePort + Clone + 'static>(
     target: &StackTarget,
     graph: &ResourceGraph,
     state: &S,
@@ -97,7 +122,8 @@ pub(crate) async fn plan_with_record(
     let recovery = project_pending(original, drivers, fence).await?;
     let record = recovery.record;
     let mut errors = Vec::new();
-    let mut observed = observe_initial(graph, &record, drivers, concurrency, &mut errors).await?;
+    let mut observed =
+        observe_initial(graph, &record, drivers, fence, concurrency, &mut errors).await?;
 
     validate_unique_ownership(graph, &record, &observed.existing, &mut errors);
     let mut changes = classify(
@@ -114,7 +140,8 @@ pub(crate) async fn plan_with_record(
             .values()
             .any(|change| change.action == ChangeAction::Replace);
     if verify_retained {
-        verify_retained_bindings(graph, &record, drivers, concurrency, &mut observed).await?;
+        verify_retained_bindings(graph, &record, drivers, fence, concurrency, &mut observed)
+            .await?;
     }
 
     let old_edges = old_dependency_edges(
@@ -161,6 +188,7 @@ pub(crate) async fn plan_with_record(
     let plan_digest = canonical_json_digest(&PlanDigestInput {
         original,
         recovered: &record,
+        prepared: observed.prepared.values().collect(),
         observations: observed.observations.iter().collect(),
         changes: &changes,
         errors: &errors,
@@ -181,6 +209,7 @@ pub(crate) async fn plan_with_record(
         recovery_entries: recovery.entries.len(),
     };
     Ok(EvaluatedPlan {
+        prepared: observed.prepared,
         plan,
         record,
         recovery: recovery.entries,
@@ -199,4 +228,51 @@ fn digest_keys(waves: &[Vec<Cleanup>]) -> Vec<Vec<CleanupDigestKey<'_>>> {
                 .collect()
         })
         .collect()
+}
+
+// Own acquisition and release in the same task. Dropping the caller closes
+// the channel even during acquisition or while a gateway read is pending.
+async fn leased_plan<S: StackStatePort + Clone + 'static>(
+    target: &StackTarget,
+    graph: &ResourceGraph,
+    state: S,
+    drivers: &DriverRegistry,
+    opts: &PlanOptions,
+) -> Result<Plan, EngineError> {
+    use super::{MutationFence, execute::ExecContext};
+    let (ready, lease) = tokio::sync::oneshot::channel();
+    let (finish, done) = tokio::sync::oneshot::channel::<()>();
+    let owner = state.clone();
+    let key = target.clone();
+    let release = tokio::spawn(async move {
+        let lease = owner
+            .acquire_lease(&key, "stack-plan", super::DEFAULT_LEASE_TTL)
+            .await?;
+        if ready.send(lease.clone()).is_ok() {
+            let _ = done.await;
+        }
+        owner.release_lease(&key, &lease).await
+    });
+    let result = async {
+        let lease = lease
+            .await
+            .map_err(|_| super::StateError::Storage("observation lease unavailable".into()))?;
+        let ctx = ExecContext {
+            target,
+            state: &state,
+            drivers,
+            lease_slot: &parking_lot::Mutex::new(lease),
+        };
+        let record = state.load(target).await?;
+        let evaluated =
+            plan_with_record(graph, &record, drivers, opts.concurrency, Some(&ctx)).await?;
+        ctx.checkpoint().await?;
+        Ok(evaluated.plan)
+    }
+    .await;
+    drop(finish);
+    release
+        .await
+        .map_err(|_| super::StateError::Storage("observation lease task failed".into()))??;
+    result
 }

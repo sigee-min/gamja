@@ -125,6 +125,8 @@ pub struct RdbRoleSpec<S: SecretReference = SecretRef> {
 
 resource!(KvClusterSpec, "DeletionPolicy::default", {
     pub engine: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     #[serde(default)]
     pub tls: bool,
     #[serde(default)]

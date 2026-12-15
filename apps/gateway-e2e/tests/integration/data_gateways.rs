@@ -64,7 +64,7 @@ deletionPolicy = "delete"
 attributes = { VisibilityTimeout = "42" }
 "#;
 
-struct Caller(Credentials);
+pub(crate) struct Caller(pub(crate) Credentials);
 #[async_trait::async_trait]
 impl CredentialProvider for Caller {
     async fn credentials(&self) -> Result<Credentials, CredentialError> {
@@ -112,7 +112,7 @@ impl RequestSigner for Log {
     }
 }
 
-fn graph(text: &str) -> ResourceGraph {
+pub(crate) fn graph(text: &str) -> ResourceGraph {
     lower(
         &validate(&parse_toml(text).unwrap()).unwrap(),
         &MainTarget {
@@ -622,7 +622,10 @@ gsis = [{name="byUser",keySchema={partitionKey={name="user",type="S"}},projectio
     );
     assert!(state.load(&target).await?.inventory().is_empty());
     for (addr, node) in shop.nodes() {
-        let observed = drivers.get(addr.kind)?.describe(node, None).await?;
+        let observed = drivers
+            .get(addr.kind)?
+            .describe(node, None, &mut Review::default())
+            .await?;
         assert_eq!(
             matches!(observed, Live::Present { .. }),
             addr == &bucket,
@@ -666,7 +669,7 @@ name="shop-race"
     let winner = adopted.nodes().values().next().unwrap();
     let id = match drivers
         .get(winner.addr.kind)?
-        .describe(winner, None)
+        .describe(winner, None, &mut Review::default())
         .await?
     {
         Live::Present { id, .. } => id,
@@ -737,7 +740,7 @@ name="shop-race"
     assert!(matches!(
         drivers
             .get(winner.addr.kind)?
-            .describe(winner, Some(&id))
+            .describe(winner, Some(&id), &mut Review::default())
             .await?,
         Live::Present { .. }
     ));
@@ -756,7 +759,7 @@ name="shop-race"
     );
     let denied = drivers
         .get(winner.addr.kind)?
-        .delete(winner, &id, &holder)
+        .delete(winner, &id, None, &holder)
         .await;
     assert!(
         matches!(denied, Err(DriverError::AccessDenied { .. })),
@@ -806,7 +809,10 @@ name="shop-race"
             .is_success()
     );
     assert!(matches!(
-        drivers.get(bucket.kind)?.describe(&lost, None).await?,
+        drivers
+            .get(bucket.kind)?
+            .describe(&lost, None, &mut Review::default())
+            .await?,
         Live::Absent
     ));
 

@@ -161,6 +161,7 @@ impl RdsDataApiApp {
             ServiceReply::Published(id) => to_json_vec(&serde_json::json!({"incarnation":id})),
             ServiceReply::Missing => to_json_vec(&serde_json::json!({"missing":true})),
             ServiceReply::RdbState {
+                catalog,
                 incarnation,
                 revision,
                 applied,
@@ -174,7 +175,7 @@ impl RdsDataApiApp {
                 };
                 let applied = applied.filter(|p| Some(&p.password_secret_arn) == reviewed);
                 to_json_vec(
-                    &serde_json::json!({"incarnation":incarnation,"revision":revision,"applied":applied,"currentVersionId":current}),
+                    &serde_json::json!({"catalog":catalog,"incarnation":incarnation,"revision":revision,"applied":applied,"currentVersionId":current}),
                 )
             }
             _ => Err(deny()),

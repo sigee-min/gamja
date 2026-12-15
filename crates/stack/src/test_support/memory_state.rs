@@ -25,6 +25,7 @@ struct TargetState {
 pub struct InMemoryStackState {
     clock: Arc<dyn Clock>,
     next_token: Arc<AtomicU64>,
+    pub released: Arc<tokio::sync::Notify>,
     targets: Arc<Mutex<BTreeMap<StackTarget, TargetState>>>,
 }
 
@@ -44,6 +45,7 @@ impl InMemoryStackState {
     pub fn with_clock(clock: Arc<dyn Clock>) -> Self {
         Self {
             clock,
+            released: Arc::default(),
             next_token: Arc::new(AtomicU64::new(1)),
             targets: Arc::new(Mutex::new(BTreeMap::new())),
         }
@@ -141,6 +143,7 @@ impl StackStatePort for InMemoryStackState {
                 .is_some_and(|active| active.token == lease.token)
         {
             state.lease = None;
+            self.released.notify_one();
         }
         Ok(())
     }

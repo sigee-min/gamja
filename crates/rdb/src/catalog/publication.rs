@@ -299,8 +299,9 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
         } else {
             rdb_databases_spec()
         })?;
-        let read = |id, revision, applied| {
+        let read = |id, revision, applied, catalog| {
             Ok(Outcome::Read(ServiceReply::RdbState {
+                catalog,
                 incarnation: id,
                 revision,
                 applied,
@@ -328,7 +329,38 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
                     if !observe && prior.as_ref() != Some(&stamp.incarnation) {
                         return Err(Error::Unauthorized);
                     }
-                    return read(Some(stamp.incarnation), Some(stamp.revision), stamp.applied);
+                    use contracts::stack_rpc::rdb::Catalog;
+                    let catalog = match record(row)? {
+                        CatalogRecord::Role(r)
+                            if role
+                                && r.name == c.name
+                                && r.cluster_id == self.cluster
+                                && !r.is_superuser =>
+                        {
+                            Catalog::Role {
+                                login: r.can_login,
+                                member_of: r.member_of,
+                                has_password: r.scram_verifier.is_some(),
+                            }
+                        }
+                        CatalogRecord::Database(db)
+                            if !role
+                                && db.name == c.name
+                                && db.cluster_id == self.cluster
+                                && db.branch_id.is_none() =>
+                        {
+                            Catalog::Database {
+                                extensions: db.extensions.into_iter().map(|e| e.name).collect(),
+                            }
+                        }
+                        _ => return Err(Error::Unauthorized),
+                    };
+                    return read(
+                        Some(stamp.incarnation),
+                        Some(stamp.revision),
+                        stamp.applied,
+                        Some(catalog),
+                    );
                 }
                 if !matches!(&c.action,Action::Update(id)|Action::Delete(id) if id==&stamp.incarnation)
                     || c.expected_revision != Some(stamp.revision)
@@ -337,7 +369,7 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
                 }
                 stamp
             }
-            None if observe => return read(None, None, None),
+            None if observe => return read(None, None, None, None),
             None if c.action == Action::Create => Binding {
                 account: c.target.account.clone(),
                 stack: c.target.stack.clone(),
