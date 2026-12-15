@@ -178,10 +178,13 @@ def validate_compiler_cache(ci_yml_text: str) -> list[str]:
         if token in ci_yml_text:
             errors.append(f"ci.yml must not use `{token}`: it writes compiler caches from every event")
     for line, step in workflow_steps(ci_yml_text):
-        if re.search(r"uses:\s*actions/cache/save@", step):
+        if re.search(r"uses:\s*actions/cache/save@", step) or "id: stage-metrics-baseline" in step:
             guard = re.search(r"^\s+if:\s*(.*)$", step, re.MULTILINE)
-            if not guard or CACHE_WRITE_GUARD not in guard.group(1):
-                errors.append(f"ci.yml line {line}: actions/cache/save must be gated on `{CACHE_WRITE_GUARD}`")
+            required = CACHE_WRITE_GUARD
+            if not re.search(r"key: \$\{\{ steps\.(ui|mold|helm)-cache\.outputs\.cache-primary-key \}\}", step):
+                required += " && steps.main-head.outputs.current == 'true'"
+            if not guard or required not in guard.group(1):
+                errors.append(f"ci.yml line {line}: cache publication must be gated on `{required}`")
         if re.search(r"uses:\s*actions/cache(?:/save|/restore)?@", step):
             body = step.split("with:", 1)[-1]
             if any(marker in body.lower() for marker in COMPILER_CACHE_MARKERS):

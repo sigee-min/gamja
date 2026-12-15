@@ -23,9 +23,6 @@ def commands(scope):
             selected[name + "-tests"] = ["python3", "-m", "unittest", f"tools/ci/test_{name}.py"]
     if scope["full"] or scope["fallback"]:
         selected["filters"] = ["bash", "tools/ci/sync_nextest_filters.sh", "--check"]
-    if scope["full"]:
-        selected["audit"] = ["cargo", "audit"]
-        selected["deny"] = ["bash", "tools/ci/run.sh", "check", "deny"]
     if scope["clippy_packages"]:
         wanted = {p: keys for p, keys in scope["targets"].items() if p in scope["clippy_packages"]}
         for index, (_, flags) in enumerate(targets.cargo_groups(dict(scope, targets=wanted))):

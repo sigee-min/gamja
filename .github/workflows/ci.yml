@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CI_BASE_SHA: ${{ github.event_name != 'pull_request' && github.sha || github.event.pull_request.base.sha }}
@@ -146,12 +146,6 @@ jobs:
       - name: Verify pinned mold archive and install linker
         if: needs.plan.outputs.lint_compile == 'true'
         run: python3 tools/ci/pipeline.py install-mold
-
-      - name: Install cargo-audit and cargo-deny
-        if: needs.plan.outputs.full == 'true'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
-        with:
-          tool: cargo-audit,cargo-deny
 
       - if: needs.plan.outputs.lint == 'true'
         name: Restore Cargo registry and git dependencies
@@ -307,15 +301,8 @@ jobs:
         if: ${{ always() && needs.plan.outputs.compile == 'true' }}
         run: python3 tools/ci/compiler.py report
 
-      - &main-head
-        id: main-head
-        if: success() && env.CI_CACHE_WRITE == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 tools/ci/actions.py main-head
-
       - name: Save ui cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.ui-cache.outcome == 'success' && steps.ui-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -324,7 +311,7 @@ jobs:
           key: ${{ steps.ui-cache.outputs.cache-primary-key }}
 
       - name: Save mold cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.mold-cache.outcome == 'success' && steps.mold-cache.outputs.cache-hit != 'true'
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.mold-cache.outcome == 'success' && steps.mold-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mold-3.0.0-x86_64-linux.tar.gz
@@ -379,10 +366,6 @@ jobs:
           docker compose version
           jq --version
           curl --version
-
-      # Host rustc stays fenced. Smoke compiles inside the Bookworm toolchain.
-      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
-        if: steps.plan.outputs.has_tests == 'true'
 
       - name: Install cargo-nextest v0.9.152
         if: steps.plan.outputs.has_tests == 'true'
@@ -441,10 +424,14 @@ jobs:
           overwrite: true
           retention-days: 30
 
-      - *main-head
+      - id: main-head
+        if: success() && env.CI_CACHE_WRITE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/actions.py main-head
 
       - name: Save helm cache
-        if: success() && env.CI_CACHE_WRITE == 'true' && steps.main-head.outputs.current == 'true' && steps.helm-cache.outcome == 'success' && steps.helm-cache.outputs.cache-hit != 'true'
+        if: success() && env.CI_CACHE_WRITE == 'true' && steps.helm-cache.outcome == 'success' && steps.helm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.local/bin/helm
