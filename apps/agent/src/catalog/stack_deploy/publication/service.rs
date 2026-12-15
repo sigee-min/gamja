@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 pub struct Owners {
     pub registry: Publications,
+    pub rdb: Arc<rdb::RdbEngine>,
+    #[cfg(test)]
+    pub before_drop_step: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     pub queues: Arc<SqsEngine>,
     pub catalog: Arc<Catalog>,
 }
@@ -176,6 +179,42 @@ impl ServiceOwner for Owners {
                         .guards
                         .check_deadline(svc.0.router.decision_clock.as_ref())?;
                     return Ok(reply);
+                }
+                Outcome::DropDatabase(plan) => {
+                    let descriptor = stack::publication::Descriptor {
+                        intent,
+                        region: scope.region.into(),
+                        incarnation: PhysicalId(plan.incarnation.clone()),
+                        owner_digest,
+                    };
+                    self.rdb.drop_owned_database(
+                        *plan,
+                        |close, actions, effect| {
+                            #[cfg(test)]
+                            if let Some(hook) = &self.before_drop_step {
+                                hook()?;
+                            }
+                            svc.database_step(
+                                &scope,
+                                &lease,
+                                &descriptor.intent,
+                                close,
+                                actions,
+                                effect,
+                            )
+                            .map_err(unknown)
+                        },
+                        |actions| {
+                            svc.attempt(
+                                &scope,
+                                &lease,
+                                &descriptor,
+                                &super::TableParticipant(Some(actions)),
+                            )?;
+                            Ok(())
+                        },
+                    )?;
+                    return Ok(ServiceReply::Published(descriptor.incarnation.0));
                 }
                 Outcome::Publish(id, actions) => (id, actions),
             };

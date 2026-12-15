@@ -319,6 +319,22 @@ impl RdbEngine {
         }
     }
 
+    pub(super) fn check_transaction_database(
+        &self,
+        tx_id: RdbTxId,
+        db: &crate::catalog::DatabaseMeta,
+    ) -> RdbResult<()> {
+        self.tx_manager.with_tx_mut(tx_id, |tx| {
+            if let Some((cluster, id)) = &tx.database_identity
+                && cluster == &db.cluster_id
+                && *id == db.db_id
+            {
+                return Ok(());
+            }
+            Err(model::Error::conflict("transaction database changed").into())
+        })
+    }
+
     pub(super) fn commit_durable(&self, tx_id: RdbTxId) -> RdbResult<crate::mvcc::Committed> {
         self.tx_manager.commit_durable(
             tx_id,
@@ -330,7 +346,22 @@ impl RdbEngine {
 
     pub(super) async fn commit_write(&self, tx_id: RdbTxId) -> RdbResult<()> {
         let engine = self.clone();
-        let commit = run_write(move || engine.commit_durable(tx_id)).await?;
+        let commit = run_write(move || {
+            let _live = engine.database_lifecycle.read();
+            let (identity, name) = engine.tx_manager.with_tx_mut(tx_id, |tx| {
+                Ok((tx.database_identity.clone(), tx.database.clone()))
+            })?;
+            if let Some((cluster, id)) = identity {
+                let live = engine.catalog.get_database(&cluster, &name);
+                if !matches!(&live, Ok(Some(db)) if db.db_id == id) {
+                    engine.tx_manager.rollback(tx_id)?;
+                    live?;
+                    return Err(model::Error::conflict("transaction database changed").into());
+                }
+            }
+            engine.commit_durable(tx_id)
+        })
+        .await?;
         commit.dispatch(self.outbox.as_deref()).await;
         Ok(())
     }
@@ -350,6 +381,9 @@ impl RdbEngine {
         let params = params.to_vec();
         let (result, commit) = run_write(move || {
             session.check_timeout()?;
+            // Cover the full statement, including template creation while the
+            // schema mutex is temporarily released to reserve a branch.
+            let _live = engine.database_lifecycle.read();
             match stmt {
                 Statement::Insert(ins) => engine.exec_insert(&session, ins, &params),
                 Statement::Update(upd) => engine.exec_update(&session, upd, &params),

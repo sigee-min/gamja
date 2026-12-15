@@ -1,4 +1,5 @@
 //! Real four-store votes plus a separate owner slot. No sleeps or wall-time races.
+mod database;
 mod queue;
 use super::*;
 use crate::{StackPublicationService, catalog::stack_deploy::Service};
@@ -736,8 +737,17 @@ fn forwarded_intent(lease: &Lease, kind: wire::Kind, mut intent: Intent) -> Resu
 }
 fn forward(
     t: &MicroStoreTableRouter,
+    evaluation: wire::Evaluated,
+    effect: wire::Effect,
+) -> Result<wire::ServiceReply> {
+    forward_on(t, evaluation, effect, rdb_engine(t), None)
+}
+fn forward_on(
+    t: &MicroStoreTableRouter,
     mut evaluation: wire::Evaluated,
     effect: wire::Effect,
+    rdb: Arc<rdb::RdbEngine>,
+    before_drop_step: Option<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
 ) -> Result<wire::ServiceReply> {
     use pki::PeerRole;
     // Keep private registry operations on the original lease. Only the service
@@ -773,6 +783,8 @@ fn forward(
         .with_publications(Arc::new(crate::catalog::stack_deploy::Owners {
             catalog,
             queues,
+            rdb,
+            before_drop_step,
             registry: StackPublicationService::new(tables),
         }));
     let (pool, _server, _) = rpc_services(role, services)?;
@@ -1869,6 +1881,19 @@ fn rdb_receipt_survives_restart_with_atomic_schema_and_extensions() -> Result<()
     rdb_recovery(true)
 }
 
+fn rdb_engine(t: &MicroStoreTableRouter) -> Arc<rdb::RdbEngine> {
+    rdb::RdbEngine::open(
+        Arc::new(crate::runtime::rdb::MicroStoreRdbRouter {
+            router: t.router.clone(),
+        }),
+        t.slab.clone(),
+        contracts::table::PlatformTableClient::from_unified(Arc::new(t.clone())),
+        None,
+        Default::default(),
+        t.router.branch_frame_format().clone(),
+    )
+}
+
 fn rdb_recovery(restart: bool) -> Result<()> {
     use contracts::{rdb::ScramVerifier, stack_rpc::rdb::Admission, table::PlatformTableClient};
     use wire::{Effect, Kind, ServiceReply};
@@ -1974,7 +1999,7 @@ fn rdb_recovery(restart: bool) -> Result<()> {
         assert_eq!(db.extensions.len(), 2);
         assert!(cat.get_schema(db.db_id, "public").unwrap().is_some());
 
-        // Only the ordinary database owner can remove the DB until #2491.
+        // Ordinary removal must never manufacture a signed operation receipt.
         cat.delete_schema(db.db_id, "public").unwrap();
         cat.delete_database("primary", "orders").unwrap();
         assert!(cat.list_schemas(db.db_id).unwrap().is_empty());

@@ -476,6 +476,7 @@ impl RdbEngine {
     ) -> RdbResult<(RdbTxId, bool)> {
         crate::storage::branch_io::RdbBranchAdapter::new(self, session).upgrade_database(db)?;
         if let Some(tx_id) = session.tx_id {
+            self.check_transaction_database(tx_id, db)?;
             Ok((tx_id, false))
         } else {
             let root_db_id = db.parent_db_id.unwrap_or(db.db_id);

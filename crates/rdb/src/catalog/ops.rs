@@ -16,20 +16,27 @@ impl RdbCatalog {
     pub fn get_database(&self, cluster_id: &str, db_name: &str) -> RdbResult<Option<DatabaseMeta>> {
         let cid = normalize_ident(cluster_id, "default");
         let name = db_name.to_ascii_lowercase();
-        let epoch = self.live_cluster_epoch(&cid)?;
-        let key = (epoch, cid.clone(), name.clone());
-        if let Some(hit) = self.db_cache.get(&key) {
-            self.db_cluster_cache.insert(hit.db_id, cid);
-            return Ok(Some(hit));
-        }
+        // The database row is the lifecycle fence. A cached entry cannot
+        // authorize a write during delivery of a multi-participant close.
         let tables = self.ensure_tables()?;
-        let Some(item) = self.get_raw(tables.databases, &cid, Some(&name))? else {
+        let Some(item) = self
+            .client
+            .tables()
+            .get_settled_item(&super::GetItemReq {
+                table_id: tables.databases,
+                key: super::publication::key(&cid, Some(&name)),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+        else {
             return Ok(None);
         };
+        super::publication::require_open(&item)?;
         match decode_item_record(&item)? {
             CatalogRecord::Database(d) => {
                 self.db_cluster_cache.insert(d.db_id, cid);
-                self.db_cache.insert(key, d.clone());
                 Ok(Some(d))
             }
             _ => Err(RdbError::internal("corrupt database catalog record")),
@@ -40,13 +47,9 @@ impl RdbCatalog {
         let tables = self.ensure_tables()?;
         let item = build_database_item(db)?;
         self.put_catalog_object(tables.databases, &db.cluster_id, &db.name, item)?;
-        let epoch = self.bump_epoch(&db.cluster_id)?;
+        self.bump_epoch(&db.cluster_id)?;
         self.db_cluster_cache
             .insert(db.db_id, db.cluster_id.clone());
-        self.db_cache.insert(
-            (epoch, db.cluster_id.clone(), db.name.to_ascii_lowercase()),
-            db.clone(),
-        );
         Ok(())
     }
 
@@ -60,13 +63,9 @@ impl RdbCatalog {
         };
         match self.put_raw_conditional(tables.databases, item, Some(cond)) {
             Ok(()) => {
-                let epoch = self.bump_epoch(&db.cluster_id)?;
+                self.bump_epoch(&db.cluster_id)?;
                 self.db_cluster_cache
                     .insert(db.db_id, db.cluster_id.clone());
-                self.db_cache.insert(
-                    (epoch, db.cluster_id.clone(), db.name.to_ascii_lowercase()),
-                    db.clone(),
-                );
                 Ok(true)
             }
             Err(Error::Conflict(_)) => Ok(false),
@@ -78,7 +77,16 @@ impl RdbCatalog {
         let cid = normalize_ident(cluster_id, "default");
         let name = db_name.to_ascii_lowercase();
         let tables = self.ensure_tables()?;
-        self.delete_raw(tables.databases, &cid, Some(&name))?;
+        let Some(row) = self.get_raw(tables.databases, &cid, Some(&name))? else {
+            return Ok(());
+        };
+        super::publication::require_open(&row)?;
+        self.client.tables().delete_item(&super::DeleteItemReq {
+            table_id: tables.databases,
+            key: super::publication::key(&cid, Some(&name)),
+            condition: Some(super::publication::condition(Some(&row), "cluster_id")?),
+            return_values: super::ReturnValues::None,
+        })?;
         let _ = self.bump_epoch(&cid)?;
         Ok(())
     }

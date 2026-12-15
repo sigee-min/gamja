@@ -112,6 +112,7 @@ pub struct StatementCheckpoint {
 /// `SlabPort::release_batch` rollback on abort, conflict, idle reap, or KV commit failure.
 pub struct TxState {
     pub(crate) merge: Option<(u64, branch::codec::MergeProgress)>,
+    pub(crate) database_identity: Option<(String, u32)>,
     pub tx_id: RdbTxId,
     pub database: String,
     pub branch: Option<String>,
@@ -154,6 +155,7 @@ type RollbackCleanup = (
 impl TxState {
     pub(super) fn new(tx_id: RdbTxId, start_seq: u64, now_ms: u64, params: BeginTxParams) -> Self {
         Self {
+            database_identity: None,
             merge: None,
             tx_id,
             database: params.database,

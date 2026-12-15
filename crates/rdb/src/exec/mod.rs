@@ -82,6 +82,7 @@ pub struct RdbEngine {
     pub(crate) outbox: Option<Arc<OutboxDelivery>>,
     pub(crate) config: Arc<RdbConfig>,
     pub(crate) branch_frame_format: contracts::branch::BranchFrameFormatSource,
+    pub(crate) database_lifecycle: Arc<parking_lot::RwLock<()>>,
     pub(crate) schema_guard: Arc<parking_lot::ReentrantMutex<()>>,
     pub(crate) rows_scanned: Arc<AtomicU64>,
 }
@@ -144,6 +145,7 @@ impl RdbEngine {
             outbox: outbox.map(Arc::new),
             config: Arc::new(config),
             branch_frame_format,
+            database_lifecycle: Default::default(),
             schema_guard: Default::default(),
             rows_scanned: Arc::new(AtomicU64::new(0)),
         })
@@ -426,6 +428,7 @@ impl RdbEngine {
         isolation: RdbIsolationLevel,
         read_only: bool,
     ) -> RdbResult<RdbBeginTxResp> {
+        let _live = self.database_lifecycle.read();
         self.catalog.ensure_bootstrap(&session.cluster)?;
         let db = self
             .catalog
@@ -449,6 +452,10 @@ impl RdbEngine {
             store,
             slab: Arc::clone(&self.slab),
             durability,
+        })?;
+        self.tx_manager.with_tx_mut(tx_id, |tx| {
+            tx.database_identity = Some((db.cluster_id, db.db_id));
+            Ok(())
         })?;
         Ok(RdbBeginTxResp { tx_id })
     }

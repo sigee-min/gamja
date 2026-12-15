@@ -118,6 +118,17 @@ pub trait AcquisitionPort: Send + Sync {
         publish: &[AcquiredExtent],
         retire: &[AcquisitionRelease],
         ops: &[crate::storage::KvBatchOp<'_>],
+    ) -> model::Result<()> {
+        self.commit_references_before(epoch, publish, retire, ops, None)
+    }
+    /// The writer decides the deadline with the reference transitions and KV edits.
+    fn commit_references_before(
+        &self,
+        epoch: u64,
+        publish: &[AcquiredExtent],
+        retire: &[AcquisitionRelease],
+        ops: &[crate::storage::KvBatchOp<'_>],
+        deadline: Option<model::KvCommitDeadline>,
     ) -> model::Result<()>;
 }
 

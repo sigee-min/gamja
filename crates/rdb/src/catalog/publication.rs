@@ -1,5 +1,5 @@
-//! A stack DDL plan never enters the SQL executor. All catalog rows, including
-//! the public schema, fit in the same guarded transaction as the receipt.
+//! Typed stack DDL never enters the SQL executor. Database deletion closes
+//! the parent first and reserves its exact preimage across reclaim pages.
 use super::{
     ops::{build_database_item, build_role_item, build_schema_item},
     *,
@@ -31,9 +31,27 @@ pub struct Publication<'a, T> {
 pub enum Outcome {
     Read(ServiceReply),
     Publish(String, Vec<Write>),
+    DropDatabase(Box<DatabaseDrop>),
 }
 
-fn key(pk: &str, sk: Option<&str>) -> TableKey {
+pub struct DatabaseDrop {
+    pub incarnation: String,
+    pub(crate) db: DatabaseMeta,
+    pub(crate) close: Option<Vec<Write>>,
+    pub(crate) guards: Vec<Write>,
+    pub(crate) finish: Vec<Write>,
+}
+
+const DROP: &str = "stack_drop";
+
+pub(super) fn require_open(row: &Item) -> Result<()> {
+    if row.contains_key(DROP) {
+        return Err(Error::conflict("database deletion in progress"));
+    }
+    Ok(())
+}
+
+pub(super) fn key(pk: &str, sk: Option<&str>) -> TableKey {
     TableKey {
         pk: KeyScalar::String(pk.into()),
         sk: sk.map(|s| KeyScalar::String(s.into())),
@@ -47,7 +65,7 @@ fn payload(row: &Item) -> Result<&[u8]> {
     }
 }
 
-fn condition(row: Option<&Item>, pk: &str) -> Result<ConditionExpr> {
+pub(super) fn condition(row: Option<&Item>, pk: &str) -> Result<ConditionExpr> {
     let mut values = BTreeMap::new();
     let expression = if let Some(r) = row {
         values.insert(":old".into(), AttributeValue::B(payload(r)?.to_vec()));
@@ -60,8 +78,14 @@ fn condition(row: Option<&Item>, pk: &str) -> Result<ConditionExpr> {
     } else {
         &format!("attribute_not_exists({pk})")
     };
+    let expression = if let Some(v) = row.and_then(|r| r.get(DROP)) {
+        values.insert(":drop".into(), v.clone());
+        format!("{expression} AND stack_drop = :drop")
+    } else {
+        format!("{expression} AND attribute_not_exists(stack_drop)")
+    };
     Ok(ConditionExpr {
-        expression: expression.into(),
+        expression,
         expr_attr_values: values,
         expr_attr_names: Default::default(),
     })
@@ -88,6 +112,44 @@ fn bind(item: &mut Item, stamp: &mut Binding) -> Result<()> {
 }
 
 impl RdbCatalog {
+    // Read the uncached primary rows on every retry. Each removed page is
+    // itself the durable child cursor; the parent remains closed throughout.
+    pub(crate) fn drop_children(&self, id: u32) -> Result<Vec<Write>> {
+        let tables = self.ensure_tables().map_err(Error::backend)?;
+        let pk = id.to_string();
+        let mut deletes = Vec::new();
+        for (table_id, sort) in [
+            (tables.indexes, "index_key"),
+            (tables.tables, "table_key"),
+            (tables.schemas, "schema_name"),
+            (tables.snapshots, "snapshot_id"),
+        ] {
+            let page = self.client.tables().query_settled(&Self::partition(
+                table_id,
+                "db_id",
+                &pk,
+                16 - deletes.len(),
+            ))?;
+            if page.items.is_empty() && page.last_evaluated_key.is_some() {
+                return Err(Error::conflict("incomplete database child scan"));
+            }
+            for row in page.items {
+                let Some(AttributeValue::S(sk)) = row.get(sort) else {
+                    return Err(Error::Unauthorized);
+                };
+                deletes.push(Write::Delete {
+                    table_id,
+                    key: key(&pk, Some(sk)),
+                    condition: Some(condition(Some(&row), "db_id")?),
+                });
+            }
+            if deletes.len() == 16 || page.last_evaluated_key.is_some() {
+                break;
+            }
+        }
+        Ok(deletes)
+    }
+
     /// Ordinary DDL shares the stack writer's payload and incarnation CAS.
     pub(super) fn put_catalog_object(
         &self,
@@ -99,6 +161,7 @@ impl RdbCatalog {
         let old = self.get_raw(table, cluster, Some(&name.to_ascii_lowercase()))?;
         let update = || -> Result<()> {
             if let Some(row) = old.as_ref().filter(|r| r.contains_key("stack_binding")) {
+                require_open(row)?;
                 let mut stamp = binding(row)?;
                 match (record(row)?, record(&item)?) {
                     (CatalogRecord::Database(a), CatalogRecord::Database(b))
@@ -258,6 +321,9 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
         let mut stamp = match &old {
             Some(row) => {
                 let stamp = self.stamp(row, Some(&c.logical))?;
+                if !matches!(req.plan, Plan::DropDatabase { .. }) {
+                    require_open(row)?;
+                }
                 if observe || c.action == Action::Recover {
                     if !observe && prior.as_ref() != Some(&stamp.incarnation) {
                         return Err(Error::Unauthorized);
@@ -393,6 +459,93 @@ impl<T: TablePort + contracts::table::PartitionDirectoryPort> Publication<'_, T>
                 target.scram_verifier = input.role_verifier.clone();
                 stamp.applied = password;
                 Some(build_role_item(&target).map_err(invalid)?)
+            }
+            Plan::DropDatabase { .. } => {
+                let Some(CatalogRecord::Database(db)) = previous else {
+                    return Err(Error::Unauthorized);
+                };
+                if db.name != c.name
+                    || db.cluster_id != self.cluster
+                    || db.branch_id.is_some()
+                    || db.parent_db_id.is_some()
+                    || db.base_snapshot_seq != 0
+                    || input.role_verifier.is_some()
+                    || c.target.target != "main"
+                    || stamp.incarnation.is_empty()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                let mut row = old.ok_or(Error::Unauthorized)?;
+                let marker = AttributeValue::B(stack_rpc::encode(&(
+                    &c.operation_id,
+                    c.intent_digest()?,
+                    db.db_id,
+                    &stamp.incarnation,
+                ))?);
+                let mut advance = || -> Result<(Write, ConditionExpr)> {
+                    a.cluster.schema_epoch = a
+                        .cluster
+                        .schema_epoch
+                        .checked_add(1)
+                        .ok_or(Error::Unauthorized)?;
+                    let item = build_cluster_item(&a.cluster).map_err(invalid)?;
+                    let check = condition(Some(&a.cluster_row), "cluster_id")?;
+                    a.cluster_row = item.clone();
+                    Ok((
+                        Write::Put {
+                            table_id: a.cluster_id,
+                            item,
+                            condition: Some(check.clone()),
+                        },
+                        check,
+                    ))
+                };
+                let close = match row.get(DROP) {
+                    Some(value) if value == &marker => None,
+                    Some(_) => return Err(Error::conflict("different database deletion")),
+                    None => {
+                        let check = condition(Some(&row), "cluster_id")?;
+                        row.insert(DROP.into(), marker);
+                        Some(vec![
+                            writes[0].clone(),
+                            advance()?.0,
+                            Write::Put {
+                                table_id,
+                                item: row.clone(),
+                                condition: Some(check),
+                            },
+                        ])
+                    }
+                };
+                let (final_epoch, epoch) = advance()?;
+                let check = condition(Some(&row), "cluster_id")?;
+                let key = key(self.cluster, Some(&c.name));
+                let guards = vec![
+                    writes[0].clone(),
+                    Write::ConditionCheck {
+                        table_id: a.cluster_id,
+                        key: self::key(self.cluster, None),
+                        condition: epoch,
+                    },
+                    Write::ConditionCheck {
+                        table_id,
+                        key: key.clone(),
+                        condition: check.clone(),
+                    },
+                ];
+                writes.push(final_epoch);
+                writes.push(Write::Delete {
+                    table_id,
+                    key,
+                    condition: Some(check),
+                });
+                return Ok(Outcome::DropDatabase(Box::new(DatabaseDrop {
+                    incarnation: stamp.incarnation,
+                    db,
+                    close,
+                    guards,
+                    finish: writes,
+                })));
             }
             Plan::DropRole {} => None,
             Plan::Observe { .. } => return Err(Error::Unauthorized),

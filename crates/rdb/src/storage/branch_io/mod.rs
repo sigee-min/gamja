@@ -198,7 +198,7 @@ fn delete_overlay_prefix_with_toast(
             }
             ops.push(KvOp::Delete(k));
         }
-        if retired.commit(store, durability, 0, &snap, &ops)? {
+        if retired.commit(store, durability, 0, &snap, &ops, None)? {
             drain_rdb_release_intents(store, slab)?;
         }
         total_deleted += ops.len();
@@ -228,6 +228,38 @@ pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<
     prune_unpinned_rdb_history_durable(&guard, store, slab, &NoopKvDurabilityPort, floor)
 }
 
+/// The owner reserves live authority for one mutation at a time. Ordinary
+/// DDL uses the same page machinery without an external publication.
+#[derive(Default)]
+pub(crate) struct ReclaimFence<'a> {
+    pub(crate) checkpoint: Option<Vec<u8>>,
+    pub(crate) reserve: Option<&'a mut Reserve<'a>>,
+}
+type Reserve<'a> =
+    dyn FnMut(&mut dyn FnMut(model::KvCommitDeadline) -> Result<()>) -> Result<()> + 'a;
+
+impl ReclaimFence<'_> {
+    pub(crate) fn run(
+        &mut self,
+        effect: impl FnOnce(Option<model::KvCommitDeadline>) -> Result<()>,
+    ) -> Result<()> {
+        let Some(reserve) = &mut self.reserve else {
+            return effect(None);
+        };
+        let mut once = Some(effect);
+        reserve(&mut |deadline| {
+            let run = once
+                .take()
+                .ok_or_else(|| Error::conflict("duplicate reclaim vote"))?;
+            run(Some(deadline))
+        })?;
+        if once.is_some() {
+            return Err(Error::outcome_unknown("missing reclaim vote"));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) fn prune_unpinned_rdb_history_durable(
     guard: &StoreCommitGuard<'_>,
     store: &Store,
@@ -235,82 +267,124 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     durability: &dyn KvDurabilityPort,
     floor: Option<u64>,
 ) -> Result<usize> {
-    if guard.store_id() != store.id() {
+    prune_history(
+        Some(guard),
+        store,
+        slab,
+        durability,
+        floor,
+        RDB_NS_PREFIX,
+        &mut ReclaimFence::default(),
+    )
+}
+
+pub(crate) fn prune_history(
+    guard: Option<&StoreCommitGuard<'_>>,
+    store: &Store,
+    slab: &dyn SlabPort,
+    durability: &dyn KvDurabilityPort,
+    floor: Option<u64>,
+    prefix: &[u8],
+    fence: &mut ReclaimFence<'_>,
+) -> Result<usize> {
+    if guard.is_some_and(|g| g.store_id() != store.id()) {
         return Err(Error::conflict("wrong history store guard"));
     }
-    let _ = drain_rdb_release_intents(store, slab)?;
-    let rdb_hist_prefix = bkeys::history_namespace(RDB_NS_PREFIX);
+    if guard.is_some() {
+        drain_rdb_release_intents(store, slab)?;
+    }
+    let rdb_hist_prefix = bkeys::history_namespace(prefix);
     let hist_lock = branch::history_maintenance_lock(store);
     let mut total_pruned = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
+    let key = fence.checkpoint.clone();
+    let writer = store_commit_lock(store);
     loop {
-        let hist_guard = hist_lock.lock();
-        let snap = store.snapshot()?;
-        branch::require_ordered_history(&snap)?;
-        // Never expand eligibility beyond the preflight cut if a lease expires.
-        let min_pin = floor
-            .into_iter()
-            .chain(min_active_pin_generation(&snap)?)
-            .min();
-        if !snap.may_contain_prefix(&rdb_hist_prefix) {
-            drop(snap);
-            drop(hist_guard);
-            if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store, durability)?;
-            }
+        if guard.is_none() && !store.snapshot()?.may_contain_prefix(&rdb_hist_prefix) {
             break;
         }
-        let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
-        if page.entries.is_empty() {
-            drop(page);
-            drop(snap);
-            drop(hist_guard);
-            if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store, durability)?;
-            }
-            break;
-        }
-        let mut budget = ReclaimPage::default();
-        let mut del_keys: Vec<Vec<u8>> = Vec::new();
-        let mut removed_through = bkeys::history_floor(&snap, bkeys::RDB_FLOOR)?;
-        let mut retired = Retirement::default();
-        let mut through = None;
-        for (hk, hv) in &page.entries {
-            let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
-            let is_unneeded = match min_pin {
-                None => true,
-                Some(min_gen) => write_gen <= min_gen,
-            };
-            if is_unneeded {
-                if is_rdb_row_key(&user_key)
-                    && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
-                {
-                    retired.collect(&snap, &user_key, raw)?;
-                }
-                // One floor watermark and both indexes of each removed pre-image.
-                if !budget.admit(store, 1 + del_keys.len() + 2, &mut retired)? {
-                    break;
-                }
-                del_keys.push(hk.clone());
-                del_keys.push(bkeys::branch_hist_gen_key(write_gen, &user_key)?);
-                removed_through = removed_through.max(write_gen);
-            }
-            through = Some(hk);
-        }
-        cursor = through.cloned();
-        drop(page);
+        let mut done = false;
         let mut has_intent = false;
-        if !del_keys.is_empty() {
-            let watermark = removed_through.to_be_bytes();
-            let mut ops = vec![KvOp::Put(bkeys::RDB_FLOOR, &watermark)];
-            ops.extend(del_keys.iter().map(|k| KvOp::Delete(k)));
-            has_intent = retired.commit(store, durability, 0, &snap, &ops)?;
-            total_pruned += budget.rows;
+        fence.run(|deadline| {
+            let _held = guard.is_none().then(|| writer.lock());
+            let hist_guard = hist_lock.lock();
+            let snap = store.snapshot()?;
+            branch::require_ordered_history(&snap)?;
+            // Never expand eligibility beyond the preflight cut if a lease expires.
+            let min_pin = floor
+                .into_iter()
+                .chain(min_active_pin_generation(&snap)?)
+                .min();
+            if !snap.may_contain_prefix(&rdb_hist_prefix) {
+                drop(snap);
+                drop(hist_guard);
+                if prefix == RDB_NS_PREFIX && min_pin.is_none() {
+                    prune_branch_ts_if_no_history(store, durability)?;
+                }
+                done = true;
+                return Ok(());
+            }
+            let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
+            if page.entries.is_empty() {
+                drop(page);
+                drop(snap);
+                drop(hist_guard);
+                if prefix == RDB_NS_PREFIX && min_pin.is_none() {
+                    prune_branch_ts_if_no_history(store, durability)?;
+                }
+                done = true;
+                return Ok(());
+            }
+            let mut budget = ReclaimPage::default();
+            budget.checkpoint = key.clone().zip(deadline);
+            let mut del_keys: Vec<Vec<u8>> = Vec::new();
+            let mut removed_through = bkeys::history_floor(&snap, bkeys::RDB_FLOOR)?;
+            let mut retired = Retirement::default();
+            let mut through = None;
+            for (hk, hv) in &page.entries {
+                let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
+                let is_unneeded = match min_pin {
+                    None => true,
+                    Some(min_gen) => write_gen <= min_gen,
+                };
+                if is_unneeded {
+                    if is_rdb_row_key(&user_key)
+                        && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
+                    {
+                        retired.collect(&snap, &user_key, raw)?;
+                    }
+                    // One floor watermark and both indexes of each removed pre-image.
+                    if !budget.admit(store, 1 + del_keys.len() + 2, &mut retired)? {
+                        break;
+                    }
+                    del_keys.push(hk.clone());
+                    del_keys.push(bkeys::branch_hist_gen_key(write_gen, &user_key)?);
+                    removed_through = removed_through.max(write_gen);
+                }
+                through = Some(hk);
+            }
+            cursor = through.cloned();
+            drop(page);
+            if !del_keys.is_empty() {
+                let watermark = removed_through.to_be_bytes();
+                let mut ops = vec![KvOp::Put(bkeys::RDB_FLOOR, &watermark)];
+                ops.extend(del_keys.iter().map(|k| KvOp::Delete(k)));
+                let checkpoint = model::ChunkId::from_bytes(&del_keys[0]);
+                if let Some(k) = &key {
+                    ops.push(KvOp::Put(k, &checkpoint.0));
+                }
+                has_intent = retired.commit(store, durability, 0, &snap, &ops, deadline)?;
+                total_pruned += budget.rows;
+            }
+            drop(snap);
+            drop(hist_guard);
+            Ok(())
+        })?;
+        if done {
+            break;
         }
-        drop(snap);
-        drop(hist_guard);
         if has_intent {
-            let _ = drain_rdb_release_intents(store, slab)?;
+            fence.run(|_| drain_rdb_release_intents(store, slab).map(drop))?;
         }
     }
     Ok(total_pruned)

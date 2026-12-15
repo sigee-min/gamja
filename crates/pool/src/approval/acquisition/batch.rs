@@ -106,12 +106,13 @@ impl AcquisitionPort for Runtime {
         self.abandon_acquisition(AuthorityTerm(epoch), id)
     }
 
-    fn commit_references(
+    fn commit_references_before(
         &self,
         epoch: u64,
         publish: &[AcquiredExtent],
         retire: &[AcquisitionRelease],
         ops: &[Op<'_>],
+        deadline: Option<model::KvCommitDeadline>,
     ) -> Result<()> {
         let term = AuthorityTerm(epoch);
         // One quorum fence for the batch. Per-receipt conditional writes
@@ -189,6 +190,17 @@ impl AcquisitionPort for Runtime {
         let mut batch = Vec::with_capacity(ops.len() + 3 * changes.len());
         for (k, pending, old, new) in &changes {
             batch.extend([Op::AssertEq(k, old), Op::Put(k, new), Op::Delete(pending)]);
+        }
+        if let Some(deadline) = deadline {
+            // Keep owner edits first for the logical deadline receipt.
+            batch.extend_from_slice(ops);
+            batch.rotate_right(ops.len());
+            let payload = encode_tkv1_ops(batch, 512)?;
+            if !table_kv::commit_before(self, 0, payload.into(), deadline, epoch == 0, Some(term))?
+            {
+                return Err(conflict());
+            }
+            return Ok(());
         }
         batch.extend_from_slice(ops);
         let encoded = encode_tkv1_ops(batch, 512)?;
