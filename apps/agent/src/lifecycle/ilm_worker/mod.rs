@@ -16,8 +16,7 @@ use contracts::{
     ObjectService,
     ops::{ILM_COLD_MARKER_PREFIX, IlmPolicy},
 };
-use gateway_kit::ShutdownSignal;
-use model::{DatasetId, JitterSchedule, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
+use model::{DatasetId, ObjectVersion, Result, cache::ShardedCache, time::now_ms};
 use pool::MicroStoreRouter;
 use std::{
     collections::BTreeSet,
@@ -25,7 +24,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use transport::ControllerClient;
 
@@ -179,39 +177,11 @@ impl AgentIlmRuntime {
         Ok(policies.len())
     }
 
-    /// Pull the latest `IlmPolicy` list from `gamja-controller`.
-    ///
-    /// Fail-safe on transient outages or invalid snapshots: preserves last-known policies
-    /// untouched and returns `false` so the caller retries on the next tick.
+    /// Keep the last valid configuration when fetch or validation fails.
     pub fn sync_from_controller(&self, controller: &ControllerClient) -> bool {
-        let fetched = match controller.list_ilm_policies() {
-            Ok(list) => list,
-            Err(err) => {
-                self.counters
-                    .controller_sync_errors_total
-                    .fetch_add(1, Ordering::AcqRel);
-                model::log::warn(
-                    "gamja-agent",
-                    "controller ILM policy sync failed; preserving last-known policies",
-                    &[model::log::Field::display("error", &err)],
-                );
-                return false;
-            }
-        };
-        match self.sync_policies(&fetched) {
-            Ok(_) => true,
-            Err(err) => {
-                self.counters
-                    .controller_sync_errors_total
-                    .fetch_add(1, Ordering::AcqRel);
-                model::log::warn(
-                    "gamja-agent",
-                    "controller ILM policy snapshot invalid; preserving last-known policies",
-                    &[model::log::Field::display("error", &err)],
-                );
-                false
-            }
-        }
+        let errors = &self.counters.controller_sync_errors_total;
+        let list = controller.list_ilm_policies();
+        super::refresh("ILM", errors, list, |items| self.sync_policies(items))
     }
 
     /// Returns `true` when `(dataset, key)` at `version` has a durable cold-transition marker.
@@ -232,34 +202,6 @@ impl AgentIlmRuntime {
     /// Execute one bounded ILM sweep at current wall-clock time (`model::time::now_ms()`).
     pub fn tick_once(&self) -> Result<IlmTickReport> {
         self.tick_at(now_ms(), None)
-    }
-}
-
-/// Periodic background ILM worker loop cleanly honoring `ShutdownSignal`.
-pub(crate) fn ilm_worker_loop(
-    controller: ControllerClient,
-    runtime: Arc<AgentIlmRuntime>,
-    interval: Duration,
-    signal: ShutdownSignal,
-) {
-    let mut schedule = JitterSchedule::new_default(interval);
-    let mut next_wait = schedule.initial_phase();
-    while signal.wait_interval(next_wait) {
-        next_wait = schedule.next_interval();
-        if signal.is_stopped() {
-            break;
-        }
-        let _ = runtime.sync_from_controller(&controller);
-        if signal.is_stopped() {
-            break;
-        }
-        if let Err(err) = runtime.tick_at(now_ms(), Some(&signal)) {
-            model::log::warn(
-                "gamja-agent",
-                "background ILM tick skipped",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
     }
 }
 

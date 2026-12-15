@@ -22,7 +22,7 @@ use contracts::{
     ObjectService, containers::Directory, ops::SnapshotSchedule, security_shield::WormLockRecord,
 };
 use gateway_kit::ShutdownSignal;
-use model::{JitterSchedule, Result, time::now_ms};
+use model::{Result, time::now_ms};
 use pool::{MicroStoreRouter, WormLockStore};
 use std::{
     collections::BTreeSet,
@@ -30,7 +30,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use transport::ControllerClient;
 
@@ -171,39 +170,11 @@ impl AgentSnapshotRuntime {
         Ok(schedules.len())
     }
 
-    /// Pull the latest `SnapshotSchedule` list from `gamja-controller`.
-    ///
-    /// Fail-safe on transient outages or invalid snapshots: preserves last-known schedules
-    /// untouched and returns `false` so the caller retries on the next tick.
+    /// Keep the last valid configuration when fetch or validation fails.
     pub fn sync_from_controller(&self, controller: &ControllerClient) -> bool {
-        let fetched = match controller.list_snapshot_schedules() {
-            Ok(list) => list,
-            Err(err) => {
-                self.counters
-                    .controller_sync_errors_total
-                    .fetch_add(1, Ordering::AcqRel);
-                model::log::warn(
-                    "gamja-agent",
-                    "controller snapshot schedule sync failed; preserving last-known schedules",
-                    &[model::log::Field::display("error", &err)],
-                );
-                return false;
-            }
-        };
-        match self.sync_schedules(&fetched) {
-            Ok(_) => true,
-            Err(err) => {
-                self.counters
-                    .controller_sync_errors_total
-                    .fetch_add(1, Ordering::AcqRel);
-                model::log::warn(
-                    "gamja-agent",
-                    "controller snapshot schedule snapshot invalid; preserving last-known schedules",
-                    &[model::log::Field::display("error", &err)],
-                );
-                false
-            }
-        }
+        let errors = &self.counters.controller_sync_errors_total;
+        let list = controller.list_snapshot_schedules();
+        super::refresh("snapshot", errors, list, |items| self.sync_schedules(items))
     }
 
     /// List all persisted scheduled snapshots currently stored for `schedule_id`, sorted oldest
@@ -316,33 +287,5 @@ impl AgentSnapshotRuntime {
 
         self.counters.record_tick(now_ms, &report);
         Ok(report)
-    }
-}
-
-/// Periodic background snapshot scheduler loop cleanly honoring `ShutdownSignal`.
-pub(crate) fn snapshot_worker_loop(
-    controller: ControllerClient,
-    runtime: Arc<AgentSnapshotRuntime>,
-    interval: Duration,
-    signal: ShutdownSignal,
-) {
-    let mut schedule = JitterSchedule::new_default(interval);
-    let mut next_wait = schedule.initial_phase();
-    while signal.wait_interval(next_wait) {
-        next_wait = schedule.next_interval();
-        if signal.is_stopped() {
-            break;
-        }
-        let _ = runtime.sync_from_controller(&controller);
-        if signal.is_stopped() {
-            break;
-        }
-        if let Err(err) = runtime.tick_at(now_ms(), Some(&signal)) {
-            model::log::warn(
-                "gamja-agent",
-                "background snapshot scheduler tick skipped",
-                &[model::log::Field::display("error", &err)],
-            );
-        }
     }
 }

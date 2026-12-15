@@ -763,6 +763,21 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
     ))
     .unwrap();
     cfg.network.metrics_bind = None;
+
+    // Disabling periodic work must not suppress the initial controller refresh.
+    let mut disabled = cfg.clone();
+    disabled.lifecycle.ilm_interval_secs = 0;
+    disabled.lifecycle.snapshot_interval_secs = 0;
+    let idle = AgentNode::start(disabled)?;
+    assert_eq!(idle.ilm_runtime().active_policies(), *ilm_policies.lock());
+    assert_eq!(
+        idle.snapshot_runtime().active_schedules(),
+        *snap_schedules.lock()
+    );
+    assert_eq!(idle.ilm_runtime().stats().ticks_total, 0);
+    assert_eq!(idle.snapshot_runtime().stats().ticks_total, 0);
+    idle.shutdown()?;
+
     let node = AgentNode::start(cfg)?;
 
     let ds = DatasetId(

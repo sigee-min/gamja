@@ -648,3 +648,34 @@ fn snapshot_fallback_capture_enforces_aggregate_byte_budget_boundary_and_failure
     assert_eq!(restored.verified_bytes, (6 * 1024 + 16 * 1024) as u64);
     Ok(())
 }
+
+#[test]
+fn refresh_keeps_last_valid_state_until_recovery() -> Result<()> {
+    let fixture = TestHarness::open("refresh")?;
+    let rt = &fixture.runtime;
+    let apply = |items| {
+        crate::lifecycle::refresh(
+            "snapshot",
+            &rt.counters.controller_sync_errors_total,
+            items,
+            |items| rt.sync_schedules(items),
+        )
+    };
+    let valid = test_schedule("daily", "logs");
+    assert!(apply(Ok(vec![valid.clone()])));
+
+    let last = rt.stats().last_sync_ok_ms;
+    assert_ne!(last, 0);
+    let invalid = test_schedule("", "logs");
+    for (count, input) in [(1, Err(Error::NotFound)), (2, Ok(vec![invalid]))] {
+        assert!(!apply(input));
+        assert_eq!(rt.stats().controller_sync_errors_total, count);
+        assert_eq!(rt.stats().last_sync_ok_ms, last);
+        assert_eq!(rt.active_schedules(), std::slice::from_ref(&valid));
+    }
+    assert!(apply(Ok(vec![])));
+    assert!(rt.active_schedules().is_empty());
+    assert_eq!(rt.stats().controller_sync_errors_total, 2);
+
+    Ok(())
+}
