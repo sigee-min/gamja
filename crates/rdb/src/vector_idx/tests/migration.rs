@@ -160,7 +160,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
     .into_iter()
     .enumerate()
     {
-        let slab = CountingSlab::default();
+        let slab = MemSlab::default();
         let p_name = format!("vector-p{shard}.img");
         let f_name = format!("vector-f{shard}.img");
         let query = || VectorQueryParams {
@@ -261,8 +261,8 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
                 assert_eq!(page.entries.len(), usize::from(applied));
             }
             let released = usize::from(matches!(fault, Fault::BeforeIntentDelete));
-            assert_eq!(slab.released_tokens.lock().len(), released);
-            assert_eq!(slab.live.lock()[&legacy_ptr.byte_offset].1, 2 - released);
+            assert_eq!(slab.released_tokens(), released);
+            assert_eq!(slab.refcount(&legacy_ptr), 2 - released);
             assert!(fenced.hydrate_index(key, &follower, &slab).is_err());
         }
 
@@ -294,8 +294,8 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
                     .is_empty()
             );
         }
-        assert_eq!(slab.released_tokens.lock().len(), 1);
-        assert_eq!(slab.live.lock()[&legacy_ptr.byte_offset].1, 1);
+        assert_eq!(slab.released_tokens(), 1);
+        assert_eq!(slab.refcount(&legacy_ptr), 1);
         slab.release(&legacy_ptr).unwrap();
 
         let expected_ptr = read_manifest(&owner, key)
@@ -304,7 +304,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
             .dir_extent_ptr
             .unwrap();
         assert_eq!(slab.get(&expected_ptr).unwrap(), original);
-        assert_eq!(slab.live.lock()[&expected_ptr.byte_offset].1, 1);
+        assert_eq!(slab.refcount(&expected_ptr), 1);
         assert_eq!(slab.live_extents(), 1);
         assert_eq!(slab.live_refcounts(), 1);
         promoted.drop_index(key, &owner, &slab).unwrap();
@@ -320,7 +320,7 @@ fn rdb_directory_upgrade_resumes_after_restart_and_follower_takeover() {
 fn concurrent_duplicates_and_lost_pin_ack_have_one_effect() {
     use contracts::slab::publication::Journal;
     let dir = tempfile::tempdir().unwrap();
-    let slab = CountingSlab::default();
+    let slab = MemSlab::default();
     let store = open_test_store(&dir, "receipt.img");
     let owner = manifest_key((1, 2));
     let raw = b"same logical directory";

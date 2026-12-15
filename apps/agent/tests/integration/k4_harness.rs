@@ -31,69 +31,57 @@ use model::{DatasetId, Error, ObjectCondition, Result};
 use std::{
     collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
     time::Duration,
 };
 
 use super::replicated_pair::k4_storage::AGENT_ZERO_RESIDUAL_PREFIXES;
 
 /// Reusable single-node `K = 4` `AgentNode` fixture supporting process restart on identical data.
-pub(crate) struct K4AgentNode {
-    _dir: tempfile::TempDir,
-    node_id: String,
-    data_dir: PathBuf,
-    node: Option<AgentNode>,
+pub(crate) struct K4AgentNode(contracts::test_support::k4::K4<AgentImages>);
+
+struct AgentImages {
+    dir: tempfile::TempDir,
+    tag: String,
+}
+
+impl contracts::test_support::k4::Fixture for AgentImages {
+    type Running = AgentNode;
+    fn open(&self, _: bool) -> Result<AgentNode> {
+        let node = AgentNode::start(k4_agent_cfg(
+            &self.tag,
+            "rack-a",
+            &self.dir.path().join("data"),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            false,
+            32,
+        ))?;
+        assert_eq!(
+            node.microstore_router().shards().len(),
+            contracts::test_support::k4::SHARDS
+        );
+        Ok(node)
+    }
+    fn close(node: AgentNode) -> Result<()> {
+        node.shutdown()
+    }
 }
 
 impl K4AgentNode {
     pub(crate) fn start(tag: &str) -> Result<Self> {
-        let dir = tempfile::tempdir()?;
-        let data_dir = dir.path().join("data");
-        let cfg = k4_agent_cfg(
-            tag,
-            "rack-a",
-            &data_dir,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            false,
-            32,
-        );
-        let node = AgentNode::start(cfg)?;
-        assert_eq!(
-            node.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        Ok(Self {
-            _dir: dir,
-            node_id: tag.to_owned(),
-            data_dir,
-            node: Some(node),
-        })
+        contracts::test_support::k4::K4::start(
+            AgentImages {
+                dir: tempfile::tempdir()?,
+                tag: tag.to_owned(),
+            },
+            true,
+        )
+        .map(Self)
     }
-
     pub(crate) fn node(&self) -> &AgentNode {
-        self.node.as_ref().expect("K4AgentNode is running")
+        &self.0
     }
-
-    /// Cleanly shut down and restart the `K = 4` `AgentNode` on the same persisted storage directory.
     pub(crate) fn restart(&mut self) -> Result<()> {
-        if let Some(node) = self.node.take() {
-            node.shutdown()?;
-        }
-        let cfg = k4_agent_cfg(
-            &self.node_id,
-            "rack-a",
-            &self.data_dir,
-            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-            false,
-            32,
-        );
-        let restarted = AgentNode::start(cfg)?;
-        assert_eq!(
-            restarted.microstore_router().shards().len(),
-            DEFAULT_TEST_SHARD_COUNT
-        );
-        self.node = Some(restarted);
-        Ok(())
+        self.0.restart(|_| {})
     }
 
     /// Deterministically allocate one bucket on every `MicroStoreShard` `0..K`.
@@ -104,11 +92,8 @@ impl K4AgentNode {
         allocate_bucket_on_every_shard(self.node(), prefix)
     }
 
-    pub(crate) fn shutdown(mut self) -> Result<()> {
-        if let Some(node) = self.node.take() {
-            node.shutdown()?;
-        }
-        Ok(())
+    pub(crate) fn shutdown(self) -> Result<()> {
+        self.0.shutdown()
     }
 }
 

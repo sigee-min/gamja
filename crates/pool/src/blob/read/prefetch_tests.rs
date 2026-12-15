@@ -2,13 +2,12 @@ use super::*;
 use bytes::Bytes;
 use contracts::{
     frames::{FrameCredit, FrameSink},
-    slab::{Codec, CompactReport, ContentId, SlabId, SlabPort},
+    slab::{Codec, ContentId, SlabId, SlabPort},
 };
 use model::{AtomicPeak, DatasetId, OperationId, cdc};
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
-    io::Read,
     sync::{Arc, atomic::AtomicUsize, mpsc},
     time::Duration,
 };
@@ -80,27 +79,7 @@ impl SlabPort for UncachedSlab {
         Ok(self.get_batch(std::slice::from_ref(ptr))?.pop().unwrap())
     }
 
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        unreachable!("read-only test slab")
-    }
-    fn put_batch(&self, _: &[(&[u8], cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-        unreachable!("read-only test slab")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        unreachable!("read-only test slab")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        unreachable!("read-only test slab")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        unreachable!("read-only test slab")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        unreachable!("read-only test slab")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        unreachable!("read-only test slab")
-    }
+    contracts::reject_slab_writes!();
 }
 
 fn chunk(index: usize) -> Vec<u8> {

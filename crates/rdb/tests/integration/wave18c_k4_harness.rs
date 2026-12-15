@@ -7,185 +7,24 @@
 //!   all `4` shards, restart survival, Follower read-only fencing, and post-failover read parity.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbPort, RdbSessionContext, RdbValue},
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::SlabPort,
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use model::Result;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-    path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc, time::Duration};
 use table::engine::TableEngine;
 use volume::{KvOp, Limits, Store, device::Group};
 
 /// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub const DEFAULT_TEST_SHARD_COUNT: usize = 4;
-
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
+pub use contracts::test_support::k4::SHARDS as DEFAULT_TEST_SHARD_COUNT;
+use contracts::test_support::k4::{Fixture, K4};
 
 /// Refcount-exact compaction-aware `SlabPort` tracking live refcounts and dead extents
 /// so any Use-After-Free or leaked TOAST extent fails deterministically.
-#[derive(Default)]
-pub struct RefCountTrackingSlab {
-    pins: contracts::test_support::TestPins,
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    dead: Mutex<BTreeMap<u32, Bytes>>,
-    next_off: Mutex<u32>,
-    delay_get_batch_ms: AtomicUsize,
-    delayed_batches: AtomicUsize,
-}
-
-impl RefCountTrackingSlab {
-    pub fn live_refcounts(&self) -> usize {
-        self.live.lock().values().map(|(_, rc)| *rc).sum()
-    }
-
-    pub fn live_extents(&self) -> usize {
-        self.live.lock().len()
-    }
-}
-
-impl SlabPort for RefCountTrackingSlab {
-    contracts::test_slab_acquisitions!(release);
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *rc += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        let delay = self.delay_get_batch_ms.load(Ordering::Relaxed);
-        if delay > 0 {
-            self.delayed_batches.fetch_add(1, Ordering::Relaxed);
-            // Test-only synchronous SlabPort I/O stall: an async timer could not
-            // model a batch that is already blocked in the executor.
-            #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(Duration::from_millis(delay as u64));
-        }
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some((_, rc)) = live.get_mut(&ptr.byte_offset) {
-            *rc = rc.saturating_sub(1);
-            if *rc == 0
-                && let Some((bytes, _)) = live.remove(&ptr.byte_offset)
-            {
-                self.dead.lock().insert(ptr.byte_offset, bytes);
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        let mut dead = self.dead.lock();
-        let bytes: u64 = dead.values().map(|b| b.len() as u64).sum();
-        let count = dead.len();
-        dead.clear();
-        Ok(CompactReport {
-            compacted_slabs: count,
-            reclaimed_bytes: bytes,
-            ..CompactReport::default()
-        })
-    }
-}
+use contracts::test_support::MemSlab;
 
 struct K4RdbRouter {
     stores: Vec<Arc<Store>>,
@@ -210,15 +49,27 @@ impl RdbStoreRouter for K4RdbRouter {
 }
 
 /// Reusable `K = DEFAULT_TEST_SHARD_COUNT` (`4`) multi-shard `RdbEngine` cluster fixture.
-pub struct K4RdbCluster {
+pub struct K4RdbCluster(K4<RdbImages>);
+struct RdbImages {
     _dir: tempfile::TempDir,
     shard_paths: Vec<PathBuf>,
     cat_path: PathBuf,
+    slab: Arc<MemSlab>,
+    cat_slab: Arc<MemSlab>,
+    config: RdbConfig,
+}
+impl std::ops::Deref for K4RdbCluster {
+    type Target = RdbRunning;
+    fn deref(&self) -> &RdbRunning {
+        &self.0
+    }
+}
+pub struct RdbRunning {
+    pub engine: Arc<RdbEngine>,
     pub stores: Vec<Arc<Store>>,
     pub cat_store: Arc<Store>,
-    pub slab: Arc<RefCountTrackingSlab>,
-    pub cat_slab: Arc<RefCountTrackingSlab>,
-    pub engine: Arc<RdbEngine>,
+    pub slab: Arc<MemSlab>,
+    pub cat_slab: Arc<MemSlab>,
 }
 
 impl K4RdbCluster {
@@ -228,30 +79,35 @@ impl K4RdbCluster {
             .map(|i| dir.path().join(format!("rdb-shard-{i}.img")))
             .collect();
         let cat_path = dir.path().join("rdb-catalog.img");
-        let slab = Arc::new(RefCountTrackingSlab::default());
-        let cat_slab = Arc::new(RefCountTrackingSlab::default());
-        let (stores, cat_store, engine) =
-            Self::open_engine(&shard_paths, &cat_path, true, &slab, &cat_slab, config);
-        Self {
-            _dir: dir,
+        let slab = Arc::new(MemSlab::default());
+        let cat_slab = Arc::new(MemSlab::default());
+        Self(
+            K4::start(
+                RdbImages {
+                    _dir: dir,
+                    shard_paths,
+                    cat_path,
+                    slab,
+                    cat_slab,
+                    config,
+                },
+                true,
+            )
+            .unwrap(),
+        )
+    }
+}
+impl Fixture for RdbImages {
+    type Running = RdbRunning;
+    fn open(&self, create: bool) -> model::Result<RdbRunning> {
+        let Self {
             shard_paths,
             cat_path,
-            stores,
-            cat_store,
             slab,
             cat_slab,
-            engine,
-        }
-    }
-
-    fn open_engine(
-        shard_paths: &[PathBuf],
-        cat_path: &Path,
-        create: bool,
-        slab: &Arc<RefCountTrackingSlab>,
-        cat_slab: &Arc<RefCountTrackingSlab>,
-        config: RdbConfig,
-    ) -> (Vec<Arc<Store>>, Arc<Store>, Arc<RdbEngine>) {
+            config,
+            ..
+        } = self;
         let mut stores = Vec::with_capacity(shard_paths.len());
         for path in shard_paths {
             let group = if create {
@@ -264,7 +120,7 @@ impl K4RdbCluster {
         let cat_group = if create {
             Group::create_image(cat_path, 32 << 20).unwrap()
         } else {
-            Group::open(&[cat_path.to_path_buf()]).unwrap()
+            Group::open(std::slice::from_ref(cat_path)).unwrap()
         };
         let cat_store = Arc::new(Store::new(cat_group, Limits::default()).unwrap());
         let tbl_engine = Arc::new(TableEngine::new(
@@ -272,8 +128,7 @@ impl K4RdbCluster {
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router: Arc<dyn RdbStoreRouter> = Arc::new(K4RdbRouter {
             stores: stores.clone(),
@@ -283,39 +138,23 @@ impl K4RdbCluster {
             Arc::clone(slab) as Arc<dyn SlabPort>,
             platform,
             None,
-            config,
+            config.clone(),
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
-        (stores, cat_store, engine)
+        Ok(RdbRunning {
+            stores,
+            cat_store,
+            engine,
+            slab: slab.clone(),
+            cat_slab: cat_slab.clone(),
+        })
     }
+}
 
-    /// Simulate full process restart across all `K = 4` shard stores + catalog store.
-    pub fn restart(self, config: RdbConfig) -> Self {
-        let Self {
-            _dir,
-            shard_paths,
-            cat_path,
-            stores,
-            cat_store,
-            slab,
-            cat_slab,
-            engine,
-        } = self;
-        drop(engine);
-        drop(stores);
-        drop(cat_store);
-        let (stores, cat_store, engine) =
-            Self::open_engine(&shard_paths, &cat_path, false, &slab, &cat_slab, config);
-        Self {
-            _dir,
-            shard_paths,
-            cat_path,
-            stores,
-            cat_store,
-            slab,
-            cat_slab,
-            engine,
-        }
+impl K4RdbCluster {
+    pub fn restart(mut self, config: RdbConfig) -> Self {
+        self.0.restart(|images| images.config = config).unwrap();
+        self
     }
 
     pub fn session(db: &str) -> RdbSessionContext {
@@ -331,7 +170,7 @@ impl K4RdbCluster {
     /// Replicate every `K = 4` shard store and catalog store snapshot into an independent
     /// Follower `K4RdbCluster` (mirroring Primary -> Follower Raft snapshot transfer).
     pub fn replicate_to_follower(&self, config: RdbConfig) -> K4RdbCluster {
-        let follower = K4RdbCluster::new(config.clone());
+        let mut follower = K4RdbCluster::new(config);
         fn sync_store(src: &Store, dst: &Store) {
             let snap = src.snapshot().unwrap();
             let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -352,43 +191,21 @@ impl K4RdbCluster {
         }
         sync_store(&self.cat_store, &follower.cat_store);
         // Share the cluster-wide SlabFabric extent pool so TOAST extents resolve identically.
-        let Self {
-            _dir,
-            shard_paths,
-            cat_path,
-            stores,
-            cat_store,
-            engine,
-            ..
-        } = follower;
-        drop(engine);
-        drop(stores);
-        drop(cat_store);
-        let (stores, cat_store, engine) = Self::open_engine(
-            &shard_paths,
-            &cat_path,
-            false,
-            &self.slab,
-            &self.cat_slab,
-            config,
-        );
-        K4RdbCluster {
-            _dir,
-            shard_paths,
-            cat_path,
-            stores,
-            cat_store,
-            slab: Arc::clone(&self.slab),
-            cat_slab: Arc::clone(&self.cat_slab),
-            engine,
-        }
+        follower
+            .0
+            .restart(|images| {
+                images.slab = self.slab.clone();
+                images.cat_slab = self.cat_slab.clone();
+            })
+            .unwrap();
+        follower
     }
 }
 
 /// Exact Zero-Residual storage assertion (`Law 4`):
 /// proves `0` remaining `\x83rdb/` row/index/sequence KV keys and `0` `\x82br/` branch keys
 /// across all `K = 4` shard `Store`s AND `0` leaked live Slab refcounts/extents.
-pub fn assert_zero_residual_storage(stores: &[Arc<Store>], slab: &RefCountTrackingSlab) {
+pub fn assert_zero_residual_storage(stores: &[Arc<Store>], slab: &MemSlab) {
     assert!(
         stores.len() >= DEFAULT_TEST_SHARD_COUNT,
         "Law 4 requires shard_count >= {DEFAULT_TEST_SHARD_COUNT}, got {}",
@@ -1023,17 +840,19 @@ async fn d5a_timeout_aborts_transaction_at_row_boundary() {
     assert_eq!(shown.rows[0].values, vec![RdbValue::Text("100".into())]);
     // A storage batch that takes longer than the SQL deadline may complete, but the next
     // row must not be hydrated. This tests the cancellation boundary, not scheduler latency.
-    cluster
-        .slab
-        .delay_get_batch_ms
-        .store(110, Ordering::Relaxed);
+    cluster.slab.before_batch.arm(|| {
+        // Model a synchronous storage batch already blocked in the executor.
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(Duration::from_millis(110));
+        Ok(())
+    });
     let started = std::time::Instant::now();
     let error = engine
         .execute_statement(&tx, "SELECT * FROM docs", &[])
         .await
         .unwrap_err();
-    cluster.slab.delay_get_batch_ms.store(0, Ordering::Relaxed);
-    let batches = cluster.slab.delayed_batches.load(Ordering::Relaxed);
+    cluster.slab.before_batch.clear();
+    let batches = cluster.slab.before_batch.calls.count();
     println!(
         "100 ms timeout canceled at {:#?} after {batches} delayed row batch(es)",
         started.elapsed()
@@ -1151,19 +970,16 @@ async fn d5a_timeout_aborts_fk_validation_and_index_preparation() {
             .execute_statement(&tx, "SET LOCAL statement_timeout = 500", &[])
             .await
             .unwrap();
-        cluster.slab.delayed_batches.store(0, Ordering::Relaxed);
-        cluster
-            .slab
-            .delay_get_batch_ms
-            .store(550, Ordering::Relaxed);
+        cluster.slab.before_batch.arm(|| {
+            // Model a synchronous storage batch already blocked in the executor.
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(Duration::from_millis(550));
+            Ok(())
+        });
         let error = engine.execute_statement(&tx, sql, &[]).await.unwrap_err();
-        cluster.slab.delay_get_batch_ms.store(0, Ordering::Relaxed);
+        cluster.slab.before_batch.clear();
         assert_eq!(error.code.sqlstate(), "57014", "{sql}: {error}");
-        assert_eq!(
-            cluster.slab.delayed_batches.load(Ordering::Relaxed),
-            1,
-            "{sql}"
-        );
+        assert_eq!(cluster.slab.before_batch.calls.count(), 1, "{sql}");
         assert_eq!(engine.tx_manager().active_tx_count(), 0, "{sql}");
         assert_eq!(engine.tx_manager().active_lock_count(), 0, "{sql}");
         assert_eq!(

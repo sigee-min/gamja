@@ -286,10 +286,7 @@ impl ConsoleUserRegistry for RemoteRegistryView {
 mod tests {
     use super::*;
     use contracts::{
-        table::{
-            AttributeValue, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-            PlatformTableEnsurePort, QueryReq, QueryResp, TablePort,
-        },
+        table::{AttributeValue, QueryReq, QueryResp, TablePort},
         test_support::MemTable,
     };
     use model::{Error, ObjectCondition, ObjectInfo, ObjectPage};
@@ -358,14 +355,7 @@ mod tests {
         }
     }
 
-    impl PlatformTableEnsurePort for StubTables {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
-        }
-    }
+    contracts::delegate_platform_ensure!(StubTables, inner);
 
     impl contracts::test_support::TestTablePort for StubTables {
         fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {

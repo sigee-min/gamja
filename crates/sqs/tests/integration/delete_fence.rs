@@ -3,9 +3,7 @@
 //! opens and in-flight runtime writes before purging and releasing the MicroStore route pin,
 //! and preserves a durable `deleting` tombstone for retryable cleanup across failures/restarts.
 
-use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     sqs::{
         CreateQueueReq, DeleteQueueReq, GetQueueUrlReq, ListQueuesReq, SendMessageReq,
         SetQueueAttributesReq, SqsErrorCode, SqsPort,
@@ -13,133 +11,21 @@ use contracts::{
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, SqsStoreRouter};
 use std::{
-    collections::{HashMap, HashSet},
-    io::Read,
+    collections::HashSet,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 use table::engine::TableEngine;
 use volume::{KvGuard, KvOp, Limits, Store, device::Group};
 
-#[derive(Default)]
-struct SlabState {
-    blobs: HashMap<[u8; 32], (usize, Bytes)>,
-    applied_tokens: HashSet<[u8; 32]>,
-}
-
-struct TestSlab {
-    next_id: AtomicU64,
-    state: Mutex<SlabState>,
-}
-
-impl TestSlab {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            state: Mutex::new(SlabState::default()),
-        })
-    }
-
-    fn live_blobs(&self) -> usize {
-        self.state.lock().blobs.len()
-    }
-}
-
-impl SlabPort for TestSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        let mut g = self.state.lock();
-        g.blobs
-            .entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed)),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let mut g = self.state.lock();
-        if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
-            *rc += 1;
-            Ok(*ptr)
-        } else {
-            Err(Error::NotFound)
-        }
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.state
-            .lock()
-            .blobs
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut g = self.state.lock();
-        if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                g.blobs.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        let mut g = self.state.lock();
-        for &(token, ptr) in items {
-            if g.applied_tokens.insert(token)
-                && let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0)
-            {
-                if *rc <= 1 {
-                    g.blobs.remove(&ptr.content_id.0);
-                } else {
-                    *rc -= 1;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::ContentSlab;
 
 struct BarrierDurability {
     store: Arc<Store>,
@@ -268,7 +154,7 @@ fn count_sqs_kv_keys(store: &Store) -> usize {
 fn open_engine(
     store: Arc<Store>,
     router: Arc<InstrumentedSqsRouter>,
-    slab: Arc<TestSlab>,
+    slab: Arc<ContentSlab>,
 ) -> Arc<SqsEngine> {
     let table = Arc::new(TableEngine::new(
         Arc::clone(&store),
@@ -290,7 +176,7 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
         )
         .unwrap(),
     );
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
 
@@ -401,7 +287,7 @@ async fn barrier_controlled_inflight_send_and_delete_leaves_zero_residual_messag
         0,
         "no post-purge message or dedup keys may survive"
     );
-    assert_eq!(slab.live_blobs(), 0, "no slab blobs may leak after delete");
+    assert_eq!(slab.live(), 0, "no slab blobs may leak after delete");
     assert_eq!(
         router.active_pin_count(),
         0,
@@ -421,7 +307,7 @@ async fn concurrent_senders_racing_delete_never_leave_orphan_pin_or_messages() {
         )
         .unwrap(),
     );
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
 
@@ -472,7 +358,7 @@ async fn concurrent_senders_racing_delete_never_leave_orphan_pin_or_messages() {
         del_handle.await.unwrap().unwrap();
 
         assert_eq!(count_sqs_kv_keys(&store), 0, "round {round}: residual KV");
-        assert_eq!(slab.live_blobs(), 0, "round {round}: residual slab blobs");
+        assert_eq!(slab.live(), 0, "round {round}: residual slab blobs");
         assert_eq!(router.active_pin_count(), 0, "round {round}: orphan pin");
     }
 
@@ -490,7 +376,7 @@ async fn failed_unpin_keeps_durable_deleting_state_across_restart_until_retry_su
         )
         .unwrap(),
     );
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let router = InstrumentedSqsRouter::new(Arc::clone(&store));
     let engine = open_engine(Arc::clone(&store), Arc::clone(&router), Arc::clone(&slab));
 
@@ -523,7 +409,7 @@ async fn failed_unpin_keeps_durable_deleting_state_across_restart_until_retry_su
 
     // Queue is durably marked deleting: invisible to reads/opens/lists/creates, messages purged.
     assert_eq!(count_sqs_kv_keys(&store), 0);
-    assert_eq!(slab.live_blobs(), 0);
+    assert_eq!(slab.live(), 0);
     assert_eq!(router.active_pin_count(), 1);
     assert_eq!(
         engine
@@ -593,7 +479,7 @@ async fn failed_unpin_keeps_durable_deleting_state_across_restart_until_retry_su
         .unwrap();
     assert_eq!(router.active_pin_count(), 0);
     assert_eq!(count_sqs_kv_keys(&store), 0);
-    assert_eq!(slab.live_blobs(), 0);
+    assert_eq!(slab.live(), 0);
 
     // After tombstone removal, creating a fresh queue with the same name succeeds.
     reopened

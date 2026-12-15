@@ -215,41 +215,7 @@ fn frozen_small_shared_context_and_batched_refresh_preserve_leases_and_reject_co
 
 #[test]
 fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> Result<()> {
-    struct CountingReadSlab {
-        inner: Arc<dyn SlabPort>,
-        reads: Arc<AtomicUsize>,
-    }
-    impl SlabPort for CountingReadSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            self.inner.put(raw)
-        }
-        fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_batch(chunks)
-        }
-        fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_stream(input)
-        }
-        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_aligned(raw, frame_bytes)
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            self.inner.pin(ptr)
-        }
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.get(ptr)
-        }
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            self.reads.fetch_add(ptrs.len(), Ordering::Relaxed);
-            self.inner.get_batch(ptrs)
-        }
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            self.inner.release(ptr)
-        }
-        fn compact(&self) -> Result<contracts::slab::CompactReport> {
-            self.inner.compact()
-        }
-    }
+    use contracts::test_support::{ReadSpy, Spy};
 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("dedup_pin.img");
@@ -258,8 +224,8 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
         volume::Limits::default(),
     )?);
     let base = NativeBlob::initialize(store.clone())?;
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counting_slab: Arc<dyn SlabPort> = Arc::new(CountingReadSlab {
+    let reads = Arc::new(Spy::default());
+    let counting_slab: Arc<dyn SlabPort> = Arc::new(ReadSpy {
         inner: base.slab().clone(),
         reads: reads.clone(),
     });
@@ -280,13 +246,13 @@ fn pin_extent_dedup_hit_performs_zero_slab_reads_and_survives_first_delete() -> 
     let mut second = blob.encode_small(dataset, &payload)?;
     assert!(second.chunks.iter().all(|c| c.verified.is_some()));
     blob.refresh_encoded(std::slice::from_mut(&mut second))?;
-    let reads_before = reads.load(Ordering::Relaxed);
+    let reads_before = reads.count();
     let _guard = blob.materialize_encoded(&mut second)?;
     let mut tx2 = store.begin_write()?;
     let receipt2 = blob.prepare_encoded_in(&mut tx2, &second)?;
     tx2.commit()?;
     _guard.disarm();
-    assert_eq!(reads.load(Ordering::Relaxed), reads_before);
+    assert_eq!(reads.count(), reads_before);
 
     let mut cursor = blob.manifest(&receipt1)?;
     while let Some((_, ptr)) = cursor.next_extent()? {

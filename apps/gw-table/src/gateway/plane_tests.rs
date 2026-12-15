@@ -14,10 +14,7 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use contracts::table::{
-    CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, PartitionId, TableId,
-    TablePort, VectorQueryReq, VectorQueryResp, VectorSearchPort,
-};
+use contracts::table::{GetItemReq, GetItemResp, PartitionId, TableId, TablePort};
 use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -155,14 +152,7 @@ impl TestTablePort for GatedTablePort {
 
 contracts::test_support::impl_table_port!(GatedTablePort, scan);
 
-impl VectorSearchPort for GatedTablePort {
-    fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {
-        Err(model::Error::InvalidArgument("unused".into()))
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> ModelResult<CompactVectorsResp> {
-        Err(model::Error::InvalidArgument("unused".into()))
-    }
-}
+contracts::reject_vector_search!(GatedTablePort);
 
 struct GatedControlPlane {
     cluster: Arc<MapCluster<GatedTablePort>>,

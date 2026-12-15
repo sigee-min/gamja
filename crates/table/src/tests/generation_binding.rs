@@ -398,9 +398,10 @@ fn hidden_cleanup_serializes_with_activation_across_failover() -> Result<()> {
         }
         if round == 0 {
             // Promote the persisted followers and reverse replication.
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            cluster.promote();
+        } else {
+            cluster.restart();
         }
-        cluster.restart();
         for engine in cluster
             .primary_engines
             .iter()

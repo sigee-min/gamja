@@ -3,9 +3,7 @@
 //! `<4KiB` inline vs `>=4KiB` SlabPort spill + Store reopen recovery, Long Polling Notify wakeup,
 //! DelaySeconds/VisibilityTimeout timing wheel, MD5 checksums, DLQ redrive & move tasks.
 
-use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
     sqs::{
         AddPermissionReq, CancelMessageMoveTaskReq, ChangeMessageVisibilityReq, CreateQueueReq,
         DeleteMessageReq, GetQueueAttributesReq, GetQueueUrlReq, ListDeadLetterSourceQueuesReq,
@@ -20,144 +18,22 @@ use contracts::{
         TableId, TablePort,
     },
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use sqs::{SqsConfig, SqsEngine, extended::PayloadS3Pointer};
 use std::{
-    collections::{BTreeMap, HashMap},
-    io::Read,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    collections::BTreeMap,
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
-#[derive(Default)]
-struct SlabState {
-    blobs: HashMap<[u8; 32], (usize, Bytes)>,
-    applied_tokens: std::collections::HashSet<[u8; 32]>,
-    puts: usize,
-    pins: usize,
-    releases: usize,
-}
-
-struct TestSlab {
-    next_id: AtomicU64,
-    state: Mutex<SlabState>,
-}
-
-impl TestSlab {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            state: Mutex::new(SlabState::default()),
-        })
-    }
-
-    fn stats(&self) -> (usize, usize, usize, usize) {
-        let g = self.state.lock();
-        (g.puts, g.pins, g.releases, g.blobs.len())
-    }
-}
-
-impl SlabPort for TestSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        let mut g = self.state.lock();
-        g.puts += 1;
-        g.blobs
-            .entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed)),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        let mut g = self.state.lock();
-        g.pins += 1;
-        if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
-            *rc += 1;
-            Ok(*ptr)
-        } else {
-            Err(Error::NotFound)
-        }
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        let g = self.state.lock();
-        g.blobs
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut g = self.state.lock();
-        g.releases += 1;
-        if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                g.blobs.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        let mut g = self.state.lock();
-        for &(token, ptr) in items {
-            if g.applied_tokens.insert(token) {
-                g.releases += 1;
-                if let Some((rc, _)) = g.blobs.get_mut(&ptr.content_id.0) {
-                    if *rc <= 1 {
-                        g.blobs.remove(&ptr.content_id.0);
-                    } else {
-                        *rc -= 1;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::ContentSlab;
 
 fn open_harness(
     dir: &tempfile::TempDir,
-    slab: Arc<TestSlab>,
+    slab: Arc<ContentSlab>,
     purge_cooldown_secs: u64,
 ) -> (Arc<Store>, Arc<SqsEngine>) {
     let img = dir.path().join("sqs-test.img");
@@ -195,7 +71,7 @@ fn open_harness(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, engine) = open_harness(&dir, slab, 60);
 
     let created = engine
@@ -354,7 +230,7 @@ async fn standard_queue_crud_md5_batch_permissions_tags_and_purge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn slab_spill_over_4kib_extended_pointer_and_store_reopen_recovery() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let url = {
         let (_store, engine) = open_harness(&dir, slab.clone(), 0);
         let q = engine
@@ -428,7 +304,7 @@ async fn slab_spill_over_4kib_extended_pointer_and_store_reopen_recovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fifo_per_group_parallel_ordered_lanes_and_5m_dedup() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, engine) = open_harness(&dir, slab, 0);
 
     let q = engine
@@ -533,7 +409,7 @@ async fn fifo_per_group_parallel_ordered_lanes_and_5m_dedup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reactive_long_polling_notify_and_visibility_wheel_wakeup() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, engine) = open_harness(&dir, slab, 0);
 
     let q = engine
@@ -596,7 +472,7 @@ async fn reactive_long_polling_notify_and_visibility_wheel_wakeup() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dlq_redrive_and_start_message_move_task_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, engine) = open_harness(&dir, slab, 0);
 
     let dlq = engine
@@ -746,7 +622,7 @@ async fn dlq_redrive_and_start_message_move_task_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_arns_store_canonical_gamja_accept_both_partitions_and_render_aws_wire() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, table, engines) = open_shared_engines(&dir, slab, 1);
     let engine = &engines[0];
 
@@ -948,7 +824,7 @@ fn read_queue_catalog_row(table: &TableEngine, queue_name: &str) -> contracts::t
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn list_queues_composite_key_prefix_pagination_and_tenant_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, engine) = open_harness(&dir, slab, 60);
 
     for (ns, name) in [
@@ -1024,7 +900,7 @@ async fn upgrade_from_pre_arn_sqs_tables_preserves_queues_dlq_and_move_tasks() {
 
 async fn check_legacy_sqs_upgrade(composite: bool) {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     // Real pre-upgrade rows use AWS ARN keys.
     let dlq_arn = "arn:aws:sqs:us-east-1:root:orders-dlq";
     let dlq_wire_arn = "arn:aws:sqs:us-east-1:000000000000:orders-dlq";
@@ -1480,7 +1356,7 @@ async fn check_legacy_sqs_upgrade(composite: bool) {
 
 fn open_shared_engines(
     dir: &tempfile::TempDir,
-    slab: Arc<TestSlab>,
+    slab: Arc<ContentSlab>,
     count: usize,
 ) -> (Arc<Store>, Arc<TableEngine>, Vec<Arc<SqsEngine>>) {
     let img = dir.path().join("sqs-shared.img");
@@ -1518,7 +1394,7 @@ fn open_shared_engines(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_concurrent_queue_wide_dedup_across_separate_engines_and_slab_rollback() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
 
     let created = engines[0]
@@ -1655,7 +1531,7 @@ async fn fifo_concurrent_queue_wide_dedup_across_separate_engines_and_slab_rollb
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_concurrent_message_group_dedup_and_different_group_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
 
     let created = engines[0]
@@ -1743,7 +1619,7 @@ async fn fifo_concurrent_message_group_dedup_and_different_group_isolation() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_concurrent_expired_dedup_window_replacement_across_separate_engines() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 4);
 
     let created = engines[0]
@@ -1852,7 +1728,7 @@ async fn fifo_concurrent_expired_dedup_window_replacement_across_separate_engine
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, _table, engines) = open_shared_engines(&dir, slab.clone(), 2);
 
     let created = engines[0]
@@ -1929,7 +1805,7 @@ async fn fifo_concurrent_send_message_batch_deduplicates_atomically() {
 async fn fifo_concurrent_distinct_dedup_same_group_across_separate_engines_preserves_all_messages()
 {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, table, engines) = open_shared_engines(&dir, slab.clone(), 4);
 
     let created = engines[0]
@@ -2136,7 +2012,7 @@ async fn fifo_concurrent_dedup_via_replicated_durability_port_enforces_commit_or
     }
 
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let primary = Arc::new(
         Store::new(
             Group::create_image(dir.path().join("rep-primary.img"), 64 << 20).unwrap(),
@@ -2287,7 +2163,7 @@ async fn sqs_engine_open_with_clock_is_deterministic_across_instances() {
         let dir = tempfile::tempdir().unwrap();
         let group = Group::create_image(dir.path().join("sqs-det.img"), 16 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let slab = TestSlab::new();
+        let slab = Arc::new(ContentSlab::default());
         let table = Arc::new(TableEngine::new(
             Arc::clone(&store),
             slab.clone(),
@@ -2415,7 +2291,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         )
         .unwrap(),
     );
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
 
     let make_queue = |name: &str, fifo: bool| sqs::catalog::QueueRecord {
@@ -2592,7 +2468,7 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_and_fifo_dedup() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (_store, eng) = open_harness(&dir, slab, 60);
 
     // 1. Standard queue: large payloads + message/system attributes + partial per-entry failure.
@@ -2766,7 +2642,7 @@ async fn send_message_batch_zero_clone_preserves_large_payloads_partial_errors_a
 #[test]
 fn dlq_pages_keep_namespace_and_queue_name_across_deleting_rows() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = TestSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let (store, _engine) = open_harness(&dir, slab.clone(), 60);
     let table = Arc::new(TableEngine::new(
         store,

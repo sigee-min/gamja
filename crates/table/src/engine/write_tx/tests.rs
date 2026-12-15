@@ -18,46 +18,12 @@ use std::{
     },
 };
 
-struct CapturingBridge(Arc<Store>, Mutex<Vec<(TableId, Vec<u8>)>>);
-impl KvDurabilityPort for CapturingBridge {
-    fn commit_kv_ops(&self, scope_id: u64, buf: &[u8]) -> Result<bool> {
-        let table_id = TableId(scope_id);
-        assert_eq!(&buf[..4], b"TKV1");
-        let u32_at = |p: usize| u32::from_be_bytes(buf[p..p + 4].try_into().unwrap());
-        let (count, mut pos, mut ops) = (u32_at(4) as usize, 8usize, Vec::new());
-        for _ in 0..count {
-            let (tag, klen) = (buf[pos], u32_at(pos + 1) as usize);
-            let key = buf[pos + 5..pos + 5 + klen].to_vec();
-            pos += 5 + klen;
-            match tag {
-                1 => {
-                    let vl = u32_at(pos) as usize;
-                    ops.push((1u8, key, buf[pos + 4..pos + 4 + vl].to_vec()));
-                    pos += 4 + vl;
-                }
-                2 => ops.push((2u8, key, vec![])),
-                other => panic!("tag {other}"),
-            }
-        }
-        assert_eq!(pos, buf.len());
-        self.0.transaction_wait(Duration::from_secs(5), |tx| {
-            for (tag, k, p) in &ops {
-                match tag {
-                    1 => tx.put(k, p)?,
-                    _ => tx.delete(k)?,
-                }
-            }
-            Ok(())
-        })?;
-        self.1.lock().push((table_id, buf.to_vec()));
-        Ok(true)
-    }
-}
+use crate::test_support::{CommitTarget, RecordingBridge};
 
 #[test]
 fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
     let (_d1, store) = temp_store("tkv-overlay.img", 32 << 20)?;
-    let bridge = Arc::new(CapturingBridge(store.clone(), Mutex::default()));
+    let bridge = RecordingBridge::new(CommitTarget::Local(store.clone()));
     let engine = TableEngine::with_bridge_for_test(store, bridge.clone());
     let tid = TableId(42);
     engine.create_table(&simple_schema(tid, "overlay-test", "pk", false))?;
@@ -67,7 +33,8 @@ fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
     ]);
     put(&engine, tid, item.clone())?;
     assert!(
-        get(&engine, tid, tkey("big", None), false)? == Some(item) && bridge.1.lock().len() >= 2
+        get(&engine, tid, tkey("big", None), false)? == Some(item)
+            && bridge.commits.lock().len() >= 2
     );
     engine.delete_table(tid)?;
     assert!(
@@ -337,29 +304,10 @@ fn write_tx_savepoint_commits_and_rolls_back_all_accumulators() -> Result<()> {
     Ok(())
 }
 
-struct CommitCountingBridge {
-    commits: AtomicUsize,
-}
-
-impl CommitCountingBridge {
-    fn new() -> Self {
-        Self {
-            commits: AtomicUsize::new(0),
-        }
-    }
-}
-
-impl KvDurabilityPort for CommitCountingBridge {
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        Ok(false)
-    }
-}
-
 #[test]
 fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> {
     let (_dir, store) = temp_store("combiner-32t.img", 64 << 20)?;
-    let bridge = Arc::new(CommitCountingBridge::new());
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
     let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), bridge.clone());
     let tid = TableId(701);
     let mut schema = simple_schema(tid, "hot-table", "pk", false);
@@ -446,7 +394,7 @@ fn combiner_32_threads_hot_table_exact_counters_and_gapless_cdc() -> Result<()> 
         }
     }
     assert_eq!(metrics.total_bytes, expected_bytes);
-    assert!(bridge.commits.load(Ordering::Relaxed) <= TOTAL_OPS);
+    assert!(bridge.commits.count() <= TOTAL_OPS);
     Ok(())
 }
 

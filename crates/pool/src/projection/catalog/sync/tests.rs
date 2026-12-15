@@ -215,12 +215,12 @@ impl KvDurabilityPort for DeleteProbe {
     }
 }
 
-struct Fenced;
-
-impl KvDurabilityPort for Fenced {
-    fn before_write(&self, _: u64) -> Result<()> {
-        Err(Error::resource_exhausted("injected read-only handle"))
-    }
+fn fenced() -> Arc<dyn KvDurabilityPort> {
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
+    bridge
+        .before
+        .arm(|| Err(Error::resource_exhausted("injected read-only handle")));
+    bridge
 }
 
 #[test]
@@ -286,7 +286,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
         let store = pool.raw_store();
         let reader = pool
             .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .with_durability(Arc::new(Fenced));
+            .with_durability(fenced());
         assert_eq!(inode_rows(&store, &id)?, remaining);
         assert_hidden(&reader, &id)?;
         assert_eq!(inode_rows(&store, &id)?, remaining);
@@ -428,7 +428,7 @@ fn same_id_create_cannot_publish_until_pending_deletion_finishes() -> Result<()>
     let replacement = mount(id.as_str(), 1);
     let fenced = pool
         .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .with_durability(Arc::new(Fenced));
+        .with_durability(fenced());
     assert!(matches!(
         fenced.create_projection(&replacement),
         Err(Error::ResourceExhausted(_))

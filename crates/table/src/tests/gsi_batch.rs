@@ -1,5 +1,5 @@
 use crate::{
-    engine::{KvDurabilityPort, TableEngine, store_io},
+    engine::{TableEngine, store_io},
     keys,
     test_support::{del, open_store, put, simple_schema, tkey},
     workers::GsiApplier,
@@ -18,45 +18,7 @@ use std::{
     },
 };
 
-#[derive(Default)]
-struct TxCountBridge {
-    before_writes: AtomicU64,
-    commits: AtomicU64,
-    after_commits: AtomicU64,
-}
-
-impl TxCountBridge {
-    fn reset(&self) {
-        self.before_writes.store(0, Ordering::Relaxed);
-        self.commits.store(0, Ordering::Relaxed);
-        self.after_commits.store(0, Ordering::Relaxed);
-    }
-
-    fn counts(&self) -> (u64, u64, u64) {
-        (
-            self.before_writes.load(Ordering::Relaxed),
-            self.commits.load(Ordering::Relaxed),
-            self.after_commits.load(Ordering::Relaxed),
-        )
-    }
-}
-
-impl KvDurabilityPort for TxCountBridge {
-    fn before_write(&self, _scope_id: u64) -> Result<()> {
-        self.before_writes.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        Ok(false)
-    }
-
-    fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
-        self.after_commits.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-}
+use contracts::test_support::LocalDurability;
 
 fn gsi_schema(tid: TableId) -> contracts::table::TableSchema {
     let mut schema = simple_schema(tid, "gsi-batch-tbl", "pk", true);
@@ -158,7 +120,7 @@ fn count_raw_gsi_keys(store: &volume::Store, tid: TableId, idx_name: &str) -> Re
 fn gsi_batch_collapses_insert_overwrite_delete_chronologically() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("gsi-collapse.img"));
-    let bridge = Arc::new(TxCountBridge::default());
+    let bridge = Arc::new(LocalDurability::default());
     let engine = TableEngine::with_bridge_for_test(store.clone(), bridge.clone());
     let tid = TableId(910);
     let schema = gsi_schema(tid);
@@ -259,7 +221,7 @@ fn gsi_batch_collapses_insert_overwrite_delete_chronologically() -> Result<()> {
 fn apply_local_gsi_batch_commits_10_records_and_cursor_in_single_tx() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("gsi-single-tx.img"));
-    let bridge = Arc::new(TxCountBridge::default());
+    let bridge = Arc::new(LocalDurability::default());
     let engine = TableEngine::with_bridge_for_test(store.clone(), bridge.clone());
     let tid = TableId(911);
     engine.create_table(&gsi_schema(tid))?;
@@ -611,7 +573,7 @@ fn branch_gsi_move_insert_and_delete_survive_promotion() -> Result<()> {
     const ROOT: &str = "BRANCH_GSI_RECOVERY_ROOT";
     const TAG: &str = "branch-gsi";
     let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
-    let mut cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
+    let cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
     assert!(cluster.shard_count() >= 4);
     let tid = TableId(77);
     let mut schema = gsi_schema(tid);
@@ -728,8 +690,7 @@ fn branch_gsi_move_insert_and_delete_survive_promotion() -> Result<()> {
         assert_eq!(slab_live_extent_count(&cluster.slab), 0);
         return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
     }
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")
@@ -1092,7 +1053,7 @@ mod distributed_branch {
         use contracts::table::{SplitGsiAction as A, SplitGsiRequest, SplitPurgeReq, SplitSealReq};
         const ROOT: &str = "GSI_SPLIT_RECOVERY_ROOT";
         let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
-        let mut cluster = K4TableCluster::open_at("split-index", root.as_deref(), root.is_some())?;
+        let cluster = K4TableCluster::open_at("split-index", root.as_deref(), root.is_some())?;
         let mut routes = Routes::new(&cluster)?;
         routes.dir.epoch = 2;
         routes.dir.partitions.truncate(2);
@@ -1251,8 +1212,7 @@ mod distributed_branch {
             // Crash while the old directory is retired on one replica group.
             assert!(query_gsi(&routes.engine(0), TID, "gsi_all", "tag", &kept).is_err());
             drop(routes);
-            let dir = cluster._owned_dir.take().unwrap();
-            drop(cluster);
+            let dir = cluster.into_directory()?;
             let module = module_path!().split_once("::").unwrap().1;
             for phase in ["resume", "verify"] {
                 let status = std::process::Command::new(std::env::current_exe()?)
@@ -1510,7 +1470,7 @@ mod distributed_branch {
     fn branch_gsi_four_owner_merge_survives_restart_and_failover() -> Result<()> {
         const ROOT: &str = "DISTRIBUTED_BRANCH_GSI_ROOT";
         let root = std::env::var_os(ROOT).map(std::path::PathBuf::from);
-        let mut cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
+        let cluster = K4TableCluster::open_at(TAG, root.as_deref(), root.is_some())?;
         let routes = Routes::new(&cluster)?;
         if root.is_none() {
             seed(&cluster, &routes)?;
@@ -1520,8 +1480,7 @@ mod distributed_branch {
             return model::fs::atomic_write(&root.join("complete"), b"ok", Some(0o600));
         }
         drop(routes);
-        let dir = cluster._owned_dir.take().unwrap();
-        drop(cluster);
+        let dir = cluster.into_directory()?;
         let module = module_path!().split_once("::").unwrap().1;
         let status = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")

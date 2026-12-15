@@ -1,12 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
-use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    sqs::{ReceiveMessageReq, SendMessageReq},
-    storage::KvDurabilityPort,
-};
-use model::{Error, Result as ModelResult, cdc::Sketch, time::Clock};
+use contracts::sqs::{ReceiveMessageReq, SendMessageReq};
+use model::time::Clock;
 use parking_lot::Mutex;
 use sqs::{
     catalog::QueueRecord,
@@ -18,11 +13,10 @@ use sqs::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    io::Read,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use volume::{Limits, Store, device::Group};
@@ -45,158 +39,9 @@ impl Clock for ManualClock {
     }
 }
 
-#[derive(Default)]
-struct TrackingSlab {
-    blobs: Mutex<HashMap<[u8; 32], (usize, Bytes)>>,
-    applied_tokens: Mutex<HashSet<[u8; 32]>>,
-    next_id: AtomicU64,
-    releases: AtomicUsize,
-}
+use contracts::test_support::ContentSlab;
 
-impl TrackingSlab {
-    fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    fn live_count(&self) -> usize {
-        self.blobs.lock().len()
-    }
-
-    fn release_count(&self) -> usize {
-        self.releases.load(Ordering::SeqCst)
-    }
-}
-
-impl SlabPort for TrackingSlab {
-    fn put(&self, raw: &[u8]) -> ModelResult<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        let mut g = self.blobs.lock();
-        g.entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed) + 1),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> ModelResult<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> ModelResult<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> ModelResult<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> ModelResult<ExtentPtr> {
-        let mut g = self.blobs.lock();
-        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
-            *rc += 1;
-            Ok(*ptr)
-        } else {
-            Err(Error::NotFound)
-        }
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> ModelResult<Bytes> {
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> ModelResult<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> ModelResult<()> {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        let mut g = self.blobs.lock();
-        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                g.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> ModelResult<()> {
-        let mut tokens = self.applied_tokens.lock();
-        for &(token, ptr) in items {
-            if tokens.insert(token) {
-                self.release(&ptr)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> ModelResult<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
-
-struct FailingDeleteDurability {
-    fail_writes: AtomicBool,
-    fail_on_write_num: AtomicUsize,
-    write_calls: AtomicUsize,
-}
-
-impl FailingDeleteDurability {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            fail_writes: AtomicBool::new(false),
-            fail_on_write_num: AtomicUsize::new(0),
-            write_calls: AtomicUsize::new(0),
-        })
-    }
-
-    fn set_fail(&self, fail: bool) {
-        self.fail_on_write_num.store(0, Ordering::SeqCst);
-        self.fail_writes.store(fail, Ordering::SeqCst);
-    }
-
-    fn fail_after_successful_writes(&self, successes: usize) {
-        self.fail_writes.store(false, Ordering::SeqCst);
-        self.write_calls.store(0, Ordering::SeqCst);
-        self.fail_on_write_num
-            .store(successes + 1, Ordering::SeqCst);
-    }
-}
-
-impl KvDurabilityPort for FailingDeleteDurability {
-    fn before_write(&self, _scope_id: u64) -> ModelResult<()> {
-        let call = self.write_calls.fetch_add(1, Ordering::SeqCst) + 1;
-        let fail_at = self.fail_on_write_num.load(Ordering::SeqCst);
-        if self.fail_writes.load(Ordering::SeqCst) || (fail_at > 0 && call >= fail_at) {
-            return Err(Error::Io(std::io::Error::other(
-                "injected durable delete failure",
-            )));
-        }
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> ModelResult<bool> {
-        Ok(false)
-    }
-
-    fn after_commit(&self, _scope_id: u64, _generation: u64) -> ModelResult<()> {
-        Ok(())
-    }
-}
+use contracts::test_support::LocalDurability;
 
 fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> QueueRecord {
     QueueRecord {
@@ -243,7 +88,7 @@ fn open_test_store(dir: &tempfile::TempDir, name: &str) -> Arc<Store> {
 async fn immediately_visible_standard_message_behind_full_delayed_working_set() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "delayed-head-of-line.img");
-    let slab = TrackingSlab::new();
+    let slab = Arc::new(ContentSlab::default());
     let clock = ManualClock::new(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("std-delayed-hol", false, 3600, clock.now_ms());
@@ -397,8 +242,8 @@ async fn immediately_visible_standard_message_behind_full_delayed_working_set() 
 async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "refill-expiry-partial-chunk.img");
-    let slab = TrackingSlab::new();
-    let durability = FailingDeleteDurability::new();
+    let slab = Arc::new(ContentSlab::default());
+    let durability = Arc::new(LocalDurability::default());
     let clock = ManualClock::new(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("refill-partial-chunk.fifo", true, 60, clock.now_ms());
@@ -434,7 +279,7 @@ async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
         )
         .unwrap();
     }
-    assert_eq!(slab.live_count(), spilled_total + 1);
+    assert_eq!(slab.live(), spilled_total + 1);
 
     // Pop msg 1 into Inflight so the cell has a free non-inflight slot for refill.
     let first = rt
@@ -452,7 +297,9 @@ async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
 
     // Expire all 300 spilled messages; allow chunk 0 (256 keys) to commit and fail chunk 1 (44 keys).
     clock.advance_ms(61_000);
-    durability.fail_after_successful_writes(1);
+    durability
+        .before
+        .fail_io_after(1, "injected durable delete failure");
     let err = rt.try_receive(
         &queue,
         &ReceiveMessageReq {
@@ -464,18 +311,18 @@ async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
     );
     assert!(err.is_err(), "chunk 1 failure must surface to caller");
     assert_eq!(
-        slab.release_count(),
+        slab.releases(),
         256,
         "confirmed chunk 0 slab payloads must be released immediately"
     );
     assert_eq!(
-        slab.live_count(),
+        slab.live(),
         1 + (spilled_total - 256),
         "uncommitted chunk 1 slab payloads must remain live"
     );
 
     // Clear failure and retry: refill must resume at chunk 1, delete it, and release its 44 slabs.
-    durability.set_fail(false);
+    durability.before.clear();
     let retry = rt
         .try_receive(
             &queue,
@@ -488,16 +335,16 @@ async fn refill_expiry_partial_chunk_failure_releases_confirmed_chunk_only() {
         )
         .unwrap();
     assert!(retry.is_empty());
-    assert_eq!(slab.release_count(), spilled_total);
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.releases(), spilled_total);
+    assert_eq!(slab.live(), 1);
 }
 
 #[tokio::test]
 async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "refill-expiry-fail.img");
-    let slab = TrackingSlab::new();
-    let durability = FailingDeleteDurability::new();
+    let slab = Arc::new(ContentSlab::default());
+    let durability = Arc::new(LocalDurability::default());
     let clock = ManualClock::new(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("refill-fail.fifo", true, 60, clock.now_ms());
@@ -532,7 +379,7 @@ async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
         )
         .unwrap();
     }
-    assert_eq!(slab.live_count(), 2);
+    assert_eq!(slab.live(), 2);
 
     // Pop msg 1 into Inflight so the cell has a free non-inflight slot while msg 2 is spilled.
     let first = rt
@@ -550,7 +397,9 @@ async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
 
     // Expire msg 2 and inject durable delete failure during refill.
     clock.advance_ms(61_000);
-    durability.set_fail(true);
+    durability
+        .before
+        .fail_io_after(0, "injected durable delete failure");
     let err = rt.try_receive(
         &queue,
         &ReceiveMessageReq {
@@ -565,14 +414,14 @@ async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
         "refill expiry must surface durable delete failure"
     );
     assert_eq!(
-        slab.release_count(),
+        slab.releases(),
         0,
         "slab payload must NOT be released when durable delete fails"
     );
-    assert_eq!(slab.live_count(), 2);
+    assert_eq!(slab.live(), 2);
 
     // Clear failure and retry: refill must revisit the preserved spill cursor, delete KV, and release slab.
-    durability.set_fail(false);
+    durability.before.clear();
     let retry = rt
         .try_receive(
             &queue,
@@ -585,16 +434,16 @@ async fn refill_expiry_failed_delete_preserves_slab_and_retry_state() {
         )
         .unwrap();
     assert!(retry.is_empty());
-    assert_eq!(slab.release_count(), 1);
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.releases(), 1);
+    assert_eq!(slab.live(), 1);
 }
 
 #[tokio::test]
 async fn cold_open_expiry_failed_delete_preserves_slab_and_retry_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "cold-open-expiry-fail.img");
-    let slab = TrackingSlab::new();
-    let durability = FailingDeleteDurability::new();
+    let slab = Arc::new(ContentSlab::default());
+    let durability = Arc::new(LocalDurability::default());
     let clock = ManualClock::new(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("cold-open-fail.fifo", true, 60, clock.now_ms());
@@ -623,12 +472,14 @@ async fn cold_open_expiry_failed_delete_preserves_slab_and_retry_state() {
         },
     )
     .unwrap();
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.live(), 1);
     drop(rt1);
 
     // Expire message and inject durable delete failure during cold open.
     clock.advance_ms(61_000);
-    durability.set_fail(true);
+    durability
+        .before
+        .fail_io_after(0, "injected durable delete failure");
     let durable2 =
         CellDurableStore::with_durability(Arc::clone(&store), slab.clone(), durability.clone());
     let rt2 = QueueRuntime::open_with_resident_cap(
@@ -641,14 +492,14 @@ async fn cold_open_expiry_failed_delete_preserves_slab_and_retry_state() {
     )
     .unwrap();
     assert_eq!(
-        slab.release_count(),
+        slab.releases(),
         0,
         "cold open must NOT release slab payload on failed durable delete"
     );
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.live(), 1);
 
     // Clear failure and trigger receive/refill: retry state must delete KV and release slab.
-    durability.set_fail(false);
+    durability.before.clear();
     let batch = rt2
         .try_receive(
             &queue,
@@ -661,16 +512,16 @@ async fn cold_open_expiry_failed_delete_preserves_slab_and_retry_state() {
         )
         .unwrap();
     assert!(batch.is_empty());
-    assert_eq!(slab.release_count(), 1);
-    assert_eq!(slab.live_count(), 0);
+    assert_eq!(slab.releases(), 1);
+    assert_eq!(slab.live(), 0);
 }
 
 #[tokio::test]
 async fn receive_expiry_failed_delete_preserves_slab_and_retry_state() {
     let dir = tempfile::tempdir().unwrap();
     let store = open_test_store(&dir, "receive-expiry-fail.img");
-    let slab = TrackingSlab::new();
-    let durability = FailingDeleteDurability::new();
+    let slab = Arc::new(ContentSlab::default());
+    let durability = Arc::new(LocalDurability::default());
     let clock = ManualClock::new(1_000_000);
     let clock_dyn: Arc<dyn Clock> = clock.clone();
     let queue = make_queue("recv-fail.fifo", true, 60, clock.now_ms());
@@ -699,11 +550,13 @@ async fn receive_expiry_failed_delete_preserves_slab_and_retry_state() {
         },
     )
     .unwrap();
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.live(), 1);
 
     // Expire the resident Ready message and inject durable delete failure at receive time.
     clock.advance_ms(61_000);
-    durability.set_fail(true);
+    durability
+        .before
+        .fail_io_after(0, "injected durable delete failure");
     let err = rt.try_receive(
         &queue,
         &ReceiveMessageReq {
@@ -718,14 +571,14 @@ async fn receive_expiry_failed_delete_preserves_slab_and_retry_state() {
         "receive expiry must surface durable delete failure"
     );
     assert_eq!(
-        slab.release_count(),
+        slab.releases(),
         0,
         "receive expiry must NOT release slab payload on failed durable delete"
     );
-    assert_eq!(slab.live_count(), 1);
+    assert_eq!(slab.live(), 1);
 
     // Clear failure and retry receive: restored Ready entry must delete KV and release slab.
-    durability.set_fail(false);
+    durability.before.clear();
     let batch = rt
         .try_receive(
             &queue,
@@ -738,6 +591,6 @@ async fn receive_expiry_failed_delete_preserves_slab_and_retry_state() {
         )
         .unwrap();
     assert!(batch.is_empty());
-    assert_eq!(slab.release_count(), 1);
-    assert_eq!(slab.live_count(), 0);
+    assert_eq!(slab.releases(), 1);
+    assert_eq!(slab.live(), 0);
 }

@@ -1,11 +1,7 @@
 use crate::support::*;
 use contracts::{
     ObjectService,
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, KeyScalar, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        TableId, TableName, TablePort, TableSchema, UpdateItemReq, UpdateItemResp,
-    },
+    table::{KeyScalar, PlatformTableClient, TablePort, UpdateItemReq, UpdateItemResp},
     test_support::MemTable,
 };
 use model::*;
@@ -382,31 +378,7 @@ async fn concurrent_patch_appends_across_repos_batch_control_cas() {
         }
     }
     contracts::test_support::impl_table_port!(CountingTables);
-    impl PartitionDirectoryPort for CountingTables {
-        fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-            self.inner.get_table_schema(table_id)
-        }
-        fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-            self.inner.get_table_schema_by_name(name)
-        }
-        fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-            self.inner.get_directory(table_id)
-        }
-        fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-            self.inner.route_key(table_id, pk_bytes)
-        }
-        fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-            self.inner.is_platform_managed_table(table_id)
-        }
-    }
-    impl PlatformTableEnsurePort for CountingTables {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            self.inner.ensure_platform_tables(req)
-        }
-    }
+    contracts::delegate_table_metadata!(CountingTables, inner);
 
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir.path().join("spool-cas.img"));

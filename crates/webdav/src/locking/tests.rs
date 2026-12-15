@@ -3,11 +3,9 @@ use super::*;
 use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{
     table::{
-        AttributeValue, DeleteItemReq, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-        GetItemReq, GetItemResp, MAX_QUERY_LIMIT, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, QueryReq, QueryResp, ScanReq, TableId, TableName, TablePort, TableScanPort,
-        TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
+        AttributeValue, DeleteItemReq, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
+        PlatformTableClient, PutItemReq, QueryReq, QueryResp, ScanReq, TablePort, TableScanPort,
+        TransactWriteAction, TransactWriteReq, TransactWriteResp,
         platform_specs::webdav_locks_spec,
     },
     test_support::MemTable,
@@ -292,32 +290,7 @@ impl contracts::test_support::TestTablePort for Records {
 }
 contracts::test_support::impl_table_port!(Records);
 
-impl PartitionDirectoryPort for Records {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for Records {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(Records, inner);
 
 struct Release(Arc<Records>);
 impl Drop for Release {

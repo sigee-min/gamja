@@ -220,3 +220,77 @@ fn hooks_order_faults_and_isolate_delegates() -> Result<()> {
     assert_eq!(order.load(Ordering::SeqCst), 3);
     Ok(())
 }
+
+/// A test interceptor of data operations leaves the real directory and
+/// platform schema owner in charge of every metadata operation.
+#[macro_export]
+macro_rules! delegate_table_metadata {
+    ($ty:ty, $inner:ident $(.$access:ident())?) => {
+        impl $crate::table::PartitionDirectoryPort for $ty {
+            fn get_table_schema(
+                &self,
+                id: $crate::table::TableId,
+            ) -> model::Result<$crate::table::TableSchema> {
+                self.$inner$(.$access())?.get_table_schema(id)
+            }
+            fn get_table_schema_by_name(
+                &self,
+                n: &$crate::table::TableName,
+            ) -> model::Result<$crate::table::TableSchema> {
+                self.$inner$(.$access())?.get_table_schema_by_name(n)
+            }
+            fn get_directory(
+                &self,
+                id: $crate::table::TableId,
+            ) -> model::Result<$crate::table::PartitionDirectorySnapshot> {
+                self.$inner$(.$access())?.get_directory(id)
+            }
+            fn route_key(
+                &self,
+                id: $crate::table::TableId,
+                pk: &[u8],
+            ) -> model::Result<$crate::table::PartitionRange> {
+                self.$inner$(.$access())?.route_key(id, pk)
+            }
+            fn is_platform_managed_table(&self, id: $crate::table::TableId) -> Option<bool> {
+                self.$inner$(.$access())?.is_platform_managed_table(id)
+            }
+        }
+        $crate::delegate_platform_ensure!($ty, $inner$(.$access())?);
+    }
+}
+
+#[macro_export]
+macro_rules! delegate_platform_ensure {
+    ($ty:ty, $inner:tt $(.$access:ident())?) => {
+        impl $crate::table::PlatformTableEnsurePort for $ty {
+            fn ensure_platform_tables(
+                &self,
+                req: &$crate::table::EnsurePlatformTablesRequest,
+            ) -> model::Result<$crate::table::EnsurePlatformTablesReply> {
+                self.$inner$(.$access())?.ensure_platform_tables(req)
+            }
+        }
+    }
+}
+
+/// Bind the transport's mandatory search capability for tests which
+/// must complete without dispatching any search.
+#[macro_export]
+macro_rules! reject_vector_search {
+    ($ty:ty) => {
+        impl $crate::table::VectorSearchPort for $ty {
+            $crate::reject_vector_search!(@methods
+                vector_query(VectorQueryReq) -> VectorQueryResp,
+                compact_vectors(CompactVectorsReq) -> CompactVectorsResp,
+                hybrid_query(HybridQueryReq) -> HybridQueryResp,
+                multi_vector_query(MultiVectorQueryReq) -> MultiVectorQueryResp,
+            );
+        }
+    };
+    (@methods $($method:ident($req:ident) -> $resp:ident,)+) => {$(
+        fn $method(&self, _: &$crate::table::$req) -> model::Result<$crate::table::$resp> {
+            panic!("unexpected vector operation {}", stringify!($method))
+        }
+    )+};
+}

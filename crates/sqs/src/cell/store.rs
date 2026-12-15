@@ -592,88 +592,9 @@ pub fn visit_sqs_snapshot_extents(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use contracts::slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId};
-    use model::cdc::Sketch;
-    use parking_lot::Mutex;
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        io::Read,
-    };
+    use contracts::test_support::MemSlab;
+    use std::collections::{BTreeMap, BTreeSet};
     use volume::{Limits, device::Group};
-
-    #[derive(Default)]
-    struct CountingSlab {
-        live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-        next_off: Mutex<u32>,
-    }
-
-    impl CountingSlab {
-        fn live_refs(&self) -> usize {
-            self.live.lock().values().map(|(_, rc)| *rc).sum()
-        }
-        fn live_offsets(&self) -> BTreeSet<u32> {
-            self.live.lock().keys().copied().collect()
-        }
-    }
-
-    impl SlabPort for CountingSlab {
-        fn put(&self, raw: &[u8]) -> model::Result<ExtentPtr> {
-            let mut off = self.next_off.lock();
-            let cur = *off;
-            *off = cur.saturating_add(raw.len() as u32 + 32);
-            self.live
-                .lock()
-                .insert(cur, (Bytes::copy_from_slice(raw), 1));
-            Ok(ExtentPtr {
-                content_id: ContentId::from_bytes(raw),
-                slab_id: SlabId(7),
-                byte_offset: cur,
-                stored_len: raw.len() as u32,
-                raw_len: raw.len() as u32,
-                codec: Codec::Raw,
-                delta_base: None,
-            })
-        }
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> model::Result<Vec<ExtentPtr>> {
-            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-        }
-        fn put_stream(&self, _input: &mut dyn Read) -> model::Result<Vec<ExtentPtr>> {
-            Ok(Vec::new())
-        }
-        fn put_aligned(&self, raw: &[u8], _frame: usize) -> model::Result<Vec<ExtentPtr>> {
-            Ok(vec![self.put(raw)?])
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> model::Result<ExtentPtr> {
-            if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
-                *rc += 1;
-            }
-            Ok(*ptr)
-        }
-        fn get(&self, ptr: &ExtentPtr) -> model::Result<Bytes> {
-            self.live
-                .lock()
-                .get(&ptr.byte_offset)
-                .map(|(b, _)| b.clone())
-                .ok_or(model::Error::NotFound)
-        }
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> model::Result<Vec<Bytes>> {
-            ptrs.iter().map(|p| self.get(p)).collect()
-        }
-        fn release(&self, ptr: &ExtentPtr) -> model::Result<()> {
-            let mut map = self.live.lock();
-            if let Some((_, rc)) = map.get_mut(&ptr.byte_offset) {
-                *rc = rc.saturating_sub(1);
-                if *rc == 0 {
-                    map.remove(&ptr.byte_offset);
-                }
-            }
-            Ok(())
-        }
-        fn compact(&self) -> model::Result<CompactReport> {
-            Ok(CompactReport::default())
-        }
-    }
 
     #[test]
     fn scoped_slab_write_rolls_back_on_error_and_visitor_traces_spilled_messages() {
@@ -681,7 +602,7 @@ mod tests {
         let img = dir.path().join("sqs-store.img");
         let group = Group::create_image(&img, 16 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let slab = Arc::new(CountingSlab::default());
+        let slab = Arc::new(MemSlab::default());
         let cell_store =
             CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
 
@@ -691,11 +612,11 @@ mod tests {
         {
             let (storage, _guard) = cell_store.store_payload_staged(&big_body).unwrap();
             assert!(matches!(storage, PayloadStorage::Slab(_)));
-            assert_eq!(slab.live_refs(), 1);
+            assert_eq!(slab.live_refcounts(), 1);
             // Simulate KV commit error -> `_guard` drops armed!
         }
         assert_eq!(
-            slab.live_refs(),
+            slab.live_refcounts(),
             0,
             "ScopedSlabWrite drop must release staged SQS extent on KV commit error"
         );
@@ -760,7 +681,7 @@ mod tests {
         let img = dir.path().join("sqs-dedup-cas.img");
         let group = Group::create_image(&img, 16 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
-        let slab = Arc::new(CountingSlab::default());
+        let slab = Arc::new(MemSlab::default());
         let cell_store =
             CellDurableStore::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
         let qhash = queue_hash("root/boundary.fifo");

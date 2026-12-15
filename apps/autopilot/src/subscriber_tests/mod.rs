@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 
 mod cases;
 mod recovery;
@@ -13,8 +13,7 @@ enum ModeWriteFault {
 
 #[derive(Default)]
 pub(super) struct FaultInjectingPlatformTable {
-    tables: parking_lot::Mutex<BTreeMap<String, contracts::table::TableId>>,
-    next_id: AtomicU64,
+    tables: Arc<contracts::test_support::MemTable>,
     items:
         parking_lot::Mutex<BTreeMap<(contracts::table::TableId, String), contracts::table::Item>>,
     pub(super) fail_engine_read: AtomicBool,
@@ -26,16 +25,13 @@ pub(super) struct FaultInjectingPlatformTable {
 
 impl FaultInjectingPlatformTable {
     pub(super) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            next_id: AtomicU64::new(1),
-            ..Self::default()
-        })
+        Arc::default()
     }
 
     pub(super) fn client(self: &Arc<Self>) -> contracts::table::PlatformTableClient {
         contracts::table::PlatformTableClient::new(
             Arc::clone(self) as Arc<dyn contracts::table::TablePort>,
-            Arc::clone(self) as Arc<dyn contracts::table::PlatformTableEnsurePort>,
+            self.tables.clone(),
         )
     }
 
@@ -77,32 +73,6 @@ impl FaultInjectingPlatformTable {
                 && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
         }
         deadline::condition(cond, existing)
-    }
-}
-
-impl contracts::table::PlatformTableEnsurePort for FaultInjectingPlatformTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &contracts::table::EnsurePlatformTablesRequest,
-    ) -> model::Result<contracts::table::EnsurePlatformTablesReply> {
-        let mut guard = self.tables.lock();
-        let mut out = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let (id, created) = if let Some(&id) = guard.get(&spec.name) {
-                (id, false)
-            } else {
-                let id = contracts::table::TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
-                guard.insert(spec.name.clone(), id);
-                (id, true)
-            };
-            out.push(contracts::table::EnsuredPlatformTable {
-                table_id: id,
-                name: spec.name.clone(),
-                service: spec.service,
-                created,
-            });
-        }
-        Ok(contracts::table::EnsurePlatformTablesReply { tables: out })
     }
 }
 

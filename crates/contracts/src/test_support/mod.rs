@@ -4,6 +4,17 @@
 //! and during `contracts`'s own `#[cfg(test)]` runs. Uses only dependencies already present in
 //! `contracts` (`std`, `model`, `blake3`) so default builds and MSA DAG isolation stay untouched.
 
+mod content_slab;
+mod durability;
+pub mod k4;
+pub use content_slab::ContentSlab;
+pub use durability::{Fault, LocalDurability, Spy};
+mod mem_slab;
+pub use mem_slab::{InlineOnly, MemSlab, ReadSpy};
+#[cfg(feature = "sqs")]
+mod recording_sqs;
+#[cfg(feature = "sqs")]
+pub use recording_sqs::RecordingSqs;
 #[cfg(feature = "files")]
 mod mem_files;
 #[cfg(feature = "object")]

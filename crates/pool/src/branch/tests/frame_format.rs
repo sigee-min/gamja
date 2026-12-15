@@ -570,12 +570,6 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
 
 #[test]
 fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
-    struct StopAfterFence;
-    impl contracts::storage::KvDurabilityPort for StopAfterFence {
-        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
-            Err(Error::backend_message("interrupt after durable fence"))
-        }
-    }
     let dir = tempfile::tempdir()?;
     let pool = Pool::create_image(dir.path().join("pending.img"), 64 << 20, Limits::default())?;
     let store = pool.raw_store();
@@ -617,7 +611,11 @@ fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
     let phase = crate::branch::AnchorPhase::Deleting;
     branches.anchor_snapshot_cut("pending", AsOfPoint::Latest, None, 1)?;
     branches.fence_snapshot_anchor("pending", 2, phase)?;
-    let interrupted = BranchStore::with_bridge(store.clone(), Arc::new(StopAfterFence), source);
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
+    bridge
+        .after
+        .arm(|| Err(Error::backend_message("interrupt after durable fence")));
+    let interrupted = BranchStore::with_bridge(store.clone(), bridge, source);
     let delete = |id: &BranchId| DeleteBranchReq {
         branch_id: id.clone(),
     };

@@ -596,11 +596,9 @@ mod tests {
         events::EventSeverity,
         table::{
             AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-            CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-            EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemResp,
-            PlatformTableEnsurePort, PrepareTransactReq, PrepareTransactResp, PutItemResp,
-            QueryReq, QueryResp, TableMetricsSnapshot, TablePort, TransactWriteReq,
-            TransactWriteResp, UpdateItemReq, UpdateItemResp,
+            CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemResp, PrepareTransactReq,
+            PrepareTransactResp, PutItemResp, QueryReq, QueryResp, TableMetricsSnapshot, TablePort,
+            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         },
     };
     use std::sync::{
@@ -615,8 +613,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockCasPlatformTable {
-        tables: Mutex<BTreeMap<String, TableId>>,
-        next_id: AtomicU64,
+        tables: Arc<contracts::test_support::MemTable>,
         decision_ms: AtomicU64,
         deny_ask: std::sync::atomic::AtomicBool,
         lose_ack: std::sync::atomic::AtomicBool,
@@ -631,25 +628,13 @@ mod tests {
     impl MockCasPlatformTable {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                tables: Mutex::new(BTreeMap::new()),
-                next_id: AtomicU64::new(1),
-                items: Mutex::new(BTreeMap::new()),
                 decision_ms: AtomicU64::new(1),
-                deny_ask: Default::default(),
-                lose_ack: Default::default(),
-                fail_audit_once: AtomicU64::default(),
-                policy_fault: Mutex::default(),
-                delayed_policy: Mutex::default(),
-                before_decision: Mutex::default(),
-                before_policy_put: Mutex::default(),
+                ..Self::default()
             })
         }
 
         fn client(self: &Arc<Self>) -> PlatformTableClient {
-            PlatformTableClient::new(
-                Arc::clone(self) as Arc<dyn TablePort>,
-                Arc::clone(self) as Arc<dyn PlatformTableEnsurePort>,
-            )
+            PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.tables.clone())
         }
 
         fn item_key_str(item: &Item) -> String {
@@ -687,32 +672,6 @@ mod tests {
                     && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
             }
             deadline::condition(cond, existing)
-        }
-    }
-
-    impl PlatformTableEnsurePort for MockCasPlatformTable {
-        fn ensure_platform_tables(
-            &self,
-            req: &EnsurePlatformTablesRequest,
-        ) -> Result<EnsurePlatformTablesReply> {
-            let mut guard = self.tables.lock();
-            let mut out = Vec::with_capacity(req.tables.len());
-            for spec in &req.tables {
-                let (id, created) = if let Some(&id) = guard.get(&spec.name) {
-                    (id, false)
-                } else {
-                    let id = TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
-                    guard.insert(spec.name.clone(), id);
-                    (id, true)
-                };
-                out.push(EnsuredPlatformTable {
-                    table_id: id,
-                    name: spec.name.clone(),
-                    service: spec.service,
-                    created,
-                });
-            }
-            Ok(EnsurePlatformTablesReply { tables: out })
         }
     }
 

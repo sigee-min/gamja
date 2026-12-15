@@ -2,9 +2,8 @@
 //! queue store. A per-group durable head record is the single sequence/visibility authority.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
-    slab::{CompactReport, ExtentPtr, SlabPort},
+    slab::SlabPort,
     sqs::{
         CreateQueueReq, DeleteMessageReq, GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq,
         SqsMessage, SqsPort,
@@ -12,11 +11,10 @@ use contracts::{
     storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
     table::{PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use sqs::{SqsConfig, SqsEngine, cell::store::SqsStoreRouter};
 use std::{
     collections::BTreeMap,
-    io::Read,
     sync::{
         Arc, Barrier,
         atomic::{AtomicBool, Ordering},
@@ -29,36 +27,7 @@ use volume::{KvGuard, KvOp, Limits, Store, device::Group};
 const GROUP: &str = "orders";
 
 /// Bodies stay below the slab spill threshold, so payloads are always inline.
-struct InlineOnlySlab;
-impl SlabPort for InlineOnlySlab {
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn pin(&self, p: &ExtentPtr) -> Result<ExtentPtr> {
-        Ok(*p)
-    }
-    fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        Ok(())
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        Err(Error::InvalidArgument("inline-only test slab".into()))
-    }
-}
+use contracts::test_support::InlineOnly;
 
 enum GateMode {
     /// Pause the first conditional commit until released, then apply it.
@@ -146,7 +115,7 @@ impl Harness {
             )
             .unwrap(),
         );
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnlySlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let engine = Arc::new(TableEngine::new(
             Arc::clone(&store),
             Arc::clone(&slab),

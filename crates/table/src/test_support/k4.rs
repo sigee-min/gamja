@@ -26,7 +26,8 @@ pub fn open_store(path: &Path) -> Arc<Store> {
 // ---------------------------------------------------------------------------
 
 /// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub const DEFAULT_TEST_SHARD_COUNT: usize = 4;
+pub use contracts::test_support::k4::SHARDS as DEFAULT_TEST_SHARD_COUNT;
+use contracts::test_support::k4::{Fixture, K4};
 
 pub(crate) fn split_target(id: u8) -> placement::replication::ReplicaTarget {
     placement::replication::ReplicaTarget {
@@ -252,17 +253,32 @@ impl KvDurabilityPort for ReplicatedTableKvBridge {
 /// Reusable `K = DEFAULT_TEST_SHARD_COUNT` (`4`) multi-shard `TableEngine` cluster fixture
 /// with Primary/Follower replication, process restart, and real `SlabFabric` / `CasIndex`.
 pub struct K4TableCluster {
-    pub primary_paths: Vec<std::path::PathBuf>,
-    pub follower_paths: Vec<std::path::PathBuf>,
-    pub primary_stores: Vec<Arc<Store>>,
-    pub follower_stores: Vec<Arc<Store>>,
-    pub primary_engines: Vec<TableEngine>,
-    pub follower_engines: Vec<TableEngine>,
-    pub slab: Arc<replication::slab::SlabFabric>,
-    // Drop last so fixture-owned images survive restarts and all cluster handles close first.
+    handles: K4<TableImages>,
     pub _owned_dir: Option<tempfile::TempDir>,
 }
-
+struct TableImages {
+    primary_paths: Vec<std::path::PathBuf>,
+    follower_paths: Vec<std::path::PathBuf>,
+    slab: Arc<replication::slab::SlabFabric>,
+}
+impl std::ops::Deref for K4TableCluster {
+    type Target = TableRunning;
+    fn deref(&self) -> &TableRunning {
+        &self.handles
+    }
+}
+impl std::ops::DerefMut for K4TableCluster {
+    fn deref_mut(&mut self) -> &mut TableRunning {
+        &mut self.handles
+    }
+}
+pub struct TableRunning {
+    pub primary_engines: Vec<TableEngine>,
+    pub follower_engines: Vec<TableEngine>,
+    pub primary_stores: Vec<Arc<Store>>,
+    pub follower_stores: Vec<Arc<Store>>,
+    pub slab: Arc<replication::slab::SlabFabric>,
+}
 impl K4TableCluster {
     pub fn new(tag: &str) -> Result<Self> {
         Self::open_at(tag, None, false)
@@ -286,25 +302,26 @@ impl K4TableCluster {
         if promote {
             std::mem::swap(&mut primary_paths, &mut follower_paths);
         }
-        if existing.is_some() {
-            for path in primary_paths.iter().chain(&follower_paths) {
-                std::fs::metadata(path)?;
-            }
-        }
-        let mut cluster = Self {
-            primary_paths,
-            follower_paths,
-            primary_stores: Vec::new(),
-            follower_stores: Vec::new(),
-            primary_engines: Vec::new(),
-            follower_engines: Vec::new(),
-            slab,
+        Ok(Self {
+            handles: K4::start(
+                TableImages {
+                    primary_paths,
+                    follower_paths,
+                    slab,
+                },
+                existing.is_none(),
+            )?,
             _owned_dir: dir,
-        };
-        cluster.restart();
-        Ok(cluster)
+        })
+    }
+    pub fn primary_paths(&self) -> &[std::path::PathBuf] {
+        &self.handles.config().primary_paths
     }
 
+    pub fn into_directory(mut self) -> Result<tempfile::TempDir> {
+        self.handles.stop()?;
+        Ok(self._owned_dir.unwrap())
+    }
     pub fn shard_count(&self) -> usize {
         self.primary_engines.len()
     }
@@ -317,10 +334,29 @@ impl K4TableCluster {
     /// Rebind stores and engines to the current roles within this process.
     /// Process recovery uses `open_at` after the previous slab has released its disk locks.
     pub fn restart(&mut self) {
-        self.primary_engines.clear();
-        self.follower_engines.clear();
-        self.primary_stores.clear();
-        self.follower_stores.clear();
+        self.handles.restart(|_| {}).unwrap();
+    }
+    pub fn promote(&mut self) {
+        self.handles
+            .restart(|c| std::mem::swap(&mut c.primary_paths, &mut c.follower_paths))
+            .unwrap();
+    }
+}
+impl Fixture for TableImages {
+    type Running = TableRunning;
+    fn open(&self, fresh: bool) -> Result<TableRunning> {
+        if !fresh {
+            for path in self.primary_paths.iter().chain(&self.follower_paths) {
+                std::fs::metadata(path)?;
+            }
+        }
+        let mut live = TableRunning {
+            primary_engines: vec![],
+            follower_engines: vec![],
+            primary_stores: vec![],
+            follower_stores: vec![],
+            slab: self.slab.clone(),
+        };
         for (p_path, f_path) in self.primary_paths.iter().zip(&self.follower_paths) {
             let p_store = open_store(p_path);
             let f_store = open_store(f_path);
@@ -330,21 +366,22 @@ impl K4TableCluster {
                 ReplicatedTableKvBridge::follower(Arc::clone(&p_store), Arc::clone(&f_store));
             let slab_port = Arc::clone(&self.slab) as Arc<dyn contracts::slab::SlabPort>;
             let fmt = BranchFrameFormatSource::new_gjbr02();
-            self.primary_engines.push(TableEngine::with_bridge(
+            live.primary_engines.push(TableEngine::with_bridge(
                 Arc::clone(&p_store),
                 p_bridge,
                 Arc::clone(&slab_port),
                 fmt.clone(),
             ));
-            self.follower_engines.push(TableEngine::with_bridge(
+            live.follower_engines.push(TableEngine::with_bridge(
                 Arc::clone(&f_store),
                 f_bridge,
                 slab_port,
                 fmt,
             ));
-            self.primary_stores.push(p_store);
-            self.follower_stores.push(f_store);
+            live.primary_stores.push(p_store);
+            live.follower_stores.push(f_store);
         }
+        Ok(live)
     }
 }
 
@@ -379,8 +416,7 @@ fn guarded_batch_replays_primary_decision_after_promotion() -> Result<()> {
     };
     for promoted in [false, true] {
         if promoted {
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
         }
         for shard in 0..cluster.shard_count() {
             let p = &cluster.primary_stores[shard];

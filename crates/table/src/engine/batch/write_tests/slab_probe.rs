@@ -153,13 +153,13 @@ fn split_suffix_only_writes_slabs_during_execution() -> Result<()> {
     let mut keys = vec![Vec::new(); cluster.shard_count()];
     for round in 0..2 {
         if round == 1 {
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
         }
         cluster.primary_engines.clear();
         cluster.follower_engines.clear();
         cluster.primary_stores.clear();
-        for (shard, path) in cluster.primary_paths.iter().enumerate() {
+        let paths = cluster.primary_paths().to_vec();
+        for (shard, path) in paths.iter().enumerate() {
             let store = Arc::new(Store::new(
                 Group::open(std::slice::from_ref(path))?,
                 Limits {

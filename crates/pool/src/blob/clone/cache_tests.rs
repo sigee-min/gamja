@@ -132,45 +132,9 @@ fn cached_locator_still_checks_each_manifest_item_length() {
 
 #[test]
 fn inline_clone_pins_extents_with_zero_slab_reads_and_survives_source_release() -> Result<()> {
-    use bytes::Bytes;
     use contracts::slab::SlabPort;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct CountingReadSlab {
-        inner: Arc<dyn SlabPort>,
-        reads: Arc<AtomicUsize>,
-    }
-    impl SlabPort for CountingReadSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            self.inner.put(raw)
-        }
-        fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_batch(chunks)
-        }
-        fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_stream(input)
-        }
-        fn put_aligned(&self, raw: &[u8], frame_bytes: usize) -> Result<Vec<ExtentPtr>> {
-            self.inner.put_aligned(raw, frame_bytes)
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            self.inner.pin(ptr)
-        }
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.reads.fetch_add(1, Ordering::Relaxed);
-            self.inner.get(ptr)
-        }
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            self.reads.fetch_add(ptrs.len(), Ordering::Relaxed);
-            self.inner.get_batch(ptrs)
-        }
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            self.inner.release(ptr)
-        }
-        fn compact(&self) -> Result<contracts::slab::CompactReport> {
-            self.inner.compact()
-        }
-    }
+    use contracts::test_support::{ReadSpy, Spy};
 
     let dir = tempfile::tempdir()?;
     let store = Arc::new(volume::Store::new(
@@ -178,8 +142,8 @@ fn inline_clone_pins_extents_with_zero_slab_reads_and_survives_source_release() 
         volume::Limits::default(),
     )?);
     let base = NativeBlob::initialize(store.clone())?;
-    let reads = Arc::new(AtomicUsize::new(0));
-    let counting: Arc<dyn SlabPort> = Arc::new(CountingReadSlab {
+    let reads = Arc::new(Spy::default());
+    let counting: Arc<dyn SlabPort> = Arc::new(ReadSpy {
         inner: base.slab().clone(),
         reads: reads.clone(),
     });
@@ -189,11 +153,11 @@ fn inline_clone_pins_extents_with_zero_slab_reads_and_survives_source_release() 
     let body = vec![42u8; 4096];
     let original = blob.prepare(dataset, OperationId(3), &mut &body[..])?;
 
-    let reads_before = reads.load(Ordering::Relaxed);
+    let reads_before = reads.count();
     let mut tx = store.begin_write()?;
     let cloned = blob.clone_receipt_in(&mut tx, &original)?;
     tx.commit()?;
-    assert_eq!(reads.load(Ordering::Relaxed), reads_before);
+    assert_eq!(reads.count(), reads_before);
 
     let mut cursor = blob.manifest(&original)?;
     while let Some((_, ptr)) = cursor.next_extent()? {

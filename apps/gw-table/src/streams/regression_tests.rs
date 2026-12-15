@@ -43,11 +43,10 @@ use aws_smithy_runtime_api::{
 use bytes::Bytes;
 use contracts::{
     table::{
-        AttributeValue, CdcEventKind, CompactVectorsReq, CompactVectorsResp, Item, KeyScalar,
-        MAX_ITEM_BYTES, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
-        PartitionRange, PlatformTableClient, PollCdcReq, PollCdcResp, StreamConsumerPort,
-        StreamGeneration, StreamSpecification, StreamViewType, TableId, TableKey, TableName,
-        TableSchema, TableStreamRecord, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        AttributeValue, CdcEventKind, Item, KeyScalar, MAX_ITEM_BYTES, PartitionDirectoryPort,
+        PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableClient, PollCdcReq,
+        PollCdcResp, StreamConsumerPort, StreamGeneration, StreamSpecification, StreamViewType,
+        TableId, TableKey, TableName, TableSchema, TableStreamRecord,
     },
     test_support::MemTable,
 };
@@ -797,14 +796,7 @@ struct RpcStreamFixturePort {
 impl TestTablePort for RpcStreamFixturePort {}
 impl_table_port!(RpcStreamFixturePort, scan);
 
-impl VectorSearchPort for RpcStreamFixturePort {
-    fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-        Err(model::Error::NotFound)
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-        Err(model::Error::NotFound)
-    }
-}
+contracts::reject_vector_search!(RpcStreamFixturePort);
 
 impl PartitionDirectoryPort for RpcStreamFixturePort {
     fn get_table_schema(&self, _: TableId) -> model::Result<TableSchema> {

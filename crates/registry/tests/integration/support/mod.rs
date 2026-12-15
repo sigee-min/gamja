@@ -3,11 +3,10 @@ use contracts::{
     ObjectCloning, ObjectService,
     table::{
         AttributeValue, BatchWriteReq, BatchWriteResp, DeleteItemReq, DeleteItemResp,
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, KeyScalar,
-        MAX_QUERY_LIMIT, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
-        PlatformTableClient, PlatformTableEnsurePort, PutItemReq, PutItemResp, QueryReq,
-        ReturnValues, ScanReq, TableId, TableKey, TableName, TablePort, TableScanPort, TableSchema,
-        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        EnsurePlatformTablesRequest, GetItemReq, KeyScalar, MAX_QUERY_LIMIT,
+        PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, PutItemReq,
+        PutItemResp, QueryReq, ReturnValues, ScanReq, TableKey, TableName, TablePort,
+        TableScanPort, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{
             registry_gc_spec, registry_manifests_spec, registry_repos_spec, registry_tags_spec,
             registry_uploads_spec,
@@ -374,32 +373,7 @@ impl contracts::test_support::TestTablePort for PoolTables {
 }
 contracts::test_support::impl_table_port!(PoolTables);
 
-impl PartitionDirectoryPort for PoolTables {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for PoolTables {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(PoolTables, inner);
 
 pub fn pool_tables(p: &pool::Pool) -> PlatformTableClient {
     PlatformTableClient::from_unified(PoolTables::open(p))
