@@ -231,20 +231,22 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
 
     let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
-        bind: lo,
-        metrics_bind: Some(lo),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(lo),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(agent.address().to_string()),
+                tls_dir: Some(mtls.client_tls_dir.clone()),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(lo)
+        },
         public_origin: "http://127.0.0.1:8081".into(),
         allow_insecure_loopback: true,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.client_tls_dir.clone()),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
         ..WebdavGatewayConfig::default()
     })
     .await?;
@@ -386,21 +388,23 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         http::test_support::{assert_stream_metrics, single_slot_planes},
     };
     let mut cfg = WebdavGatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        plane_isolation: Some(single_slot_planes()),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            plane_isolation: Some(single_slot_planes()),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(agent.address().to_string()),
+                tls_dir: Some(mtls.client_tls_dir.clone()),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        },
         public_origin: "http://127.0.0.1:8081".into(),
         allow_insecure_loopback: true,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.client_tls_dir.clone()),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
         ..Default::default()
     };
     cfg.auth.oidc = Some(gamja_gw_webdav::config::OidcSettings {
@@ -653,20 +657,22 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
 
     let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
-        bind: lo,
-        metrics_bind: None,
+        base: gateway_kit::BaseConfig {
+            metrics_bind: None,
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(agent.address().to_string()),
+                tls_dir: Some(mtls.client_tls_dir.clone()),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(lo)
+        },
         public_origin: origin.into(),
         allow_insecure_loopback: true,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(mtls.client_tls_dir.clone()),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
         ..WebdavGatewayConfig::default()
     })
     .await?;

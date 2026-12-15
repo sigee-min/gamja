@@ -73,7 +73,7 @@ impl KvGatewayNode {
             getrandom::fill(bytes).map_err(Error::backend)
         })?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, cluster_tls) =
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
@@ -103,7 +103,7 @@ impl KvGatewayNode {
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
         let (probes, start_authority) = open_readonly_gateway_authority_with_tables(
             &pool,
-            config.metrics_bind,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
             clock.clone(),
@@ -161,7 +161,7 @@ impl KvGatewayNode {
             Arc::clone(&executors),
         );
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let resp_addr = listener.local_addr()?;
         let api_listener = TcpListener::bind(config.api_bind).await?;
         let api_addr = api_listener.local_addr()?;
@@ -185,7 +185,7 @@ impl KvGatewayNode {
         let (exited_tx, exited) = oneshot::channel();
         let (started_tx, started) = oneshot::channel();
         let max_conns = config.max_connections;
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let header_timeout = Duration::from_secs(config.handshake_timeout_seconds);
         let (ready, metrics, metrics_addr) = probes.into_handles(Some(gateway_metrics(
             Arc::clone(&pubsub),

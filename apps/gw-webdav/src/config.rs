@@ -1,25 +1,17 @@
 //! Configuration for stateless `gamja-gw-webdav` (TOML + environment overrides).
 
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
-    OriginSecurityViewMut, RuntimeLimits, default_agent_wait_secs, default_drain_secs,
-    default_metrics_bind, default_nfs_host, default_nfs_port, default_public_origin,
-    default_workers, load_env, loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, RuntimeLimits, default_nfs_host, default_nfs_port, load_env,
+    loopback_addr, read_config,
 };
 use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{
-    net::{IpAddr, SocketAddr},
-    path::Path,
-};
+use std::{net::IpAddr, path::Path};
 use transport::BootstrapConfig;
 
-const fn default_bind() -> SocketAddr {
-    loopback_addr(8081)
-}
-const fn default_max_file_bytes() -> u64 {
-    1 << 40
-}
+const DEFAULT_PORT: u16 = 8081;
+
 /// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-webdav`.
 pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
 
@@ -30,63 +22,37 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 /// Verifier-only `[auth]` block: gw-webdav never seeds auth state (no bootstrap admin).
 pub type AuthSettings = auth::VerifierAuthFileSettings;
 
-fn default_vault_origin() -> String {
-    "https://gamja-id:8084".to_owned()
-}
-
 /// Top-level configuration for `gamja-gw-webdav`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default)]
 pub struct WebdavGatewayConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plane_isolation: Option<gateway_kit::PlaneIsolationLimitsWire>,
-    #[serde(default = "default_public_origin")]
     pub public_origin: String,
-    #[serde(default)]
     pub allow_insecure_loopback: bool,
-    #[serde(default)]
     pub trusted_proxy_ips: Vec<IpAddr>,
-    #[serde(default)]
     pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default = "default_nfs_host")]
     pub share_public_host: String,
-    #[serde(default = "default_nfs_port")]
     pub share_public_port: u16,
-    #[serde(default)]
     pub read_only: bool,
-    #[serde(default = "default_max_file_bytes")]
     pub max_file_bytes: u64,
-    #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub io_worker_threads: Option<usize>,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
-    #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default = "default_vault_origin")]
     pub id_vault_url: String,
-    #[serde(default)]
     pub authz: AuthzSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
+    )]
+    pub base: BaseConfig,
 }
 
 impl Default for WebdavGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_bind());
         let runtime = RuntimeLimits::default();
         let origin = OriginSecurity::default();
         Self {
-            bind: base.bind,
-            plane_isolation: base.plane_isolation,
-            metrics_bind: base.metrics_bind,
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
             public_origin: origin.public_origin,
             allow_insecure_loopback: origin.allow_insecure_loopback,
             trusted_proxy_ips: origin.trusted_proxy_ips,
@@ -94,37 +60,17 @@ impl Default for WebdavGatewayConfig {
             share_public_host: default_nfs_host(),
             share_public_port: default_nfs_port(),
             read_only: false,
-            max_file_bytes: default_max_file_bytes(),
+            max_file_bytes: 1 << 40,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
             auth: AuthSettings::default(),
-            id_vault_url: default_vault_origin(),
+            id_vault_url: "https://gamja-id:8084".to_owned(),
             authz: AuthzSettings::default(),
-            bootstrap: base.bootstrap,
         }
     }
 }
 
 impl WebdavGatewayConfig {
-    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-            plane_isolation: self.plane_isolation,
-        }
-    }
-
-    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> BaseConfig {
-        self.base().to_owned_config()
-    }
-
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> RuntimeLimits {
         RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
@@ -137,17 +83,6 @@ impl WebdavGatewayConfig {
             allow_insecure_loopback: self.allow_insecure_loopback,
             trusted_proxy_ips: &self.trusted_proxy_ips,
             trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-        }
-    }
-
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-            plane_isolation: Some(&mut self.plane_isolation),
         }
     }
 
@@ -193,7 +128,7 @@ impl WebdavGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::WEBDAV)?;
+        self.base.apply_env(&env, &BaseSpec::WEBDAV)?;
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
@@ -216,7 +151,7 @@ impl WebdavGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
+        self.base
             .build_bootstrap_config(BaseSpec::WEBDAV.service_name)
     }
 
@@ -226,7 +161,7 @@ impl WebdavGatewayConfig {
             .validate("invalid gamja-gw-webdav authz configuration")?;
         self.build_auth_config()?;
         self.origin_view().check_edge_origin(
-            self.bind,
+            self.base.bind,
             "non-loopback gamja-gw-webdav requires an HTTPS public_origin",
         )?;
         if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
@@ -236,13 +171,24 @@ impl WebdavGatewayConfig {
         }
         self.runtime_limits()
             .validate(64, BaseSpec::WEBDAV.invalid_limits_err)?;
-        self.base().validate(&BaseSpec::WEBDAV)
+        self.base.validate(&BaseSpec::WEBDAV)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<WebdavGatewayConfig>(
+            &BaseSpec::WEBDAV,
+            "127.0.0.1:8081",
+            30,
+            |s| Ok(toml::from_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
 
     #[test]
     fn verifier_config_rejects_bootstrap_admin_with_field_diagnostic() {

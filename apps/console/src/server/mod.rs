@@ -165,7 +165,7 @@ where
     let boot_cfg: BootstrapConfig = config.build_bootstrap_config()?;
     let mut auth_cfg = config.build_auth_config()?;
     let router_cfg = RouterConfig::from_console(config)?;
-    let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+    let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
     let listener_tls = ClusterTlsReloader::new();
     let listener_cb = listener_tls.callback();
     let on_tls_reload: TlsReloadCallback = Arc::new(move |cert_pem, key_pem, ca_pem| {
@@ -221,7 +221,7 @@ where
         authority,
         auth_sync,
         router_cfg,
-        drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+        drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
         tls,
     };
     Ok((core, extra))
@@ -288,7 +288,7 @@ impl ConsoleRuntime {
         );
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) = start_gateway_metrics_with_extra(
-            config.metrics_bind,
+            config.base.metrics_bind,
             Arc::clone(&ready),
             core.pool,
             extra_metrics,

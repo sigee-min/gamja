@@ -3,6 +3,17 @@ use super::*;
 use model::env as gamja_env;
 
 #[test]
+fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    gateway_kit::config::test_support::assert_base_config::<ConsoleConfig>(
+        &BaseSpec::CONSOLE,
+        "127.0.0.1:8080",
+        30,
+        |s| Ok(toml::from_str(s)?),
+        |cfg, get| cfg.apply_env_with(get),
+    )
+}
+
+#[test]
 fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
     let pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvQ==\n-----END CERTIFICATE-----";
     let mut cfg: ConsoleConfig = toml::from_str(&format!(
@@ -87,7 +98,7 @@ fn console_domain_sub_configs_validate_and_round_trip() {
     assert_eq!(cfg.origin_security(), origin);
     assert_eq!(cfg.telemetry(), telemetry);
     assert_eq!(cfg.upload_limits(), uploads);
-    assert_eq!(cfg.base().bind, cfg.bind);
+    assert_eq!(cfg.base.bind, gateway_kit::loopback_addr(8080));
     cfg.validate().unwrap();
 }
 

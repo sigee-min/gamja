@@ -1,47 +1,16 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
-use contracts::validation::RejectUnknownFields;
 use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
-    TransferLimits, TransferLimitsWire, load_env, loopback_addr, read_config,
+    TransferLimits, load_env, loopback_addr, read_config,
 };
 use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use transport::BootstrapConfig;
 
-const fn default_bind() -> SocketAddr {
-    loopback_addr(5000)
-}
-// Admission rejects excess streams immediately. Allow a full 16-stream
-// push/pull fan-out on a pooled edge connection by default.
-const fn default_active() -> usize {
-    16
-}
-const fn default_timeout_secs() -> u64 {
-    60
-}
-const fn default_blob_bytes() -> u64 {
-    5 * 1024 * 1024 * 1024
-}
-const fn default_patch_bytes() -> u64 {
-    64 * 1024 * 1024
-}
-const fn default_manifest_bytes() -> usize {
-    4 * 1024 * 1024
-}
-const fn default_manifest_memory() -> usize {
-    32 * 1024 * 1024
-}
-const fn default_uploads() -> usize {
-    1024
-}
-const fn default_ttl_secs() -> u64 {
-    86_400
-}
-fn default_region() -> String {
-    "us-east-1".to_owned()
-}
+const DEFAULT_PORT: u16 = 5000;
+
 /// Declarative authz bootstrap, staleness, and Role-First JWT claim settings for `gamja-gw-registry`.
 pub type AuthzSettings = gateway_kit::RoleClaimAuthzSettings;
 
@@ -51,11 +20,10 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 
 pub type AuthSettings = auth::VerifierAuthFileSettings;
 
-/// Connection, stream-buffer, manifest, blob, and upload limits for `gamja-gw-registry`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+/// Manifest, blob, and upload limits for `gamja-gw-registry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct RegistryStorageLimits {
-    #[serde(flatten)]
-    pub stream: TransferLimits,
     pub max_blob_bytes: u64,
     pub max_patch_bytes: u64,
     pub max_manifest_bytes: usize,
@@ -64,50 +32,15 @@ pub struct RegistryStorageLimits {
     pub upload_ttl_seconds: u64,
 }
 
-#[derive(Deserialize)]
-struct RegistryStorageBoundsWire {
-    #[serde(default = "default_blob_bytes")]
-    max_blob_bytes: u64,
-    #[serde(default = "default_patch_bytes")]
-    max_patch_bytes: u64,
-    #[serde(default = "default_manifest_bytes")]
-    max_manifest_bytes: usize,
-    #[serde(default = "default_manifest_memory")]
-    manifest_memory_bytes: usize,
-    #[serde(default = "default_uploads")]
-    max_uploads: usize,
-    #[serde(default = "default_ttl_secs")]
-    upload_ttl_seconds: u64,
-}
-
-impl RegistryStorageBoundsWire {
-    fn into_limits(self, stream: TransferLimitsWire) -> RegistryStorageLimits {
-        RegistryStorageLimits {
-            stream: stream.into_limits(default_active(), default_timeout_secs()),
-            max_blob_bytes: self.max_blob_bytes,
-            max_patch_bytes: self.max_patch_bytes,
-            max_manifest_bytes: self.max_manifest_bytes,
-            manifest_memory_bytes: self.manifest_memory_bytes,
-            max_uploads: self.max_uploads,
-            upload_ttl_seconds: self.upload_ttl_seconds,
-        }
-    }
-}
-
 impl Default for RegistryStorageLimits {
     fn default() -> Self {
         Self {
-            stream: TransferLimits {
-                max_active_requests: default_active(),
-                request_timeout_seconds: default_timeout_secs(),
-                ..TransferLimits::default()
-            },
-            max_blob_bytes: default_blob_bytes(),
-            max_patch_bytes: default_patch_bytes(),
-            max_manifest_bytes: default_manifest_bytes(),
-            manifest_memory_bytes: default_manifest_memory(),
-            max_uploads: default_uploads(),
-            upload_ttl_seconds: default_ttl_secs(),
+            max_blob_bytes: 5 * 1024 * 1024 * 1024,
+            max_patch_bytes: 64 * 1024 * 1024,
+            max_manifest_bytes: 4 * 1024 * 1024,
+            manifest_memory_bytes: 32 * 1024 * 1024,
+            max_uploads: 1024,
+            upload_ttl_seconds: 86_400,
         }
     }
 }
@@ -117,102 +50,66 @@ impl RegistryStorageLimits {
         TransferBounds::standard(128, 32, 16, 86_400, self.max_blob_bytes, 1024u64.pow(4))
     }
 
-    pub fn build_registry_config(&self, public_origin: String) -> registry::Config {
+    pub fn build_registry_config(
+        &self,
+        stream: &TransferLimits<16, 60>,
+        public_origin: String,
+    ) -> registry::Config {
         let mut cfg = registry::Config::stateless(DatasetId::SYSTEM);
         cfg.public_origin = Some(public_origin);
-        cfg.max_connections = self.stream.max_connections;
-        cfg.max_active_requests = self.stream.max_active_requests;
-        cfg.storage_workers = self.stream.storage_workers;
-        cfg.stream_buffer_bytes = self.stream.stream_buffer_bytes;
-        cfg.stream_buffer_count = self.stream.stream_buffer_count;
-        cfg.request_timeout = Duration::from_secs(self.stream.request_timeout_seconds);
+        cfg.max_connections = stream.max_connections;
+        cfg.max_active_requests = stream.max_active_requests;
+        cfg.storage_workers = stream.storage_workers;
+        cfg.stream_buffer_bytes = stream.stream_buffer_bytes;
+        cfg.stream_buffer_count = stream.stream_buffer_count;
+        cfg.request_timeout = Duration::from_secs(stream.request_timeout_seconds);
         cfg.max_blob_bytes = self.max_blob_bytes;
         cfg.max_patch_bytes = self.max_patch_bytes;
         cfg.max_manifest_bytes = self.max_manifest_bytes;
         cfg.manifest_memory_bytes = self.manifest_memory_bytes;
         cfg.max_uploads = self.max_uploads as u64;
-        cfg.max_spool_bytes = self.stream.max_spool_bytes;
+        cfg.max_spool_bytes = stream.max_spool_bytes;
         cfg.upload_ttl = Duration::from_secs(self.upload_ttl_seconds);
         cfg
     }
 }
 
-fn default_vault_origin() -> String {
-    "https://gamja-id:8084".to_owned()
-}
-
 /// Top-level configuration for `gamja-gw-registry`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(from = "RegistryGatewayConfigWire")]
+#[serde(default)]
 pub struct RegistryGatewayConfig {
-    #[serde(flatten)]
-    pub base: BaseConfig,
     #[serde(flatten)]
     pub origin: OriginSecurity,
     #[serde(flatten)]
     pub runtime: RuntimeLimits,
     #[serde(flatten)]
     pub limits: RegistryStorageLimits,
-    #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default = "default_vault_origin")]
     pub id_vault_url: String,
-    #[serde(default)]
     pub authz: AuthzSettings,
     /// AWS region for ECR SigV4 scope and canonical `arn:gamja:registry:{region}:...` ARNs.
     pub region: String,
-}
-
-#[derive(Deserialize)]
-struct RegistryGatewayConfigWire {
     #[serde(flatten)]
-    base: BaseConfigWire,
-    #[serde(flatten)]
-    origin: OriginSecurity,
-    #[serde(flatten)]
-    runtime: RuntimeLimits,
-    #[serde(flatten)]
-    stream: TransferLimitsWire,
-    #[serde(flatten)]
-    limits: RegistryStorageBoundsWire,
-    #[serde(default)]
-    auth: AuthSettings,
-    #[serde(default = "default_vault_origin")]
-    id_vault_url: String,
-    #[serde(default)]
-    authz: AuthzSettings,
-    #[serde(default = "default_region")]
-    region: String,
-    #[serde(flatten)]
-    _deny_unknown: RejectUnknownFields,
-}
-
-impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
-    fn from(w: RegistryGatewayConfigWire) -> Self {
-        Self {
-            base: w.base.into_base(default_bind()),
-            origin: w.origin,
-            runtime: w.runtime,
-            limits: w.limits.into_limits(w.stream),
-            auth: w.auth,
-            id_vault_url: w.id_vault_url,
-            authz: w.authz,
-            region: w.region,
-        }
-    }
+    pub stream: TransferLimits<16, 60>,
+    #[serde(
+        flatten,
+        deserialize_with = "BaseConfigWire::deserialize_strict::<DEFAULT_PORT, _>"
+    )]
+    pub base: BaseConfig,
 }
 
 impl Default for RegistryGatewayConfig {
     fn default() -> Self {
         Self {
-            base: BaseConfig::with_bind(default_bind()),
+            base: BaseConfig::with_bind(loopback_addr(DEFAULT_PORT)),
+            stream: TransferLimits::default(),
             origin: OriginSecurity::default(),
             runtime: RuntimeLimits::default(),
             limits: RegistryStorageLimits::default(),
             auth: AuthSettings::default(),
-            id_vault_url: default_vault_origin(),
+            id_vault_url: "https://gamja-id:8084".to_owned(),
             authz: AuthzSettings::default(),
-            region: default_region(),
+            region: "us-east-1".to_owned(),
         }
     }
 }
@@ -270,7 +167,7 @@ impl RegistryGatewayConfig {
 
     pub fn build_registry_config(&self) -> registry::Config {
         self.limits
-            .build_registry_config(self.origin.public_origin.clone())
+            .build_registry_config(&self.stream, self.origin.public_origin.clone())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
@@ -293,7 +190,7 @@ impl RegistryGatewayConfig {
             return Err(Error::InvalidArgument("invalid AWS region".into()));
         }
         self.build_auth_config()?;
-        self.limits.stream.validate(
+        self.stream.validate(
             &self.limits.stream_bounds(),
             BaseSpec::REGISTRY.invalid_limits_err,
         )?;
@@ -313,11 +210,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<RegistryGatewayConfig>(
+            &BaseSpec::REGISTRY,
+            "127.0.0.1:5000",
+            30,
+            |s| Ok(toml::from_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
+
+    #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {
         let base_cfg: RegistryGatewayConfig = toml::from_str("").unwrap();
         assert!(base_cfg.runtime.io_worker_threads.is_none());
-        assert_eq!(base_cfg.base.bind, default_bind());
-        assert_eq!(base_cfg.limits.stream.request_timeout_seconds, 60);
+        assert_eq!(base_cfg.base.bind, loopback_addr(DEFAULT_PORT));
+        assert_eq!(base_cfg.stream.request_timeout_seconds, 60);
         base_cfg.validate().unwrap();
         assert!(
             toml::from_str::<RegistryGatewayConfig>(
@@ -353,13 +261,10 @@ mod tests {
 
     #[test]
     fn registry_domain_sub_configs_round_trip_and_validate() {
-        let limits = RegistryStorageLimits {
-            stream: TransferLimits {
-                max_connections: 16,
-                request_timeout_seconds: 90,
-                ..TransferLimits::default()
-            },
-            ..RegistryStorageLimits::default()
+        let stream = TransferLimits {
+            max_connections: 16,
+            request_timeout_seconds: 90,
+            ..TransferLimits::default()
         };
         let origin = OriginSecurity {
             public_origin: "https://reg.example.com".to_owned(),
@@ -367,16 +272,16 @@ mod tests {
         };
         let cfg = RegistryGatewayConfig {
             origin: origin.clone(),
-            limits,
+            stream,
             ..RegistryGatewayConfig::default()
         };
         assert_eq!(cfg.origin, origin);
-        assert_eq!(cfg.limits, limits);
+        assert_eq!(cfg.stream, stream);
         cfg.validate().unwrap();
         let serialized = toml::to_string(&cfg).unwrap();
         let reparsed: RegistryGatewayConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.origin, origin);
-        assert_eq!(reparsed.limits, limits);
+        assert_eq!(reparsed.stream, stream);
     }
 
     #[test]

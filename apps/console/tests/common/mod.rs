@@ -2206,8 +2206,11 @@ async fn start_console(
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let ep = |s: &str| with_ep.then(|| format!("https://{s}.wave25.test"));
     let cfg = ConsoleConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind,
+        base: gateway_kit::BaseConfig {
+            metrics_bind,
+            bootstrap: Some(bootstrap),
+            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        },
         public_origin: origin,
         allow_insecure_loopback: true,
         interval_seconds: 1,
@@ -2220,7 +2223,6 @@ async fn start_console(
             bootstrap_admin_password: Some(pw.into()),
             ..Default::default()
         },
-        bootstrap: Some(bootstrap),
         ..Default::default()
     };
     let admin = ConsoleAdminNode::start_with_listener(cfg.clone(), listener)
@@ -2228,9 +2230,12 @@ async fn start_console(
         .unwrap();
     let origin = format!("https://{}", admin.http_addr());
     let user_cfg = ConsoleConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: None,
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            ..cfg.base
+        },
         public_origin: origin.clone(),
-        metrics_bind: None,
         autopilot_url: None,
         ..cfg
     };

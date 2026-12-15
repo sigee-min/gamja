@@ -1,15 +1,7 @@
 //! Configuration schema types and default values for `gamja-console`.
 
-use gateway_kit::loopback_addr;
-pub(super) use gateway_kit::{
-    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
-    default_nfs_port, default_public_origin,
-};
-use std::net::SocketAddr;
+pub(super) use gateway_kit::{default_nfs_host, default_nfs_port};
 
-pub(super) const fn default_bind() -> SocketAddr {
-    loopback_addr(8080)
-}
 pub(super) const fn default_interval_secs() -> u64 {
     5
 }

@@ -8,8 +8,8 @@ pub(crate) fn isolation(
 ) -> model::Result<Arc<PlaneIsolation>> {
     // Reserve independent slots within the DAV engine's existing request budget.
     let capacity = webdav::Gateway::REQUEST_CAPACITY;
-    let mut limits = config.base().effective_plane_isolation(capacity);
-    let overrides = config.plane_isolation.unwrap_or_default();
+    let mut limits = config.base.effective_plane_isolation(capacity);
+    let overrides = config.base.plane_isolation.unwrap_or_default();
     limits.control.max_concurrent = overrides
         .control
         .and_then(|b| b.max_concurrent)

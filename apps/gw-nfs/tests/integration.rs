@@ -493,22 +493,24 @@ fn gw_cfg(
 ) -> NfsGatewayConfig {
     let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
     NfsGatewayConfig {
-        bind: lo,
-        metrics_bind: metrics.then_some(lo),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: metrics.then_some(lo),
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(addr.to_string()),
+                tls_dir: Some(tls_dir.to_path_buf()),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(lo)
+        },
         state_dataset: ds,
         root_dataset: root,
         allowed_peers: vec![peer.into()],
         root_squash: false,
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(addr.to_string()),
-            tls_dir: Some(tls_dir.to_path_buf()),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
         ..NfsGatewayConfig::default()
     }
 }

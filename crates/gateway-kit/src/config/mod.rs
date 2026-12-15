@@ -4,12 +4,11 @@ mod base;
 mod limits;
 mod security;
 
-#[cfg(feature = "test-support")]
+#[cfg(feature = "config-test-support")]
 pub mod test_support;
 
 pub use base::{
-    BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, MAX_DRAIN_TIMEOUT_SECS,
-    MIN_DRAIN_TIMEOUT_SECS,
+    BaseConfig, BaseConfigWire, BaseSpec, MAX_DRAIN_TIMEOUT_SECS, MIN_DRAIN_TIMEOUT_SECS,
 };
 pub use limits::{
     DEFAULT_PLANE_CONCURRENCY_RETRY_AFTER_SECS, MAX_CONTROL_PLANE_CONCURRENT,
@@ -18,7 +17,6 @@ pub use limits::{
     MAX_STREAM_BUFFER_BYTES, MAX_STREAM_BUFFER_COUNT, MIN_PLANE_CONCURRENCY_RETRY_AFTER_SECS,
     MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT, PlaneBudgetLimits, PlaneBudgetLimitsWire,
     PlaneIsolationLimits, PlaneIsolationLimitsWire, RuntimeLimits, TransferBounds, TransferLimits,
-    TransferLimitsWire,
 };
 pub use security::{
     AuthzSettings, OriginSecurity, OriginSecurityView, OriginSecurityViewMut,

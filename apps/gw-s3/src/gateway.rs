@@ -162,22 +162,21 @@ async fn build_s3_config(
         Arc::clone(&pipeline.quarantine),
         sync_tracker,
     )));
-    let reserve_limit = usize::try_from(config.limits.stream.max_spool_bytes)
+    let reserve_limit = usize::try_from(config.stream.max_spool_bytes)
         .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
         .min(MAX_GATEWAY_BUFFER_RESERVE_BYTES);
     if reserve_limit > 0 {
         s3_cfg.admission.memory_reserve = Some(bounded_memory_reserve(reserve_limit));
     }
-    s3_cfg.limits.max_connections = config.limits.stream.max_connections;
-    s3_cfg.limits.max_active_requests = config.limits.stream.max_active_requests;
-    s3_cfg.limits.storage_workers = config.limits.stream.storage_workers;
+    s3_cfg.limits.max_connections = config.stream.max_connections;
+    s3_cfg.limits.max_active_requests = config.stream.max_active_requests;
+    s3_cfg.limits.storage_workers = config.stream.storage_workers;
     s3_cfg.limits.read_workers = config.limits.read_workers;
-    s3_cfg.limits.stream_buffer_bytes = config.limits.stream.stream_buffer_bytes;
-    s3_cfg.limits.stream_buffer_count = config.limits.stream.stream_buffer_count;
+    s3_cfg.limits.stream_buffer_bytes = config.stream.stream_buffer_bytes;
+    s3_cfg.limits.stream_buffer_count = config.stream.stream_buffer_count;
     s3_cfg.limits.max_object_bytes = config.limits.max_object_bytes;
-    s3_cfg.limits.max_spool_bytes = config.limits.stream.max_spool_bytes;
-    s3_cfg.limits.request_timeout =
-        Duration::from_secs(config.limits.stream.request_timeout_seconds);
+    s3_cfg.limits.max_spool_bytes = config.stream.max_spool_bytes;
+    s3_cfg.limits.request_timeout = Duration::from_secs(config.stream.request_timeout_seconds);
     s3_cfg.multipart.max_multipart_uploads = config.limits.max_multipart_uploads;
     s3_cfg.multipart.multipart_ttl = Duration::from_secs(config.limits.multipart_ttl_seconds);
     Ok(s3_cfg)
@@ -282,7 +281,7 @@ impl S3GatewayNode {
         let plane = gateway_kit::PlaneIsolation::new(
             config
                 .base
-                .effective_plane_isolation(config.limits.stream.max_active_requests),
+                .effective_plane_isolation(config.stream.max_active_requests),
         )?;
         s3_cfg.security.plane = Some(Arc::new(gateway_kit::streaming::Adapter(plane.clone())));
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;

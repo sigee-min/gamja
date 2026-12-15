@@ -16,7 +16,7 @@ impl ConsoleConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
+        self.base
             .build_bootstrap_config(BaseSpec::CONSOLE.service_name)
     }
 }

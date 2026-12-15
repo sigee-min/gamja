@@ -119,7 +119,7 @@ impl IdVaultNode {
         let slot = Arc::new(RuntimeSlot::new());
         let (stop, stop_rx) = watch::channel(false);
 
-        let metrics = if let Some(mbind) = config.metrics_bind {
+        let metrics = if let Some(mbind) = config.base.metrics_bind {
             let r_gate = Arc::clone(&ready);
             let m_slot = Arc::clone(&slot);
             Some(start_metrics_server(
@@ -145,7 +145,7 @@ impl IdVaultNode {
         };
         let metrics_addr = metrics.as_ref().map(MetricsServerHandle::address);
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (exited_tx, exited_rx) = oneshot::channel();
@@ -153,7 +153,7 @@ impl IdVaultNode {
         let l_ready = Arc::clone(&ready);
         let l_stop = stop_rx.clone();
         let max_conns = config.max_connections.max(1);
-        let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
+        let drain_timeout = Duration::from_secs(config.base.drain_timeout_seconds);
         let (tls_tx, tls_rx) = oneshot::channel();
         let listener_task = tokio::spawn(async move {
             let res = serve_http(
@@ -190,7 +190,7 @@ impl IdVaultNode {
         Ok(Self {
             http_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             slot,
             stop,

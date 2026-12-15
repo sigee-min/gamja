@@ -1,6 +1,5 @@
 //! Function daemon configuration shared by serve and check-config.
 
-use contracts::validation::RejectUnknownFields;
 use function::{
     aws::validation::MAX_ZIP_BYTES,
     ports::RuntimePolicyConfig,
@@ -10,7 +9,7 @@ use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, default_connections, load_env, read_config,
 };
 use model::{Error, Result, env};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -23,28 +22,11 @@ const DEFAULT_FUNCTION_DRAIN_SECS: u64 = 70;
 const fn default_function_bind() -> SocketAddr {
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8087)
 }
-fn default_region() -> String {
-    "us-east-1".into()
-}
-const fn default_active_requests() -> usize {
-    32
-}
-const fn default_blocking_workers() -> usize {
-    16
-}
-fn default_max_body_bytes() -> usize {
-    RuntimePolicyConfig::default().max_body_bytes
-}
-fn default_max_payload_bytes() -> usize {
-    RuntimePolicyConfig::default().max_payload_bytes
-}
-const fn default_request_timeout_secs() -> u64 {
-    65
-}
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(from = "FunctionGatewayConfigWire")]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default)]
 pub struct FunctionGatewayConfig {
+    #[serde(flatten, deserialize_with = "deserialize_base")]
     pub base: BaseConfig,
     pub region: String,
     pub max_connections: usize,
@@ -61,68 +43,18 @@ pub struct FunctionGatewayConfig {
     pub id_vault_url: Option<String>,
     pub auth: auth::OriginAuthFileSettings,
     pub authz: gateway_kit::AuthzSettings,
+    #[serde(skip)]
     pub(crate) config_dir: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
-struct FunctionGatewayConfigWire {
-    #[serde(flatten)]
-    base: BaseConfigWire,
-    #[serde(default = "default_region")]
-    region: String,
-    #[serde(default = "default_connections")]
-    max_connections: usize,
-    #[serde(default = "default_active_requests")]
-    max_active_requests: usize,
-    #[serde(default = "default_blocking_workers")]
-    max_blocking_workers: usize,
-    #[serde(default = "default_max_body_bytes")]
-    max_body_bytes: usize,
-    #[serde(default = "default_max_payload_bytes")]
-    max_payload_bytes: usize,
-    #[serde(default = "default_request_timeout_secs")]
-    request_timeout_seconds: u64,
-    #[serde(default)]
-    runtime: RuntimeSettings,
-    #[serde(default)]
-    egress: EgressSettings,
-    #[serde(default)]
-    internal_gateways: InternalGateways,
-    #[serde(default)]
-    id_vault_url: Option<String>,
-    #[serde(default)]
-    auth: auth::OriginAuthFileSettings,
-    #[serde(default)]
-    authz: gateway_kit::AuthzSettings,
-    #[serde(flatten)]
-    _deny_unknown: RejectUnknownFields,
+fn deserialize_base<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BaseConfig, D::Error> {
+    Ok(BaseConfigWire::decode(d)?
+        .into_base_with_drain(default_function_bind(), DEFAULT_FUNCTION_DRAIN_SECS))
 }
 
-impl From<FunctionGatewayConfigWire> for FunctionGatewayConfig {
-    fn from(w: FunctionGatewayConfigWire) -> Self {
-        Self {
-            base: w
-                .base
-                .into_base_with_drain(default_function_bind(), DEFAULT_FUNCTION_DRAIN_SECS),
-            region: w.region,
-            max_connections: w.max_connections,
-            max_active_requests: w.max_active_requests,
-            max_blocking_workers: w.max_blocking_workers,
-            max_body_bytes: w.max_body_bytes,
-            max_payload_bytes: w.max_payload_bytes,
-            request_timeout_seconds: w.request_timeout_seconds,
-            runtime: w.runtime,
-            egress: w.egress,
-            internal_gateways: w.internal_gateways,
-            id_vault_url: w.id_vault_url,
-            auth: w.auth,
-            authz: w.authz,
-            config_dir: None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeSettings {
     pub max_isolates: usize,
@@ -147,7 +79,7 @@ impl Default for RuntimeSettings {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EgressSettings {
     pub enabled: bool,
@@ -179,7 +111,7 @@ impl EgressSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InternalGateways {
     pub s3_endpoint: Option<String>,
@@ -219,13 +151,13 @@ impl Default for FunctionGatewayConfig {
         let policy = RuntimePolicyConfig::default();
         Self {
             base,
-            region: default_region(),
+            region: "us-east-1".into(),
             max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
-            max_blocking_workers: default_blocking_workers(),
+            max_active_requests: 32,
+            max_blocking_workers: 16,
             max_body_bytes: policy.max_body_bytes,
             max_payload_bytes: policy.max_payload_bytes,
-            request_timeout_seconds: default_request_timeout_secs(),
+            request_timeout_seconds: 65,
             runtime: RuntimeSettings::default(),
             egress: EgressSettings::default(),
             internal_gateways: InternalGateways::default(),
@@ -389,7 +321,18 @@ impl FunctionGatewayConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::FunctionGatewayConfig;
+    use super::{BaseSpec, FunctionGatewayConfig};
+
+    #[test]
+    fn flat_base_config_contract() -> std::result::Result<(), Box<dyn std::error::Error>> {
+        gateway_kit::config::test_support::assert_base_config::<FunctionGatewayConfig>(
+            &BaseSpec::FUNCTION,
+            "0.0.0.0:8087",
+            70,
+            |s| Ok(toml::from_str(s)?),
+            |cfg, get| cfg.apply_env_with(get),
+        )
+    }
 
     #[test]
     fn id_vault_url_must_be_an_https_origin() {

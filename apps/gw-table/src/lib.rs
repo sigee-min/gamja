@@ -33,73 +33,20 @@ mod tests;
 pub use config::TableGatewayConfig;
 pub use gateway::TableGatewayNode;
 
-use gateway_kit::{AsyncGateway, CliSpec, GatewayConfig, GatewayRuntime};
-use model::Result;
-use std::{ffi::OsString, net::SocketAddr, path::Path, pin::Pin};
+#[cfg(test)]
+use gateway_kit::AsyncGateway;
+use gateway_kit::GatewayRuntime;
 
-impl GatewayConfig for TableGatewayConfig {
-    fn read(path: &Path) -> Result<Self> {
-        Self::read(path)
-    }
-
-    fn from_env() -> Result<Self> {
-        Self::from_env()
-    }
-
-    fn validate(&self) -> Result<()> {
-        self.validate()
-    }
-}
-
-const CLI_SPEC: CliSpec = CliSpec::new(
-    "gamja-gw-table",
-    "usage: gamja-gw-table <serve [config.toml] | check-config [config.toml] | probe <url>>",
-)
-.with_subcommand_usages(
-    "usage: gamja-gw-table serve [config.toml]",
-    "usage: gamja-gw-table check-config [config.toml]",
-    "usage: gamja-gw-table probe <http://127.0.0.1:9090/readyz|livez>",
+gateway_kit::gateway_entrypoint!(
+    TableGatewayConfig,
+    TableGatewayNode,
+    "http",
+    http_addr,
+    |config| GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers),
+    |node| node
+        .lifecycle
+        .exit_future("Table HTTP listener stopped unexpectedly"),
 );
-
-/// Execute the `gamja-gw-table` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
-pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_cli(
-        &CLI_SPEC,
-        args,
-        gateway_kit::serve_async_gateway::<TableGatewayNode>,
-    )
-}
-
-impl AsyncGateway for TableGatewayNode {
-    type Config = TableGatewayConfig;
-    const SERVICE_NAME: &'static str = "gamja-gw-table";
-    const ENDPOINT_LABEL: &'static str = "http";
-
-    fn runtime(config: &TableGatewayConfig) -> GatewayRuntime {
-        GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
-    }
-
-    fn start(config: TableGatewayConfig) -> impl std::future::Future<Output = Result<Self>> + Send {
-        Self::start(config)
-    }
-
-    fn endpoint_addr(&self) -> SocketAddr {
-        self.http_addr()
-    }
-
-    fn metrics_addr(&self) -> Option<SocketAddr> {
-        self.metrics_addr()
-    }
-
-    fn exit_future(&mut self) -> Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
-        self.lifecycle
-            .exit_future("Table HTTP listener stopped unexpectedly")
-    }
-
-    fn shutdown(self) -> impl std::future::Future<Output = Result<()>> + Send {
-        self.shutdown()
-    }
-}
 
 #[cfg(test)]
 mod lib_runtime_tests {

@@ -356,32 +356,36 @@ async fn edge_h2_webdav_propfind_proppatch_put_get_through_live_edge() -> Result
     // The gateway trusts `X-Forwarded-*` only because the edge dials it as a verified
     // `PeerRole::Edge` mTLS peer (no proxy IP/CIDR trust); the h2c client plays the ingress.
     let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: None,
+        base: gateway_kit::BaseConfig {
+            metrics_bind: None,
+            bootstrap: Some(BootstrapSettings {
+                controller_seeds: vec![],
+                join_token: None,
+                pki_dir: None,
+                node_id: None,
+                agent_addr: Some(agent.address().to_string()),
+                tls_dir: Some(gw_tls_dir),
+                cert_dns: Vec::new(),
+                cert_ips: Vec::new(),
+            }),
+            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        },
         public_origin: ORIGIN.into(),
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: vec![],
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(gw_tls_dir),
-            cert_dns: Vec::new(),
-            cert_ips: Vec::new(),
-        }),
         ..WebdavGatewayConfig::default()
     })
     .await?;
 
     let id = IdVaultNode::start(IdVaultAppConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        base: gateway_kit::BaseConfig {
+            metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bootstrap: Some(BootstrapSettings {
+                agent_addr: Some(agent.address().to_string()),
+                tls_dir: Some(id_tls_dir),
+                ..BootstrapSettings::default()
+            }),
+            ..gateway_kit::BaseConfig::with_bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        },
         public_origin: ORIGIN.into(),
-        bootstrap: Some(BootstrapSettings {
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: Some(id_tls_dir),
-            ..BootstrapSettings::default()
-        }),
         ..IdVaultAppConfig::default()
     })
     .await?;

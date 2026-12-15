@@ -231,16 +231,18 @@ impl LiveRdbStack {
         endpoint: String,
     ) -> gamja_console::ConsoleUserNode {
         let mut cfg = gamja_console::ConsoleConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
-            metrics_bind: None,
+            base: gateway_kit::BaseConfig {
+                metrics_bind: None,
+                bootstrap: Some(BootstrapSettings {
+                    agent_addr: Some(self.agent.rpc_addr().to_string()),
+                    tls_dir: Some(self._dir.path().join("console-pki")),
+                    ..Default::default()
+                }),
+                ..gateway_kit::BaseConfig::with_bind("127.0.0.1:0".parse().unwrap())
+            },
             public_origin: "http://localhost:8080".into(),
             allow_insecure_loopback: true,
             rdb_endpoint: Some(endpoint),
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(self.agent.rpc_addr().to_string()),
-                tls_dir: Some(self._dir.path().join("console-pki")),
-                ..Default::default()
-            }),
             ..Default::default()
         };
         cfg.auth.oidc = Some(

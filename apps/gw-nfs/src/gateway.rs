@@ -61,8 +61,10 @@ impl NfsGatewayNode {
         config.validate()?;
         let (exact_peers, peer_cidrs) = config.parse_allowed_peers()?;
         let boot_cfg = config.build_bootstrap_config()?;
-        let bootstrap_handle =
-            bootstrap_gateway_sync(boot_cfg, Duration::from_secs(config.agent_wait_seconds))?;
+        let bootstrap_handle = bootstrap_gateway_sync(
+            boot_cfg,
+            Duration::from_secs(config.base.agent_wait_seconds),
+        )?;
 
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
@@ -156,16 +158,16 @@ impl NfsGatewayNode {
         }
 
         let bound = if let Some(token) = handoff {
-            nfs::Server::bind_handoff(config.bind, exports, nfs_cfg, token)?
+            nfs::Server::bind_handoff(config.base.bind, exports, nfs_cfg, token)?
         } else {
-            nfs::Server::bind(config.bind, exports, nfs_cfg)?
+            nfs::Server::bind(config.base.bind, exports, nfs_cfg)?
         };
         let server = bound.start()?;
         let nfs_addr = server.local_addr();
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool.clone())?;
+            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool.clone())?;
 
         let sync_worker = spawn_security_sync_worker(
             pool,
@@ -177,7 +179,7 @@ impl NfsGatewayNode {
         Ok(Self {
             nfs_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             quarantine,
             security_sync_tracker,

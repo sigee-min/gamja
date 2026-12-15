@@ -11,7 +11,8 @@ use std::path::PathBuf;
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BaseSpec::CONSOLE)?;
+        self.base
+            .apply_env_without_planes(&env, &BaseSpec::CONSOLE)?;
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
