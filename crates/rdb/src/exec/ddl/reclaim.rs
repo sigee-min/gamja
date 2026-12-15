@@ -7,8 +7,9 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, ReclaimFence, ReclaimPage, Retirement, StoreCommitGuard, preflight,
-            prune_unpinned_rdb_history_durable, scan_prefix_all, store_commit_lock,
+            LogicalMutation, ReclaimFence, ReclaimPage, Retirement, StoreCommitGuard,
+            has_reclaim_page, preflight, prune_unpinned_rdb_history_durable, scan_prefix_all,
+            store_commit_lock,
         },
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
@@ -302,9 +303,8 @@ impl RdbEngine {
     }
 
     fn drain_reclaim(&self, store: &Store, fence: &mut ReclaimFence<'_>) -> model::Result<()> {
-        // Avoid preparing every participant for an empty drain.
         let prefix = contracts::slab::release_intent::RELEASE_INTENT_PREFIX;
-        if store.snapshot()?.may_contain_prefix(prefix) {
+        if has_reclaim_page(store, prefix, None)? {
             fence
                 .run(|_| volume::drain_slab_release_intents(store, self.slab.as_ref()).map(drop))?;
         }

@@ -278,6 +278,16 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     )
 }
 
+/// A prefix filter can return false positives. Confirm work before reserving
+/// a signed step, then read the actual page again under the fence.
+pub(crate) fn has_reclaim_page(store: &Store, prefix: &[u8], after: Option<&[u8]>) -> Result<bool> {
+    Ok(!store
+        .snapshot()?
+        .scan_prefix(prefix, after, 1)?
+        .entries
+        .is_empty())
+}
+
 pub(crate) fn prune_history(
     guard: Option<&StoreCommitGuard<'_>>,
     store: &Store,
@@ -300,7 +310,7 @@ pub(crate) fn prune_history(
     let key = fence.checkpoint.clone();
     let writer = store_commit_lock(store);
     loop {
-        if guard.is_none() && !store.snapshot()?.may_contain_prefix(&rdb_hist_prefix) {
+        if guard.is_none() && !has_reclaim_page(store, &rdb_hist_prefix, cursor.as_deref())? {
             break;
         }
         let mut done = false;
@@ -315,15 +325,6 @@ pub(crate) fn prune_history(
                 .into_iter()
                 .chain(min_active_pin_generation(&snap)?)
                 .min();
-            if !snap.may_contain_prefix(&rdb_hist_prefix) {
-                drop(snap);
-                drop(hist_guard);
-                if prefix == RDB_NS_PREFIX && min_pin.is_none() {
-                    prune_branch_ts_if_no_history(store, durability)?;
-                }
-                done = true;
-                return Ok(());
-            }
             let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
             if page.entries.is_empty() {
                 drop(page);
@@ -411,5 +412,44 @@ fn prune_branch_ts_if_no_history(store: &Store, durability: &dyn KvDurabilityPor
         let ops: Vec<KvOp<'_>> = keys.iter().map(|k| KvOp::Delete(k.as_slice())).collect();
         commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
     }
+    Ok(())
+}
+
+#[test]
+fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
+    use crate::storage::keys::{db_index_prefix, index_entry_key};
+    use contracts::test_support::MemSlab;
+
+    let dir = tempfile::tempdir()?;
+    let group = volume::device::Group::create_image(dir.path().join("history"), 16 << 20)?;
+    let store = Store::new(group, volume::Limits::default())?;
+    // The retained key keeps the prefix positive even after the cursor passes it.
+    let key = index_entry_key(1, 2, 3, b"value", None);
+    let history = bkeys::branch_hist_key(&key, 2)?;
+    store.commit_kv_ops(
+        &[KvOp::Put(&history, &bkeys::encode_tombstone())],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let mut votes = 0;
+    let pruned = prune_history(
+        None,
+        &store,
+        &MemSlab::default(),
+        &NoopKvDurabilityPort,
+        Some(1),
+        &db_index_prefix(1),
+        &mut ReclaimFence {
+            checkpoint: None,
+            reserve: Some(&mut |effect| {
+                votes += 1;
+                effect(model::KvCommitDeadline {
+                    operation: model::OperationId(1),
+                    before_ms: u64::MAX,
+                })
+            }),
+        },
+    )?;
+    assert_eq!(pruned, 0);
+    assert_eq!(votes, 1);
     Ok(())
 }
