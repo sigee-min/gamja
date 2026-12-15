@@ -223,7 +223,14 @@ impl ServerMuxConn {
             if !self.reap_finished_tasks() || self.sched.is_closed() {
                 return false;
             }
-            let has_pending = || self.credit_gate.has_pending_receive();
+            // FIN releases receive credit before admission. A complete RPC
+            // still owns its response until enqueue, including credit denials.
+            // An unfinished upload still needs its next frame on time.
+            let has_pending = || {
+                self.credit_gate.has_pending_receive()
+                    || (self.active_streams.open_len() == 0
+                        && !self.response_aborts.lock().is_empty())
+            };
             let mut was_pending = has_pending();
             let frame = tokio::select! {
                 biased;
