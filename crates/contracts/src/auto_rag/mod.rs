@@ -14,17 +14,16 @@ mod status;
 pub use crate::ssrf::validate_external_url as validate_embed_url;
 pub use bucket::{
     AUTO_INDEX_GENERATION_RETIRED_CODE, AUTO_INDEX_ID_CONFLICT_CODE,
-    AUTO_INDEX_LEGACY_TABLE_NOT_OWNED_CODE, AUTO_INDEX_TABLE_CONFLICT_CODE,
-    AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE, AUTO_RAG_CREATION_PREFIX, AUTO_RAG_DIRTY_PREFIX,
-    AUTO_RAG_DOC_PREFIX, AUTO_RAG_JOB_PREFIX, AutoRagDocMeta, BucketAutoIndexCreationIntent,
-    BucketAutoIndexJobRecord, BucketAutoIndexPhase, BucketAutoIndexStatus,
-    DEFAULT_BACKFILL_CONCURRENCY, DEFAULT_GENERATION_DRAIN_MS, DEFAULT_RECONCILE_INTERVAL_MS,
-    DeleteBucketAutoIndexReq, GenerationRetirement, GetBucketAutoIndexReq,
-    MAX_BUCKET_GENERATION_HISTORY, PendingGeneration, PutBucketAutoIndexReq,
+    AUTO_INDEX_TABLE_CONFLICT_CODE, AUTO_INDEX_UNSUPPORTED_TOPOLOGY_CODE, AUTO_RAG_CREATION_PREFIX,
+    AUTO_RAG_DIRTY_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_JOB_PREFIX, AutoRagDocMeta,
+    BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, BucketAutoIndexPhase,
+    BucketAutoIndexStatus, DEFAULT_BACKFILL_CONCURRENCY, DEFAULT_GENERATION_DRAIN_MS,
+    DEFAULT_RECONCILE_INTERVAL_MS, DeleteBucketAutoIndexReq, GenerationRetirement,
+    GetBucketAutoIndexReq, MAX_BUCKET_GENERATION_HISTORY, PendingGeneration, PutBucketAutoIndexReq,
     ReconcileBucketAutoIndexReq, ReconcileBucketAutoIndexResp, RetiringGeneration,
-    auto_index_generation_retired, auto_index_id_conflict, auto_index_legacy_table_not_owned,
-    auto_index_table_conflict, auto_index_unsupported_topology, is_auto_index_id_conflict,
-    is_auto_index_table_conflict, is_auto_index_unsupported_topology,
+    auto_index_generation_retired, auto_index_id_conflict, auto_index_table_conflict,
+    auto_index_unsupported_topology, is_auto_index_id_conflict, is_auto_index_table_conflict,
+    is_auto_index_unsupported_topology,
 };
 pub use policy::{
     AutoRagPolicy, BUCKET_AUTO_INDEX_POLICY_PREFIX, CreateAutoRagPolicyReq, DerivationFingerprint,

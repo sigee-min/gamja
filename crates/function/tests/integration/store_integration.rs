@@ -1712,7 +1712,7 @@ fn bounded_invocation_writer_drop_on_saturated_single_blocking_thread_cancels_qu
 }
 
 #[tokio::test]
-async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
+async fn persisted_functions_and_versions_require_durable_generations() {
     use contracts::table::{
         AttributeValue, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableId, TableKey,
         platform_specs::FUNCTION_ROW_PAYLOAD_ATTR,
@@ -1728,8 +1728,8 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
         sk: Some(KeyScalar::String(format!("{:020}", 1))),
     };
     let families = [
-        (TableId(1), fn_key.clone(), "instance_id"),
-        (TableId(2), ver_key.clone(), "function_instance_id"),
+        (TableId(1), fn_key, "instance_id"),
+        (TableId(2), ver_key, "function_instance_id"),
     ];
     let read_req = |id, key: TableKey| GetItemReq {
         table_id: id,
@@ -1738,6 +1738,7 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
         projection_expr: None,
         expr_attr_names: Default::default(),
     };
+    let mut malformed = Vec::new();
     let old_latest;
     let old_version;
     {
@@ -1753,6 +1754,62 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
             .await
             .unwrap();
         old_latest = store.get_function(NS, "old").await.unwrap().unwrap();
+        store
+            .update_function_code(
+                NS,
+                "old",
+                CodeUpdate {
+                    code: code("replacement"),
+                    revision_id: "code".into(),
+                    last_modified_ms: 2,
+                },
+                &old_latest.revision_id,
+            )
+            .await
+            .unwrap();
+    }
+    let generation = old_latest.instance_id.clone();
+    {
+        let tables = sharded::ShardedTables::open(dir.path());
+        let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+            tables.clone(),
+            tables.clone(),
+        ))
+        .unwrap();
+        let latest = store.get_function(NS, "old").await.unwrap().unwrap();
+        assert_eq!(latest.instance_id, generation);
+        assert_eq!(latest.code, code("replacement"));
+        assert_eq!(
+            store.get_version(NS, "old", 1).await.unwrap().unwrap(),
+            old_version
+        );
+        assert_eq!(old_version.function_instance_id, generation);
+        let invocation = function::record::InvocationRecord {
+            namespace: NS.into(),
+            function_name: "old".into(),
+            function_instance_id: generation,
+            request_id: "after-restart".into(),
+            started_ms: model::time::now_ms(),
+            status: function::record::InvocationStatus::Succeeded,
+            attempts: 1,
+            duration_ms: 1,
+            source: function::record::InvocationSource::Sync,
+            error_type: None,
+            payload_digest: "digest".into(),
+            ttl: model::time::now_secs() + 3600,
+        };
+        store
+            .put_invocation_record(invocation.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .list_invocations(NS, "old".into())
+                .await
+                .unwrap()
+                .invocations,
+            vec![InvocationSummary::from(invocation)]
+        );
         // Persist the exact old JSON shape and remove the new condition attribute.
         for (id, key, field) in &families {
             let mut item = tables
@@ -1760,6 +1817,23 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
                 .unwrap()
                 .item
                 .unwrap();
+            if *field == "instance_id" {
+                let mut mismatched = item.clone();
+                mismatched.insert("instance_id".into(), AttributeValue::S("other".into()));
+                tables
+                    .put_item(&PutItemReq {
+                        table_id: *id,
+                        item: mismatched.clone(),
+                        condition: None,
+                        return_values: ReturnValues::None,
+                    })
+                    .unwrap();
+                assert!(store.get_function(NS, "old").await.is_err());
+                assert_eq!(
+                    tables.get_item(&read_req(*id, key.clone())).unwrap().item,
+                    Some(mismatched)
+                );
+            }
             let AttributeValue::S(raw) = item.get_mut(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
                 panic!("payload")
             };
@@ -1767,6 +1841,7 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
             value.as_object_mut().unwrap().remove(*field).unwrap();
             *raw = serde_json::to_string(&value).unwrap();
             item.remove("instance_id");
+            malformed.push(item.clone());
             tables
                 .put_item(&PutItemReq {
                     table_id: *id,
@@ -1777,113 +1852,22 @@ async fn persisted_pre_generation_functions_and_versions_upgrade_durably() {
                 .unwrap();
         }
     }
-    let generation;
-    {
-        let tables = sharded::ShardedTables::open(dir.path());
-        let first = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-            tables.clone(),
-            tables.clone(),
-        ))
-        .unwrap();
-        let second = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
-            tables.clone(),
-            tables.clone(),
-        ))
-        .unwrap();
-        // Invocation/version resolution and a list on another replica race the migration.
-        let (version, latest) = tokio::join!(
-            first.get_version(NS, "old", 1),
-            second.list_functions(NS, None, 10)
-        );
-        let version = version.unwrap().unwrap();
-        let latest = latest.unwrap().items.pop().unwrap();
-        generation = latest.instance_id.clone();
-        assert_ne!(generation, old_latest.instance_id);
-        assert_eq!(version.function_instance_id, generation);
+    let tables = sharded::ShardedTables::open(dir.path());
+    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::new(
+        tables.clone(),
+        tables.clone(),
+    ))
+    .unwrap();
+    assert!(store.get_function(NS, "old").await.is_err());
+    assert!(store.get_version(NS, "old", 1).await.is_err());
+    assert!(store.list_functions(NS, None, 10).await.is_err());
+    assert!(store.list_versions(NS, "old", None, 10).await.is_err());
+    for ((id, key, _), before) in families.into_iter().zip(malformed) {
         assert_eq!(
-            latest,
-            FunctionRecord {
-                instance_id: generation.clone(),
-                ..old_latest
-            }
-        );
-        assert_eq!(
-            version,
-            function::record::FunctionVersionRecord {
-                function_instance_id: generation.clone(),
-                ..old_version
-            }
-        );
-        let raw = tables
-            .get_item(&read_req(TableId(1), fn_key))
-            .unwrap()
-            .item
-            .unwrap();
-        assert_eq!(
-            raw.get("instance_id"),
-            Some(&AttributeValue::S(generation.clone()))
-        );
-        let raw = tables
-            .get_item(&read_req(TableId(2), ver_key))
-            .unwrap()
-            .item
-            .unwrap();
-        let AttributeValue::S(payload) = raw.get(FUNCTION_ROW_PAYLOAD_ATTR).unwrap() else {
-            panic!("payload")
-        };
-        assert_eq!(
-            serde_json::from_str::<Value>(payload).unwrap()["function_instance_id"],
-            generation
+            tables.get_item(&read_req(id, key)).unwrap().item,
+            Some(before)
         );
     }
-    let tables = sharded::ShardedTables::open(dir.path());
-    let store =
-        PlatformFunctionMetadataStore::new(PlatformTableClient::new(tables.clone(), tables))
-            .unwrap();
-    assert_eq!(
-        store
-            .get_function(NS, "old")
-            .await
-            .unwrap()
-            .unwrap()
-            .instance_id,
-        generation
-    );
-    assert_eq!(
-        store
-            .list_versions(NS, "old", None, 10)
-            .await
-            .unwrap()
-            .items[0]
-            .function_instance_id,
-        generation
-    );
-    let invocation = function::record::InvocationRecord {
-        namespace: NS.into(),
-        function_name: "old".into(),
-        function_instance_id: generation,
-        request_id: "after-upgrade".into(),
-        started_ms: model::time::now_ms(),
-        status: function::record::InvocationStatus::Succeeded,
-        attempts: 1,
-        duration_ms: 1,
-        source: function::record::InvocationSource::Sync,
-        error_type: None,
-        payload_digest: "digest".into(),
-        ttl: model::time::now_secs() + 3600,
-    };
-    store
-        .put_invocation_record(invocation.clone())
-        .await
-        .unwrap();
-    assert_eq!(
-        store
-            .list_invocations(NS, "old".into())
-            .await
-            .unwrap()
-            .invocations,
-        vec![InvocationSummary::from(invocation)]
-    );
 }
 
 #[tokio::test]

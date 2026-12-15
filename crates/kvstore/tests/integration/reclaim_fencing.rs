@@ -232,39 +232,44 @@ fn seed(table: &InMemoryTablePort, pk: &str, sk: String) {
     assert!(result.is_ok(), "{result:?}");
 }
 
-fn oracle(table: &InMemoryTablePort, pk: &str) -> u64 {
-    table
-        .rows_for_pk(pk)
-        .into_iter()
-        .filter_map(|(sk, _)| schema::parse_subrow_version(&sk))
-        .max()
-        .unwrap_or_default()
-        + 1
+fn mark(table: &InMemoryTablePort, pk: &str, high: u64) {
+    put(
+        table,
+        Item::from([
+            (schema::ATTR_PK.into(), AttributeValue::S(pk.into())),
+            (
+                schema::ATTR_SK.into(),
+                AttributeValue::S(schema::WATERMARK_SK.into()),
+            ),
+            ("high".into(), AttributeValue::N(high.to_string())),
+        ]),
+    );
 }
 
 #[test]
-fn each_family_can_supply_the_highest_retained_generation() {
+fn every_orphan_family_blocks_initialization_and_only_mark_allows_allocation() {
     for winner in 0..5 {
         let (engine, table, _) = make_engine(1000);
         let mut session = SessionState::new(1, "ns", "cl", false);
         let key = "meteor-731";
         let pk = schema::data_pk(&session.keyspace(), key.as_bytes()).unwrap();
-        for version in [15, 16, u64::MAX - 1] {
-            let keys = [
-                schema::hash_sk(version, b"field").unwrap(),
-                schema::list_sk(version, i64::MIN),
-                schema::set_sk(version, b"member").unwrap(),
-                schema::zset_member_sk(version, b"member").unwrap(),
-                schema::zset_score_sk(version, -3.5, b"member").unwrap(),
-            ];
-            for (i, sk) in keys.into_iter().enumerate() {
-                if version <= 16 || i == winner {
-                    seed(&table, &pk, sk);
-                }
-            }
-        }
-        let expected = oracle(&table, &pk);
-        assert_eq!(expected, u64::MAX);
+        let version = u64::MAX - 1;
+        let keys = [
+            schema::hash_sk(version, b"field").unwrap(),
+            schema::list_sk(version, i64::MIN),
+            schema::set_sk(version, b"member").unwrap(),
+            schema::zset_member_sk(version, b"member").unwrap(),
+            schema::zset_score_sk(version, -3.5, b"member").unwrap(),
+        ];
+        seed(&table, &pk, keys[winner].clone());
+        let before = table.rows_for_pk(&pk);
+        assert!(matches!(
+            exec(&engine, &mut session, &["SET", key, "bad"]),
+            RespValue::SimpleError(_)
+        ));
+        assert_eq!(table.rows_for_pk(&pk), before);
+        mark(&table, &pk, version);
+        let expected = u64::MAX;
         assert_eq!(
             exec(&engine, &mut session, &["SET", key, "ok"]),
             RespValue::ok()
@@ -275,13 +280,13 @@ fn each_family_can_supply_the_highest_retained_generation() {
             exec(&engine, &mut session, &["SET", key, "bad"]),
             RespValue::SimpleError(_)
         ));
-        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+        assert_eq!(table.query_calls.load(Ordering::SeqCst), 1);
         assert_eq!(table.get_raw_row(&pk, schema::META_SK), Some(root));
     }
 }
 
 #[test]
-fn reaped_hash_bootstrap_bounds_candidate_reads_before_projection() {
+fn missing_watermark_rejection_bounds_candidate_reads_before_projection() {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicUsize;
     let mut first_bytes = None;
@@ -308,9 +313,9 @@ fn reaped_hash_bootstrap_bounds_candidate_reads_before_projection() {
         );
         clock.advance_ms(6000);
         assert!(table.reap_expired_ttl_secs(clock.now_ms() / 1000) >= 1);
-        assert!(table.delete_raw_row(&pk, schema::WATERMARK_SK)); // Pre-cutover fixture
+        assert!(table.delete_raw_row(&pk, schema::WATERMARK_SK));
         assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
-        let expected = oracle(&table, &pk);
+        let before = table.rows_for_pk(&pk);
         // Model decode-before-projection using real encoded attribute maps.
         let encoded: BTreeMap<_, _> = table
             .rows_for_pk(&pk)
@@ -354,17 +359,16 @@ fn reaped_hash_bootstrap_bounds_candidate_reads_before_projection() {
             }
             Ok(())
         }));
-        assert_eq!(
+        assert!(matches!(
             exec(&engine, &mut session, &["SET", key, "ok"]),
-            RespValue::ok()
-        );
+            RespValue::SimpleError(_)
+        ));
         let pages = table.query_calls.load(Ordering::SeqCst);
         let [bytes, decodes, payload] = stats.each_ref().map(|n| n.load(Ordering::SeqCst));
         println!("orphans={count} pages={pages} bytes={bytes} decodes={decodes} payload={payload}");
         assert_eq!(bytes, *first_bytes.get_or_insert(bytes));
-        assert_eq!((pages, decodes, payload), (5, 1, 1024));
-        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
-        assert_eq!(schema::parse_meta(root).unwrap().version, expected);
+        assert_eq!((pages, decodes, payload), (1, 1, 1024));
+        assert_eq!(table.rows_for_pk(&pk), before);
     }
 }
 
@@ -436,154 +440,70 @@ fn legacy_string(pk: &str) -> Item {
 }
 
 #[test]
-fn reads_require_committed_cutover_and_only_serve_the_published_root() {
-    let value = RespValue::bulk("legacy");
-    for (request, reply) in [
-        (vec!["GET", "key"], value.clone()),
-        (
-            vec!["MGET", "key", "missing", "key"],
-            RespValue::Array(vec![value.clone(), RespValue::Null, value.clone()]),
-        ),
-        (vec!["EXISTS", "key"], RespValue::integer(1)),
-    ] {
-        let (engine, table, _) = make_engine(1000);
-        let mut client = SessionState::new(1, "ns", "cl", false);
-        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
-        let old = legacy_string(&pk);
-        put(&table, old.clone());
-        seed(&table, &pk, schema::list_sk(41, 0));
-
-        // A failed family probe must never leak the uncommitted M payload.
-        *table.query_page.lock() = Some(Box::new(|_, _| {
-            Err(model::Error::corruption("probe failed"))
-        }));
-        assert!(matches!(
-            exec(&engine, &mut client, &request),
-            RespValue::SimpleError(_)
-        ));
-        assert_eq!(
-            table.get_raw_row(&pk, schema::WATERMARK_SK),
-            Some(old.clone())
-        );
-        assert!(table.get_raw_row(&pk, schema::META_SK).is_none());
-        *table.query_page.lock() = None;
-        table.query_calls.store(0, Ordering::SeqCst);
-
-        assert_eq!(exec(&engine, &mut client, &request), reply);
-        assert_eq!(watermark(&table, &pk), 41);
-        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
-        assert_eq!(
-            schema::parse_meta(root).unwrap(),
-            schema::parse_meta(old).unwrap()
-        );
-        assert_eq!(exec(&engine, &mut client, &request), reply);
-        assert_eq!(exec(&engine, &mut client, &["GET", "key"]), value);
-        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
-        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 1);
-    }
-}
-
-#[test]
-fn cutover_retries_against_the_winning_old_writer() {
-    let (engine, table, _) = make_engine(1000);
-    let mut client = SessionState::new(1, "ns", "cl", false);
-    let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
-    let mut old = legacy_string(&pk);
-    put(&table, old.clone());
-    seed(&table, &pk, schema::list_sk(41, 0));
-    let rows = table.clone();
-    table.set_before_write_hook(Box::new(move || {
-        old.insert("r".into(), AttributeValue::N("2".into()));
-        old.insert("v".into(), AttributeValue::N("45".into()));
-        old.insert("val".into(), AttributeValue::B(b"winner".to_vec()));
-        put(&rows, old);
-    }));
-    assert_eq!(
-        exec(&engine, &mut client, &["MGET", "key"]),
-        RespValue::Array(vec![RespValue::bulk("winner")])
-    );
-    assert_eq!(watermark(&table, &pk), 45);
-    assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 2);
-}
-
-#[test]
-fn dead_adopted_key_retires_through_the_highest_child() {
-    for (adopt_first, expire) in [(false, false), (true, false), (true, true)] {
-        let (engine, table, clock) = make_engine(1000);
-        let mut client = SessionState::new(1, "ns", "cl", false);
-        let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
-        put(&table, legacy_string(&pk));
-        seed(&table, &pk, schema::list_sk(41, 0));
-        if adopt_first {
-            assert_eq!(
-                exec(&engine, &mut client, &["PEXPIRE", "key", "1000"]),
-                RespValue::integer(1)
-            );
-            assert_eq!(watermark(&table, &pk), 41);
-            let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
-            assert_eq!(schema::parse_meta(root).unwrap().version, 20);
-        }
-        if expire {
-            clock.advance_ms(2000);
-            table.reap_expired_ttl_secs(3);
-        } else {
-            assert_eq!(
-                exec(&engine, &mut client, &["DEL", "key"]),
-                RespValue::integer(1)
-            );
-        }
-        assert_eq!(table.row_count(), 2);
-        assert_eq!(watermark(&table, &pk), 41);
-        assert_eq!(
-            exec(&engine, &mut client, &["SET", "key", "new"]),
-            RespValue::ok()
-        );
-        assert_eq!(watermark(&table, &pk), 42);
-        let root = table.get_raw_row(&pk, schema::META_SK).unwrap();
-        assert_eq!(schema::parse_meta(root).unwrap().version, 42);
-    }
-}
-
-#[test]
-fn adoption_compares_old_root_and_every_family_and_permanently_blocks_old_writers() {
+fn invalid_watermarks_never_serve_migrate_or_retire_data() {
     for child in [3, 41] {
         let (engine, table, _) = make_engine(1000);
         let mut client = SessionState::new(1, "ns", "cl", false);
         let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
-        let mut old = legacy_string(&pk);
-        put(&table, old.clone());
-        let observed = schema::parse_meta(old.clone()).unwrap();
         seed(&table, &pk, schema::list_sk(child, 0));
-        assert_eq!(
-            exec(&engine, &mut client, &["GET", "key"]),
-            RespValue::bulk("legacy")
-        );
-        assert_eq!(
-            exec(&engine, &mut client, &["SET", "key", "next"]),
-            RespValue::ok()
-        );
-        let high = child.max(20) + 1;
-        assert_eq!(watermark(&table, &pk), high);
-        assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
-        assert_eq!(
-            exec(&engine, &mut client, &["DEL", "key"]),
-            RespValue::integer(1)
-        );
-        assert_eq!(table.row_count(), 2);
-        old.insert("v".into(), AttributeValue::N("21".into()));
-        for expected in [None, Some(&observed)] {
-            let err = table
-                .put_item(&PutItemReq {
-                    table_id: TableId(99),
-                    item: old.clone(),
-                    condition: Some(schema::meta_cas_condition(expected)),
-                    return_values: ReturnValues::None,
-                })
-                .unwrap_err();
-            assert_eq!(err.kind(), model::ErrorKind::Conflict);
+        let mut mixed = legacy_string(&pk);
+        mixed.insert("high".into(), AttributeValue::N("41".into()));
+        let mut truncated = mixed.clone();
+        truncated.retain(|key, _| key == "pk" || key == "sk");
+        for bad in [legacy_string(&pk), mixed, truncated] {
+            put(&table, bad);
+            let before = table.rows_for_pk(&pk);
+            for request in [
+                vec!["GET", "key"],
+                vec!["MGET", "key", "missing", "key"],
+                vec!["EXISTS", "key"],
+                vec!["PEXPIRE", "key", "1000"],
+                vec!["DEL", "key"],
+                vec!["SET", "key", "new"],
+                vec!["MSET", "other", "v", "key", "new"],
+            ] {
+                assert!(
+                    matches!(
+                        exec(&engine, &mut client, &request),
+                        RespValue::SimpleError(_)
+                    ),
+                    "{request:?}"
+                );
+                assert_eq!(table.rows_for_pk(&pk), before);
+            }
         }
-        assert_eq!(watermark(&table, &pk), high);
+        assert_eq!(table.query_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), 0);
     }
+}
+
+#[test]
+fn current_mark_permanently_blocks_old_writers() {
+    let (engine, table, _) = make_engine(1000);
+    let mut client = SessionState::new(1, "ns", "cl", false);
+    let pk = schema::data_pk(&client.keyspace(), b"key").unwrap();
+    let old = legacy_string(&pk);
+    let observed = schema::parse_meta(old.clone()).unwrap();
+    assert_eq!(
+        exec(&engine, &mut client, &["SET", "key", "current"]),
+        RespValue::ok()
+    );
+    assert_eq!(
+        exec(&engine, &mut client, &["DEL", "key"]),
+        RespValue::integer(1)
+    );
+    for expected in [None, Some(&observed)] {
+        let err = table
+            .put_item(&PutItemReq {
+                table_id: TableId(99),
+                item: old.clone(),
+                condition: Some(schema::meta_cas_condition(expected)),
+                return_values: ReturnValues::None,
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), model::ErrorKind::Conflict);
+    }
+    assert_eq!(watermark(&table, &pk), 1);
 }
 
 #[test]
@@ -710,6 +630,7 @@ fn allocation_reads_are_constant_and_unrelated_keys_do_not_conflict() {
     let (engine, table, _) = make_engine(1000);
     let mut client = SessionState::new(1, "ns", "cl", false);
     let pk = schema::data_pk(&client.keyspace(), b"g").unwrap();
+    mark(&table, &pk, 256);
     for i in 1..=256 {
         seed(&table, &pk, schema::list_sk(i, 0));
     }
@@ -718,7 +639,7 @@ fn allocation_reads_are_constant_and_unrelated_keys_do_not_conflict() {
         RespValue::ok()
     );
     assert_eq!(watermark(&table, &pk), 257);
-    assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), 0);
     let reads = Arc::new(AtomicUsize::new(0));
     let count = reads.clone();
     *table.read_observer.lock() = Some(Box::new(move |_, _| {
@@ -732,7 +653,7 @@ fn allocation_reads_are_constant_and_unrelated_keys_do_not_conflict() {
         assert_eq!(reads.swap(0, Ordering::SeqCst), 2);
         assert_eq!(watermark(&table, &pk), n);
     }
-    assert_eq!(table.query_calls.load(Ordering::SeqCst), 5);
+    assert_eq!(table.query_calls.load(Ordering::SeqCst), 0);
     *table.read_observer.lock() = None;
     let mut peer = client.clone();
     let writer = engine.clone();
@@ -802,11 +723,18 @@ fn mset_checks_all_marks_before_publishing_and_replans_the_whole_batch() {
 }
 
 #[test]
-fn first_publication_preserves_orphan_high_water_mark() {
+fn first_publication_rejects_orphan_without_high_water_mark() {
     let (engine, table, _) = make_engine(1000);
     let mut client = SessionState::new(1, "ns", "cl", false);
     let pk = schema::data_pk(&client.keyspace(), b"retired").unwrap();
     seed(&table, &pk, schema::list_sk(85, 0));
+    let before = table.rows_for_pk(&pk);
+    assert!(matches!(
+        exec(&engine, &mut client, &["INCR", "retired"]),
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(table.rows_for_pk(&pk), before);
+    mark(&table, &pk, 85);
     assert_eq!(
         exec(&engine, &mut client, &["INCR", "retired"]),
         RespValue::integer(1)

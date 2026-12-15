@@ -8,10 +8,9 @@ use super::{
     publication::Completion,
     store::{
         bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
-        doc_generation_prefix, doc_key, doc_policy_prefix, encode_doc_meta_inline,
-        encode_job_inline, encode_stats_inline, idx_generation_prefix, idx_policy_prefix,
-        is_idx_key_for_generation, job_key, load_idx_snap_for_generation, load_job_snap,
-        load_stats_snap, policy_key, read_tagged_index_snap, stats_key,
+        doc_generation_prefix, doc_key, doc_policy_prefix, encode_job_inline, encode_stats_inline,
+        idx_generation_prefix, idx_policy_prefix, is_idx_key_for_generation, job_key,
+        load_idx_snap_for_generation, load_job_snap, load_stats_snap, policy_key, stats_key,
     },
     worker::{
         AutoRagProcessOutcome, AutoRagWorker, ExecutedOutcome, WORKER_RMW_LOCKS, policy_rmw_shard,
@@ -20,7 +19,7 @@ use super::{
 use crate::engine::{codec::release_slab_blob_tx, store_io::scan_snapshot_prefix};
 use contracts::{
     auto_rag::{
-        AUTO_RAG_JOB_PREFIX, AutoRagDocMeta, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
+        AUTO_RAG_JOB_PREFIX, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
         BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, DocChunkIndexRecord,
         codec::{decode_bucket_creation_intent, decode_bucket_job, encode_bucket_creation_intent},
     },
@@ -312,62 +311,6 @@ impl AutoRagWorker {
             Ok(true)
         })?;
         Ok(out)
-    }
-
-    /// Rebuild missing ordered metadata for generation-zero manifests, including objects
-    /// that have disappeared from the bucket listing since the manifest was committed.
-    pub fn seed_legacy_bucket_doc_metadata(&self, policy: &AutoRagPolicy) -> Result<()> {
-        let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
-        let limits = self.engine.store().limits().write_limit();
-        let row_limit = limits.operations.clamp(1, 256);
-        let byte_limit = limits.bytes / 2;
-        let prefix = idx_generation_prefix(&policy.policy_id, 0);
-        let slab = self.engine.slab_port().as_ref();
-        let mut after = None;
-        loop {
-            let snap = self.engine.store().snapshot()?;
-            let mut batch = Vec::new();
-            let mut bytes = 0usize;
-            let mut last_manifest = None;
-            scan_snapshot_prefix(&snap, &prefix, after.as_deref(), true, |key, raw| {
-                if !is_idx_key_for_generation(&policy.policy_id, 0, key) {
-                    return Ok(true);
-                }
-                let record = read_tagged_index_snap(slab, raw)?;
-                if record.bucket != policy.source_bucket {
-                    return Ok(true);
-                }
-                let key_for_doc = doc_key(&policy.policy_id, 0, &record.object_key);
-                if snap.get_with(&key_for_doc, |_| Ok(()))?.is_some() {
-                    return Ok(true);
-                }
-                let encoded = encode_doc_meta_inline(&AutoRagDocMeta {
-                    etag: record.source_etag,
-                    indexed_at_ms: record.updated_at_ms,
-                })?;
-                let entry_bytes = key_for_doc.len() + encoded.len();
-                if !batch.is_empty() && bytes.saturating_add(entry_bytes) > byte_limit {
-                    return Ok(false);
-                }
-                bytes = bytes.saturating_add(entry_bytes);
-                batch.push((key_for_doc, encoded));
-                last_manifest = Some(key.to_vec());
-                Ok(batch.len() < row_limit)
-            })?;
-            drop(snap);
-            let Some(cursor) = last_manifest else {
-                return Ok(());
-            };
-            self.engine.commit_auto_rag_tx(|tx| {
-                for (key, value) in batch {
-                    if !tx.contains_key(&key)? {
-                        tx.put_auto_rag_kv(&key, value)?;
-                    }
-                }
-                Ok(())
-            })?;
-            after = Some(cursor);
-        }
     }
 
     /// Read the durable identity of a table whose initial bucket checkpoint is pending.

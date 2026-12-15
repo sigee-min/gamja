@@ -208,18 +208,6 @@ impl<'a> TtlReaper<'a> {
         let Some(old) = load_expired_row_tx(tx, schema, ttl_k, key)? else {
             return Ok(false);
         };
-        let replacement = if crate::engine::kv_retirement::owns(schema)
-            && matches!(&key.sk,Some(contracts::table::KeyScalar::String(sk)) if sk==contracts::table::kv_retirement::WATERMARK_SK)
-        {
-            Some(crate::engine::kv_retirement::expire_legacy(
-                tx,
-                schema.id,
-                key,
-                old.item.as_ref().ok_or(model::Error::NotFound)?,
-            )?)
-        } else {
-            None
-        };
         apply_item_transition(
             tx,
             ItemTransition {
@@ -227,7 +215,7 @@ impl<'a> TtlReaper<'a> {
                 partition_id: self.engine.default_partition_id,
                 key,
                 old: &old,
-                new_item: replacement.as_ref(),
+                new_item: None,
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
                 cdc: CdcEmission::DemandGated,

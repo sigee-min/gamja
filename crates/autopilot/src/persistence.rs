@@ -1652,7 +1652,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oversized_backlog_survives_migration_crash_takeover_and_resolution() {
+    async fn checkpoint_requires_digest_on_restore_reservation_and_publish() {
+        use crate::engine::outbox::{Event, Outcome};
+        let table = MockCasPlatformTable::new();
+        let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
+        store.try_become_leader(u64::MAX - 10000).unwrap();
+        assert!(store.load_engine_state().unwrap().is_none());
+        let first = durable_engine(&store).decide_now(incident()).await.unwrap();
+        assert_eq!(first.blocked_cards[0].card_id, "card-000001");
+        let (revision, state) = store.load_engine_state().unwrap().unwrap();
+        let key = (store.state_table, ENGINE_STATE_KEY.to_owned());
+        let original = table.items.lock()[&key].clone();
+        let fence = store.capture(revision).unwrap();
+        let event = Event {
+            stream: "stream".into(),
+            seq: 1,
+            outcome: Outcome::InFlight(vec![]),
+        };
+        for digest in [None, Some(AttributeValue::S("wrong".into()))] {
+            let mut invalid = original.clone();
+            if let Some(digest) = digest {
+                invalid.insert("digest".into(), digest);
+            } else {
+                invalid.remove("digest");
+                invalid.insert(
+                    "payload".into(),
+                    AttributeValue::B(serde_json::to_vec(&state).unwrap()),
+                );
+            }
+            table.items.lock().insert(key.clone(), invalid.clone());
+            assert!(store.load_engine_state().unwrap_err().contains("digest"));
+            assert!(
+                store
+                    .reserve_effect(&fence, &event)
+                    .unwrap_err()
+                    .contains("digest")
+            );
+            assert!(
+                store
+                    .commit(&fence, StateWrite::Snapshot(&state))
+                    .unwrap_err()
+                    .contains("digest")
+            );
+            assert_eq!(table.items.lock()[&key], invalid);
+        }
+        table.items.lock().insert(key, original);
+        let second = durable_engine(&store).decide_now(incident()).await.unwrap();
+        assert_eq!(second.blocked_cards[0].card_id, "card-000002");
+        assert_eq!(
+            store.load_engine_state().unwrap().unwrap().1.next_card_seq,
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_backlog_survives_crash_takeover_and_resolution() {
         let table = MockCasPlatformTable::new();
         let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         let t = u64::MAX - 10000;
@@ -1663,35 +1717,21 @@ mod tests {
             .unwrap()
             .blocked_cards
             .remove(0);
-        let mut legacy = PersistedEngineState {
+        let mut state = PersistedEngineState {
             cards: vec![template],
             next_card_seq: 2,
             ..Default::default()
         };
-        legacy.cards[0].evidence_summary = "x".repeat(4 * 1024 * 1024);
+        state.cards[0].evidence_summary = "x".repeat(4 * 1024 * 1024);
         let key = (a.state_table, ENGINE_STATE_KEY.to_owned());
-        table
-            .items
-            .lock()
-            .retain(|(_, k), _| !k.starts_with("record/") && k != "engine-staging");
-        table.items.lock().insert(
-            key.clone(),
-            BTreeMap::from([
-                (
-                    STATE_PK_ATTR.into(),
-                    AttributeValue::S(ENGINE_STATE_KEY.into()),
-                ),
-                ("revision".into(), AttributeValue::N("1".into())),
-                (
-                    "payload".into(),
-                    AttributeValue::B(serde_json::to_vec(&legacy).unwrap()),
-                ),
-            ]),
-        );
-        let stale = a.capture(1).unwrap();
+        commit_snapshot(&a, &state);
+        let stale = a.capture(2).unwrap();
+        let committed = state.clone();
+        state.cards[0].evidence_summary.push_str("changed");
+
         table.lose_ack.store(true, Ordering::Release);
-        assert!(a.commit(&stale, StateWrite::Snapshot(&legacy)).is_err());
-        assert_eq!(a.load_engine_state().unwrap().unwrap().1, legacy);
+        assert!(a.commit(&stale, StateWrite::Snapshot(&state)).is_err());
+        assert_eq!(a.load_engine_state().unwrap().unwrap().1, committed);
         assert!(
             table
                 .items
@@ -1701,8 +1741,8 @@ mod tests {
         );
         let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
         b.try_become_leader(t + 1000).unwrap();
-        assert!(a.commit(&stale, StateWrite::Snapshot(&legacy)).is_err());
-        let mut backlog = legacy;
+        assert!(a.commit(&stale, StateWrite::Snapshot(&state)).is_err());
+        let mut backlog = state;
         backlog.cards[0].evidence_summary = "z".repeat(14 * 1024 * 1024);
         let mut other = backlog.cards[0].clone();
         other.card_id = "card-000002".into();
@@ -1711,11 +1751,11 @@ mod tests {
         backlog.next_card_seq = 3;
         backlog.cards[1].evidence_summary = "y".repeat(15 * 1024 * 1024);
         assert_eq!(
-            b.commit(&b.capture(1).unwrap(), StateWrite::Snapshot(&backlog))
+            b.commit(&b.capture(2).unwrap(), StateWrite::Snapshot(&backlog))
                 .unwrap_err(),
             CAPACITY
         );
-        assert_eq!(b.load_engine_state().unwrap().unwrap().0, 1);
+        assert_eq!(b.load_engine_state().unwrap().unwrap().0, 2);
         backlog.cards[1].evidence_summary.truncate(3 * 1024 * 1024);
         assert!(
             serde_json::to_vec(&backlog).unwrap().len() > contracts::table::MAX_PLATFORM_ITEM_BYTES
@@ -1735,7 +1775,7 @@ mod tests {
             c.commit_engine(&c.capture(revision).unwrap(), &engine)
                 .unwrap();
         });
-        eprintln!("whole save migration={initial:?} changed={changed:?} unchanged={unchanged:?}");
+        eprintln!("whole save initial={initial:?} changed={changed:?} unchanged={unchanged:?}");
         assert!(changed.bytes_total < 32 * 1024 * 1024, "{changed:?}");
         assert!(changed.bytes_max < 16 * 1024 * 1024, "{changed:?}");
         assert!(unchanged.bytes_total < 128 * 1024, "{unchanged:?}");

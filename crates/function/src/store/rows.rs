@@ -4,8 +4,8 @@ use std::{sync::Arc, thread, time::Duration};
 
 use contracts::table::{
     AttributeValue, ConditionExpr, EnsurePlatformTableSpec, GetItemReq, Item, KeyCondition,
-    KeyScalar, KeySchema, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues,
-    TableConflict, TableConflictReason, TableId, TableKey, TransactWriteAction,
+    KeyScalar, KeySchema, MAX_QUERY_LIMIT, PlatformTableClient, QueryReq, TableConflict,
+    TableConflictReason, TableId, TableKey, TransactWriteAction,
     platform_specs::FUNCTION_ROW_PAYLOAD_ATTR,
 };
 use model::Error;
@@ -84,7 +84,41 @@ impl<T> Row<T> {
     }
 }
 
-pub(super) fn decode<T: DeserializeOwned>(item: Item) -> FunctionResult<Row<T>> {
+pub(super) trait StoredRecord: DeserializeOwned {
+    fn validate_generation(&self, _item: &Item) -> FunctionResult<()> {
+        Ok(())
+    }
+}
+
+impl StoredRecord for crate::record::FunctionRecord {
+    fn validate_generation(&self, item: &Item) -> FunctionResult<()> {
+        if self.instance_id.is_empty()
+            || !matches!(item.get(FUNCTION_INSTANCE_ID_ATTR), Some(AttributeValue::S(id)) if id == &self.instance_id)
+        {
+            return Err(service_error(
+                "invalid Function generation condition attribute",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl StoredRecord for crate::record::FunctionVersionRecord {
+    fn validate_generation(&self, _item: &Item) -> FunctionResult<()> {
+        if self.function_instance_id.is_empty() {
+            return Err(service_error("invalid Function version generation"));
+        }
+        Ok(())
+    }
+}
+
+impl StoredRecord for crate::record::FunctionPolicyRecord {}
+impl StoredRecord for crate::record::AliasRecord {}
+impl StoredRecord for crate::record::EventInvokeConfigRecord {}
+impl StoredRecord for crate::ports::CleanupIntent {}
+impl StoredRecord for crate::esm::record::EventSourceMappingRecord {}
+
+pub(super) fn decode<T: StoredRecord>(item: Item) -> FunctionResult<Row<T>> {
     let Some(AttributeValue::S(payload)) = item.get(PAYLOAD) else {
         return Err(service_error("missing Function record payload"));
     };
@@ -92,27 +126,15 @@ pub(super) fn decode<T: DeserializeOwned>(item: Item) -> FunctionResult<Row<T>> 
         Some(AttributeValue::S(etag)) => etag.clone(),
         _ => return Err(service_error("missing Function row etag")),
     };
-    Ok(Row {
-        record: serde_json::from_str(payload).map_err(service_error)?,
-        etag,
-    })
-}
-
-/// Only the two generation-bearing tables need a durable on-read migration. Other row
-/// types (including cleanup intents in the versions table) use the ordinary decoder.
-#[derive(Clone, Default)]
-enum Generation {
-    #[default]
-    None,
-    Function,
-    Version(Arc<RowTable>),
+    let record: T = serde_json::from_str(payload).map_err(service_error)?;
+    record.validate_generation(&item)?;
+    Ok(Row { record, etag })
 }
 
 #[derive(Clone)]
 pub(super) struct RowTable {
     pub id: TableId,
     schema: Arc<KeySchema>,
-    generation: Generation,
 }
 
 impl RowTable {
@@ -124,129 +146,7 @@ impl RowTable {
         Ok(Self {
             id,
             schema: Arc::new(spec.key_schema),
-            generation: Generation::None,
         })
-    }
-
-    pub fn with_function_generation(mut self) -> Self {
-        self.generation = Generation::Function;
-        self
-    }
-
-    pub fn with_version_generation(mut self, functions: RowTable) -> Self {
-        self.generation = Generation::Version(Arc::new(functions));
-        self
-    }
-
-    /// Upgrade the persisted payload and (for functions) the transaction condition attribute
-    /// together, under the existing row CAS. Never expose an inferred generation before commit.
-    /// Point reads and partition queries share this path; no global table scan is required.
-    pub fn decode_item<T: DeserializeOwned>(
-        &self,
-        client: &PlatformTableClient,
-        mut item: Item,
-    ) -> FunctionResult<Option<Row<T>>> {
-        let field = match &self.generation {
-            Generation::None => return decode(item).map(Some),
-            Generation::Function => FUNCTION_INSTANCE_ID_ATTR,
-            Generation::Version(_) => {
-                if matches!(item.get(&self.pk()), Some(AttributeValue::S(pk)) if pk == super::cleanup::CLEANUP_PARTITION)
-                {
-                    return decode(item).map(Some);
-                }
-                "function_instance_id"
-            }
-        };
-        let string_attr = |item: &Item, attr: &str| match item.get(attr) {
-            Some(AttributeValue::S(value)) => Ok(value.clone()),
-            _ => Err(service_error(format!("missing Function row {attr}"))),
-        };
-        let key = self.key(
-            &string_attr(&item, &self.pk())?,
-            &string_attr(&item, &self.sk()?)?,
-        );
-        for _ in 0..16 {
-            let mut payload: serde_json::Value =
-                serde_json::from_str(&string_attr(&item, PAYLOAD)?).map_err(service_error)?;
-            if let Some(id) = payload.get(field) {
-                let id = id
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| service_error("invalid Function generation"))?;
-                if matches!(self.generation, Generation::Function)
-                    && item.get(FUNCTION_INSTANCE_ID_ATTR) != Some(&AttributeValue::S(id.into()))
-                {
-                    return Err(service_error(
-                        "Function generation condition attribute mismatch",
-                    ));
-                }
-                return Ok(Some(Row {
-                    record: serde_json::from_value(payload).map_err(service_error)?,
-                    etag: string_attr(&item, ETAG)?,
-                }));
-            }
-            if matches!(self.generation, Generation::Function)
-                && item.contains_key(FUNCTION_INSTANCE_ID_ATTR)
-            {
-                return Err(service_error(
-                    "Function generation payload missing despite condition attribute",
-                ));
-            }
-            let row = Row {
-                record: (),
-                etag: string_attr(&item, ETAG)?,
-            };
-            let revision = string_attr(&item, REVISION)?;
-            let condition = row.cas(&revision);
-            let id = match &self.generation {
-                Generation::Function => crate::new_uuid_v4()?,
-                Generation::Version(functions) => {
-                    let namespace = payload
-                        .get("namespace")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| service_error("missing Function version namespace"))?;
-                    let name = payload
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .ok_or_else(|| service_error("missing Function version name"))?;
-                    let Some(parent) = functions.read::<crate::record::FunctionRecord>(
-                        client,
-                        functions.key(namespace, name),
-                    )?
-                    else {
-                        return Ok(None);
-                    };
-                    parent.record.instance_id
-                }
-                Generation::None => unreachable!(),
-            };
-            payload
-                .as_object_mut()
-                .ok_or_else(|| service_error("invalid Function row payload"))?
-                .insert(field.into(), serde_json::Value::String(id.clone()));
-            // Validate the complete record before committing the storage migration.
-            let _: T = serde_json::from_value(payload.clone()).map_err(service_error)?;
-            let mut upgraded = self.item(key.clone(), &payload, &revision)?;
-            if matches!(self.generation, Generation::Function) {
-                upgraded.insert(FUNCTION_INSTANCE_ID_ATTR.into(), AttributeValue::S(id));
-            }
-            let req = PutItemReq {
-                table_id: self.id,
-                item: upgraded.clone(),
-                condition: Some(condition),
-                return_values: ReturnValues::None,
-            };
-            if retry_item_lock(|| client.tables().put_item(&req))? {
-                return decode(upgraded).map(Some);
-            }
-            let Some(current) = self.raw_read(client, key.clone())? else {
-                return Ok(None);
-            };
-            item = current;
-        }
-        Err(FunctionError::PreconditionFailed(
-            "Function generation migration conflicted; retry".into(),
-        ))
     }
 
     fn pk(&self) -> String {
@@ -341,23 +241,12 @@ impl RowTable {
         }
     }
 
-    pub fn read<T: DeserializeOwned>(
+    pub fn read<T: StoredRecord>(
         &self,
         client: &PlatformTableClient,
         key: TableKey,
     ) -> FunctionResult<Option<Row<T>>> {
-        match self.raw_read(client, key)? {
-            Some(item) => self.decode_item(client, item),
-            None => Ok(None),
-        }
-    }
-
-    fn raw_read(
-        &self,
-        client: &PlatformTableClient,
-        key: TableKey,
-    ) -> FunctionResult<Option<Item>> {
-        Ok(client
+        client
             .tables()
             .get_item(&GetItemReq {
                 table_id: self.id,
@@ -367,11 +256,13 @@ impl RowTable {
                 expr_attr_names: Default::default(),
             })
             .map_err(service_error)?
-            .item)
+            .item
+            .map(decode)
+            .transpose()
     }
 
     // Use a range predicate so a marker still works after its row has been deleted.
-    pub fn page<T: DeserializeOwned>(
+    pub fn page<T: StoredRecord>(
         &self,
         client: &PlatformTableClient,
         pk: &str,
@@ -400,7 +291,7 @@ impl RowTable {
     /// Pages one partition of the local secondary index `index` over the inclusive sort-key
     /// range `[low, high]`, so only rows inside that range are read. `skip` drops at most one
     /// inclusive-bound row (a marker) from the result.
-    pub fn page_index_range<T: DeserializeOwned>(
+    pub fn page_index_range<T: StoredRecord>(
         &self,
         client: &PlatformTableClient,
         index: &str,
@@ -424,7 +315,7 @@ impl RowTable {
         })
     }
 
-    fn collect<T: DeserializeOwned>(
+    fn collect<T: StoredRecord>(
         &self,
         client: &PlatformTableClient,
         index: Option<&str>,
@@ -449,10 +340,7 @@ impl RowTable {
         loop {
             let page = client.tables().query(&query).map_err(service_error)?;
             for item in page.items {
-                let Some(row) = self.decode_item::<T>(client, item)? else {
-                    continue;
-                };
-                let record = row.record;
+                let record = decode::<T>(item)?.record;
                 if matches(&record) {
                     if items.len() == max_items {
                         return Ok(Page {

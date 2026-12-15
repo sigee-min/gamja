@@ -65,18 +65,8 @@ pub const AUTO_INDEX_ID_CONFLICT_CODE: &str = "AutoIndexIdConflict";
 /// Canonical conflict error code when the target RAG table already exists and is not bound to this policy.
 pub const AUTO_INDEX_TABLE_CONFLICT_CODE: &str = "AutoIndexTableConflict";
 
-/// Wire error code for destructive operations against a borrowed table.
-pub const AUTO_INDEX_LEGACY_TABLE_NOT_OWNED_CODE: &str = "AutoIndexLegacyTableNotOwned";
-
 /// Wire error code for a point-in-time query whose generation has been retired.
 pub const AUTO_INDEX_GENERATION_RETIRED_CODE: &str = "AutoIndexGenerationRetired";
-
-/// Reject a destructive operation while the table is borrowed from a legacy policy.
-pub fn auto_index_legacy_table_not_owned(table: &str) -> Error {
-    Error::conflict(format!(
-        "{AUTO_INDEX_LEGACY_TABLE_NOT_OWNED_CODE}: table '{table}' is borrowed; disable auto-index, then re-enable with a new target_table to run a full backfill"
-    ))
-}
 
 /// A retired generation cannot become queryable by retrying against another replica.
 pub fn auto_index_generation_retired(table: &str, generation: u64) -> Error {
@@ -338,7 +328,7 @@ pub struct BucketAutoIndexJobRecord {
     pub target_table: String,
     pub active_generation: u64,
     pub active_table_id: TableId,
-    /// Borrowed legacy tables never participate in destructive lifecycle operations.
+    /// Borrowed tables never participate in destructive lifecycle operations.
     pub owned: bool,
     pub activated_at: u64,
     pub active_provider_fingerprint: String,

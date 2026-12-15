@@ -654,7 +654,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
                 .succeeded
         );
         let prior = read()?.unwrap();
-        let can_skip = original.backfill_can_skip(&a, tid, false)?;
+        let can_skip = original.backfill_can_skip(&a, tid)?;
         let skip = |record| {
             can_skip(
                 record,

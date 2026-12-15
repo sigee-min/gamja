@@ -1,17 +1,17 @@
 #![forbid(unsafe_code)]
 //! Per-bucket Auto-Index toggle (`PutBucketAutoIndex`, `GetBucketAutoIndex`, `DeleteBucketAutoIndex`),
-//! policy adoption/conflict enforcement, and generation `n -> n+1` lifecycle initiation.
+//! policy conflict enforcement, and generation `n -> n+1` lifecycle initiation.
 
 use super::{
     bucket_policy::build_toggle_policy, catalog_port::AutoRagCatalogPort, runtime::AutoRagRuntime,
 };
 use contracts::{
     auto_rag::{
-        BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord, BucketAutoIndexPhase,
-        BucketAutoIndexStatus, DEFAULT_MAX_BYTES, GenerationRetirement,
+        AutoRagPolicy, BucketAutoIndexCreationIntent, BucketAutoIndexJobRecord,
+        BucketAutoIndexPhase, BucketAutoIndexStatus, DEFAULT_MAX_BYTES, GenerationRetirement,
         MAX_BUCKET_GENERATION_HISTORY, PendingGeneration, PutBucketAutoIndexReq,
-        RetiringGeneration, auto_index_id_conflict, auto_index_legacy_table_not_owned,
-        auto_index_table_conflict, bucket_auto_index_policy_id, default_bucket_auto_index_table,
+        RetiringGeneration, auto_index_id_conflict, auto_index_table_conflict,
+        bucket_auto_index_policy_id, default_bucket_auto_index_table,
     },
     table::{TableGeneration, TableId, TableName, TableSpec, allocate_table_incarnation},
     validation::validate_bucket_name,
@@ -21,6 +21,43 @@ use std::sync::atomic::Ordering;
 use table::auto_rag::default_rag_table_schema;
 
 impl AutoRagRuntime {
+    fn require_disabled_reservation(&self, policy: &AutoRagPolicy) -> Result<()> {
+        if policy.enabled
+            || !self
+                .zero_egress_worker()
+                .has_disabled_bucket_reservation(&policy.policy_id)?
+        {
+            return Err(unowned_table(&policy.target_table));
+        }
+        Ok(())
+    }
+
+    fn remove_bucket_policy(
+        &self,
+        id: &str,
+        mut observed: Option<AutoRagPolicy>,
+        epoch: &mut u64,
+    ) -> Result<()> {
+        let worker = self.zero_egress_worker();
+        // Disable ingest before bounded cleanup, then delete only that revision.
+        if let Some(policy) = observed.as_ref().filter(|p| p.enabled) {
+            let mut disabled = policy.clone();
+            disabled.enabled = false;
+            disabled.updated_at_ms = now_ms();
+            if let Some(binding) = &policy.binding {
+                disabled.binding = Some(binding.next_revision()?);
+            }
+            worker.replace_policy(&disabled, Some(policy))?;
+            observed = Some(disabled);
+            *epoch = epoch.saturating_add(1);
+            self.policy_epoch.store(*epoch, Ordering::Release);
+        }
+        worker.delete_observed(id, observed.as_ref())?;
+        *epoch = epoch.saturating_add(1);
+        self.policy_epoch.store(*epoch, Ordering::Release);
+        Ok(())
+    }
+
     pub(crate) fn fresh_job(
         policy: &contracts::auto_rag::AutoRagPolicy,
         table_id: TableId,
@@ -132,7 +169,6 @@ impl AutoRagRuntime {
     ///
     /// - Fails closed with `AutoIndexIdConflict` (writing nothing) if `bucket.<b>` exists with
     ///   a different `source_bucket`.
-    /// - Borrows compatible tables from the existing same-bucket policy.
     pub fn put_bucket_auto_index(
         &self,
         req: &PutBucketAutoIndexReq,
@@ -149,7 +185,7 @@ impl AutoRagRuntime {
             if let Some(prev) = &observed {
                 self.check_binding(prev)?;
             }
-            let mut existing_policy = observed.as_ref();
+            let existing_policy = observed.as_ref();
             if let Some(prev) = existing_policy
                 && prev.source_bucket != req.bucket
             {
@@ -199,24 +235,19 @@ impl AutoRagRuntime {
                 Err(err) => return Err(err),
             };
 
-            if !req.enabled
-                && (existing_job.as_ref().is_some_and(|job| !job.owned)
-                    || (existing_job.is_none()
-                        && creation.is_none()
-                        && existing_policy.is_some_and(|policy| policy.enabled)
-                        && existing_table.is_some()))
+            if existing_job.is_none()
+                && creation.is_none()
+                && let Some(policy) = existing_policy
             {
-                self.disable_borrowed_bucket(req, observed, &target_table, &mut epoch_guard)?;
-                return self.get_bucket_auto_index(&req.bucket);
+                self.require_disabled_reservation(policy)?;
             }
-
             if existing_job.is_some() && existing_policy.is_none() {
                 return Err(Error::conflict(
                     "bucket auto-index deletion must finish before enable",
                 ));
             }
             self.check_unshared_bucket_table(&policy_id, &target_table)?;
-            let trusted;
+
             match &existing_job {
                 Some(job)
                     if existing_table
@@ -230,19 +261,16 @@ impl AutoRagRuntime {
                             && intent.incarnation == schema.incarnation
                     })
                 }) => {}
-                None if creation.is_none() => {
-                    let prev = existing_policy.ok_or_else(|| unowned_table(&target_table))?;
-                    if worker.has_disabled_bucket_reservation(&policy_id)? {
-                        return Err(unowned_table(&target_table));
-                    }
-                    let schema = existing_table
-                        .as_ref()
-                        .ok_or_else(|| unowned_table(&target_table))?;
-                    trusted = self.trusted_legacy_policy(prev, req.provider_id.as_deref())?;
-                    existing_job = Some(self.adopt_legacy_bucket_job(&trusted, schema)?);
-                    existing_policy = Some(&trusted);
-                }
                 _ => return Err(unowned_table(&target_table)),
+            }
+
+            if !req.enabled && existing_job.as_ref().is_some_and(|job| !job.owned) {
+                if req.provider_id.is_some() {
+                    return Err(unowned_table(&target_table));
+                }
+                self.remove_bucket_policy(&policy_id, observed, &mut epoch_guard)?;
+                worker.delete_bucket_job(&req.bucket)?;
+                return self.get_bucket_auto_index(&req.bucket);
             }
 
             if let Some(job) = &existing_job
@@ -251,7 +279,7 @@ impl AutoRagRuntime {
                     existing_policy.and_then(|policy| policy.provider_id.as_ref()) != Some(id)
                 })
             {
-                return Err(auto_index_legacy_table_not_owned(&target_table));
+                return Err(unowned_table(&target_table));
             }
             let mut next_policy =
                 build_toggle_policy(&policy_id, &target_table, req, existing_policy, now)?;
@@ -275,7 +303,7 @@ impl AutoRagRuntime {
                 && !job.owned
                 && new_fp != job.active_provider_fingerprint
             {
-                return Err(auto_index_legacy_table_not_owned(&target_table));
+                return Err(unowned_table(&target_table));
             }
 
             if !req.enabled {
@@ -524,13 +552,9 @@ impl AutoRagRuntime {
                     )
                 }
                 None => {
-                    let state = if policy.enabled {
-                        BucketAutoIndexPhase::Ready
-                    } else {
-                        BucketAutoIndexPhase::Disabled
-                    };
+                    self.require_disabled_reservation(&policy)?;
                     (
-                        state,
+                        BucketAutoIndexPhase::Disabled,
                         stats.indexed_objects,
                         0,
                         stats.failed_events,
@@ -613,7 +637,7 @@ impl AutoRagRuntime {
         if let Some(job) = &job
             && !job.owned
         {
-            return Err(auto_index_legacy_table_not_owned(&job.target_table));
+            return Err(unowned_table(&job.target_table));
         }
         let catalog = self.catalog_port();
         if let Some(job) = &mut job {
@@ -646,8 +670,8 @@ impl AutoRagRuntime {
             }
         }
         if let Some(policy) = &existing {
-            if job.is_none() && creation.is_none() && policy.enabled {
-                return Err(auto_index_legacy_table_not_owned(&policy.target_table));
+            if job.is_none() && creation.is_none() {
+                self.require_disabled_reservation(policy)?;
             }
             self.remove_bucket_policy(&policy_id, existing, &mut epoch_guard)?;
         }

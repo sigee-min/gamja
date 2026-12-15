@@ -91,28 +91,15 @@ impl KvEngine {
         Ok(self.get_raw_meta(pk)?.filter(|m| m.is_live(now)))
     }
 
-    /// BeginsWith gives an exclusive prefix end. Fixed-width hex sorts numerically.
-    pub(super) fn highest_retained_version(&self, pk: &str) -> Result<u64, RespValue> {
-        let mut highest = 0;
-        for prefix in schema::SUBROW_PREFIXES {
-            let mut req =
-                self.partition_query(pk, QuerySkFilter::BeginsWith(prefix), 1, None, false);
-            req.projection_expr = Some(ATTR_SK.into());
-            let page = self.table.query(&req).map_err(map_table_err)?;
-            match page.items.as_slice() {
-                [item] => match item.get(ATTR_SK) {
-                    Some(AttributeValue::S(sk)) if sk.starts_with(prefix) => {
-                        let version = schema::parse_subrow_version(sk)
-                            .ok_or_else(|| RespValue::error("ERR corrupt collection generation"))?;
-                        highest = highest.max(version);
-                    }
-                    _ => return Err(RespValue::error("ERR invalid generation key")),
-                },
-                [] if page.last_evaluated_key.is_none() && page.scanned_count == 0 => {}
-                _ => return Err(RespValue::error("ERR incomplete generation lookup")),
-            }
+    /// A missing watermark permits initialization only on a clean partition.
+    pub(super) fn require_empty_partition(&self, pk: &str) -> Result<(), RespValue> {
+        let mut req = self.partition_query(pk, QuerySkFilter::All, 1, None, false);
+        req.projection_expr = Some(ATTR_SK.into());
+        let page = self.table.query(&req).map_err(map_table_err)?;
+        if !page.items.is_empty() || page.last_evaluated_key.is_some() || page.scanned_count != 0 {
+            return Err(RespValue::error("ERR missing generation watermark"));
         }
-        Ok(highest)
+        Ok(())
     }
 
     /// A collection edit and its root revision commit atomically. Only
@@ -299,7 +286,7 @@ pub(crate) fn conflict_err() -> RespValue {
     RespValue::error("ERR concurrent modification conflict; retry command")
 }
 
-fn map_table_err(err: model::Error) -> RespValue {
+pub(super) fn map_table_err(err: model::Error) -> RespValue {
     RespValue::error(format!("ERR backend storage error: {err}"))
 }
 

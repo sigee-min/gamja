@@ -215,39 +215,24 @@ pub fn decode_bucket_job(bytes: &[u8]) -> Result<BucketAutoIndexJobRecord> {
         }
     };
     let updated_at_ms = r.read_u64(ENDIAN)?;
-    let (owned, activated_at) = if r.remaining().is_empty() {
-        // Old generation-zero records did not distinguish creation from legacy adoption.
-        // Treat ambiguous ownership as borrowed so an upgrade cannot drop a legacy table.
-        let mut activation = 0;
-        for ret in &mut retiring_generations {
-            ret.owned = ret.generation != 0;
-            if ret.swapped_at_ms != ret.drain_until_ms {
-                ret.activated_at = Some(activation);
-                activation = ret.swapped_at_ms;
-            }
+    let owned = r.read_bool()?;
+    let activated_at = r.read_u64(ENDIAN)?;
+    for ret in &mut retiring_generations {
+        if r.read_bool()? {
+            ret.activated_at = Some(r.read_u64(ENDIAN)?);
         }
-        (active_generation != 0, activation)
-    } else {
-        let owned = r.read_bool()?;
-        let activated_at = r.read_u64(ENDIAN)?;
-        for ret in &mut retiring_generations {
-            if r.read_bool()? {
-                ret.activated_at = Some(r.read_u64(ENDIAN)?);
+        ret.owned = r.read_bool()?;
+        ret.state = match r.read_u8()? {
+            0 => GenerationRetirement::Pending,
+            1 => GenerationRetirement::Retiring,
+            2 => GenerationRetirement::Dropped,
+            _ => {
+                return Err(Error::corruption(
+                    "invalid auto-index generation retirement state",
+                ));
             }
-            ret.owned = r.read_bool()?;
-            ret.state = match r.read_u8()? {
-                0 => GenerationRetirement::Pending,
-                1 => GenerationRetirement::Retiring,
-                2 => GenerationRetirement::Dropped,
-                _ => {
-                    return Err(Error::corruption(
-                        "invalid auto-index generation retirement state",
-                    ));
-                }
-            };
-        }
-        (owned, activated_at)
-    };
+        };
+    }
     r.finish()?;
     Ok(BucketAutoIndexJobRecord {
         bucket,

@@ -59,7 +59,7 @@ fn root(name: &str, sk: &str, version: u64) -> Item {
 }
 
 #[test]
-fn legacy_expiry_demotion_ambiguous_release_and_stale_replay() -> Result<()> {
+fn expiry_demotion_ambiguous_release_and_stale_replay() -> Result<()> {
     let cluster = K4TableCluster::new("kv-retire")?;
     let s = cluster.shard_for_pk(NAME);
     let fault = Arc::new(Fault {
@@ -82,10 +82,13 @@ fn legacy_expiry_demotion_ambiguous_release_and_stale_replay() -> Result<()> {
         .tables[0]
         .table_id;
     let pk = KeyScalar::String(NAME.into());
-    let mut legacy = root(NAME, WATERMARK_SK, 1);
-    legacy.insert(ATTR_TTL_SECS.into(), A::N("2".into()));
-    legacy.insert(ATTR_EXP_MS.into(), A::N("2000".into()));
-    put(&engine, id, legacy.clone())?;
+    let mut fence = row(WATERMARK_SK);
+    fence.insert(HIGH.into(), A::N("7".into()));
+    put(&engine, id, fence)?;
+    let mut expiring = root(NAME, META_SK, 7);
+    expiring.insert(ATTR_TTL_SECS.into(), A::N("2".into()));
+    expiring.insert(ATTR_EXP_MS.into(), A::N("2000".into()));
+    put(&engine, id, expiring.clone())?;
     let old = "L:0000000000000007:8000000000000000";
     let later = "E:0000000000000006:62";
     put(&engine, id, row(later))?;
@@ -97,10 +100,7 @@ fn legacy_expiry_demotion_ambiguous_release_and_stale_replay() -> Result<()> {
     let reap = || TtlReaper::new(&engine).reap_expired_once(id, 2, 1);
     fault.demote.store(true, Ordering::SeqCst);
     assert!(reap().is_err());
-    assert_eq!(
-        get(&engine, id, slot(&pk, WATERMARK_SK), true)?,
-        Some(legacy)
-    );
+    assert_eq!(get(&engine, id, slot(&pk, META_SK), true)?, Some(expiring));
     assert!(queue()?.entries.is_empty());
     assert_eq!(reap()?, 1);
     let mark = get(&engine, id, slot(&pk, WATERMARK_SK), true)?.unwrap();
@@ -434,4 +434,39 @@ fn drop_replays_pending_release_after_failed_commit() -> Result<()> {
     assert_eq!(slab_live_extent_count(&cluster.slab), 0);
     assert_eq!(cluster.slab.cas_index().live_bytes(), 0);
     Ok(())
+}
+
+#[test]
+fn ttl_cannot_convert_or_delete_an_old_watermark_slot() -> Result<()> {
+    let cluster = K4TableCluster::new("kv-invalid-mark")?;
+    let engine = &cluster.primary_engines[cluster.shard_for_pk(NAME)];
+    let id = engine
+        .ensure_platform_tables(&EnsurePlatformTablesRequest {
+            tables: vec![kvstore_data_spec()],
+        })?
+        .tables[0]
+        .table_id;
+    let key = slot(&KeyScalar::String(NAME.into()), WATERMARK_SK);
+    let mut legacy = root(NAME, WATERMARK_SK, 1);
+    legacy.insert(ATTR_TTL_SECS.into(), A::N("2".into()));
+    legacy.insert(ATTR_EXP_MS.into(), A::N("2000".into()));
+    let row_key = keys::row_key(id, &key)?;
+    let ttl_key = keys::ttl_key(id, 2, &key)?;
+    let ctx = WriteContext {
+        table_id: id,
+        kind: WriteOpKind::BatchWrite,
+    };
+    engine.execute_write_tx(id, &ctx, |tx| {
+        let bytes = crate::engine::codec::encode_row_for_write_tx(tx, &legacy, None)?;
+        tx.put(&row_key, &bytes)?;
+        tx.put(&ttl_key, &[1])
+    })?;
+    let before = engine.store().snapshot()?;
+    assert!(TtlReaper::new(engine).reap_expired_once(id, 2, 1).is_err());
+    let after = engine.store().snapshot()?;
+    for k in [row_key, ttl_key] {
+        assert!(before.get(&k)?.is_some());
+        assert_eq!(before.get(&k)?.as_deref(), after.get(&k)?.as_deref());
+    }
+    assert_empty(engine, &keys::kv_retirement_prefix(id)?)
 }
