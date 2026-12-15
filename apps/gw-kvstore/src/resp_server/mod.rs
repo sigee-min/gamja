@@ -165,7 +165,6 @@ impl RespServerLimits {
 
 /// Configuration for the RESP listener and its connections.
 pub struct RespServerConfig {
-    pub cluster: String,
     pub tls: RespTlsAcceptor,
     pub limits: RespServerLimits,
 }
@@ -175,7 +174,6 @@ pub struct RespServer {
     pub(crate) engine: Arc<KvEngine>,
     pub(crate) pubsub: Arc<PubSubBroker>,
     pub(crate) auth: Arc<KvAuthVerifier>,
-    pub(crate) cluster: String,
     pub(crate) tls: RespTlsAcceptor,
     pub(crate) limits: RespServerLimits,
     pub(crate) plane: Arc<PlaneIsolation>,
@@ -196,7 +194,6 @@ impl RespServer {
             engine,
             pubsub,
             auth,
-            cluster: config.cluster,
             tls: config.tls,
             limits: config.limits,
             plane,

@@ -780,21 +780,25 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 10. Connect through the endpoint returned by CreateCluster in RESP2 and
-    // RESP3. The shared Edge endpoint has namespace-scoped sessions until #1452.
-    let resp_host = advertised.to_string();
-    let acme_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &resp_host,
-        region: "us-east-1",
-        service: "elasticache",
-        user: "app-a",
-        access_key: &acme_ak,
-        secret_key: &acme_sk,
-        session_token: None,
-        epoch_secs: now_secs(),
-        expires_secs: 300,
-    });
+    // RESP3. The signed host selects a catalog entry independently of the socket.
+    stack.create_cluster("beta", "native-c1");
+    let token = |cluster: &str, user: &str, ak: &str, sk: &str| {
+        generate_kvstore_auth_token(&PresignTokenParams {
+            host_port: cluster,
+            region: "us-east-1",
+            service: "elasticache",
+            user,
+            access_key: ak,
+            secret_key: sk,
+            session_token: None,
+            epoch_secs: now_secs(),
+            expires_secs: 300,
+        })
+    };
+    let acme = |id: &str| token(id, "app-a", &acme_ak, &acme_sk);
+    let acme_tok = acme("native-c1");
     let beta_tok = generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &resp_host,
+        host_port: "native-c1",
         region: "us-east-1",
         service: "kvstore",
         user: "app-b",
@@ -851,8 +855,36 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         cli_b.cmd(&["GET", "shared-key"]).await,
         RespValue::bulk("beta-only")
     );
-    drop((cli_a, cli_a3, cli_b));
+    let ec = acme("ec-c2");
+    let mut ec2 = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
+    assert_eq!(ec2.cmd(&["AUTH", "app-a", &ec]).await, RespValue::ok());
+    assert_eq!(ec2.cmd(&["GET", "shared-key"]).await, RespValue::Null);
+    assert_eq!(ec2.cmd(&["SET", "shared-key", "ec"]).await, RespValue::ok());
+    let mut ec3 = RespTestClient::connect_server_tls(advertised, &stack.ca_pem).await;
+    assert!(matches!(
+        ec3.cmd(&["HELLO", "3", "AUTH", "app-a", &ec]).await,
+        RespValue::Map(_)
+    ));
+    assert_eq!(ec3.cmd(&["GET", "shared-key"]).await, RespValue::bulk("ec"));
+    assert!(matches!(
+        cli_a.cmd(&["AUTH", "app-a", &ec]).await,
+        RespValue::SimpleError(_)
+    ));
+    assert_eq!(
+        cli_a.cmd(&["GET", "shared-key"]).await,
+        RespValue::bulk("acme-secret")
+    );
 
+    Box::pin(check_cluster_binding(
+        &stack,
+        acme,
+        &acme_tok,
+        &ec,
+        &acme_jwt,
+        token("native-c1", "app-a", &denied_ak, &denied_sk),
+    ))
+    .await;
+    drop((cli_a, cli_a3, cli_b));
     // 11. Delete clusters via DeleteCacheCluster and native DELETE /v1/kvstore/clusters/{id}.
     let del_ec = b"Action=DeleteCacheCluster&CacheClusterId=ec-c2".to_vec();
     let hdrs = sign_sigv4_headers(
@@ -877,6 +909,13 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    assert_eq!(ec2.cmd(&["GET", "shared-key"]).await, RespValue::bulk("ec"));
+    let mut fresh = stack.connect_pod_a_tls().await;
+    assert!(matches!(
+        fresh.cmd(&["AUTH", "app-a", &ec]).await,
+        RespValue::SimpleError(_)
+    ));
+    drop((fresh, ec2, ec3));
     let (st, list_raw) = send_h2_mtls(
         api_addr,
         &edge_tls,
@@ -891,6 +930,125 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     assert_eq!(list_json["clusters"].as_array().unwrap().len(), 0);
 
     stack.shutdown().await;
+}
+
+async fn check_cluster_binding(
+    stack: &LiveKvStoreStack,
+    acme: impl Fn(&str) -> String,
+    acme_tok: &str,
+    ec: &str,
+    acme_jwt: &str,
+    denied: String,
+) {
+    for id in ["Native-c1", "01", "1"] {
+        stack.create_cluster("acme", id);
+    }
+    for invalid in [
+        acme("absent"),
+        acme("bad:id"),
+        acme("native-c1:443"),
+        acme("u@native-c1"),
+        acme("%6eative-c1"),
+        acme_tok.replacen("native-c1", "Native-c1", 1),
+        denied,
+    ] {
+        let mut bad = stack.connect_pod_a_tls().await;
+        assert!(matches!(
+            bad.cmd(&["AUTH", "app-a", &invalid]).await,
+            RespValue::SimpleError(_)
+        ));
+        assert!(
+            matches!(bad.cmd(&["GET","shared-key"]).await,RespValue::SimpleError(e) if e.starts_with(b"NOAUTH"))
+        );
+    }
+    for id in ["Native-c1", "01", "1"] {
+        let mut c = stack.connect_pod_a_tls().await;
+        assert_eq!(c.cmd(&["AUTH", "app-a", &acme(id)]).await, RespValue::ok());
+        assert_eq!(c.cmd(&["GET", "shared-key"]).await, RespValue::Null);
+        assert_eq!(c.cmd(&["SET", "shared-key", id]).await, RespValue::ok());
+        stack.catalog().delete_cluster("acme", id).unwrap();
+    }
+    let mut sub = stack.connect_pod_b_edge_mtls().await;
+    assert!(matches!(
+        sub.cmd(&["HELLO", "3", "AUTH", "native-c1", acme_jwt])
+            .await,
+        RespValue::Map(_)
+    ));
+    for cmd in ["SUBSCRIBE", "PSUBSCRIBE"] {
+        assert!(matches!(sub.cmd(&[cmd, "scope"]).await, RespValue::Push(_)));
+    }
+    assert_eq!(sub.cmd(&["SELECT", "0"]).await, RespValue::ok());
+    assert!(matches!(
+        sub.cmd(&["SELECT", "1"]).await,
+        RespValue::SimpleError(_)
+    ));
+    assert!(matches!(
+        sub.cmd(&["UNSUBSCRIBE", "scope"]).await,
+        RespValue::Push(_)
+    ));
+    assert!(matches!(
+        sub.cmd(&["SELECT", "1"]).await,
+        RespValue::SimpleError(_)
+    ));
+    let mut publisher = stack.connect_pod_a_tls().await;
+    assert_eq!(publisher.cmd(&["AUTH", "app-a", ec]).await, RespValue::ok());
+    assert_eq!(
+        publisher.cmd(&["PUBLISH", "scope", "other-cluster"]).await,
+        RespValue::integer(0)
+    );
+    let mut same = stack.connect_pod_a_tls().await;
+    assert_eq!(
+        same.cmd(&["AUTH", "app-a", acme_tok]).await,
+        RespValue::ok()
+    );
+    assert_eq!(same.cmd(&["SELECT", "1"]).await, RespValue::ok());
+    assert_eq!(
+        same.cmd(&["PUBLISH", "scope", "other-db"]).await,
+        RespValue::integer(0)
+    );
+    assert_eq!(same.cmd(&["SELECT", "0"]).await, RespValue::ok());
+    assert_eq!(
+        same.cmd(&["PUBLISH", "scope", "correct"]).await,
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        sub.read_frame_timeout(std::time::Duration::from_secs(2))
+            .await,
+        Some(RespValue::Push(vec![
+            RespValue::bulk("pmessage"),
+            RespValue::bulk("scope"),
+            RespValue::bulk("scope"),
+            RespValue::bulk("correct")
+        ]))
+    );
+    assert!(matches!(
+        sub.cmd(&["PUNSUBSCRIBE", "scope"]).await,
+        RespValue::Push(_)
+    ));
+    assert_eq!(sub.cmd(&["SELECT", "1"]).await, RespValue::ok());
+
+    assert!(matches!(
+        sub.cmd(&["SUBSCRIBE", "scope"]).await,
+        RespValue::Push(_)
+    ));
+    assert_eq!(
+        same.cmd(&["PUBLISH", "scope", "old-db"]).await,
+        RespValue::integer(0)
+    );
+    assert_eq!(same.cmd(&["SELECT", "1"]).await, RespValue::ok());
+    assert_eq!(
+        same.cmd(&["PUBLISH", "scope", "new-db"]).await,
+        RespValue::integer(0)
+    );
+    assert_eq!(
+        sub.read_frame_timeout(std::time::Duration::from_secs(2))
+            .await,
+        Some(RespValue::Push(vec![
+            RespValue::bulk("message"),
+            RespValue::bulk("scope"),
+            RespValue::bulk("new-db")
+        ]))
+    );
 }
 
 #[tokio::test]

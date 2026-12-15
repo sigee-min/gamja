@@ -87,6 +87,15 @@ pub(crate) fn validate_tenant(namespace: &str, cluster: &str) -> Result<(), Resp
 }
 
 impl Keyspace {
+    /// Scope for connections that have not selected another database.
+    pub fn new(namespace: impl Into<String>, cluster: impl Into<String>) -> Self {
+        Self {
+            namespace: namespace.into(),
+            cluster: cluster.into(),
+            db: 0,
+        }
+    }
+
     /// Validate keyspace bounds and delimiter safety fail-closed.
     pub fn validate(&self) -> Result<(), RespValue> {
         validate_tenant(&self.namespace, &self.cluster)?;

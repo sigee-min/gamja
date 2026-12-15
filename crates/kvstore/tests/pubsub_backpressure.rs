@@ -72,9 +72,9 @@ impl contracts::test_support::TestTablePort for FaultingTablePort {
         let mode = match self.mode.load(Ordering::SeqCst) {
             MODE_MIXED_STRIPES => {
                 let pk = req.key_condition.expr_attr_values.get(":pk");
-                if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0))) {
+                if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 0))) {
                     MODE_ALWAYS_RESOURCE_EXHAUSTED
-                } else if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 1))) {
+                } else if pk == Some(&AttributeValue::S(pubsub_pk("tenant-a", "default", 0, 1))) {
                     MODE_BACKEND_ERROR
                 } else {
                     MODE_OK

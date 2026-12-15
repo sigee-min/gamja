@@ -9,7 +9,7 @@ mod common;
 use common::{
     LiveKvStoreStack, PresignTokenParams, generate_kvstore_auth_token, mint_akia_key_in_ns,
 };
-use gamja_gw_kvstore::{KvGatewayNode, PREAUTH_MIN_CONN_CHARGE};
+use gamja_gw_kvstore::PREAUTH_MIN_CONN_CHARGE;
 use kvstore::RespValue;
 use pki::now_secs;
 use std::{
@@ -21,16 +21,16 @@ use std::{
     time::Duration,
 };
 
-async fn tenant_token(stack: &LiveKvStoreStack, ns: &str, pod: &KvGatewayNode) -> String {
+async fn tenant_token(stack: &LiveKvStoreStack, ns: &str) -> String {
     let policy = format!(
-        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:{ns}:user:default/*"}}]}}"#
+        r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"kvstore:Connect","Resource":"arn:gamja:kvstore:us-east-1:{ns}:cluster:default"}}]}}"#
     );
     let (ak, sk) =
         mint_akia_key_in_ns(&stack.id_authority, ns, &format!("{ns}-user"), &policy).await;
+    stack.create_cluster(ns, "default");
     stack.sync_all_pods_authz();
-    let host = format!("127.0.0.1:{}", pod.resp_addr().port());
     generate_kvstore_auth_token(&PresignTokenParams {
-        host_port: &host,
+        host_port: "default",
         region: "us-east-1",
         service: "kvstore",
         user: "u",
@@ -57,8 +57,8 @@ fn is_error(v: &RespValue) -> bool {
 #[tokio::test]
 async fn e2e_ordered_mixed_pipeline_large_replies_and_cross_tenant_scan() {
     let stack = LiveKvStoreStack::start().await;
-    let tok_a = tenant_token(&stack, "tenant-scan-a", &stack.pod_a).await;
-    let tok_b = tenant_token(&stack, "tenant-scan-b", &stack.pod_a).await;
+    let tok_a = tenant_token(&stack, "tenant-scan-a").await;
+    let tok_b = tenant_token(&stack, "tenant-scan-b").await;
     let mut a = stack.connect_pod_a_tls().await;
     let mut b = stack.connect_pod_a_tls().await;
     assert_eq!(a.cmd(&["AUTH", "u", &tok_a]).await, RespValue::ok());
@@ -173,7 +173,7 @@ async fn e2e_ordered_mixed_pipeline_large_replies_and_cross_tenant_scan() {
 #[tokio::test]
 async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() {
     let stack = LiveKvStoreStack::start_with(|cfg| cfg.idle_timeout_seconds = 1).await;
-    let tok = tenant_token(&stack, "tenant-subs", &stack.pod_a).await;
+    let tok = tenant_token(&stack, "tenant-subs").await;
     let broker = Arc::clone(stack.pod_a.pubsub());
     let mut r2 = stack.connect_pod_a_tls().await;
     let mut r3 = stack.connect_pod_a_tls().await;
@@ -278,7 +278,7 @@ async fn e2e_version_aware_subscribed_mode_release_and_stalled_write_deadline() 
 #[tokio::test]
 async fn large_ack_groups_resume_in_order_with_and_without_a_registration() {
     let stack = LiveKvStoreStack::start_with(|cfg| cfg.idle_timeout_seconds = 1).await;
-    let token = tenant_token(&stack, "tenant-acks", &stack.pod_a).await;
+    let token = tenant_token(&stack, "tenant-acks").await;
     let mut client = stack.connect_pod_a_tls().await;
     assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
     let names: Vec<_> = (0..600).map(|i| format!("{i:0512}")).collect();
@@ -344,7 +344,7 @@ async fn large_ack_groups_resume_in_order_with_and_without_a_registration() {
 async fn streamed_engine_replies_match_wire_in_both_versions() {
     use kvstore::{RespVersion, encode_frame};
     let stack = LiveKvStoreStack::start().await;
-    let token = tenant_token(&stack, "tenant-wire", &stack.pod_a).await;
+    let token = tenant_token(&stack, "tenant-wire").await;
     let a = "a".repeat(48 * 1024);
     let b = "b".repeat(48 * 1024);
     for version in [RespVersion::Resp2, RespVersion::Resp3] {
@@ -390,7 +390,7 @@ async fn streamed_engine_replies_match_wire_in_both_versions() {
 #[tokio::test]
 async fn hello_and_client_names_share_byte_limits_and_preserve_state() {
     let stack = LiveKvStoreStack::start().await;
-    let token = tenant_token(&stack, "tenant-names", &stack.pod_a).await;
+    let token = tenant_token(&stack, "tenant-names").await;
     let mut client = stack.connect_pod_a_tls().await;
     assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());
     let valid = "é".repeat(64);
@@ -423,7 +423,7 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
         cfg.handshake_timeout_seconds = 3;
     })
     .await;
-    let tok = tenant_token(&stack, "tenant-preauth", &stack.pod_a).await;
+    let tok = tenant_token(&stack, "tenant-preauth").await;
     let budget = Arc::clone(stack.pod_a.preauth_budget());
     assert_eq!(budget.used(), 0);
 
@@ -486,7 +486,7 @@ async fn e2e_preauth_budget_accounts_live_buffers_until_auth() {
 #[tokio::test]
 async fn e2e_partial_unsubscribe_during_concurrent_delivery_is_ordered_and_bounded() {
     let stack = LiveKvStoreStack::start().await;
-    let tok = tenant_token(&stack, "tenant-unsub", &stack.pod_a).await;
+    let tok = tenant_token(&stack, "tenant-unsub").await;
     let broker = Arc::clone(stack.pod_a.pubsub());
     let mut sub = stack.connect_pod_a_tls().await;
     let mut publisher = stack.connect_pod_a_tls().await;
@@ -606,7 +606,7 @@ async fn e2e_partial_unsubscribe_during_concurrent_delivery_is_ordered_and_bound
 async fn pipeline_collection_respects_buffered_and_same_chunk_replies() {
     use kvstore::{RespVersion, encoded_len};
     let stack = LiveKvStoreStack::start().await;
-    let token = tenant_token(&stack, "tenant-budget", &stack.pod_a).await;
+    let token = tenant_token(&stack, "tenant-budget").await;
     for version in [RespVersion::Resp2, RespVersion::Resp3] {
         let mut client = stack.connect_pod_a_tls().await;
         assert_eq!(client.cmd(&["AUTH", "u", &token]).await, RespValue::ok());

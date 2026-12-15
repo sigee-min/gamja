@@ -121,7 +121,7 @@ impl PubSubBroker {
         self.state.read().await.active_pollers.len()
     }
 
-    /// Register a new bounded subscriber connection scoped to `(namespace, cluster)`.
+    /// Register a new bounded subscriber connection scoped to `(namespace, cluster, db)`.
     pub async fn register_subscriber(
         &self,
         scope: PubSubScope,

@@ -122,7 +122,7 @@ impl KvGatewayNode {
         let auth_verifier = Arc::new(KvAuthVerifier::new(
             KvAuthVerifierConfig {
                 region: config.region.clone(),
-                cluster: config.cluster.clone(),
+                store: Arc::clone(&control_store),
                 role_claim: config.authz.role_claim.clone(),
                 max_clock_skew_secs: config.max_clock_skew_seconds,
                 allow_loopback_plaintext_auth: config.auth.allow_insecure_loopback,
@@ -146,7 +146,6 @@ impl KvGatewayNode {
             Arc::clone(&pubsub),
             auth_verifier,
             RespServerConfig {
-                cluster: config.cluster.clone(),
                 tls: tls_acceptor,
                 limits,
             },

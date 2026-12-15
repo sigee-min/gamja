@@ -638,6 +638,7 @@ async fn active_joins_wait_for_a_fresh_pass_while_existing_routes_stay_live() {
     let pk = pubsub_pk(
         &scope().namespace,
         &scope().cluster,
+        scope().db,
         channel_stripe(channel.as_bytes()),
     );
     let visible = || {
@@ -759,7 +760,7 @@ async fn platform_wire_budget_covers_large_history_and_fresh_pages() {
     let clock = Arc::new(MockClock::new(T0));
     let reader = broker("reader", &table, &clock);
     let channel = "large";
-    let pk = pubsub_pk("tenant-a", "default", channel_stripe(channel.as_bytes()));
+    let pk = pubsub_pk("tenant-a", "default", 0, channel_stripe(channel.as_bytes()));
     let payload = vec![1; MAX_ITEM_BYTES - 256];
     for seq in 1..=PUBSUB_PAGE_ROWS as u32 + 1 {
         PubSubRow::build(&scope(), channel, &payload, T0, seq, "history")

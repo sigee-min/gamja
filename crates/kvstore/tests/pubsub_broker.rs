@@ -218,7 +218,15 @@ async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
 
     // Verify exact `_gamja.kvstore.pubsub` row format and 30s TTL.
     let expected_stripe = channel_stripe(b"chat.room1");
-    let expected_pk = pubsub_pk("tenant-a", "prod", expected_stripe);
+    let expected_pk = pubsub_pk("tenant-a", "prod", 0, expected_stripe);
+    assert_eq!(
+        expected_pk,
+        format!("P:tenant-a:prod:0:{expected_stripe:02}")
+    );
+    assert_eq!(
+        pubsub_pk("tenant-a", "prod", 12, 3),
+        "P:tenant-a:prod:12:03"
+    );
     assert_eq!(table.row_count(), 1);
     let rows = table.rows_for_pk(&expected_pk);
     assert_eq!(rows.len(), 1);
