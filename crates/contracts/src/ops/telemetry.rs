@@ -148,7 +148,7 @@ pub struct ReadWriteSeries {
     pub h6: Vec<ReadWritePoint>,
 }
 
-/// QoS lane pipe & QUIC transport breakdown.
+/// QoS lane counts and credit stalls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QosPipeStats {
@@ -156,7 +156,6 @@ pub struct QosPipeStats {
     pub p1: u64,
     pub p2: u64,
     pub credit_stalls: u64,
-    pub quic_pct: f64,
 }
 
 /// Per-cell Micro-Store health & memory lease summary (capped at 64 cells).

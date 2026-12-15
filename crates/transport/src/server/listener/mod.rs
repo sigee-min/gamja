@@ -8,8 +8,8 @@ pub use accept::PreboundListener;
 use super::{
     BlockServices, MultiplexServices, ObjectServices, ServerConfig, ServerState, auth, block,
 };
-use crate::{metrics::RpcMetrics, rpc::quic::QuicProfile, wire};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::{metrics::RpcMetrics, wire};
+use arc_swap::ArcSwap;
 use contracts::{
     ObjectService,
     block::{BlockOwner, ReadySectorPairing},
@@ -22,9 +22,6 @@ use tokio::sync::{Notify, Semaphore, oneshot};
 pub struct ServerHandle {
     address: std::net::SocketAddr,
     tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
-    quic: Arc<ArcSwapOption<quinn::Endpoint>>,
-    quic_profile: QuicProfile,
-    request_timeout: Duration,
     allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
     runtime_handle: tokio::runtime::Handle,
@@ -35,11 +32,6 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub fn address(&self) -> std::net::SocketAddr {
         self.address
-    }
-
-    /// Configured QUIC flow-control workload profile for this listener.
-    pub fn quic_profile(&self) -> QuicProfile {
-        self.quic_profile
     }
 
     pub fn rpc_metrics(&self) -> Arc<RpcMetrics> {
@@ -66,12 +58,7 @@ impl ServerHandle {
         };
         tls::reload_tls(
             slot,
-            &self.quic,
-            tls::TlsReloadConfig {
-                quic_profile: self.quic_profile,
-                request_timeout: self.request_timeout,
-                allow_unauthenticated_client: self.allow_unauthenticated_client,
-            },
+            self.allow_unauthenticated_client,
             certificate_pem,
             key_pem,
             client_ca_pem,
@@ -127,8 +114,7 @@ pub fn start_multiplex_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = pki::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    let quic_tls = pki::tls::server_rpc_config(certificate_pem, key_pem, client_ca_pem, false)?;
-    start_multiplex_internal_opts(config, services, Some(tls), Some(quic_tls), false)
+    start_multiplex_internal(config, services, Some(tls))
 }
 
 /// Start a `:7443` `gamja-controller` mTLS listener supporting optional client certs strictly for
@@ -142,7 +128,7 @@ pub fn start_controller_tls(
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
     let tls = pki::tls::server_with_client_auth(certificate_pem, key_pem, client_ca_pem, true)?;
-    start_multiplex_internal_opts(config, services, Some(tls), None, true)
+    start_multiplex_internal_opts(config, services, Some(tls), true)
 }
 
 pub(crate) fn start_control(
@@ -235,7 +221,7 @@ pub fn start_block_tls(
 pub(crate) fn start_replication_server(
     config: ServerConfig,
     quorum: Option<Arc<dyn QuorumReplica>>,
-    tls: Option<(tokio_rustls::TlsAcceptor, Arc<rustls::ServerConfig>)>,
+    tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
     if quorum.is_none() {
         return Err(Error::InvalidArgument(
@@ -251,11 +237,7 @@ pub(crate) fn start_replication_server(
     if let Some(quorum) = quorum {
         services = services.with_quorum(quorum);
     }
-    let (acceptor, quic_cfg) = match tls {
-        Some((a, q)) => (Some(a), Some(q)),
-        None => (None, None),
-    };
-    start_multiplex_internal_opts(config, services, acceptor, quic_cfg, false)
+    start_multiplex_internal(config, services, tls)
 }
 
 fn start_multiplex_internal(
@@ -263,14 +245,13 @@ fn start_multiplex_internal(
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> Result<ServerHandle> {
-    start_multiplex_internal_opts(config, services, tls, None, false)
+    start_multiplex_internal_opts(config, services, tls, false)
 }
 
 fn start_multiplex_internal_opts(
     mut config: ServerConfig,
     services: MultiplexServices,
     tls: Option<tokio_rustls::TlsAcceptor>,
-    quic_tls: Option<Arc<rustls::ServerConfig>>,
     allow_unauthenticated_client: bool,
 ) -> Result<ServerHandle> {
     if services.is_empty() {
@@ -292,23 +273,11 @@ fn start_multiplex_internal_opts(
     } else {
         None
     };
-    let wants_udp = quic_tls.is_some() && !is_http_controller;
-    let (listener, address, udp_socket) = match config.prebound_listener.take() {
-        Some(prebound) => {
-            let (tcp, addr, udp) = prebound.into_parts();
-            tcp.set_nonblocking(true)?;
-            let udp = if wants_udp {
-                match udp {
-                    Some(sock) => Some(sock),
-                    None => Some(std::net::UdpSocket::bind(addr)?),
-                }
-            } else {
-                None
-            };
-            (tcp, addr, udp)
-        }
-        None => accept::bind_tcp_and_optional_udp(config.bind, wants_udp)?,
+    let listener = match config.prebound_listener.take() {
+        Some(listener) => listener,
+        None => PreboundListener::bind(config.bind)?,
     };
+    let address = listener.addr();
     let io_workers = resolve_server_io_workers(&config);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(io_workers)
@@ -318,7 +287,6 @@ fn start_multiplex_internal_opts(
         .enable_all()
         .build()?;
     let shutdown_timeout = config.request_timeout;
-    let quic_profile = config.quic_profile;
     let checkpoint_interval = services
         .data
         .block
@@ -344,8 +312,6 @@ fn start_multiplex_internal_opts(
     let rpc_metrics = RpcMetrics::new();
     let shared_tls = tls.map(|t| Arc::new(ArcSwap::from_pointee(t)));
     let handle_tls = shared_tls.clone();
-    let shared_quic = Arc::new(ArcSwapOption::empty());
-    let handle_quic = shared_quic.clone();
     let handle_metrics = rpc_metrics.clone();
     let workers = Arc::new(Semaphore::new(config.max_workers));
     let state = Arc::new(ServerState {
@@ -362,27 +328,27 @@ fn start_multiplex_internal_opts(
     });
     let runtime_handle = runtime.handle().clone();
     let (stop, stopped) = oneshot::channel();
-    let thread = accept::spawn_server_thread(accept::ServerLoopParams {
+    let listener = {
+        let _entered = runtime.enter();
+        tokio::net::TcpListener::from_std(listener.into_listener())?
+    };
+    let thread = accept::spawn_server_thread(
         runtime,
-        listener,
-        udp_socket,
-        quic_tls,
-        shared_tls,
-        shared_quic,
-        state,
-        stopped,
-        shutdown_timeout,
-        checkpoint_interval,
-        has_catalog,
-        is_http_controller,
-        allow_unauthenticated_client,
-    })?;
+        accept::ServerLoopParams {
+            listener,
+            shared_tls,
+            state,
+            stopped,
+            shutdown_timeout,
+            checkpoint_interval,
+            has_catalog,
+            is_http_controller,
+            allow_unauthenticated_client,
+        },
+    )?;
     Ok(ServerHandle {
         address,
         tls: handle_tls,
-        quic: handle_quic,
-        quic_profile,
-        request_timeout: shutdown_timeout,
         allow_unauthenticated_client,
         rpc_metrics: handle_metrics,
         runtime_handle,

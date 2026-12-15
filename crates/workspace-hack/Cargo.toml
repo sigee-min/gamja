@@ -50,7 +50,7 @@ futures-task = { version = "0.3.34", default-features = false, features = ["allo
 futures-util = { version = "0.3.34", features = ["alloc", "async-await", "async-await-macro", "channel", "futures-channel", "futures-io", "futures-macro", "futures-sink", "io", "memchr", "sink", "slab", "std"] }
 generic-array = { version = "0.14.7", default-features = false, features = ["more_lengths"] }
 getrandom-0-2 = { package = "getrandom", version = "0.2.17", default-features = false, features = ["std"] }
-getrandom-0-4 = { package = "getrandom", version = "0.4.4", default-features = false, features = ["std", "sys_rng"] }
+getrandom-0-4 = { package = "getrandom", version = "0.4.4", default-features = false, features = ["sys_rng"] }
 hashbrown = { version = "0.17.2", features = ["allocator-api2", "default-hasher", "equivalent", "inline-more", "raw-entry"] }
 hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 http = { version = "1.5.0", features = ["std"] }

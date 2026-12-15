@@ -18,7 +18,7 @@ use model::{DatasetId, ObjectCondition, Result};
 use pki::PeerRole;
 use std::{
     io::{Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket},
     num::NonZeroU64,
     sync::{
         Arc,
@@ -28,57 +28,8 @@ use std::{
     time::Duration,
 };
 
-fn spawn_tcp_forwarder(target: SocketAddr) -> (SocketAddr, Arc<AtomicBool>) {
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tcp, addr) = (0..5)
-        .find_map(|_| {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-            let a = tcp.local_addr().unwrap();
-            let udp = UdpSocket::bind(a).ok()?;
-            udp.set_read_timeout(Some(Duration::from_millis(50)))
-                .unwrap();
-            let su = stop.clone();
-            thread::spawn(move || {
-                let mut b = [0u8; 2048];
-                while !su.load(Ordering::Relaxed) {
-                    let _ = udp.recv_from(&mut b);
-                }
-            });
-            Some((tcp, a))
-        })
-        .expect("bind blackhole");
-    tcp.set_nonblocking(true).unwrap();
-    let st = stop.clone();
-    thread::spawn(move || {
-        while !st.load(Ordering::Relaxed) {
-            match tcp.accept() {
-                Ok((c, _)) => {
-                    let _ = c.set_nonblocking(false);
-                    thread::spawn(move || {
-                        let Ok(u) = TcpStream::connect(target) else {
-                            return;
-                        };
-                        let (mut cr, mut cw) = (c.try_clone().unwrap(), c);
-                        let (mut ur, mut uw) = (u.try_clone().unwrap(), u);
-                        let t1 = thread::spawn(move || {
-                            let _ = std::io::copy(&mut cr, &mut uw);
-                        });
-                        let _ = std::io::copy(&mut ur, &mut cw);
-                        let _ = t1.join();
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10))
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    (addr, stop)
-}
-
 #[test]
-fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
+fn tcp_mux_mtls_streaming_integrity_with_udp_occupied() -> Result<()> {
     let p = mtls_pair("gjrpc01-test", PeerRole::Agent, PeerRole::Agent)?;
     let dir = tempfile::tempdir()?;
     let pool = pool::Pool::create_image(
@@ -86,7 +37,11 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         128 << 20,
         volume::Limits::default(),
     )?;
-    let mut cfg = ServerConfig::mtls(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let listener = crate::PreboundListener::bind_loopback_ephemeral()?;
+    let udp = UdpSocket::bind(listener.addr())?;
+    udp.set_nonblocking(true)?;
+    let mut cfg = ServerConfig::mtls(listener.addr());
+    cfg.prebound_listener = Some(listener);
     cfg.request_timeout = Duration::from_secs(5);
     let srv = start_multiplex_tls(
         cfg,
@@ -108,50 +63,43 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         HeaderValue::from_static("application/x-gamja-rpc"),
     );
 
-    // 1. Primary QUIC mTLS + UDP blackhole automatic TCP mTLS fallback.
-    let ac = crate::AgentClient::with_tls(
-        crate::ClientConfig::mtls(addr),
-        &p.ca_pem,
-        &p.cli_cert,
-        &p.cli_key,
-    )?;
-    let _ = ac.rpc();
     let mut penc = wire::Encoder::request(1);
     penc.metadata(&serde_json::to_vec(&crate::control::Request::Probe).unwrap())?;
     let probe = penc.finish()?;
-    let rpc = RpcClient::new(
-        addr,
-        "127.0.0.1".into(),
-        Some(tls.clone()),
-        Duration::from_secs(5),
-    );
-    assert!(
+    let client = |tls| {
+        RpcClient::with_lanes(
+            addr,
+            "127.0.0.1".into(),
+            Some(tls),
+            Duration::from_secs(5),
+            1,
+        )
+    };
+    let send = |rpc: &RpcClient| {
         rpc.send(
             crate::control::PATH,
             &h,
             RpcRequestBody::Bytes(&probe),
-            Some(probe.len() as u64)
-        )?
-        .status
-            == 200
-            && rpc.is_quic_active()
-    );
-    let (proxy, stop) = spawn_tcp_forwarder(addr);
-    let fb = RpcClient::new(proxy, "127.0.0.1".into(), Some(tls), Duration::from_secs(2));
-    assert!(
-        fb.send(
-            crate::control::PATH,
-            &h,
-            RpcRequestBody::Bytes(&probe),
-            Some(probe.len() as u64)
-        )?
-        .status
-            == 200
-            && fb.is_tcp_mux_active()
-    );
-    stop.store(true, Ordering::Relaxed);
+            Some(probe.len() as u64),
+        )
+    };
+    let mut anonymous = tls.clone();
+    anonymous.rpc_config = pki::tls::client_tls_ca(&p.ca_pem)?;
+    Arc::make_mut(&mut anonymous.rpc_config)
+        .alpn_protocols
+        .clone_from(&tls.rpc_config.alpn_protocols);
+    let rogue = mtls_pair("untrusted", PeerRole::Agent, PeerRole::Agent)?;
+    let invalid = pki::tls::client(&p.ca_pem, &rogue.cli_cert, &rogue.cli_key)?;
+    for denied in [anonymous, invalid] {
+        assert!(send(&client(denied)).is_err());
+    }
+    let rpc = client(tls);
+    assert_eq!(send(&rpc)?.status, 200);
+    assert!(rpc.is_connected());
+    rpc.close_sessions();
+    assert!(!rpc.is_connected());
+    assert_eq!(send(&rpc)?.status, 200);
 
-    // 2. Reader streaming upload/download boundary integrity over QUIC mTLS.
     let oc = ObjectClient::with_tls(
         crate::ClientConfig::mtls(addr),
         1,
@@ -164,7 +112,7 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         (2, STREAM_CHUNK_BYTES),
         (3, STREAM_CHUNK_BYTES * 4 + 333),
     ] {
-        let key = format!("quic-stream-{idx}");
+        let key = format!("tcp-stream-{idx}");
         let payload: Vec<u8> = (0..len).map(|i| ((i * 13) % 251) as u8).collect();
         let mut reader = payload.as_slice();
         let obj = oc
@@ -172,10 +120,22 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
             .into_info();
         assert_eq!(obj.size, len as u64);
 
+        if len > STREAM_CHUNK_BYTES {
+            // A short sink cancels the download while the response still has frames left.
+            let mut prefix = [0; 2];
+            assert!(
+                oc.get_range(&obj, 0, obj.size, &mut prefix.as_mut_slice())
+                    .is_err()
+            );
+            assert_eq!(prefix, payload[..2]);
+        }
         let mut dl = vec![];
         oc.get_range(&obj, 0, obj.size, &mut dl)?;
         assert_eq!(dl, payload);
     }
+    assert!(
+        matches!(udp.recv_from(&mut [0; 1]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
     srv.shutdown()
 }
 

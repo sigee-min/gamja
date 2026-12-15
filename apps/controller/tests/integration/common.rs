@@ -144,9 +144,9 @@ pub fn build_three_node_cluster(
     ClusterInitOutput,
 )> {
     let listeners = vec![
-        PreboundListener::bind_loopback_ephemeral(false)?,
-        PreboundListener::bind_loopback_ephemeral(false)?,
-        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral()?,
+        PreboundListener::bind_loopback_ephemeral()?,
+        PreboundListener::bind_loopback_ephemeral()?,
     ];
     let (ports, names, ids) = (
         [

@@ -17,7 +17,6 @@ mod direct;
 mod tests;
 
 use super::ClientConfig;
-use crate::rpc::quic::QuicProfile;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     controller::ReplicaGroupRecord,
@@ -66,7 +65,6 @@ impl AgentEndpoint {
 pub struct AgentPoolConfig {
     pub timeout: Duration,
     pub max_stream_bytes: u64,
-    pub quic_profile: QuicProfile,
     pub(crate) tls: pki::tls::ClientTlsConfig,
 }
 
@@ -80,15 +78,8 @@ impl AgentPoolConfig {
         Ok(Self {
             timeout: Duration::from_secs(30),
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
-            quic_profile: QuicProfile::BulkData,
             tls,
         })
-    }
-
-    /// Select the QUIC flow-control workload profile for clients created by this pool.
-    pub const fn with_quic_profile(mut self, quic_profile: QuicProfile) -> Self {
-        self.quic_profile = quic_profile;
-        self
     }
 
     pub(super) fn client_config(&self, address: SocketAddr) -> ClientConfig {
@@ -97,7 +88,6 @@ impl AgentPoolConfig {
             token: String::new(),
             timeout: self.timeout,
             max_stream_bytes: self.max_stream_bytes,
-            quic_profile: self.quic_profile,
         }
     }
 }

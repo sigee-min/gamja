@@ -1,5 +1,5 @@
 use super::{MultiplexServices, PreboundListener, auth, block, catalog, rbac::AuthMode};
-use crate::{metrics::RpcMetrics, rpc::quic::QuicProfile, wire};
+use crate::{metrics::RpcMetrics, wire};
 use bytes::Bytes;
 use contracts::block::BlockAdmin;
 use http_body_util::combinators::UnsyncBoxBody;
@@ -24,19 +24,17 @@ pub struct ServerConfig {
     pub allow_console_admin: bool,
     pub max_connections: usize,
     pub max_workers: usize,
-    /// Optional Tokio multi-thread I/O worker count for accept, TLS/QUIC, and mux loops.
+    /// Optional Tokio multi-thread I/O worker count for accept, TLS, and mux loops.
     /// Defaults to `available_parallelism().clamp(2, 16)` (honoring `GAMJA_IO_WORKER_THREADS`, clamped to `1..=16`) when `None`.
     pub io_worker_threads: Option<usize>,
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,
-    /// Workload profile controlling per-connection QUIC flow-control windows and stream limits.
-    pub quic_profile: QuicProfile,
     pub node_credits: Option<Arc<contracts::admission::Credits>>,
     pub memory_reserve: Option<Arc<MemoryReserve>>,
     /// Durable ownership proof exposed by the Objects listener's authenticated probe.
     pub object_activation_digest: Option<[u8; 32]>,
     pub block_admin: Option<BlockAdminPeer>,
-    /// Optional pre-bound TCP/UDP listener to avoid bind-drop-rebind TOCTOU races when
+    /// Optional pre-bound TCP listener to avoid bind-drop-rebind TOCTOU races when
     /// callers must know the ephemeral bound address before starting the server.
     pub prebound_listener: Option<PreboundListener>,
 }
@@ -76,7 +74,6 @@ impl ServerConfig {
             io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
-            quic_profile: QuicProfile::BulkData,
             node_credits: None,
             memory_reserve: None,
             object_activation_digest: None,
@@ -98,19 +95,12 @@ impl ServerConfig {
             io_worker_threads: None,
             max_stream_bytes: 64 * 1024 * 1024 * 1024,
             request_timeout: Duration::from_secs(30),
-            quic_profile: QuicProfile::BulkData,
             node_credits: None,
             memory_reserve: None,
             object_activation_digest: None,
             block_admin: None,
             prebound_listener: None,
         }
-    }
-
-    /// Select the QUIC flow-control workload profile for this listener.
-    pub const fn with_quic_profile(mut self, quic_profile: QuicProfile) -> Self {
-        self.quic_profile = quic_profile;
-        self
     }
 
     pub(crate) fn requires_bearer(&self) -> bool {

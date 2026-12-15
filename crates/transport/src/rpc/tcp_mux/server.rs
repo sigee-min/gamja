@@ -1185,7 +1185,7 @@ mod tests {
             .status,
             200
         );
-        assert!(rpc.is_tcp_mux_active());
+        assert!(rpc.is_connected());
         assert_eq!(
             rpc.send(
                 wire::OBJECT_ACTIVATION_PATH,

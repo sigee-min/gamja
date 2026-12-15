@@ -1,24 +1,14 @@
 use super::super::{PeerConnection, ServerState, dispatch::serve_http_connection};
-use crate::{
-    http_server::wait_for_shutdown_signal,
-    rpc::{quic, tcp_mux},
-};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::{http_server::wait_for_shutdown_signal, rpc::tcp_mux};
+use arc_swap::ArcSwap;
 use model::Result;
 use pki::extract_peer_principal;
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
-
-pub(super) struct TlsReloadConfig {
-    pub(super) quic_profile: quic::QuicProfile,
-    pub(super) request_timeout: Duration,
-    pub(super) allow_unauthenticated_client: bool,
-}
 
 pub(super) fn reload_tls(
     slot: &ArcSwap<tokio_rustls::TlsAcceptor>,
-    quic: &ArcSwapOption<quinn::Endpoint>,
-    config: TlsReloadConfig,
+    allow_unauthenticated_client: bool,
     certificate_pem: &[u8],
     key_pem: &[u8],
     client_ca_pem: &[u8],
@@ -27,19 +17,8 @@ pub(super) fn reload_tls(
         certificate_pem,
         key_pem,
         client_ca_pem,
-        config.allow_unauthenticated_client,
+        allow_unauthenticated_client,
     )?;
-    if let Some(ep) = quic.load().as_ref() {
-        let rpc_cfg = pki::tls::server_rpc_config(
-            certificate_pem,
-            key_pem,
-            client_ca_pem,
-            config.allow_unauthenticated_client,
-        )?;
-        let quinn_cfg =
-            quic::build_server_config(rpc_cfg, config.request_timeout, config.quic_profile)?;
-        ep.set_server_config(Some(quinn_cfg));
-    }
     slot.store(Arc::new(next));
     Ok(())
 }
@@ -134,35 +113,14 @@ mod tests {
             false,
         )?;
         let slot = ArcSwap::from_pointee(initial);
-        let quic = ArcSwapOption::empty();
         let before = Arc::clone(&*slot.load());
 
-        let reload_cfg = TlsReloadConfig {
-            quic_profile: quic::QuicProfile::BulkData,
-            request_timeout: Duration::from_secs(5),
-            allow_unauthenticated_client: false,
-        };
-        assert!(
-            reload_tls(
-                &slot,
-                &quic,
-                TlsReloadConfig {
-                    quic_profile: reload_cfg.quic_profile,
-                    request_timeout: reload_cfg.request_timeout,
-                    allow_unauthenticated_client: reload_cfg.allow_unauthenticated_client,
-                },
-                b"invalid",
-                b"invalid",
-                b"invalid",
-            )
-            .is_err()
-        );
+        assert!(reload_tls(&slot, false, b"invalid", b"invalid", b"invalid",).is_err());
         assert!(Arc::ptr_eq(&before, &slot.load()));
 
         reload_tls(
             &slot,
-            &quic,
-            reload_cfg,
+            false,
             leaf2.cert_pem.as_bytes(),
             kp2.key_pem.as_bytes(),
             ca2_mat.cert_pem.as_bytes(),

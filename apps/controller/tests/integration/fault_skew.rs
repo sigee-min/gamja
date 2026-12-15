@@ -173,9 +173,9 @@ fn build_partitionable_three_node_cluster(
     PartitionProxyMatrix,
 )> {
     let listeners = [
-        PreboundListener::bind_loopback_ephemeral(false)?,
-        PreboundListener::bind_loopback_ephemeral(false)?,
-        PreboundListener::bind_loopback_ephemeral(false)?,
+        PreboundListener::bind_loopback_ephemeral()?,
+        PreboundListener::bind_loopback_ephemeral()?,
+        PreboundListener::bind_loopback_ephemeral()?,
     ];
     let real_ports = [
         listeners[0].addr().port(),

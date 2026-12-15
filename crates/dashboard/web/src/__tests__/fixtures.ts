@@ -251,7 +251,7 @@ export const FULL_TELEMETRY: ClusterTelemetrySummary = {
   latency_histogram: Array.from({ length: 64 }, (_, i) => (i === 18 ? 400 : i === 22 ? 120 : 10)),
   p50_ms: 0.42,
   p99_ms: 4.5,
-  qos_pipe: { p0: 2200, p1: 12500, p2: 3800, credit_stalls: 0, quic_pct: 100 },
+  qos_pipe: { p0: 2200, p1: 12500, p2: 3800, credit_stalls: 0 },
   micro_stores: Array.from({ length: 64 }, (_, i) => ({
     id: `node-1:disk-${i}`,
     latency_ms: 0.5 + (i % 5) * 0.4,

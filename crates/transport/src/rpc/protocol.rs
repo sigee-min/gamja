@@ -1,4 +1,4 @@
-//! Shared `GJRPC01` frame/QoS/credit protocol helpers for QUIC and TCP Mux transports.
+//! Shared `GJRPC01` frame/QoS/credit protocol helpers for TCP Mux.
 
 use super::{
     RpcResponse, RpcResponseBody,
@@ -97,7 +97,7 @@ pub(crate) async fn read_frame_with_buf<R: AsyncRead + Unpin>(
     Ok((hdr, payload))
 }
 
-/// Async sink for emitting zero-copy `GJRPC01` [`FrameParts`] across QUIC or TCP Mux.
+/// Async sink for emitting zero-copy `GJRPC01` [`FrameParts`] over TCP Mux.
 pub(crate) trait FrameEmit {
     async fn emit(&mut self, parts: FrameParts) -> Result<()>;
 

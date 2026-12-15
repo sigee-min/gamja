@@ -60,7 +60,6 @@ struct EndpointIndex {
 
 struct DirectPeerPoolInner {
     capacity: usize,
-    quic_profile: crate::rpc::quic::QuicProfile,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
     agent_cache: ShardedCache<PeerCacheKey, AgentClient>,
@@ -82,54 +81,23 @@ pub struct DirectPeerPool {
 impl DirectPeerPool {
     /// Construct an mTLS peer pool, parsing PEM material once into a flyweight [`ClientTlsConfig`].
     pub fn new_mtls(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<Self> {
-        Self::new_mtls_with_profile(
-            ca_pem,
-            cert_pem,
-            key_pem,
-            crate::rpc::quic::QuicProfile::BulkData,
-        )
-    }
-
-    /// Construct an mTLS peer pool with an explicit QUIC workload profile
-    /// (`Control` = 4 MiB per connection, `BulkData` = 16 MiB per connection).
-    pub fn new_mtls_with_profile(
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
-        quic_profile: crate::rpc::quic::QuicProfile,
-    ) -> Result<Self> {
         let config = pki::tls::client(ca_pem, cert_pem, key_pem)?;
         Ok(Self::with_capacity(
             DEFAULT_PEER_CACHE_CAPACITY,
             Some(config),
-            quic_profile,
         ))
     }
 
     /// Construct a loopback-only plaintext peer pool for local and unit tests.
     pub fn new_plaintext() -> Self {
-        Self::with_capacity(
-            DEFAULT_PEER_CACHE_CAPACITY,
-            None,
-            crate::rpc::quic::QuicProfile::BulkData,
-        )
+        Self::with_capacity(DEFAULT_PEER_CACHE_CAPACITY, None)
     }
 
-    /// Configured QUIC flow-control workload profile for clients created by this pool.
-    pub fn quic_profile(&self) -> crate::rpc::quic::QuicProfile {
-        self.inner.quic_profile
-    }
-
-    fn with_capacity(
-        capacity: usize,
-        config: Option<ClientTlsConfig>,
-        quic_profile: crate::rpc::quic::QuicProfile,
-    ) -> Self {
+    fn with_capacity(capacity: usize, config: Option<ClientTlsConfig>) -> Self {
         let cap = capacity.max(1);
         Self {
             inner: Arc::new(DirectPeerPoolInner {
                 capacity: cap,
-                quic_profile,
                 tls: ArcSwap::from_pointee(TlsGeneration {
                     generation: 1,
                     config,
@@ -345,12 +313,7 @@ impl DirectPeerPool {
         }
         let mut inserted = false;
         let client = cache.get_or_try_insert_with(&key, || {
-            let cfg = client_config_for(
-                addr,
-                timeout,
-                tls_gen.config.is_some(),
-                self.inner.quic_profile,
-            );
+            let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
             let client = build(cfg, tls_gen.config.clone())?;
             inserted = true;
             Ok::<_, Error>(client)
@@ -439,19 +402,13 @@ fn validated_timeout_ms(timeout: Duration) -> Result<u64> {
     Ok(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn client_config_for(
-    addr: SocketAddr,
-    timeout: Duration,
-    has_tls: bool,
-    quic_profile: crate::rpc::quic::QuicProfile,
-) -> ClientConfig {
+fn client_config_for(addr: SocketAddr, timeout: Duration, has_tls: bool) -> ClientConfig {
     let mut cfg = if has_tls {
         ClientConfig::mtls(addr)
     } else {
         ClientConfig::new(addr, PLAINTEXT_LOOPBACK_TOKEN)
     };
     cfg.timeout = timeout;
-    cfg.quic_profile = quic_profile;
     cfg
 }
 
@@ -528,7 +485,7 @@ mod tests {
 
     #[test]
     fn bounded_eviction_respects_clock_cache_capacity() -> Result<()> {
-        let small = DirectPeerPool::with_capacity(2, None, crate::rpc::quic::QuicProfile::BulkData);
+        let small = DirectPeerPool::with_capacity(2, None);
         let timeout = Duration::from_secs(5);
         let a1 = loopback(17_201);
         let a2 = loopback(17_202);

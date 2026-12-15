@@ -161,7 +161,6 @@ fn sample_overview_bands() -> OverviewTelemetryBands {
             p1: 128,
             p2: 32,
             credit_stalls: 0,
-            quic_pct: 82.5,
         },
         micro_stores: vec![MicroStoreCell {
             id: "node-01".to_owned(),

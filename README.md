@@ -60,7 +60,7 @@ See [tools/deploy/controller/README.md](tools/deploy/controller/README.md) and [
 
 ## Architecture & Components
 
-Gamja splits into a **2-Zone** microservice architecture: Zone 1 (`gamja-public`, `:443` data HTTPS / `:8445` control HTTPS / `:5432` pgwire TLS / `:6379` kvstore TLS / optional `:2049` NFS) serves stateless gateways; Zone 2 (`gamja-internal`, `:7443` mTLS control / `:7000` `GJRPC01` QUIC+TCP data / `:9090` health & metrics) never exposes storage nodes externally.
+Gamja splits into a **2-Zone** microservice architecture: Zone 1 (`gamja-public`, `:443` data HTTPS / `:8445` control HTTPS / `:5432` pgwire TLS / `:6379` kvstore TLS / optional `:2049` NFS) serves stateless gateways; Zone 2 (`gamja-internal`, `:7443` mTLS control / `:7000` `GJRPC01` TCP mTLS data / `:9090` health & metrics) never exposes storage nodes externally.
 
 ### Binaries & Applications (`apps/`)
 

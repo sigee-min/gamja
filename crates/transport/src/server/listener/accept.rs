@@ -1,59 +1,51 @@
 use super::super::{ServerState, block};
 use super::tls::accept_tls_connection;
-use crate::rpc::{quic, tcp_mux};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use crate::rpc::tcp_mux;
+use arc_swap::ArcSwap;
 use model::Result;
 use std::{
-    io,
-    net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener},
     sync::Arc,
     thread,
     time::Duration,
 };
 use tokio::sync::{Semaphore, oneshot, watch};
 
-/// Pre-bound TCP listener (and optional matching-port UDP socket for QUIC) so callers can
-/// discover an OS-assigned ephemeral `SocketAddr` before peer registration without a
-/// bind-drop-rebind TOCTOU window.
+/// Reserve a loopback TCP port before peer registration without a rebind race.
 pub struct PreboundListener {
     tcp: TcpListener,
     addr: SocketAddr,
-    udp: Option<UdpSocket>,
 }
 
 impl PreboundListener {
-    /// Bind an OS-assigned ephemeral port on `127.0.0.1:0` (and matching UDP port when `with_udp`).
-    pub fn bind_loopback_ephemeral(with_udp: bool) -> Result<Self> {
-        let (tcp, addr, udp) =
-            bind_tcp_and_optional_udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), with_udp)?;
-        Ok(Self { tcp, addr, udp })
+    pub fn bind_loopback_ephemeral() -> Result<Self> {
+        Self::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
     }
 
-    /// Return the bound socket address.
+    pub(super) fn bind(bind: SocketAddr) -> Result<Self> {
+        let tcp = TcpListener::bind(bind)?;
+        tcp.set_nonblocking(true)?;
+        let addr = tcp.local_addr()?;
+        Ok(Self { tcp, addr })
+    }
+
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
 
     #[cfg(test)]
-    pub(crate) fn duplicate_sockets(&self) -> Result<(TcpListener, Option<UdpSocket>)> {
-        Ok((
-            self.tcp.try_clone()?,
-            self.udp.as_ref().map(UdpSocket::try_clone).transpose()?,
-        ))
+    pub(crate) fn duplicate_listener(&self) -> Result<TcpListener> {
+        Ok(self.tcp.try_clone()?)
     }
 
-    pub(super) fn into_parts(self) -> (TcpListener, SocketAddr, Option<UdpSocket>) {
-        (self.tcp, self.addr, self.udp)
+    pub(super) fn into_listener(self) -> TcpListener {
+        self.tcp
     }
 }
 
 pub(super) struct ServerLoopParams {
-    pub(super) runtime: tokio::runtime::Runtime,
-    pub(super) listener: TcpListener,
-    pub(super) udp_socket: Option<UdpSocket>,
-    pub(super) quic_tls: Option<Arc<rustls::ServerConfig>>,
+    pub(super) listener: tokio::net::TcpListener,
     pub(super) shared_tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
-    pub(super) shared_quic: Arc<ArcSwapOption<quinn::Endpoint>>,
     pub(super) state: Arc<ServerState>,
     pub(super) stopped: oneshot::Receiver<()>,
     pub(super) shutdown_timeout: Duration,
@@ -63,112 +55,22 @@ pub(super) struct ServerLoopParams {
     pub(super) allow_unauthenticated_client: bool,
 }
 
-pub(super) fn bind_tcp_and_optional_udp(
-    bind: SocketAddr,
-    bind_udp: bool,
-) -> Result<(TcpListener, SocketAddr, Option<UdpSocket>)> {
-    if !bind_udp {
-        let tcp = TcpListener::bind(bind)?;
-        tcp.set_nonblocking(true)?;
-        let addr = tcp.local_addr()?;
-        return Ok((tcp, addr, None));
-    }
-    let attempts = if bind.port() == 0 { 4 } else { 1 };
-    for idx in 0..attempts {
-        let tcp = TcpListener::bind(bind)?;
-        tcp.set_nonblocking(true)?;
-        let addr = tcp.local_addr()?;
-        match UdpSocket::bind(addr) {
-            Ok(udp) => return Ok((tcp, addr, Some(udp))),
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse && idx + 1 < attempts => {
-                drop(tcp);
-                continue;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    unreachable!()
-}
-
 pub(super) fn spawn_server_thread(
+    runtime: tokio::runtime::Runtime,
     params: ServerLoopParams,
 ) -> Result<thread::JoinHandle<Result<()>>> {
-    // Sync readiness handshake from the dedicated gamja-rpc-owner OS thread.
-    #[allow(clippy::disallowed_methods)]
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-    let thread = thread::Builder::new()
+    Ok(thread::Builder::new()
         .name("gamja-rpc-owner".into())
         .spawn(move || {
-            run_server_thread(params, move |status| {
-                let _ = ready_tx.send(status);
-            })
-        })?;
-    if let Ok(Err(err)) = ready_rx.recv() {
-        let _ = thread.join();
-        return Err(err);
-    }
-    Ok(thread)
+            let timeout = params.shutdown_timeout;
+            let result = runtime.block_on(run_server_loop(params));
+            runtime.shutdown_timeout(timeout);
+            result
+        })?)
 }
 
-fn run_server_thread(params: ServerLoopParams, on_ready: impl FnOnce(Result<()>)) -> Result<()> {
-    let shutdown_timeout = params.shutdown_timeout;
-    let runtime = params.runtime;
-    let loop_ctx = ServerLoopContext {
-        listener: params.listener,
-        udp_socket: params.udp_socket,
-        quic_tls: params.quic_tls,
-        shared_tls: params.shared_tls,
-        shared_quic: params.shared_quic,
-        state: params.state,
-        stopped: params.stopped,
-        shutdown_timeout,
-        checkpoint_interval: params.checkpoint_interval,
-        has_catalog: params.has_catalog,
-        is_http_controller: params.is_http_controller,
-        allow_unauthenticated_client: params.allow_unauthenticated_client,
-    };
-    let result = runtime.block_on(run_server_loop(loop_ctx, on_ready));
-    runtime.shutdown_timeout(shutdown_timeout);
-    result
-}
-
-struct ServerLoopContext {
-    listener: TcpListener,
-    udp_socket: Option<UdpSocket>,
-    quic_tls: Option<Arc<rustls::ServerConfig>>,
-    shared_tls: Option<Arc<ArcSwap<tokio_rustls::TlsAcceptor>>>,
-    shared_quic: Arc<ArcSwapOption<quinn::Endpoint>>,
-    state: Arc<ServerState>,
-    stopped: oneshot::Receiver<()>,
-    shutdown_timeout: Duration,
-    checkpoint_interval: Option<Duration>,
-    has_catalog: bool,
-    is_http_controller: bool,
-    allow_unauthenticated_client: bool,
-}
-
-async fn run_server_loop(
-    mut ctx: ServerLoopContext,
-    on_ready: impl FnOnce(Result<()>),
-) -> Result<()> {
-    let quic_endpoint = match init_quic_endpoint(
-        ctx.udp_socket.take(),
-        ctx.quic_tls.take(),
-        &ctx.shared_quic,
-        ctx.state.config.request_timeout,
-        ctx.state.config.quic_profile,
-    ) {
-        Ok(ep) => {
-            on_ready(Ok(()));
-            ep
-        }
-        Err(err) => {
-            on_ready(Err(err));
-            return Ok(());
-        }
-    };
-
-    let listener = tokio::net::TcpListener::from_std(ctx.listener)?;
+async fn run_server_loop(mut ctx: ServerLoopParams) -> Result<()> {
+    let listener = ctx.listener;
     let connections = Arc::new(Semaphore::new(ctx.state.config.max_connections));
     let (stopping_tx, stopping_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -203,17 +105,6 @@ async fn run_server_loop(
                     break Err(error);
                 }
             }
-            incoming_quic = opt_accept_quic(quic_endpoint.as_ref()),
-                if quic_endpoint.is_some() => {
-                    spawn_quic_connection(
-                        &mut tasks,
-                        &connections,
-                        incoming_quic,
-                        &ctx.state,
-                        ctx.allow_unauthenticated_client,
-                        stopping_rx.clone(),
-                    );
-                }
             (stream, peer_addr) = streaming::net::accept_resilient(&listener) => {
                 spawn_tcp_connection(
                     &mut tasks,
@@ -235,57 +126,13 @@ async fn run_server_loop(
 
     drop(listener);
     let _ = stopping_tx.send(true);
-    shutdown_server_loop(
-        quic_endpoint,
-        tasks,
-        background,
-        ctx.shutdown_timeout,
-        loop_result,
-    )
-    .await
-}
-
-fn init_quic_endpoint(
-    udp_socket: Option<UdpSocket>,
-    quic_tls: Option<Arc<rustls::ServerConfig>>,
-    shared_quic: &ArcSwapOption<quinn::Endpoint>,
-    request_timeout: Duration,
-    quic_profile: quic::QuicProfile,
-) -> Result<Option<quinn::Endpoint>> {
-    let (Some(udp), Some(q_tls)) = (udp_socket, quic_tls) else {
-        return Ok(None);
-    };
-    let endpoint = quic::bind_server_endpoint(udp, q_tls, request_timeout, quic_profile)?;
-    shared_quic.store(Some(Arc::new(endpoint.clone())));
-    Ok(Some(endpoint))
+    shutdown_server_loop(tasks, background, ctx.shutdown_timeout, loop_result).await
 }
 
 fn make_periodic_timer(period: Duration) -> tokio::time::Interval {
     let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     timer
-}
-
-fn spawn_quic_connection(
-    tasks: &mut tokio::task::JoinSet<()>,
-    connections: &Arc<Semaphore>,
-    incoming: Option<quinn::Incoming>,
-    state: &Arc<ServerState>,
-    allow_unauthenticated_client: bool,
-    stopping: watch::Receiver<bool>,
-) {
-    while tasks.try_join_next().is_some() {}
-    let Some(incoming) = incoming else {
-        return;
-    };
-    let Ok(permit) = connections.clone().try_acquire_owned() else {
-        return;
-    };
-    let state = state.clone();
-    tasks.spawn(async move {
-        let _permit = permit;
-        quic::accept_connection(incoming, state, allow_unauthenticated_client, stopping).await;
-    });
 }
 
 struct AcceptConnCtx<'a> {
@@ -353,7 +200,6 @@ async fn serve_accepted_tcp(
 }
 
 async fn shutdown_server_loop(
-    quic_endpoint: Option<quinn::Endpoint>,
     mut tasks: tokio::task::JoinSet<()>,
     background: Option<tokio::task::JoinHandle<Result<()>>>,
     shutdown_timeout: Duration,
@@ -367,9 +213,6 @@ async fn shutdown_server_loop(
     {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
-    }
-    if let Some(ep) = quic_endpoint {
-        ep.close(0u32.into(), b"shutdown");
     }
     let Some(job) = background else {
         return loop_result;
@@ -399,13 +242,6 @@ async fn opt_join<T>(
 ) -> Option<std::result::Result<T, tokio::task::JoinError>> {
     match handle {
         Some(h) => Some(h.await),
-        None => std::future::pending().await,
-    }
-}
-
-async fn opt_accept_quic(endpoint: Option<&quinn::Endpoint>) -> Option<quinn::Incoming> {
-    match endpoint {
-        Some(ep) => ep.accept().await,
         None => std::future::pending().await,
     }
 }

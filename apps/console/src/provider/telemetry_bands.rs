@@ -4,7 +4,7 @@
 use crate::provider::AgentCardView;
 use crate::table_view::TableClusterTelemetry;
 use contracts::{
-    agent::{AgentTelemetry, CapacityAnalysisDto, NodeState},
+    agent::{AgentTelemetry, CapacityAnalysisDto},
     ops::{
         CapacityWaterfall, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS, MAX_MICRO_STORE_CELLS,
         MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries,
@@ -37,11 +37,6 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
         build_capacity_waterfall(inp.analysis, inp.usage, agents.disk_committed);
     let delta_overlay_pressure_pct = clamp_pct(agents.mem_used, agents.mem_budget);
     let scrub_pct = clamp_pct(agents.scrub_healthy, agents.scrub_total);
-    let quic_pct = if agents.healthy_agents > 0 {
-        100.0
-    } else {
-        0.0
-    };
     let workload_mix = build_workload_mix(&inp, &io);
 
     OverviewTelemetryBands {
@@ -56,7 +51,6 @@ pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> Overvi
             p1: io.p1_total,
             p2: agents.scrub_total,
             credit_stalls: io.credit_stalls,
-            quic_pct,
         },
         micro_stores: agents.micro_stores,
         capacity_waterfall,
@@ -123,7 +117,6 @@ struct AgentBandAggregate {
     disk_committed: u64,
     scrub_healthy: u64,
     scrub_total: u64,
-    healthy_agents: usize,
     micro_stores: Vec<MicroStoreCell>,
 }
 
@@ -146,13 +139,9 @@ fn aggregate_agent_band(
         disk_committed: 0,
         scrub_healthy: 0,
         scrub_total: 0,
-        healthy_agents: 0,
         micro_stores: Vec::new(),
     };
     for agent in agents {
-        if matches!(agent.node_state, NodeState::Active | NodeState::Cordoned) {
-            agg.healthy_agents += 1;
-        }
         agg.mem_used = agg.mem_used.saturating_add(agent.memory.used_bytes);
         agg.mem_budget = agg.mem_budget.saturating_add(agent.memory.budget_bytes);
         agg.disk_committed = agg

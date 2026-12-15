@@ -659,7 +659,7 @@ mod tests {
         };
 
         // 1. Mismatched non-zero port is rejected before PKI or state initialization.
-        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let listener = PreboundListener::bind_loopback_ephemeral()?;
         let bound = listener.addr();
         let wrong_port = if bound.port() == u16::MAX {
             bound.port() - 1
@@ -686,7 +686,7 @@ mod tests {
         );
 
         // 2. Mismatched IP (even with port 0) is rejected before PKI or state initialization.
-        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let listener = PreboundListener::bind_loopback_ephemeral()?;
         let bad_ip_dir = dir.path().join("bad-ip");
         let cfg = make_cfg("0.0.0.0:0", listener.addr().port(), &bad_ip_dir);
         let err = match ControllerNode::start_with_listener(cfg, Some(listener)) {
@@ -703,7 +703,7 @@ mod tests {
         );
 
         // 3. Matching IP with port 0 succeeds and resolves config.bind to the bound address.
-        let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+        let listener = PreboundListener::bind_loopback_ephemeral()?;
         let bound = listener.addr();
         let ok_dir = dir.path().join("port-zero-ok");
         let cfg = make_cfg("127.0.0.1:0", bound.port(), &ok_dir);

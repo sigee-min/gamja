@@ -41,7 +41,7 @@ pub fn ring_signature_algorithms() -> WebPkiSupportedAlgorithms {
 /// Shared client mTLS configuration built once from CA + leaf cert + private key PEMs.
 #[derive(Clone)]
 pub struct ClientTlsConfig {
-    /// TLS 1.3 mTLS config for `:7000` `GJRPC01` (QUIC primary + TCP mux fallback).
+    /// TLS 1.3 mTLS config for `:7000` `GJRPC01` (TCP mux).
     pub rpc_config: Arc<ClientConfig>,
     /// TLS mTLS config for `:7443` HTTPS/1.1 `gamja-controller` API.
     pub http_config: Arc<ClientConfig>,
@@ -131,23 +131,6 @@ pub fn server_with_client_auth(
         !allow_unauthenticated,
     )?;
     Ok(tokio_rustls::TlsAcceptor::from(config))
-}
-
-/// Build a TLS 1.3 [`rustls::ServerConfig`] advertising [`ALPN_GJRPC01`] for QUIC / TCP mux.
-pub fn server_rpc_config(
-    certificate: &[u8],
-    key: &[u8],
-    client_ca: &[u8],
-    allow_unauthenticated: bool,
-) -> Result<Arc<ServerConfig>> {
-    server_config(
-        certificate,
-        key,
-        client_ca,
-        allow_unauthenticated,
-        vec![ALPN_GJRPC01.to_vec()],
-        true,
-    )
 }
 
 fn server_config(
@@ -637,15 +620,15 @@ mod tests {
         let mut server = rustls::ServerConnection::new(srv_cfg).unwrap();
         assert!(drive_tls_handshake(&mut client, &mut server).is_err());
 
-        // 5. ALPN_GJRPC01 and server_rpc_config remain untouched.
+        // 5. The RPC listener still negotiates GJRPC01.
         assert_eq!(ALPN_GJRPC01, b"gamja-gjrpc01");
-        let rpc_cfg = server_rpc_config(
+        let rpc_cfg = server_with_client_auth(
             srv_leaf.cert_pem.as_bytes(),
             srv_kp.key_pem.as_bytes(),
             ca.cert_pem().as_bytes(),
             false,
         )
         .unwrap();
-        assert_eq!(rpc_cfg.alpn_protocols, vec![ALPN_GJRPC01.to_vec()]);
+        assert_eq!(rpc_cfg.config().alpn_protocols, vec![ALPN_GJRPC01.to_vec()]);
     }
 }

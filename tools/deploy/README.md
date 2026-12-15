@@ -8,7 +8,7 @@ This directory holds container Dockerfiles, Docker Compose stacks, Kubernetes He
   - **`:443` (HTTPS)** via TLS edge proxy/Ingress to `gamja-gw-s3:9000`, `gamja-gw-registry:5000` (`/v2/*`), `gamja-gw-webdav:8081` (`/dav/*`), `gamja-gw-table:8000` (`X-Amz-Target` / `/v1/*`), `gamja-id:8084` (`/sts`, KMS, Secrets Manager, Vault/PKI/SSH), `gamja-console-user:8080` (`/console/user/*`, `/console/api/user/*`), and `gamja-console-admin:8080` (other `/console/*`, `/auth/*`; stateless internal UIs with zero LLM keys or external egress, the admin console optionally proxying to `gamja-autopilot:8082` via `GAMJA_AUTOPILOT_URL`)
   - **`:2049` (TCP, optional)** to `gamja-gw-nfs` (explicitly restricted by `allowed_peers` IP/CIDR allowlist)
 - **Zone 2 (`gamja-internal`)**: Internal-only network (`internal: true` in Compose, `NetworkPolicy` in Kubernetes; never expose externally)
-  - **`:7000` (`GJRPC01` QUIC TLS 1.3 + TCP mTLS)** to `gamja-agent` (per-disk storage owner with SPIFFE peer IAM policies)
+  - **`:7000` (`GJRPC01` TCP mTLS)** to `gamja-agent` (per-disk storage owner with SPIFFE peer IAM policies)
   - **`:7443` (mTLS)** to `gamja-controller` (1-node or 3-node Raft quorum, built-in ECDSA P-256 CA, discovery, BLAKE3 audit log)
   - **`:8082` (HTTP, optional)** to `gamja-autopilot` (headless controller outbox subscriber + 3-tier Policy Gate; sole component holding `GAMJA_AI_API_KEY` and outbound LLM egress)
   - **`:9090` (internal HTTP)** on all 10 server, agent, gateway, CSI, and autopilot daemon binaries for `/livez`, `/readyz`, and `/metrics` (Prometheus/OpenMetrics)
@@ -46,3 +46,13 @@ mise run build docker
 - **Control/IdP config (`tools/deploy/helm`)**: Configure `auth.workloadOidcIssuers` in `tools/deploy/helm/values.yaml` (validated by `tools/deploy/helm/values.schema.json` and rendered to `[[auth.workload_oidc_issuers]]` in `console.toml`, seeding canonical `_gamja.idp.oidc` consumed by `gamja-id` STS) or hot-reload at runtime via `PUT /console/api/admin/auth/config`.
 - **Workload Pod standard**: See [`helm/examples/k8s-irsa-workload.yaml`](helm/examples/k8s-irsa-workload.yaml) — disable default token automounting (`automountServiceAccountToken: false`), project a `serviceAccountToken` (`audience: gamja-sts`, `expirationSeconds: 3600`, `path: token`), and set `AWS_ROLE_ARN` + `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token`.
 - **Static Access Keys**: For non-OIDC automation or CI clients, create scoped AWS-standard `AKIA...` static keys via `/auth/v1/static-keys` (`POST`/`GET`/`PATCH`/`DELETE`), enforced identically across `gamja-gw-s3` and `gamja-gw-table` with real-time quarantine and revocation (short-lived STS `ASIA...` sessions are issued by `gamja-id` on `:8084 /sts`).
+
+
+### Agent RPC cutover
+
+Helm already exposes only TCP on port 7000. For other deployments, allow
+bidirectional agent RPC over mTLS TCP on port 7000 before upgrading peers,
+then remove UDP port mappings and firewall rules for that port. Upgrade
+telemetry producers and consumers together. The QoS wire object now contains
+only `p0`, `p1`, `p2` and `credit_stalls`. Remove transport-share queries and
+panels because the synthetic percentage has been deleted.

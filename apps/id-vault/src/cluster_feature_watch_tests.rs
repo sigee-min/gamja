@@ -139,7 +139,7 @@ fn handoff_op<T: serde::de::DeserializeOwned>(
 #[test]
 fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let listener = PreboundListener::bind_loopback_ephemeral(false)?;
+    let listener = PreboundListener::bind_loopback_ephemeral()?;
     let seeds = vec![format!("https://{}", listener.addr())];
     let config: ControllerConfig = serde_json::from_value(serde_json::json!({
         "cluster_id":"feature-watch", "group_id":ReplicaGroupId([1;16]).to_hex(),
@@ -155,8 +155,8 @@ fn feature_watch_two_agents_upgrade_and_resync() -> Result<()> {
         init.admin_cert_pem.as_bytes(),
         init.admin_key_pem.as_bytes(),
     )?;
-    let primary = PreboundListener::bind_loopback_ephemeral(false)?;
-    let follower = PreboundListener::bind_loopback_ephemeral(false)?;
+    let primary = PreboundListener::bind_loopback_ephemeral()?;
+    let follower = PreboundListener::bind_loopback_ephemeral()?;
     let a = (2, primary.addr());
     let b = (3, follower.addr());
     let first_cfg = enroll(dir.path(), &admin, &seeds, a, b, "primary")?;

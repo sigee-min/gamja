@@ -107,7 +107,6 @@ prost = "0.14"
 prost-build = "0.14"
 prost-types = "0.14"
 protoc-bin-vendored = "3"
-quinn = { version = "0.11.12", default-features = false }
 # ZIP central-directory reader. The `zip` crate is unusable here: 8.x has open RustSec
 # advisories and >= 9.4.2 hard-depends on `constant_time_eq`, which .config/deny.toml bans.
 rawzip = "0.5.3"

@@ -194,7 +194,7 @@ pub fn test_pki() -> &'static TestAgentPki {
 
 pub fn bind_ephemeral_listeners(n: usize) -> Vec<transport::PreboundListener> {
     (0..n)
-        .map(|_| transport::PreboundListener::bind_loopback_ephemeral(true).unwrap())
+        .map(|_| transport::PreboundListener::bind_loopback_ephemeral().unwrap())
         .collect()
 }
 

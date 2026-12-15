@@ -673,7 +673,6 @@ export const en = {
   'telemetry.p0_control': 'P0 Control',
   'telemetry.p1_data': 'P1 Data',
   'telemetry.p2_bulk': 'P2 Bulk',
-  'telemetry.quic_share': 'QUIC Transport Share',
   'telemetry.credit_stalls': 'Credit Stalls',
   'telemetry.rw_chart': 'Read and Write throughput chart',
   'telemetry.no_samples': 'No telemetry samples in {range} window',

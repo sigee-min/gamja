@@ -171,12 +171,7 @@ impl ConsensusEngine {
             if mat.ca_pem.is_empty() && mat.cert_pem.is_empty() && mat.key_pem.is_empty() {
                 DirectPeerPool::new_plaintext()
             } else {
-                DirectPeerPool::new_mtls_with_profile(
-                    &mat.ca_pem,
-                    &mat.cert_pem,
-                    &mat.key_pem,
-                    transport::QuicProfile::Control,
-                )?
+                DirectPeerPool::new_mtls(&mat.ca_pem, &mat.cert_pem, &mat.key_pem)?
             }
         };
         let mut meta = store.raft_meta();

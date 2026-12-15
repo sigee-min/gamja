@@ -397,8 +397,7 @@
       "p0": 256,
       "p1": 128,
       "p2": 32,
-      "credit_stalls": 0,
-      "quic_pct": 82.5
+      "credit_stalls": 0
     },
     "micro_stores": [
       {
@@ -978,8 +977,7 @@
       "p0": 256,
       "p1": 128,
       "p2": 32,
-      "credit_stalls": 0,
-      "quic_pct": 82.5
+      "credit_stalls": 0
     },
     "micro_stores": [
       {

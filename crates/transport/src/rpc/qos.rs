@@ -6,13 +6,14 @@ use crate::server::{MemoryReserve, routes};
 use crate::wire::{self, agent as agent_wire};
 use model::{CachePadded, Error, Result};
 use parking_lot::Mutex;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 use tokio::sync::Notify;
 
@@ -308,7 +309,6 @@ pub struct CreditGate {
     available_bytes: AtomicUsize,
     send_window_bytes: AtomicUsize,
     memory_reserve: Option<Arc<MemoryReserve>>,
-    recv_notify: Notify,
     send_notify: Notify,
 }
 
@@ -320,7 +320,6 @@ impl CreditGate {
             available_bytes: AtomicUsize::new(cap),
             send_window_bytes: AtomicUsize::new(cap),
             memory_reserve,
-            recv_notify: Notify::new(),
             send_notify: Notify::new(),
         }
     }
@@ -404,44 +403,6 @@ impl CreditGate {
         }
     }
 
-    /// Acquire receive credit + `MemoryReserve`, applying backpressure up to `timeout` when empty.
-    pub async fn acquire_receive(
-        self: &Arc<Self>,
-        bytes: usize,
-        timeout: Duration,
-    ) -> Result<CreditLease> {
-        if bytes > self.max_window_bytes {
-            return Err(Error::ResourceExhausted(
-                "frame exceeds connection credit window".into(),
-            ));
-        }
-        let deadline = tokio::time::Instant::now() + timeout;
-        loop {
-            let notified = self.recv_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            match self.try_reserve(bytes) {
-                Ok(lease) => return Ok(lease),
-                Err(Error::ResourceExhausted(_))
-                    if self.available_bytes.load(Ordering::Acquire) < bytes =>
-                {
-                    let now = tokio::time::Instant::now();
-                    if now >= deadline {
-                        return Err(Error::ResourceExhausted(
-                            "GJRPC01 receive credit backpressure timed out".into(),
-                        ));
-                    }
-                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                        return Err(Error::ResourceExhausted(
-                            "GJRPC01 receive credit backpressure timed out".into(),
-                        ));
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-    }
-
     /// Non-blocking attempt to deduct `bytes` from the peer's advertised send credit window.
     pub fn try_consume_send_credit(&self, bytes: usize) -> bool {
         if bytes == 0 {
@@ -515,7 +476,6 @@ impl CreditGate {
                     Err(actual) => cur = actual,
                 }
             }
-            self.recv_notify.notify_waiters();
         }
     }
 }
@@ -554,11 +514,6 @@ impl CreditLease {
             self.bytes += bytes;
         }
         Ok(())
-    }
-
-    /// Explicitly release this credit lease before scope exit.
-    pub fn release(mut self) {
-        self.release_inner();
     }
 
     fn release_inner(&mut self) {
@@ -710,15 +665,9 @@ mod tests {
             Err(Error::ResourceExhausted(_))
         ));
 
-        let gc = gate.clone();
-        let w = tokio::spawn(async move {
-            gc.acquire_receive(4096, Duration::from_secs(2))
-                .await
-                .unwrap()
-        });
-        tokio::time::sleep(Duration::from_millis(20)).await;
         drop(l1);
-        drop((l2, w.await.unwrap()));
+        let restored = gate.try_reserve(4096).unwrap();
+        drop((l2, restored));
         assert_eq!(gate.available_bytes(), 8192);
 
         denied.store(true, Ordering::Release);
