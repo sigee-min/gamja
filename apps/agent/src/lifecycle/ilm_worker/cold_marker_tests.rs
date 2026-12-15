@@ -316,3 +316,39 @@ fn transition_read_failure_retries_same_page_and_preserves_precedence() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn refresh_keeps_last_valid_state_until_recovery() -> Result<()> {
+    let fixture = Fixture::new(2)?;
+    let rt = &fixture.runtime;
+    let apply = |items| {
+        crate::lifecycle::refresh(
+            "ILM",
+            &rt.counters.controller_sync_errors_total,
+            items,
+            |items| rt.sync_policies(items),
+        )
+    };
+    let valid = policy(vec![]);
+    assert!(apply(Ok(vec![valid.clone()])));
+    let key = (valid.policy_id.clone(), 1);
+    rt.cursors.insert(key.clone(), Some("next".into()));
+    let last = rt.stats().last_sync_ok_ms;
+    assert_ne!(last, 0);
+    let invalid = IlmPolicy {
+        policy_id: String::new(),
+        ..valid.clone()
+    };
+    for (count, input) in [(1, Err(Error::NotFound)), (2, Ok(vec![invalid]))] {
+        assert!(!apply(input));
+        assert_eq!(rt.stats().controller_sync_errors_total, count);
+        assert_eq!(rt.stats().last_sync_ok_ms, last);
+        assert_eq!(rt.active_policies(), std::slice::from_ref(&valid));
+        assert_eq!(rt.cursors.get(&key), Some(Some("next".into())));
+    }
+    assert!(apply(Ok(vec![])));
+    assert!(rt.active_policies().is_empty());
+    assert_eq!(rt.stats().controller_sync_errors_total, 2);
+    assert!(rt.cursors.is_empty());
+    Ok(())
+}

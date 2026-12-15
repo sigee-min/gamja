@@ -9,7 +9,7 @@ use super::{
     },
     epoch_watch_loop, heartbeat_loop,
 };
-use crate::lifecycle::{ilm_worker_loop, snapshot_worker_loop};
+use crate::lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, spawn_periodic};
 use contracts::{agent::AgentAdmin, controller::ControlDomainRevisions};
 use gateway_kit::ShutdownSignal;
 use model::Result;
@@ -106,24 +106,24 @@ pub(super) fn spawn_epoch_and_lifecycle_workers(ctx: &ControllerLoopContext<'_>)
         );
         Ok(())
     })?;
-    if ctx.config.lifecycle.ilm_interval_secs > 0 {
-        let ilm_ctrl = ctx.controller.clone();
-        let ilm_rt = ctx.ilm.clone();
-        let ilm_interval = Duration::from_secs(ctx.config.lifecycle.ilm_interval_secs);
-        ctx.workers.spawn("gamja-ilm-worker", move |signal| {
-            ilm_worker_loop(ilm_ctrl, ilm_rt, ilm_interval, signal);
-            Ok(())
-        })?;
-    }
-    if ctx.config.lifecycle.snapshot_interval_secs > 0 {
-        let snap_ctrl = ctx.controller.clone();
-        let snap_rt = ctx.snapshot_scheduler.clone();
-        let snap_interval = Duration::from_secs(ctx.config.lifecycle.snapshot_interval_secs);
-        ctx.workers.spawn("gamja-snapshot-worker", move |signal| {
-            snapshot_worker_loop(snap_ctrl, snap_rt, snap_interval, signal);
-            Ok(())
-        })?;
-    }
+    let controller = ctx.controller.clone();
+    spawn_periodic(
+        ctx.workers,
+        "gamja-ilm-worker",
+        ctx.config.lifecycle.ilm_interval_secs,
+        ctx.ilm.clone(),
+        move |rt, _| rt.sync_from_controller(&controller),
+        AgentIlmRuntime::tick_at,
+    )?;
+    let controller = ctx.controller.clone();
+    spawn_periodic(
+        ctx.workers,
+        "gamja-snapshot-worker",
+        ctx.config.lifecycle.snapshot_interval_secs,
+        ctx.snapshot_scheduler.clone(),
+        move |rt, _| rt.sync_from_controller(&controller),
+        AgentSnapshotRuntime::tick_at,
+    )?;
     Ok(())
 }
 
