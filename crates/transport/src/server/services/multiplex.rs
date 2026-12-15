@@ -38,19 +38,20 @@ impl MultiplexServices {
         path: &str,
         bytes: &[u8],
     ) -> Result<Vec<u8>> {
-        use contracts::stack_rpc::{decode, encode, mutation::ServiceCall};
-        let call: ServiceCall = decode(bytes)?;
+        use contracts::stack_rpc::{decode, encode, mutation::PublicationRequest};
+        let call: PublicationRequest = decode(bytes)?;
         let (required, route) = crate::client::publication::destination(&call);
         if role != Some(required) || path != route {
             return Err(model::Error::Unauthorized);
         }
-        encode(
-            &self
-                .publications
-                .as_ref()
-                .ok_or(model::Error::FeatureNotActive)?
-                .execute(call)?,
-        )
+        let owner = self
+            .publications
+            .as_ref()
+            .ok_or(model::Error::FeatureNotActive)?;
+        match call {
+            PublicationRequest::Publish(call) => encode(&owner.execute(call)?),
+            PublicationRequest::ObserveIam(read) => encode(&owner.observe_iam(*read)?),
+        }
     }
 
     pub fn builder() -> MultiplexServicesBuilder {

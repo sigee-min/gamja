@@ -11,8 +11,66 @@ use crate::{
         KeyScalar, TableId, TableKey, TransactWriteAction as Write,
     },
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+
+/// Canonical STACK_MUTATION value for a live GET. No create operation or
+/// receipt digest is needed, even on a deployment's first plan.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observe {
+    pub target: super::StackTarget,
+    pub lease: super::Lease,
+    pub kind: Kind,
+    pub name: String,
+}
+
+impl Observe {
+    pub const PREFIX: &'static str = "observe.";
+
+    pub fn entity(&self) -> Result<Target> {
+        self.target.validate_target()?;
+        if self.lease.holder.trim().is_empty()
+            || self.lease.token.trim().is_empty()
+            || self.lease.expires_at_ms == 0
+        {
+            return Err(Error::Unauthorized);
+        }
+        Target::entity(self.kind, &self.target.account, &self.name)
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        self.entity()?;
+        Ok(format!(
+            "{}{}",
+            Self::PREFIX,
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).map_err(Error::backend)?)
+        ))
+    }
+
+    pub fn decode(raw: &str) -> Result<Self> {
+        let bytes = URL_SAFE_NO_PAD
+            .decode(raw.strip_prefix(Self::PREFIX).ok_or(Error::Unauthorized)?)
+            .map_err(|_| Error::Unauthorized)?;
+        let read: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
+        if read.encode()? != raw {
+            return Err(Error::Unauthorized);
+        }
+        Ok(read)
+    }
+}
+
+/// None means authorized absence. Compare the stored incarnation with the
+/// managed ID. An ordinary IAM write clears it, a new stack create replaces it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation<T> {
+    pub arn: String,
+    pub incarnation: Option<String>,
+    pub revision: u64,
+    pub document: T,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -29,25 +87,68 @@ pub struct Target {
 
 impl Target {
     pub fn new(c: &MutationContext) -> Result<Self> {
-        let ns = &c.target.account;
+        Self::entity(c.kind, &c.target.account, &c.name)
+    }
+
+    fn entity(kind: Kind, ns: &str, name: &str) -> Result<Self> {
         validate_namespace(ns)?;
-        let (kind, arn) = match c.kind {
+        let (kind, arn) = match kind {
             Kind::IamRole => {
-                validate_role_name(&c.name)?;
-                ("role", Arn::iam_role(ns, &c.name))
+                validate_role_name(name)?;
+                ("role", Arn::iam_role(ns, name))
             }
             Kind::IamPolicy => {
-                validate_policy_name(&c.name)?;
-                ("policy", Arn::iam_policy(ns, &c.name))
+                validate_policy_name(name)?;
+                ("policy", Arn::iam_policy(ns, name))
             }
             _ => return Err(Error::Unauthorized),
         };
         Ok(Self {
             pk: format!("ns:{ns}"),
-            sk: format!("{kind}/{}", c.name),
+            sk: format!("{kind}/{name}"),
             arn: arn.to_gamja_arn(),
         })
     }
+    /// The epoch and owner must come from the same consistent image as val.
+    pub fn read(
+        &self,
+        tables: &dyn crate::table::TablePort,
+        table_id: TableId,
+    ) -> Result<Option<Observation<Vec<u8>>>> {
+        use crate::table::{AttributeValue::B, GetItemReq};
+        let Some(mut item) = tables
+            .get_item(&GetItemReq {
+                table_id,
+                key: self.key(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+        else {
+            return Ok(None);
+        };
+        let (Some(B(document)), Some(N(epoch))) = (item.remove("val"), item.remove("epoch")) else {
+            return Err(Error::Unauthorized);
+        };
+        let revision = epoch
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or(Error::Unauthorized)?;
+        let incarnation = match item.remove("stack_owner") {
+            None => None,
+            Some(S(id)) if !id.is_empty() => Some(id),
+            _ => return Err(Error::Unauthorized),
+        };
+        Ok(Some(Observation {
+            arn: self.arn.clone(),
+            incarnation,
+            revision,
+            document,
+        }))
+    }
+
     pub fn key(&self) -> TableKey {
         TableKey {
             pk: KeyScalar::String(self.pk.clone()),

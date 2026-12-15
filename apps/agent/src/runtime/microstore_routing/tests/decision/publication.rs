@@ -88,6 +88,13 @@ fn guard_tables() -> [contracts::table::EnsurePlatformTableSpec; 4] {
     ]
 }
 fn acquire(t: &MicroStoreTableRouter, holder: &str) -> Lease {
+    acquire_for(t, holder, contracts::stack_rpc::LeaseIntent::Apply)
+}
+fn acquire_for(
+    t: &MicroStoreTableRouter,
+    holder: &str,
+    intent: contracts::stack_rpc::LeaseIntent,
+) -> Lease {
     for spec in guard_tables() {
         t.ensure_platform_tables(&EnsurePlatformTablesRequest { tables: vec![spec] })
             .unwrap();
@@ -96,7 +103,7 @@ fn acquire(t: &MicroStoreTableRouter, holder: &str) -> Lease {
         .handle(Request {
             target: descriptor().intent.target,
             op: Operation::AcquireLease {
-                intent: contracts::stack_rpc::LeaseIntent::Apply,
+                intent,
                 holder: holder.into(),
                 manager: "cli".into(),
                 takeover: true,
@@ -1175,12 +1182,94 @@ fn publish_iam_create(t: &MicroStoreTableRouter, kind: wire::Kind) -> Result<(Le
     Ok((lease, owner))
 }
 
+fn observe_iam_plan(t: &MicroStoreTableRouter, kind: wire::Kind, owner: &str) -> Result<()> {
+    use contracts::{
+        stack_rpc::{LeaseIntent, iam::Observe, publication::Publication},
+        table::ScanReq,
+    };
+    use wire::ServiceOwner;
+    let lease = acquire_for(t, "planner", LeaseIntent::Observe);
+    let svc = crate::catalog::stack_deploy::Owners {
+        catalog: bucket::catalog(t)?,
+        queues: queue::engine(t),
+        rdb: rdb_engine(t),
+        before_drop_step: None,
+        registry: StackPublicationService::new(Arc::new(t.clone())),
+    };
+    let read = || -> Result<_> {
+        let e = evaluation(&lease, kind);
+        let mut public = lease.clone();
+        public.token = Publication {
+            session: e.session,
+            account: &e.account,
+            arn: &e.arn,
+            userid: &e.userid,
+            region: &e.region,
+            target: &e.context.target,
+            destroy: false,
+        }
+        .issue(&lease, "fixture-ciphertext")?;
+        Ok(wire::Evaluated {
+            session: e.session,
+            account: e.account,
+            arn: e.arn,
+            userid: e.userid,
+            region: e.region,
+            guards: wire::EpochGuards::new(Some(1), None, None, None, u64::MAX)?,
+            context: Observe {
+                target: e.context.target,
+                kind,
+                name: e.context.name,
+                lease: public,
+            },
+        })
+    };
+    let snapshot = || -> Result<_> {
+        let scan = |name: &str| -> Result<_> {
+            let page = t.scan(&ScanReq {
+                table_id: t.get_table_schema_by_name(&TableName::parse(name)?)?.id,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+                consistent_read: true,
+                segment: 0,
+                total_segments: 1,
+                limit: 100,
+                exclusive_start_key: None,
+            })?;
+            assert!(page.last_evaluated_key.is_none());
+            Ok(page.items)
+        };
+        Ok((
+            scan(platform_specs::STACK_REGISTRY_TABLE)?,
+            scan(&platform_specs::auth_policies_spec().name)?,
+        ))
+    };
+    let before = snapshot()?;
+    let live = svc.observe_iam(read()?)?.unwrap();
+    assert_eq!(live.incarnation.as_deref(), Some(owner));
+    assert_eq!(live.revision, 1);
+    let mut other = read()?;
+    other.context.name = "missing".into();
+    assert!(svc.observe_iam(other)?.is_none());
+    let mut stale = read()?;
+    stale.session = contracts::stack_rpc::publication::SigningSession::verified("different")?;
+    assert!(svc.observe_iam(stale).is_err());
+    assert!(forward(t, evaluation(&lease, kind), wire::Effect::InspectReceipt).is_err());
+    assert_eq!(snapshot()?, before);
+    assert!(release(t, &lease));
+    assert!(svc.observe_iam(read()?).is_err());
+    Ok(())
+}
+
 fn recover_iam(
     t: &MicroStoreTableRouter,
     kind: wire::Kind,
     (lease, owner): (Lease, String),
 ) -> Result<()> {
     assert!(release(t, &lease));
+    observe_iam_plan(t, kind, &owner)?;
     let next = acquire(t, "replacement");
     assert!(recover_create(t, evaluation(&lease, kind)).is_err());
     let fresh = || {

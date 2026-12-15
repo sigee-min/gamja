@@ -6,22 +6,25 @@ use contracts::{
     authz::{Arn, Principal},
     headers::{STACK_MUTATION, amz},
     shield::{parse_quarantine_revision, quarantine_revision_key},
-    stack_rpc::mutation::{Action, EpochGuards, Kind, MutationContext},
+    stack_rpc::{
+        iam::Observe,
+        mutation::{Action, EpochGuards, Kind, MutationContext},
+    },
     table::{GetItemReq, platform_specs::shield_quarantine_spec},
 };
 use model::{Error, Result};
 
-pub struct StackAllow {
+pub struct StackAllow<C = MutationContext> {
+    context: C,
     session: contracts::stack_rpc::publication::SigningSession,
     caller: Principal,
     region: String,
-    context: MutationContext,
     instance: Option<contracts::containers::BucketInstance>,
     guards: EpochGuards,
 }
 
-impl StackAllow {
-    pub fn into_evaluation(self) -> contracts::stack_rpc::mutation::Evaluated {
+impl<C> StackAllow<C> {
+    pub fn into_evaluation(self) -> contracts::stack_rpc::mutation::Evaluated<C> {
         contracts::stack_rpc::mutation::Evaluated {
             session: self.session,
             account: self.caller.namespace().to_owned(),
@@ -39,7 +42,7 @@ impl StackAllow {
     pub fn region(&self) -> &str {
         &self.region
     }
-    pub fn context(&self) -> &MutationContext {
+    pub fn context(&self) -> &C {
         &self.context
     }
     pub fn instance(&self) -> Option<contracts::containers::BucketInstance> {
@@ -50,7 +53,7 @@ impl StackAllow {
     }
 }
 
-fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
+fn signed_header<'a>(request: SigV4Request<'a>) -> Result<&'a str> {
     let headers = request.headers;
     let raw = single_header_str(headers, STACK_MUTATION)?.ok_or(Error::Unauthorized)?;
     let auth =
@@ -63,14 +66,26 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     {
         return Err(Error::Unauthorized);
     }
-    let context = MutationContext::decode(raw, request.body)?;
+    Ok(raw)
+}
+
+fn iam_collection(kind: Kind) -> Result<&'static str> {
+    match kind {
+        Kind::IamRole => Ok("/auth/v1/authz/roles"),
+        Kind::IamPolicy => Ok("/auth/v1/authz/policies"),
+        _ => Err(Error::Unauthorized),
+    }
+}
+
+fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
+    let headers = request.headers;
+    let context = MutationContext::decode(signed_header(request)?, request.body)?;
     let account = &context.target.account;
     let name = &context.name;
     // Only individual resources are supported.
     // In particular a signed collection GET must never authorize a list.
     let collection = match context.kind {
-        Kind::IamRole => "/auth/v1/authz/roles",
-        Kind::IamPolicy => "/auth/v1/authz/policies",
+        Kind::IamRole | Kind::IamPolicy => iam_collection(context.kind)?,
         Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
         Kind::AutoIndex => "",
         Kind::KvCluster => "/v1/kvstore/clusters",
@@ -128,6 +143,11 @@ pub struct StackVerifier<'a> {
     pub sync_deadline_ms: u64,
 }
 
+enum Purpose<'a> {
+    Publication(&'a MutationContext),
+    Observe(&'a Observe),
+}
+
 impl Authority {
     /// The gateway supplies the action and ARN derived from the actual route.
     /// Capture all counters *before* resolving the signing session or its role.
@@ -135,17 +155,81 @@ impl Authority {
         &self,
         request: SigV4Request<'_>,
         verifier: &StackVerifier<'_>,
-        mut check: AuthzRequest<'_>,
+        check: AuthzRequest<'_>,
         resolve: impl FnOnce(&Principal, &str) -> F,
     ) -> Result<StackAllow>
     where
         F: Future<Output = Result<Option<contracts::containers::BucketInstance>>>,
     {
         let context = signed_context(request)?;
+        self.verify_bound(request, verifier, check, resolve, context, |c| {
+            Purpose::Publication(c)
+        })
+        .await
+    }
+
+    pub(crate) async fn authorize_iam_read(
+        &self,
+        request: SigV4Request<'_>,
+        verifier: &StackVerifier<'_>,
+        check: AuthzRequest<'_>,
+    ) -> Result<StackAllow<Observe>> {
+        let context = Observe::decode(signed_header(request)?)?;
+        let collection = iam_collection(context.kind)?;
+        if request.method != "GET"
+            || !request.body.is_empty()
+            || !request.query.is_empty()
+            || request.path != format!("{collection}/{}/{}", context.target.account, context.name)
+            || request.headers.contains_key(http::header::COOKIE)
+            || request.headers.contains_key("x-csrf-token")
+            || request.headers.contains_key(amz::TARGET)
+        {
+            return Err(Error::Unauthorized);
+        }
+        self.verify_bound(
+            request,
+            verifier,
+            check,
+            |_, _| async { Ok(None) },
+            context,
+            |c| Purpose::Observe(c),
+        )
+        .await
+    }
+
+    async fn verify_bound<F, C>(
+        &self,
+        request: SigV4Request<'_>,
+        verifier: &StackVerifier<'_>,
+        mut check: AuthzRequest<'_>,
+        resolve: impl FnOnce(&Principal, &str) -> F,
+        context: C,
+        purpose: fn(&C) -> Purpose<'_>,
+    ) -> Result<StackAllow<C>>
+    where
+        F: Future<Output = Result<Option<contracts::containers::BucketInstance>>>,
+    {
         let region = verifier.region;
-        let service = context.service().sigv4_name();
+        let (kind, account, name, service, permission, publication) = match purpose(&context) {
+            Purpose::Publication(c) => (
+                c.kind,
+                &c.target.account,
+                &c.name,
+                c.service().sigv4_name(),
+                c.permission()?,
+                Some(c),
+            ),
+            Purpose::Observe(c) => (
+                c.kind,
+                &c.target.account,
+                &c.name,
+                "iam",
+                c.kind.iam_read_permission()?,
+                None,
+            ),
+        };
         if !verifier.services.contains(&service)
-            || check.action != context.permission()?
+            || check.action != permission
             || check.bucket_instance.is_some()
             || check.tag_loader.is_some()
             || !check.resource_tags.is_empty()
@@ -209,7 +293,7 @@ impl Authority {
             return Err(contracts::QuarantineSet::denied_error());
         }
         let caller = session.authz_principal().ok_or(Error::Unauthorized)?;
-        if !caller.is_authenticated() || caller.namespace() != context.target.account {
+        if !caller.is_authenticated() || caller.namespace() != account.as_str() {
             return Err(Error::Unauthorized);
         }
         let operator = if session.local_stack_identity() {
@@ -223,24 +307,25 @@ impl Authority {
         } else {
             Some(self.stack_workload_epochs(&session).await?)
         };
-        let arn = match context.kind {
-            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => Arn::s3_bucket(&context.name),
+        let arn = match kind {
+            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => Arn::s3_bucket(name),
             Kind::Function | Kind::FunctionCode => {
-                Arn::function(region, caller.namespace(), &context.name, None)
+                Arn::function(region, caller.namespace(), name, None)
             }
-            Kind::IamRole => Arn::iam_role(caller.namespace(), &context.name),
-            Kind::IamPolicy => Arn::iam_policy(caller.namespace(), &context.name),
-            Kind::Table => Arn::table(region, caller.namespace(), &context.name),
-            Kind::KvCluster => Arn::kvstore_cluster(region, caller.namespace(), &context.name),
+            Kind::IamRole => Arn::iam_role(caller.namespace(), name),
+            Kind::IamPolicy => Arn::iam_policy(caller.namespace(), name),
+            Kind::Table => Arn::table(region, caller.namespace(), name),
+            Kind::KvCluster => Arn::kvstore_cluster(region, caller.namespace(), name),
             Kind::RdbDatabase | Kind::RdbRole => Arn::rdb_cluster(
                 region,
                 caller.namespace(),
-                context
+                publication
+                    .ok_or(Error::Unauthorized)?
                     .dependencies
                     .get("cluster")
                     .ok_or(Error::Unauthorized)?,
             ),
-            Kind::Queue => Arn::sqs_queue(region, caller.namespace(), &context.name),
+            Kind::Queue => Arn::sqs_queue(region, caller.namespace(), name),
         };
         if contracts::authz::parse_arn(check.resource)?.to_gamja_arn() != arn.to_gamja_arn() {
             return Err(Error::Unauthorized);
@@ -248,9 +333,11 @@ impl Authority {
         // Resolve only after verifying the caller and exact target. IAM and the
         // returned proof must use this same admitted observation.
         check.bucket_instance = resolve(caller, &access).await?;
-        match context.kind {
+        match kind {
             Kind::BucketPolicy | Kind::AutoIndex => {
-                context.check_bucket_binding(check.bucket_instance.ok_or(Error::Unauthorized)?)?;
+                publication
+                    .ok_or(Error::Unauthorized)?
+                    .check_bucket_binding(check.bucket_instance.ok_or(Error::Unauthorized)?)?;
             }
             Kind::Bucket => {}
             _ if check.bucket_instance.is_some() => {
@@ -267,8 +354,8 @@ impl Authority {
         let mut deadline = self
             .authorizer
             .authorize_stack_at(caller, &check, policy, resource, start)?;
-        if matches!(context.kind, Kind::IamRole | Kind::IamPolicy)
-            && context.action == Action::Create
+        if matches!(kind, Kind::IamRole | Kind::IamPolicy)
+            && publication.is_some_and(|c| c.action == Action::Create)
         {
             // Collection POST requires both the ordinary wildcard route permission
             // and the exact signed entity, using the same session and preimages.
@@ -300,10 +387,10 @@ impl Authority {
             Some((issuer, directory)) => guards.with_operator(issuer, directory)?,
         };
         Ok(StackAllow {
+            context,
             session: contracts::stack_rpc::publication::SigningSession::verified(&access)?,
             caller: caller.clone(),
             region: region.to_owned(),
-            context,
             instance: check.bucket_instance,
             guards,
         })

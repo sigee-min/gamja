@@ -131,8 +131,12 @@ impl Publications {
 
     fn db<'a>(&'a self, scope: &Scope<'_>, intent: &'a Intent) -> Result<Db<'a>> {
         intent.validate(scope).map_err(storage)?;
-        segment(&intent.target.account)?;
-        intent.target.validate_target().map_err(storage)?;
+        self.target_db(&intent.target)
+    }
+
+    fn target_db<'a>(&'a self, target: &'a StackTarget) -> Result<Db<'a>> {
+        segment(&target.account)?;
+        target.validate_target().map_err(storage)?;
         // Neither lookup nor recovery may provision a replacement table.
         let name = TableName::parse(STACK_REGISTRY_TABLE).map_err(storage)?;
         let schema = self
@@ -146,7 +150,7 @@ impl Publications {
         Ok(Db {
             table: self.0.router.as_ref(),
             id: schema.id,
-            t: &intent.target,
+            t: target,
         })
     }
 

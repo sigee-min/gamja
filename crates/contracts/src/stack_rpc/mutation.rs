@@ -54,6 +54,16 @@ pub struct MutationContext {
     pub payload: [u8; 32],
 }
 
+impl Kind {
+    pub fn iam_read_permission(self) -> Result<&'static str> {
+        match self {
+            Self::IamPolicy => Ok("iam:GetPolicy"),
+            Self::IamRole => Ok("iam:GetRole"),
+            _ => Err(Error::Unauthorized),
+        }
+    }
+}
+
 impl MutationContext {
     /// Check the same signed parent at gateway admission and at the catalog owner.
     pub fn check_bucket_binding(&self, instance: crate::containers::BucketInstance) -> Result<()> {
@@ -115,11 +125,10 @@ impl MutationContext {
             (Kind::FunctionCode, Update(_)) => lambda::UPDATE_FUNCTION_CODE,
             (Kind::FunctionCode, _) => return Err(Error::FeatureNotActive),
             (Kind::IamPolicy, Create) => "iam:CreatePolicy",
-            (Kind::IamPolicy, Recover) => "iam:GetPolicy",
+            (Kind::IamPolicy | Kind::IamRole, Recover) => self.kind.iam_read_permission()?,
             (Kind::IamPolicy, Update(_)) => "iam:UpdatePolicy",
             (Kind::IamPolicy, Delete(_)) => "iam:DeletePolicy",
             (Kind::IamRole, Create) => "iam:CreateRole",
-            (Kind::IamRole, Recover) => "iam:GetRole",
             (Kind::IamRole, Update(_)) => "iam:UpdateRole",
             (Kind::IamRole, Delete(_)) => "iam:DeleteRole",
         })
@@ -491,13 +500,13 @@ impl EpochGuards {
 // forward an evaluation. No IAM principal or arbitrary write is decoded.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Evaluated {
+pub struct Evaluated<C = MutationContext> {
     pub session: super::publication::SigningSession,
     pub account: String,
     pub arn: String,
     pub userid: String,
     pub region: String,
-    pub context: MutationContext,
+    pub context: C,
     pub guards: EpochGuards,
 }
 
@@ -573,7 +582,21 @@ pub enum LiveBinding {
     KvCluster { arn: String },
 }
 
+/// Both operations travel over the existing service-specific mTLS route.
+#[derive(Serialize, Deserialize)]
+pub enum PublicationRequest<P = ServiceCall> {
+    Publish(P),
+    ObserveIam(Box<Evaluated<super::iam::Observe>>),
+}
+
 pub trait ServiceOwner: Send + Sync {
+    fn observe_iam(
+        &self,
+        _read: Evaluated<super::iam::Observe>,
+    ) -> Result<Option<super::iam::Observation<Vec<u8>>>> {
+        Err(Error::Unauthorized)
+    }
+
     fn execute(&self, request: ServiceCall) -> Result<ServiceReply>;
 }
 

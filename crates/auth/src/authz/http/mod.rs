@@ -33,35 +33,52 @@ pub struct StackIamGate {
     pub sync_deadline_ms: u64,
 }
 
+pub enum IamAccess {
+    Publish(crate::sigv4::stack::StackAllow),
+    Observe(crate::sigv4::stack::StackAllow<contracts::stack_rpc::iam::Observe>),
+}
+
 impl StackIamGate {
     pub async fn authorize(
         &self,
         authority: &Authority,
         request: crate::SigV4Request<'_>,
-    ) -> Result<crate::sigv4::stack::StackAllow> {
+    ) -> Result<IamAccess> {
         use contracts::stack_rpc::{iam::Target, mutation::MutationContext};
         let raw = crate::http::front_door::single_header(
             request.headers,
             contracts::headers::STACK_MUTATION,
         )
         .ok_or(Error::Unauthorized)?;
-        let context = MutationContext::decode(raw, request.body)?;
-        let target = Target::new(&context)?;
-        if self.resource != target.arn && !(request.method == "POST" && self.resource == "*") {
-            return Err(Error::Unauthorized);
-        }
-        let mut check = crate::authz::AuthzRequest::new(self.action, &target.arn);
-        check.source_ip = self.transport.source_ip;
-        check.secure_transport = self.transport.secure_transport;
         let verifier = crate::sigv4::stack::StackVerifier {
             region: &self.region,
             services: &["iam"],
             max_clock_skew_secs: 300,
             sync_deadline_ms: self.sync_deadline_ms,
         };
+        let check = |arn| {
+            let mut check = crate::authz::AuthzRequest::new(self.action, arn);
+            check.source_ip = self.transport.source_ip;
+            check.secure_transport = self.transport.secure_transport;
+            check
+        };
+        if raw.starts_with(contracts::stack_rpc::iam::Observe::PREFIX) {
+            return authority
+                .authorize_iam_read(request, &verifier, check(&self.resource))
+                .await
+                .map(IamAccess::Observe);
+        }
+        let context = MutationContext::decode(raw, request.body)?;
+        let target = Target::new(&context)?;
+        if self.resource != target.arn && !(request.method == "POST" && self.resource == "*") {
+            return Err(Error::Unauthorized);
+        }
         authority
-            .authorize_stack(request, &verifier, check, |_, _| async { Ok(None) })
+            .authorize_stack(request, &verifier, check(&target.arn), |_, _| async {
+                Ok(None)
+            })
             .await
+            .map(IamAccess::Publish)
     }
 }
 
@@ -109,7 +126,10 @@ impl Authority {
                     },
                 )
                 .await?;
-            return self.publish_iam(verified, body, pool).await;
+            return match verified {
+                IamAccess::Publish(allow) => self.publish_iam(allow, body, pool).await,
+                IamAccess::Observe(allow) => self.observe_iam(allow, pool).await,
+            };
         }
         if matches!(sub.split('/').nth(1), Some("policies" | "roles"))
             && request.headers().contains_key(http::header::AUTHORIZATION)

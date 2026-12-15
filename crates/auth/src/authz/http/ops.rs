@@ -605,6 +605,41 @@ pub fn resolve_explain_principal(
 }
 
 impl Authority {
+    pub(super) async fn observe_iam(
+        &self,
+        allow: crate::sigv4::stack::StackAllow<contracts::stack_rpc::iam::Observe>,
+        pool: transport::AgentPool,
+    ) -> Result<Response<Full<Bytes>>> {
+        use crate::authz::{
+            store::decode_json,
+            types::{ManagedPolicyRecord, RoleRecord},
+        };
+        use contracts::stack_rpc::{iam::Observation, mutation::Kind};
+        let kind = allow.context().kind;
+        let row = pool.observe_stack_iam(allow.into_evaluation()).await?;
+        let live = row
+            .map(|row| -> Result<_> {
+                let document = match kind {
+                    Kind::IamPolicy => {
+                        serde_json::to_value(decode_json::<ManagedPolicyRecord>(&row.document)?)
+                    }
+                    Kind::IamRole => {
+                        serde_json::to_value(decode_json::<RoleRecord>(&row.document)?)
+                    }
+                    _ => return Err(Error::Unauthorized),
+                }
+                .map_err(Error::backend)?;
+                Ok(Observation {
+                    document,
+                    arn: row.arn,
+                    revision: row.revision,
+                    incarnation: row.incarnation,
+                })
+            })
+            .transpose()?;
+        wire::json(&live)
+    }
+
     pub(super) async fn publish_iam(
         &self,
         allow: crate::sigv4::stack::StackAllow,
