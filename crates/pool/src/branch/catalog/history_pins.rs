@@ -2,7 +2,7 @@
 
 use super::{BranchStore, query::read_main_last_write_gen_snap};
 use crate::branch::commit::{
-    OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, lock_catalog,
+    OwnedKvOp, commit_branch_ops, commit_conditional_branch_ops, commit_kv_ops, lock_catalog,
 };
 use branch::{DEFAULT_PRUNE_BATCH, PruneOwner, codec::decode_ref, keys};
 use contracts::{
@@ -46,7 +46,14 @@ impl BranchStore {
         let _catalog = lock_catalog();
         let key = pins::key(generation, dataset, kind, id);
         let value = kind.value();
-        self.commit_catalog_changes(&[dataset], &[], &[KvOp::Put(&key, &value)])
+        let mut ops = vec![KvOp::Put(&key, &value)];
+        if branch::should_stamp_ready_marker(&self.store.snapshot()?)? {
+            ops.push(KvOp::Put(
+                keys::HIST_GEN_MARKER,
+                &keys::HIST_GEN_MARKER_VALUE,
+            ));
+        }
+        self.commit_catalog_changes(&[dataset], &[], &ops)
     }
 
     pub fn unpin_history(
@@ -58,14 +65,14 @@ impl BranchStore {
     ) -> Result<()> {
         let _catalog = lock_catalog();
         let key = pins::key(generation, dataset, kind, id);
+        let snap = self.store.snapshot()?;
+        branch::change_index::require_history_index(&snap)?;
         let mut ops = Vec::new();
-        if kind == HistoryPinKind::Branch {
-            let snap = self.store.snapshot()?;
-            if let Some(value) = snap.get(&key)?
-                && let Some(fork) = fork_key_for_pin(&snap, pins::decode(&key, &value)?)?
-            {
-                ops.push(OwnedKvOp::Delete(fork));
-            }
+        if kind == HistoryPinKind::Branch
+            && let Some(value) = snap.get(&key)?
+            && let Some(fork) = fork_key_for_pin(&snap, pins::decode(&key, &value)?)?
+        {
+            ops.push(OwnedKvOp::Delete(fork));
         }
         ops.push(OwnedKvOp::Delete(key));
         commit_branch_ops(&self.store, self.bridge(), &ops, false)?;
@@ -141,6 +148,7 @@ impl BranchStore {
     ) -> Result<()> {
         let _catalog = lock_catalog();
         let snap = self.store.snapshot()?;
+        branch::should_stamp_ready_marker(&snap)?;
         let key = pins::retire_fence_key(dataset, kind);
         let mut deletes = Vec::new();
         crate::scan_prefix_paged(&snap, pins::PREFIX).visit(|key, value| {
@@ -180,7 +188,7 @@ impl BranchStore {
     ) -> Result<bool> {
         let _catalog = lock_catalog();
         let snap = self.store.snapshot()?;
-        branch::require_ordered_history(&snap)?;
+        branch::should_stamp_ready_marker(&snap)?;
         let fence = pins::retire_fence_key(dataset, kind);
         let cursor = snap
             .get(&fence)?
@@ -191,14 +199,7 @@ impl BranchStore {
         let dataset_prefix = branch_obj_prefix(dataset);
         let history = keys::history_namespace(&dataset_prefix);
         let phases = [history.as_slice(), keys::OVERLAY, keys::OHIST];
-        // The upgrade changes key ordering. Restart an interrupted v1
-        // drain under the original fence CAS rather than translating its position.
-        let resume =
-            if cursor.starts_with(keys::LEGACY_HIST) || cursor.starts_with(keys::LEGACY_OHIST) {
-                &[][..]
-            } else {
-                cursor.as_slice()
-            };
+        let resume = cursor.as_slice();
         let start = phases
             .iter()
             .position(|prefix| resume.is_empty() || resume.starts_with(prefix))
@@ -295,7 +296,7 @@ impl BranchStore {
                 self.release_timestamps_through(snap, ceiling)?;
                 Ok(Some(ceiling))
             },
-            |keys| self.commit_backfill_ops(keys),
+            |ops| commit_kv_ops(&self.store, self.bridge(), ops),
         )
     }
 
@@ -314,7 +315,7 @@ impl BranchStore {
             PruneOwner::Pool,
             DEFAULT_PRUNE_BATCH,
             |snap| self.expire_history_pins(snap),
-            |keys| self.commit_backfill_ops(keys),
+            |ops| commit_kv_ops(&self.store, self.bridge(), ops),
         )
     }
 

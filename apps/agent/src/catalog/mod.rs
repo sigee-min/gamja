@@ -174,11 +174,7 @@ impl Catalog {
         let mut failed_shards = Vec::new();
         for (idx, shard) in self.microstore_router.shards().iter().enumerate() {
             if !shard.runtime().is_follower()
-                && (shard.branch_store().resume_pending_deletions().is_err()
-                    || shard
-                        .branch_store()
-                        .backfill_history_index_if_needed()
-                        .is_err())
+                && shard.branch_store().resume_pending_deletions().is_err()
             {
                 failed_shards.push(idx);
             }
@@ -186,10 +182,7 @@ impl Catalog {
         let mut first_err: Option<Error> = None;
         for idx in failed_shards {
             let shard = &self.microstore_router.shards()[idx];
-            if let Err(err) = shard
-                .branch_store()
-                .resume_pending_deletions()
-                .and_then(|_| shard.branch_store().backfill_history_index_if_needed())
+            if let Err(err) = shard.branch_store().resume_pending_deletions()
                 && first_err.is_none()
             {
                 first_err = Some(err);

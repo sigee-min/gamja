@@ -182,7 +182,7 @@ pub(super) fn commit_branch_ops(
     .map_err(KvCommitFailure::into_error)
 }
 
-/// Commit guarded branch index puts and their backfill progress in the same KV batch.
+/// Commit guarded branch mutations in the same KV batch.
 pub(super) fn commit_conditional_branch_ops(
     store: &Store,
     durability: &dyn KvDurabilityPort,

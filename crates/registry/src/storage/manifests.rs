@@ -165,7 +165,10 @@ pub(crate) fn load_tag(
             expr_attr_names: BTreeMap::new(),
         })
         .map_err(map_table_err)?;
-    resp.item.as_ref().map(extract_val::<Tag>).transpose()
+    resp.item
+        .as_ref()
+        .map(super::tag_index::extract_tag)
+        .transpose()
 }
 
 pub(crate) fn list_manifests(
@@ -289,7 +292,7 @@ pub(crate) fn list_tags(
             more = true;
             break;
         }
-        out.push(extract_val::<Tag>(&item)?);
+        out.push(super::tag_index::extract_tag(&item)?);
     }
     Ok((out, more))
 }

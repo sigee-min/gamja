@@ -101,13 +101,11 @@ impl HistoryScan {
                 None => branch::view::effective_latest_gen(ctx.snap)?,
             },
         };
+        branch::change_index::require_history_index(ctx.snap)?;
         let cache = &ctx.registry.history;
         let sorted = cache.get_or_collect(window, || {
             const PROBE: usize = 64;
             if after.is_some() || window.upper.saturating_sub(lower) > PROBE as u64 {
-                if !branch::is_history_index_ready(ctx.snap)? {
-                    return Err(branch::branch_history_index_pending());
-                }
                 return Ok(None);
             }
             // Bound both unrelated records visited and distinct keys held.

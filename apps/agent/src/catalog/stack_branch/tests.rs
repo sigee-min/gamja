@@ -2262,7 +2262,7 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
 
 #[test]
 fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() -> Result<()> {
-    use contracts::branch_cow::{BRANCH_MAIN_LAST_GEN, branch_ts_key};
+    use contracts::branch_cow::BRANCH_MAIN_LAST_GEN;
     use std::time::Duration;
     let fx = K4Fixture::open_new(1_700_000_100_000);
     let dataset = fx.create_bucket("scope-photos");
@@ -2286,11 +2286,7 @@ fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() ->
     };
     let ts = 1234;
     assert_eq!(create(ts).unwrap_err(), unavailable(ts));
-    let generation = store.snapshot()?.generation();
-    store.commit_kv_ops(
-        &[volume::KvOp::Put(&branch_ts_key(ts, generation), &[])],
-        Duration::from_secs(5),
-    )?;
+    let generation = shard.branch_store().record_timestamp(ts)?;
     assert_eq!(create(ts - 1).unwrap_err(), unavailable(ts - 1));
     let (_, cuts) = fx
         .stack
@@ -2624,7 +2620,7 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     let initial = fx.kv_key_set_across_all_shards();
     assert!(reg.get(&east, name).unwrap().is_none());
     assert_eq!(fx.kv_key_set_across_all_shards(), initial);
-    // Provision the persistent registry and history-index markers before measuring.
+    // Provision the persistent registry before measuring.
     assert!(
         fx.stack
             .list(&east, ListStackReq::default())
@@ -2632,9 +2628,6 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
             .items
             .is_empty()
     );
-    for shard in fx.router.shards().iter() {
-        shard.branch_store().backfill_history_index().unwrap();
-    }
     let decisions = fx.provision_decisions();
     let decision_shard = fx
         .router
@@ -2668,6 +2661,10 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
         )));
         let watermark = contracts::branch_cow::BRANCH_MAIN_LAST_GEN;
         expected_keys.insert((member.shard_id, watermark.to_vec()));
+        expected_keys.insert((
+            member.shard_id,
+            contracts::branch_cow::HIST_GEN_MARKER.to_vec(),
+        ));
         let ready = contracts::branch_cow::BRANCH_CHILD_READY;
         expected_keys.insert((member.shard_id, ready.to_vec()));
         // No later main writes in this fixture, so the exact cut must survive release.

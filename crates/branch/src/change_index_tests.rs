@@ -190,7 +190,11 @@ fn hist_gen_key_codec_and_validation_contracts() {
     );
     assert!(keys::is_internal_branch_key(&hgk));
     assert!(keys::is_internal_branch_key(keys::HIST_GEN_MARKER));
-    assert!(keys::is_internal_branch_key(keys::HIST_GEN_CURSOR));
+    assert!(
+        keys::UNSUPPORTED_HISTORY
+            .into_iter()
+            .all(keys::is_internal_branch_key)
+    );
 
     assert_eq!(
         keys::decode_history_change_kind(&keys::HistoryChangeKind::Put.encode()).unwrap(),
@@ -534,9 +538,7 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
         if batch_no == 2 {
             return Err(Error::OutcomeUnknown("injected GC crash".into()));
         }
-        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
-            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
-        })
+        store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT)
     });
     assert!(matches!(partial_err, Err(Error::OutcomeUnknown(_))));
     assert_hist_and_hist_gen_exact_bijection(&store);
@@ -576,15 +578,10 @@ fn ac4_gc_prunes_hist_and_hist_gen_together_zero_residual() {
     );
 }
 
-/// AC5: Pre-existing `_hist` without marker backfills to identical index as fresh writer;
-/// crash mid-backfill resumes from cursor with no duplicates; `BranchHistoryIndexPending`
-/// returned before marker is set; unbranched stores do zero backfill writes.
 #[test]
-fn ac5_resumable_backfill_matches_fresh_writer_and_fails_closed_until_ready() {
-    // 0. Unbranched store needs zero backfill writes.
+fn incomplete_history_never_acquires_a_ready_marker() {
     let (_unbranched_dir, unbranched) = temp_store("ac5-unbranched.img", 16 << 20);
-    assert!(!needs_history_index_backfill(&unbranched.snapshot().unwrap()).unwrap());
-
+    assert!(should_stamp_ready_marker(&unbranched.snapshot().unwrap()).unwrap());
     let (_dir_fresh, fresh_store) = temp_store("ac5-fresh.img", 16 << 20);
     let (_dir_legacy, legacy_store) = temp_store("ac5-legacy.img", 16 << 20);
 
@@ -615,8 +612,7 @@ fn ac5_resumable_backfill_matches_fresh_writer_and_fails_closed_until_ready() {
     );
     assert_eq!(scan_all_prefix(&legacy_store, keys::HIST_GEN).len(), 0);
     let snap = legacy_store.snapshot().unwrap();
-    assert!(needs_history_index_backfill(&snap).unwrap());
-    assert!(!should_stamp_ready_marker(&snap).unwrap());
+    assert!(should_stamp_ready_marker(&snap).is_err());
 
     // Before marker is set, `changed_since` and `plan_prune_history_batch` fail closed.
     let err = changed_since(&snap, None, 0, None, 10).unwrap_err();
@@ -626,92 +622,19 @@ fn ac5_resumable_backfill_matches_fresh_writer_and_fails_closed_until_ready() {
     assert!(is_branch_history_index_pending(&prune_err));
     drop(snap);
 
-    // Run backfill with small batch size (3) and inject crashes after batch 1 and batch 3.
-    let mut attempts = 0usize;
-    let crash_1 = backfill_history_index_with(&legacy_store, 3, |ops| {
-        attempts += 1;
-        if attempts == 2 {
-            return Err(Error::OutcomeUnknown("crash after batch 1".into()));
-        }
-        let kv_ops: Vec<KvOp<'_>> = ops
-            .iter()
-            .map(|op| match op {
-                BackfillOp::Put(k, v) => KvOp::Put(k.as_slice(), v.as_slice()),
-                BackfillOp::Delete(k) => KvOp::Delete(k.as_slice()),
-            })
-            .collect();
-        legacy_store.commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
-    });
-    assert!(matches!(crash_1, Err(Error::OutcomeUnknown(_))));
-
-    // Durable cursor is present; marker is NOT set; `changed_since` STILL fails closed.
-    let snap = legacy_store.snapshot().unwrap();
-    assert!(snap.get(keys::HIST_GEN_CURSOR).unwrap().is_some());
-    assert!(!is_history_index_ready(&snap).unwrap());
-    assert!(needs_history_index_backfill(&snap).unwrap());
-    assert!(is_branch_history_index_pending(
-        &changed_since(&snap, None, 0, None, 10).unwrap_err()
-    ));
-    assert_eq!(scan_all_prefix(&legacy_store, keys::HIST_GEN).len(), 3);
-    drop(snap);
-
-    // Resume and inject a second crash after 2 more batches (total 9 indexed).
-    let mut resume_attempts = 0usize;
-    let crash_2 = backfill_history_index_with(&legacy_store, 3, |ops| {
-        resume_attempts += 1;
-        if resume_attempts == 3 {
-            return Err(Error::OutcomeUnknown("crash after batch 3".into()));
-        }
-        let kv_ops: Vec<KvOp<'_>> = ops
-            .iter()
-            .map(|op| match op {
-                BackfillOp::Put(k, v) => KvOp::Put(k.as_slice(), v.as_slice()),
-                BackfillOp::Delete(k) => KvOp::Delete(k.as_slice()),
-            })
-            .collect();
-        legacy_store.commit_kv_ops(&kv_ops, DEFAULT_KV_COMMIT_TIMEOUT)
-    });
-    assert!(matches!(crash_2, Err(Error::OutcomeUnknown(_))));
-    assert_eq!(scan_all_prefix(&legacy_store, keys::HIST_GEN).len(), 9);
-    assert!(legacy_store.get(keys::HIST_GEN_CURSOR).unwrap().is_some());
-
-    // Final resume completes remaining entries, deletes cursor, and sets marker.
-    let report = backfill_history_index(&legacy_store, 3).unwrap();
-    assert!(!report.already_ready);
-    assert_eq!(report.indexed_entries, script.len() - 9);
-
-    let snap = legacy_store.snapshot().unwrap();
-    assert!(is_history_index_ready(&snap).unwrap());
-    assert!(!needs_history_index_backfill(&snap).unwrap());
-    assert!(
-        snap.get(keys::HIST_GEN_CURSOR).unwrap().is_none(),
-        "backfill cursor must be deleted atomically on completion"
-    );
-    drop(snap);
-
-    // Idempotent second run is a no-op.
-    let noop = backfill_history_index(&legacy_store, 3).unwrap();
-    assert!(noop.already_ready);
-    assert_eq!(noop.batches, 0);
-    assert_eq!(noop.indexed_entries, 0);
-
-    // Backfilled index is byte-for-byte identical to fresh writer's index.
+    assert_hist_and_hist_gen_exact_bijection(&fresh_store);
+    let generation = legacy_store.generation().unwrap();
+    assert!(prune_unpinned_history(&legacy_store, PruneOwner::Pool).is_err());
+    assert_eq!(generation, legacy_store.generation().unwrap());
     assert_eq!(
-        scan_all_prefix(&legacy_store, keys::HIST_GEN),
-        scan_all_prefix(&fresh_store, keys::HIST_GEN)
-    );
-    assert_eq!(
-        collect_all_changes(&legacy_store, None, 0, 5),
-        collect_all_changes(&fresh_store, None, 0, 5)
+        scan_all_prefix(&legacy_store, keys::HIST),
+        scan_all_prefix(&fresh_store, keys::HIST)
     );
 }
 
 #[test]
-fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() {
+fn index_pages_interleaved_nul_containing_raw_keys() {
     let (_dir_fresh, fresh_store) = temp_store("nul-fresh.img", 16 << 20);
-    let (_dir_legacy_1, legacy_store_1) = temp_store("nul-legacy-b1.img", 16 << 20);
-    let (_dir_legacy_2, legacy_store_2) = temp_store("nul-legacy-b2.img", 16 << 20);
-
     let short_k = b"k".as_slice();
     let nul_same_gen = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x01".as_slice();
     let nul_mid_a = b"k\x00\x00\x00\x00\x00\x00\x00\x00\x02".as_slice();
@@ -746,14 +669,7 @@ fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() 
     ];
     for &(g, key, val) in script {
         apply_main_mutation(&fresh_store, key, val, g, true);
-        apply_main_mutation(&legacy_store_1, key, val, g, false);
-        apply_main_mutation(&legacy_store_2, key, val, g, false);
     }
-
-    // Backfill with batch_limit=1 (every entry crosses a batch boundary) and batch_limit=2.
-    backfill_history_index(&legacy_store_1, 1).unwrap();
-    backfill_history_index(&legacy_store_2, 2).unwrap();
-
     let fresh_changes = collect_all_changes(&fresh_store, None, 0, 64);
     assert_eq!(fresh_changes[0].key, short_k);
     assert_eq!(fresh_changes[0].generation, 1);
@@ -762,27 +678,20 @@ fn backfill_handles_interleaved_nul_containing_raw_keys_matching_fresh_writer() 
     assert_eq!(fresh_changes[4].generation, 5);
     assert_eq!(fresh_changes[4].change, keys::HistoryChangeKind::Delete);
 
-    for legacy_store in [&legacy_store_1, &legacy_store_2] {
+    assert_hist_and_hist_gen_exact_bijection(&fresh_store);
+    for limit in [1, 2] {
         assert_eq!(
-            collect_all_changes(legacy_store, None, 0, 64),
-            fresh_changes,
-            "legacy backfill change kinds must match fresh writer even with interleaved NUL keys"
-        );
-        assert_eq!(
-            scan_all_prefix(legacy_store, keys::HIST_GEN),
-            scan_all_prefix(&fresh_store, keys::HIST_GEN)
+            collect_all_changes(&fresh_store, None, 0, limit),
+            fresh_changes
         );
     }
 }
 
 #[test]
-fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
+fn index_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
     // Part 1: Minimal adjacency regression — ONLY `b"k\0"` at gen 1 and `b"k"` at gen 256.
     {
         let (_dir_fresh, fresh) = temp_store("adj-fresh.img", 16 << 20);
-        let (_dir_leg1, legacy_b1) = temp_store("adj-leg1.img", 16 << 20);
-        let (_dir_leg2, legacy_b8) = temp_store("adj-leg8.img", 16 << 20);
-
         let k_nul = b"k\x00".as_slice();
         let k_short = b"k".as_slice();
         let hk_k_nul_1 = keys::branch_hist_key(k_nul, 1).unwrap();
@@ -791,14 +700,8 @@ fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
         assert!(hk_k_256 < hk_k_nul_1);
         assert!(!hk_k_256.starts_with(&pfx_k_nul));
 
-        for (store, write_gen_idx) in [(&fresh, true), (&legacy_b1, false), (&legacy_b8, false)] {
-            apply_main_mutation(store, k_nul, Some(b"k-nul-v1"), 1, write_gen_idx);
-            apply_main_mutation(store, k_short, Some(b"k-v256"), 256, write_gen_idx);
-        }
-
-        backfill_history_index(&legacy_b1, 1).unwrap();
-        backfill_history_index(&legacy_b8, 8).unwrap();
-
+        apply_main_mutation(&fresh, k_nul, Some(b"k-nul-v1"), 1, true);
+        apply_main_mutation(&fresh, k_short, Some(b"k-v256"), 256, true);
         let expected = collect_all_changes(&fresh, None, 0, 16);
         assert_eq!(expected.len(), 2);
         assert_eq!(expected[0].key, k_nul);
@@ -808,20 +711,13 @@ fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
         assert_eq!(expected[1].generation, 256);
         assert_eq!(expected[1].change, keys::HistoryChangeKind::Put);
 
-        for legacy in [&legacy_b1, &legacy_b8] {
-            assert_eq!(collect_all_changes(legacy, None, 0, 16), expected);
-            assert_eq!(
-                scan_all_prefix(legacy, keys::HIST_GEN),
-                scan_all_prefix(&fresh, keys::HIST_GEN)
-            );
-        }
+        assert_eq!(collect_all_changes(&fresh, None, 0, 1), expected);
+        assert_hist_and_hist_gen_exact_bijection(&fresh);
     }
 
     // Part 2: Both directions of prefix overlap, exact zero-padded bound hit, scan past bound,
     // multi-byte shorter suffix, chained shorter + longer interleaving, and u64::MAX overflow end.
     let (_dir_fresh, fresh_store) = temp_store("bidir-fresh.img", 16 << 20);
-    let (_dir_legacy_1, legacy_store_1) = temp_store("bidir-legacy-b1.img", 16 << 20);
-    let (_dir_legacy_4, legacy_store_4) = temp_store("bidir-legacy-b4.img", 16 << 20);
 
     // Direction A (shorter key inside longer key's prefix, exact zero-padded bound hit at 65536)
     // combined with Direction B (longer key inside shorter key's prefix between gen 256 and 700).
@@ -888,25 +784,14 @@ fn backfill_handles_bidirectional_prefix_overlap_and_shorter_key_adjacency() {
     ];
     for &(g, key, val) in script {
         apply_main_mutation(&fresh_store, key, val, g, true);
-        apply_main_mutation(&legacy_store_1, key, val, g, false);
-        apply_main_mutation(&legacy_store_4, key, val, g, false);
     }
-
-    backfill_history_index(&legacy_store_1, 1).unwrap();
-    backfill_history_index(&legacy_store_4, 4).unwrap();
-
     let fresh_changes = collect_all_changes(&fresh_store, None, 0, 64);
-    for legacy_store in [&legacy_store_1, &legacy_store_4] {
+    assert_hist_and_hist_gen_exact_bijection(&fresh_store);
+    for limit in [1, 4] {
         assert_eq!(
-            collect_all_changes(legacy_store, None, 0, 64),
-            fresh_changes,
-            "legacy backfill must match fresh writer across bidirectional prefix overlaps"
+            collect_all_changes(&fresh_store, None, 0, limit),
+            fresh_changes
         );
-        assert_eq!(
-            scan_all_prefix(legacy_store, keys::HIST_GEN),
-            scan_all_prefix(&fresh_store, keys::HIST_GEN)
-        );
-        assert_hist_and_hist_gen_exact_bijection(legacy_store);
     }
 }
 
@@ -933,9 +818,7 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Pool GC with small batch size must prune ONLY the 10 Pool entries.
     let pruned_pool = prune_unpinned_history_with(&store, PruneOwner::Pool, 3, |del_keys| {
-        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
-            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
-        })
+        store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
     .unwrap();
     assert_eq!(pruned_pool, 10);
@@ -944,9 +827,7 @@ fn prune_owner_scopes_deletions_and_paginates_past_foreign_owner_keys() {
 
     // Table GC must prune ONLY the 10 Table entries, leaving all 75 RDB entries intact.
     let pruned_tbl = prune_unpinned_history_with(&store, PruneOwner::Table, 4, |del_keys| {
-        crate::commit_backfill_ops_with(&store, del_keys, |guards, ops| {
-            store.commit_kv_ops_checked(guards, ops, DEFAULT_KV_COMMIT_TIMEOUT)
-        })
+        store.commit_kv_ops(del_keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
     .unwrap();
     assert_eq!(pruned_tbl, 10);

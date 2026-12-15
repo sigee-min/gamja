@@ -539,6 +539,7 @@ impl BranchStore {
                 }
                 result => result?,
             };
+        branch::change_index::require_history_index(&snap_check)?;
         let deleting = branch_ref.status == BranchStatus::Deleted;
         BranchReservation::check_release(&req.branch_id, stamp.as_ref(), hold, deleting)?;
         if let Some(stack) = stack {
@@ -633,6 +634,9 @@ impl BranchStore {
             }
             Ok(())
         })?;
+        if !pending.is_empty() {
+            branch::change_index::require_history_index(&snap)?;
+        }
         drop(snap);
 
         let mut finalized = 0usize;

@@ -278,7 +278,7 @@ pub(crate) fn batch_delete_image(
     state: &State,
     req: BatchDeleteImageReq,
 ) -> Result<BatchDeleteImageResp, EcrError> {
-    let repo = images::indexed_repo(state, &req.repository_name)?;
+    let repo = images::image_repo(state, &req.repository_name)?;
     check_batch_len(req.image_ids.len(), "imageIds")?;
     let mut deleted = Vec::new();
     let mut failures = Vec::new();

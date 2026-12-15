@@ -48,7 +48,9 @@ fn payload(i: usize) -> Vec<u8> {
 
 fn stage_interrupted_upload(state: &State, shard: usize) -> String {
     let name = "test/staging";
-    let old = shard.is_multiple_of(2).then(|| legacy(state, name));
+    let old = shard
+        .is_multiple_of(2)
+        .then(|| ensure_repo(state, name).unwrap());
     let start = std::sync::Barrier::new(3);
     let upload = std::thread::scope(|scope| {
         let explicit = scope.spawn(|| {
@@ -60,17 +62,14 @@ fn stage_interrupted_upload(state: &State, shard: usize) -> String {
             upload::create(state, name, "writer").unwrap()
         });
         start.wait();
-        let marker = match old {
-            Some(item) => resolve(state, item).unwrap().unwrap().0,
-            None => ensure_repo(state, name).unwrap(),
-        };
+        let marker = ensure_repo(state, name).unwrap();
         match explicit.join().unwrap() {
             Ok(created) => assert_eq!(created, marker),
             Err(RepoError::AlreadyExists) => {}
             result => panic!("unexpected create result {result:?}"),
         }
-        if shard.is_multiple_of(2) {
-            assert_eq!(marker.created_at_secs, 42);
+        if let Some(old) = old {
+            assert_eq!(marker, old);
         }
         let upload = implicit.join().unwrap();
         assert_eq!(upload.binding.incarnation, marker.incarnation);
@@ -892,7 +891,7 @@ fn publication_loses_to_cancel_or_delete_on_each_of_four_shards() -> model::Resu
 }
 
 #[tokio::test]
-async fn migration_binds_all_consumers_and_reclamation_respects_readers() {
+async fn publication_binds_all_consumers_and_reclamation_respects_readers() {
     use crate::{ecr, server::Gateway};
     use contracts::registry::Registry;
     use http::Method;
@@ -914,8 +913,7 @@ async fn migration_binds_all_consumers_and_reclamation_respects_readers() {
             .put_object_bytes(ds, &key, config, model::ObjectCondition::Missing, &[])
             .unwrap()
     };
-    legacy(&state, repo);
-    raw();
+    publish_blob(&state, repo, config);
     let available = || {
         ecr::ops::batch_check_layer_availability(
             &state,
@@ -1011,24 +1009,15 @@ async fn migration_binds_all_consumers_and_reclamation_respects_readers() {
 }
 
 #[test]
-fn migration_reads_across_approval_segments() {
+fn publication_reads_across_approval_segments() {
     let (state, _) = gateways();
     let repo = "large/config";
     let width = contracts::MAX_BUFFERED_PUT_BYTES;
     let mut data = vec![17; width];
     data.extend_from_slice(b"tail");
     let digest = wire::sha(&data);
-    legacy(&state, repo);
-    state
-        .objects
-        .put_object_bytes(
-            state.config.dataset,
-            &wire::blob_key(repo, &digest),
-            &data,
-            model::ObjectCondition::Missing,
-            &[],
-        )
-        .unwrap();
+    let state = Arc::new(state);
+    publish_blob(&state, repo, &data);
     let live = blobs::resolve(&state, repo, &digest).unwrap();
     assert_eq!(live.size, data.len() as u64);
     let mut out = vec![];

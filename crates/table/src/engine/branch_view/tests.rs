@@ -21,6 +21,10 @@ fn scan_merged_range_matches_reference_and_supports_early_exit() {
                     format!("base-{i:02}").as_bytes(),
                 )?;
             }
+            tx.put(
+                branch::keys::HIST_GEN_MARKER,
+                &branch::keys::HIST_GEN_MARKER_VALUE,
+            )?;
             tx.put(b"\x82branch/ignored", b"internal")
         })
         .unwrap();
@@ -29,6 +33,17 @@ fn scan_merged_range_matches_reference_and_supports_early_exit() {
     let child = create_branch_meta(&store, "child", Some("parent"), "t", Some(as_of), 1_000);
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
+            for (key, generation) in [
+                (b"u/02", as_of),
+                (b"u/02", as_of + 1),
+                (b"u/03", as_of + 1),
+                (b"u/07", as_of + 1),
+            ] {
+                tx.put(
+                    &branch::keys::branch_hist_gen_key(generation, key)?,
+                    &branch::HistoryChangeKind::Put.encode(),
+                )?;
+            }
             tx.put(
                 &branch_hist_key(b"u/02", as_of)?,
                 &encode_live_value(b"stale-hist")?,

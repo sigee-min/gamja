@@ -101,7 +101,7 @@ impl BranchStore {
     /// Open a branch store with an explicit [`KvDurabilityPort`].
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn KvDurabilityPort>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
-        let this = Self {
+        Self {
             store,
             pin_cache,
             bridge,
@@ -109,15 +109,13 @@ impl BranchStore {
             clock_ms: Arc::new(now_ms),
             writer: Arc::default(),
             registry: Arc::new(MergeApplierRegistry::new()),
-        };
-        let _ = this.backfill_history_index_if_needed();
-        this
+        }
     }
 
     /// Open a branch store with an explicit deterministic millisecond clock (useful for tests).
     pub fn with_clock(store: Arc<Store>, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         let pin_cache = pin_cache::for_store(store.id());
-        let this = Self {
+        Self {
             store,
             pin_cache,
             bridge: Arc::new(NoopKvDurabilityPort),
@@ -125,9 +123,7 @@ impl BranchStore {
             clock_ms,
             writer: Arc::default(),
             registry: Arc::new(MergeApplierRegistry::new()),
-        };
-        let _ = this.backfill_history_index_if_needed();
-        this
+        }
     }
 
     /// Attach a [`KvDurabilityPort`] (builder-style).

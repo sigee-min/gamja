@@ -77,22 +77,17 @@ pub(crate) struct Upload {
     #[serde(default)]
     pub sha256_state: Option<Sha256Checkpoint>,
 }
-// Missing identity fields are decoded only to quarantine ambiguous legacy rows.
-// No request can use them, even when a repository with the same name exists.
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Binding {
     pub id: String,
-    #[serde(default)]
     pub repo: String,
-    #[serde(default)]
     pub incarnation: String,
-    #[serde(default)]
-    pub dataset: Option<u64>,
+    pub dataset: u64,
 }
 
 impl Binding {
     pub fn verify(&self, state: &State) -> Result<()> {
-        if self.dataset != Some(state.config.dataset.0)
+        if self.dataset != state.config.dataset.0
             || !wire::valid_id(&self.incarnation)
             || wire::repository(&self.repo).is_err()
             || !wire::valid_id(&self.id)
@@ -238,7 +233,7 @@ mod tests {
             binding: Binding {
                 id: "u1".into(),
                 repo: "nebula/echo".into(),
-                dataset: Some(1),
+                dataset: 1,
                 incarnation: wire::id().unwrap(),
             },
             key: "upload-data/u1/0".into(),

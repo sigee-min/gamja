@@ -5,7 +5,7 @@ pub(crate) mod quota_stripes;
 pub(crate) mod repos;
 mod tag_index;
 mod uploads;
-pub(crate) use repos::{indexed_repo, recover_deletes};
+pub(crate) use repos::recover_deletes;
 pub(crate) use tag_index::digest_tags;
 
 use crate::{
@@ -250,21 +250,15 @@ pub(crate) fn map_table_err(err: model::Error) -> Error {
     err.into()
 }
 
-pub(super) fn rev_from_item(item: &Item, val: &[u8]) -> ChunkId {
-    if let Some(AttributeValue::B(b)) = item.get("rev")
-        && let Ok(arr) = <[u8; 32]>::try_from(b.as_slice())
-    {
-        return ChunkId(arr);
-    }
-    ChunkId::from_bytes(val)
-}
-
 pub(super) fn extract_val<T: DeserializeOwned>(item: &Item) -> Result<(T, ChunkId)> {
     let Some(AttributeValue::B(raw)) = item.get("val") else {
         return Err(Error::new(500, "UNKNOWN", "registry row missing payload"));
     };
-    let (val, _) = decode::<T>(raw)?;
-    Ok((val, rev_from_item(item, raw)))
+    let (val, rev) = decode::<T>(raw)?;
+    if !matches!(item.get("rev"), Some(AttributeValue::B(bytes)) if bytes == &rev.0) {
+        return Err(Error::new(500, "UNKNOWN", "invalid registry revision"));
+    }
+    Ok((val, rev))
 }
 
 pub(super) fn rev_cond(rev: ChunkId) -> ConditionExpr {

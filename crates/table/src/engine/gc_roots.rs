@@ -351,6 +351,14 @@ mod tests {
             let entries = vec![
                 (keys::row_key(tid, &tkey("row", None))?, row),
                 (
+                    bkeys::HIST_GEN_MARKER.to_vec(),
+                    bkeys::HIST_GEN_MARKER_VALUE.to_vec(),
+                ),
+                (
+                    bkeys::branch_hist_gen_key(2, &keys::cdc_key(tid, 1)?)?,
+                    bkeys::HistoryChangeKind::Delete.encode().to_vec(),
+                ),
+                (
                     bkeys::branch_hist_key(&keys::cdc_key(tid, 1)?, 2)?,
                     bkeys::encode_live_value(&cdc)?,
                 ),

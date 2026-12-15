@@ -307,6 +307,9 @@ pub(super) fn scan_typed_page(
             typed,
         });
     }
+    if changes.is_empty() {
+        branch::change_index::require_history_index(ctx.snap)?;
+    }
     for scanner in extra {
         if let ExtraScanner::Changed(history) = scanner {
             history.finish(&ctx.registry.history, has_more);

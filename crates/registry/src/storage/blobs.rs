@@ -9,12 +9,11 @@ use crate::upload::{self, Upload};
 use contracts::table::{KeyCondition, QueryReq, TransactWriteAction as Action};
 use model::{ObjectCondition, ObjectInfo, ObjectVersion};
 use serde::Deserialize;
-mod migration;
+mod mount;
 mod producers;
 mod readers;
 mod segments;
-pub(super) use migration::migrate;
-pub(crate) use migration::mount;
+pub(crate) use mount::mount;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct Stage {

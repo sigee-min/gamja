@@ -80,9 +80,11 @@ impl Cursor {
     }
 }
 
-pub(super) fn indexed_repo(state: &State, name: &str) -> Result<RepoRecord, EcrError> {
+pub(super) fn image_repo(state: &State, name: &str) -> Result<RepoRecord, EcrError> {
     validate_repo_name(name)?;
-    storage::indexed_repo(state, name)?.ok_or_else(|| EcrError::repository_not_found(name))
+    storage::load_repo(state, name)?
+        .map(|(repo, _)| repo)
+        .ok_or_else(|| EcrError::repository_not_found(name))
 }
 
 // A list page contains at most 1000 IDs, each a 71-byte digest and a
@@ -90,7 +92,7 @@ pub(super) fn indexed_repo(state: &State, name: &str) -> Result<RepoRecord, EcrE
 pub(crate) fn list_images(state: &State, req: ListImagesReq) -> Result<ListImagesResp, EcrError> {
     let status = parse_tag_status(req.filter.as_ref())?;
     let limit = parse_max_results(req.max_results)?;
-    let repo = indexed_repo(state, &req.repository_name)?;
+    let repo = image_repo(state, &req.repository_name)?;
     let mut cursor = Cursor::start(&repo, false, status, req.next_token.as_deref())?;
     let (records, mut more) = cursor.records(state, &repo, limit)?;
     let mut image_ids = Vec::new();
@@ -148,7 +150,7 @@ pub(crate) fn describe_images(
 ) -> Result<DescribeImagesResp, EcrError> {
     let status = parse_tag_status(req.filter.as_ref())?;
     let limit = parse_max_results(req.max_results)?;
-    let repo = indexed_repo(state, &req.repository_name)?;
+    let repo = image_repo(state, &req.repository_name)?;
     let mut cursor = Cursor::start(&repo, true, status, req.next_token.as_deref())?;
     let ids = req.image_ids.filter(|ids| !ids.is_empty());
     let targeted = ids.is_some();

@@ -16,8 +16,7 @@ use crate::{
     keys,
 };
 use branch::{
-    BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
-    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
+    ChangePage, ChangeScanStats, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
     keys::{
         HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
         branch_hist_pair_keys, branch_ts_key, encode_live_value, lock_overlay,
@@ -136,51 +135,6 @@ impl TableEngine {
         branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
     }
 
-    /// Last open-time backfill failure, shared across engine clones until a retry finishes.
-    /// The durable marker alone governs query readiness. Retry one bounded batch with
-    /// [Self::backfill_branch_history_index_step] and check its `finished` flag.
-    pub fn branch_history_backfill_error(&self) -> Option<std::sync::Arc<Error>> {
-        self.history_backfill_error.lock().clone()
-    }
-
-    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hi2/` to
-    /// `\x82branch_hgen/` through this engine's [`contracts::storage::KvDurabilityPort`].
-    pub fn backfill_branch_history_index_step(
-        &self,
-        batch_limit: usize,
-    ) -> Result<BackfillStepReport> {
-        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
-            self.commit_branch_backfill_ops(ops)
-        })
-        .inspect(|step| {
-            if step.finished {
-                self.history_backfill_error.lock().take();
-            }
-        })
-    }
-
-    /// Run resumable `\x82branch_hi2/` -> `\x82branch_hgen/` backfill to completion.
-    pub fn backfill_branch_history_index(&self) -> Result<BackfillReport> {
-        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
-            self.commit_branch_backfill_ops(ops)
-        })
-        .inspect(|_| {
-            self.history_backfill_error.lock().take();
-        })
-    }
-
-    /// Run open-time backfill only when pre-existing branch history or pins exist without the
-    /// ready marker, guaranteeing zero writes on unbranched or already-indexed stores.
-    pub(crate) fn backfill_branch_history_index_if_needed(&self) -> Result<()> {
-        let snap = self.store.snapshot()?;
-        if !branch::needs_history_index_backfill(&snap)? {
-            return Ok(());
-        }
-        drop(snap);
-        self.backfill_branch_history_index()?;
-        Ok(())
-    }
-
     /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hi2/` and `\x82branch_hgen/` entries
     /// with `write_gen <= max_gen_inclusive` (or all retained Table history when `None`).
     pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
@@ -189,7 +143,7 @@ impl TableEngine {
             PruneOwner::Table,
             max_gen_inclusive,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_backfill_ops(keys),
+            |keys| self.commit_branch_prune_ops(keys),
         )
     }
 
@@ -201,11 +155,11 @@ impl TableEngine {
             &self.store,
             PruneOwner::Table,
             DEFAULT_PRUNE_BATCH.min((self.store.limits().write_limit().operations / 4).max(1)),
-            |keys| self.commit_branch_backfill_ops(keys),
+            |keys| self.commit_branch_prune_ops(keys),
         )
     }
 
-    fn commit_branch_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+    fn commit_branch_prune_ops(&self, ops: &[volume::KvOp<'_>]) -> Result<()> {
         if ops.is_empty() {
             return Ok(());
         }
@@ -217,8 +171,8 @@ impl TableEngine {
         self.execute_write_tx(TableId(0), &ctx, |tx| {
             for op in ops {
                 match op {
-                    BackfillOp::Put(k, v) => tx.put_branch_kv(k, v)?,
-                    BackfillOp::Delete(k) => tx.delete_branch_kv(k)?,
+                    volume::KvOp::Put(k, v) => tx.put_branch_kv(k, v)?,
+                    volume::KvOp::Delete(k) => tx.delete_branch_kv(k)?,
                 }
             }
             Ok(())

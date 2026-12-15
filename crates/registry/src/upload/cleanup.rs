@@ -323,7 +323,7 @@ mod tests {
         let marker = storage::ensure_repo(&state, "shared").unwrap();
         let binding = Binding {
             repo: marker.name,
-            dataset: Some(marker.dataset),
+            dataset: marker.dataset,
             incarnation: marker.incarnation,
             id: id.into(),
         };
@@ -500,7 +500,7 @@ mod tests {
                 id: id.into(),
                 repo: name.into(),
                 incarnation: marker.incarnation,
-                dataset: Some(marker.dataset),
+                dataset: marker.dataset,
             },
             owner: "writer".into(),
             bytes: 0,

@@ -1,10 +1,8 @@
 #![forbid(unsafe_code)]
 //! Generation-ordered branch history change index (`\x82branch_hgen/`):
 //! - Single canonical drift enumeration API ([`changed_since`] / [`changed_since_counted`])
-//! - Resumable one-way backfill from pre-existing `\x82branch_hi2/` with durable cursor & marker
 //! - Atomic `_hist` + `hist_gen/` GC pruning in lockstep
 
-mod backfill;
 mod maintenance;
 mod prune;
 
@@ -13,12 +11,6 @@ use model::{Error, Result};
 use std::borrow::Cow;
 use volume::{Snapshot, tree::MAX_SCAN};
 
-pub use backfill::{
-    BackfillOp, BackfillPlan, BackfillReport, BackfillStepReport, DEFAULT_BACKFILL_BATCH,
-    backfill_history_index, backfill_history_index_step, backfill_history_index_step_with,
-    backfill_history_index_with, commit_backfill_ops_with, needs_history_index_backfill,
-    plan_backfill_step, require_ordered_history,
-};
 pub use maintenance::{
     HistoryMaintenanceGuard, HistoryMaintenanceLock, history_maintenance_lock,
     min_active_pin_generation, min_active_pin_generation_at, min_retained_history_generation,
@@ -26,13 +18,13 @@ pub use maintenance::{
 };
 pub use prune::{
     DEFAULT_PRUNE_BATCH, PruneOwner, PrunePlan, is_rdb_owned_history_key, plan_prune_history_batch,
-    plan_prune_history_batch_from, prune_history_through, prune_history_through_with,
-    prune_history_with, prune_unpinned_history, prune_unpinned_history_with,
-    prune_unretained_history, prune_unretained_history_with,
+    prune_history_through, prune_history_through_with, prune_history_with, prune_unpinned_history,
+    prune_unpinned_history_with, prune_unretained_history, prune_unretained_history_with,
 };
 
 /// Canonical retryable error detail for [`BranchHistoryIndexPending`].
-pub const BRANCH_HISTORY_INDEX_PENDING_MSG: &str = "BranchHistoryIndexPending: branch history generation index backfill is pending; retry after backfill completes";
+pub const BRANCH_HISTORY_INDEX_PENDING_MSG: &str =
+    "BranchHistoryIndexPending: branch history generation index is incomplete";
 
 /// Maximum entries returned by a single [`changed_since`] scan page.
 pub const MAX_CHANGE_SCAN_LIMIT: usize = MAX_SCAN;
@@ -89,44 +81,70 @@ pub struct ChangeScanStats {
 /// Returns `true` when the durable [`keys::HIST_GEN_MARKER`] is present and matches
 /// [`keys::HIST_GEN_FORMAT_VERSION`]. Fails closed with `Error::Corruption` on corrupt markers.
 pub fn is_history_index_ready(snap: &Snapshot) -> Result<bool> {
-    Ok(backfill::pending_prefix(snap)?.is_none() && marker_ready(snap)?)
+    if !marker_ready(snap)? {
+        return Ok(false);
+    }
+    // A ready marker cannot authorize an empty index over retained preimages.
+    if !has_rows(snap, keys::HIST_GEN)? && has_rows(snap, keys::HIST)? {
+        return Err(Error::corruption("branch history missing generation index"));
+    }
+    Ok(true)
+}
+
+/// Ordered point reads use preimages directly. Reject foreign key orderings
+/// before a seek could mistake an unsupported row for an absent key.
+pub fn require_ordered_history(snap: &Snapshot) -> Result<()> {
+    for prefix in keys::UNSUPPORTED_HISTORY {
+        if has_rows(snap, prefix)? {
+            return Err(Error::corruption("unsupported branch history format"));
+        }
+    }
+    Ok(())
 }
 
 fn marker_ready(snap: &Snapshot) -> Result<bool> {
-    match snap.get_with(keys::HIST_GEN_MARKER, |raw| {
-        if raw.len() != 2 {
-            return Err(Error::Corruption(
-                "corrupt branch history index marker length".into(),
-            ));
-        }
-        let ver = model::binary::read_u16_be(raw)?;
-        if ver != keys::HIST_GEN_FORMAT_VERSION {
-            return Err(Error::Corruption(
-                format!("unsupported branch history index format version {ver}").into(),
-            ));
-        }
-        Ok(())
-    })? {
-        Some(()) => Ok(true),
-        None => Ok(false),
-    }
+    require_ordered_history(snap)?;
+    Ok(snap
+        .get_with(keys::HIST_GEN_MARKER, |raw| {
+            if raw.len() != 2 {
+                return Err(Error::Corruption(
+                    "corrupt branch history index marker length".into(),
+                ));
+            }
+            let ver = model::binary::read_u16_be(raw)?;
+            if ver != keys::HIST_GEN_FORMAT_VERSION {
+                return Err(Error::Corruption(
+                    format!("unsupported branch history index format version {ver}").into(),
+                ));
+            }
+            Ok(())
+        })?
+        .is_some())
 }
 
-/// Returns `true` when a fresh branch/history writer should atomically stamp
-/// [`keys::HIST_GEN_MARKER`] in its own write batch: no pre-existing `_hist` exists and the marker
-/// is not yet set.
-///
-/// Never returns `true` when `_hist` already contains unbackfilled entries, preventing premature
-/// marker stamping before backfill finishes.
+fn has_rows(snap: &Snapshot, prefix: &[u8]) -> Result<bool> {
+    Ok(snap.may_contain_prefix(prefix) && !snap.scan_prefix(prefix, None, 1)?.entries.is_empty())
+}
+
+/// Only an empty history can acquire its first marker in the writer's batch.
 pub fn should_stamp_ready_marker(snap: &Snapshot) -> Result<bool> {
-    require_ordered_history(snap)?;
-    if snap.get_with(keys::HIST_GEN_MARKER, |_| Ok(()))?.is_some() {
+    if marker_ready(snap)? {
         return Ok(false);
     }
-    if !snap.may_contain_prefix(keys::HIST) {
-        return Ok(true);
+    for prefix in [keys::HIST, keys::OHIST, keys::HIST_GEN, keys::TS] {
+        if has_rows(snap, prefix)? {
+            return Err(branch_history_index_pending());
+        }
     }
-    Ok(snap.scan_prefix(keys::HIST, None, 1)?.entries.is_empty())
+    Ok(true)
+}
+
+/// Require the durable index before inferring absence or releasing history.
+pub fn require_history_index(snap: &Snapshot) -> Result<()> {
+    if !is_history_index_ready(snap)? {
+        return Err(branch_history_index_pending());
+    }
+    Ok(())
 }
 
 /// Enumerate main-trunk keys changed strictly after `base_generation` (`generation >= base + 1`)
@@ -158,9 +176,7 @@ pub fn changed_since_counted(
             "changed_since limit must be greater than zero".into(),
         ));
     }
-    if !is_history_index_ready(snap)? {
-        return Err(branch_history_index_pending());
-    }
+    require_history_index(snap)?;
     let Some(seek_start) = keys::branch_hist_gen_seek_after(base_generation) else {
         return Ok((ChangePage::default(), ChangeScanStats::default()));
     };

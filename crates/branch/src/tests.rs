@@ -36,6 +36,7 @@ fn put_branch_meta(
     let encoded = codec::encode_branch_ref(&meta).expect("encode branch ref");
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE)?;
             tx.put(&keys::branch_meta_key(&bid), &encoded)
         })
         .expect("put branch meta");
@@ -293,6 +294,7 @@ fn ancestor_resolution_as_of_depth_limit_and_main_fast_path() {
     let gen_v1 = store
         .transaction_wait(Duration::from_secs(5), |tx| {
             let g1 = tx.generation();
+            tx.put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE)?;
             tx.put(b"k", b"v1")?;
             tx.put(&keys::branch_ts_key(1_000, g1), &g1.to_be_bytes())?;
             Ok(g1)
@@ -397,6 +399,17 @@ fn overlay_precedence_tombstones_cow_history_and_multipage_scans() {
 
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
+            for (key, generation) in [
+                (b"u/02", as_of),
+                (b"u/02", as_of + 1),
+                (b"u/03", as_of + 1),
+                (b"u/07", as_of + 1),
+            ] {
+                tx.put(
+                    &keys::branch_hist_gen_key(generation, key)?,
+                    &keys::HistoryChangeKind::Put.encode(),
+                )?;
+            }
             tx.put(
                 &keys::branch_hist_key(b"u/02", as_of)?,
                 &keys::encode_live_value(b"stale-hist")?,
@@ -863,10 +876,17 @@ fn reverse_history_reuses_scan_payloads_across_pages_and_cuts() {
         }
     };
     assert!(scan(&store.snapshot().unwrap(), false, 0, 1).is_empty());
-    let single = keys::branch_hist_key(b"a", 2).unwrap();
+    let (single, index) = keys::branch_hist_pair_keys(b"a", 2).unwrap();
     let live = keys::encode_live_value(b"only").unwrap();
     store
-        .commit_kv_ops(&[KvOp::Put(&single, &live)], Duration::from_secs(5))
+        .commit_kv_ops(
+            &[
+                KvOp::Put(&single, &live),
+                KvOp::Put(&index, &keys::HistoryChangeKind::Delete.encode()),
+                KvOp::Put(keys::HIST_GEN_MARKER, &keys::HIST_GEN_MARKER_VALUE),
+            ],
+            Duration::from_secs(5),
+        )
         .unwrap();
     {
         let snap = store.snapshot().unwrap();
@@ -885,12 +905,16 @@ fn reverse_history_reuses_scan_payloads_across_pages_and_cuts() {
             } else {
                 keys::encode_live_value(&vec![generation as u8; 8192]).unwrap()
             };
-            (keys::branch_hist_key(b"b", generation).unwrap(), value)
+            (
+                keys::branch_hist_pair_keys(b"b", generation).unwrap(),
+                value,
+            )
         })
         .collect();
+    let change = keys::HistoryChangeKind::Put.encode();
     let ops: Vec<_> = history
         .iter()
-        .map(|(key, value)| KvOp::Put(key, value))
+        .flat_map(|((key, index), value)| [KvOp::Put(key, value), KvOp::Put(index, &change)])
         .collect();
     store.commit_kv_ops(&ops, Duration::from_secs(5)).unwrap();
     let snap = store.snapshot().unwrap();

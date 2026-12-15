@@ -118,6 +118,9 @@ impl BranchStore {
         let snap = self.store.snapshot()?;
         let anchor_key = keys::branch_anchor_key(stack_id);
         let existing = snap.get_with(&anchor_key, ShardSnapshotAnchor::decode)?;
+        if existing.is_some() {
+            branch::should_stamp_ready_marker(&snap)?;
+        }
         drop(snap);
 
         if let Some(existing) = existing {
@@ -498,6 +501,9 @@ impl BranchStore {
             OwnedKvOp::Delete(frontier::proof_key(stack_id)),
         ];
         if let Some(existing) = existing.filter(|anchor| anchor.phase != AnchorPhase::Released) {
+            if matches!(existing.phase, AnchorPhase::Active | AnchorPhase::Sampling) {
+                branch::change_index::require_history_index(&snap)?;
+            }
             release_pins(
                 &snap,
                 &mut ops,

@@ -215,8 +215,7 @@ pub use volume::drain_slab_release_intents as drain_rdb_release_intents;
 /// Prune unreferenced `\x82branch_hi2/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
 /// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
 ///
-/// Serialized per-store with `branch::history_maintenance_lock` so concurrent history-index
-/// backfill cannot re-index a pre-image deleted by RDB GC.
+/// Serialize with other history pruning on the same store.
 pub fn prune_unpinned_rdb_history(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
     let lock = store_commit_lock(store);
     let guard = lock.lock();
@@ -424,9 +423,13 @@ fn signed_reclaim_skips_empty_history_after_retained_key() -> Result<()> {
     let store = Store::new(group, volume::Limits::default())?;
     // The retained key keeps the prefix positive even after the cursor passes it.
     let key = index_entry_key(1, 2, 3, b"value", None);
-    let history = bkeys::branch_hist_key(&key, 2)?;
+    let (history, index) = bkeys::branch_hist_pair_keys(&key, 2)?;
     store.commit_kv_ops(
-        &[KvOp::Put(&history, &bkeys::encode_tombstone())],
+        &[
+            KvOp::Put(&history, &bkeys::encode_tombstone()),
+            KvOp::Put(&index, &bkeys::HistoryChangeKind::Put.encode()),
+            KvOp::Put(bkeys::HIST_GEN_MARKER, &bkeys::HIST_GEN_MARKER_VALUE),
+        ],
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
     let mut votes = 0;

@@ -1,14 +1,11 @@
 use super::{
-    BackfillOp,
-    backfill::commit_backfill_ops_local,
-    branch_history_index_pending, is_history_index_ready,
     maintenance::{
         history_maintenance_lock, min_active_pin_generation, min_retained_history_generation,
     },
+    require_history_index,
 };
 use crate::keys;
 use model::{Error, Result};
-#[cfg(test)]
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
 use volume::{Snapshot, Store, tree::MAX_SCAN};
 
@@ -76,21 +73,19 @@ pub fn plan_prune_history_batch(
     max_gen_inclusive: Option<u64>,
     batch_limit: usize,
 ) -> Result<PrunePlan> {
+    require_history_index(snap)?;
     plan_prune_history_batch_from(snap, owner, max_gen_inclusive, None, batch_limit)
 }
 
 /// Resumable cursor-based variant of [`plan_prune_history_batch`] that skips entries belonging to
 /// other history owners without re-scanning them across batches.
-pub fn plan_prune_history_batch_from(
+fn plan_prune_history_batch_from(
     snap: &Snapshot,
     owner: PruneOwner,
     max_gen_inclusive: Option<u64>,
     cursor: Option<&[u8]>,
     batch_limit: usize,
 ) -> Result<PrunePlan> {
-    if !is_history_index_ready(snap)? {
-        return Err(branch_history_index_pending());
-    }
     if !snap.may_contain_prefix(keys::HIST_GEN) {
         return Ok(PrunePlan::default());
     }
@@ -175,7 +170,7 @@ pub fn prune_history_with(
     owner: PruneOwner,
     batch_limit: usize,
     resolve_max_gen: impl FnOnce(&Snapshot) -> Result<Option<u64>>,
-    mut commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+    mut commit: impl FnMut(&[KvOp<'_>]) -> Result<()>,
 ) -> Result<usize> {
     // Serialize retroactive pin publication with the entire pass.
     let _catalog = keys::lock_catalog();
@@ -186,6 +181,7 @@ pub fn prune_history_with(
     // catalog locked. Their pairs must never enter this pass, including when
     // the initial retention floor was unbounded.
     let snap = store.snapshot()?;
+    require_history_index(&snap)?;
     let max_gen = resolve_max_gen(&snap)?;
     let owner_key = match owner {
         PruneOwner::Pool => keys::POOL_FLOOR,
@@ -203,15 +199,13 @@ pub fn prune_history_with(
             let (generation, _) =
                 keys::decode_branch_hist_gen_key(&plan.delete_keys[plan.delete_keys.len() - 1])?;
             floor = floor.max(generation);
+            let floor_bytes = floor.to_be_bytes();
             let mut ops: Vec<_> = plan
                 .delete_keys
-                .into_iter()
-                .map(BackfillOp::Delete)
+                .iter()
+                .map(|key| KvOp::Delete(key))
                 .collect();
-            ops.push(BackfillOp::Put(
-                owner_key.to_vec(),
-                floor.to_be_bytes().to_vec(),
-            ));
+            ops.push(KvOp::Put(owner_key, &floor_bytes));
             commit(&ops)?;
             total = total.saturating_add(plan.pruned_entries);
         }
@@ -232,7 +226,7 @@ pub fn prune_history_through_with(
     owner: PruneOwner,
     max_gen_inclusive: Option<u64>,
     batch_limit: usize,
-    commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+    commit: impl FnMut(&[KvOp<'_>]) -> Result<()>,
 ) -> Result<usize> {
     prune_history_with(
         store,
@@ -255,7 +249,7 @@ pub fn prune_unpinned_history_with(
     store: &Store,
     owner: PruneOwner,
     batch_limit: usize,
-    commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+    commit: impl FnMut(&[KvOp<'_>]) -> Result<()>,
 ) -> Result<usize> {
     prune_history_through_with(store, owner, None, batch_limit, commit)
 }
@@ -266,7 +260,7 @@ pub fn prune_unretained_history_with(
     store: &Store,
     owner: PruneOwner,
     batch_limit: usize,
-    commit: impl FnMut(&[BackfillOp]) -> Result<()>,
+    commit: impl FnMut(&[KvOp<'_>]) -> Result<()>,
 ) -> Result<usize> {
     prune_history_with(
         store,
@@ -288,14 +282,14 @@ pub fn prune_history_through(
         owner,
         max_gen_inclusive,
         DEFAULT_PRUNE_BATCH,
-        |keys| commit_backfill_ops_local(store, keys),
+        |keys| store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT),
     )
 }
 
 /// Prune all unpinned `owner`-owned history entries directly on a local `Store`.
 pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize> {
     prune_unpinned_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
-        commit_backfill_ops_local(store, keys)
+        store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
 }
 
@@ -303,7 +297,7 @@ pub fn prune_unpinned_history(store: &Store, owner: PruneOwner) -> Result<usize>
 /// local `Store`.
 pub fn prune_unretained_history(store: &Store, owner: PruneOwner) -> Result<usize> {
     prune_unretained_history_with(store, owner, DEFAULT_PRUNE_BATCH, |keys| {
-        commit_backfill_ops_local(store, keys)
+        store.commit_kv_ops(keys, DEFAULT_KV_COMMIT_TIMEOUT)
     })
 }
 
@@ -344,7 +338,7 @@ mod tests {
             |deletes| {
                 batches += 1;
                 assert_eq!(deletes.len(), 5);
-                commit_backfill_ops_local(&store, deletes)
+                store.commit_kv_ops(deletes, DEFAULT_KV_COMMIT_TIMEOUT)
             },
         )?;
         assert_eq!((scans, batches, total), (1, 24, 48));
@@ -358,7 +352,7 @@ mod tests {
         let (hist, index) = keys::branch_hist_pair_keys(b"k", 65)?;
         let mut published = false;
         let removed = prune_unretained_history_with(&store, PruneOwner::Pool, 2, |deletes| {
-            commit_backfill_ops_local(&store, deletes)?;
+            store.commit_kv_ops(deletes, DEFAULT_KV_COMMIT_TIMEOUT)?;
             if !published {
                 published = true;
                 store.commit_kv_ops(

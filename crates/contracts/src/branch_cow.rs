@@ -35,12 +35,12 @@ pub fn fork_write_timestamp_key(timestamp_ms: u64, generation: u64) -> Vec<u8> {
 pub const BRANCH_OVERLAY_PREFIX: &[u8] = b"\x82br/";
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hi2/<escaped_key>\0\0<gen_u64_be>`.
 pub const BRANCH_HIST_PREFIX: &[u8] = b"\x82branch_hi2/";
-pub const LEGACY_HIST: &[u8] = b"\x82branch_hist/";
 /// Generation-ordered branch history change index prefix: `\x82branch_hgen/<gen_u64_be>/<user_key>`.
 pub const HIST_GEN: &[u8] = b"\x82branch_hgen/";
+/// Durable marker for the paired history and change index.
+pub const HIST_GEN_MARKER: &[u8] = b"\x82branch_hgen_meta/ready";
 /// Historical COW pre-image prefix for parent branch overlays: `\x82branch_oh2/<branch_id>\0<escaped_key>\0\0<gen_u64_be>`.
 pub const BRANCH_OHIST_PREFIX: &[u8] = b"\x82branch_oh2/";
-pub const LEGACY_OHIST: &[u8] = b"\x82branch_ohist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
 pub const BRANCH_STATE_PREFIX: &[u8] = b"\x82branch_state/";
 /// Published only after all existing branch state has been indexed.

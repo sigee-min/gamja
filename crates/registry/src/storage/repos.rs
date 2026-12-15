@@ -1,4 +1,4 @@
-use super::{decode, encoded, map_table_err, rev_cond, rev_from_item};
+use super::{encoded, extract_val, map_table_err, rev_cond};
 use crate::{
     manifest::Orphan,
     server::State,
@@ -26,21 +26,16 @@ pub enum ImageTagMutability {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepoRecord {
     pub name: String,
     pub incarnation: String,
-    // Earlier writers require "dataset" and fail closed on the new schema.
     #[serde(rename = "binding_dataset")]
     pub dataset: u64,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) migrating_blobs: bool,
-    #[serde(default)]
     tag_index: TagIndex,
     #[serde(skip_serializing_if = "Option::is_none")]
     delete_operation: Option<DeleteOperation>,
-    #[serde(default)]
     pub created_at_secs: u64,
-    #[serde(default)]
     pub image_tag_mutability: ImageTagMutability,
 }
 
@@ -49,7 +44,6 @@ pub struct RepoRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum DeleteOperation {
-    Legacy(String),
     Force {
         force: String,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,11 +56,8 @@ enum DeleteOperation {
     },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum TagIndex {
-    #[default]
-    Start,
-    After(String),
     Ready,
 }
 
@@ -80,7 +71,6 @@ impl RepoRecord {
         Ok(Self {
             incarnation: wire::id()?,
             dataset: state.config.dataset.0,
-            migrating_blobs: false,
             tag_index: TagIndex::Ready,
             delete_operation: None,
             name: name.into(),
@@ -128,16 +118,16 @@ fn repo_record_item(record: &RepoRecord) -> Result<Item> {
 mod lifecycle;
 pub(super) use lifecycle::guard;
 
-use lifecycle::resolve;
-pub(crate) use lifecycle::{active_repo, ensure_repo, indexed_repo, load_repo, repo_exists};
+use lifecycle::current;
+pub(crate) use lifecycle::{active_repo, ensure_repo, load_repo, repo_exists};
 
-/// Inspect ownership during cleanup without triggering migration or rejecting
+/// Inspect ownership during cleanup without rejecting
 /// a fenced repository that may still have bindings.
 pub(super) fn binding_owner(state: &State, name: &str) -> Result<Option<RepoRecord>> {
     let Some(item) = lifecycle::read_marker(state, name)? else {
         return Ok(None);
     };
-    let (record, _) = lifecycle::current(state, &item)?.ok_or_else(lifecycle::invalid)?;
+    let (record, _) = current(state, &item)?;
     if record.name != name {
         return Err(lifecycle::invalid());
     }
@@ -204,9 +194,7 @@ pub(crate) fn list_repo_records(
         let resp = super::retry_table_contention(|| state.tables.client.tables().query(&req))
             .map_err(map_table_err)?;
         for item in resp.items {
-            let Some((record, _)) = resolve(state, item)? else {
-                continue;
-            };
+            let (record, _) = current(state, &item)?;
             if !record.name.starts_with(prefix) {
                 return Ok((out, false));
             }
@@ -319,48 +307,22 @@ fn delete_all_repo_tags(state: &State, repo: &str, marker_rev: ChunkId) -> Resul
         return Ok(());
     };
     loop {
-        let resp = state
-            .tables
-            .client
-            .tables()
-            .query(&QueryReq {
-                table_id: tid,
-                index_name: None,
-                key_condition: KeyCondition {
-                    expression: "repo = :r".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":r".to_owned(),
-                        AttributeValue::S(repo.to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                scan_index_forward: true,
-                limit: DELETE_BATCH_LIMIT,
-                exclusive_start_key: None,
-            })
-            .map_err(map_table_err)?;
-        if resp.items.is_empty() {
+        let (tags, _) = super::list_tags(state, repo, None, DELETE_BATCH_LIMIT)?;
+        if tags.is_empty() {
             break;
         }
         // Another gateway can finish this attempt and recreate the same tag
         // between the query and the write. Check the fence in every batch.
-        let mut items = Vec::with_capacity(resp.items.len() + 1);
+        let mut items = Vec::with_capacity(tags.len() + 1);
         items.push(marker_check(state, repo, marker_rev)?);
-        for item in resp.items {
-            let Some(AttributeValue::S(sk)) = item.get("tag") else {
-                return Err(lifecycle::invalid());
-            };
+        for (tag, rev) in tags {
             items.push(TransactWriteAction::Delete {
                 table_id: tid,
                 key: TableKey {
                     pk: KeyScalar::String(repo.to_owned()),
-                    sk: Some(KeyScalar::String(sk.clone())),
+                    sk: Some(KeyScalar::String(super::tag_sk(&tag.name))),
                 },
-                condition: None,
+                condition: Some(rev_cond(rev)),
             });
         }
         state

@@ -549,22 +549,12 @@ pub(crate) mod tests {
             name: tag_name.to_owned(),
         };
         let bytes = serde_json::to_vec(&tag).unwrap();
-        let rev = ChunkId::from_bytes(&bytes);
         let tid = tables.client().ensure_table(&registry_tags_spec()).unwrap();
-        let item = BTreeMap::from([
-            ("repo".to_owned(), AttributeValue::S(repo.to_owned())),
-            (
-                "tag".to_owned(),
-                AttributeValue::S(storage::tag_sk(tag_name)),
-            ),
-            ("digest".to_owned(), AttributeValue::S(digest.to_owned())),
-            (
-                "repo_tag".to_owned(),
-                AttributeValue::S(format!("{repo}\0{tag_name}")),
-            ),
-            ("val".to_owned(), AttributeValue::B(bytes.clone())),
-            ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
-        ]);
+        let repos = tables
+            .client()
+            .ensure_table(&contracts::table::platform_specs::registry_repos_spec())
+            .unwrap();
+        let item = storage::repos::tests::tag_fixture(&tables.inner, repos, repo, &tag);
         tables
             .inner
             .put_item(&PutItemReq {
