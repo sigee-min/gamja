@@ -128,6 +128,16 @@ fn platform(node: &AgentNode) -> Result<PlatformTableClient> {
     )))
 }
 
+fn seed_outbox_owner(node: &AgentNode, name: &str) -> Result<()> {
+    let contracts::containers::BucketLifecycle::Active(bucket) = test_pki()
+        .catalog(node.rpc_addr())?
+        .bucket_lifecycle(name)?
+    else {
+        return Err(Error::NotFound);
+    };
+    super::runtime_features::seed_rag_owner(node, &bucket, "tenant-from-record")
+}
+
 fn event_owner(dataset: DatasetId, revision: u64) -> S3EventOwner {
     S3EventOwner::Verified {
         namespace: "tenant-from-record".to_owned(),
@@ -207,6 +217,7 @@ fn k4_multishard_outbox_delivers_function_and_autorag_and_prunes_to_zero_residua
 
     // Configure an enabled Auto-RAG policy on shard 0's bucket.
     let (shard0_bucket, shard0_dataset, _) = &shard_buckets[&0];
+    seed_outbox_owner(node, shard0_bucket)?;
     let target_table_name = "rag_chunks_s3evt";
     let autorag_client = test_pki()
         .console_peer_pool()
@@ -950,6 +961,7 @@ fn autorag_pending_outbox_completes_durably_after_restart() -> Result<()> {
             .autorag_client(node.rpc_addr(), Duration::from_secs(15))
     };
     let client = rpc()?;
+    seed_outbox_owner(node, &bucket_name)?;
     let policy_id = "rag-s3evt-replay";
     let policy_req: CreateAutoRagPolicyReq = serde_json::from_value(serde_json::json!({
         "policy_id": policy_id,

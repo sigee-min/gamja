@@ -56,7 +56,11 @@ use std::{
 use transport::{ClientConfig, DirectPeerPool, ObjectClient, ShieldRpcReq, ShieldRpcResp};
 use volume::Limits;
 
-fn seed_rag_owner(node: &AgentNode, c: &contracts::containers::Container) -> Result<()> {
+pub(super) fn seed_rag_owner(
+    node: &AgentNode,
+    c: &contracts::containers::Container,
+    namespace: &str,
+) -> Result<()> {
     let table_router = node.table_router().unwrap();
     use contracts::{
         containers::ownership::{BucketOwnerRecord, BucketOwnerState, bucket_owner_s3_key},
@@ -70,9 +74,9 @@ fn seed_rag_owner(node: &AgentNode, c: &contracts::containers::Container) -> Res
     runtime.create_table(&auth_resource_policies_spec().to_table_schema(table_id, 1)?)?;
     let owner = BucketOwnerRecord {
         bucket: c.name.clone(),
-        owner_namespace: "team-a".into(),
+        owner_namespace: namespace.into(),
         bucket_id: Some(c.bucket_instance_id()),
-        generation: 7,
+        generation: c.bucket_instance().owner_generation,
         creation_token: c.creation_token.clone(),
         state: BucketOwnerState::Active,
         publication: None,
@@ -138,7 +142,7 @@ fn open_agent(
                 },
             )?;
             if b == "kbase" {
-                seed_rag_owner(&node, &c)?;
+                seed_rag_owner(&node, &c, "team-a")?;
             }
             Some(DatasetId(c.dataset))
         }
@@ -1577,7 +1581,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
             creation_token: Some(contracts::containers::bucket_creation_token("kbase", 7, 1)),
         },
     )?;
-    seed_rag_owner(&node, &kb_container)?;
+    seed_rag_owner(&node, &kb_container, "team-a")?;
     let kb_ds = DatasetId(kb_container.dataset);
     let rag_pol = j::<CreateAutoRagPolicyReq>(
         r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kbase","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,

@@ -178,7 +178,7 @@ fn allocate_bucket_on_every_shard(
             uid: None,
             gid: None,
             mode: None,
-            creation_token: None,
+            creation_token: Some(contracts::containers::bucket_creation_token(&name, 1, 1)),
         })?;
         let ds = DatasetId(created.dataset);
         let shard_id = router.shard_for_dataset_healthy(ds)?.shard_id;
