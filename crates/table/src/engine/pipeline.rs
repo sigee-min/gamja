@@ -730,16 +730,54 @@ mod incarnation_fence_tests {
     }
 
     #[test]
-    fn reopen_store_with_pre_upgrade_v1_schema_and_fence_mixed_version_recreation() {
-        let dir = tempfile::tempdir().unwrap();
-        let img = dir.path().join("pre_upgrade_v1.img");
+    fn retired_schema_is_rejected_after_restart() -> Result<()> {
+        for (tag, missing) in [(2, 17), (10, 9)] {
+            let dir = tempfile::tempdir().unwrap();
+            let img = dir.path().join("retired.img");
+            let template = schema(42, "tenant_id", 1_700_000_000_000);
+            let global = crate::engine::schema_cache::global_table_id_key(template.id)?;
+            let local = crate::keys::meta_key(template.id, b"schema")?;
+            let mut raw;
+            {
+                let store = crate::test_support::open_store(&img);
+                let engine = TableEngine::new_for_test(Arc::clone(&store));
+                engine.create_table(&template)?;
+                raw = store.snapshot()?.get(&global)?.unwrap().to_vec();
+                assert_eq!(raw[6], 11);
+                raw.truncate(raw.len() - missing);
+                raw[6] = tag;
+                store.commit_kv_ops(
+                    &[
+                        volume::KvOp::Put(&global, &raw),
+                        volume::KvOp::Put(&local, &raw),
+                    ],
+                    std::time::Duration::from_secs(5),
+                )?;
+            }
+            let store = crate::test_support::open_store(&img);
+            let engine = TableEngine::new_for_test(Arc::clone(&store));
+            assert!(engine.get_table_schema(template.id).is_err());
+            assert!(engine.list_tables().is_err());
+            assert!(engine.delete_table(template.id).is_err());
+            for key in [&global, &local] {
+                assert_eq!(
+                    store.snapshot()?.get(key)?.unwrap().as_ref(),
+                    raw.as_slice()
+                );
+            }
+        }
+        Ok(())
+    }
 
+    #[test]
+    fn reopen_store_and_fence_recreation() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("recreation.img");
         let template = schema(42, "tenant_id", 1_700_000_000_000);
         let mut alice = Item::new();
         alice.insert("tenant_id".into(), AttributeValue::S("alice".into()));
 
-        // Phase 1: Create table + item, then overwrite both persisted schema keys with exact
-        // pre-upgrade v1 binary bytes (FrameKind::TableSchema = 2, without trailing incarnation u64).
+        let original;
         {
             let store = crate::test_support::open_store(&img);
             let engine = TableEngine::new_for_test(Arc::clone(&store));
@@ -753,52 +791,16 @@ mod incarnation_fence_tests {
                 })
                 .unwrap();
 
-            let global_id_key =
-                crate::engine::schema_cache::global_table_id_key(template.id).unwrap();
-            let local_schema_key = crate::keys::meta_key(template.id, b"schema").unwrap();
-            let snap = store.snapshot().unwrap();
-            let v3_val = snap
-                .get(&global_id_key)
-                .unwrap()
-                .expect("v3 schema present");
-            let v3_bytes = v3_val.as_ref();
-            assert_eq!(v3_bytes[6], 11, "new writes must persist TableSchemaV3");
-            assert!(v3_bytes.len() > 24);
-            // Verify golden pre-upgrade v2 bytes (tag 10, without v3 schema_version + stream_spec
-            // suffix) still decode cleanly with default stream/version fields.
-            let mut v2_bytes = v3_bytes[..v3_bytes.len() - 9].to_vec();
-            v2_bytes[6] = 10; // legacy FrameKind::TableSchemaV2 (v2)
-            let decoded_v2 = contracts::table::decode_persisted_table_schema(&v2_bytes).unwrap();
-            assert_ne!(decoded_v2.incarnation, 0);
-            assert_eq!(decoded_v2.schema_version, 0);
-            assert_eq!(decoded_v2.stream_specification, None);
-
-            // Strip v3 suffix (8-byte schema_version + 1-byte None stream_specification) and
-            // v2 incarnation (8 bytes) to synthesize exact pre-upgrade v1 bytes.
-            let mut v1_bytes = v3_bytes[..v3_bytes.len() - 17].to_vec();
-            v1_bytes[6] = 2; // legacy FrameKind::TableSchema (v1)
-            let decoded_v1 = contracts::table::decode_persisted_table_schema(&v1_bytes).unwrap();
-            assert_eq!(decoded_v1.incarnation, 0);
-            assert_eq!(decoded_v1.schema_version, 0);
-            assert_eq!(decoded_v1.stream_specification, None);
-
-            store
-                .commit_kv_ops(
-                    &[
-                        volume::KvOp::Put(&global_id_key, &v1_bytes),
-                        volume::KvOp::Put(&local_schema_key, &v1_bytes),
-                    ],
-                    std::time::Duration::from_secs(5),
-                )
-                .unwrap();
+            original = engine.get_table_schema(template.id).unwrap();
         }
 
-        // Phase 2: Reopen the persisted store from disk with a fresh TableEngine.
+        // Reopen the persisted store from disk with a fresh TableEngine.
         let store = crate::test_support::open_store(&img);
         let engine = TableEngine::new_for_test(Arc::clone(&store));
 
         let reopened = engine.get_table_schema(template.id).unwrap();
-        assert_eq!(reopened.incarnation, 0);
+        assert_eq!(reopened, original);
+        assert_ne!(reopened.incarnation, 0);
         assert_eq!(reopened.schema_version, 0);
         assert_eq!(reopened.stream_specification, None);
         let table_name = contracts::table::TableName::parse(&template.name).unwrap();
@@ -809,10 +811,9 @@ mod incarnation_fence_tests {
         let listed = engine.list_tables().unwrap();
         assert_eq!(listed, vec![(*reopened).clone()]);
 
-        let v1_fp = reopened.incarnation_fingerprint();
-        assert_ne!(v1_fp, 0);
+        let original_fp = reopened.incarnation_fingerprint();
+        assert_ne!(original_fp, 0);
 
-        // Both unfenced (pre-upgrade client) and fenced (upgraded gateway) reads/writes succeed.
         let got_unfenced = engine
             .get_item(&GetItemReq {
                 table_id: template.id,
@@ -827,10 +828,10 @@ mod incarnation_fence_tests {
             .unwrap();
         assert_eq!(got_unfenced.item, Some(alice.clone()));
 
-        let fenced_v1 = engine.with_schema_fences(&[(template.id, v1_fp)]);
+        let original_fence = engine.with_schema_fences(&[(template.id, original_fp)]);
         let mut bob = Item::new();
         bob.insert("tenant_id".into(), AttributeValue::S("bob".into()));
-        fenced_v1
+        original_fence
             .put_item(&PutItemReq {
                 table_id: template.id,
                 item: bob,
@@ -855,34 +856,32 @@ mod incarnation_fence_tests {
             .expect_err("zero incarnation fence must fail closed");
         assert!(matches!(zero_err, Error::Conflict(_)));
 
-        // Creating a new table in the reopened store allocates a non-zero v2 incarnation.
+        // Creating a new table in the reopened store allocates a non-zero incarnation.
         let mut new_table = schema(43, "tenant_id", 1_700_000_000_000);
         new_table.name = "events".to_owned();
         engine.create_table(&new_table).unwrap();
         let persisted_new = engine.get_table_schema(new_table.id).unwrap();
         assert_ne!(persisted_new.incarnation, 0);
 
-        // Deleting and recreating the pre-upgrade table with identical ID, name, key schema,
-        // and timestamp upgrades it to a non-zero v2 incarnation and fences out stale v1 callers.
         engine.delete_table(template.id).unwrap();
         engine.create_table(&template).unwrap();
         let recreated = engine.get_table_schema(template.id).unwrap();
         assert_ne!(recreated.incarnation, 0);
-        assert_ne!(recreated.incarnation_fingerprint(), v1_fp);
+        assert_ne!(recreated.incarnation_fingerprint(), original_fp);
 
-        let stale_err = fenced_v1
+        let stale_err = original_fence
             .put_item(&PutItemReq {
                 table_id: template.id,
                 item: alice.clone(),
                 condition: None,
                 return_values: ReturnValues::None,
             })
-            .expect_err("stale pre-upgrade v1 fence must fail closed after recreation");
+            .expect_err("stale fence must fail closed after recreation");
         assert!(matches!(stale_err, Error::Conflict(_)));
 
-        let fenced_v2 =
+        let new_fence =
             engine.with_schema_fences(&[(template.id, recreated.incarnation_fingerprint())]);
-        fenced_v2
+        new_fence
             .put_item(&PutItemReq {
                 table_id: template.id,
                 item: alice,

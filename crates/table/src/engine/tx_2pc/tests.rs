@@ -973,8 +973,16 @@ fn sweep_expired_2pc_state_achieves_exact_zero_residual_across_all_2pc_namespace
         gc::decode_done_marker(&[2, 0, 0, 0, 0, 0, 0, 0, 1]),
         Err(Error::Corruption(_))
     ));
-    let encoded_done = gc::encode_done_marker(true, 123_456);
+    let mut encoded_done = vec![1];
+    encoded_done.extend_from_slice(&123_456_u64.to_be_bytes());
+    assert!(gc::decode_done_marker(&encoded_done).is_err());
+    encoded_done.extend_from_slice(&[0; 40]);
     assert_eq!(gc::decode_done_marker(&encoded_done)?, (true, 123_456));
+    encoded_done[0] = 2;
+    assert!(matches!(
+        gc::decode_done_marker(&encoded_done),
+        Err(Error::Corruption(_))
+    ));
     Ok(())
 }
 

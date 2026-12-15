@@ -49,7 +49,7 @@ pub struct State {
     pub max_states: usize,
     pub lease: Duration,
     recovery: BTreeSet<[u8; 32]>,
-    recovery_incarnations: HashMap<[u8; 32], Option<u64>>,
+    recovery_incarnations: persistence::ClientIncarnations,
     confirmed: BTreeSet<[u8; 32]>,
     grace_until: Instant,
     // Advisory only: timestamps remain authoritative and this hint is never persisted.

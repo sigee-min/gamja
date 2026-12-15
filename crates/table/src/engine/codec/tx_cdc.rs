@@ -54,7 +54,7 @@ pub(crate) struct RowLock {
     pub participant: Participant,
     pub decision: DecisionId,
     pub expiry: u64,
-    pub incarnation: Option<u64>,
+    pub incarnation: u64,
 }
 
 impl RowLock {
@@ -72,11 +72,9 @@ impl RowLock {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        seal_blake3_frame_with(LOCK_REC_MAGIC, Self::HEADER_LEN, |out| {
+        seal_blake3_frame_with(LOCK_REC_MAGIC, Self::HEADER_LEN + 8, |out| {
             self.write_header(out)?;
-            if let Some(id) = self.incarnation {
-                out.extend_from_slice(&id.to_be_bytes());
-            }
+            out.extend_from_slice(&self.incarnation.to_be_bytes());
             Ok(())
         })
     }
@@ -85,34 +83,35 @@ impl RowLock {
         let mut cur = ByteCursor::new(verify_blake3_frame(
             bytes,
             LOCK_REC_MAGIC,
-            Self::HEADER_LEN,
+            Self::HEADER_LEN + 8,
         )?);
-        let mut lock = Self::read_header(&mut cur)?;
-        // Older standalone locks have only the shared prepare header.
-        if !cur.is_empty() {
-            lock.incarnation = Some(cur.read_u64_be()?);
-        }
+        let (decision, participant, expiry) = Self::read_header(&mut cur)?;
+        let incarnation = cur.read_u64_be()?;
         cur.finish()?;
-        Ok(lock)
+        Ok(Self {
+            decision,
+            participant,
+            expiry,
+            incarnation,
+        })
     }
 
-    fn read_header(cur: &mut ByteCursor<'_>) -> Result<Self> {
+    fn read_header(cur: &mut ByteCursor<'_>) -> Result<(DecisionId, Participant, u64)> {
         let decision = DecisionId::decode_from(cur)?;
         decision.transaction.validate()?;
         let (action, partition) = decode_lock_holder(cur.read_slice(LOCK_HOLDER_BYTES)?)?;
         let table = TableId(cur.read_u64_be()?);
         table.validate()?;
         let expiry = cur.read_u64_be()?;
-        Ok(Self {
-            participant: Participant {
+        Ok((
+            decision,
+            Participant {
                 table,
                 action,
                 partition,
             },
-            decision,
             expiry,
-            incarnation: None,
-        })
+        ))
     }
 }
 
@@ -143,7 +142,7 @@ impl PreparedTxRecord {
             },
             decision: self.decision_id,
             expiry: self.expires_at_ms,
-            incarnation: Some(self.incarnation),
+            incarnation: self.incarnation,
         }
     }
 
@@ -236,17 +235,15 @@ impl PreparedTxRecord {
         const MIN_BODY_BYTES: usize = 16 + 8 + 8 + 8 + 4 + 4 + 1 + 4;
         let body = verify_blake3_frame(bytes, LOCK_REC_MAGIC, MIN_BODY_BYTES)?;
         let mut cur = ByteCursor::new(body);
-        let RowLock {
-            decision: decision_id,
-            expiry: expires_at_ms,
-            incarnation: _,
-            participant:
-                Participant {
-                    action: tx_id,
-                    partition: partition_id,
-                    table: table_id,
-                },
-        } = RowLock::read_header(&mut cur)?;
+        let (
+            decision_id,
+            Participant {
+                action: tx_id,
+                partition: partition_id,
+                table: table_id,
+            },
+            expires_at_ms,
+        ) = RowLock::read_header(&mut cur)?;
 
         let row_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc row_key")?.to_vec();
         let lock_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc lock_key")?.to_vec();

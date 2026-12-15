@@ -106,7 +106,7 @@ impl DeleteTablePlan {
         if let DeleteScope::Publication(attempt) = &self.scope {
             let snap = tx.snapshot_ref().ok_or(TableConflict::SnapshotReleased)?;
             let schema = snap
-                .get_with(&self.local_schema_key, decode_persisted_table_schema)?
+                .get_with(&self.local_schema_key, decode_table_schema)?
                 .ok_or(Error::NotFound)?;
             attempt.verify(snap, &schema)?;
             attempt.release(tx, &schema, contracts::table::decision::Outcome::Commit)?;
@@ -131,7 +131,7 @@ impl DeleteTablePlan {
 
     fn verify_current(&self, snap: &Snapshot) -> Result<()> {
         let current = snap
-            .get_with(&self.local_schema_key, decode_persisted_table_schema)?
+            .get_with(&self.local_schema_key, decode_table_schema)?
             .ok_or(Error::NotFound)?;
         if current.incarnation.to_be_bytes() != self.incarnation {
             return Err(Error::Conflict("table replaced before drop".into()));
@@ -256,7 +256,7 @@ impl TableEngine {
             }
             if finalizing || unfenced {
                 let schema = before
-                    .get_with(&key, decode_persisted_table_schema)?
+                    .get_with(&key, decode_table_schema)?
                     .ok_or(Error::NotFound)?;
                 unchanged(before, &now, &global_table_name_key(&schema.name)?)?;
             }

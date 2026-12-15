@@ -12,7 +12,7 @@ use crate::{
 use contracts::slab::{ExtentPtr, release_intent::build_release_intent_entry};
 use contracts::table::{
     LocalTableIds, TableConflict, TableGeneration, TableId, TableIdCatalog, TableSchema,
-    TableSchemaUpdate, decode_persisted_table_schema, encode_table_schema,
+    TableSchemaUpdate, decode_table_schema, encode_table_schema,
 };
 use model::{Error, Result};
 
@@ -230,10 +230,7 @@ impl TableEngine {
         let is_platform = self
             .store
             .snapshot()?
-            .get_with(
-                &keys::meta_key(table_id, b"schema")?,
-                decode_persisted_table_schema,
-            )?
+            .get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)?
             .is_some_and(|s| s.is_platform_managed());
         let _generation = self.posting_generation(table_id).write();
         let run = || {
@@ -244,7 +241,7 @@ impl TableEngine {
                 let local_schema_key = keys::meta_key(table_id, b"schema")?;
                 let snap = self.store.snapshot()?;
                 let raw_schema = snap.get(&local_schema_key)?.ok_or(Error::NotFound)?;
-                let schema = decode_persisted_table_schema(&raw_schema)?;
+                let schema = decode_table_schema(&raw_schema)?;
                 // Serialize eligibility with name swaps through the final delete batch.
                 let plan = DeleteTablePlan::new(&schema, local_schema_key, scope)?;
                 plan.check_scope(&snap, &schema)?;
@@ -1214,7 +1211,7 @@ mod tests {
                     }
                 }
                 let image = engine.ddl_image(id)?.unwrap();
-                let plan = delete(contracts::table::decode_persisted_table_schema(&image)?);
+                let plan = delete(contracts::table::decode_table_schema(&image)?);
                 engine.settle_ddl(&plan, id, &image, Outcome::Commit)?;
                 engine.settle_ddl(&plan, id, &image, Outcome::Commit)?;
             }

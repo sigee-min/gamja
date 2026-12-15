@@ -35,7 +35,7 @@ use std::{borrow::Cow, collections::BTreeSet};
 /// Reads a `TableSchema` from an active `TableWriteTx`.
 pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
     let key = keys::meta_key(table_id, b"schema")?;
-    tx.with_value(&key, contracts::table::decode_persisted_table_schema)?
+    tx.with_value(&key, contracts::table::decode_table_schema)?
         .ok_or(Error::NotFound)
 }
 

@@ -109,6 +109,19 @@ fn stream_generations_bound_gsi_cdc_survive_restart_and_reclaim_cleanly() -> Res
         // Ongoing GSI writes while stream is disabled -> sequences 5, 6.
         put_row(&engine, "between-1", "closed")?;
         put_row(&engine, "between-2", "closed")?;
+    }
+    {
+        let engine = TableEngine::new_for_test(open_store(&store_path))
+            .with_clock(Arc::clone(&clock_fn))
+            .with_cdc_retention_ms(10_000);
+        let disabled = engine.poll_cdc(&PollCdcReq {
+            table_id: tid,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 32,
+        })?;
+        assert_eq!(disabled.stream_generations.len(), 1);
+        assert_eq!(disabled.stream_generations[0].closure_seq, Some(4));
 
         // Re-enable generation 2 with NEW_IMAGE at seq 6 -> activation_seq = 7.
         clock.store(1_700_000_005_000, Ordering::SeqCst);

@@ -52,14 +52,8 @@ define_magics! {
     VolumeSpaceBitmap => b"GAMJAB01",
     /// Volume B+Tree page header (`crates/volume/src/tree/codec.rs`).
     VolumeTreePage => b"GAMJAT02",
-    /// Volume overlay write-ahead log file header (`crates/volume/src/transaction/overlay_wal.rs`).
-    VolumeOverlayWal => b"GAMJAWAL",
-    /// Volume overlay write-ahead log frame header (`crates/volume/src/transaction/overlay_wal.rs`).
-    VolumeOverlayWalFrame => b"OWAL",
     /// Volume packed journal log header (`crates/volume/src/journal/mod.rs`).
     VolumeJournalLog => b"GJPACK03",
-    /// Volume journal segment header (`crates/volume/src/journal/segments.rs`).
-    VolumeJournalSegment => b"GJSEG001",
     /// Volume journal record header (`crates/volume/src/journal/format.rs`).
     VolumeJournalRecord => b"GJREC002",
     /// Volume local approval decision journal record (`crates/volume/src/journal/approval/replay/mod.rs`).
@@ -228,8 +222,6 @@ define_magics! {
     NfsStatePersistence => b"GAMJAP01",
     /// NFS principal handoff token header (`crates/nfs/src/state/handoff/{encode,decode}.rs`).
     NfsHandoff => b"GAMJAH02",
-    /// NFS control record v1 header (`crates/nfs/src/state/control.rs`).
-    NfsControlV1 => b"GAMJAN01",
     /// NFS control record v2 header (`crates/nfs/src/state/control.rs`).
     NfsControlV2 => b"GAMJAN02",
 
@@ -296,8 +288,6 @@ define_magics! {
     RdbOutboxV1 => b"GJRDO1",
 
     // --- MSA binaries (apps/controller, apps/csi) ---
-    /// Controller catchup log frame header (`apps/controller/src/store/catchup.rs`).
-    ControllerCatchupFrame => b"GJCC0001",
     /// Controller command Tier 1 approval mutation tag (`apps/controller/src/store/mod.rs`).
     ControllerCommandMutation => b"CTL1",
     /// CSI kernel block-map persistence header (`apps/csi/src/kernel_map.rs`).
@@ -414,6 +404,15 @@ mod tests {
                 seen_bytes.insert(magic.as_bytes()),
                 "duplicate byte sequence for {magic:?}"
             );
+        }
+        for retired in [
+            b"GAMJAWAL".as_slice(),
+            b"OWAL",
+            b"GJSEG001",
+            b"GAMJAN01",
+            b"GJCC0001",
+        ] {
+            assert!(!seen_bytes.contains(retired));
         }
         assert_eq!(seen_bytes.len(), Magic::ALL.len());
     }

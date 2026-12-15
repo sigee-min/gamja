@@ -8,10 +8,7 @@ use crate::{
 };
 use contracts::{
     branch::BranchSelector,
-    table::{
-        TableConflict, TableGeneration, TableId, TableName, TableSchema,
-        decode_persisted_table_schema,
-    },
+    table::{TableConflict, TableGeneration, TableId, TableName, TableSchema, decode_table_schema},
 };
 use model::{CachePadded, Error, Result, cache::ShardedCache};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -277,10 +274,7 @@ impl SchemaCatalog {
     }
 
     fn read_schema(snap: &volume::Snapshot, table_id: TableId) -> Result<Option<TableSchema>> {
-        snap.get_with(
-            &keys::meta_key(table_id, b"schema")?,
-            decode_persisted_table_schema,
-        )
+        snap.get_with(&keys::meta_key(table_id, b"schema")?, decode_table_schema)
     }
 
     // Only an exact frame match proves ownership and index configuration
@@ -340,7 +334,7 @@ impl SchemaCatalog {
             }
             #[cfg(test)]
             self.record_lookup(tx.is_some());
-            let schema = Arc::new(decode_persisted_table_schema(raw)?);
+            let schema = Arc::new(decode_table_schema(raw)?);
             self.populate_live_epoch(table_id, snap_gen, ddl_epoch, &schema, from_tree);
             Ok(schema)
         };
@@ -580,7 +574,7 @@ impl TableEngine {
         let raw_schema = view
             .get_key(&snap, &keys::meta_key(id, b"schema")?)?
             .ok_or(Error::NotFound)?;
-        Ok(Arc::new(decode_persisted_table_schema(&raw_schema)?))
+        Ok(Arc::new(decode_table_schema(&raw_schema)?))
     }
 
     /// Lists all active name-bound table schemas in ascending `TableId` order.
@@ -595,7 +589,7 @@ impl TableEngine {
             let id = decode_name_binding(v)?;
             if snap.get(&dropping_key(id)?)?.is_none()
                 && let Some(schema) =
-                    snap.get_with(&global_table_id_key(id)?, decode_persisted_table_schema)?
+                    snap.get_with(&global_table_id_key(id)?, decode_table_schema)?
             {
                 out.push(schema);
             }
@@ -625,7 +619,7 @@ impl TableEngine {
         let snap = self.store.snapshot()?;
         let prefix = table_directory_prefix()?;
         store_io::scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            visit(decode_persisted_table_schema(v)?)?;
+            visit(decode_table_schema(v)?)?;
             Ok(true)
         })
     }
