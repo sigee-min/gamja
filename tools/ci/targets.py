@@ -115,39 +115,23 @@ def binary_ids(targets):
             for pkg, keys in targets.items() for key in keys}
 
 
-def cargo_groups(scope):
-    """Cargo applies each target switch to every selected package. Keep unit
-    consumers apart from roots with homonymous integration targets. Subsets
-    can share a build exactly when they select the same switches."""
-    if scope["full"]:
-        return [(scope["test_packages"], ["--workspace"])]
-    groups = {}
-    for pkg, keys in sorted(scope["targets"].items()):
-        group = ("@owners" if keys != ["lib"] and pkg in scope["standard_packages"]
-                 and pkg not in MAIN_ONLY else tuple(keys))
-        groups.setdefault(group, []).append(pkg)
-    result = []
-    for packages in groups.values():
-        flags = [arg for pkg in packages + scope["build_only"] for arg in ("-p", pkg)]
-        for key in sorted({k for pkg in packages for k in scope["targets"][pkg]}):
-            kind, _, name = key.partition(":")
-            flags.append("--" + kind)
-            if name:
-                flags.append(name)
-        if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
-            flags.extend(["--features", "auth/scim-admin"])
-        result.append((packages, flags))
-    return result
+def cargo_flags(scope, *, lint=False):
+    packages = scope["clippy_packages" if lint else "build_packages"]
+    if scope["full"] or scope["fallback"]:
+        flags = ["--workspace"]
+        # A broad PR still excludes UI-dependent and main-only packages.
+        for pkg in sorted(set(scope["excluded"]) - {"deploy", "metrics"}):
+            flags.extend(["--exclude", pkg])
+    else:
+        flags = [arg for pkg in packages for arg in ("-p", pkg)]
+    flags.extend(["--all-targets"] if lint and scope["full"] else ["--lib", "--tests"])
+    if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
+        flags.extend(["--features", "auth/scim-admin"])
+    return flags
 
 
-def archive_path(path, index):
-    return path if not index else path.with_name(f"group-{index}.tar.zst")
-
-
-def shard_units(scope, units, packages):
-    if scope["full"]:
-        return units
-    return [unit for unit in units if unit.split(":")[0] in packages]
+def binary_filter(targets):
+    return " | ".join(f"binary_id(={key})" for key in sorted(binary_ids(targets)))
 
 
 def needs_sandbox(scope, units):

@@ -33,8 +33,7 @@ from ci_policy import (
 
 
 def validate_archive_config(nextest_toml_text: str) -> list[str]:
-    """`archive.include` is per shard (ARCHIVE_INCLUDES via ARCHIVE_TOOL): a repo-level one would
-    override every shard's tool config and ship the MSA binaries in both archives."""
+    """Prevent undeclared files from entering the shared nextest archive."""
     if re.search(r"^\s*archive\.include\s*=|^\s*\[profile\.[^\]]+\.archive\]", nextest_toml_text, re.MULTILINE):
         return [
             ".config/nextest.toml must not set `archive.include`: shard archives carry their own "

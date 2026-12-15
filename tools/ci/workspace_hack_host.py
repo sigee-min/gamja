@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import deque
 import re
+from functools import cache
 
 LINUX_TARGET = "x86_64-unknown-linux-gnu"
 MACOS_TARGET = "aarch64-apple-darwin"
@@ -48,6 +49,7 @@ TARGET_PROFILES: dict[str, dict] = {
 CFG_TOKEN_RE = re.compile(r'\s*(?:([a-zA-Z_][a-zA-Z0-9_]*)|"([^"]*)"|([(),=]))')
 
 
+@cache
 def eval_cfg(expr: str | None, target: str) -> bool:
     """Evaluate a Cargo `target` cfg expression or triple against `TARGET_PROFILES`."""
     if expr is None:
@@ -106,12 +108,23 @@ def resolve_host_features(
     metadata: dict, roots: list[str], target: str, workspace_names: set[str]
 ) -> FeatureMap:
     """Deterministically resolve host (build-dep & proc-macro) features for `target`."""
+    active = resolve_features(metadata, roots, target)
+    pkg_by_id = {p["id"]: p for p in metadata["packages"]}
+    return {
+        (pkg_by_id[pid]["name"], pkg_by_id[pid]["version"]): frozenset(feats)
+        for (pid, is_host), feats in active.items()
+        if is_host and pkg_by_id[pid]["name"] not in workspace_names
+    }
+
+
+def resolve_features(metadata, roots, target, *, feature=None, normal=False):
+    """Resolve each root set independently, including only its own dev edges."""
     pkg_by_id = {p["id"]: p for p in metadata["packages"]}
     node_by_id = {n["id"]: n for n in metadata["resolve"]["nodes"]}
     id_by_name = {
         p["name"]: p["id"]
         for p in metadata["packages"]
-        if p["name"] in workspace_names
+        if p["id"] in metadata["workspace_members"]
     }
     root_ids = {id_by_name[n] for n in roots}
     proc_macros = {
@@ -125,7 +138,7 @@ def resolve_host_features(
         want_extern = (dep["rename"] or dep["name"]).replace("-", "_")
         for rdep in node_by_id[parent_id]["deps"]:
             if (
-                rdep["name"] == want_extern
+                (rdep["name"] == want_extern or not dep["rename"])
                 and pkg_by_id[rdep["pkg"]]["name"] == want_name
                 and any(dk["kind"] == want_kind for dk in rdep["dep_kinds"])
             ):
@@ -149,7 +162,7 @@ def resolve_host_features(
             queue.append((pid, is_host, f))
 
     def activate_edge(pid: str, is_host: bool, dep: dict) -> None:
-        if not eval_cfg(dep["target"], target):
+        if (normal and dep["kind"] is not None) or not eval_cfg(dep["target"], target):
             return
         cid = child_for_dep(pid, dep)
         if cid is None:
@@ -162,7 +175,7 @@ def resolve_host_features(
         activate_pkg(cid, child_host, dep["uses_default_features"], dep["features"])
 
     for name in roots:
-        activate_pkg(id_by_name[name], False, True, [])
+        activate_pkg(id_by_name[name], False, feature is None, [feature] if feature else [])
 
     def drain() -> None:
         while queue:
@@ -232,8 +245,4 @@ def resolve_host_features(
                                 changed = True
         drain()
 
-    return {
-        (pkg_by_id[pid]["name"], pkg_by_id[pid]["version"]): frozenset(feats)
-        for (pid, is_host), feats in active.items()
-        if is_host and pkg_by_id[pid]["name"] not in workspace_names
-    }
+    return active

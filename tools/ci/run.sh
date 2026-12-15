@@ -267,7 +267,8 @@ dispatch_check() {
       ;;
     lint)
       ensure_console_web_dist
-      bash tools/ci/dag.sh
+      python3 tools/ci/dag.py
+      bash tools/ci/sync_nextest_filters.sh --check
       exec cargo clippy --locked --workspace --all-targets ${1+"$@"} -- -D warnings
       ;;
     web)
@@ -282,7 +283,8 @@ dispatch_check() {
     all)
       cargo fmt --all --check
       ensure_console_web_dist
-      bash tools/ci/dag.sh
+      python3 tools/ci/dag.py
+      bash tools/ci/sync_nextest_filters.sh --check
       cargo clippy --locked --workspace --all-targets -- -D warnings
       build_msa_bins
       exec python3 tools/ci/deploy.py

@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
+import io
+import tarfile
+import threading
 import affected
 import argparse
 import json
@@ -13,7 +17,7 @@ import sys
 import time
 from artifacts import (
     archive_partition_errors,
-    archive_tool_config,
+    binary_archive_key,
     content_key_sizes,
     path_bytes,
     shard_archive_spec,
@@ -24,8 +28,7 @@ from ci_policy import (
     UI_DIST_DIRS,
     UI_STAMP,
     ARCHIVE_FILE,
-    ARCHIVE_TOOL,
-    ARCHIVE_ZSTD_ARGS,
+    ARCHIVE_ZSTD_LEVEL,
     CI_BINS_DIR,
     CI_CARGO_PROFILE,
     CI_TARGET_DIR,
@@ -41,34 +44,88 @@ from runner import (
     JobRunner,
     cpu_delta,
     read_proc_stat,
-    run_parallel,
     runner_cpus,
     write_job_summary,
 )
 
 
-def archived_binaries(archive: pathlib.Path) -> set[str]:
-    """Test binary ids in a nextest archive (its `binaries-metadata.json` member)."""
-    member = "target/nextest/binaries-metadata.json"
-    out = subprocess.run(
-        ["tar", "--zstd", "-xOf", str(archive), member],
-        check=True, capture_output=True,
-    ).stdout
-    return set(json.loads(out)["rust-binaries"])
+def partition_archive(source, workspace, archives, specs, plan, staged, spawned):
+    """Route one nextest stream into the existing per-job transport artifacts."""
+    hotpath = plan["scope"]["metrics_hotpath"]
+    selected = [set() for _ in archives]
+    expected = targets.binary_ids(plan["scope"]["targets"])
+    with ExitStack() as stack:
+        reader = stack.enter_context(subprocess.Popen(["zstd", "-dc", source], stdout=subprocess.PIPE))
+        writers = []
 
+        def expire():
+            for process in (reader, *writers):
+                process.kill()
 
-def built_binaries(list_json: pathlib.Path) -> dict[str, str]:
-    """Binary id -> binary name of every built test binary (`nextest list --list-type binaries-only`)."""
-    data = json.loads(list_json.read_text(encoding="utf-8"))
-    return {bid: meta["binary-name"] for bid, meta in data["rust-binaries"].items()}
+        timer = threading.Timer(plan["phase_seconds"]["archive"], expire)
+        timer.start()
+        stack.callback(timer.join)
+        stack.callback(timer.cancel)
+        stream = stack.enter_context(tarfile.open(fileobj=reader.stdout, mode="r|", bufsize=1024**2))
+        first = stream.next()
+        if first is None or first.name != "target/nextest/binaries-metadata.json":
+            raise ValueError("missing leading nextest metadata")
+        data = json.load(stream.extractfile(first))
+        rust = data["rust-binaries"]
+        if rust.keys() != expected:
+            raise ValueError(f"unexpected or missing archive targets: {sorted(expected ^ rust.keys())}")
+        missing = stage_binaries(workspace, data, staged, spawned)
+        if missing:
+            raise ValueError("missing staged binaries: " + ", ".join(missing))
+        built = {key: meta["binary-name"] for key, meta in rust.items()}
+        paths = {str(pathlib.Path(meta["binary-path"]).relative_to(workspace)): key for key, meta in rust.items()}
+        non_test = data["rust-build-meta"]["non-test-binaries"]
+        executables = {"target/" + b["path"]: pkg for pkg, bins in non_test.items() for b in bins}
+        outputs = {}
+        for job in plan["active_jobs"]:
+            i = job - 1
+            keys = {unit.split(":")[0] for unit in plan["assignments"][i]}
+            binaries = {bid: rust[bid] for bid, name in built.items()
+                        if binary_archive_key(bid, name, metrics_hotpath=hotpath) in keys}
+            selected[i] = set(binaries)
+            packages = {b["package-id"] for b in binaries.values()}
+            meta = {**data["rust-build-meta"], "non-test-binaries": {
+                pkg: bins for pkg, bins in non_test.items() if pkg in packages}}
+            payload = json.dumps({"rust-build-meta": meta, "rust-binaries": binaries}).encode()
+            writer = stack.enter_context(subprocess.Popen(
+                ["zstd", "-q", f"-{ARCHIVE_ZSTD_LEVEL}", "--long", "-o", archives[i]], stdin=subprocess.PIPE))
+            writers.append(writer)
+            out = stack.enter_context(tarfile.open(fileobj=writer.stdin, mode="w|", bufsize=1024**2))
+            header = tarfile.TarInfo(first.name)
+            header.size = len(payload)
+            out.addfile(header, io.BytesIO(payload))
+            outputs[i] = out, packages
+            if CI_BINS_DIR.removeprefix("target/") in specs[i]["includes"]:
+                out.add(workspace / CI_BINS_DIR, arcname=CI_BINS_DIR)
+        pending = set(paths)
+        while member := stream.next():
+            pending.discard(member.name)
+            recipients = [out for i, (out, packages) in outputs.items()
+                          if (member.name not in paths or paths[member.name] in selected[i])
+                          and (member.name not in executables or executables[member.name] in packages
+                               or member.name.removeprefix("target/") in specs[i]["includes"])]
+            if recipients:
+                payload = stream.extractfile(member).read() if member.isfile() else None
+                for out in recipients:
+                    out.addfile(member, io.BytesIO(payload) if payload is not None else None)
+        reader.stdout.read()
+        if pending:
+            raise ValueError(f"missing test executables: {sorted(pending)}")
+    if reader.returncode or any(w.returncode for w in writers):
+        raise ValueError("archive compression failed")
+    return data, built, selected
 
 
 def stage_binaries(
-    workspace: pathlib.Path, binaries_json: pathlib.Path, binaries: tuple[str, ...],
+    workspace: pathlib.Path, data: dict, binaries: tuple[str, ...],
     spawned: tuple[str, ...],
 ) -> list[str]:
     """Prove every required executable comes from this graph, and stage only fixed-unit inputs."""
-    data = json.loads(binaries_json.read_text(encoding="utf-8"))
     produced = {
         b["path"]
         for bins in data.get("rust-build-meta", {}).get("non-test-binaries", {}).values()
@@ -92,7 +149,7 @@ def stage_binaries(
 
 
 def cmd_build_archive(args: argparse.Namespace) -> int:
-    """Compile the scoped CI graph once, then filter/compress fresh per-shard archives."""
+    """Compile once with nextest and split the result without invoking Cargo again."""
     workspace = pathlib.Path(args.workspace).resolve()
     cpus = runner_cpus()
     env = {**os.environ, "CARGO_BUILD_JOBS": str(cpus), "CARGO_TERM_COLOR": "never"}
@@ -121,7 +178,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     shutil.rmtree(stage_root, ignore_errors=True)
     work = workspace / "target" / "ci-archive"
     work.mkdir(parents=True, exist_ok=True)
-    binaries_json = work / "binaries.json"
+    archive = work / "selected.tar.zst"
     specs = [shard_archive_spec(units, metrics_hotpath=hotpath, staged=bool(staged))
              for units in plan["assignments"]]
     archives = [workspace / shard_stage_dir(j) / ARCHIVE_FILE for j in range(1, TEST_JOBS + 1)]
@@ -129,7 +186,6 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
     proof: list[str] = []
     sizes: dict[str, int] = {}
     shard_bytes = [0] * TEST_JOBS
-    filters = [[] for _ in archives]
 
     for job in active_jobs:
         archives[job - 1].parent.mkdir(parents=True, exist_ok=True)
@@ -144,67 +200,33 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
             if rel in UI_DIST_DIRS:
                 (dest / ".gamja-inputs").rename(dest / UI_STAMP)
 
-    # Each disjoint Cargo group is compiled once. Finish its parallel archive
-    # passes before the next group can change Cargo's feature resolution.
-    for index, (members, pkg_flags) in enumerate(targets.cargo_groups(scope)):
-        graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *pkg_flags, "--config-file", str(tiers.CONFIG)]
-        assignments = [targets.shard_units(scope, units, members) for units in plan["assignments"]]
-        jobs = [j for j in active_jobs if assignments[j - 1]]
-        paths = [targets.archive_path(path, index) for path in archives]
-
-        def archive_shard(job: int) -> int:
-            spec = shard_archive_spec(assignments[job - 1], metrics_hotpath=hotpath, staged=bool(staged))
-            filters[job - 1].append(spec["filterset"])
-            tool_cfg = work / f"archive-include-{job}.toml"
-            tool_cfg.write_text(archive_tool_config(spec["includes"]), encoding="utf-8")
-            return runner.phase(
-                f"archive test ({job})",
-                ["cargo", "nextest", "archive", *graph,
-                 "--tool-config-file", f"{ARCHIVE_TOOL}:{tool_cfg}", "-E", spec["filterset"],
-                 "--archive-file", str(paths[job - 1]), *ARCHIVE_ZSTD_ARGS],
-                env=env, cwd=str(workspace), forbid_compile=True,
-            )
-
+    graph = ["--locked", "--cargo-profile", CI_CARGO_PROFILE, *targets.cargo_flags(scope),
+             "--config-file", str(tiers.CONFIG)]
+    if build_packages:
+        archive.unlink(missing_ok=True)
         if runner.phase(
             "build tests",
-            ["cargo", "nextest", "list", *graph, "--list-type", "binaries-only", "--message-format", "json"],
-            env=env, cwd=str(workspace), stdout_path=str(binaries_json),
-        ) != 0:
+            ["cargo", "nextest", "archive", *graph, "-E", targets.binary_filter(scope["targets"]),
+             "--archive-file", str(archive), "--zstd-level=-5"],
+            env=env, cwd=str(workspace),
+        ):
             failed.append("build tests")
-            break
-        if staged or spawned:
-            missing = stage_binaries(workspace, binaries_json, staged, spawned)
-            if missing:
-                failed.append("missing staged binaries: " + ", ".join(missing))
-                print(failed[-1], file=sys.stderr)
-                break
-        built = built_binaries(binaries_json)
-        expected = targets.binary_ids({p: scope["targets"][p] for p in members})
-        actual = set(built) - set(scope["build_only"])
-        if actual != expected:
-            proof.append(f"unplanned or missing build targets: {sorted(actual ^ expected)}")
-            break
-        results = run_parallel([(f"archive test ({j})", lambda j=j: archive_shard(j)) for j in jobs])
-        failed.extend(sorted(name for name, rc in results.items() if rc != 0))
-        if failed:
-            break
-        try:
-            proof.extend(archive_partition_errors(
-                {"assignments": assignments}, built,
-                [archived_binaries(a) if j in jobs else set() for j, a in enumerate(paths, 1)],
-                build_only=build_only, metrics_hotpath=hotpath,
-            ))
-            for j in jobs:
-                shard_bytes[j - 1] += paths[j - 1].stat().st_size
-            sizes.update(content_key_sizes(json.loads(binaries_json.read_text()), workspace / "target", path_bytes, metrics_hotpath=hotpath))
-        except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
-            proof.append(f"cannot verify archive inventory: {exc}")
-        if proof:
-            break
+        else:
+            try:
+                started = time.monotonic()
+                data, built, selected = partition_archive(archive, workspace, archives, specs, plan, staged, spawned)
+                print(f"Partitioned nextest archive in {time.monotonic() - started:.2f}s", flush=True)
+                proof.extend(archive_partition_errors(plan, built, selected, build_only=build_only, metrics_hotpath=hotpath))
+                shard_bytes = [a.stat().st_size if a.exists() else 0 for a in archives]
+                sizes = content_key_sizes(data, workspace / "target", path_bytes, metrics_hotpath=hotpath)
+            except (OSError, ValueError, KeyError, tarfile.TarError) as exc:
+                proof.append(f"cannot verify archive inventory: {exc}")
+            finally:
+                archive.unlink(missing_ok=True)
     if proof:
         for err in proof:
             print(f"ARCHIVE PARTITION PROOF FAILED: {err}", file=sys.stderr)
-        failed.append("archive partition proof")
+        failed.extend(["archive partition proof", *proof])
     cpu, iowait = cpu_delta(cpu0, read_proc_stat())
     # What each shard's bytes are made of, for `measure` to refresh the `archive_mib` manifest.
     content: list[dict[str, int]] = []
@@ -230,7 +252,7 @@ def cmd_build_archive(args: argparse.Namespace) -> int:
         "shard_archive_bytes": shard_bytes,
         "shard_assignments": plan["assignments"],
         "shard_content_bytes": content,
-        "shard_filtersets": [" | ".join(parts) for parts in filters],
+        "shard_filtersets": [spec["filterset"] for spec in specs],
         "archive_partition_errors": proof,
         "phases": runner.phases,
         "failed": failed,

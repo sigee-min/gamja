@@ -292,6 +292,7 @@ default-filter = """
 | (binary_id(=volume::integration) & test(/^transaction_store::scale::/))
 | (binary_id(=id-vault) & test(/^http::aws_compat::registry::tests::scale::/))
 | (binary_id(=gamja-agent) & test(/^catalog::stack_deploy::scale::/))
+| (binary_id(=gamja-agent::integration) & test(/^s3_event_outbox::/))
 | (binary_id(=gamja-agent::integration) & test(/^branch_typed_merge::scale::/))
 | (binary_id(=stack::integration) & test(/^reconcile_engine::scale::/))
 | (binary_id(=rdb::integration) & test(/^pk_pushdown_and_result_cap::scale::/))

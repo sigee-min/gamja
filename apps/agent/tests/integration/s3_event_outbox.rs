@@ -515,7 +515,17 @@ fn outbox_24h_retention_expires_undelivered_events_and_exposes_openmetrics() -> 
 }
 
 #[test]
+#[ignore = "heavy: 50k PUT outbox burst"]
 fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result<()> {
+    assert_outbox_burst(50_000)
+}
+
+#[test]
+fn burst_200_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result<()> {
+    assert_outbox_burst(200)
+}
+
+fn assert_outbox_burst(total_puts: usize) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
     let cfg = k4_agent_cfg(
@@ -553,14 +563,13 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
         &["s3:ObjectCreated:Put"],
     )?;
 
-    const TOTAL_PUTS: usize = 50_000;
     let payload = b"b4-burst";
     let content_hash = ChunkId::from_bytes(payload);
     let shard = node
         .microstore_router()
         .shard_for_dataset_healthy(dataset)?;
     let owner = shard.store_id();
-    for i in 0..TOTAL_PUTS {
+    for i in 0..total_puts {
         let key = format!("burst/k-{i:06}.bin");
         let receipt = PreparedReceipt {
             dataset_id: dataset,
@@ -583,13 +592,13 @@ fn burst_50k_puts_delivers_all_events_zero_dropped_and_zero_residual() -> Result
     assert!(
         wait_until(Duration::from_secs(60), || {
             let _ = dispatcher.drain_all_shards_once();
-            counter.count() == TOTAL_PUTS && count_s3_event_keys_all_shards(&node).unwrap_or(1) == 0
+            counter.count() == total_puts && count_s3_event_keys_all_shards(&node).unwrap_or(1) == 0
         }),
-        "expected {TOTAL_PUTS} delivered events with 0 residual keys, got delivered={} keys={}",
+        "expected {total_puts} delivered events with 0 residual keys, got delivered={} keys={}",
         counter.count(),
         count_s3_event_keys_all_shards(&node)?,
     );
-    assert_eq!(counter.count(), TOTAL_PUTS);
+    assert_eq!(counter.count(), total_puts);
     assert_eq!(*counter.first_mismatch.lock(), None);
     assert_eq!(count_s3_event_keys_all_shards(&node)?, 0);
 

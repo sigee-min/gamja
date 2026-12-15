@@ -12,9 +12,7 @@ import sys
 import threading
 import time
 from ci_policy import (
-    ANSI_ESCAPE_RE,
     PHASE_SECONDS,
-    ARCHIVE_COMPILE_RE,
     CPU_TARGET_PCT,
     RUSTC_GUARD_MESSAGE,
 )
@@ -78,7 +76,7 @@ _PRINT_LOCK = threading.Lock()
 
 def _run_prefixed(
     label: str, cmd: list[str], env: dict[str, str] | None, cwd: str | None,
-    stdout_path: str | None, *, budget: float, forbid_compile: bool = False,
+    stdout_path: str | None, *, budget: float,
 ) -> int:
     with ExitStack() as stack:
         proc = stack.enter_context(subprocess.Popen(
@@ -107,10 +105,7 @@ def _run_prefixed(
         stack.callback(timer.cancel)
         stream = proc.stderr if stdout_path else proc.stdout
         assert stream is not None
-        compiled = False
         for line in stream:
-            if forbid_compile and ARCHIVE_COMPILE_RE.match(ANSI_ESCAPE_RE.sub("", line)):
-                compiled = True
             with _PRINT_LOCK:
                 sys.stdout.write(f"[{label}] {line}")
                 sys.stdout.flush()
@@ -119,9 +114,6 @@ def _run_prefixed(
     if expired.is_set() or elapsed >= budget:
         print(f"[{label}] duration={elapsed:.3f}s budget={budget}s", file=sys.stderr)
         return 124
-    if compiled:
-        print(f"[{label}] ERROR: shard archive compiled a crate; the shared CI graph must be fresh", file=sys.stderr)
-        return 1
     return rc
 
 
@@ -160,7 +152,6 @@ class JobRunner:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         stdout_path: str | None = None,
-        *, forbid_compile: bool = False,
     ) -> int:
         cpu0, t0 = read_proc_stat(), time.monotonic()
         print(f"[{name}] argv={json.dumps(cmd)}", flush=True)
@@ -168,7 +159,7 @@ class JobRunner:
         unit = {"nextest": "suite", "list": "discovery", "inventory": "discovery",
                 "proof": "discovery"}.get(prefix, prefix)
         rc = _run_prefixed(name, cmd, env, cwd, stdout_path,
-                           budget=self.limits[unit], forbid_compile=forbid_compile)
+                           budget=self.limits[unit])
         cpu, iowait = cpu_delta(cpu0, read_proc_stat())
         rec = {"phase": name, "secs": round(time.monotonic() - t0, 1), "cpu_pct": cpu, "iowait_pct": iowait, "exit_code": rc}
         with self._lock:

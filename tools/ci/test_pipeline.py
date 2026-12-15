@@ -359,9 +359,9 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(costs.verify_partitions(plan, packages, timings), [])
 
     def test_separate_profile_invocations_share_one_archive_and_both_count(self) -> None:
-        timings = _timings({"mixed": (4 * 73.0, 4 * 46.0)})
+        timings = _timings({"mixed": (4 * 45.0, 4 * 40.0)})
         self.assertEqual(costs.plan_units(timings), sorted([*ci_policy.FIXED_UNITS, "mixed"]))
-        self.assertEqual(costs.job_exec(["mixed"], timings), 119.0)
+        self.assertEqual(costs.job_exec(["mixed"], timings), 85.0)
         timings["units"]["mixed"]["durability"] = 4 * 100.0
         self.assertEqual(costs.split_count("mixed", timings), 2)
 
@@ -409,7 +409,7 @@ class PlanTests(unittest.TestCase):
         work_loads = [costs.job_exec(a, timings) for a in plan["assignments"]]
         self.assertLessEqual(plan["spread"], ci_policy.MAX_SPREAD)
         self.assertLessEqual(costs._spread(work_loads), ci_policy.MAX_SPREAD)
-        self.assertEqual(sum("heavy" in a for a in plan["assignments"]), 1)
+        self.assertTrue(all(sum(unit.startswith("heavy:") for unit in a) == 1 for a in plan["assignments"]))
 
     def test_verify_partitions_rejects_missing_duplicate_and_wide_spread(self) -> None:
         timings = _timings({"a": (1.0, 0.0), "b": (1.0, 0.0)})
@@ -495,14 +495,14 @@ class ShardArchiveTests(unittest.TestCase):
                 if unit != ci_policy.DEPLOY_UNIT:
                     self.assertIn(job, owners[artifacts.unit_archive_key(unit)])
 
-    def test_real_plan_lands_every_test_binary_in_exactly_one_shard(self) -> None:
+    def test_real_plan_duplicates_only_the_partitioned_agent(self) -> None:
         plan = _full_plan()
-        self.assertFalse(any(":" in u for a in plan["assignments"] for u in a), "real plan has no split packages")
+        self.assertEqual({u for a in plan["assignments"] for u in a if ":" in u}, {"gamja-agent:1/2", "gamja-agent:2/2"})
         built = _built_for(plan)
         archived = _archive_like_nextest(plan, built)
         self.assertEqual(artifacts.archive_partition_errors(plan, built, archived), [])
         for binary_id in built:
-            self.assertEqual(sum(binary_id in ids for ids in archived), 1, binary_id)
+            self.assertEqual(sum(binary_id in ids for ids in archived), 2 if binary_id.split("::")[0] == "gamja-agent" else 1, binary_id)
         self.assertEqual(set().union(*archived), set(built))
 
     def test_split_package_lands_in_each_of_its_shard_jobs_once(self) -> None:
@@ -568,9 +568,6 @@ class ShardArchiveTests(unittest.TestCase):
         })
         self.assertEqual(artifacts.shard_archive_spec(["dashboard"])["runtime_files"], sorted(ci_policy.UI_DIST_DIRS))
         self.assertEqual(artifacts.shard_archive_spec(["gamja:1/2"])["includes"], artifacts.shard_archive_spec(["gamja"])["includes"])
-        cfg = artifacts.archive_tool_config(["ci-bins"])
-        self.assertIn('{ path = "ci-bins", relative-to = "target", on-missing = "error" }', cfg)
-        self.assertIn("archive.include = [\n]", artifacts.archive_tool_config([]))
 
     def test_repo_nextest_config_must_not_set_archive_include(self) -> None:
         toml = (ci_policy.REPO_ROOT / ".config/nextest.toml").read_text(encoding="utf-8")
@@ -859,10 +856,10 @@ class WorkflowTests(unittest.TestCase):
             (["README.md"], False, False, False),
             (["unknown/path"], False, False, True),
             ([], True, True, True),
-            ([affected.CONSOLE_AUDIT_SCRIPT], False, True, False),
+            ([affected.CONSOLE_AUDIT_SCRIPT], False, False, False),
             ([website], False, False, False),
             (["crates/dashboard/web/vite.config.ts"], False, True, True),
-            (["crates/dashboard/ui/favicon.svg"], False, True, True),
+            (["crates/dashboard/ui/favicon.svg"], False, False, True),
         ):
             with self.subTest(paths=paths, main=main), mock.patch.dict(
                     os.environ, GITHUB_EVENT_NAME="push" if main else "pull_request"):
@@ -1869,7 +1866,7 @@ class ExecutionTests(unittest.TestCase):
         calls: list[tuple[str, list[str], dict]] = []
         overlaps: list[tuple[str, str]] = []
 
-        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
             with lock:
                 overlaps.extend((name, other) for other in active)
                 active.add(name)
@@ -2022,38 +2019,38 @@ class ExecutionTests(unittest.TestCase):
         }
         for pkg in set(scope["build_packages"]) - set(scope["test_packages"]):
             built[pkg] = pkg
-        shards = {}
         graph_binaries = sorted(set(ci_policy.staged_binaries(scope)) | {
             b for pkg in scope["test_packages"] if scope["full"] for b in affected.SPAWN_BINARIES.get(pkg, ())
         })
 
-        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None, *, forbid_compile=False):  # noqa: ANN001
+        def fake_phase(_self, name, cmd, env=None, cwd=None, stdout_path=None):  # noqa: ANN001
             with lock:
                 calls.append((name, list(cmd)))
-            if "--archive-file" in cmd:
-                archive = pathlib.Path(cmd[cmd.index("--archive-file") + 1])
-                selected = _selected_binaries(cmd[cmd.index("-E") + 1], built)
-                if duplicate and archive == root / ci_policy.shard_stage_dir(2) / ci_policy.ARCHIVE_FILE:
-                    selected.add(duplicate)
-                with lock:
-                    shards[archive] = selected
-                archive.write_bytes(b"z" * 1000)
-            if stdout_path:
-                deps = root / ci_policy.CI_TARGET_DIR / "deps"
-                deps.mkdir(parents=True, exist_ok=True)
-                rust = {}
-                for binary_id, name in built.items():
-                    if not scope["full"] and binary_id.split("::")[0] not in cmd:
-                        continue
-                    (deps / binary_id.replace("::", "-").replace("/", "-")).write_bytes(b"t" * 10)
-                    rust[binary_id] = {"binary-name": name, "package-id": binary_id.split("::")[0] + "-id",
-                                       "binary-path": str(deps / binary_id.replace("::", "-").replace("/", "-"))}
-                meta = {"non-test-binaries": {"staged": [
-                    {"path": f"{ci_policy.CI_CARGO_PROFILE}/{b}"} for b in graph_binaries
-                ]}}
-                pathlib.Path(stdout_path).write_text(json.dumps({"rust-binaries": rust, "rust-build-meta": meta}), encoding="utf-8")
-            if "--archive-file" in cmd:
-                self.assertTrue(forbid_compile)
+            import tarfile
+            archive = pathlib.Path(cmd[cmd.index("--archive-file") + 1])
+            selected = set(re.findall(r"binary_id\(=([^)]+)\)", cmd[cmd.index("-E") + 1]))
+            if duplicate:
+                selected.add("unplanned")
+            deps = root / ci_policy.CI_TARGET_DIR / "deps"
+            deps.mkdir(parents=True, exist_ok=True)
+            rust = {}
+            for bid in selected:
+                path = deps / bid.replace("::", "-").replace("/", "-")
+                path.write_bytes(b"t" * 10)
+                rust[bid] = {"binary-name": built.get(bid, bid), "package-id": bid.split("::")[0] + "-id",
+                             "binary-path": str(path)}
+            meta = {"non-test-binaries": {"staged": [
+                {"path": f"{ci_policy.CI_CARGO_PROFILE}/{b}"} for b in graph_binaries
+            ]}}
+            payload = json.dumps({"rust-binaries": rust, "rust-build-meta": meta}).encode()
+            with tarfile.open(archive.with_suffix(""), "w") as tar:
+                header = tarfile.TarInfo("target/nextest/binaries-metadata.json")
+                header.size = len(payload)
+                tar.addfile(header, io.BytesIO(payload))
+                for binary in rust.values():
+                    path = pathlib.Path(binary["binary-path"])
+                    tar.add(path, arcname=str(path.relative_to(root)))
+            subprocess.run(["zstd", "-q", archive.with_suffix("")], check=True)
             return 0
 
         tmp = tempfile.TemporaryDirectory()
@@ -2073,7 +2070,6 @@ class ExecutionTests(unittest.TestCase):
         args = argparse.Namespace(workspace=str(root),
                                   report_out=str(report_out), plan=json.dumps(plan))
         with mock.patch.object(runner.JobRunner, "phase", fake_phase), \
-                mock.patch.object(archive_build, "archived_binaries", side_effect=shards.__getitem__), \
                 mock.patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": ""}):
             rc = archive_build.cmd_build_archive(args)
         report = json.loads(report_out.read_text(encoding="utf-8"))
@@ -2098,7 +2094,7 @@ class ExecutionTests(unittest.TestCase):
         filters = [
             cmd[cmd.index("-E") + 1] for _, cmd in calls if "--archive-file" in cmd
         ]
-        self.assertEqual(sum(f"package(={name})" in expr for expr in filters), 1)
+        self.assertEqual(sum(f"binary_id(={name})" in expr for expr in filters), 1)
         self.assertNotIn(name, timing.load_timings()["units"])
 
     def test_build_archive_cuts_one_archive_per_job_from_the_shared_plan(self) -> None:
@@ -2106,26 +2102,18 @@ class ExecutionTests(unittest.TestCase):
         rc, calls, report, root, staged = self._build_archive(plan)
         self.assertEqual(rc, 0, report["failed"])
         names = [c[0] for c in calls]
-        self.assertEqual(names[:1], ["build tests"])
-        self.assertEqual(sorted(names[1:]), [f"archive test ({j})" for j in range(1, ci_policy.TEST_JOBS + 1)])
-        self.assertEqual(names.count("build tests"), 1)
-        for name, cmd in calls:
-            self.assertEqual(cmd[cmd.index("--cargo-profile") + 1], ci_policy.CI_CARGO_PROFILE)
-            self.assertNotEqual(cmd[:2], ["cargo", "build"])
-        for name, cmd in calls[1:]:
-            job = int(name.split("(")[1].rstrip(")"))
-            spec = artifacts.shard_archive_spec(plan["assignments"][job - 1])
-            self.assertEqual(cmd[cmd.index("-E") + 1], spec["filterset"])
-            for flag in ci_policy.ARCHIVE_ZSTD_ARGS:
-                self.assertIn(flag, cmd)
-            tool = cmd[cmd.index("--tool-config-file") + 1]
-            self.assertTrue(tool.startswith(f"{ci_policy.ARCHIVE_TOOL}:"))
-            self.assertEqual(pathlib.Path(tool.split(":", 1)[1]).read_text(encoding="utf-8"),
-                             artifacts.archive_tool_config(spec["includes"]))
-            self.assertEqual(cmd[cmd.index("--archive-file") + 1],
-                             str(root / ci_policy.shard_stage_dir(job) / ci_policy.ARCHIVE_FILE))
+        self.assertEqual(names, ["build tests"])
+        cmd = calls[0][1]
+        self.assertEqual(cmd[:3], ["cargo", "nextest", "archive"])
+        self.assertIn("--workspace", cmd)
+        self.assertEqual(cmd[cmd.index("-E") + 1], targets.binary_filter(plan["scope"]["targets"]))
         for job in range(1, ci_policy.TEST_JOBS + 1):
             overlay = root / ci_policy.shard_stage_dir(job)
+            archive = overlay / ci_policy.ARCHIVE_FILE
+            metadata = subprocess.check_output(["tar", "--zstd", "-xOf", archive, "target/nextest/binaries-metadata.json"])
+            ids = set(json.loads(metadata)["rust-binaries"])
+            built = {key: key.split("::")[-1] for key in targets.binary_ids(plan["scope"]["targets"])}
+            self.assertEqual(ids, _archive_like_nextest(plan, built)[job - 1])
             shipped = json.loads((overlay / ci_policy.PLAN_FILE).read_text(encoding="utf-8"))
             self.assertEqual(shipped, {"job": job, **plan})
             self.assertEqual(planning.load_shard_plan(overlay / ci_policy.PLAN_FILE, job)["assignments"], plan["assignments"])
@@ -2136,20 +2124,20 @@ class ExecutionTests(unittest.TestCase):
                     self.assertEqual((overlay / rel / ci_policy.UI_STAMP).read_bytes(), b"0123456789abcdef")
         self.assertFalse(any(p.startswith(f"{ci_policy.SHARD_STAGE_DIR}/test-{ci_policy.TEST_JOBS + 1}") for p in staged))
         self.assertEqual(report["archive_partition_errors"], [])
-        self.assertEqual(report["shard_archive_bytes"], [1000] * ci_policy.TEST_JOBS)
+        self.assertTrue(all(report["shard_archive_bytes"]))
         self.assertEqual(report["shard_assignments"], plan["assignments"])
-        for units, content in zip(plan["assignments"], report["shard_content_bytes"]):
+        for units, content, size in zip(plan["assignments"], report["shard_content_bytes"], report["shard_archive_bytes"]):
             self.assertEqual(sorted(content), sorted(artifacts.archive_content_keys(units)))
-            self.assertLessEqual(abs(sum(content.values()) - 1000), len(content))
+            self.assertLessEqual(abs(sum(content.values()) - size), len(content))
 
-    def test_build_archive_rejects_a_duplicate_binary(self) -> None:
+    def test_build_archive_rejects_an_unplanned_binary(self) -> None:
         from contextlib import redirect_stderr
         import io
 
         plan = _full_plan()
         package = next(u for u in plan["assignments"][0] if u not in ci_policy.FIXED_UNITS and ":" not in u)
         binary = package
-        error = f"test binary `{binary}` ({package}) archived in jobs [1, 2], plan runs it in [1]"
+        error = "cannot verify archive inventory: unexpected or missing archive targets: ['unplanned']"
         with redirect_stderr(io.StringIO()) as stderr:
             rc, _, report, _, _ = self._build_archive(plan, duplicate=binary)
         self.assertEqual(rc, 1)
@@ -2170,10 +2158,10 @@ class ExecutionTests(unittest.TestCase):
             self.assertNotIn("--bin", cmd)
             self.assertNotIn("bench", cmd)
             self.assertIn("--lib", cmd)
-            self.assertEqual("--test" in cmd, "volume" in cmd)
+            self.assertIn("--tests", cmd)
             if "-E" in cmd:
                 self.assertNotIn("package(=bench)", cmd[cmd.index("-E") + 1])
-        self.assertEqual(sum("--list-type" in cmd for _, cmd in calls), 2)
+        self.assertEqual(len(calls), 1)
         empty = affected.ci_scope(["README.md"], _metadata())
         rc, calls, report, _, files = self._build_archive(planning.create_plan(empty))
         self.assertEqual((rc, calls, files), (0, [], []), report)
@@ -2206,12 +2194,14 @@ class ExecutionTests(unittest.TestCase):
             self.assertIn("default()", expr)
             if name.startswith("inventory"):
                 self.assertNotIn("test(/", expr)
-            pkgs = re.findall(r"package\(=([^)]+)\)", expr)
-            ids = targets.binary_ids({pkg: scope["targets"][pkg] for pkg in pkgs})
+            ids = set(re.findall(r"binary_id\(=([^)]+)\)", expr))
             names = {b: ["ordinary::fast_case"] for b in ids}
             for binary, prefix in tiers.modules("heavy"):
                 if binary in names and prefix.endswith("scale"):
                     names[binary].append(prefix + "::fast_case")
+            if "--partition" in cmd:
+                offset = int(cmd[cmd.index("--partition") + 1].split(":")[1].split("/")[0]) - 1
+                names = {key: cases[offset::2] for key, cases in names.items()}
             if stdout_path:
                 if omit == "inventory" and name.startswith("inventory"):
                     ids.clear()
@@ -2260,7 +2250,9 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 0, report)
         self.assertFalse(any("dist-" in f for f in files))
         for _, cmd in calls:
-            for excluded in ("--workspace", "bench", "gamja-ci-metrics", "gamja-console",
+            self.assertIn("--workspace", cmd)
+            self.assertIn("--exclude", cmd)
+            for excluded in ("gamja-ci-metrics",
                              "runtime_v8", "e2e_function", "durable_failure_consistency"):
                 self.assertNotIn(excluded, cmd)
 
@@ -2306,7 +2298,7 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual([n for n, _ in calls], ["build tests"])
         for binary in missing:
-            self.assertIn(binary, report["failed"][0])
+            self.assertIn(binary, " ".join(report["failed"]))
 
     def test_staging_rejects_stale_executables_not_from_the_ci_graph(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -2319,7 +2311,7 @@ class ExecutionTests(unittest.TestCase):
                 path.chmod(0o755)
             meta = workspace / "binaries.json"
             meta.write_text(json.dumps({"rust-build-meta": {"non-test-binaries": {}}}))
-            self.assertEqual(archive_build.stage_binaries(workspace, meta, ci_policy.STAGED_BINARIES, ()), sorted(ci_policy.STAGED_BINARIES))
+            self.assertEqual(archive_build.stage_binaries(workspace, json.loads(meta.read_text()), ci_policy.STAGED_BINARIES, ()), sorted(ci_policy.STAGED_BINARIES))
 
     def test_build_only_packages_do_not_run_tests_or_leak_into_shards(self) -> None:
         plan = {"assignments": [["model"], []]}
@@ -2331,12 +2323,26 @@ class ExecutionTests(unittest.TestCase):
             plan, built, [{"model", "gamja-gw-s3::staged_binary"}, set()],
             build_only=extras))
 
-    def test_archive_phase_rejects_compilation_even_when_cargo_succeeds(self) -> None:
-        for line in ("   Compiling model v0.1.0", "\x1b[1m   Compiling\x1b[0m model v0.1.0"):
-            rc = runner.JobRunner().phase("archive", [sys.executable, "-c", f"print({line!r})"], forbid_compile=True)
-            self.assertEqual(rc, 1)
-        rc = runner.JobRunner().phase("archive", [sys.executable, "-c", "print('Finished ci profile')"], forbid_compile=True)
-        self.assertEqual(rc, 0)
+    def test_private_fast_tmpdir_and_disk_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+                execution.shutil, "disk_usage", return_value=mock.Mock(free=2**50)):
+            root = pathlib.Path(tmp)
+            shared = root / "shared"
+            shared.mkdir()
+            with execution.test_tempdir("fast", root, 1, shared) as first, execution.test_tempdir("fast", root, 1, shared) as second:
+                self.assertNotEqual(first, second)
+                self.assertEqual(pathlib.Path(first).parent, shared / "gamja-fast")
+            self.assertFalse(pathlib.Path(first).exists())
+            with mock.patch.object(execution.os, "access", return_value=False), \
+                    execution.test_tempdir("fast", root, 1, shared) as path:
+                self.assertEqual(pathlib.Path(path).parent, root)
+            for profile in ("fast", "durability"):
+                with mock.patch.object(execution.shutil, "disk_usage", return_value=mock.Mock(free=0)), \
+                        execution.test_tempdir(profile, root, 1, shared) as path:
+                    self.assertEqual(pathlib.Path(path).parent, root)
+            with execution.test_tempdir("durability", root, 1, shared) as path:
+                self.assertEqual(pathlib.Path(path).parent, root)
+
 
     def test_deploy_and_metrics_require_fast_sync_unset(self) -> None:
         with mock.patch.dict(os.environ, {"GAMJA_TEST_FAST_SYNC": "0"}):
