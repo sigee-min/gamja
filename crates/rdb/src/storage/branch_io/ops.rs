@@ -249,13 +249,14 @@ pub fn commit_branch_mutations_locked(
     guard: &StoreCommitGuard<'_>,
     req: BranchCommitRequest<'_>,
 ) -> Result<CommitOutcome> {
-    commit_at(guard, req, now_ms())
+    commit_at(guard, req, now_ms(), true)
 }
 
 pub(crate) fn commit_at(
     guard: &StoreCommitGuard<'_>,
     req: BranchCommitRequest<'_>,
     ts_ms: u64,
+    ddl: bool,
 ) -> Result<CommitOutcome> {
     if req.mutations.is_empty() && req.outbox_records.is_empty() {
         return Ok(CommitOutcome::default());
@@ -386,7 +387,7 @@ pub(crate) fn commit_at(
             None => KvOp::Delete(k.as_slice()),
         })
         .collect();
-    toast.commit(&req, &pre_snap, &kv_ops)
+    toast.commit(&req, &pre_snap, &kv_ops, ddl)
 }
 
 /// Multiset difference `committed_allocs \ live_in_writes`: releases any TOAST extent allocated

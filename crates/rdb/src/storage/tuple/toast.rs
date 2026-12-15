@@ -159,18 +159,6 @@ pub(super) fn read(r: &mut BinaryReader<'_>, version: u16) -> Result<Option<Inca
     }))
 }
 
-/// Bare pointer release is safe only for a row written by an embedded,
-/// single-owner adapter. Preserve unknown and ledger-owned rows in old DDL.
-pub(crate) fn embedded_ptrs(bytes: &[u8]) -> Result<Vec<ExtentPtr>> {
-    let refs = references(bytes)?;
-    if refs.incarnation.is_some() {
-        return Err(Error::conflict(
-            "bound TOAST requires acquisition-aware reclamation; preserve row and ledger",
-        ));
-    }
-    Ok(refs.ptrs)
-}
-
 pub(crate) struct References {
     pub incarnation: Option<Incarnation>,
     pub ptrs: Vec<ExtentPtr>,

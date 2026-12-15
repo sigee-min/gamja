@@ -1680,3 +1680,333 @@ fn takeover_replays_spilled_cold_manifest_migration() -> Result<()> {
     }
     pair.shutdown()
 }
+
+#[test]
+fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
+    use contracts::{
+        rdb::{RdbPort, RdbSessionContext, RdbValue},
+        slab::release_intent::{RELEASE_INTENT_PREFIX, decode_acquisition_intent},
+        storage::KvDurabilityPort,
+        table::PlatformTableClient,
+        test_support::MemTable,
+    };
+    use gamja_agent::table_runtime::PoolDurabilityBridge;
+    use rdb::{RdbConfig, RdbEngine, RdbStoreRouter};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use volume::Store;
+
+    struct Cut {
+        bridge: PoolDurabilityBridge,
+        interrupt: AtomicBool,
+    }
+    impl KvDurabilityPort for Cut {
+        fn acquisitions(&self) -> Option<&dyn AcquisitionPort> {
+            self.bridge.acquisitions()
+        }
+        fn before_write(&self, scope: u64) -> Result<()> {
+            self.bridge.before_write(scope)
+        }
+        fn read_fence(&self, scope: u64, key: Option<&[u8]>) -> Result<()> {
+            self.bridge.read_fence(scope, key)
+        }
+        fn commit_kv_ops(&self, scope: u64, bytes: &[u8]) -> Result<bool> {
+            self.bridge.commit_kv_ops(scope, bytes)
+        }
+        fn after_commit(&self, scope: u64, generation: u64) -> Result<()> {
+            self.bridge.after_commit(scope, generation)?;
+            if self.interrupt.load(Ordering::SeqCst)
+                && !self
+                    .bridge
+                    .runtime()
+                    .pool()
+                    .raw_store()
+                    .snapshot()?
+                    .scan_prefix(RELEASE_INTENT_PREFIX, None, 1)?
+                    .entries
+                    .is_empty()
+            {
+                return Err(model::Error::conflict("interrupted after TOAST retirement"));
+            }
+            Ok(())
+        }
+    }
+    struct Router(Arc<Cut>);
+    impl RdbStoreRouter for Router {
+        fn store_for_shard(&self, _: &[u8]) -> Result<Arc<Store>> {
+            Ok(self.0.bridge.runtime().pool().raw_store())
+        }
+        fn durability_for_store(&self, store: &Store) -> Result<Arc<dyn KvDurabilityPort>> {
+            assert_eq!(store.id(), self.store_for_shard(&[])?.id());
+            Ok(self.0.clone())
+        }
+        fn all_stores(&self) -> Vec<Arc<Store>> {
+            vec![self.store_for_shard(&[]).unwrap()]
+        }
+    }
+    let mut pair = K4ReplicatedAgentPair::start("toast-ddl", 99)?;
+    let raw = vec![77; 8192];
+    let cid = ContentId::from_bytes(&raw);
+    let route = Acquisition::new(Acquisition::operation_id(2, [41; 28]), 0, b"ddl", &raw);
+    let run = |pair: &K4ReplicatedAgentPair, crash: bool| -> Result<_> {
+        let lane = pair.primary().slab_acquisition_runtime(route)?;
+        let _hold = lane.pause_background_checkpoint();
+        let start = lane.last_order();
+        let cut = Arc::new(Cut {
+            bridge: PoolDurabilityBridge::new(lane.clone()),
+            interrupt: AtomicBool::new(false),
+        });
+        let catalog = Arc::new(MemTable::new());
+        let engine = RdbEngine::open(
+            Arc::new(Router(cut.clone())),
+            pair.primary().slab_fabric().clone(),
+            PlatformTableClient::new(catalog.clone(), catalog),
+            None,
+            RdbConfig::default(),
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        );
+        let session = RdbSessionContext::default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let execute = |sql: &str, params: &[RdbValue]| {
+            tokio::task::block_in_place(|| {
+                rt.block_on(engine.execute_statement(&session, sql, params))
+            })
+        };
+        execute(
+            "CREATE TABLE docs (id INT PRIMARY KEY, body BYTEA, other BYTEA)",
+            &[],
+        )
+        .unwrap();
+        execute(
+            "INSERT INTO docs (id,body,other) VALUES (1,$1,$2)",
+            &[
+                RdbValue::Bytea(raw.clone()),
+                RdbValue::Bytea(vec![78; 8192]),
+            ],
+        )
+        .unwrap();
+        lane.read_fence()?;
+        counts(pair, cid, 1, 1 + u64::from(crash));
+        let before_ddl = lane.last_order();
+        cut.interrupt.store(crash, Ordering::SeqCst);
+        let result = execute("TRUNCATE TABLE docs", &[]);
+        if crash {
+            let err = result.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("interrupted after TOAST retirement"),
+                "{err:?}"
+            );
+        } else {
+            result.unwrap();
+        }
+        lane.read_fence()?;
+        assert!(cut.bridge.writes_committed_total() > 0);
+        let log = lane.read_replicated_log(start, None, 64, 4 << 20, true)?;
+        assert_eq!(log.entries.last().unwrap().order, lane.last_order());
+        Ok((log.entries, before_ddl))
+    };
+    let unrelated = pair.follower().slab_fabric().put(&raw)?;
+    counts(&pair, cid, 0, 1);
+    let (log, before_ddl) = run(&pair, true)?;
+    counts(&pair, cid, 1, 2);
+    let pending = |node: &gamja_agent::AgentNode| -> Result<_> {
+        let lane = node.slab_acquisition_runtime(route)?;
+        let snap = lane.pool().raw_store().snapshot()?;
+        assert!(snap.scan_prefix(b"\x83rdb/r", None, 1)?.entries.is_empty());
+        let page = snap.scan_prefix(RELEASE_INTENT_PREFIX, None, 2)?;
+        assert_eq!(page.entries.len(), 1);
+        let (key, value) = &page.entries[0];
+        let releases = decode_acquisition_intent(key, value)?;
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].extent.id.content, cid);
+        Ok(releases)
+    };
+    let original = pending(pair.primary())?;
+    assert_ne!(original[0].extent.ptr.slab_id, unrelated.slab_id);
+    assert_eq!(pending(pair.follower())?, original);
+    // Lose the reply after one local WAL settlement, before intent cleanup.
+    assert_eq!(
+        pair.primary()
+            .slab_fabric()
+            .release_acquisition(original[0])?,
+        PinSettlement::Released
+    );
+    counts(&pair, cid, 0, 2);
+    pair.restart(true)?;
+    counts(&pair, cid, 2, 0);
+    replay_foreign_ddl(&log, before_ddl, &original, &raw)?;
+    for node in [pair.primary(), pair.follower()] {
+        let lane = node.slab_acquisition_runtime(route)?;
+        let store = lane.pool().raw_store();
+        pool::gc::OnlineGcEngine::for_runtime(lane, Default::default())?
+            .run_once(Default::default())?;
+        assert_eq!(
+            volume::drain_slab_release_intents(&store, node.slab_fabric())?,
+            0
+        );
+        assert!(
+            store
+                .snapshot()?
+                .scan_prefix(RELEASE_INTENT_PREFIX, None, 1)?
+                .entries
+                .is_empty()
+        );
+        assert_eq!(
+            node.slab_fabric().release_acquisition(original[0])?,
+            PinSettlement::AlreadyReleased
+        );
+    }
+    counts(&pair, cid, 1, 0);
+    assert_eq!(pair.primary().slab_fabric().get(&unrelated)?.as_ref(), raw);
+    pair.restart(false)?;
+    counts(&pair, cid, 1, 0);
+    assert_eq!(pair.primary().slab_fabric().get(&unrelated)?.as_ref(), raw);
+    pair.primary().slab_fabric().release(&unrelated)?;
+    counts(&pair, cid, 0, 0);
+    counts(&pair, original[1].extent.id.content, 0, 0);
+    run(&pair, false)?;
+    for node in [pair.primary(), pair.follower()] {
+        let store = node.slab_acquisition_runtime(route)?.pool().raw_store();
+        volume::drain_slab_release_intents(&store, node.slab_fabric())?;
+        assert_eq!(
+            volume::drain_slab_release_intents(&store, node.slab_fabric())?,
+            0
+        );
+    }
+    counts(&pair, cid, 0, 0);
+    counts(&pair, original[1].extent.id.content, 0, 0);
+    pair.shutdown()
+}
+
+// Restore the row by replaying the actual INSERT approvals. Mount each
+// historical MetaWal at the pre-DDL cut, then deliver the original TRUNCATE
+// with its original guards, payload and projection origin.
+fn replay_foreign_ddl(
+    log: &[volume::journal::approval::LogEntry],
+    before_ddl: u64,
+    releases: &[AcquisitionRelease],
+    raw: &[u8],
+) -> Result<()> {
+    use contracts::slab::release_intent::{RELEASE_INTENT_PREFIX, decode_acquisition_intent};
+    use pool::approval::{Owner, RoutedShardEntry, Runtime};
+    use replication::slab::SlabFabric;
+    use volume::{Limits, drain_slab_release_intents};
+    let (insert, truncate) = log.split_at(log.partition_point(|e| e.order <= before_ddl));
+    // The cut fires on the first approved batch containing the intent.
+    // Neither a standalone delete nor a follow-up intent can satisfy both checks.
+    let payload = truncate.last().unwrap().payload.as_deref().unwrap();
+    let ops = contracts::storage::decode_tkv1_ops(payload, &Default::default(), |_| true)?;
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, Op::Delete(k) if rdb::storage::keys::is_rdb_row_key(k)))
+    );
+    assert!(ops.iter().any(|op| matches!(op, Op::Put(k, v)
+        if k.starts_with(RELEASE_INTENT_PREFIX) && decode_acquisition_intent(k, v).is_ok_and(|items| items == releases))));
+
+    let replay = |lane: &Runtime, entries: &[volume::journal::approval::LogEntry]| -> Result<()> {
+        lane.set_shard_id(releases[0].extent.id.owner_shard());
+        for e in entries {
+            lane.apply_routed_entry(RoutedShardEntry {
+                origin_incarnation: e.origin_incarnation,
+                origin_sequence: e.origin_sequence,
+                term: e.term,
+                epoch: e.epoch,
+                mutation: &e.mutation,
+                payload: e.payload.as_deref().unwrap(),
+            })?;
+        }
+        Ok(())
+    };
+    for owner_b in [true, false] {
+        for b in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let paths = [dir.path().join("kv")];
+            drop(pool::Pool::create_image(
+                &paths[0],
+                32 << 20,
+                Limits::default(),
+            )?);
+            let prefix = Owner::open_for_serving(&paths, Limits::default())?;
+            replay(prefix.runtime(), insert)?;
+            assert_eq!(
+                prefix
+                    .raw_store()
+                    .snapshot()?
+                    .scan_prefix(b"\x83rdb/r", None, 2)?
+                    .entries
+                    .len(),
+                1
+            );
+            assert_eq!(prefix.runtime().checkpoint(insert.len())?, insert.len());
+            drop(prefix);
+            let open = || -> Result<_> {
+                let slab = Arc::new(SlabFabric::open_embedded_image(
+                    dir.path().join("slab"),
+                    32 << 20,
+                    None,
+                )?);
+                let owner = Owner::open_for_serving_with_fabric(
+                    &paths,
+                    Limits::default(),
+                    Some(slab.clone()),
+                )?;
+                Ok((owner, slab))
+            };
+            let (owner, slab) = open()?;
+            let local = slab.put(raw)?;
+            let first = releases[0].extent;
+            assert_ne!(local.slab_id, first.ptr.slab_id);
+            let owned = usize::from(b != owner_b);
+            let other = releases[1 - owned].extent;
+            let pin = releases[owned].extent;
+            slab.apply_acquisition(pin.id.token(), pin.ptr)?;
+            if !b && owned == 0 {
+                slab.release(&local)?;
+            }
+            if b && owned == 1 {
+                slab.pin(&local)?;
+            }
+            let count = |s: &SlabFabric| s.cas_index().refcount_of(first.id.content).unwrap_or(0);
+            assert_eq!(count(&slab), if b { 2 } else { 1 });
+            replay(owner.runtime(), truncate)?;
+            let store = owner.raw_store();
+            let snap = store.snapshot()?;
+            assert!(snap.scan_prefix(b"\x83rdb/r", None, 1)?.entries.is_empty());
+            let page = snap.scan_prefix(RELEASE_INTENT_PREFIX, None, 2)?;
+            assert_eq!(page.entries.len(), 1);
+            let (k, v) = &page.entries[0];
+            assert_eq!(decode_acquisition_intent(k, v)?, releases);
+            drop(snap);
+            // Missing evidence must preserve the intent even if the first
+            // item already settled. Only a durable negative fence proves absence.
+            assert!(drain_slab_release_intents(&store, slab.as_ref()).is_err());
+            assert!(store.get(k)?.is_some());
+            slab.fence_unacquired(other.id.token())?;
+            drop((page, store, owner, slab));
+            let expected = if owner_b { 1 } else { 2 * u64::from(b) };
+            for pending in [2, 0] {
+                let (owner, slab) = open()?;
+                replay(owner.runtime(), truncate)?;
+                let store = owner.raw_store();
+                assert_eq!(drain_slab_release_intents(&store, slab.as_ref())?, pending);
+                assert_eq!(drain_slab_release_intents(&store, slab.as_ref())?, 0);
+                assert_eq!(count(&slab), expected);
+                if expected > 0 {
+                    assert_eq!(slab.get(&local)?.as_ref(), raw);
+                }
+                assert_eq!(
+                    slab.cas_index()
+                        .refcount_of(releases[1].extent.id.content)
+                        .unwrap_or(0),
+                    0
+                );
+            }
+        }
+    }
+    Ok(())
+}

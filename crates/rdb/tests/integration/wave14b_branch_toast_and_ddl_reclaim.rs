@@ -1486,3 +1486,51 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
     }
     assert_eq!(f.slab.live_refs(), 0);
 }
+
+#[tokio::test]
+async fn truncate_persists_toast_intent_before_drain() {
+    assert!(
+        !include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/exec/ddl/reclaim.rs"
+        ))
+        .contains(".release_batch(")
+    );
+    let f = MultiShardFixture::new();
+    let session = MultiShardFixture::session("postgres");
+    let payload = toast_payload("truncate", 8192);
+    for sql in [
+        "CREATE TABLE docs (id INT PRIMARY KEY, body TEXT NOT NULL)",
+        &format!("INSERT INTO docs (id,body) VALUES (1,'{payload}')"),
+    ] {
+        f.engine
+            .execute_statement(&session, sql, &[])
+            .await
+            .unwrap();
+    }
+    assert_eq!(f.slab.live_refs(), 1);
+    f.slab
+        .fail_idempotent
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        f.engine
+            .execute_statement(&session, "TRUNCATE TABLE docs", &[])
+            .await
+            .is_err()
+    );
+    let prefix = contracts::slab::release_intent::RELEASE_INTENT_PREFIX;
+    assert_eq!(f.count_keys_with_prefix(prefix), 1);
+    assert_eq!(f.slab.live_refs(), 1);
+    f.slab
+        .fail_idempotent
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for store in f.router.all_stores() {
+        volume::drain_slab_release_intents(&store, f.slab.as_ref()).unwrap();
+        assert_eq!(
+            volume::drain_slab_release_intents(&store, f.slab.as_ref()).unwrap(),
+            0
+        );
+    }
+    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.count_keys_with_prefix(prefix), 0);
+}

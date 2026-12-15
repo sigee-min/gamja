@@ -70,6 +70,7 @@ pub(super) fn publish_tx_locked(
             },
         },
         now_ms,
+        false,
     )
     .map_err(RdbError::from_model_error)?;
     Ok((outbox_kv, outcome))

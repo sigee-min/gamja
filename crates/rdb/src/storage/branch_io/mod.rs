@@ -11,6 +11,7 @@ pub use adapter::RdbBranchAdapter;
 mod ops;
 pub(crate) mod preflight;
 mod toast;
+pub(crate) use toast::Retirement;
 
 pub use branch::pin_cache::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub use ops::{
@@ -20,17 +21,11 @@ pub use ops::{
 };
 pub(crate) use ops::{commit_at, superseded_intra_tx_toast};
 
-use super::{
-    keys::{RDB_NS_PREFIX, is_rdb_row_key},
-    tuple::toast::embedded_ptrs,
-};
+use super::keys::{RDB_NS_PREFIX, is_rdb_row_key};
 use crate::storage::commit_rdb_kv_ops_durable;
 use branch::{codec::State, keys as bkeys, pin_cache_for_store};
 use contracts::storage::{KvDurabilityPort, NoopKvDurabilityPort};
-use contracts::{
-    branch::BranchId,
-    slab::{ExtentPtr, SlabPort},
-};
+use contracts::{branch::BranchId, slab::SlabPort};
 use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
 use volume::{KvOp, Snapshot, Store};
@@ -197,37 +192,16 @@ fn delete_overlay_prefix_with_toast(
         if page.entries.is_empty() {
             break;
         }
-        let mut keys_to_del: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len());
-        let mut toast_ptrs: Vec<ExtentPtr> = Vec::new();
+        let mut retired = Retirement::default();
+        let mut ops = Vec::with_capacity(page.entries.len());
         for (k, v) in &page.entries {
-            toast_ptrs.extend(preflight::overlay_ptrs(k, v, is_ohist)?);
-            keys_to_del.push(k.clone());
+            preflight::collect_overlay(&mut retired, &snap, k, v, is_ohist)?;
+            ops.push(KvOp::Delete(k));
         }
-        drop(page);
-        drop(snap);
-
-        let intent = if !toast_ptrs.is_empty() {
-            contracts::slab::release_intent::build_release_intent_entry(
-                b"rdb-branch-purge",
-                keys_to_del[0].as_slice(),
-                &toast_ptrs,
-            )?
-        } else {
-            None
-        };
-        let mut ops: Vec<KvOp<'_>> =
-            Vec::with_capacity(keys_to_del.len() + usize::from(intent.is_some()));
-        for k in &keys_to_del {
-            ops.push(KvOp::Delete(k.as_slice()));
+        if retired.commit(store, durability, 0, &snap, &ops)? {
+            drain_rdb_release_intents(store, slab)?;
         }
-        if let Some((ref ik, ref iv)) = intent {
-            ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
-        }
-        crate::storage::commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
-        if intent.is_some() {
-            let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
-        }
-        total_deleted += keys_to_del.len();
+        total_deleted += ops.len();
     }
     Ok(total_deleted)
 }
@@ -237,53 +211,7 @@ pub fn min_active_pin_generation(snap: &Snapshot) -> Result<Option<u64>> {
     branch::min_active_pin_generation(snap)
 }
 
-/// Replay and delete all durable slab release intents persisted in an RDB shard `Store`.
-///
-/// Extents are released idempotently via [`SlabPort::release_idempotent_batch`] **before**
-/// deleting their intent keys so interrupted branch purges or history prunes never leak orphan
-/// TOAST references.
-pub fn drain_rdb_release_intents(store: &Store, slab: &dyn SlabPort) -> Result<usize> {
-    drain_rdb_release_intents_durable(store, slab, &NoopKvDurabilityPort)
-}
-
-pub(crate) fn drain_rdb_release_intents_durable(
-    store: &Store,
-    slab: &dyn SlabPort,
-    durability: &dyn KvDurabilityPort,
-) -> Result<usize> {
-    use contracts::slab::release_intent::{RELEASE_INTENT_PREFIX, decode_release_intent_items};
-    const INTENT_DRAIN_BATCH: usize = 64;
-    let mut released_total = 0usize;
-    loop {
-        let snap = store.snapshot()?;
-        if !snap.may_contain_prefix(RELEASE_INTENT_PREFIX) {
-            break;
-        }
-        let page = snap.scan_prefix(RELEASE_INTENT_PREFIX, None, INTENT_DRAIN_BATCH)?;
-        if page.entries.is_empty() {
-            break;
-        }
-        let mut items = Vec::new();
-        let mut intent_keys = Vec::with_capacity(page.entries.len());
-        for (key, value) in &page.entries {
-            items.extend(decode_release_intent_items(key, value)?);
-            intent_keys.push(key.clone());
-        }
-        drop(page);
-        drop(snap);
-
-        if !items.is_empty() {
-            slab.release_idempotent_batch(&items)?;
-            released_total = released_total.saturating_add(items.len());
-        }
-        let del_ops: Vec<KvOp<'_>> = intent_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        commit_rdb_kv_ops_durable(store, durability, 0, &del_ops)?;
-    }
-    Ok(released_total)
-}
+pub use volume::drain_slab_release_intents as drain_rdb_release_intents;
 
 /// Prune unreferenced `\x82branch_hi2/\x83rdb/*` pre-images whose `write_gen <= min_active_pin_gen`
 /// (or all RDB history entries when zero branch pins remain) and release their retained TOAST extents.
@@ -310,7 +238,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     if guard.store_id() != store.id() {
         return Err(Error::conflict("wrong history store guard"));
     }
-    let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
+    let _ = drain_rdb_release_intents(store, slab)?;
     let rdb_hist_prefix = bkeys::history_namespace(RDB_NS_PREFIX);
     let page_limit =
         (store.limits().max_write_operations.saturating_sub(2) / 2).clamp(1, DELETE_BATCH_LIMIT);
@@ -349,7 +277,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
         let mut del_keys: Vec<Vec<u8>> = Vec::new();
         let mut pruned_in_page = 0usize;
         let mut removed_through = bkeys::history_floor(&snap, bkeys::RDB_FLOOR)?;
-        let mut freed_toast: Vec<ExtentPtr> = Vec::new();
+        let mut retired = Retirement::default();
         for (hk, hv) in &page.entries {
             let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
             let is_unneeded = match min_pin {
@@ -360,7 +288,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
                 if is_rdb_row_key(&user_key)
                     && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(hv)?
                 {
-                    freed_toast.extend(embedded_ptrs(raw)?);
+                    retired.collect(&snap, &user_key, raw)?;
                 }
                 del_keys.push(hk.clone());
                 del_keys.push(bkeys::branch_hist_gen_key(write_gen, &user_key)?);
@@ -369,36 +297,18 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             }
         }
         drop(page);
-        drop(snap);
-
         let mut has_intent = false;
         if !del_keys.is_empty() {
-            let intent = if !freed_toast.is_empty() {
-                contracts::slab::release_intent::build_release_intent_entry(
-                    b"rdb-hist-prune",
-                    del_keys[0].as_slice(),
-                    &freed_toast,
-                )?
-            } else {
-                None
-            };
-            has_intent = intent.is_some();
-            let mut ops: Vec<KvOp<'_>> =
-                Vec::with_capacity(del_keys.len() + 1 + usize::from(has_intent));
             let watermark = removed_through.to_be_bytes();
-            ops.push(KvOp::Put(bkeys::RDB_FLOOR, &watermark));
-            for k in &del_keys {
-                ops.push(KvOp::Delete(k.as_slice()));
-            }
-            if let Some((ref ik, ref iv)) = intent {
-                ops.push(KvOp::Put(ik.as_slice(), iv.as_slice()));
-            }
-            commit_rdb_kv_ops_durable(store, durability, 0, &ops)?;
+            let mut ops = vec![KvOp::Put(bkeys::RDB_FLOOR, &watermark)];
+            ops.extend(del_keys.iter().map(|k| KvOp::Delete(k)));
+            has_intent = retired.commit(store, durability, 0, &snap, &ops)?;
             total_pruned += pruned_in_page;
         }
+        drop(snap);
         drop(hist_guard);
         if has_intent {
-            let _ = drain_rdb_release_intents_durable(store, slab, durability)?;
+            let _ = drain_rdb_release_intents(store, slab)?;
         }
         cursor = next_cursor;
         if page_len < page_limit {

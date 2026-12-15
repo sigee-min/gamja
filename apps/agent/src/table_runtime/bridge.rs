@@ -51,6 +51,10 @@ impl PoolDurabilityBridge {
 }
 
 impl KvDurabilityPort for PoolDurabilityBridge {
+    fn acquisitions(&self) -> Option<&dyn contracts::slab::acquisition::AcquisitionPort> {
+        self.runtime.acquisitions()
+    }
+
     fn table_acquisitions(
         self: Arc<Self>,
     ) -> Result<Option<Box<dyn contracts::slab::acquisition::TableAcquisitions>>> {

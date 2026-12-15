@@ -1,23 +1,28 @@
 //! TOAST ownership decisions for a single serialized row commit.
 use super::{BranchCommitRequest, LogicalMutation, RDB_COMMIT_SEQ_KEY};
-use crate::storage::{keys::is_rdb_row_key, tuple::toast::references};
+use crate::storage::{
+    keys::is_rdb_row_key,
+    tuple::toast::{References, references},
+};
 use contracts::{
     slab::{
         ExtentPtr,
-        acquisition::{AcquiredExtent, AcquisitionRelease},
-        release_intent::{new_release_intent_op_id, release_intent_item_token},
+        acquisition::{self, AcquiredExtent, AcquisitionRelease, AcquisitionState, Receipt},
+        release_intent::{
+            build_acquisition_intent, build_release_intent_entry, decode_acquisition_intent,
+            new_release_intent_op_id, release_intent_item_token,
+        },
     },
-    storage::KvBatchOp as Op,
+    storage::{KvBatchOp as Op, KvDurabilityPort},
 };
 use model::{ChunkId, Error, Result};
-use volume::{KvOp, Snapshot};
+use volume::{KvOp, Snapshot, Store};
 
 #[derive(Default)]
 pub(super) struct ToastBatch {
     publish: Vec<AcquiredExtent>,
-    retire: Vec<AcquisitionRelease>,
+    retire: Retirement,
     epoch: Option<u64>,
-    embedded: Vec<ExtentPtr>,
 }
 
 impl ToastBatch {
@@ -51,28 +56,9 @@ impl ToastBatch {
             }
         }
         if let Some(bytes) = old {
-            let refs = references(bytes)?;
-            if let Some(inc) = refs.incarnation {
-                if inc.owner != ChunkId::from_bytes(key) {
-                    return Err(Error::conflict(
-                        "TOAST owner mismatch; preserve row for recovery",
-                    ));
-                }
-                if !keep_history {
-                    let op = new_release_intent_op_id()?;
-                    self.retire
-                        .extend(refs.bound().map(|extent| AcquisitionRelease {
-                            item: release_intent_item_token(
-                                &inc.operation,
-                                &op,
-                                extent.id.ordinal,
-                                &extent.ptr,
-                            ),
-                            extent,
-                        }));
-                }
-            } else if !keep_history {
-                self.embedded.extend(refs.ptrs);
+            let refs = checked(key, bytes)?;
+            if !keep_history {
+                self.retire.add(refs);
             }
         }
         Ok(())
@@ -83,8 +69,14 @@ impl ToastBatch {
         req: &BranchCommitRequest<'_>,
         snap: &Snapshot,
         ops: &[KvOp<'_>],
+        ddl: bool,
     ) -> Result<super::CommitOutcome> {
-        if self.publish.is_empty() && self.retire.is_empty() {
+        if ddl && self.publish.is_empty() {
+            self.retire
+                .commit(req.store, req.durability, req.scope_id, snap, ops)?;
+            return Ok(super::CommitOutcome::default());
+        }
+        if self.publish.is_empty() && self.retire.bound.is_empty() {
             crate::storage::commit_rdb_kv_ops_durable(
                 req.store,
                 req.durability,
@@ -97,27 +89,151 @@ impl ToastBatch {
                 .acquisitions()
                 .ok_or_else(|| Error::conflict("missing TOAST acquisition authority"))?;
             let (_, epoch) = port.authority()?;
-            if self.epoch.is_some_and(|prepared| prepared != epoch) || !self.embedded.is_empty() {
+            if self.epoch.is_some_and(|prepared| prepared != epoch)
+                || !self.retire.embedded.is_empty()
+            {
                 return Err(Error::conflict("stale or mixed TOAST authority"));
             }
             req.durability.before_write(req.scope_id)?;
             let previous = snap.get(RDB_COMMIT_SEQ_KEY)?;
-            let mut guarded = Vec::with_capacity(ops.len() + 1);
-            guarded.push(match &previous {
-                Some(v) => Op::AssertEq(RDB_COMMIT_SEQ_KEY, v),
-                None => Op::AssertAbsent(RDB_COMMIT_SEQ_KEY),
-            });
-            guarded.extend(ops.iter().map(|op| match *op {
-                KvOp::Put(k, v) => Op::Put(k, v),
-                KvOp::Delete(k) => Op::Delete(k),
-            }));
-            port.commit_references(epoch, &self.publish, &self.retire, &guarded)?;
+            let guarded = guarded_ops(&previous, ops);
+            let mut retire = Vec::new();
+            if !self.retire.bound.is_empty() {
+                let op = new_release_intent_op_id()?;
+                retire.extend(
+                    self.retire
+                        .bound
+                        .into_iter()
+                        .map(|extent| AcquisitionRelease {
+                            item: release_intent_item_token(
+                                &extent.id.operation,
+                                &op,
+                                extent.id.ordinal,
+                                &extent.ptr,
+                            ),
+                            extent,
+                        }),
+                );
+            }
+            port.commit_references(epoch, &self.publish, &retire, &guarded)?;
             req.durability
                 .after_commit(req.scope_id, req.store.generation()?)?;
         }
         Ok(super::CommitOutcome {
-            retired_toast_to_release: self.embedded,
+            retired_toast_to_release: self.retire.embedded,
             published: self.publish.iter().map(|e| e.id.token()).collect(),
         })
     }
+}
+
+fn checked(owner: &[u8], bytes: &[u8]) -> Result<References> {
+    let refs = references(bytes)?;
+    if refs
+        .incarnation
+        .is_some_and(|inc| inc.owner != ChunkId::from_bytes(owner))
+    {
+        return Err(Error::conflict(
+            "TOAST owner mismatch; preserve row for recovery",
+        ));
+    }
+    Ok(refs)
+}
+
+#[derive(Default)]
+pub(crate) struct Retirement {
+    bound: Vec<AcquiredExtent>,
+    embedded: Vec<ExtentPtr>,
+}
+
+impl Retirement {
+    fn add(&mut self, refs: References) {
+        if refs.incarnation.is_some() {
+            self.bound.extend(refs.bound());
+        } else {
+            self.embedded.extend(refs.ptrs);
+        }
+    }
+
+    pub(crate) fn collect(&mut self, snap: &Snapshot, owner: &[u8], bytes: &[u8]) -> Result<()> {
+        let refs = checked(owner, bytes)?;
+        for extent in refs.bound() {
+            let key = acquisition::key(extent.id);
+            let receipt = snap.get_with(&key, |v| Receipt::decode(&key, v))?;
+            if !matches!(receipt,
+                Some(Receipt(id, AcquisitionState::Committed(ptr, _)))
+                    if id == extent.id && ptr == extent.ptr
+            ) {
+                return Err(Error::conflict(
+                    "TOAST binding unavailable; restore the acquisition ledger before reclaim",
+                ));
+            }
+        }
+        self.add(refs);
+        Ok(())
+    }
+
+    pub(crate) fn commit(
+        self,
+        store: &Store,
+        durability: &dyn KvDurabilityPort,
+        scope: u64,
+        snap: &Snapshot,
+        ops: &[KvOp<'_>],
+    ) -> Result<bool> {
+        let source = match ops.first() {
+            Some(KvOp::Delete(key) | KvOp::Put(key, _)) => *key,
+            None => return Ok(false),
+        };
+        if !self.embedded.is_empty()
+            && (durability.acquisitions().is_some() || !self.bound.is_empty())
+        {
+            return Err(Error::conflict(
+                "embedded TOAST cannot authorize replicated reclaim",
+            ));
+        }
+        if self.bound.is_empty() {
+            // Only a standalone, single-owner adapter can produce embedded tuples.
+            if let Some((k, v)) =
+                build_release_intent_entry(b"rdb-reclaim", source, &self.embedded)?
+            {
+                let mut batch = ops.to_vec();
+                batch.push(KvOp::Put(&k, &v));
+                crate::storage::commit_rdb_kv_ops_durable(store, durability, scope, &batch)?;
+                return Ok(true);
+            }
+            crate::storage::commit_rdb_kv_ops_durable(store, durability, scope, ops)?;
+            return Ok(false);
+        }
+        let port = durability
+            .acquisitions()
+            .ok_or_else(|| Error::conflict("missing TOAST acquisition authority"))?;
+        let (_, epoch) = port.authority()?;
+        let (k, v) = build_acquisition_intent(
+            b"rdb-reclaim",
+            source,
+            new_release_intent_op_id()?,
+            &self.bound,
+        )?;
+        let releases = decode_acquisition_intent(&k, &v)?;
+        let previous = snap.get(RDB_COMMIT_SEQ_KEY)?;
+        let mut batch = guarded_ops(&previous, ops);
+        batch.push(Op::Put(&k, &v));
+        durability.before_write(scope)?;
+        port.commit_references(epoch, &[], &releases, &batch)?;
+        durability.after_commit(scope, store.generation()?)?;
+        Ok(true)
+    }
+}
+
+fn guarded_ops<'a>(previous: &'a Option<volume::Value>, ops: &[KvOp<'a>]) -> Vec<Op<'a>> {
+    let mut guarded = Vec::with_capacity(ops.len() + 1);
+    guarded.push(match previous {
+        Some(v) => Op::AssertEq(RDB_COMMIT_SEQ_KEY, v),
+        None => Op::AssertAbsent(RDB_COMMIT_SEQ_KEY),
+    });
+    guarded.extend(ops.iter().map(|op| match *op {
+        KvOp::Put(k, v) => Op::Put(k, v),
+        KvOp::Delete(k) => Op::Delete(k),
+    }));
+    guarded
 }

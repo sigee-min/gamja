@@ -7,21 +7,19 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, StoreCommitGuard, preflight, prune_unpinned_rdb_history_durable,
-            scan_prefix_all, store_commit_lock,
+            LogicalMutation, Retirement, StoreCommitGuard, preflight,
+            prune_unpinned_rdb_history_durable, scan_prefix_all, store_commit_lock,
         },
-        commit_rdb_kv_ops_durable,
         keys::{
             db_index_prefix, db_row_prefix, db_sequence_prefix, index_prefix, is_rdb_row_key,
             table_all_indexes_prefix, table_row_prefix, table_sequence_prefix,
         },
-        tuple::toast::embedded_ptrs,
     },
 };
 use branch::pin_cache_for_store;
 use contracts::{
     rdb::{RdbColumnType, RdbError, RdbResult},
-    slab::{ExtentPtr, SlabPort},
+    slab::SlabPort,
     storage::KvDurabilityPort,
 };
 use std::sync::Arc;
@@ -223,7 +221,7 @@ impl RdbEngine {
                         .collect();
                     drop(page);
                     drop(snap);
-                    let outcome = self.tx_manager.commit_ddl_locked(
+                    self.tx_manager.commit_ddl_locked(
                         guard,
                         store,
                         durability.as_ref(),
@@ -231,9 +229,7 @@ impl RdbEngine {
                         None,
                         &mutations,
                     )?;
-                    if !outcome.retired_toast_to_release.is_empty() {
-                        let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
-                    }
+                    volume::drain_slab_release_intents(store, self.slab.as_ref())?;
                 }
             }
             return Ok(());
@@ -277,7 +273,7 @@ impl RdbEngine {
                     .iter()
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
-                let outcome = self.tx_manager.commit_ddl_locked(
+                self.tx_manager.commit_ddl_locked(
                     guard,
                     store,
                     durability.as_ref(),
@@ -285,9 +281,7 @@ impl RdbEngine {
                     Some(branch_name),
                     &mutations,
                 )?;
-                if !outcome.retired_toast_to_release.is_empty() {
-                    let _ = self.slab.release_batch(&outcome.retired_toast_to_release);
-                }
+                volume::drain_slab_release_intents(store, self.slab.as_ref())?;
             }
         }
         Ok(())
@@ -324,27 +318,17 @@ fn delete_main_prefix_and_toast(
         if page.entries.is_empty() {
             break;
         }
-        let mut del_keys: Vec<Vec<u8>> = Vec::with_capacity(page.entries.len());
-        let mut freed_toast: Vec<ExtentPtr> = Vec::new();
+        let mut retired = Retirement::default();
+        let mut ops = Vec::with_capacity(page.entries.len());
         for (k, v) in &page.entries {
             if is_rdb_row_key(k) {
-                freed_toast.extend(embedded_ptrs(v).map_err(RdbError::from_model_error)?);
+                retired.collect(&snap, k, v)?;
             }
-            del_keys.push(k.clone());
+            ops.push(KvOp::Delete(k));
         }
-        drop(page);
-        drop(snap);
-
-        let ops: Vec<KvOp<'_>> = del_keys
-            .iter()
-            .map(|k| KvOp::Delete(k.as_slice()))
-            .collect();
-        commit_rdb_kv_ops_durable(store, durability, 0, &ops)
-            .map_err(RdbError::from_model_error)?;
-        if !freed_toast.is_empty() {
-            let _ = slab.release_batch(&freed_toast);
+        if retired.commit(store, durability, 0, &snap, &ops)? {
+            volume::drain_slab_release_intents(store, slab)?;
         }
     }
-
     Ok(())
 }
