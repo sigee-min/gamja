@@ -1,9 +1,9 @@
 //! Real Multi-Process Table + Hybrid Vector E2E Suite (Phase 9 Slice 9D).
 
 use super::msa_e2e::{
-    EdgePeerClient, ProcessGuard, boot_replicated_agents, cauth, http_get_raw, id_group,
-    id_replica, init_single_controller, issue_token_rpc, provision_e2e_sa, read_pki_bundle,
-    reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
+    EdgePeerClient, ProcessGuard, SiblingBin, boot_replicated_agents, cauth, http_get_raw,
+    id_group, id_replica, init_single_controller, issue_token_rpc, provision_e2e_sa,
+    read_pki_bundle, reserve_loopback_addrs, run_bin_ok, spawn_svc, wait_until,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
@@ -96,13 +96,13 @@ fn spawn_agent(
 ) -> ProcessGuard {
     let img = dir.join(format!("{nid}.img"));
     run_bin_ok(
-        "gamja",
+        SiblingBin::Cli,
         &["storage", "create-image", img.to_str().unwrap(), "67108864"],
         &[],
     );
     let pki = dir.join(format!("pki-{nid}"));
     spawn_svc(
-        "gamja-agent",
+        SiblingBin::Agent,
         nid,
         &["serve"],
         &format!(
@@ -124,7 +124,7 @@ fn spawn_gw(
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
-        "gamja-gw-table",
+        SiblingBin::GwTable,
         "gamja-gw-table",
         &["serve"],
         &format!(
@@ -198,7 +198,7 @@ fn cli_tbl(sub: &str, ctrl: &str, pki: &Path) -> Value {
         pki.display()
     );
     let args: Vec<&str> = full.split_whitespace().collect();
-    serde_json::from_slice(&run_bin_ok("gamja", &args, &[]).stdout).unwrap()
+    serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &args, &[]).stdout).unwrap()
 }
 
 #[test]

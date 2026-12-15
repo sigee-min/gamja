@@ -4,15 +4,12 @@ from typing import Any
 import affected
 from targets import METRICS_PACKAGE
 import pathlib
-import re
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 TIMINGS_PATH = REPO_ROOT / "tools" / "ci" / "timings.json"
 
-# Upper bound including skipped checks and the expanded build plan.
 TEST_JOBS = 2
-PR_JOB_CAP = 6
 # Process ceilings in seconds. Individual nextest cases retain their shorter profile limits.
 PHASE_SECONDS = {
     "build": 1800, "archive": 300, "deploy": 180, "metrics": 180, "discovery": 120,
@@ -22,17 +19,8 @@ PHASE_SECONDS = {
     "web-install": 180, "web-build": 300, "web-test": 300, "web-types": 180,
     "web-audit": 120, "sticky": 30, "dist": 30,
 }
-TEST_MATRIX = "job: ${{ fromJSON(needs.build.outputs.active_jobs) }}"
 MAX_SPREAD = 0.15
 CPU_TARGET_PCT = 85.0
-PR_JOBS: dict[str, str | None] = {
-    "plan": "Plan CI",
-    "lint": "Lint (DAG + clippy)",
-    "build": "Build test archive (nextest)",
-    "test": None,  # matrix job: GitHub names the checks `test (1)` .. `test (2)`
-    "test-and-deploy": "Test & Deploy (fast, durability, helm, compose)",
-}
-REQUIRED_GATES = ("lint", "test-and-deploy")
 
 # Fixed (non-package) units. `deploy`: deploy render, Helm and script smoke. `metrics`: CI
 # metrics hotpath, ci_metrics tests and collection. On main both use staged MSA binaries.
@@ -55,14 +43,12 @@ SPLIT_THRESHOLD_SECS = 45.0
 # uploaded as `test-archive-<N>`; `test (N)` downloads only its own into the workspace, which
 # restores ARCHIVE_FILE and PLAN_FILE at their workspace-relative paths, and runs the shipped
 # plan instead of re-deriving it.
-ARCHIVE_ARTIFACT = "test-archive"
-ARCHIVE_ARTIFACT_YML = ARCHIVE_ARTIFACT + "-${{ matrix.job }}"
 ARCHIVE_FILE = "target/ci-archive/gamja-tests.tar.zst"
 PLAN_FILE = "target/ci-archive/plan.json"
 SHARD_STAGE_DIR = "target/ci-shards"
 # `archive_mib` manifest key of one ARCHIVE_INCLUDES path (`include:ci-bins`); package and fixed
 # unit keys are `unit_archive_key`s. The `test` job step that downloads its shard (the planner's
-# download cost is measured from this step's log span; `validate_workflow_ssot` pins the name).
+# download cost is measured from this step's log span).
 INCLUDE_KEY_PREFIX = "include:"
 DOWNLOAD_STEP = "Download this job's shard archive, plan and runtime files"
 # Compress the transport shards with long-distance matching across repeated crates.
@@ -74,42 +60,13 @@ UI_DIST_DIRS = ("crates/dashboard/ui/dist-user", "crates/dashboard/ui/dist-admin
 
 # Tokens that mean Rust compilation; none may appear in the `test` job or in run-job commands.
 COMPILE_TOKENS = ("cargo build", "cargo test", "cargo nextest archive", "cargo nextest list", "cargo clippy", "sccache", "RUSTC_WRAPPER")
-# Compiler-cache write authority and compile fingerprint (#976). CACHE_WRITE_ENV is defined once
-# in the workflow `env:` as CACHE_WRITE_EXPR; every `actions/cache/save` step is gated on
-# CACHE_WRITE_GUARD, and combined restore+save `actions/cache` steps may not hold compiler
-# output (any event could write them). COMPILE_JOBS share the workflow-level FINGERPRINT_ENV and
-# one pinned toolchain; no job or step may set a fingerprint variable of its own.
-CACHE_WRITE_ENV = "CI_CACHE_WRITE"
-CACHE_WRITE_EXPR = "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
-CACHE_WRITE_GUARD = "env.CI_CACHE_WRITE == 'true'"
-COMPILER_CACHE_MARKERS = ("target", "sccache")
-BANNED_CACHE_WRITERS = ("SCCACHE_DIR", "Swatinem/rust-cache", "mozilla-actions/sccache-action")
-COMPILE_JOBS = ("lint", "build")
-# Fingerprint once in lint from the profile, dependency lock, workspace-hack manifest, pinned
-# toolchain/linker workflow and Cargo config; the exact revision suffix makes immutable main
-# snapshots refresh on pushes.
 MOLD_VERSION = "3.0.0"
 MOLD_SHA256 = "6c90d4a474c7c0409dfb575be03a5345878ac14fdba18de8b40fa58c60121189"
 MOLD_RELEASE = f"mold-{MOLD_VERSION}-x86_64-linux"
 MOLD_ARCHIVE = f"{MOLD_RELEASE}.tar.gz"
-MOLD_CACHE_PATH = "${{ runner.temp }}/" + MOLD_ARCHIVE
-MOLD_CACHE_KEY = f"mold-archive-v{MOLD_VERSION}-{MOLD_SHA256}-" + "${{ runner.os }}-${{ runner.arch }}"
-MOLD_INSTALL_STEP = "python3 tools/ci/pipeline.py install-mold"
-
-FINGERPRINT_ENV = {"RUSTFLAGS": '"-C link-arg=-fuse-ld=mold"', "CARGO_INCREMENTAL": '"0"'}
-FINGERPRINT_VAR_RE = re.compile(
-    r"\b(RUSTFLAGS|CARGO_INCREMENTAL|CARGO_ENCODED_RUSTFLAGS|CARGO_BUILD_RUSTFLAGS|RUSTUP_TOOLCHAIN"
-    r"|CARGO_PROFILE_[A-Z0-9_]+)\s*[:=]"
-)
 RUSTC_GUARD_MESSAGE = "test jobs must not compile Rust: run tests from the shared `build` archive (#934)"
 
-# run-job / build-archive report artifacts. Producer (ci.yml upload) and consumer
-# (`measure --reports`) share these names so every attempt keeps its own JUnit, timing and CPU
-# report; REPORT_RETENTION_DAYS keeps earlier attempts downloadable after reruns.
 REPORT_ARTIFACT = "test-report"
-REPORT_ARTIFACT_YML = REPORT_ARTIFACT + "-${{ github.run_attempt }}-${{ matrix.job }}"
-BUILD_REPORT_ARTIFACT_YML = "build-report-${{ github.run_attempt }}"
-REPORT_RETENTION_DAYS = 30
 
 # Tests owned by the metrics unit during full runs.
 # Partition invariant (checked by `verify_partitions` and `sync_nextest_filters.sh --check`):
@@ -155,10 +112,6 @@ RUNTIME_FILES: dict[str, tuple[str, ...]] = {"dashboard": UI_DIST_DIRS}
 
 def report_artifact_name(attempt: int | str, job: int | str) -> str:
     return f"{REPORT_ARTIFACT}-{attempt}-{job}"
-
-
-def shard_artifact_name(job: int) -> str:
-    return f"{ARCHIVE_ARTIFACT}-{job}"
 
 
 def shard_stage_dir(job: int) -> str:

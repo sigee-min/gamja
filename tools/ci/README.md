@@ -122,7 +122,7 @@ Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run tes
 
 CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `mold`, Rust `1.99.1`, `cargo-nextest` `0.9.152`, Helm `4.3.1`, Docker Compose, Ruby, and Node `22`.
 
-1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) cancels superseded runs for the same PR and lets running main builds finish. A full head runs six jobs with at most three simultaneous runners (lint overlapping both shards). Only `Lint (DAG + clippy)` and `Test & Deploy (fast, durability, helm, compose)` are required. `python3 tools/ci/pipeline.py check-workflow` fails the Lint job if the expanded upper bound differs from six, a required name changes, the test archives are not one `build` -> `test (N)` shard per job, or a `test (N)` job contains a Rust compile step (`cargo build`, `cargo test`, `cargo nextest archive`, `cargo clippy`, `sccache`, `RUSTC_WRAPPER`):
+1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`) cancels superseded runs for the same PR and lets running main builds finish. A full head runs six jobs with at most three simultaneous runners (lint overlapping both shards). Only `Lint (DAG + clippy)` and `Test & Deploy (fast, durability, helm, compose)` are required. `python3 tools/ci/pipeline.py check-workflow` validates staged Cargo targets, package partitions, profile costs and the Nightly plan.
    - `plan` runs change detection once, validates coverage, and publishes JSON bound to the base, head and checkout commits. A SHA-256 digest ties both execution jobs and the shipped shard plans to that output.
    - `lint` and `build` depend only on `plan`. Lint checks formatting for the selected Rust packages or the full workspace. Its Web step runs Node 22 type checks, bundle verification, Vitest, npm audit and the dist cross-leak audit. A Web-only scope still reports a step result.
    - Each compiling job prepares its own dashboard bundles when needed. Lint reuses its Web verification build. Other consumers validate restored bundles and rebuild on cold or incomplete restores.
@@ -169,7 +169,6 @@ Run `python3 tools/ci/pipeline.py plan --nightly` to inspect scheduled assignmen
 | timing.py and costs.py | Timing history and cold estimates feed LPT assignment including setup, archive delivery and fixed units. |
 | ci_policy.py and artifacts.py | Shared unit IDs, tool pins, filters and archive membership for archive_build.py |
 | lint.py, execution.py and runner.py | Scoped lint commands, archived nextest execution, deploy and metrics phases |
-| workflow_checks.py and build_checks.py | Workflow contract and smoke isolation checks |
 | components.py | Component queries for run.sh, deploy renderers, metrics and Helm tests |
 | deploy_compose.py, deploy_helm.py and deploy_release.py | Deployment checks reached through deploy.py, including release workflow validation |
 | measurements.py and metrics_report.py | Collection and comparison used by metrics.py |

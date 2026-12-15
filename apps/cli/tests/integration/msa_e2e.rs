@@ -49,20 +49,50 @@ use transport::{
 
 const ADMIN_PW: &str = "Gamja-MSA-E2E-Admin-Pass-2026!";
 
-pub(crate) fn sibling_bin(name: &str) -> PathBuf {
-    let p = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(name);
-    assert!(
-        p.is_file(),
-        "missing sibling binary {}; run `mise run build`",
-        p.display()
-    );
-    p
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SiblingBin {
+    Cli,
+    Agent,
+    ConsoleAdmin,
+    ConsoleUser,
+    Controller,
+    GwNfs,
+    GwRegistry,
+    GwS3,
+    GwTable,
+    GwWebdav,
+    Id,
+}
+
+impl SiblingBin {
+    fn path(self) -> PathBuf {
+        let name = match self {
+            Self::Cli => "gamja",
+            Self::Agent => "gamja-agent",
+            Self::ConsoleAdmin => "gamja-console-admin",
+            Self::ConsoleUser => "gamja-console-user",
+            Self::Controller => "gamja-controller",
+            Self::GwNfs => "gamja-gw-nfs",
+            Self::GwRegistry => "gamja-gw-registry",
+            Self::GwS3 => "gamja-gw-s3",
+            Self::GwTable => "gamja-gw-table",
+            Self::GwWebdav => "gamja-gw-webdav",
+            Self::Id => "gamja-id",
+        };
+        let p = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(name);
+        assert!(
+            p.is_file(),
+            "missing sibling binary {}; run `mise run build`",
+            p.display()
+        );
+        p
+    }
 }
 
 pub(crate) struct ProcessGuard {
@@ -196,8 +226,8 @@ fn reserve_loopback_addrs_from(count: usize, start_block: usize) -> PortLease {
     panic!("exhausted all {PORT_BLOCK_COUNT} disjoint E2E port blocks for {count} ports");
 }
 
-pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
-    let mut cmd = Command::new(sibling_bin(bin));
+pub(crate) fn run_bin_ok(bin: SiblingBin, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(bin.path());
     cmd.args(args);
     for &(k, v) in envs {
         cmd.env(k, v);
@@ -205,7 +235,7 @@ pub(crate) fn run_bin_ok(bin: &str, args: &[&str], envs: &[(&str, &str)]) -> Out
     let out = cmd.output().unwrap();
     assert!(
         out.status.success(),
-        "{bin} {args:?} failed:\n{}",
+        "{bin:?} {args:?} failed:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     out
@@ -241,14 +271,14 @@ pub(crate) fn http_get_raw(
 }
 
 pub(crate) fn spawn_svc(
-    bin: &str,
+    bin: SiblingBin,
     name: &str,
     args: &[&str],
     env_lines: &str,
     maddr: SocketAddr,
     logs: &Path,
 ) -> ProcessGuard {
-    let mut cmd = Command::new(sibling_bin(bin));
+    let mut cmd = Command::new(bin.path());
     cmd.args(args);
     for l in env_lines.lines() {
         if let Some((k, v)) = l.trim().split_once('=') {
@@ -586,7 +616,15 @@ pub(crate) async fn provision_e2e_sa(
     logs: &Path,
     policy_json: &str,
 ) -> (String, String) {
-    let mut conp = spawn_console("gamja-console-admin", dir, tag, a_bind, a_met, auth, logs);
+    let mut conp = spawn_console(
+        SiblingBin::ConsoleAdmin,
+        dir,
+        tag,
+        a_bind,
+        a_met,
+        auth,
+        logs,
+    );
     let con_o = EdgePeerClient::origin(a_bind);
     let (ck, csrf) = login_admin(edge, &con_o).await;
     let creds = create_sa(edge, &con_o, &ck, &csrf, &format!("sa-{tag}"), policy_json).await;
@@ -921,9 +959,13 @@ pub(crate) fn init_single_controller(
         dir.join("ctrl-1.json"),
     );
     fs::write(&cfg, serde_json::to_vec(&json!({"cluster_id":cid,"group_id":id_group(grp),"replica_id":id_replica(1),"node_id":"ctrl-1","bind":addr,"advertise_addr":origin,"metrics_bind":m,"state_dir":state,"peers":[],"cert_dns_names":["localhost"],"cert_ip_addrs":["127.0.0.1"],"heartbeat_interval_ms":150,"election_timeout_min_ms":400,"election_timeout_max_ms":800})).unwrap()).unwrap();
-    run_bin_ok("gamja-controller", &["init", cfg.to_str().unwrap()], &[]);
+    run_bin_ok(
+        SiblingBin::Controller,
+        &["init", cfg.to_str().unwrap()],
+        &[],
+    );
     let g = spawn_svc(
-        "gamja-controller",
+        SiblingBin::Controller,
         "gamja-controller",
         &["serve", cfg.to_str().unwrap()],
         "GAMJA_CTRL_FAILOVER_GRACE_MS=1000\nGAMJA_CTRL_FAILOVER_CHECK_MS=250",
@@ -975,7 +1017,7 @@ pub(crate) fn spawn_repl_agent(
         env.push_str(&format!("\nGAMJA_JOIN_TOKEN={t}"));
     }
     spawn_svc(
-        "gamja-agent",
+        SiblingBin::Agent,
         &nid,
         &["serve", cfg.cfgs[i].to_str().unwrap()],
         &env,
@@ -1004,7 +1046,7 @@ pub(crate) fn boot_replicated_agents(
         fs::create_dir_all(&ndir).unwrap();
         let img = ndir.join("pool.img");
         run_bin_ok(
-            "gamja",
+            SiblingBin::Cli,
             &["storage", "create-image", img.to_str().unwrap(), "67108864"],
             &[],
         );
@@ -1053,7 +1095,7 @@ fn spawn_s3(
     logs: &Path,
 ) -> ProcessGuard {
     spawn_svc(
-        "gamja-gw-s3",
+        SiblingBin::GwS3,
         &format!("s3-{tag}"),
         &["serve"],
         &format!("GAMJA_NODE_ID=gw-s3-{tag}\nGAMJA_S3_BIND={a}\nGAMJA_METRICS_BIND={m}\n{auth}"),
@@ -1063,7 +1105,7 @@ fn spawn_s3(
 }
 fn spawn_nfs(a: SocketAddr, m: SocketAddr, auth: &str, logs: &Path) -> ProcessGuard {
     spawn_svc(
-        "gamja-gw-nfs",
+        SiblingBin::GwNfs,
         "nfs",
         &["serve"],
         &format!(
@@ -1075,7 +1117,7 @@ fn spawn_nfs(a: SocketAddr, m: SocketAddr, auth: &str, logs: &Path) -> ProcessGu
 }
 /// Spawn one feature-isolated console binary (`gamja-console-user` or `gamja-console-admin`).
 fn spawn_console(
-    bin: &str,
+    bin: SiblingBin,
     _dir: &Path,
     tag: &str,
     a: SocketAddr,
@@ -1114,7 +1156,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let issue = |role: &str, nid: &str| -> String {
             let line = format!("join-token issue {role} --node-id {nid} --max-uses 1 --controller {co} --pki-dir {}", pki.display());
             let args: Vec<&str> = line.split_whitespace().collect();
-            serde_json::from_slice::<Value>(&run_bin_ok("gamja", &args, &[]).stdout).unwrap()["token"].as_str().unwrap().to_owned()
+            serde_json::from_slice::<Value>(&run_bin_ok(SiblingBin::Cli, &args, &[]).stdout).unwrap()["token"].as_str().unwrap().to_owned()
         };
         let (t_ag, t_s3, t_nfs, t_reg, t_dav, t_con) = (
             issue("agent", "agent-1"), issue("gateway-s3", "gw-s3-1"), issue("gateway-nfs", "gw-nfs-1"),
@@ -1124,13 +1166,13 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let t_id = issue("id-vault", "id-vault-1");
 
         let img = dir.path().join("agent1.img");
-        run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
-        let agent = spawn_svc("gamja-agent", "agent", &["serve"], &format!(
+        run_bin_ok(SiblingBin::Cli, &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
+        let agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!(
             "GAMJA_NODE_ID=agent-1\nGAMJA_RACK=rack-a\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777\n{}",
             img.display(), a[2], a[3], cauth(&co, &t_ag, &dir.path().join("pki-ag"))
         ), a[3], &logs);
         wait_until(15, "agent-1 status", || {
-            let out = run_bin_ok("gamja", &["status", "--controller", &co, "--pki-dir", pki.to_str().unwrap()], &[]);
+            let out = run_bin_ok(SiblingBin::Cli, &["status", "--controller", &co, "--pki-dir", pki.to_str().unwrap()], &[]);
             serde_json::from_slice::<Value>(&out.stdout).unwrap()["agents"].as_array().is_some_and(|xs| xs.iter().any(|x| x["node_id"] == "agent-1")).then_some(())
         });
         assert!(matches!(ControllerClient::enroll_with_token(std::slice::from_ref(&co), &JoinToken::parse(&t_ag).unwrap(), "rogue", vec![], vec!["127.0.0.1".into()]), Err(model::Error::Unauthorized) | Err(model::Error::Conflict(_))));
@@ -1139,7 +1181,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let idp = MockIdp::start();
         let (reg_o, reg_c) = (EdgePeerClient::origin(a[8]), dir.path().join("reg.toml"));
         let con_o = EdgePeerClient::origin(a[12]);
-        let conp = spawn_console("gamja-console-admin", dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
+        let conp = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
         let edge = EdgePeerClient::enroll(&ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap(), &co, "edge-1");
         let http = edge.clone();
         let (cc, ccs) = login_admin(&http, &con_o).await;
@@ -1159,16 +1201,16 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let verifier = format!("[auth.oidc]\nissuer={:?}\nclient_id=\"gamja-registry\"\nallowed_algorithms=[\"EdDSA\"]\n", idp.issuer);
         let id_c = dir.path().join("id.toml");
         fs::write(&id_c, format!("allow_loopback_webhooks=true\n{verifier}")).unwrap();
-        let idvp = spawn_svc("gamja-id", "id", &["serve", id_c.to_str().unwrap()], &format!(
+        let idvp = spawn_svc(SiblingBin::Id, "id", &["serve", id_c.to_str().unwrap()], &format!(
             "GAMJA_NODE_ID=id-vault-1\nGAMJA_ID_VAULT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_PUBLIC_ORIGIN={id_o}\nGAMJA_ID_VAULT_UNSEAL_KEY={}\n{}",
             a[16], a[17], "5a".repeat(32), cauth(&co, &t_id, &dir.path().join("pki-id"))
         ), a[17], &logs);
         fs::write(&reg_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{reg_o}\"\nallow_insecure_loopback=true\nid_vault_url={id_o:?}\n{verifier}", a[8], a[9])).unwrap();
-        let regp = spawn_svc("gamja-gw-registry", "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
+        let regp = spawn_svc(SiblingBin::GwRegistry, "reg", &["serve", reg_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-reg-1\n{}", cauth(&co, &t_reg, &dir.path().join("pki-reg"))), a[9], &logs);
 
         let (dav_o, dav_c) = (EdgePeerClient::origin(a[10]), dir.path().join("dav.toml"));
         fs::write(&dav_c, format!("bind=\"{}\"\nmetrics_bind=\"{}\"\npublic_origin=\"{dav_o}\"\nallow_insecure_loopback=true\n", a[10], a[11])).unwrap();
-        let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ID_VAULT_URL={id_o}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
+        let davp = spawn_svc(SiblingBin::GwWebdav, "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ID_VAULT_URL={id_o}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
 
         let (kms_ak, kms_sk) = create_sa(&http, &con_o, &cc, &ccs, "msa-kms", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kms:*","Resource":"*"}]}"#).await;
         let kms = |target: &'static str, body: Value| { let (edge, kms_ak, kms_sk, id_addr) = (edge.clone(), kms_ak.clone(), kms_sk.clone(), a[16]); async move {
@@ -1238,7 +1280,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         // #717/#718: the User Portal binary serves its own surface and 404s every admin route;
         // the Admin Console binary 404s every User Portal route.
         let usr_o = EdgePeerClient::origin(a[14]);
-        let usrp = spawn_console("gamja-console-user", dir.path(), "user-1", a[14], a[15], &cauth(&co, &t_con_user, &dir.path().join("pki-con-user")), &logs);
+        let usrp = spawn_console(SiblingBin::ConsoleUser, dir.path(), "user-1", a[14], a[15], &cauth(&co, &t_con_user, &dir.path().join("pki-con-user")), &logs);
         let (uc, _) = login_admin(&http, &usr_o).await;
         let get = |o: &str, path: &str, cookie: &str| http.send(HttpRequest::get(format!("{o}{path}")).header("cookie", cookie).unwrap());
         assert_eq!(get(&usr_o, "/console/api/user/endpoints", &uc).await.unwrap().status, 200);
@@ -1293,7 +1335,7 @@ async fn branch_lifecycle(
         tokio::task::spawn_blocking(move || {
             let line = format!("--output json branch {args} --addr http://{addr}");
             run_bin_ok(
-                "gamja",
+                SiblingBin::Cli,
                 &line.split_whitespace().collect::<Vec<_>>(),
                 &[
                     ("AWS_ACCESS_KEY_ID", &ak),
@@ -1427,7 +1469,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         fs::create_dir_all(&logs).unwrap();
         let a = reserve_loopback_addrs(12);
         let img = dir.path().join("direct.img");
-        run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
+        run_bin_ok(SiblingBin::Cli, &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
 
         let now = pki::now_secs();
         let (mat, ca) = CaAuthority::generate("msa-direct-cluster", now).unwrap();
@@ -1461,7 +1503,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let (cli_tls_dir, cli_cert, cli_key) = issue_dir(14, "tls-cli", pki::PeerRole::CliAdmin, "direct-cli");
         let (_, edge_cert, edge_key) = issue_dir(15, "tls-edge", pki::PeerRole::Edge, "direct-edge");
 
-        let mut agent = spawn_svc("gamja-agent", "agent", &["serve"], &format!(
+        let mut agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!(
             "GAMJA_NODE_ID=direct-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true\nGAMJA_NFS_DATASET=20\nGAMJA_NFS_CREATE=true\nGAMJA_NFS_ROOT_MODE=777",
             img.display(), a[0], a[1], agent_tls.display()
         ), a[1], &logs);
@@ -1475,7 +1517,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let da_nfs = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], nfs_tls.display());
         let da_con = format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}", a[0], con_tls.display());
         let nfsp = spawn_nfs(a[4], a[5], &da_nfs, &logs);
-        let mut conp = spawn_console("gamja-console-admin", dir.path(), "v1", a[6], a[7], &da_con, &logs);
+        let mut conp = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "v1", a[6], a[7], &da_con, &logs);
         let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da_s3, &logs);
         let edge = EdgePeerClient::from_pem(&edge_cert, &edge_key, &ca_pem, HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() });
         let http = edge.clone();
@@ -1493,8 +1535,8 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
             let (code, body) = http_get_raw(m, "/metrics").unwrap();
             assert!(code == 200 && body.contains(mk));
         }
-        run_bin_ok("gamja", &["probe", &format!("http://{}/readyz", a[1])], &[]);
-        assert_eq!(serde_json::from_slice::<Value>(&run_bin_ok("gamja", &["status", "--agent", &a[0].to_string(), "--tls-dir", cli_tls_dir.to_str().unwrap()], &[]).stdout).unwrap()["node_id"], "direct-agent-1");
+        run_bin_ok(SiblingBin::Cli, &["probe", &format!("http://{}/readyz", a[1])], &[]);
+        assert_eq!(serde_json::from_slice::<Value>(&run_bin_ok(SiblingBin::Cli, &["status", "--agent", &a[0].to_string(), "--tls-dir", cli_tls_dir.to_str().unwrap()], &[]).stdout).unwrap()["node_id"], "direct-agent-1");
 
         let mut ns = Nfs::connect(a[4], b"rolling-lease");
         let (fh, oid, seq) = ns.open(b"ro", "leased.dat");
@@ -1507,7 +1549,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         conp.terminate_and_wait();
         assert_eq!(ns.renew(), 0);
         ns.write(&fh, lid, 14, b"after");
-        let con_v2 = spawn_console("gamja-console-admin", dir.path(), "v2", a[6], a[7], &da_con, &logs);
+        let con_v2 = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "v2", a[6], a[7], &da_con, &logs);
 
         assert!(ns.renew() == 0 && ns.read(&fh, lid, 0, 19) == b"before-during-after");
         assert!(agent.child.try_wait().unwrap().is_none() && agent.child.id() == pid0 && ag_cli.status().unwrap().pool_id == pool0);
@@ -1520,8 +1562,8 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let (table_tls, _, _) = issue_dir(17, "tls-table", PeerRole::GatewayTable, "direct-table");
         let (user_tls, _, _) = issue_dir(18, "tls-user", PeerRole::Console, "console-user");
         let direct = |tls:&Path| format!("GAMJA_AGENT={}\nGAMJA_TLS_DIR={}",a[0],tls.display());
-        let user = spawn_console("gamja-console-user",dir.path(),"user",a[8],a[9],&direct(&user_tls),&logs);
-        let table = spawn_svc("gamja-gw-table","table",&["serve"], &format!("GAMJA_NODE_ID=direct-table\nGAMJA_TABLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",a[10],a[11],a[10],direct(&table_tls)),a[11],&logs);
+        let user = spawn_console(SiblingBin::ConsoleUser,dir.path(),"user",a[8],a[9],&direct(&user_tls),&logs);
+        let table = spawn_svc(SiblingBin::GwTable,"table",&["serve"], &format!("GAMJA_NODE_ID=direct-table\nGAMJA_TABLE_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_TABLE_REGION=us-east-1\nGAMJA_PUBLIC_ORIGIN=http://{}\nGAMJA_ALLOW_INSECURE_LOOPBACK=true\n{}",a[10],a[11],a[10],direct(&table_tls)),a[11],&logs);
         let (ck,csrf)=login_admin(&edge,&con_o).await;
         let creds=create_sa(&edge,&con_o,&ck,&csrf,"direct-stack",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["branch:*","s3:*","dynamodb:*","rds-data:*"],"Resource":"*"}]}"#).await;
         let db=transport::DirectPeerPool::new_mtls(&ca_pem,&db_cert,&db_key).unwrap().rdb_client(a[0],Duration::from_secs(10)).unwrap();
@@ -1551,10 +1593,10 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
         }
         let init_p = dir.path().join("init.json");
         fs::write(&init_p, serde_json::to_vec(&cfgs).unwrap()).unwrap();
-        run_bin_ok("gamja-controller", &["init", init_p.to_str().unwrap()], &[]);
+        run_bin_ok(SiblingBin::Controller, &["init", init_p.to_str().unwrap()], &[]);
 
         let mut ctrls: Vec<_> = (0..3).map(|i| {
-            let mut cmd = Command::new(sibling_bin("gamja-controller"));
+            let mut cmd = Command::new(SiblingBin::Controller.path());
             cmd.args(["serve", paths[i].to_str().unwrap()]);
             ProcessGuard::spawn(&format!("ctrl-{}", i + 1), cmd, &logs)
         }).collect();
@@ -1565,8 +1607,8 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
 
         let (t_ag, t_s3, t_un, t_con) = (issue_token_rpc(&cc, PeerRole::Agent, "agent-ha-1"), issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-ha"), issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-outage"), issue_token_rpc(&cc, PeerRole::Console, "console-ha"));
         let img = dir.path().join("ha.img");
-        run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
-        let mut agent = spawn_svc("gamja-agent", "agent", &["serve"], &format!("GAMJA_NODE_ID=agent-ha-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\n{}", img.display(), a[6], a[7], cauth(&seeds, &t_ag, &dir.path().join("pki-ag"))), a[7], &logs);
+        run_bin_ok(SiblingBin::Cli, &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
+        let mut agent = spawn_svc(SiblingBin::Agent, "agent", &["serve"], &format!("GAMJA_NODE_ID=agent-ha-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\n{}", img.display(), a[6], a[7], cauth(&seeds, &t_ag, &dir.path().join("pki-ag"))), a[7], &logs);
         let edge = EdgePeerClient::enroll(&cc, &init_l, "edge-ha");
         let (s3_ak, s3_sk) = provision_e2e_sa(&edge, dir.path(), "ha", a[10], a[11], &cauth(&seeds, &t_con, &dir.path().join("pki-con")), &logs, r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"}]}"#).await;
         let mut s3p = spawn_s3(dir.path(), "ha", a[8], a[9], &cauth(&seeds, &t_s3, &dir.path().join("pki-s3")), &logs);
@@ -1619,7 +1661,7 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rids) = (id_group(61), [id_replica(11), id_replica(12), id_replica(13)]);
         let (rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
-        let mut conp = spawn_console("gamja-console-admin", dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
+        let mut conp = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
         let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&cc, &co, "edge-1");
         let (http, con_o) = (edge.clone(), EdgePeerClient::origin(a[10]));
@@ -1696,8 +1738,8 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         assert_ne!(s3(&edge, a[8], &s3_ak, &s3_sk, "PUT", "/photos/blk.txt", b"no").await.0, 200);
 
         let (gh, sh, ps) = (grp.to_hex(), rids[sidx].to_hex(), pki.to_str().unwrap());
-        assert!(!Command::new(sibling_bin("gamja")).args(["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps]).output().unwrap().status.success());
-        let rec: Value = serde_json::from_slice(&run_bin_ok("gamja", &["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--reason", "e2e", "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
+        assert!(!Command::new(SiblingBin::Cli.path()).args(["repl", "force-recover", "--group", &gh, "--target", &sh, "--controller", &co, "--pki-dir", ps]).output().unwrap().status.success());
+        let rec: Value = serde_json::from_slice(&run_bin_ok(SiblingBin::Cli, &["repl", "force-recover", "--group", &gh, "--target", &sh, "--confirm-subquorum-recovery", "--reason", "e2e", "--controller", &co, "--pki-dir", ps], &[]).stdout).unwrap();
         assert!(rec["ok"] == true && rec["group"]["sub_quorum_fail_closed"] == false && rec["group"]["leader_replica"] == sh);
         let af = cc.list_audit(&AuditListRequest { after_seq: 0, limit: 128 }).unwrap();
         verify_audit_chain(&af.entries, Some([0; 32])).unwrap();
@@ -1722,7 +1764,7 @@ fn msa_sf25_sf27_three_node_slab_failover_rpo0_degrades_to_rs11() {
         let cc = ControllerClient::connect_mtls_files(vec![co.clone()], &pki).unwrap();
         let (grp, rids) = (id_group(62), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
-        let mut conp = spawn_console("gamja-console-admin", dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
+        let mut conp = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "sf25", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-sf25"), &dir.path().join("pki-con")), &logs);
         let mut s3p = spawn_s3(dir.path(), "sf25", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-sf25"), &dir.path().join("pki-s3")), &logs);
         let edge = EdgePeerClient::enroll(&cc, &co, "edge-1");
         let (http, con_o) = (edge.clone(), EdgePeerClient::origin(a[10]));
