@@ -1819,6 +1819,13 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         let body = json!({"adminSecretArn":ADMIN,"plan":plan});
         let bytes = serde_json::to_vec(&body).unwrap();
         c.payload = model::ChunkId::from_bytes(&bytes).0;
+        // Stack IAM evidence expires at the next whole second. Start in
+        // the first half of a second so both live checks and owner RPCs
+        // have room to run. Send each intent once, including denials.
+        let phase_ms = model::time::now_ms() % 1000;
+        if phase_ms >= 500 {
+            tokio::time::sleep(Duration::from_millis(1000 - phase_ms)).await;
+        }
         let response = app
             .clone()
             .handle_http_body(signed_request(
