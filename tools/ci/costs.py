@@ -20,16 +20,16 @@ from ci_policy import (
 )
 
 
+def _profile_cost(pkgs: list[str], profile: str, shards: int, cpus: float, timings: dict[str, Any]) -> float:
+    """One nextest invocation, bounded below by its longest single test."""
+    units = timings["units"]
+    serial = sum(float(units[pkg][profile]) for pkg in pkgs)
+    longest = max((float(units[pkg].get(f"{profile}_max", 0.0)) for pkg in pkgs), default=0.0)
+    return max(serial / shards / cpus, longest)
+
+
 def _invocation_cost(pkgs: list[str], shards: int, cpus: float, timings: dict[str, Any]) -> float:
-    """Wall of one nextest invocation per profile over `pkgs` (each cut to one of `shards`
-    partitions): its serial seconds spread over `cpus`, bounded below by its longest single test.
-    Test jobs compile nothing, so there is no compile term."""
-    total = 0.0
-    for p in PROFILES:
-        serial = sum(float(timings["units"][pkg][p]) for pkg in pkgs) / shards
-        longest = max((float(timings["units"][pkg].get(f"{p}_max", 0.0)) for pkg in pkgs), default=0.0)
-        total += max(serial / cpus, longest)
-    return total
+    return sum(_profile_cost(pkgs, p, shards, cpus, timings) for p in PROFILES)
 
 
 def _shard_cost(pkg: str, shards: int, timings: dict[str, Any]) -> float:
@@ -38,16 +38,16 @@ def _shard_cost(pkg: str, shards: int, timings: dict[str, Any]) -> float:
 
 
 def split_count(pkg: str, timings: dict[str, Any]) -> int:
-    """Smallest shard count that brings each shard under SPLIT_THRESHOLD_SECS, stopping where
-    another shard no longer helps (one test dominates) or at one shard per job."""
-    best = _shard_cost(pkg, 1, timings)
-    for n in range(2, TEST_JOBS + 1):
-        if best <= SPLIT_THRESHOLD_SECS:
-            return n - 1
-        cost = _shard_cost(pkg, n, timings)
-        if cost >= best - 1e-9:
-            return n - 1
-        best = cost
+    """Only split for an oversized invocation that benefits from partitioning.
+    Fast and durability run separately. Both still count toward job wall."""
+    cpus = float(timings["runner_cpus"])
+    for n in range(1, TEST_JOBS):
+        for profile in PROFILES:
+            cost = _profile_cost([pkg], profile, n, cpus, timings)
+            if cost > SPLIT_THRESHOLD_SECS and _profile_cost([pkg], profile, n + 1, cpus, timings) < cost:
+                break
+        else:
+            return n
     return TEST_JOBS
 
 

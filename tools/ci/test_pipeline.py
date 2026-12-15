@@ -360,6 +360,13 @@ class PlanTests(unittest.TestCase):
         plan["spread"] = 0.0
         self.assertEqual(costs.verify_partitions(plan, packages, timings), [])
 
+    def test_separate_profile_invocations_share_one_archive_and_both_count(self) -> None:
+        timings = _timings({"mixed": (4 * 73.0, 4 * 46.0)})
+        self.assertEqual(costs.plan_units(timings), sorted([*ci_policy.FIXED_UNITS, "mixed"]))
+        self.assertEqual(costs.job_exec(["mixed"], timings), 119.0)
+        timings["units"]["mixed"]["durability"] = 4 * 100.0
+        self.assertEqual(costs.split_count("mixed", timings), 2)
+
     def test_split_stops_when_one_test_dominates(self) -> None:
         timings = _timings({"slow": (400.0, 0.0)})
         timings["units"]["slow"]["fast_max"] = 100.0
