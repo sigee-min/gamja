@@ -1,14 +1,4 @@
-//! Canonical `_gamja.branch.*` platform table names, keys, and specifications.
-
-use super::{
-    AttributeType, EnsurePlatformTableSpec, GlobalSecondaryIndex, KeySchema, PlatformService,
-    Projection, key_attr, spec,
-};
-
-pub const BRANCH_RESTORE_POINTS_TABLE: &str = "_gamja.branch.restore_points";
-
-/// Canonical stack branch registry table (`_gamja.branch.stacks`).
-pub const BRANCH_STACKS_TABLE: &str = "_gamja.branch.stacks";
+//! Stack branch keys and attributes.
 
 /// Synchronous GSI indexing stack rows by `(account, stack_name)` for `O(log N + K)` listing.
 pub const BRANCH_STACKS_BY_ACCOUNT_INDEX: &str = "by_account";
@@ -63,53 +53,4 @@ impl StackPlanPart {
 #[inline]
 pub fn branch_stack_pk(account: &str, stack_name: &str) -> String {
     format!("{account}/{stack_name}")
-}
-
-/// Canonical `_gamja.branch.stacks` platform table specification.
-///
-/// The checkpoint is keyed by `pk = "{account}/{stack_name}"` (`S`).
-/// Two synchronous GSIs provide `O(log N + K)` access without full-table scans:
-/// - `by_account`: `pk = account (S)`, `sk = stack_name (S)` -> `list(prefix, page)`
-/// - `by_state`: `pk = state (S)`, `sk = updated_at_ms (N)` -> reconcile stuck `Creating`/`Deleting`
-pub fn branch_stacks_spec() -> EnsurePlatformTableSpec {
-    spec(
-        PlatformService::Branch,
-        BRANCH_STACKS_TABLE,
-        (attrs::PK, AttributeType::String),
-        None,
-        vec![
-            GlobalSecondaryIndex {
-                name: BRANCH_STACKS_BY_ACCOUNT_INDEX.to_owned(),
-                key_schema: KeySchema {
-                    partition_key: key_attr(attrs::ACCOUNT, AttributeType::String),
-                    sort_key: Some(key_attr(attrs::STACK_NAME, AttributeType::String)),
-                },
-                projection: Projection::All,
-            },
-            GlobalSecondaryIndex {
-                name: BRANCH_STACKS_BY_STATE_INDEX.to_owned(),
-                key_schema: KeySchema {
-                    partition_key: key_attr(attrs::STATE, AttributeType::String),
-                    sort_key: Some(key_attr(attrs::UPDATED_AT_MS, AttributeType::Number)),
-                },
-                projection: Projection::All,
-            },
-        ],
-        None,
-    )
-}
-
-/// Complete ordered set of `_gamja.branch.*` platform table specifications.
-pub fn branch_platform_table_specs() -> Vec<EnsurePlatformTableSpec> {
-    vec![
-        branch_stacks_spec(),
-        spec(
-            PlatformService::Branch,
-            BRANCH_RESTORE_POINTS_TABLE,
-            (attrs::PK, AttributeType::String),
-            Some(("name", AttributeType::String)),
-            vec![],
-            Some("expires_at"),
-        ),
-    ]
 }
