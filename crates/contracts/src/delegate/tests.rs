@@ -662,10 +662,17 @@ mod files_delegate_tests {
     };
     use std::{
         io::Read,
-        sync::{Arc, atomic::AtomicBool},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
     };
 
-    struct DummyFiles;
+    #[derive(Default)]
+    struct DummyFiles {
+        calls: AtomicUsize,
+        borrowed: AtomicUsize,
+    }
 
     fn dummy_attrs(inode: u64) -> FileAttributes {
         FileAttributes {
@@ -712,6 +719,13 @@ mod files_delegate_tests {
             Ok(DirPage {
                 entries: Vec::new(),
                 eof: true,
+            })
+        }
+        fn readdir_plus(&self, _: u64, _: u64, _: usize) -> FilesResult<DirPage> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(DirPage {
+                entries: vec![],
+                eof: false,
             })
         }
         fn readdir_names(
@@ -799,6 +813,19 @@ mod files_delegate_tests {
             output[..n].copy_from_slice(&b"ok"[..n]);
             Ok(n)
         }
+        fn read_stream(
+            &self,
+            inode: u64,
+            version: Option<(u64, u64)>,
+            offset: u64,
+            length: u64,
+            output: &mut dyn std::io::Write,
+        ) -> FilesResult<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!((inode, version, offset, length), (7, Some((3, 9)), 2, 4));
+            output.write_all(b"fast")?;
+            Ok(4)
+        }
         fn read_version(
             &self,
             inode: u64,
@@ -820,12 +847,14 @@ mod files_delegate_tests {
         }
         fn write_checked(
             &self,
-            _inode: u64,
-            _generation: u64,
-            _change: u64,
-            _offset: u64,
+            inode: u64,
+            generation: u64,
+            change: u64,
+            offset: u64,
             input: &[u8],
         ) -> FilesResult<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            assert_eq!((inode, generation, change, offset), (7, 3, 9, 2));
             Ok(input.len())
         }
         fn replace_file(
@@ -838,6 +867,15 @@ mod files_delegate_tests {
             _input: &mut dyn Read,
         ) -> FilesResult<FileAttributes> {
             Ok(dummy_attrs(4))
+        }
+        fn write_group_slices(
+            &self,
+            ops: &[WriteSlice<'_>],
+        ) -> Result<Vec<usize>, WriteGroupError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.borrowed
+                .store(ops.as_ptr() as usize, Ordering::Relaxed);
+            Ok(ops.iter().map(|op| op.data.len()).collect())
         }
         fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
             Ok(ops.iter().map(|o| o.data.len()).collect())
@@ -900,80 +938,32 @@ mod files_delegate_tests {
         }
     }
 
-    impl FilesNamespaceReadPort for GuardedFiles {
-        crate::delegate_files_namespace_read_port!(self => self.inner; export_info);
-        crate::delegate_files_namespace_read_port!(
-            self => guard self.check() => *self.backend();
-            getattr, lookup, parent, readdir, readdir_plus, readdir_names, readlink
-        );
+    crate::forward_files! {
+        GuardedFiles, self => self.backend();
+        guard (self.check())
+        fn export_info(&self) -> FilesResult<FilesExportInfo> { self.inner.export_info() }
+        fn close(&self, inode: u64) -> FilesResult<()> { self.inner.close(inode) }
     }
 
-    impl FilesNamespaceWritePort for GuardedFiles {
-        crate::delegate_files_namespace_write_port!(self => guard self.check() => *self.backend(); all);
-    }
-
-    impl FilesHandlePort for GuardedFiles {
-        crate::delegate_files_handle_port!(self => self.inner; close);
-        crate::delegate_files_handle_port!(self => guard self.check() => *self.backend(); open);
-    }
-
-    impl FilesReadIoPort for GuardedFiles {
-        crate::delegate_files_read_io_port!(self => guard self.check() => *self.backend(); all);
-    }
-
-    impl FilesWriteIoPort for GuardedFiles {
-        crate::delegate_files_write_io_port!(self => guard self.check() => *self.backend(); all);
-    }
-
-    impl FilesPropertyPort for GuardedFiles {
-        crate::delegate_files_property_port!(self => guard self.check() => *self.backend(); all);
-    }
-
-    impl FilesTreePort for GuardedFiles {
-        crate::delegate_files_tree_port!(self => guard self.check() => *self.backend(); all);
-    }
-
+    #[derive(Default)]
     struct FallibleFiles {
+        resolutions: AtomicUsize,
         inner: Option<Arc<DummyFiles>>,
     }
 
     impl FallibleFiles {
         fn current(&self) -> FilesResult<Arc<DummyFiles>> {
+            self.resolutions.fetch_add(1, Ordering::Relaxed);
             self.inner.clone().ok_or(FilesError::Stale)
         }
     }
 
-    impl FilesNamespaceReadPort for FallibleFiles {
-        crate::delegate_files_namespace_read_port!(self => try self.current(); all);
-    }
-
-    impl FilesNamespaceWritePort for FallibleFiles {
-        crate::delegate_files_namespace_write_port!(self => try self.current(); all);
-    }
-
-    impl FilesHandlePort for FallibleFiles {
-        crate::delegate_files_handle_port!(self => try self.current(); all);
-    }
-
-    impl FilesReadIoPort for FallibleFiles {
-        crate::delegate_files_read_io_port!(self => try self.current(); all);
-    }
-
-    impl FilesWriteIoPort for FallibleFiles {
-        crate::delegate_files_write_io_port!(self => try self.current(); all);
-    }
-
-    impl FilesPropertyPort for FallibleFiles {
-        crate::delegate_files_property_port!(self => try self.current(); all);
-    }
-    impl FilesTreePort for FallibleFiles {
-        crate::delegate_files_tree_port!(self => try self.current(); all);
-    }
+    crate::forward_files!(FallibleFiles, self => &*self.current()?;);
 
     #[test]
     fn files_port_delegation_macros_cover_direct_guarded_and_fallible_modes() {
         let blocked = GuardedFiles {
-            inner: DummyFiles,
+            inner: DummyFiles::default(),
             blocked: true,
         };
         assert_eq!(blocked.export_info().unwrap().dataset, 9);
@@ -1004,7 +994,7 @@ mod files_delegate_tests {
         assert_eq!(blocked.tree_epoch(), Err(FilesError::Permission));
 
         let allowed = GuardedFiles {
-            inner: DummyFiles,
+            inner: DummyFiles::default(),
             blocked: false,
         };
         assert_eq!(allowed.lookup(1, "x").unwrap(), 2);
@@ -1033,7 +1023,7 @@ mod files_delegate_tests {
             5
         );
 
-        let stale = FallibleFiles { inner: None };
+        let stale = FallibleFiles::default();
         assert_eq!(stale.export_info(), Err(FilesError::Stale));
         assert_eq!(
             stale.write_group_slices(&[]),
@@ -1047,10 +1037,53 @@ mod files_delegate_tests {
                 error: FilesError::Stale,
             })
         );
+        assert_eq!(stale.resolutions.load(Ordering::Relaxed), 3);
         let live = FallibleFiles {
-            inner: Some(Arc::new(DummyFiles)),
+            inner: Some(Arc::default()),
+            ..Default::default()
         };
         assert_eq!(live.tree_epoch().unwrap(), 42);
         assert_eq!(live.write_group(&[]).unwrap(), Vec::<usize>::new());
+        assert_eq!(live.resolutions.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn specialized_calls_resolve_once_and_keep_the_borrowed_group() {
+        let backend = Arc::<DummyFiles>::default();
+        let live = FallibleFiles {
+            inner: Some(backend.clone()),
+            ..Default::default()
+        };
+        let guarded = GuardedFiles {
+            inner: DummyFiles::default(),
+            blocked: false,
+        };
+        let ops = [WriteSlice {
+            inode: 7,
+            offset: 2,
+            data: b"test",
+            precondition: None,
+        }];
+        let exercise = |port: &dyn crate::files::FilesPort, target: &DummyFiles| {
+            let before = target.calls.load(Ordering::Relaxed);
+            assert!(!port.readdir_plus(1, 0, 8).unwrap().eof);
+            let mut out = Vec::new();
+            assert_eq!(
+                port.read_stream(7, Some((3, 9)), 2, 4, &mut out).unwrap(),
+                4
+            );
+            assert_eq!(out, b"fast");
+            assert_eq!(port.write_checked(7, 3, 9, 2, b"test").unwrap(), 4);
+            assert_eq!(port.write_group_slices(&ops).unwrap(), [4]);
+            assert_eq!(
+                target.borrowed.load(Ordering::Relaxed),
+                ops.as_ptr() as usize
+            );
+            assert_eq!(target.calls.load(Ordering::Relaxed) - before, 4);
+        };
+        exercise(&backend, &backend);
+        exercise(&guarded, &guarded.inner);
+        exercise(&live, &backend);
+        assert_eq!(live.resolutions.load(Ordering::Relaxed), 4);
     }
 }

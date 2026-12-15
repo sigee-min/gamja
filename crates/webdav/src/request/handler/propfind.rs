@@ -1383,11 +1383,7 @@ mod tests {
         use contracts::{
             FileProperty,
             containers::{Container, Create, Directory, Kind},
-            files::{
-                EntryCondition, FilesError, FilesHandlePort, FilesNamespaceReadPort,
-                FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult,
-                FilesTreePort, FilesWriteIoPort, PropertyChange, ROOT_INODE,
-            },
+            files::{EntryCondition, FilesPropertyPort, PropertyChange, ROOT_INODE},
             test_support::MemFiles,
         };
         use http_body_util::BodyExt;
@@ -1433,31 +1429,8 @@ mod tests {
             fail_next: AtomicBool,
         }
 
-        impl FilesNamespaceReadPort for CountingFiles {
-            contracts::delegate_files_namespace_read_port!(self => self.inner; all);
-        }
-
-        impl FilesNamespaceWritePort for CountingFiles {
-            contracts::delegate_files_namespace_write_port!(self => self.inner; all);
-        }
-
-        impl FilesHandlePort for CountingFiles {
-            contracts::delegate_files_handle_port!(self => self.inner; all);
-        }
-
-        impl FilesReadIoPort for CountingFiles {
-            contracts::delegate_files_read_io_port!(self => self.inner; all);
-        }
-
-        impl FilesWriteIoPort for CountingFiles {
-            contracts::delegate_files_write_io_port!(self => self.inner; all);
-        }
-
-        impl FilesTreePort for CountingFiles {
-            contracts::delegate_files_tree_port!(self => self.inner; all);
-        }
-
-        impl FilesPropertyPort for CountingFiles {
+        contracts::forward_files! {
+            CountingFiles, self => &self.inner;
             fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
                 *self.reads.lock().entry(inode).or_default() += 1;
                 if self.fail_next.swap(false, Ordering::SeqCst) {
@@ -1466,9 +1439,6 @@ mod tests {
                 self.inner.properties_get(inode)
             }
 
-            contracts::delegate_files_property_port!(
-                self => self.inner; properties_patch, metadata_for_version
-            );
         }
 
         fn fixture() -> (crate::Gateway, Arc<CountingFiles>) {

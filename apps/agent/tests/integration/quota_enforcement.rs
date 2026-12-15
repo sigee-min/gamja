@@ -11,7 +11,8 @@ use contracts::{
     controller::ControlDomainRevisions,
     files::{
         EntryCondition, FileKind, FileSetAttributes, FilesError, FilesNamespaceReadPort,
-        FilesNamespaceWritePort, FilesWriteIoPort, WriteGroupError, WriteOp,
+        FilesNamespaceWritePort, FilesReadIoPort, FilesWriteIoPort, WriteGroupError, WriteOp,
+        WriteSlice,
     },
     ops::{QuotaRule, TenantQuota},
 };
@@ -242,6 +243,42 @@ fn file_quota_enforces_hard_limit_truncate_replace_write_group_and_unlink() -> R
     assert_eq!(files.write(f1, 0, &d500).unwrap(), 500);
     assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 500);
     assert!(node.quota_runtime().soft_warnings_total() >= 1);
+
+    let page = files.readdir_plus(root, 0, 8).unwrap();
+    let attrs = page
+        .entries
+        .iter()
+        .find(|entry| entry.inode == f1)
+        .unwrap()
+        .attrs
+        .as_ref()
+        .unwrap();
+    let mut output = Vec::new();
+    assert_eq!(
+        files.read_stream(
+            f1,
+            Some((attrs.generation, attrs.change)),
+            0,
+            500,
+            &mut output
+        ),
+        Ok(500)
+    );
+    assert_eq!(output, d500);
+    assert_eq!(
+        files.write_checked(f1, attrs.generation, attrs.change, 500, &[0; 400]),
+        Err(FilesError::NoSpace)
+    );
+    assert_eq!(
+        files.write_group_slices(&[WriteSlice {
+            inode: f1,
+            offset: 0,
+            data: b"abc",
+            precondition: None,
+        }]),
+        Ok(vec![3])
+    );
+    assert_eq!(node.quota_enforcer().usage(&scope)?.logical_bytes, 500);
 
     // (b) Appending 400 bytes (500 + 400 = 900 > 800) fails closed with FilesError::NoSpace!
     let d400 = vec![0x66u8; 400];

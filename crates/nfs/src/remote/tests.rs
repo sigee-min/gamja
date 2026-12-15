@@ -7,11 +7,7 @@ use crate::wire::{
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
-    files::{
-        FilesError, FilesHandlePort, FilesNamespaceReadPort, FilesNamespaceWritePort, FilesPort,
-        FilesPropertyPort, FilesReadIoPort, FilesTreePort, FilesWriteIoPort, WriteGroupError,
-        WriteOp, WriteSlice,
-    },
+    files::{FilesError, FilesNamespaceWritePort, FilesPort, WriteGroupError},
     test_support::MemFiles,
 };
 use model::DatasetId;
@@ -50,26 +46,8 @@ impl MemFilesPort {
         }
     }
 }
-impl FilesNamespaceReadPort for MemFilesPort {
-    contracts::delegate_files_namespace_read_port!(self => self.inner; all);
-}
-
-impl FilesNamespaceWritePort for MemFilesPort {
-    contracts::delegate_files_namespace_write_port!(self => self.inner; all);
-}
-
-impl FilesHandlePort for MemFilesPort {
-    contracts::delegate_files_handle_port!(self => self.inner; all);
-}
-
-impl FilesReadIoPort for MemFilesPort {
-    contracts::delegate_files_read_io_port!(
-        self => self.inner; read, read_version, read_stream);
-}
-
-impl FilesWriteIoPort for MemFilesPort {
-    contracts::delegate_files_write_io_port!(
-        self => self.inner; commit, write, write_checked, replace_file);
+contracts::forward_files! {
+    MemFilesPort, self => &self.inner;
     fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         self.wg_calls.fetch_add(1, Ordering::Relaxed);
         Err(WriteGroupError::Failed {
@@ -93,13 +71,6 @@ impl FilesWriteIoPort for MemFilesPort {
         self.slice_calls.lock().push(recs);
         self.inner.write_group_slices(ops)
     }
-}
-
-impl FilesPropertyPort for MemFilesPort {
-    contracts::delegate_files_property_port!(self => self.inner; all);
-}
-impl FilesTreePort for MemFilesPort {
-    contracts::delegate_files_tree_port!(self => self.inner; all);
 }
 
 pub(super) struct StaticDir(pub Vec<Container>);

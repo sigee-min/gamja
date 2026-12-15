@@ -21,6 +21,7 @@ use contracts::{
         FilesError, FilesExportInfo, FilesHandlePort, FilesNamespaceReadPort,
         FilesNamespaceWritePort, FilesPropertyPort, FilesReadIoPort, FilesResult, FilesTreePort,
         FilesWriteIoPort, NameDirPage, PropertyChange, TreeEditRequest, WriteGroupError, WriteOp,
+        WriteSlice,
     },
     projection_rpc::{
         PATH_PROJECTION_READ, PATH_PROJECTION_WRITE, ProjectionRpcReq, ProjectionRpcResp,
@@ -226,8 +227,13 @@ impl FilesNamespaceReadPort for RecordingFiles {
     fn readdir(&self, _dir: u64, _after: u64, _limit: usize) -> FilesResult<DirPage> {
         Err(FilesError::NotFound)
     }
-    fn readdir_plus(&self, _dir: u64, _after: u64, _limit: usize) -> FilesResult<DirPage> {
-        Err(FilesError::NotFound)
+    fn readdir_plus(&self, dir: u64, after: u64, limit: usize) -> FilesResult<DirPage> {
+        assert_eq!((dir, after, limit), (7, 8, 9));
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(DirPage {
+            entries: vec![],
+            eof: true,
+        })
     }
     fn readdir_names(
         &self,
@@ -306,13 +312,19 @@ impl FilesReadIoPort for RecordingFiles {
     }
     fn read_stream(
         &self,
-        _inode: u64,
-        _ver: Option<(u64, u64)>,
-        _offset: u64,
-        _len: u64,
-        _out: &mut dyn Write,
+        inode: u64,
+        version: Option<(u64, u64)>,
+        offset: u64,
+        length: u64,
+        output: &mut dyn Write,
     ) -> FilesResult<u64> {
-        Ok(0)
+        assert_eq!(
+            (inode, version, offset, length),
+            (7, Some((2, 3)), 4, 70_000)
+        );
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        output.write_all(b"versioned")?;
+        Ok(9)
     }
 }
 
@@ -325,13 +337,16 @@ impl FilesWriteIoPort for RecordingFiles {
     }
     fn write_checked(
         &self,
-        _inode: u64,
-        _gen: u64,
-        _chg: u64,
-        _offset: u64,
-        _input: &[u8],
+        inode: u64,
+        generation: u64,
+        change: u64,
+        offset: u64,
+        input: &[u8],
     ) -> FilesResult<usize> {
-        Err(FilesError::ReadOnly)
+        assert_eq!((inode, generation, change, offset), (7, 2, 3, 4));
+        assert_eq!(input, b"checked");
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(input.len())
     }
     fn replace_file(
         &self,
@@ -344,10 +359,18 @@ impl FilesWriteIoPort for RecordingFiles {
     ) -> FilesResult<FileAttributes> {
         Err(FilesError::ReadOnly)
     }
-    fn write_group(&self, _ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        Err(WriteGroupError::Failed {
-            error: FilesError::ReadOnly,
-        })
+    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
+        assert_eq!(ops.len(), 2);
+        assert_eq!(
+            (ops[0].inode, ops[0].offset, ops[0].data.as_slice()),
+            (7, 4, &b"abc"[..])
+        );
+        assert_eq!(
+            (ops[1].inode, ops[1].offset, ops[1].data.as_slice()),
+            (8, 5, &b"de"[..])
+        );
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![3, 2])
     }
 }
 
@@ -955,6 +978,41 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         "Files datasets must distribute across both groups"
     );
     assert!(files_a.hits.load(Ordering::Relaxed) > 0 && files_b.hits.load(Ordering::Relaxed) > 0);
+
+    // Exercise specialized calls through both Arc and the live pooled client.
+    let files = Arc::new(base_files.for_dataset(DatasetId(1)));
+    let hits = || files_a.hits.load(Ordering::Relaxed) + files_b.hits.load(Ordering::Relaxed);
+    let before = hits();
+    assert!(files.readdir_plus(7, 8, 9).unwrap().eof);
+    let mut out = Vec::new();
+    assert_eq!(
+        files
+            .read_stream(7, Some((2, 3)), 4, 70_000, &mut out)
+            .unwrap(),
+        9
+    );
+    assert_eq!(out, b"versioned");
+    assert_eq!(files.write_checked(7, 2, 3, 4, b"checked").unwrap(), 7);
+    assert_eq!(
+        files
+            .write_group_slices(&[
+                WriteSlice {
+                    inode: 7,
+                    offset: 4,
+                    data: b"abc",
+                    precondition: None
+                },
+                WriteSlice {
+                    inode: 8,
+                    offset: 5,
+                    data: b"de",
+                    precondition: None
+                },
+            ])
+            .unwrap(),
+        [3, 2]
+    );
+    assert_eq!(hits() - before, 4);
 
     // 3. SqsRpcClient shards by (namespace, queue_name)/queue_url and fans out ListQueues.
     let rt = tokio::runtime::Builder::new_current_thread()
