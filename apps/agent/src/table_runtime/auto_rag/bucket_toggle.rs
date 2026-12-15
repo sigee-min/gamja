@@ -61,7 +61,9 @@ impl AutoRagRuntime {
         use contracts::stack_rpc::mutation::Action;
         let id = bucket_auto_index_policy_id(&c.name)?;
         let observed = self.get_policy(&id)?;
-        if let Some(old)=&observed {self.check_binding(old)?;}
+        if let Some(old) = &observed {
+            self.check_binding(old)?;
+        }
         match (&c.action, &observed) {
             (Action::Create, None) => {}
             (Action::Update(_) | Action::Delete(_), Some(old)) => {
@@ -94,13 +96,16 @@ impl AutoRagRuntime {
                     &target,
                     req,
                     observed.as_ref(),
+                    observed.as_ref(),
                     &self.bucket_providers,
                     now_ms(),
                 )
             })
             .transpose()?;
-        if let Some(policy)=&mut next && self.zero_egress_worker().has_source(){
-            policy.source_owner=Some(self.live_owner(&c.name)?);
+        if let Some(policy) = &mut next
+            && self.zero_egress_worker().has_source()
+        {
+            policy.source_owner = Some(self.live_owner(&c.name)?);
         }
         // Credential-bearing changes require the Console authorization path.
         if observed

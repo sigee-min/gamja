@@ -902,11 +902,51 @@ fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Res
         let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
         let rpc = AgentAutoRagRpc::new(Arc::new(t.clone()));
         let runtime = rpc.authority_engine()?;
+        let cat = catalog(&t)?;
+        // This catalog uses Fixture's ownership adapter, not the IAM wire table.
+        // Bind both policies to their actual catalog instances before the crash.
+        struct Source(Arc<Catalog>);
+        impl crate::table_runtime::AutoRagObjectReader for Source {
+            fn verified_owner(
+                &self,
+                bucket: &str,
+            ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
+                Ok(Some(("acme".into(), self.0.bucket_instance(bucket)?)))
+            }
+            fn authority(self: Arc<Self>) -> Option<Arc<dyn ::table::auto_rag::SourceAuthority>> {
+                Some(self)
+            }
+            fn read_object(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<DatasetId>,
+                _: u64,
+            ) -> Result<Option<Vec<u8>>> {
+                panic!("unexpected object read")
+            }
+        }
+        impl ::table::auto_rag::SourceAuthority for Source {
+            fn dataset(&self, bucket: &str) -> Result<DatasetId> {
+                self.0.bucket(bucket)
+            }
+            fn head(&self, _: DatasetId, _: &str) -> Result<Option<model::ObjectInfo>> {
+                panic!("unexpected object lookup")
+            }
+            fn read(&self, _: &model::ObjectInfo) -> Result<(Vec<u8>, String, Option<String>)> {
+                panic!("unexpected object read")
+            }
+        }
+        runtime
+            .auto_rag()
+            .attach_object_reader(Arc::new(Source(cat.clone())));
         let p = interrupt_index(&t, true, None)?;
         interrupt_projection(&t, &p, Cut::Projected)?;
-        let cat = catalog(&t)?;
         cat.create(Create {
             name: "invoices".into(),
+            creation_token: Some(contracts::containers::bucket_creation_token(
+                "invoices", 1, 1,
+            )),
             ..ordinary()
         })?;
         runtime.auto_rag().put_bucket_auto_index(

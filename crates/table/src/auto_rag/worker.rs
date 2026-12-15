@@ -2,6 +2,7 @@
 //! Async P2 Auto-RAG outbox consumer, persistent `\x82rag_dlq/` failure queue,
 //! DLQ replay, and atomic `DeleteObject` cleanup.
 
+use crate::engine::store_io::scan_snapshot_prefix;
 use crate::{
     auto_rag::{
         indexer::{
@@ -387,7 +388,10 @@ impl AutoRagWorker {
                 if key != policy_key(&policy.policy_id) {
                     return Err(Error::corruption("Auto-RAG identity mismatch"));
                 }
-                if policy.enabled && !policy.needs_adoption() && !super::store::staged(&snap,&policy.policy_id)? {
+                if policy.enabled
+                    && !policy.needs_adoption()
+                    && !super::store::staged(&snap, &policy.policy_id)?
+                {
                     policies.push(policy);
                 }
             }
