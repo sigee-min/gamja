@@ -16,6 +16,7 @@ use gateway_kit::{
     sigv4::{GatewaySigV4Authorizer, QuarantineMode, SigV4AuthzInput},
 };
 use http_body_util::BodyExt;
+use model::time::Clock;
 use pki::PeerRole;
 use stack::engine::*;
 use transport::{
@@ -31,6 +32,7 @@ const REGION: &str = "us-east-1";
 const ROLE: &str = "arn:gamja:iam::acme:role/TenantARole";
 
 pub(super) struct Agent {
+    clock: Arc<super::FakeClock>,
     _dir: tempfile::TempDir,
     config: AgentConfig,
     pub(super) node: AgentNode,
@@ -60,7 +62,8 @@ impl Agent {
             "GAMJA_TLS_DIR" => Some(tls.to_str().expect("path").into()),
             _ => None,
         })?;
-        let node = AgentNode::start(config.clone())?;
+        let clock = super::FakeClock::new_ms(now_secs() * 1000);
+        let node = AgentNode::start_with_clock(config.clone(), clock.clone())?;
         config.network.rpc_bind = node.rpc_addr();
         let peer = |role| {
             let (cert, key) = pki.leaf_bytes(role, "client");
@@ -70,6 +73,7 @@ impl Agent {
             )
         };
         Ok(Self {
+            clock,
             vault: peer(PeerRole::IdVault)?,
             queues: peer(PeerRole::GatewaySqs)?,
             _dir: dir,
@@ -212,16 +216,22 @@ pub(super) async fn exercise(
     let endpoint = format!("http://{}", listener.local_addr()?);
     // The in-process verifier reads the Agent's authoritative tables directly.
     // Publication still crosses the GatewaySqs mTLS boundary on every attempt.
+    let verifier = super::FakeClock::new_ms(agent.clock.now_ms());
     let new_gateway = |agent: &Agent| {
         let tables = contracts::table::PlatformTableClient::from_unified(
             agent.node.table_router().expect("router"),
         );
         let pool = agent.queues.clone();
+        let clock = verifier.clone();
         async move {
             let mut cfg = auth::Config::new("http://127.0.0.1:8084")?;
             cfg.network.allow_insecure_loopback = true;
             cfg.authz.security_max_staleness_secs = 3600;
-            let auth = auth::Authority::new(tables, cfg).await?;
+            let auth::ReadonlyAuthorityOpen::Ready(auth) =
+                auth::Authority::open_readonly_classified(tables, Box::new(cfg), clock).await?
+            else {
+                panic!("vault must be initialized before gateway startup")
+            };
             auth.sync_authz_epoch()?;
             let mut g = GatewaySigV4Authorizer::new(REGION, &["sqs"], 300, Some(auth));
             g.stack_pool = Some(pool);
@@ -318,6 +328,9 @@ pub(super) async fn exercise(
         let t = StackTarget::new("acme", name, "main");
         let ttl = Duration::from_secs(60);
         let l = state.acquire_lease(&t, "one", ttl).await.expect("acquire");
+        // Renewal must issue a distinct expiry for the swapped-token check.
+        agent.clock.advance_secs(1);
+        verifier.advance_secs(1);
         let mut fence = Fence(
             t.clone(),
             state.renew_lease(&t, &l, ttl).await.expect("renew"),
@@ -376,6 +389,14 @@ pub(super) async fn exercise(
             denied.create(&n, &[], &op, &fence).await,
             Err(DriverError::AccessDenied { .. })
         ));
+        // An Allow expires at the next whole second. Deliver it exactly
+        // at that boundary while the lease is still live.
+        agent.clock.advance_secs(1);
+        assert!(matches!(
+            d.recover_create(&n, &op, &[], Some(&fence)).await,
+            Err(DriverError::AccessDenied { .. })
+        ));
+        verifier.advance_secs(1);
         assert!(matches!(
             d.recover_create(&n, &op, &[], Some(&fence)).await,
             Ok(Live::Absent)
@@ -393,7 +414,7 @@ pub(super) async fn exercise(
         ));
         gateway.lock().take();
         agent.node.shutdown()?;
-        agent.node = AgentNode::start(agent.config.clone())?;
+        agent.node = AgentNode::start_with_clock(agent.config.clone(), agent.clock.clone())?;
         let fresh = new_gateway(&agent).await?;
         *gateway.lock() = Some(fresh);
         fence.1 = state
