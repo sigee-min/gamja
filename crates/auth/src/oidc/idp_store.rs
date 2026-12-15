@@ -6,6 +6,7 @@
 use super::validate_issuer_url;
 use arc_swap::ArcSwap;
 use contracts::{
+    ops::auth::PrimaryTransition,
     ops::{
         MAX_WORKLOAD_OIDC_ALGORITHMS, MAX_WORKLOAD_OIDC_ISSUERS, WorkloadOidcAlgorithm,
         WorkloadOidcIssuerConfig, validate_workload_oidc_issuers,
@@ -108,7 +109,7 @@ pub fn validate_workload_issuer_list(
 }
 
 // Keep revision metadata out of the issuer partition, including when empty.
-const CONTROL: &str = "WORKLOAD_OIDC_REVISION";
+use contracts::stack_rpc::mutation::WORKLOAD_CONTROL as CONTROL;
 
 /// A unique write id distinguishes this writer from a competing commit even
 /// when the transaction reply is lost. Pending survives process cancellation.
@@ -116,6 +117,57 @@ const CONTROL: &str = "WORKLOAD_OIDC_REVISION";
 pub(crate) struct Revision {
     pub(crate) id: String,
     pub(crate) pending: bool,
+    #[serde(default, rename = "t", skip_serializing_if = "Option::is_none")]
+    pub(crate) trust: Option<PrimarySnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    primary: Option<PrimaryTransition>,
+}
+
+// One fixed-width encoding keeps even u64::MAX within the 128-byte
+// publication guard. Legacy rows retain their exact CAS representation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct PrimarySnapshot {
+    revision: std::num::NonZeroU64,
+    pub(crate) digest: model::ChunkId,
+}
+
+impl PrimarySnapshot {
+    fn capture(runtime: &contracts::ops::ExternalAuthRuntimeConfig) -> Result<Self> {
+        Ok(Self {
+            revision: std::num::NonZeroU64::new(runtime.config.revision).ok_or_else(changed)?,
+            digest: runtime.primary_trust(),
+        })
+    }
+}
+
+impl From<PrimarySnapshot> for String {
+    fn from(snapshot: PrimarySnapshot) -> Self {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut bytes = [0; 40];
+        bytes[..8].copy_from_slice(&snapshot.revision.get().to_be_bytes());
+        bytes[8..].copy_from_slice(&snapshot.digest.0);
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+}
+
+impl TryFrom<String> for PrimarySnapshot {
+    type Error = &'static str;
+    fn try_from(encoded: String) -> std::result::Result<Self, Self::Error> {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut bytes = [0; 40];
+        let invalid = "invalid primary snapshot";
+        if URL_SAFE_NO_PAD.decode_slice(encoded, &mut bytes) != Ok(bytes.len()) {
+            return Err(invalid);
+        }
+        Ok(Self {
+            revision: std::num::NonZeroU64::new(u64::from_be_bytes(
+                bytes[..8].try_into().map_err(|_| invalid)?,
+            ))
+            .ok_or(invalid)?,
+            digest: model::ChunkId(bytes[8..].try_into().map_err(|_| invalid)?),
+        })
+    }
 }
 
 pub(crate) struct Snapshot {
@@ -186,7 +238,12 @@ impl IdpOidcStore {
             .map(|row| {
                 let revision: Revision = serde_json::from_str(payload(&row)?)
                     .map_err(|_| Error::corruption("invalid OIDC revision"))?;
-                if revision.id.is_empty() {
+                if revision.id.is_empty()
+                    || revision
+                        .primary
+                        .as_ref()
+                        .is_some_and(|t| !revision.pending || t.id != revision.id)
+                {
                     return Err(Error::corruption("empty OIDC revision"));
                 }
                 Ok(revision)
@@ -233,7 +290,12 @@ impl IdpOidcStore {
     pub(crate) fn cached_or_load(&self) -> Result<Arc<Snapshot>> {
         let cached = self.cache.load_full();
         let revision = self.current()?;
-        if revision.as_ref().is_some_and(|r| r.pending) {
+        // A primary transition fences operator evidence only. Workload rows
+        // are unchanged, so ordinary sessions can still consult this snapshot.
+        if revision
+            .as_ref()
+            .is_some_and(|r| r.pending && r.primary.is_none())
+        {
             self.invalidate();
             return Err(changed());
         }
@@ -322,7 +384,23 @@ impl IdpOidcStore {
         issuers: &[WorkloadOidcIssuerConfig],
         bootstrap: bool,
     ) -> Result<Option<Snapshot>> {
+        self.replace_fenced(issuers, bootstrap, None)
+    }
+
+    pub(crate) fn replace_fenced(
+        &self,
+        issuers: &[WorkloadOidcIssuerConfig],
+        bootstrap: bool,
+        enrollment: Option<(Option<Revision>, contracts::ops::ExternalAuthRuntimeConfig)>,
+    ) -> Result<Option<Snapshot>> {
         let normalized = validate_workload_issuer_list(issuers, self.allow_http)?;
+        if enrollment.is_none()
+            && normalized
+                .iter()
+                .any(|issuer| !issuer.operator_bindings.is_empty())
+        {
+            return Err(Error::Unauthorized);
+        }
         let table_id = self.client.ensure_table(&self.spec)?;
         let observed = self.revision(table_id)?;
         if bootstrap && observed.is_some() {
@@ -331,6 +409,28 @@ impl IdpOidcStore {
         if observed.as_ref().is_some_and(|r| r.pending) {
             return Err(changed());
         }
+        let trust = match enrollment {
+            Some((before, runtime)) => {
+                let primary = &runtime.config.oidc;
+                let trust = PrimarySnapshot::capture(&runtime)?;
+                if before != observed
+                    || observed
+                        .as_ref()
+                        .and_then(|r| r.trust.as_ref())
+                        .is_some_and(|prior| {
+                            prior.revision > trust.revision || prior.digest != trust.digest
+                        })
+                    || (primary.enabled
+                        && normalized.iter().any(|i| {
+                            !i.operator_bindings.is_empty() && i.issuer_url == primary.issuer_url
+                        }))
+                {
+                    return Err(changed());
+                }
+                Some(trust)
+            }
+            None => observed.as_ref().and_then(|r| r.trust.clone()),
+        };
         let old = self.load(table_id, observed)?;
         if bootstrap && !old.issuers.is_empty() {
             return Ok(None);
@@ -367,6 +467,8 @@ impl IdpOidcStore {
         let next = Revision {
             id: crate::random(24)?,
             pending: true,
+            trust,
+            primary: None,
         };
         match self.commit(table_id, old.revision.as_ref(), &next, actions) {
             // Another bootstrap or administrator established the first revision.
@@ -382,9 +484,12 @@ impl IdpOidcStore {
     }
 
     pub(crate) fn acknowledge(&self, pending: &Revision) -> Result<()> {
+        if !pending.pending || pending.primary.is_some() {
+            return Err(changed());
+        }
         let ready = Revision {
-            id: pending.id.clone(),
             pending: false,
+            ..pending.clone()
         };
         self.commit(
             self.client.ensure_table(&self.spec)?,
@@ -448,6 +553,74 @@ impl IdpOidcStore {
 }
 
 impl crate::Authority {
+    /// A primary change is witnessed by the registry CAS, not a caller flag.
+    pub async fn begin_primary_transition(
+        &self,
+        expected_revision: u64,
+        intended: String,
+    ) -> Result<PrimaryTransition> {
+        let _permit = self.enter()?;
+        let store = Arc::clone(&self.idp_oidc);
+        self.run_state_blocking("primary OIDC transition failed", move || {
+            let table = store.client.ensure_table(&store.spec)?;
+            let previous = store.revision(table)?;
+            if previous.as_ref().is_some_and(|r| r.pending) {
+                return Err(changed());
+            }
+            let transition = PrimaryTransition {
+                id: crate::random(24)?,
+                expected_revision,
+                intended,
+            };
+            let pending = Revision {
+                id: transition.id.clone(),
+                pending: true,
+                trust: None,
+                primary: Some(transition.clone()),
+            };
+            store.commit(table, previous.as_ref(), &pending, Vec::new())?;
+            Ok(transition)
+        })
+        .await
+    }
+
+    pub async fn pending_primary(&self) -> Result<Option<PrimaryTransition>> {
+        let store = Arc::clone(&self.idp_oidc);
+        self.run_state_blocking("primary OIDC read failed", move || {
+            Ok(store.current()?.and_then(|r| r.primary))
+        })
+        .await
+    }
+
+    /// Only the Controller's exact persisted resolution may reopen this gate.
+    pub async fn finish_primary(
+        &self,
+        runtime: &contracts::ops::ExternalAuthRuntimeConfig,
+    ) -> Result<()> {
+        let decision = runtime.primary_decision.as_ref().ok_or_else(changed)?;
+        let resolved = decision.transition().clone();
+        if runtime.config.revision <= resolved.expected_revision {
+            return Err(changed());
+        }
+        let trust = Some(PrimarySnapshot::capture(runtime)?);
+        let store = Arc::clone(&self.idp_oidc);
+        self.run_state_blocking("primary OIDC resolution failed", move || {
+            let table = store.client.ensure_table(&store.spec)?;
+            let old = store.revision(table)?.ok_or_else(changed)?;
+            if old.primary.as_ref() != Some(&resolved) {
+                return Err(changed());
+            }
+            let ready = Revision {
+                id: crate::random(24)?,
+                pending: false,
+                trust,
+                primary: None,
+            };
+            store.commit(table, Some(&old), &ready, Vec::new())
+        })
+        .await
+    }
+
     /// Only writable authorities discharge pending invalidations. An interrupted
     /// epoch bump can be repeated safely before the conditional acknowledgement.
     pub(crate) async fn recover_workload_registry(&self) -> Result<()> {
@@ -461,7 +634,7 @@ impl crate::Authority {
                 }
             })
             .await?;
-        let Some(pending) = revision.filter(|r| r.pending) else {
+        let Some(pending) = revision.filter(|r| r.pending && r.primary.is_none()) else {
             return Ok(());
         };
         let mut generation = self.jwks_revision.write().await;
@@ -482,6 +655,7 @@ mod tests {
 
     fn sample_issuer(name: &str, url: &str) -> WorkloadOidcIssuerConfig {
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: name.into(),
             issuer_url: url.into(),
             audiences: vec!["  sts.gamja.internal  ".into()],

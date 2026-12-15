@@ -13,10 +13,33 @@ pub const MAX_WORKLOAD_OIDC_ISSUERS: usize = 16;
 pub const MAX_WORKLOAD_OIDC_AUDIENCES: usize = 16;
 pub use super::auth_alg::{MAX_WORKLOAD_OIDC_ALGORITHMS, WorkloadOidcAlgorithm};
 
+/// The issuer is the cluster trust anchor. Kubernetes binds namespace and
+/// service account into the subject of a projected service account token.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorBinding {
+    pub cluster_uid: String,
+    pub namespace: String,
+    pub service_account: String,
+    pub audience: String,
+    pub account: String,
+    pub role_arn: String,
+}
+impl OperatorBinding {
+    pub fn subject(&self) -> String {
+        format!(
+            "system:serviceaccount:{}:{}",
+            self.namespace, self.service_account
+        )
+    }
+}
+
 /// Federated Workload OIDC / JWT issuer configuration for STS `AssumeRoleWithWebIdentity`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkloadOidcIssuerConfig {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub operator_bindings: Vec<OperatorBinding>,
     pub name: String,
     pub issuer_url: String,
     #[serde(default)]
@@ -33,6 +56,7 @@ impl WorkloadOidcIssuerConfig {
     /// Return a trimmed copy with blank `jwks_uri_override` collapsed to `None`.
     pub fn normalized(&self) -> Self {
         Self {
+            operator_bindings: self.operator_bindings.clone(),
             name: self.name.trim().to_owned(),
             issuer_url: self.issuer_url.trim().to_owned(),
             audiences: self.audiences.iter().map(|a| a.trim().to_owned()).collect(),
@@ -141,6 +165,8 @@ pub struct ExternalAuthConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalAuthRuntimeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_decision: Option<PrimaryDecision>,
     pub config: ExternalAuthConfig,
     #[serde(
         default,
@@ -284,7 +310,10 @@ impl ExternalAuthBootstrapSecrets {
 
 #[path = "auth_change.rs"]
 mod change;
-pub use change::{ControllerExternalAuthUpsertReq, ExternalAuthSection, ExternalAuthUpsertReq};
+pub use change::{
+    ControllerExternalAuthUpsertReq, ExternalAuthSection, ExternalAuthUpsertReq, PrimaryDecision,
+    PrimaryTransition, primary_trust,
+};
 
 fn validate_external_auth_fields(
     oidc: &OidcExternalAuthUpsertReq,
@@ -434,6 +463,47 @@ pub fn validate_workload_oidc_issuers(
 
         if let Some(jwks) = &norm.jwks_uri_override {
             validate_workload_http_url(jwks, false, "invalid workload OIDC jwks_uri_override")?;
+        }
+        let mut enrolled = HashSet::new();
+        if norm.operator_bindings.len() > 64 {
+            return Err(Error::InvalidArgument("too many operator bindings".into()));
+        }
+        for binding in &norm.operator_bindings {
+            let role_prefix = format!("arn:gamja:iam::{}:role/", binding.account);
+            if !norm.enabled
+                || binding.cluster_uid != norm.operator_bindings[0].cluster_uid
+                || binding.service_account != "gamja-stack"
+                || !norm.audiences.contains(&binding.audience)
+                || binding.audience.trim() != binding.audience
+                || !enrolled.insert((
+                    &binding.namespace,
+                    &binding.service_account,
+                    &binding.audience,
+                ))
+                || [&binding.namespace, &binding.cluster_uid, &binding.account]
+                    .into_iter()
+                    .any(|s| {
+                        s.is_empty()
+                            || s.len() > 128
+                            || !s
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                    })
+                || !binding
+                    .role_arn
+                    .strip_prefix(&role_prefix)
+                    .is_some_and(|role| {
+                        !role.is_empty()
+                            && role.len() <= 128
+                            && role
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"+=,.@_-".contains(&b))
+                    })
+            {
+                return Err(Error::InvalidArgument(
+                    "invalid or ambiguous operator binding".into(),
+                ));
+            }
         }
         normalized.push(norm);
     }

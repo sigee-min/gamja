@@ -364,7 +364,7 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
     assert!(console_cli.get_external_auth_runtime()?.is_uninitialized());
 
     // Persist external auth with OIDC client_secret + SAML + SCIM, then rotate SCIM token.
-    let upsert: contracts::ops::ControllerExternalAuthUpsertReq = de(
+    let mut upsert: contracts::ops::ControllerExternalAuthUpsertReq = de(
         r#"{"expected_revision":0,"change":{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.test","client_id":"gamja-console","client_secret":"oidc-runtime-secret-4242","admin_claim":"groups","admin_value":"admins"}}}"#,
     );
     let mut non_console_bootstrap = upsert.clone();
@@ -376,6 +376,31 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
     });
     assert!(matches!(
         admin.upsert_external_auth(&non_console_bootstrap),
+        Err(Error::Unauthorized)
+    ));
+    use contracts::ops::auth::{PrimaryDecision, PrimaryTransition};
+    assert!(matches!(
+        console_cli.upsert_external_auth(&upsert),
+        Err(Error::Unauthorized)
+    ));
+    let current = console_cli.get_external_auth_runtime()?;
+    let candidate = upsert.clone().merge(current.clone(), 0)?;
+    let transition = PrimaryTransition {
+        id: "a".repeat(32),
+        expected_revision: 0,
+        intended: current.primary_change(&candidate)?.unwrap(),
+    };
+    upsert.primary_decision = Some(PrimaryDecision::Commit(PrimaryTransition {
+        intended: "0".repeat(64),
+        ..transition.clone()
+    }));
+    assert!(matches!(
+        console_cli.upsert_external_auth(&upsert),
+        Err(Error::Unauthorized)
+    ));
+    upsert.primary_decision = Some(PrimaryDecision::Commit(transition));
+    assert!(matches!(
+        admin.upsert_external_auth(&upsert),
         Err(Error::Unauthorized)
     ));
     let masked_upsert = console_cli.upsert_external_auth(&upsert)?;

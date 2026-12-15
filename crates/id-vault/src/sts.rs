@@ -96,18 +96,21 @@ impl StsService {
         let assumed = self
             .iam
             .authority
-            .issue_verified_web_identity(VerifiedWebIdentityInput {
-                identity: token_info.identity,
-                token_exp: token_info.token_exp,
-                email_verified: token_info.email_verified,
-                role_arn,
-                session_name,
-                duration_seconds,
-                session_policy_json,
-                tags: &explicit_tags,
-                transitive_tag_keys: &explicit_trans,
-                source_identity,
-            })
+            .issue_verified_workload(
+                VerifiedWebIdentityInput {
+                    identity: token_info.identity,
+                    token_exp: token_info.token_exp,
+                    email_verified: token_info.email_verified,
+                    role_arn,
+                    session_name,
+                    duration_seconds,
+                    session_policy_json,
+                    tags: &explicit_tags,
+                    transitive_tag_keys: &explicit_trans,
+                    source_identity,
+                },
+                token_info.proof,
+            )
             .await?;
 
         self.audit.record(AuditInput {
@@ -298,10 +301,10 @@ impl StsService {
         &self,
         token: &str,
     ) -> Result<VerifiedTokenIdentity> {
-        let (identity, token_exp) = self
+        let (identity, token_exp, proof) = self
             .iam
             .authority
-            .verify_external_workload_token(token)
+            .verify_workload_for_issuance(token)
             .await?;
         let email_verified = identity
             .claims
@@ -309,6 +312,7 @@ impl StsService {
             .and_then(|v| v.first())
             .and_then(|s| s.parse::<bool>().ok());
         Ok(VerifiedTokenIdentity {
+            proof,
             identity,
             token_exp,
             email_verified,
@@ -317,6 +321,7 @@ impl StsService {
 }
 
 pub(crate) struct VerifiedTokenIdentity {
+    proof: Option<auth::sts::WorkloadProof>,
     pub(crate) identity: Identity,
     pub(crate) token_exp: u64,
     pub(crate) email_verified: Option<bool>,
@@ -370,6 +375,7 @@ fn build_token_identity(input: TokenIdentityInput) -> VerifiedTokenIdentity {
         source_identity: None,
     };
     VerifiedTokenIdentity {
+        proof: None,
         identity,
         token_exp: input.token_exp,
         email_verified: input.email_verified,

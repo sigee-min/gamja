@@ -141,6 +141,8 @@ impl fmt::Debug for StoredScimAuthConfig {
 /// the BLAKE3 hash of the SCIM bearer token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredExternalAuthConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_decision: Option<contracts::ops::auth::PrimaryDecision>,
     #[serde(default)]
     pub oidc: OidcExternalAuthUpsertReq,
     #[serde(default)]
@@ -154,7 +156,12 @@ pub struct StoredExternalAuthConfig {
 }
 
 impl StoredExternalAuthConfig {
-    pub fn merge(self, mut req: ControllerExternalAuthUpsertReq, now_ms: u64) -> Result<Self> {
+    pub fn merge(
+        self,
+        mut req: ControllerExternalAuthUpsertReq,
+        now_ms: u64,
+        console: bool,
+    ) -> Result<Self> {
         let current = self.to_runtime_config();
         if self.scim.token_hash.is_some() && current.scim_static_bearer_token.is_none() {
             // A hash-only credential is still provisioned.
@@ -162,7 +169,7 @@ impl StoredExternalAuthConfig {
                 b.scim_static_bearer_token = None;
             }
         }
-        let current = req.merge(current, now_ms)?;
+        let current = req.merge_at_writer(current, now_ms, console)?;
         let cfg = current.config;
         let o = cfg.oidc;
         let token_hash = self.scim.token_hash.or_else(|| {
@@ -173,6 +180,7 @@ impl StoredExternalAuthConfig {
             })
         });
         Ok(Self {
+            primary_decision: current.primary_decision,
             oidc: OidcExternalAuthUpsertReq {
                 enabled: o.enabled,
                 preset: o.preset,
@@ -223,6 +231,7 @@ impl StoredExternalAuthConfig {
 
     pub fn to_runtime_config(&self) -> ExternalAuthRuntimeConfig {
         ExternalAuthRuntimeConfig {
+            primary_decision: self.primary_decision.clone(),
             config: self.to_masked_config(),
             oidc_client_secret: self.oidc.client_secret.clone(),
             scim_static_bearer_token: self.scim.static_bearer_token.clone(),

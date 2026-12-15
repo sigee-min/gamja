@@ -45,6 +45,7 @@ pub(crate) struct CachedStaticKeyInput {
 /// Immutable non-secret session metadata and authorization payload shared via `Arc`
 /// between cached entries and [`super::SigningSession`] views on warm cache hits.
 pub(crate) struct SigningSessionPayload {
+    pub(crate) operator_revision: Option<String>,
     pub(crate) inline_policy_json: Option<String>,
     pub(crate) session_policy_json: Option<String>,
     pub(crate) identity: Option<Identity>,
@@ -82,6 +83,7 @@ impl CachedSigningSession {
             expires_at: input.expires_at,
             principal: input.principal,
             payload: Arc::new(SigningSessionPayload {
+                operator_revision: None,
                 inline_policy_json: input.inline_policy_json,
                 session_policy_json: input.session_policy_json,
                 identity: Some(input.identity),
@@ -109,6 +111,7 @@ impl CachedSigningSession {
         let strings = [
             self.session_token.as_ref(),
             Some(&self.principal),
+            payload.operator_revision.as_ref(),
             payload.inline_policy_json.as_ref(),
             payload.session_policy_json.as_ref(),
             Some(&payload.role_arn),
@@ -420,6 +423,7 @@ mod tests {
         configure: impl FnOnce(&mut SigningSessionPayload),
     ) -> CachedSigningSession {
         let mut payload = SigningSessionPayload {
+            operator_revision: None,
             inline_policy_json: None,
             session_policy_json: None,
             identity: None,

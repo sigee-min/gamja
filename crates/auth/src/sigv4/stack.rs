@@ -207,15 +207,20 @@ impl Authority {
             return Err(contracts::QuarantineSet::denied_error());
         }
         let caller = session.authz_principal().ok_or(Error::Unauthorized)?;
-        if !session.local_stack_identity()
-            || !caller.is_authenticated()
-            || caller.namespace() != context.target.account
-            || caller
-                .issuer()
-                .is_some_and(|iss| !matches!(iss, "local" | "sts" | ""))
-        {
+        if !caller.is_authenticated() || caller.namespace() != context.target.account {
             return Err(Error::Unauthorized);
         }
+        let operator = if session.local_stack_identity() {
+            if caller
+                .issuer()
+                .is_some_and(|iss| !matches!(iss, "local" | "sts" | ""))
+            {
+                return Err(Error::Unauthorized);
+            }
+            None
+        } else {
+            Some(self.stack_workload_epochs(&session).await?)
+        };
         let arn = match context.kind {
             Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => Arn::s3_bucket(&context.name),
             Kind::Function | Kind::FunctionCode => {
@@ -276,8 +281,22 @@ impl Authority {
             resource,
             credentials,
             quarantine,
-            deadline.min(verifier.sync_deadline_ms),
+            if operator.is_some() {
+                deadline.min(verifier.sync_deadline_ms).min(
+                    session
+                        .credential
+                        .expires_at
+                        .ok_or(Error::Unauthorized)?
+                        .saturating_mul(1000),
+                )
+            } else {
+                deadline.min(verifier.sync_deadline_ms)
+            },
         )?;
+        let guards = match operator {
+            None => guards,
+            Some((issuer, directory)) => guards.with_operator(issuer, directory)?,
+        };
         Ok(StackAllow {
             caller: caller.clone(),
             region: region.to_owned(),
@@ -285,6 +304,87 @@ impl Authority {
             instance: check.bucket_instance,
             guards,
         })
+    }
+}
+
+impl Authority {
+    async fn stack_workload_epochs(
+        &self,
+        session: &crate::sts::SigningSession,
+    ) -> Result<(String, String)> {
+        use contracts::stack_rpc::mutation::{
+            DIRECTORY_CONTROL, DIRECTORY_READY, DIRECTORY_REVISION,
+        };
+        use contracts::table::{
+            AttributeValue, KeyScalar, TableKey, platform_specs::idp_directory_spec,
+        };
+        let (identity, issued_revision, generation) = session.operator_identity()?;
+        let active = self.active_external_auth();
+        if active
+            .oidc
+            .as_ref()
+            .is_some_and(|p| p.issuer == identity.issuer)
+        {
+            return Err(Error::Unauthorized);
+        }
+        let snapshot = self.idp_oidc.cached_or_load()?;
+        let revision = snapshot
+            .revision
+            .as_ref()
+            .filter(|r| !r.pending && r.id == issued_revision && active.matches_primary(&r.trust))
+            .ok_or(Error::Unauthorized)?;
+        let authorized = snapshot.issuers.iter().any(|issuer| {
+            issuer.enabled
+                && issuer.issuer_url == identity.issuer
+                && issuer.operator_bindings.iter().any(|binding| {
+                    binding.role_arn == session.role_arn()
+                        && binding.subject() == identity.subject
+                        && identity.aud.as_slice() == std::slice::from_ref(&binding.audience)
+                })
+        });
+        if !authorized {
+            return Err(Error::Unauthorized);
+        }
+        let table_id = self
+            .tables
+            .resolve_readonly(&idp_directory_spec().name)?
+            .ok_or(Error::Unauthorized)?;
+        let read = |sk: &str, attr: &str| -> Result<String> {
+            let row = self
+                .tables
+                .tables()
+                .get_item(&GetItemReq {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String(DIRECTORY_CONTROL.into()),
+                        sk: Some(KeyScalar::String(sk.into())),
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                })?
+                .item
+                .ok_or(Error::Unauthorized)?;
+            match row.get(attr) {
+                Some(AttributeValue::S(v)) => Ok(v.clone()),
+                _ => Err(Error::Unauthorized),
+            }
+        };
+        // Repeat the live lookup inside the revision window. This also fences
+        // insertion of a previously absent match with a different sort key.
+        let directory = read(DIRECTORY_REVISION, "payload")?;
+        if read(DIRECTORY_READY, "v")? != "1"
+            || self
+                .scim_enrichment_live(identity)
+                .await?
+                .is_some_and(|s| !s.allows_sts_generation(generation))
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok((
+            serde_json::to_string(revision).map_err(Error::backend)?,
+            directory,
+        ))
     }
 }
 

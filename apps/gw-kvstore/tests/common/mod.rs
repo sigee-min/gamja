@@ -126,6 +126,7 @@ impl MockOidcIdp {
 
     pub fn workload_issuer_config(&self) -> WorkloadOidcIssuerConfig {
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "kvstore-e2e-idp".to_owned(),
             issuer_url: self.issuer.clone(),
             audiences: vec!["gamja-kvstore".to_owned()],

@@ -143,6 +143,20 @@ fn redact_scim(cfg: &ScimConfig) -> RedactedScimSnapshot {
 }
 
 impl ExternalAuthState {
+    pub(crate) fn matches_primary(
+        &self,
+        trust: &Option<crate::oidc::idp_store::PrimarySnapshot>,
+    ) -> bool {
+        trust.as_ref().is_some_and(|s| {
+            s.digest
+                == contracts::ops::auth::primary_trust(
+                    self.oidc
+                        .as_ref()
+                        .map(|p| (p.issuer.as_str(), p.client_id.as_str())),
+                )
+        })
+    }
+
     /// Produce an exhaustive secret-redacted projection without exposing raw secret fields.
     pub fn redacted_snapshot(&self) -> RedactedSnapshot {
         let Self { oidc, saml, scim } = self;

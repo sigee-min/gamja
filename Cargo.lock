@@ -2488,6 +2488,8 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "stack",
+ "stack-client",
  "tempfile",
  "tokio",
  "toml",

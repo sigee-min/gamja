@@ -215,6 +215,23 @@ impl Authority {
         token: &str,
         nonce: Option<&str>,
     ) -> Result<(Identity, u64)> {
+        let (identity, expires, _) = self.verify_with_origin(token, nonce).await?;
+        Ok((identity, expires))
+    }
+
+    pub async fn verify_workload_for_issuance(
+        &self,
+        token: &str,
+    ) -> Result<(Identity, u64, Option<crate::sts::WorkloadProof>)> {
+        let _permit = self.enter()?;
+        self.verify_with_origin(token, None).await
+    }
+
+    async fn verify_with_origin(
+        &self,
+        token: &str,
+        nonce: Option<&str>,
+    ) -> Result<(Identity, u64, Option<crate::sts::WorkloadProof>)> {
         let ext = self.active_external_auth();
         if token.is_empty() || token.len() > 16 * 1024 {
             return Err(Error::Unauthorized);
@@ -253,7 +270,41 @@ impl Authority {
             .verify_candidate_claims(token, &header, &kid, &candidates, nonce)
             .await?;
         self.check_registry_revision(&registry).await?;
-        self.build_oidc_identity(&ext, claims)
+        // A primary provider sharing this URL makes the provenance ambiguous
+        // even if only the workload provider happened to accept the signature.
+        let enrollment = match (candidates.as_slice(), registry.revision.as_ref()) {
+            ([ProviderMatch::Workload { cfg, .. }], Some(rev))
+                if !rev.pending && ext.matches_primary(&rev.trust) =>
+            {
+                let k8s = extract_k8s_claims(&claims.extra)?;
+                cfg.operator_bindings
+                    .iter()
+                    .find(|b| {
+                        b.subject() == claims.sub
+                            && claims.aud.values() == std::slice::from_ref(&b.audience)
+                            && k8s
+                                .iter()
+                                .any(|(k, v)| *k == "k8s_namespace" && v == &b.namespace)
+                            && k8s.iter().any(|(k, v)| {
+                                *k == "k8s_service_account" && v == &b.service_account
+                            })
+                    })
+                    .map(|b| (rev.id.clone(), b.role_arn.clone()))
+            }
+            _ => None,
+        };
+        let (identity, expires) = self.build_oidc_identity(&ext, claims)?;
+        let proof = if let Some((revision, role)) = enrollment {
+            Some(crate::sts::WorkloadProof {
+                revision,
+                role,
+                identity: crate::digest(&serde_json::to_vec(&identity).map_err(Error::backend)?),
+                expires,
+            })
+        } else {
+            None
+        };
+        Ok((identity, expires, proof))
     }
 
     async fn check_registry_revision(&self, registry: &super::idp_store::Snapshot) -> Result<()> {

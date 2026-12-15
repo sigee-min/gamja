@@ -162,6 +162,7 @@ fn signing_session(role: &str, session: Option<&str>, wire: Option<&str>) -> Sig
             principal: "test".into(),
         },
         payload: Arc::new(SigningSessionPayload {
+            operator_revision: None,
             inline_policy_json: None,
             session_policy_json: None,
             identity: None,
@@ -229,6 +230,7 @@ async fn issuance_and_both_caller_identity_accessors_share_sts_validation() {
     let oversized_name = "s".repeat(65);
     let role = ROLE_SPELLINGS[0];
     let direct_issued = |role: &str, name: &str| Issued {
+        operator_revision: None,
         identity: Identity {
             provider: IdentityProvider::Local,
             issuer: "lambda.amazonaws.com".into(),

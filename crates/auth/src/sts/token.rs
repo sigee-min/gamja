@@ -46,6 +46,25 @@ impl SigningSession {
             .is_some_and(|identity| identity.provider == crate::identity::IdentityProvider::Local)
     }
 
+    pub(crate) fn operator_identity(&self) -> Result<(&Identity, &str, Option<u64>)> {
+        let identity = self.payload.identity.as_ref().ok_or(Error::Unauthorized)?;
+        if identity.provider != crate::identity::IdentityProvider::Oidc
+            || identity.local_idp_kind.is_some()
+            || self.chain_depth() != 0
+            || self.inline_policy_json().is_some()
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok((
+            identity,
+            self.payload
+                .operator_revision
+                .as_deref()
+                .ok_or(Error::Unauthorized)?,
+            self.payload.user_revocation_gen,
+        ))
+    }
+
     pub fn role_arn(&self) -> &str {
         &self.payload.role_arn
     }
@@ -169,6 +188,8 @@ impl SigningSession {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Issued {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) operator_revision: Option<String>,
     pub(crate) identity: Identity,
     pub(super) role_arn: String,
     #[serde(default)]

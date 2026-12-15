@@ -505,6 +505,46 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
 }
 
 #[test]
+fn primary_abort_fences_delayed_commit_after_reopen() {
+    use contracts::ops::{
+        ControllerExternalAuthUpsertReq,
+        auth::{PrimaryDecision, PrimaryTransition},
+    };
+    let dir = tempdir().unwrap();
+    let open =
+        || ControllerStore::open(dir.path(), ReplicaGroupId([2; 16]), ReplicaId([2; 16])).unwrap();
+    let store = open();
+    let req: ControllerExternalAuthUpsertReq = de(
+        r#"{"expected_revision":0,"change":{"oidc":{"enabled":true,"issuer_url":"https://primary.example.test","client_id":"console"}}}"#,
+    );
+    let old = store.external_auth_runtime_config();
+    let next = req.clone().merge(old.clone(), 100).unwrap();
+    let t = PrimaryTransition {
+        id: "a".repeat(32),
+        expected_revision: 0,
+        intended: old.primary_change(&next).unwrap().unwrap(),
+    };
+    let command = |decision| {
+        let mut config = req.clone();
+        config.primary_decision = Some(decision);
+        Cmd::UpsertExternalAuth {
+            config: Box::new(config),
+            audit: Box::new(de(&AUD.replace("cli_admin", "console"))),
+        }
+    };
+    let delayed = command(PrimaryDecision::Commit(t.clone()));
+    let abort = PrimaryDecision::Abort(t);
+    apply(&store, &command(abort.clone()));
+    drop(store);
+    let reopened = open();
+    apply_conflict_j(&reopened, &serde_json::to_string(&delayed).unwrap());
+    let current = reopened.external_auth_runtime_config();
+    assert_eq!(current.primary_decision, Some(abort));
+    assert_eq!(current.config.revision, 1);
+    assert_eq!(current.config.oidc, old.config.oidc);
+}
+
+#[test]
 fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let dir = tempdir().unwrap();
     let (gid, rid) = (ReplicaGroupId([2; 16]), ReplicaId([2; 16]));
@@ -513,9 +553,22 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let mut req: ControllerExternalAuthUpsertReq = de(
         r#"{"expected_revision":0,"change":{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.com","client_id":"console-app","admin_claim":"groups","admin_value":"cluster-admins"}},"bootstrap_secrets":{"oidc_client_secret":"super-secret-oidc-key-9999","scim_static_bearer_token":"scim_static_initial_token_7777"}}"#,
     );
-    let update = |r: ControllerExternalAuthUpsertReq| Cmd::UpsertExternalAuth {
-        config: Box::new(r),
-        audit: Box::new(de(AUD)),
+    let update = |mut r: ControllerExternalAuthUpsertReq| {
+        use contracts::ops::auth::{PrimaryDecision, PrimaryTransition};
+        let current = store.external_auth_runtime_config();
+        if let Ok(next) = r.clone().merge(current.clone(), 100)
+            && let Some(intended) = current.primary_change(&next).unwrap()
+        {
+            r.primary_decision = Some(PrimaryDecision::Commit(PrimaryTransition {
+                id: format!("{:032x}", r.expected_revision),
+                expected_revision: r.expected_revision,
+                intended,
+            }));
+        }
+        Cmd::UpsertExternalAuth {
+            config: Box::new(r),
+            audit: Box::new(de(&AUD.replace("cli_admin", "console"))),
+        }
     };
     apply(&store, &update(req.clone()));
     apply_conflict_j(

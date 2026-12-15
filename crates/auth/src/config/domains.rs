@@ -458,6 +458,7 @@ mod tests {
     #[test]
     fn startup_validation_enforces_workload_seed_and_claim_map_boundaries() {
         let valid_seed = WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "github-actions".to_owned(),
             issuer_url: "https://token.actions.githubusercontent.com".to_owned(),
             audiences: vec!["gamja".to_owned()],
@@ -474,6 +475,7 @@ mod tests {
 
         let invalid_seed = AuthIdentityProviders {
             seed_workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
+                operator_bindings: vec![],
                 issuer_url: "http://127.0.0.1:9000".to_owned(),
                 ..valid_seed
             }],

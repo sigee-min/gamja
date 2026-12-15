@@ -218,6 +218,7 @@ impl Authority {
             .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
         let credentials = self
             .persist_issued_credentials(Issued {
+                operator_revision: None,
                 identity: next_identity,
                 role_arn: validated.role_arn.to_owned(),
                 wire_role: None,
@@ -346,6 +347,7 @@ impl Authority {
         let next_depth = caller.chain_depth() + 1;
         let credentials = self
             .persist_issued_credentials(Issued {
+                operator_revision: None,
                 identity: next_identity,
                 role_arn: validated.role_arn.to_owned(),
                 wire_role: None,
@@ -1116,6 +1118,7 @@ mod tests {
         auth.sts_cache.insert_if_epoch(sak, Arc::new(CachedSigningSession {
             secret_key: contracts::SecretString::new(ssk), session_token: None, expires_at: None, principal: format!("static:{sak}"),
             payload: Arc::new(crate::sts::SigningSessionPayload {
+                operator_revision: None,
                 inline_policy_json: Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Resource":"*"}]}"#.into()),
                 session_policy_json: None, identity: None, authz_principal: None, user_revocation_gen: None, chain_depth: 0, role_arn: String::new(),
                 wire_caller_arn: None, account_id: DEFAULT_ACCOUNT_ID.into(), user_id: sak.into(), session_name: None, email_verified: None,
