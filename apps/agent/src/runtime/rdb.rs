@@ -18,8 +18,22 @@ use volume::Store;
 
 /// Deterministic multi-disk shard router delegating every `(root_db_id, table_oid)` shard key
 /// directly to [`MicroStoreRouter::shard_for_key_healthy`] with zero primary fallback.
-struct MicroStoreRdbRouter {
-    router: Arc<MicroStoreRouter>,
+pub(crate) struct MicroStoreRdbRouter {
+    pub(crate) router: Arc<MicroStoreRouter>,
+}
+
+pub(crate) fn branch_inventory(
+    router: &Arc<MicroStoreRouter>,
+    store: &Store,
+    id: &contracts::branch::BranchId,
+) -> Result<()> {
+    rdb::storage::branch_io::RdbBranchAdapter::check_local_creation(
+        &MicroStoreRdbRouter {
+            router: router.clone(),
+        },
+        store,
+        id,
+    )
 }
 
 impl RdbStoreRouter for MicroStoreRdbRouter {
@@ -47,6 +61,17 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
         Ok(shard.kv_durability())
     }
 
+    fn branch_stores(&self) -> Result<Vec<Arc<Store>>> {
+        self.router
+            .shards()
+            .iter()
+            .map(|shard| {
+                shard.check_healthy()?;
+                Ok(shard.engine_composition_store().0)
+            })
+            .collect()
+    }
+
     fn all_stores(&self) -> Vec<Arc<Store>> {
         self.router
             .shards()
@@ -58,6 +83,7 @@ impl RdbStoreRouter for MicroStoreRdbRouter {
 
 /// Dependencies required to mount `:7000` `/v1/rdb/*` on `gamja-agent`.
 pub struct RdbExtensionDeps {
+    pub branch_writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
     pub microstore_router: Arc<MicroStoreRouter>,
     pub slab: Arc<dyn SlabPort>,
     pub table: Arc<dyn TablePort>,
@@ -102,7 +128,8 @@ pub fn build_rdb_extension(deps: RdbExtensionDeps) -> (RdbRpcExtension, Arc<RdbE
         Some(deps.sqs),
         config,
         branch_frame_format,
-    );
+    )
+    .with_branch_writer(deps.branch_writer);
     let ext = RdbRpcExtension::new(Arc::clone(&engine) as Arc<dyn RdbPort>);
     (ext, engine)
 }

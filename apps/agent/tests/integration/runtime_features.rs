@@ -1196,11 +1196,19 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
         other => panic!("unexpected projection reply: {other:?}"),
     };
     assert_eq!(listed, vec![fetched]);
-    proj_rpc.call(&ProjectionRpcReq::Delete(
-        contracts::projection::DeleteProjectionReq {
-            projection_id: ProjectionId::parse("proj-console-e2e")?,
-        },
-    ))?;
+    let delete = contracts::projection::DeleteProjectionReq {
+        projection_id: ProjectionId::parse("proj-console-e2e")?,
+    };
+    assert!(matches!(
+        proj_rpc.call(&ProjectionRpcReq::Delete(delete.clone())),
+        Err(model::Error::Conflict(_))
+    ));
+    let ProjectionRpcResp::Inspect(Some(mount)) =
+        proj_rpc.call(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?
+    else {
+        panic!("missing projection incarnation")
+    };
+    proj_rpc.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?;
     assert!(matches!(
         proj_rpc.call(&ProjectionRpcReq::Get(ProjectionId::parse(
             "proj-console-e2e"
@@ -1449,7 +1457,9 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
     assert!(matches!(
         gateway_br.call(&BranchRpcReq::AdoptLegacyOwner {
             branch_id: create_req.branch_id.clone(),
-            owner: contracts::branch::BranchOwner::parse("gateway-asserted-owner")?,
+            owner: contracts::branch::BranchOwner::parse(
+                "v1 https://issuer.test root sub gateway-asserted-owner"
+            )?,
         }),
         Err(Error::Unauthorized)
     ));
@@ -1813,6 +1823,14 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
         })),
         Err(Error::Unauthorized)
     ));
+    // This enrolled fixture activated only V2. Read-only projections
+    // created before the qualified gate still use the original delete.
+    assert!(
+        !node
+            .microstore_router()
+            .branch_frame_format()
+            .qualified_owners()
+    );
     ctrl_proj.call(&ProjectionRpcReq::Delete(DeleteProjectionReq {
         projection_id: ProjectionId::parse("proj-3way")?,
     }))?;
@@ -2204,8 +2222,8 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
         },
     )?;
 
-    let alice = BranchOwner::parse("arn:gamja:iam::tenant-a:role/dev-a/alice")?;
-    let bob = BranchOwner::parse("arn:gamja:iam::tenant-b:role/dev-b/bob")?;
+    let alice = BranchOwner::parse("v1 https://issuer.test tenant-a sub alice")?;
+    let bob = BranchOwner::parse("v1 https://issuer.test tenant-b sub bob")?;
     let legacy_id = BranchId::parse("legacy-v1-branch")?;
     let legacy_meta_key = [
         contracts::branch_cow::BRANCH_META_PREFIX,
@@ -2259,30 +2277,54 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
         BranchRpcResp::Branch(Some(branch)) if branch.owner.is_none()
     ));
 
-    // Adopt owner via live mTLS RPC: CAS set-if-absent, idempotent repeat, conflict on mismatch.
-    assert_eq!(
-        br.call(&BranchRpcReq::AdoptLegacyOwner {
-            branch_id: legacy_id.clone(),
-            owner: alice.clone(),
-        })?,
-        BranchRpcResp::Unit
-    );
-    assert_eq!(
-        br.call(&BranchRpcReq::AdoptLegacyOwner {
-            branch_id: legacy_id.clone(),
-            owner: alice.clone(),
-        })?,
-        BranchRpcResp::Unit
-    );
+    let missing = BranchId::parse("orphan-peer-check")?;
+    let observation = contracts::branch::LegacyObservation::new(missing.clone(), b"alice");
     assert!(matches!(
-        br.call(&BranchRpcReq::AdoptLegacyOwner {
-            branch_id: legacy_id.clone(),
-            owner: bob.clone(),
-        }),
-        Err(Error::Conflict(_))
+        controller.call(&BranchRpcReq::InspectOrphan(observation.clone())),
+        Err(Error::Unauthorized)
     ));
+    assert!(matches!(
+        controller.call(&BranchRpcReq::CreateBranch(CreateBranchReq {
+            branch_id: missing,
+            scope: BranchScope::Bucket("single-node-br-bkt".into()),
+            owner: Some(alice.clone()),
+            parent_branch: None,
+            as_of: None,
+        })),
+        Err(Error::Unauthorized)
+    ));
+    let inspect = BranchRpcReq::InspectOrphan(observation);
+    let BranchRpcResp::Orphan(Some(held)) = br.call(&inspect)? else {
+        panic!("missing orphan reservation");
+    };
+    for request in [
+        BranchRpcReq::FinalizeOrphan(held.clone()),
+        BranchRpcReq::ConfirmRetirement(held.clone()),
+    ] {
+        assert!(matches!(
+            controller.call(&request),
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert_eq!(br.call(&inspect)?, BranchRpcResp::Orphan(Some(held)));
 
-    // Overlay write on the adopted branch keeps GJBR02 and preserves the adopted owner.
+    // Even the Console cannot establish historical identity from a current principal.
+    for owner in [&alice, &alice, &bob] {
+        assert!(matches!(
+            br.call(&BranchRpcReq::AdoptLegacyOwner {
+                branch_id: legacy_id.clone(),
+                owner: owner.clone(),
+            }),
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert!(matches!(
+        controller.call(&BranchRpcReq::OwnerInventory),
+        Err(Error::Unauthorized)
+    ));
+    assert!(
+        matches!(br.call(&BranchRpcReq::OwnerInventory)?, BranchRpcResp::Inventory(rows) if rows.frames.is_empty() && rows.stacks.is_empty())
+    );
     let view = legacy_shard.branch_store().open_view(&legacy_id, None)?;
     view.put(b"k1", b"v1")?;
     let raw_after = legacy_shard
@@ -2290,7 +2332,7 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
         .snapshot()?
         .get(&legacy_meta_key)?
         .expect("legacy branch meta exists");
-    assert_eq!(&raw_after[..6], b"GJBR02");
+    assert_eq!(&raw_after[..6], b"GJBR01");
 
     // Newly created owned branch writes GJBR02 and round-trips owner over RPC.
     let owned_id = BranchId::parse("owned-v2-branch")?;
@@ -2309,14 +2351,14 @@ fn single_node_startup_latches_gjbr02_and_persists_owned_branch_frames() -> Resu
     drop((view, legacy_shard));
     node.shutdown()?;
 
-    // Restart single-node agent and verify both owners survive with GJBR02 on disk.
+    // Restart single-node agent and verify the legacy branch stays ownerless.
     let restarted = AgentNode::start(mk_cfg())?;
     let br2 = pool.branch_client(restarted.rpc_addr(), Duration::from_secs(5))?;
     let BranchRpcResp::Branch(Some(got_legacy)) = br2.call(&BranchRpcReq::GetBranch(legacy_id))?
     else {
-        panic!("expected adopted legacy branch after restart");
+        panic!("expected ownerless legacy branch after restart");
     };
-    assert_eq!(got_legacy.owner.as_ref(), Some(&alice));
+    assert_eq!(got_legacy.owner, None);
     assert_eq!(got_legacy.overlay_key_count, 1);
 
     let BranchRpcResp::Branch(Some(got_owned)) = br2.call(&BranchRpcReq::GetBranch(owned_id))?

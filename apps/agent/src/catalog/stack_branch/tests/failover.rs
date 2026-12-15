@@ -57,16 +57,33 @@ fn plan_extents(node: &AgentNode) -> Result<Vec<ContentId>> {
 
 fn assert_no_member_state(node: &AgentNode) -> Result<()> {
     for shard in node.microstore_router().shards().iter() {
-        let state = shard
-            .snapshot()?
-            .scan_prefix(BRANCH_STATE_PREFIX, None, 2)?;
-        assert_eq!(
-            state.entries,
-            vec![(
-                contracts::branch_cow::BRANCH_CHILD_READY.to_vec(),
-                Vec::new()
-            )]
-        );
+        use contracts::table::decision::{BranchPhase, BranchReservation};
+        let snap = shard.snapshot()?;
+        let mut cursor = None;
+        let mut ready = false;
+        loop {
+            let page = snap.scan_prefix(BRANCH_STATE_PREFIX, cursor.as_deref(), 128)?;
+            for (key, bytes) in &page.entries {
+                if key == contracts::branch_cow::BRANCH_CHILD_READY {
+                    assert!(bytes.is_empty() && !ready);
+                    ready = true;
+                    continue;
+                }
+                // Only terminal ABA fences survive member cleanup.
+                let stamp = BranchReservation::decode(bytes)?;
+                assert_eq!(stamp.phase, BranchPhase::Deleting);
+                assert_eq!(stamp.placement.shard, shard.shard_id);
+                assert_eq!(
+                    *key,
+                    BranchReservation::stamp_key(&BranchId::parse(&stamp.branch)?)
+                );
+            }
+            let Some(next) = page.next_cursor.clone() else {
+                break;
+            };
+            cursor = Some(next);
+        }
+        assert!(ready);
     }
     Ok(())
 }
@@ -318,6 +335,14 @@ fn fork_req(id: &str) -> Result<CreateBranchReq> {
 #[test]
 fn children_survive_member_cleanup_and_takeover() -> Result<()> {
     let mut pair = k4::K4ReplicatedAgentPair::start("stack-child", 93)?;
+    let router = |node: &AgentNode| {
+        MicroStoreBranchRouter::new(
+            node.microstore_router(),
+            node.test_catalog(),
+            node.table_router().unwrap(),
+        )
+    };
+    let primary = router(pair.primary());
     let mut cases = Vec::new();
     for (i, shard) in pair
         .primary()
@@ -336,8 +361,13 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
         store.anchor_snapshot_cut(&stack, AsOfPoint::Latest, None, 1)?;
         let parent = fork_req(&format!("stk/{stack}/s3/00"))?;
         let id = parent.branch_id.clone();
-        let created = store.fenced_create_branch(&parent, &stack, 1)?;
-        assert_eq!(store.fenced_create_branch(&parent, &stack, 1)?, created);
+        let install = || {
+            primary.install_local(&parent, shard, Some(&stack), |store, hold| {
+                store.install_member(&parent, &stack, 1, None, hold, || Ok(()))
+            })
+        };
+        let created = install()?;
+        assert_eq!(install()?, created);
         assert!(matches!(
             store.delete_branch(&DeleteBranchReq {
                 branch_id: id.clone()
@@ -384,7 +414,9 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
         thread::scope(|threads| -> Result<()> {
             let cleanup = threads.spawn(|| {
                 start.wait();
-                store.fenced_delete_branch(&delete, &stack, 2, phase)
+                primary.release_local(&delete, shard, Some(&stack), |store, hold| {
+                    store.release_member(&delete, &stack, 2, phase, hold)
+                })
             });
             start.wait();
             store.create_branch(&sibling)?;
@@ -401,7 +433,9 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
         ));
     }
     assert_eq!(cases.len(), 4);
+    drop(primary);
     pair.restart(true)?;
+    let promoted = router(pair.primary());
     for (shard, (stack, phase, delete, children, foreign)) in pair
         .primary()
         .microstore_router()
@@ -421,21 +455,24 @@ fn children_survive_member_cleanup_and_takeover() -> Result<()> {
             Some(b"foreign".to_vec())
         );
         store.delete_branch(&other)?;
+        let release = || {
+            promoted.release_local(&delete, shard, Some(&stack), |store, hold| {
+                store.release_member(&delete, &stack, 3, phase, hold)
+            })
+        };
         for child in children {
-            assert!(matches!(
-                store.fenced_delete_branch(&delete, &stack, 3, phase),
-                Err(Error::Conflict(_))
-            ));
+            assert!(matches!(release(), Err(Error::Conflict(_))));
             assert_eq!(
                 store.open_view(&child, None)?.get(b"owned")?,
                 Some(b"parent".to_vec())
             );
             store.delete_branch(&DeleteBranchReq { branch_id: child })?;
         }
-        store.fenced_delete_branch(&delete, &stack, 3, phase)?;
+        release()?;
         store.release_snapshot_anchor(&stack, 3)?;
         shard.runtime().read_fence()?;
     }
+    drop(promoted);
     for node in [pair.primary(), pair.follower()] {
         k4::assert_zero_residual_storage(
             node,

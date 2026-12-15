@@ -778,7 +778,7 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
     })
     .unwrap();
     let owner = BranchOwner::try_from(&principal).unwrap();
-    assert_eq!(owner.as_str(), subject);
+    assert_eq!(owner.subject_id(), subject);
     owned.owner = Some(owner);
     assert_codec_contract(
         &owned,
@@ -833,6 +833,23 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
             matches!(decode_ref(&frame), Err(Error::Corruption(_))),
             "expected Corruption for bad GJBR02 owner {bad:?}"
         );
+    }
+    let old = craft_v2(1, Some("alice"));
+    let legacy = decode_ref(&old).unwrap();
+    assert!(!legacy.owner.as_ref().unwrap().is_qualified());
+    assert_eq!(
+        encode_branch_ref(&legacy, BranchFrameFormat::Gjbr02).unwrap(),
+        old
+    );
+    for (tag, raw) in [
+        (2, "alice"),
+        (1, "v1 https://issuer.test root sub alice"),
+        (3, "alice"),
+    ] {
+        assert!(matches!(
+            decode_ref(&craft_v2(tag, Some(raw))),
+            Err(Error::Corruption(_))
+        ));
     }
     let bad_tag = craft_v2(2, None);
     assert!(matches!(decode_ref(&bad_tag), Err(Error::Corruption(_))));

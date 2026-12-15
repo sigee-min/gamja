@@ -1,6 +1,6 @@
 [package]
 name = "gamja-agent"
-version = "0.1.1" # First agent release guaranteed to read GJBR02.
+version = "0.1.2" # First reader of qualified GJBR02 owners.
 edition.workspace = true
 license.workspace = true
 publish.workspace = true

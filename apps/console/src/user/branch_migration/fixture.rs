@@ -128,18 +128,61 @@ impl BranchMigrationFixture {
     }
 
     pub async fn seed_owner(&self, id: &BranchId) -> Result<BranchOwner> {
-        let owner = BranchOwner::parse(&self.alice.principal)?;
+        let owner = BranchOwner::try_from(
+            self.alice
+                .authz_principal
+                .as_ref()
+                .ok_or(model::Error::Unauthorized)?,
+        )?;
         self.ops
             .catalogs
             .owners
-            .save_legacy_branch_owner(id.as_str(), owner.as_str().as_bytes())?;
-        assert!(
+            .save_legacy_branch_owner(id.as_str(), self.alice.principal.as_bytes())?;
+        assert!(matches!(
             self.ops
                 .validate_user_branch_selector(&self.alice, Some(id.as_str()))
-                .await
-                .is_ok()
-        );
+                .await,
+            Err(crate::user_ops::UserApiError::Forbidden(_))
+        ));
         Ok(owner)
+    }
+
+    pub fn interrupt_retirement(&self, id: &BranchId) -> Result<contracts::branch::OrphanHold> {
+        let catalogs = &self.ops.catalogs;
+        let value = self.alice.principal.as_bytes();
+        catalogs
+            .owners
+            .save_legacy_branch_owner(id.as_str(), value)?;
+        catalogs.owners.record_branch_delete(id)?;
+        let observation = LegacyObservation::new(id.clone(), value);
+        let hold = catalogs
+            .branches
+            .inspect_orphan(&observation)?
+            .ok_or(model::Error::NotFound)?;
+        catalogs.owners.consume_legacy_row(&hold, value, &|| {
+            assert_eq!(
+                catalogs.branches.inspect_orphan(&observation)?.as_ref(),
+                Some(&hold)
+            );
+            Ok(())
+        })?;
+        assert!(
+            catalogs
+                .owners
+                .find_legacy_branch_owner(id.as_str())?
+                .is_none()
+        );
+        assert!(!catalogs.owners.branch_owner_migration_done()?);
+        Ok(hold)
+    }
+
+    pub async fn recover_retirement(&self) -> Result<()> {
+        assert_eq!(
+            self.ops.run_branch_owner_migration().await?,
+            MigrationOutcome::AlreadyDone
+        );
+        assert!(self.ops.catalogs.owners.branch_owner_migration_done()?);
+        Ok(())
     }
 
     pub async fn migrate(&self) -> Result<()> {
@@ -148,7 +191,7 @@ impl BranchMigrationFixture {
             MigrationOutcome::Unresolved
         );
         let metrics = self.ops.branch_migration_metrics();
-        assert_eq!(metrics.conflict_total.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.unqualified_total.load(Ordering::Relaxed), 1);
         assert_eq!(metrics.missing_branch_total.load(Ordering::Relaxed), 0);
         Ok(())
     }

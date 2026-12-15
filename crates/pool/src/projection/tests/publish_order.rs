@@ -8,7 +8,7 @@ use contracts::{
     branch::{
         BranchScope, BranchStatus, CreateBranchReq, DeleteBranchReq, MergeBranchReq, MergeStrategy,
     },
-    storage::{KvBatchOp, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
+    storage::{KvBatchOp, KvCommitStatus, KvDurabilityPort, Tkv1Limits, decode_tkv1_ops},
 };
 use std::{
     path::Path,
@@ -72,6 +72,11 @@ impl KvDurabilityPort for FaultyDurability {
             return Err(Error::resource_exhausted("injected: write rejected"));
         }
         Ok(())
+    }
+
+    fn commit_conditional_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
+        assert!(!self.commit_kv_ops(scope, encoded)?);
+        Ok(KvCommitStatus::Unbridged)
     }
 
     fn commit_kv_ops(&self, _scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
@@ -788,6 +793,62 @@ impl RoutingProbe {
     fn take_trace(&self) -> RouteTrace {
         std::mem::take(&mut *self.trace.lock())
     }
+
+    fn approve(&self, scope_id: u64, encoded_ops: &[u8], conditional: bool) -> Result<bool> {
+        assert_eq!(scope_id, 0);
+        let ops = decode_tkv1_ops(
+            encoded_ops,
+            &Tkv1Limits::default(),
+            crate::approval::is_allowed_tkv1_kv_key,
+        )?;
+        let mut trace = self.trace.lock();
+        assert_eq!(trace.events, ["before"]);
+        trace.events.push("approval");
+        let mutations = if conditional {
+            let id = BranchId::parse("route-catalog")?;
+            let [
+                KvBatchOp::AssertAbsent(meta),
+                KvBatchOp::AssertAbsent(stamp),
+                rest @ ..,
+            ] = ops.as_slice()
+            else {
+                panic!("catalog create must guard both the frame and reservation");
+            };
+            assert_eq!(*meta, branch::keys::branch_meta_key(&id));
+            assert_eq!(
+                *stamp,
+                contracts::table::decision::BranchReservation::stamp_key(&id)
+            );
+            rest
+        } else {
+            ops.as_slice()
+        };
+        for op in mutations {
+            match *op {
+                KvBatchOp::Put(k, v) => trace.batch.push((k.to_vec(), Some(v.to_vec()))),
+                KvBatchOp::Delete(k) => trace.batch.push((k.to_vec(), None)),
+                _ => panic!("unexpected precondition in mutations"),
+            }
+        }
+        assert!(!trace.batch.is_empty());
+        if self.outcome.approved() {
+            assert!(crate::approval::table_kv::apply_tkv1_bytes(
+                &self.store,
+                encoded_ops
+            )?);
+            // A second local apply after a projected approval would repopulate the WAL
+            // overlay or advance the CoW generation. Neither is permitted.
+            self.store.flush_delta_overlay()?;
+            trace.approved_generation = Some(self.store.generation()?);
+        }
+        if matches!(
+            self.outcome,
+            RouteOutcome::ApprovalLost | RouteOutcome::ApprovalLanded
+        ) {
+            return Err(Error::outcome_unknown("injected approval outcome unknown"));
+        }
+        Ok(self.outcome.approved())
+    }
 }
 
 impl KvDurabilityPort for RoutingProbe {
@@ -802,45 +863,16 @@ impl KvDurabilityPort for RoutingProbe {
         Ok(())
     }
 
-    fn commit_kv_ops(&self, scope_id: u64, encoded_ops: &[u8]) -> Result<bool> {
-        assert_eq!(scope_id, 0);
-        let ops = decode_tkv1_ops(
-            encoded_ops,
-            &Tkv1Limits::default(),
-            crate::approval::is_allowed_tkv1_kv_key,
-        )?;
-        let mut trace = self.trace.lock();
-        assert_eq!(trace.events, ["before"]);
-        trace.events.push("approval");
-        let local: Vec<KvOp<'_>> = ops
-            .iter()
-            .map(|op| match *op {
-                KvBatchOp::Put(k, v) => {
-                    trace.batch.push((k.to_vec(), Some(v.to_vec())));
-                    KvOp::Put(k, v)
-                }
-                KvBatchOp::Delete(k) => {
-                    trace.batch.push((k.to_vec(), None));
-                    KvOp::Delete(k)
-                }
-                _ => panic!("pure KV route must not emit preconditions"),
-            })
-            .collect();
-        assert!(!local.is_empty());
-        if self.outcome.approved() {
-            self.store.commit_kv_ops(&local, crate::WRITE_WAIT)?;
-            // A second local apply after a projected approval would repopulate the WAL
-            // overlay or advance the CoW generation. Neither is permitted.
-            self.store.flush_delta_overlay()?;
-            trace.approved_generation = Some(self.store.generation()?);
-        }
-        if matches!(
-            self.outcome,
-            RouteOutcome::ApprovalLost | RouteOutcome::ApprovalLanded
-        ) {
-            return Err(Error::outcome_unknown("injected approval outcome unknown"));
-        }
-        Ok(self.outcome.approved())
+    fn commit_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<bool> {
+        self.approve(scope, encoded, false)
+    }
+
+    fn commit_conditional_kv_ops(&self, scope: u64, encoded: &[u8]) -> Result<KvCommitStatus> {
+        Ok(if self.approve(scope, encoded, true)? {
+            KvCommitStatus::Committed
+        } else {
+            KvCommitStatus::Unbridged
+        })
     }
 
     fn after_commit(&self, scope_id: u64, generation: u64) -> Result<()> {

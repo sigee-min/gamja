@@ -19,13 +19,13 @@ use branch::{
 };
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus,
-        CreateBranchReq, DeleteBranchReq,
+        AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus, CreateBranchReq, DeleteBranchReq,
     },
     branch_cow::pins::HistoryPinKind,
+    table::decision::{BranchPhase, BranchReservation},
 };
 use model::{DatasetId, Error, Result};
-use volume::Snapshot;
+use volume::{KvGuard, KvOp, Snapshot};
 
 impl BranchStore {
     /// Record a timestamp-to-generation index entry for `AsOfPoint::TimestampMs` time-travel.
@@ -114,7 +114,7 @@ impl BranchStore {
 
     /// Create a new branch in a single atomic metadata transaction (`O(1)`, 0 data bytes copied).
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
-        self.create_branch_inner(req, None, None, || self.now_ms())
+        self.create_embedded(req, None)
     }
 
     pub fn create_branch_for_dataset(
@@ -122,21 +122,88 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: DatasetId,
     ) -> Result<BranchRef> {
-        self.create_branch_inner(req, Some(dataset), None, || self.now_ms())
+        self.create_embedded(req, Some(dataset))
+    }
+
+    fn create_embedded(
+        &self,
+        req: &CreateBranchReq,
+        dataset: Option<DatasetId>,
+    ) -> Result<BranchRef> {
+        keys::require_unmanaged(&req.branch_id)?;
+        let writer = self.frame_format.mounted_writer()?;
+        let hold = writer
+            .as_ref()
+            .map(|port| port.reserve_install(req, self.store.id(), &[]))
+            .transpose()?
+            .flatten();
+        let branch = self.create_routed_branch(req, dataset, hold.as_ref(), || Ok(()))?;
+        if let Some((port, install)) = writer.zip(hold) {
+            install
+                .successor(BranchPhase::Live)?
+                .publish(port.as_ref(), Some(&install))?;
+        }
+        Ok(branch)
+    }
+
+    /// The local inventory check runs under the shared Pool/SQL catalog lock.
+    /// Callers must resolve remote decisions before entering this method.
+    pub fn create_routed_branch(
+        &self,
+        req: &CreateBranchReq,
+        dataset: Option<DatasetId>,
+        hold: Option<&BranchReservation>,
+        check_local: impl FnOnce() -> Result<()>,
+    ) -> Result<BranchRef> {
+        self.create_branch_inner(req, dataset, None, hold, || self.now_ms(), check_local)
     }
 
     /// One coordinator timestamp identifies the fork across local generations.
-    pub fn create_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<BranchRef> {
+    pub fn create_table_fork(
+        &self,
+        req: &CreateBranchReq,
+        hold: &BranchReservation,
+        check_local: impl FnOnce() -> Result<()>,
+    ) -> Result<BranchRef> {
         if !matches!(req.scope, BranchScope::Table(_)) {
             return Err(Error::InvalidArgument("expected table scope".into()));
         }
-        self.create_branch_inner(req, None, None, || created_ms)
+        let fork = hold
+            .fork
+            .as_deref()
+            .ok_or_else(|| Error::conflict("missing fork binding"))?;
+        let snap = self.store.snapshot()?;
+        let stamp = snap.get_with(
+            &BranchReservation::stamp_key(&req.branch_id),
+            BranchReservation::decode,
+        )?;
+        if stamp.as_ref() == Some(hold) {
+            self.verify_table_fork(req, hold)?;
+            return get_branch_from_snapshot(&snap, &req.branch_id);
+        }
+        drop(snap);
+        self.create_branch_inner(req, None, None, Some(hold), || fork.created_ms, check_local)
     }
 
     /// A latest fork is publishable only if no owner advanced between its
     /// snapshot and the last owner's capture. Historical cuts are immutable.
-    pub fn verify_table_fork(&self, req: &CreateBranchReq, created_ms: u64) -> Result<()> {
+    pub fn verify_table_fork(&self, req: &CreateBranchReq, hold: &BranchReservation) -> Result<()> {
+        let created_ms = hold
+            .fork
+            .as_deref()
+            .ok_or_else(|| Error::conflict("missing fork binding"))?
+            .created_ms;
         let snap = self.store.snapshot()?;
+        if snap
+            .get_with(
+                &BranchReservation::stamp_key(&req.branch_id),
+                BranchReservation::decode,
+            )?
+            .as_ref()
+            != Some(hold)
+        {
+            return Err(Error::conflict("table fork incarnation changed"));
+        }
         let meta = get_branch_from_snapshot(&snap, &req.branch_id)?;
         let state = read_internal_state_snap(&snap, &req.branch_id, meta.base_generation)?;
         if meta.created_at_ms != created_ms
@@ -163,13 +230,6 @@ impl BranchStore {
         Ok(())
     }
 
-    pub(super) fn branch_create_format(&self) -> Result<BranchFrameFormat> {
-        match self.frame_format.current() {
-            BranchFrameFormat::Gjbr01 => Err(Error::FeatureNotActive),
-            BranchFrameFormat::Gjbr02 => Ok(BranchFrameFormat::Gjbr02),
-        }
-    }
-
     /// Temporary rollback pins share the durable member identity, but
     /// resolve an explicit historical generation after anchor release.
     pub fn create_restore_pin(
@@ -177,8 +237,17 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
         stack: &str,
+        hold: Option<&BranchReservation>,
+        check_local: impl FnOnce() -> Result<()>,
     ) -> Result<BranchRef> {
-        self.create_branch_inner(req, dataset, Some(stack), || self.now_ms())
+        self.create_branch_inner(
+            req,
+            dataset,
+            Some(stack),
+            hold,
+            || self.now_ms(),
+            check_local,
+        )
     }
 
     pub fn verify_restore_pin(&self, stack: &str, meta: &BranchRef) -> Result<()> {
@@ -190,7 +259,9 @@ impl BranchStore {
         req: &CreateBranchReq,
         dataset: Option<DatasetId>,
         stack: Option<&str>,
+        hold: Option<&BranchReservation>,
         timestamp: impl FnOnce() -> u64,
+        check_local: impl FnOnce() -> Result<()>,
     ) -> Result<BranchRef> {
         req.validate()?;
         keys::require_unmanaged(&req.branch_id)?;
@@ -199,7 +270,7 @@ impl BranchStore {
                 "database branches require the RDB owner".into(),
             ));
         }
-        let frame_format = self.branch_create_format()?;
+        let frame_format = self.frame_format.create_format(req.owner.as_ref())?;
         // Write-through fail-closed transition BEFORE settling pending approval-journal objects
         // and committing the pin transaction so no concurrent small PUT or block write can ever
         // observe stale `ABSENT` or bypass `MetadataStore` COW history.
@@ -209,6 +280,14 @@ impl BranchStore {
             return Err(err);
         }
         let _catalog_guard = lock_catalog();
+        if let Err(err) = self
+            .frame_format
+            .check_admission(hold)
+            .and_then(|()| check_local())
+        {
+            self.pin_cache.note_pin_deleted();
+            return Err(err);
+        }
         let _parent_guard = req
             .parent_branch
             .as_ref()
@@ -221,6 +300,12 @@ impl BranchStore {
                 return Err(err);
             }
         };
+        let stamp_key = BranchReservation::stamp_key(&req.branch_id);
+        let previous = snap.get_with(&stamp_key, BranchReservation::decode)?;
+        if let Err(e) = BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold) {
+            self.pin_cache.note_pin_deleted();
+            return Err(e);
+        }
         let now_ms = timestamp();
         let resolved_as_of_gen = match req.as_of {
             Some(AsOfPoint::Generation(g)) => {
@@ -339,13 +424,23 @@ impl BranchStore {
             ));
         }
 
-        let result = match dataset {
-            Some(dataset) => self.commit_history_pins(
-                &[dataset],
-                &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
-            ),
-            None => commit_branch_ops(&self.store, self.bridge(), &ops, true),
-        };
+        let prior = previous
+            .as_ref()
+            .map(BranchReservation::encode)
+            .transpose()?;
+        if let Some(hold) = hold {
+            ops.push(OwnedKvOp::Put(stamp_key.clone(), hold.encode()?));
+        }
+        let result = self.commit_catalog_changes(
+            dataset.as_slice(),
+            &[
+                KvGuard::Absent(&keys::branch_meta_key(&req.branch_id)),
+                prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
+                    KvGuard::Equal(&stamp_key, v)
+                }),
+            ],
+            &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
+        );
         if result.is_err() {
             // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
             // write re-verifies once and avoids staying stuck in `PRESENT`.
@@ -363,20 +458,57 @@ impl BranchStore {
     ///    resumable on retry or restart via [`Self::resume_pending_deletions`]).
     /// 3. Atomically delete pin, meta, and state markers.
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        self.delete_catalog_branch(req, None, None)
+        keys::require_unmanaged(&req.branch_id)?;
+        if let Some(port) = self.frame_format.mounted_writer()?
+            && let Some(stamp) = self.store.snapshot()?.get_with(
+                &BranchReservation::stamp_key(&req.branch_id),
+                BranchReservation::decode,
+            )?
+        {
+            if stamp.fork.is_some() || stamp.branch != req.branch_id.as_str() {
+                return Err(Error::conflict("wrong branch owner"));
+            }
+            let Some(release) = port.release_from_stamp(stamp, self.store.id())? else {
+                return Ok(());
+            };
+            self.delete_routed_branch(req, Some(&release))?;
+            release
+                .successor(BranchPhase::Vacant)?
+                .publish(port.as_ref(), Some(&release))?;
+            return Ok(());
+        }
+        self.delete_routed_branch(req, None)
+    }
+
+    pub fn delete_routed_branch(
+        &self,
+        req: &DeleteBranchReq,
+        hold: Option<&BranchReservation>,
+    ) -> Result<()> {
+        self.delete_catalog_branch(req, None, None, hold)
     }
 
     pub fn release_table_fork(
         &self,
         req: &DeleteBranchReq,
         table: &str,
-        created_ms: u64,
+        hold: &BranchReservation,
     ) -> Result<()> {
-        self.delete_catalog_branch(req, Some((table, created_ms)), None)
+        let created_ms = hold
+            .fork
+            .as_deref()
+            .ok_or_else(|| Error::conflict("missing fork binding"))?
+            .created_ms;
+        self.delete_catalog_branch(req, Some((table, created_ms)), None, Some(hold))
     }
 
-    pub fn release_restore_pin(&self, req: &DeleteBranchReq, stack: &str) -> Result<()> {
-        self.delete_catalog_branch(req, None, Some(stack))
+    pub fn release_restore_pin(
+        &self,
+        req: &DeleteBranchReq,
+        stack: &str,
+        hold: Option<&BranchReservation>,
+    ) -> Result<()> {
+        self.delete_catalog_branch(req, None, Some(stack), hold)
     }
 
     fn delete_catalog_branch(
@@ -384,6 +516,7 @@ impl BranchStore {
         req: &DeleteBranchReq,
         expected: Option<(&str, u64)>,
         stack: Option<&str>,
+        hold: Option<&BranchReservation>,
     ) -> Result<()> {
         req.validate()?;
         keys::require_unmanaged(&req.branch_id)?;
@@ -394,8 +527,26 @@ impl BranchStore {
             self.bridge(),
             req.branch_id.as_str(),
         )?;
+        let stamp_key = BranchReservation::stamp_key(&req.branch_id);
+        let stamp = snap_check.get_with(&stamp_key, BranchReservation::decode)?;
+        // Cleanup removes the frame but retains its release stamp. Only
+        // that exact deletion can acknowledge a missing frame.
         let (branch_ref, stored) =
-            branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
+            match branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id) {
+                Err(Error::NotFound)
+                    if stack.is_none()
+                        && let Some(row) = hold
+                        && row.phase == BranchPhase::Deleting
+                        && row.branch == req.branch_id.as_str()
+                        && row.fork.is_some() == expected.is_some()
+                        && stamp.as_ref() == Some(row) =>
+                {
+                    return Ok(());
+                }
+                result => result?,
+            };
+        let deleting = branch_ref.status == BranchStatus::Deleted;
+        BranchReservation::check_release(&req.branch_id, stamp.as_ref(), hold, deleting)?;
         if let Some(stack) = stack {
             keys::verify_member(&snap_check, stack, &branch_ref)?;
         } else if snap_check
@@ -433,19 +584,41 @@ impl BranchStore {
                 ));
             }
             drop(snap_check);
-            // Durable fence: mark branch as Deleted in catalog BEFORE deleting any overlay keys.
-            let mut fenced = branch_ref.clone();
-            fenced.status = BranchStatus::Deleted;
-            let meta_key = keys::branch_meta_key(&req.branch_id);
-            let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
-            let fence_ops = [
-                OwnedKvOp::Put(meta_key, encoded),
-                OwnedKvOp::Delete(keys::fork_timestamp_key(&branch_ref)),
-            ];
-            commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
+            self.mark_deleted(&branch_ref, stored, None, stamp.as_ref().zip(hold))?;
         }
 
         self.finalize_fenced_branch_delete(&branch_ref)
+    }
+
+    pub(super) fn mark_deleted(
+        &self,
+        branch_ref: &BranchRef,
+        stored: contracts::branch::BranchFrameFormat,
+        anchor: Option<KvGuard<'_>>,
+        transition: Option<(&BranchReservation, &BranchReservation)>,
+    ) -> Result<()> {
+        let key = keys::branch_meta_key(&branch_ref.branch_id);
+        let prior = encode_branch_ref(branch_ref, stored)?;
+        let mut fenced = branch_ref.clone();
+        fenced.status = BranchStatus::Deleted;
+        let encoded = encode_branch_rewrite(
+            &fenced,
+            stored,
+            self.frame_format.write_format(fenced.owner.as_ref())?,
+        )?;
+        let mut guards = vec![KvGuard::Equal(&key, &prior)];
+        guards.extend(anchor);
+        let fork = keys::fork_timestamp_key(branch_ref);
+        let mut ops = vec![KvOp::Put(&key, &encoded), KvOp::Delete(&fork)];
+        let (stamp_key, before, after);
+        if let Some((old, next)) = transition {
+            stamp_key = BranchReservation::stamp_key(&branch_ref.branch_id);
+            before = old.encode()?;
+            after = next.encode()?;
+            guards.push(KvGuard::Equal(&stamp_key, &before));
+            ops.push(KvOp::Put(&stamp_key, &after));
+        }
+        self.commit_catalog_changes(&[], &guards, &ops)
     }
 
     /// Resume and finalize any branch deletions that were durably fenced (`BranchStatus::Deleted`)
@@ -502,6 +675,13 @@ impl BranchStore {
             self.bridge(),
             branch_ref.branch_id.as_str(),
         )?;
+        let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
+        let tombstone = snap_check.get(&meta_key)?.ok_or(Error::NotFound)?;
+        let mut expected = branch_ref.clone();
+        expected.status = BranchStatus::Deleted;
+        if decode_ref(tombstone.as_slice())? != expected {
+            return Err(Error::conflict("deletion fence changed"));
+        }
         drop(snap_check);
 
         self.cleanup_fork_writes()?;
@@ -516,12 +696,11 @@ impl BranchStore {
         }
 
         // Atomically drop pin marker, fenced catalog tombstone, and state marker.
-        let meta_key = keys::branch_meta_key(&branch_ref.branch_id);
         let snap = self.store.snapshot()?;
         // The catalog lock spans the fence and drain, including startup replay.
         // Release exactly the generation of the member we fenced.
         let mut final_ops = vec![
-            OwnedKvOp::Delete(meta_key),
+            OwnedKvOp::Delete(meta_key.clone()),
             OwnedKvOp::Delete(keys::branch_state_key(&branch_ref.branch_id)),
             OwnedKvOp::Delete(keys::branch_merge_binding_key(&branch_ref.branch_id)),
         ];
@@ -558,7 +737,14 @@ impl BranchStore {
             }
             final_ops.push(OwnedKvOp::Delete(edge));
         }
-        commit_branch_ops(&self.store, self.bridge(), &final_ops, true)?;
+        self.commit_catalog_changes(
+            &[],
+            &[KvGuard::Equal(&meta_key, tombstone.as_slice())],
+            &final_ops
+                .iter()
+                .map(OwnedKvOp::as_kv_op)
+                .collect::<Vec<_>>(),
+        )?;
         self.pin_cache.note_pin_deleted();
         Ok(())
     }

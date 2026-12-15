@@ -307,6 +307,7 @@ pub(super) fn sql_stack(
     );
 
     let (_ext, db) = build_rdb_extension(RdbExtensionDeps {
+        branch_writer: tables.clone(),
         microstore_router: router.clone(),
         slab: slab.clone(),
         table: tables.clone(),
@@ -1195,8 +1196,9 @@ fn main_restore_points_page_and_retire_only_the_admitted_incarnation() {
     assert_eq!(page.items, std::slice::from_ref(&first));
     assert!(page.next_cursor.is_some());
     for foreign in [
-        StackAuthContext::new("alice", "other", "us-east-1"),
-        StackAuthContext::new("alice", "root", "eu-west-1"),
+        alice_in("https://other.test", "root", "us-east-1"),
+        alice_in("https://issuer.test", "other", "us-east-1"),
+        alice_in("https://issuer.test", "root", "eu-west-1"),
     ] {
         assert!(list(foreign.clone(), None).unwrap().items.is_empty());
         assert!(list(foreign, page.next_cursor.clone()).is_err());
@@ -1303,6 +1305,19 @@ fn restore_point_fork_holds_original_cut_across_restart_and_lost_reply() {
     let fork = fx.stack.fork_restore_point(request(main())).unwrap();
     assert_eq!(fork.state, StackState::Ready);
     assert_eq!(fx.stack.fork_restore_point(request(main())).unwrap(), fork);
+    let mut same_owner = alice_ctx();
+    same_owner.principal = "alice-renewed-session".into();
+    let replay = rt
+        .block_on(
+            ForkRestorePoint {
+                point: point.name.clone(),
+                stack_id: point.stack_id.clone(),
+                destination: "fork".into(),
+            }
+            .authorize_main(same_owner, main(), &ALLOW),
+        )
+        .unwrap();
+    assert_eq!(fx.stack.fork_restore_point(replay).unwrap(), fork);
     assert_eq!(fork.as_of_ms, point.as_of_ms);
     for (m, source) in fork.members.iter().zip(&original.members) {
         assert_ne!(m.branch_id, source.branch_id);

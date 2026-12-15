@@ -16,10 +16,18 @@ pub struct DecisionStore<'a> {
 
 impl DecisionPort for DecisionStore<'_> {
     fn decision(&self, request: &DecisionRequest) -> Result<DecisionReply> {
-        if !request.is_valid() {
+        if !request.is_valid()
+            || matches!(request, DecisionRequest::Branch { request, .. }
+            if matches!(request.as_ref(), BranchDecision::Probe { .. }))
+        {
             return Ok(DecisionReply::Rejected);
         }
         let local = self.directory.decision_authority().map_err(unknown)?;
+        if let DecisionRequest::Branch { authority, .. } = request
+            && *authority != local
+        {
+            return Err(Error::outcome_unknown("wrong branch decision authority"));
+        }
         if let Some(bound) = request.id().and_then(|id| id.authority)
             && !local.is_some_and(|a| a.group == bound.group && a.term >= bound.term)
         {
@@ -49,11 +57,10 @@ impl DecisionStore<'_> {
     fn execute(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let spec = platform_specs::tx_decisions_spec();
         let name = TableName::parse(&spec.name)?;
-        // Only Reserve provisions a missing table. Existing authorities upgrade
+        // Only initial reservations and projection discovery provision a missing table. Existing authorities upgrade
         // in place through the engine's checkpointed platform migration.
         let existing = self.directory.get_table_schema_by_name(&name);
-        let provision = matches!(existing, Err(Error::NotFound))
-            && matches!(request, DecisionRequest::Reserve(_));
+        let provision = matches!(existing, Err(Error::NotFound)) && request.provisions_table();
         let resume = existing
             .as_ref()
             .is_err_and(|e| TableConflict::of(e) == Some(TableConflict::ItemLocked));
@@ -82,6 +89,7 @@ impl DecisionStore<'_> {
             id: schema.id,
         };
         match request {
+            DecisionRequest::Branch { request, .. } => rows.branch(request),
             DecisionRequest::Unresolved { cursor, limit } => rows.page(*cursor, *limit),
             DecisionRequest::Lookup(id) => {
                 Ok(rows.get(*id)?.map_or(DecisionReply::Absent, |row| {
@@ -144,8 +152,7 @@ impl DecisionStore<'_> {
                     // rejection still needs a durable abort against the exact
                     // undecided generation. Never infer abort from an error.
                     if rows.write(
-                        &record,
-                        record.encode()?,
+                        record.decision_item(record.encode()?),
                         Some(expected.clone()),
                         Some(deadline),
                     )? {
@@ -210,6 +217,99 @@ fn key(id: DecisionId) -> TableKey {
 }
 
 impl Rows<'_> {
+    fn branch(&self, request: &BranchDecision) -> Result<DecisionReply> {
+        let bucket = vec![request.bucket()];
+        let key = request.key();
+        let row = self
+            .table
+            .get_item(&GetItemReq {
+                table_id: self.id,
+                key: TableKey {
+                    pk: KeyScalar::Binary(bucket.clone()),
+                    sk: Some(KeyScalar::Binary(key.clone())),
+                },
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item;
+        let raw = if let Some(mut item) = row {
+            let Some(AttributeValue::B(raw)) = item.remove("evidence") else {
+                return Err(Error::corruption("missing reservation evidence"));
+            };
+            if item.len() != 2
+                || item.get("bucket") != Some(&AttributeValue::B(bucket.clone()))
+                || item.get("logical_id") != Some(&AttributeValue::B(key.clone()))
+            {
+                return Err(Error::corruption("invalid reservation key"));
+            }
+            Some(raw)
+        } else {
+            None
+        };
+        let (current, expected, next) = match request {
+            BranchDecision::ProjectionRead(_) | BranchDecision::ProjectionCas { .. } => {
+                let pin = raw
+                    .as_deref()
+                    .map(ProjectionClaim::decode)
+                    .transpose()?
+                    .map(Box::new);
+                if pin
+                    .as_ref()
+                    .is_some_and(|p| p.id.as_str() != request.logical_id())
+                {
+                    return Err(Error::corruption("wrong projection claim"));
+                }
+                let BranchDecision::ProjectionCas { expected, next } = request else {
+                    return Ok(DecisionReply::Projection(pin));
+                };
+                (
+                    DecisionReply::Projection(pin),
+                    DecisionReply::Projection(expected.clone()),
+                    DecisionReply::Projection(Some(next.clone())),
+                )
+            }
+            _ => {
+                let row = raw.as_deref().map(BranchReservation::decode).transpose()?;
+                if row
+                    .as_ref()
+                    .is_some_and(|r| r.branch != request.logical_id())
+                {
+                    return Err(Error::corruption("wrong branch reservation"));
+                }
+                let BranchDecision::CompareExchange { expected, next } = request else {
+                    return Ok(DecisionReply::Branch(row));
+                };
+                (
+                    DecisionReply::Branch(row),
+                    DecisionReply::Branch(expected.as_deref().cloned()),
+                    DecisionReply::Branch(Some(next.clone())),
+                )
+            }
+        };
+        if current == next {
+            return Ok(current);
+        }
+        if current != expected {
+            return Ok(DecisionReply::Rejected);
+        }
+        let bytes = match &next {
+            DecisionReply::Branch(Some(r)) => r.encode()?,
+            DecisionReply::Projection(Some(p)) => p.encode()?,
+            _ => return Err(Error::corruption("missing reservation mutation")),
+        };
+        let item = Item::from([
+            ("bucket".into(), AttributeValue::B(bucket)),
+            ("logical_id".into(), AttributeValue::B(key)),
+            ("evidence".into(), AttributeValue::B(bytes)),
+        ]);
+        if self.write(item, raw, None)? {
+            Ok(next)
+        } else {
+            Ok(DecisionReply::Rejected)
+        }
+    }
+
     fn required(&self, id: DecisionId) -> Result<DecisionEvidence> {
         self.get(id)?.ok_or(Error::NotFound)
     }
@@ -241,13 +341,12 @@ impl Rows<'_> {
         encoded: Vec<u8>,
         expected: Option<Vec<u8>>,
     ) -> Result<bool> {
-        self.write(record, encoded, expected, None)
+        self.write(record.decision_item(encoded), expected, None)
     }
 
     fn write(
         &self,
-        record: &DecisionRecord,
-        encoded: Vec<u8>,
+        item: Item,
         expected: Option<Vec<u8>>,
         deadline: Option<model::KvCommitDeadline>,
     ) -> Result<bool> {
@@ -265,7 +364,7 @@ impl Rows<'_> {
         };
         let req = PutItemReq {
             table_id: self.id,
-            item: record.decision_item(encoded),
+            item,
             condition: Some(condition),
             return_values: ReturnValues::None,
         };

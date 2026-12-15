@@ -6,6 +6,26 @@ use crate::table::{
 };
 use model::{Error, Result};
 
+impl ProjectionClaim {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode_framed(FrameKind::Decision, |w| w.write_claim(self))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        decode_framed(bytes, FrameKind::Decision, |r| r.read_claim())
+    }
+}
+
+impl BranchReservation {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        encode_framed(FrameKind::Decision, |w| w.write_branch(self))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        decode_framed(bytes, FrameKind::Decision, |r| r.read_branch())
+    }
+}
+
 impl DecisionRecord {
     /// A full replacement removes the sparse LSI entry in the final acknowledgment CAS.
     pub fn decision_item(&self, encoded: Vec<u8>) -> Item {
@@ -115,6 +135,61 @@ impl Writer<'_> {
         id.encode_into(self.buf);
         Ok(())
     }
+    fn write_authority(&mut self, authority: &DecisionAuthority) -> Result<()> {
+        self.buf.extend_from_slice(&authority.group.0);
+        self.u64(authority.term.get());
+        Ok(())
+    }
+
+    fn write_claim(&mut self, record: &ProjectionClaim) -> Result<()> {
+        record.validate()?;
+        self.u8(3);
+        self.str(record.id.as_str())?;
+        self.u64(record.revision);
+        self.u64(record.incarnation);
+        self.buf.extend_from_slice(&record.operation);
+        self.buf.extend_from_slice(&record.fingerprint);
+        self.write_placement(record.placement, record.phase)?;
+        self.opt(record.origin.as_deref(), Self::write_branch)
+    }
+    fn write_placement(&mut self, placement: BranchPlacement, phase: BranchPhase) -> Result<()> {
+        self.write_authority(&placement.participant)?;
+        self.u32(placement.shard);
+        self.u64(placement.epoch);
+        self.u64(placement.revision);
+        self.u8(match phase {
+            BranchPhase::Inspect => 0,
+            BranchPhase::Creating => 1,
+            BranchPhase::Live => 2,
+            BranchPhase::Deleting => 3,
+            BranchPhase::Vacant => 4,
+        });
+        Ok(())
+    }
+    fn write_branch(&mut self, record: &BranchReservation) -> Result<()> {
+        record.validate()?;
+        self.u8(match (record.fork.is_some(), record.retirement.is_some()) {
+            (false, false) => 1,
+            (true, false) => 2,
+            (false, true) => 4,
+            (true, true) => 5,
+        });
+        self.str(&record.branch)?;
+        self.u64(record.revision);
+        self.u64(record.incarnation);
+        self.buf.extend_from_slice(&record.operation);
+        self.write_placement(record.placement, record.phase)?;
+        if let Some(fork) = &record.fork {
+            self.u64(fork.created_ms);
+            self.u64(fork.schema);
+            self.write_directory(&fork.directory)?;
+        }
+        if let Some(digest) = &record.retirement {
+            self.buf.extend_from_slice(digest);
+        }
+        Ok(())
+    }
+
     fn write_cursor(&mut self, cursor: &DecisionCursor) -> Result<()> {
         self.u8(cursor.bucket);
         self.opt(cursor.after.as_ref(), Self::write_id)
@@ -160,6 +235,49 @@ impl Writer<'_> {
             return Err(Error::InvalidArgument("invalid decision request".into()));
         }
         match request {
+            DecisionRequest::Branch { authority, request } => {
+                self.u8(5);
+                self.opt(authority.as_ref(), Self::write_authority)?;
+                match request.as_ref() {
+                    BranchDecision::ProjectionRead(id) => {
+                        self.u8(3);
+                        self.str(id.as_str())
+                    }
+                    BranchDecision::ProjectionCas { expected, next } => {
+                        self.u8(4);
+                        self.opt(expected.as_deref(), Self::write_claim)?;
+                        self.write_claim(next)
+                    }
+                    BranchDecision::Probe {
+                        hold,
+                        epoch,
+                        revision,
+                    } => {
+                        match hold.as_ref() {
+                            InventoryHold::Branch(b) => {
+                                self.u8(2);
+                                self.write_branch(b)?;
+                            }
+                            InventoryHold::Projection(p) => {
+                                self.u8(5);
+                                self.write_claim(p)?;
+                            }
+                        }
+                        self.u64(*epoch);
+                        self.u64(*revision);
+                        Ok(())
+                    }
+                    BranchDecision::Read(id) => {
+                        self.u8(0);
+                        self.str(id)
+                    }
+                    BranchDecision::CompareExchange { expected, next } => {
+                        self.u8(1);
+                        self.opt(expected.as_deref(), Self::write_branch)?;
+                        self.write_branch(next)
+                    }
+                }
+            }
             DecisionRequest::Reserve(r) => {
                 self.u8(0);
                 self.write_reservation(r)
@@ -209,12 +327,41 @@ impl Writer<'_> {
                     r.validate()?;
                 }
             }
-            DecisionReply::Absent | DecisionReply::Rejected => {}
+            DecisionReply::BranchInventory { .. }
+            | DecisionReply::Absent
+            | DecisionReply::Rejected
+            | DecisionReply::Projection(_)
+            | DecisionReply::Branch(_) => {}
         }
         match reply {
             DecisionReply::Expired(r) => {
                 self.u8(4);
                 self.write_record(r)?;
+            }
+            DecisionReply::BranchInventory {
+                authority,
+                epoch,
+                revision,
+                evidence,
+                location,
+            } => {
+                self.u8(6);
+                self.write_authority(authority)?;
+                self.u64(*epoch);
+                self.u64(*revision);
+                self.buf.extend_from_slice(evidence);
+                self.opt(location.as_ref(), |w, s| {
+                    w.u32(*s);
+                    Ok(())
+                })?;
+            }
+            DecisionReply::Projection(row) => {
+                self.u8(7);
+                self.opt(row.as_deref(), Self::write_claim)?;
+            }
+            DecisionReply::Branch(row) => {
+                self.u8(5);
+                self.opt(row.as_ref(), Self::write_branch)?;
             }
             DecisionReply::Absent => self.u8(0),
             DecisionReply::Rejected => self.u8(1),
@@ -237,6 +384,86 @@ impl Reader<'_> {
         let bytes = self.take::<{ DecisionId::ENCODED_LEN }>()?;
         DecisionId::decode_from(&mut model::binary::ByteCursor::new(&bytes))
     }
+    fn read_authority(&mut self) -> Result<DecisionAuthority> {
+        Ok(DecisionAuthority {
+            group: crate::replication::ReplicaGroupId(self.take()?),
+            term: crate::replication::AuthorityTerm(self.u64()?),
+        })
+    }
+
+    fn read_placement(&mut self) -> Result<BranchPlacement> {
+        Ok(BranchPlacement {
+            participant: self.read_authority()?,
+            shard: self.u32()?,
+            epoch: self.u64()?,
+            revision: self.u64()?,
+        })
+    }
+    fn read_phase(&mut self) -> Result<BranchPhase> {
+        Ok(match self.u8()? {
+            0 => BranchPhase::Inspect,
+            1 => BranchPhase::Creating,
+            2 => BranchPhase::Live,
+            3 => BranchPhase::Deleting,
+            4 => BranchPhase::Vacant,
+            _ => return Err(Error::corruption("invalid branch reservation phase")),
+        })
+    }
+    fn read_projection_id(&mut self) -> Result<crate::projection_id::ProjectionId> {
+        crate::projection_id::ProjectionId::parse(
+            self.str(crate::projection_id::MAX_PROJECTION_ID_BYTES)?,
+        )
+    }
+    fn read_claim(&mut self) -> Result<ProjectionClaim> {
+        if self.u8()? != 3 {
+            return Err(Error::corruption("invalid projection claim version"));
+        }
+        let row = ProjectionClaim {
+            id: self.read_projection_id()?,
+            revision: self.u64()?,
+            incarnation: self.u64()?,
+            operation: self.take()?,
+            fingerprint: self.take()?,
+            placement: self.read_placement()?,
+            phase: self.read_phase()?,
+            origin: self.opt(Self::read_branch)?.map(Box::new),
+        };
+        row.validate()?;
+        Ok(row)
+    }
+    fn read_branch(&mut self) -> Result<BranchReservation> {
+        let version = self.u8()?;
+        if !matches!(version, 1 | 2 | 4 | 5) {
+            return Err(Error::corruption("invalid branch reservation version"));
+        }
+        let record = BranchReservation {
+            branch: self.str(crate::validation::MAX_BRANCH_ID_BYTES)?,
+            revision: self.u64()?,
+            incarnation: self.u64()?,
+            operation: self.take()?,
+            placement: self.read_placement()?,
+            phase: self.read_phase()?,
+            fork: if matches!(version, 2 | 5) {
+                Some(Box::new(TableForkBinding {
+                    created_ms: self.u64()?,
+                    schema: self.u64()?,
+                    directory: self.read_directory()?,
+                }))
+            } else {
+                None
+            },
+            retirement: if version >= 4 {
+                Some(self.take()?)
+            } else {
+                None
+            },
+        };
+        record
+            .validate()
+            .map_err(|_| Error::corruption("invalid branch reservation"))?;
+        Ok(record)
+    }
+
     fn read_cursor(&mut self) -> Result<DecisionCursor> {
         let cursor = DecisionCursor {
             bucket: self.u8()?,
@@ -319,6 +546,32 @@ impl Reader<'_> {
                 cursor: self.read_cursor()?,
                 limit: self.u32()? as usize,
             },
+            5 => DecisionRequest::Branch {
+                authority: self.opt(Self::read_authority)?,
+                request: Box::new(match self.u8()? {
+                    0 => BranchDecision::Read(self.str(crate::validation::MAX_BRANCH_ID_BYTES)?),
+                    1 => BranchDecision::CompareExchange {
+                        expected: self.opt(Self::read_branch)?.map(Box::new),
+                        next: self.read_branch()?,
+                    },
+                    3 => BranchDecision::ProjectionRead(self.read_projection_id()?),
+                    4 => BranchDecision::ProjectionCas {
+                        expected: self.opt(Self::read_claim)?.map(Box::new),
+                        next: Box::new(self.read_claim()?),
+                    },
+                    2 => BranchDecision::Probe {
+                        hold: Box::new(InventoryHold::Branch(self.read_branch()?)),
+                        epoch: self.u64()?,
+                        revision: self.u64()?,
+                    },
+                    5 => BranchDecision::Probe {
+                        hold: Box::new(InventoryHold::Projection(self.read_claim()?)),
+                        epoch: self.u64()?,
+                        revision: self.u64()?,
+                    },
+                    _ => return Err(Error::corruption("unknown branch decision")),
+                }),
+            },
             _ => return Err(Error::corruption("unknown decision request")),
         };
         if !request.is_valid() {
@@ -328,6 +581,15 @@ impl Reader<'_> {
     }
     pub(super) fn read_decision_reply(&mut self) -> Result<DecisionReply> {
         Ok(match self.u8()? {
+            6 => DecisionReply::BranchInventory {
+                authority: self.read_authority()?,
+                epoch: self.u64()?,
+                revision: self.u64()?,
+                evidence: self.take()?,
+                location: self.opt(|r| r.u32())?,
+            },
+            7 => DecisionReply::Projection(self.opt(Self::read_claim)?.map(Box::new)),
+            5 => DecisionReply::Branch(self.opt(Self::read_branch)?),
             4 => DecisionReply::Expired(self.read_record()?),
             0 => DecisionReply::Absent,
             1 => DecisionReply::Rejected,

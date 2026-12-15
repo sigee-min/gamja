@@ -689,6 +689,10 @@ impl RpcServiceExtension for GroupMockExtension {
             Arc::new(SyncFnHandler(move |body: &[u8]| {
                 let req = decode_projection_rpc_req(body)?;
                 let resp = match req {
+                    ProjectionRpcReq::Origin(_)
+                    | ProjectionRpcReq::CreateOverlay(..)
+                    | ProjectionRpcReq::Inspect(_)
+                    | ProjectionRpcReq::DeleteBound(..) => return Err(model::Error::Unauthorized),
                     ProjectionRpcReq::Create(r) => {
                         let pref = ProjectionRef {
                             projection_id: r.spec.projection_id.clone(),
@@ -1094,6 +1098,23 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         panic!("expected Branches");
     };
     assert_eq!(all_branches.len(), 16);
+    let mut duplicate = state_a.branches.lock().values().next().unwrap().clone();
+    duplicate.owner = Some(contracts::branch::BranchOwner::parse(
+        "v1 https://issuer root sub bob",
+    )?);
+    let id = duplicate.branch_id.clone();
+    assert!(
+        state_b
+            .branches
+            .lock()
+            .insert(id.clone(), duplicate)
+            .is_none()
+    );
+    assert!(matches!(
+        branch_cli.call(&BranchRpcReq::ListBranches { scope: None }),
+        Err(Error::Conflict(_))
+    ));
+    state_b.branches.lock().remove(&id);
 
     let proj_cli = console_pool.projection_client()?;
     for i in 0..16 {
@@ -1127,6 +1148,30 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         panic!("expected ProjectionList");
     };
     assert_eq!(all_projs.len(), 16);
+    // The mock implements the 0.1.1 wire and rejects all new variants.
+    let id = all_projs[0].projection_id.clone();
+    let ProjectionRpcResp::Inspect(Some(mount)) =
+        proj_cli.call(&ProjectionRpcReq::Inspect(id.clone()))?
+    else {
+        panic!("missing legacy projection")
+    };
+    assert_eq!(mount.projection, all_projs[0]);
+    assert_eq!(mount.incarnation, 0);
+    let delete = contracts::projection::DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    assert!(matches!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete.clone(), 1)),
+        Err(model::Error::FeatureNotActive)
+    ));
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?,
+        ProjectionRpcResp::Unit
+    );
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::Get(id))?,
+        ProjectionRpcResp::Get(None)
+    );
 
     let rag_cli = console_pool.autorag_client()?;
     for i in 0..16 {

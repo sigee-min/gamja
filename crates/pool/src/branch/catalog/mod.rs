@@ -25,22 +25,29 @@ pub(crate) use query::{has_scoped_branch_snap, read_main_last_write_gen_snap};
 
 use super::overlay::BranchOverlayView;
 use super::registry::MergeApplierRegistry;
-use crate::{
-    approval::Runtime,
-    branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
+use crate::approval::Runtime;
+#[cfg(test)]
+use crate::branch::commit::{lock_catalog, lock_overlay};
+#[cfg(test)]
+use branch::{
+    codec::{decode_ref_with_format, encode_branch_rewrite},
+    keys,
 };
-use branch::{codec::encode_branch_rewrite, keys, view::stored_branch_from_snapshot};
 use contracts::{
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchFrameFormatSource, BranchId, BranchOwner, BranchPort,
-        BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage,
-        MergeBranchReq, MergeReport,
+        AsOfPoint, BranchFrameFormat, BranchFrameFormatSource, BranchId, BranchPort, BranchRef,
+        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq,
+        MergeReport,
     },
     storage::{KvDurabilityPort, NoopKvDurabilityPort},
 };
-use model::{Error, Result, time::now_ms};
+use model::{Result, time::now_ms};
 use std::sync::Arc;
 use volume::Store;
+#[cfg(test)]
+use volume::{KvGuard, KvOp};
+#[cfg(test)]
+use {contracts::branch::BranchOwner, model::Error};
 
 /// Embedded O(1) COW branch catalog and transaction coordinator.
 #[derive(Clone)]
@@ -172,25 +179,28 @@ impl BranchStore {
         Ok(self.frame_format.current())
     }
 
-    /// CAS set-if-absent adoption of a legacy owner onto an existing branch record.
-    ///
-    /// - Requires `GJBR02` active; otherwise fails closed with [`Error::FeatureNotActive`].
-    /// - Re-adopting the same owner is an idempotent no-op.
-    /// - Adopting a different owner returns [`Error::Conflict`] without modifying the record.
-    pub fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
+    // Only tests seed historical, independently verified fixture identities.
+    #[cfg(test)]
+    pub(crate) fn seed_fixture_owner(
+        &self,
+        branch_id: &BranchId,
+        owner: &BranchOwner,
+    ) -> Result<()> {
         if branch_id.is_main() {
             return Err(Error::InvalidArgument(
                 "cannot adopt owner on reserved 'main' branch".into(),
             ));
         }
-        let frame_format = self.frame_format.current();
-        if frame_format != BranchFrameFormat::Gjbr02 {
-            return Err(Error::FeatureNotActive);
-        }
+        let frame_format = self.frame_format.create_format(Some(owner))?;
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(branch_id);
         let snap = self.store.snapshot()?;
-        let (mut meta, stored) = stored_branch_from_snapshot(&snap, branch_id)?;
+        let key = keys::branch_meta_key(branch_id);
+        let frame = snap.get(&key)?.ok_or(Error::NotFound)?;
+        let (mut meta, stored) = decode_ref_with_format(frame.as_slice())?;
+        if meta.branch_id != *branch_id || meta.status != contracts::branch::BranchStatus::Active {
+            return Err(Error::conflict("cannot adopt inactive or misplaced branch"));
+        }
         drop(snap);
         match meta.owner.as_ref() {
             Some(existing) if existing == owner => return Ok(()),
@@ -208,8 +218,11 @@ impl BranchStore {
         }
         meta.owner = Some(owner.clone());
         let encoded = encode_branch_rewrite(&meta, stored, frame_format)?;
-        let ops = [OwnedKvOp::Put(keys::branch_meta_key(branch_id), encoded)];
-        commit_branch_ops(&self.store, self.bridge(), &ops, true)
+        self.commit_catalog_changes(
+            &[],
+            &[KvGuard::Equal(&key, frame.as_slice())],
+            &[KvOp::Put(&key, &encoded)],
+        )
     }
     /// Attach a [`MergeApplierRegistry`] for typed diff decoding and per-service write-path merge.
     pub fn with_merge_registry(mut self, registry: Arc<MergeApplierRegistry>) -> Self {
@@ -265,10 +278,6 @@ impl BranchPort for BranchStore {
 
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
         Self::resolve_as_of(self, as_of)
-    }
-
-    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()> {
-        Self::adopt_legacy_owner(self, branch_id, owner)
     }
 
     fn branch_frame_format(&self) -> Result<BranchFrameFormat> {

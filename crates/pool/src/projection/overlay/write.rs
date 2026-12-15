@@ -80,6 +80,7 @@ pub(in crate::projection) fn write_file_overlay(
     let inc = mounted.incarnation;
     let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
+    keys::check_mount(&ctx.store.snapshot()?, record)?;
     let ikey = keys::proj_inode_key(&record.projection_id, inc, inode_id);
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
@@ -147,6 +148,7 @@ pub(in crate::projection) fn create_entry_overlay(
     let inc = mounted.incarnation;
     let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
+    keys::check_mount(&ctx.store.snapshot()?, record)?;
     let parent = load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, inc, parent_inode, name)?;
@@ -199,6 +201,7 @@ pub(in crate::projection) fn unlink_entry_overlay(
     let inc = mounted.incarnation;
     let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
+    keys::check_mount(&ctx.store.snapshot()?, record)?;
     load_dir_inode(&view, &record.projection_id, inc, parent_inode, None)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, inc, parent_inode, name)?;
@@ -246,6 +249,7 @@ pub(in crate::projection) fn rename_entry_overlay(
     let inc = mounted.incarnation;
     let view = open_overlay_view(ctx.store, ctx.durability, ctx.frame_format, &record.mode)?;
     let mutation = view.begin_mutation();
+    keys::check_mount(&ctx.store.snapshot()?, record)?;
 
     load_dir_inode(&view, &record.projection_id, inc, src_parent, None)?;
 
@@ -570,6 +574,7 @@ pub(in crate::projection) fn resume_receipt_retirements(
             return Ok(());
         }
         let mutation = view.begin_mutation();
+        keys::check_mount(&ctx.store.snapshot()?, record)?;
         let mut after = None;
         loop {
             let rows = view.scan_merged(

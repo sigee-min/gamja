@@ -5,7 +5,7 @@
 use contracts::branch::{
     BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope, BranchStatus,
     MAX_BRANCH_ID_BYTES, MAX_BRANCH_OWNER_BYTES, MAX_BRANCH_SCOPE_BYTES, MAX_MERGE_ID_BYTES,
-    MergeStrategy, validate_merge_id,
+    MAX_QUALIFIED_OWNER_BYTES, MergeStrategy, validate_merge_id,
 };
 use model::{
     Error, Result,
@@ -93,10 +93,19 @@ pub fn encode_branch_ref(meta: &BranchRef, format: BranchFrameFormat) -> Result<
                 write_common_fields(&mut w, REF_VERSION_V2, meta)?;
                 match &meta.owner {
                     None => w.write_u8(0),
+                    Some(owner) if owner.is_qualified() => {
+                        w.write_u8(2);
+                        w.write_str_u16(
+                            &owner.encode(),
+                            MAX_QUALIFIED_OWNER_BYTES,
+                            "owner",
+                            Endian::Big,
+                        )?;
+                    }
                     Some(owner) => {
                         w.write_u8(1);
                         w.write_str_u16(
-                            owner.as_str(),
+                            owner.subject_id(),
                             MAX_BRANCH_OWNER_BYTES,
                             "owner",
                             Endian::Big,
@@ -192,6 +201,13 @@ fn decode_ref_v2(bytes: &[u8]) -> Result<BranchRef> {
         0 => None,
         1 => {
             let raw = r.read_str_u16(MAX_BRANCH_OWNER_BYTES, "owner", Endian::Big)?;
+            Some(
+                BranchOwner::legacy(raw)
+                    .map_err(|_| Error::Corruption("invalid legacy branch owner".into()))?,
+            )
+        }
+        2 => {
+            let raw = r.read_str_u16(MAX_QUALIFIED_OWNER_BYTES, "owner", Endian::Big)?;
             let owner = BranchOwner::parse(raw)
                 .map_err(|_| Error::Corruption("invalid owner in BranchRef frame".into()))?;
             Some(owner)

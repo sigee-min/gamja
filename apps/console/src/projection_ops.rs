@@ -6,14 +6,13 @@
 //! or fails closed via [`UnavailableProjectionBackend`] when no agent client is configured.
 
 use crate::shared::controller_unavailable;
-#[cfg(any(test, feature = "user"))]
 use contracts::projection::ProjectionId;
 use contracts::{
     projection::{
         CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionMode,
         ProjectionRbacScope, ProjectionRef,
     },
-    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
+    projection_rpc::{MountedProjection, ProjectionOrigin, ProjectionRpcReq, ProjectionRpcResp},
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -72,10 +71,16 @@ pub(crate) fn parse_create_projection_payload(
 /// Persistence port for [`ProjectionCatalogService`].
 pub(crate) trait ProjectionBackend: Send + Sync {
     fn list_projections(&self) -> Result<Vec<ProjectionRef>>;
-    #[cfg(any(test, feature = "user"))]
-    fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef>;
-    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef>;
-    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()>;
+    fn origin(&self, _id: &contracts::branch::BranchId) -> Result<Box<ProjectionOrigin>> {
+        Err(Error::FeatureNotActive)
+    }
+    fn inspect(&self, id: &ProjectionId) -> Result<MountedProjection>;
+    fn create_projection(
+        &self,
+        req: &CreateProjectionReq,
+        _proof: Option<Box<ProjectionOrigin>>,
+    ) -> Result<ProjectionRef>;
+    fn delete_projection(&self, req: &DeleteProjectionReq, _incarnation: u64) -> Result<()>;
 }
 
 /// Typed `:7000` `/v1/projection/*` RPC backend forwarding to `gamja-agent`.
@@ -90,6 +95,12 @@ impl RpcProjectionBackend {
 }
 
 impl ProjectionBackend for RpcProjectionBackend {
+    fn origin(&self, id: &contracts::branch::BranchId) -> Result<Box<ProjectionOrigin>> {
+        match self.client.call(&ProjectionRpcReq::Origin(id.clone()))? {
+            ProjectionRpcResp::Origin(Some(o)) if o.branch.branch_id == *id => Ok(o),
+            _ => Err(unexpected_rpc_reply("ProjectionOrigin")),
+        }
+    }
     fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
         match self.client.call(&ProjectionRpcReq::List)? {
             ProjectionRpcResp::List(list) => Ok(list),
@@ -97,29 +108,36 @@ impl ProjectionBackend for RpcProjectionBackend {
         }
     }
 
-    #[cfg(any(test, feature = "user"))]
-    fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
-        match self.client.call(&ProjectionRpcReq::Get(id.clone()))? {
-            ProjectionRpcResp::Get(Some(p)) => Ok(p),
-            ProjectionRpcResp::Get(None) => Err(Error::NotFound),
-            _ => Err(unexpected_rpc_reply("ProjectionRpcResp::Get")),
+    fn inspect(&self, id: &ProjectionId) -> Result<MountedProjection> {
+        match self.client.call(&ProjectionRpcReq::Inspect(id.clone()))? {
+            ProjectionRpcResp::Inspect(Some(p)) => Ok(*p),
+            ProjectionRpcResp::Inspect(None) => Err(Error::NotFound),
+            _ => Err(unexpected_rpc_reply("ProjectionRpcResp::Inspect")),
         }
     }
 
-    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
+    fn create_projection(
+        &self,
+        req: &CreateProjectionReq,
+        _proof: Option<Box<ProjectionOrigin>>,
+    ) -> Result<ProjectionRef> {
         req.validate()?;
-        match self
-            .client
-            .call(&ProjectionRpcReq::Create(Box::new(req.clone())))?
-        {
+        let create = match _proof {
+            Some(proof) => ProjectionRpcReq::CreateOverlay(Box::new(req.clone()), proof),
+            None => ProjectionRpcReq::Create(Box::new(req.clone())),
+        };
+        match self.client.call(&create)? {
             ProjectionRpcResp::Create(p) => Ok(p),
             _ => Err(unexpected_rpc_reply("ProjectionRpcResp::Create")),
         }
     }
 
-    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+    fn delete_projection(&self, req: &DeleteProjectionReq, _incarnation: u64) -> Result<()> {
         req.validate()?;
-        match self.client.call(&ProjectionRpcReq::Delete(req.clone()))? {
+        match self
+            .client
+            .call(&ProjectionRpcReq::DeleteBound(req.clone(), _incarnation))?
+        {
             ProjectionRpcResp::Unit => Ok(()),
             _ => Err(unexpected_rpc_reply("ProjectionRpcResp::Unit")),
         }
@@ -135,16 +153,19 @@ impl ProjectionBackend for UnavailableProjectionBackend {
         Err(controller_unavailable())
     }
 
-    #[cfg(any(test, feature = "user"))]
-    fn get_projection(&self, _id: &ProjectionId) -> Result<ProjectionRef> {
+    fn inspect(&self, _id: &ProjectionId) -> Result<MountedProjection> {
         Err(controller_unavailable())
     }
 
-    fn create_projection(&self, _req: &CreateProjectionReq) -> Result<ProjectionRef> {
+    fn create_projection(
+        &self,
+        _req: &CreateProjectionReq,
+        _proof: Option<Box<ProjectionOrigin>>,
+    ) -> Result<ProjectionRef> {
         Err(controller_unavailable())
     }
 
-    fn delete_projection(&self, _req: &DeleteProjectionReq) -> Result<()> {
+    fn delete_projection(&self, _req: &DeleteProjectionReq, _incarnation: u64) -> Result<()> {
         Err(controller_unavailable())
     }
 }
@@ -153,25 +174,58 @@ impl ProjectionBackend for UnavailableProjectionBackend {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct InMemoryProjectionBackend {
-    projections: parking_lot::Mutex<std::collections::BTreeMap<String, ProjectionRef>>,
+    pub(crate) branches: Option<crate::branch_ops::BranchCatalogService>,
+    pub(crate) projections: parking_lot::Mutex<std::collections::BTreeMap<String, ProjectionRef>>,
 }
 
 #[cfg(test)]
 impl ProjectionBackend for InMemoryProjectionBackend {
+    fn origin(&self, id: &contracts::branch::BranchId) -> Result<Box<ProjectionOrigin>> {
+        use contracts::{
+            replication::{AuthorityTerm, ReplicaGroupId},
+            table::decision::{BranchPlacement, DecisionAuthority},
+        };
+        let branch = self
+            .branches
+            .as_ref()
+            .ok_or(Error::FeatureNotActive)?
+            .get_branch(id)?;
+        Ok(Box::new(ProjectionOrigin {
+            branch,
+            incarnation: 1,
+            placement: BranchPlacement {
+                participant: DecisionAuthority {
+                    group: ReplicaGroupId([1; 16]),
+                    term: AuthorityTerm(1),
+                },
+                shard: 0,
+                epoch: 1,
+                revision: 1,
+            },
+        }))
+    }
+
     fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
         Ok(self.projections.lock().values().cloned().collect())
     }
 
-    #[cfg(any(test, feature = "user"))]
-    fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
+    fn inspect(&self, id: &ProjectionId) -> Result<MountedProjection> {
         self.projections
             .lock()
             .get(id.as_str())
             .cloned()
+            .map(|projection| MountedProjection {
+                projection,
+                incarnation: 1,
+            })
             .ok_or(Error::NotFound)
     }
 
-    fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
+    fn create_projection(
+        &self,
+        req: &CreateProjectionReq,
+        _proof: Option<Box<ProjectionOrigin>>,
+    ) -> Result<ProjectionRef> {
         req.validate()?;
         let mut guard = self.projections.lock();
         if guard.contains_key(req.spec.projection_id.as_str()) {
@@ -214,7 +268,7 @@ impl ProjectionBackend for InMemoryProjectionBackend {
         Ok(proj)
     }
 
-    fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+    fn delete_projection(&self, req: &DeleteProjectionReq, _incarnation: u64) -> Result<()> {
         req.validate()?;
         self.projections
             .lock()
@@ -249,19 +303,40 @@ impl ProjectionCatalogService {
             .collect())
     }
 
-    #[cfg(any(test, feature = "user"))]
-    pub fn get_projection(&self, id: &ProjectionId) -> Result<ProjectionRef> {
-        self.backend.get_projection(id)
+    pub fn inspect(&self, id: &ProjectionId) -> Result<MountedProjection> {
+        self.backend.inspect(id)
     }
 
+    pub fn origin(&self, id: &contracts::branch::BranchId) -> Result<Box<ProjectionOrigin>> {
+        self.backend.origin(id)
+    }
+
+    pub fn mount(
+        &self,
+        req: &CreateProjectionReq,
+        proof: Option<Box<ProjectionOrigin>>,
+    ) -> Result<ProjectionRef> {
+        req.validate()?;
+        self.backend.create_projection(req, proof)
+    }
+
+    #[cfg(any(test, feature = "admin"))]
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
-        req.validate()?;
-        self.backend.create_projection(req)
+        let proof = match &req.spec.mode {
+            ProjectionMode::ReadOnly => None,
+            ProjectionMode::CowBranchOverlay { branch_id } => Some(self.origin(branch_id)?),
+        };
+        self.mount(req, proof)
     }
 
-    pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+    pub fn delete_bound(&self, req: &DeleteProjectionReq, incarnation: u64) -> Result<()> {
         req.validate()?;
-        self.backend.delete_projection(req)
+        self.backend.delete_projection(req, incarnation)
+    }
+
+    #[cfg(any(test, feature = "admin"))]
+    pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
+        self.delete_bound(req, self.inspect(&req.projection_id)?.incarnation)
     }
 }
 
@@ -301,7 +376,7 @@ mod tests {
         let created = svc.create_projection(&create_req)?;
         assert_eq!(created.copied_bytes, 0);
         assert_eq!(svc.list_projections(Some("s3_bucket"))?.len(), 1);
-        assert_eq!(svc.get_projection(&id)?, created);
+        assert_eq!(svc.inspect(&id)?.projection, created);
         svc.delete_projection(&DeleteProjectionReq {
             projection_id: id.clone(),
         })?;

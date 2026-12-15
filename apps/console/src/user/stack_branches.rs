@@ -201,8 +201,8 @@ impl UserOpsService {
     }
 
     async fn stack_context(&self, caller: &UserHttpAuth) -> ApiResult<StackAuthContext> {
-        let (region, account, owner) = self.resolve_branch_identity(caller).await?;
-        let ctx = StackAuthContext::new(owner.as_str(), account, region);
+        let (region, _, owner) = self.resolve_branch_identity(caller).await?;
+        let ctx = StackAuthContext::new(caller.principal.clone(), owner, region);
         ctx.validate().map_err(Error::from)?;
         Ok(ctx)
     }
@@ -376,8 +376,10 @@ mod tests {
                     .collect(),
             };
             req.validate().unwrap();
-            let expected =
-                required_create_permissions(&StackAuthContext::new("admin", "root", ""), &req);
+            let expected = required_create_permissions(
+                &StackAuthContext::new("admin", contracts::branch::BranchOwner::local_admin(), ""),
+                &req,
+            );
             let trace = Arc::new(parking_lot::Mutex::new(AuthorizationTrace::default()));
             AUTHORIZATION_TRACE
                 .scope(

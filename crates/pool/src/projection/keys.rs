@@ -3,6 +3,7 @@
 
 use contracts::{
     branch::BranchId,
+    table::decision::{BranchPhase, BranchReservation, ProjectionClaim},
     unified_view::{
         MAX_PROJECTION_ID_BYTES, MAX_PROJECTION_PATH_BYTES, MAX_PROJECTION_RBAC_ENTRIES,
         ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
@@ -558,6 +559,70 @@ pub fn decode_inode(bytes: &[u8]) -> Result<ProjectedInode> {
         mtime_secs,
         spans,
     })
+}
+
+/// Kept out of the mount tree so reclamation cannot erase the high-water mark.
+pub(super) fn claim_key(id: &ProjectionId) -> Vec<u8> {
+    [
+        contracts::branch_cow::BRANCH_STATE_PREFIX,
+        b"\0projection/",
+        id.as_bytes(),
+    ]
+    .concat()
+}
+
+pub(super) fn claim(
+    snapshot: &volume::Snapshot,
+    id: &ProjectionId,
+) -> Result<Option<ProjectionClaim>> {
+    let row = snapshot.get_with(&claim_key(id), ProjectionClaim::decode)?;
+    if row.as_ref().is_some_and(|p| {
+        p.id != *id || !matches!(p.phase, BranchPhase::Creating | BranchPhase::Deleting)
+    }) {
+        return Err(Error::corruption("wrong projection stamp"));
+    }
+    Ok(row)
+}
+
+pub(super) fn check_origin(
+    snapshot: &volume::Snapshot,
+    mode: &ProjectionMode,
+    pin: Option<&ProjectionClaim>,
+) -> Result<()> {
+    let origin = pin.and_then(|p| p.origin.as_deref());
+    let ProjectionMode::CowBranchOverlay { branch_id } = mode else {
+        return if origin.is_none() {
+            Ok(())
+        } else {
+            Err(Error::conflict("unexpected projection origin"))
+        };
+    };
+    let stamp = snapshot.get_with(
+        &BranchReservation::stamp_key(branch_id),
+        BranchReservation::decode,
+    )?;
+    match (stamp, origin) {
+        (Some(s), Some(expected))
+            if s.phase == BranchPhase::Creating
+                && s.branch == branch_id.as_str()
+                && s.successor(BranchPhase::Live)? == *expected =>
+        {
+            Ok(())
+        }
+        (None, None) if pin.is_none() => Ok(()),
+        _ => Err(Error::conflict("projection branch incarnation changed")),
+    }
+}
+
+pub(super) fn check_mount(snapshot: &volume::Snapshot, record: &ProjectionRef) -> Result<()> {
+    let pin = claim(snapshot, &record.projection_id)?;
+    if pin
+        .as_ref()
+        .is_some_and(|p| p.phase != BranchPhase::Creating)
+    {
+        return Err(Error::conflict("projection removed"));
+    }
+    check_origin(snapshot, &record.mode, pin.as_ref())
 }
 
 #[cfg(test)]

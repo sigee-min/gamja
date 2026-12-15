@@ -4,6 +4,7 @@
 
 pub use crate::branch_owner::{
     BranchFrameFormat, BranchFrameFormatSource, BranchOwner, MAX_BRANCH_OWNER_BYTES,
+    MAX_QUALIFIED_OWNER_BYTES,
 };
 
 pub use crate::sql_value::RdbValue as SqlValue;
@@ -600,6 +601,68 @@ impl DeleteBranchReq {
     }
 }
 
+/// Digest of one exact legacy partition key, sort key and binary value.
+/// No historical identity can be inferred from these bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyObservation {
+    pub id: BranchId,
+    pub digest: [u8; 32],
+}
+
+impl LegacyObservation {
+    pub fn new(id: BranchId, value: &[u8]) -> Self {
+        let digest = model::ChunkId::from_parts([
+            b"branch/legacy/v1".as_slice(),
+            &(id.as_bytes().len() as u64).to_be_bytes(),
+            id.as_bytes(),
+            value,
+        ])
+        .0;
+        Self { id, digest }
+    }
+    pub fn operation(&self, incarnation: u64) -> [u8; 16] {
+        let hash = model::ChunkId::from_parts([
+            b"branch/orphan/v1".as_slice(),
+            &self.digest,
+            &incarnation.to_be_bytes(),
+            self.id.as_bytes(),
+        ]);
+        let mut key = [0; 16];
+        key.copy_from_slice(&hash.0[..16]);
+        key
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanHold {
+    pub observation: LegacyObservation,
+    pub reservation: crate::table::decision::BranchReservation,
+}
+
+impl OrphanHold {
+    pub fn validate(&self) -> Result<()> {
+        let r = &self.reservation;
+        r.validate()?;
+        if r.phase != crate::table::decision::BranchPhase::Inspect
+            || r.fork.is_some()
+            || r.branch != self.observation.id.as_str()
+            || r.revision - r.incarnation > 1
+            || self.observation.digest == [0; 32]
+            || self.observation.operation(r.incarnation) != r.operation
+        {
+            return Err(Error::conflict("invalid orphan retirement proof"));
+        }
+        Ok(())
+    }
+}
+
+/// Only resource identifiers cross the admin inventory boundary.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnresolvedOwners {
+    pub frames: Vec<String>,
+    pub stacks: Vec<String>,
+}
+
 /// Synchronous local/control-plane port for zero-copy COW branching and time-travel resolution.
 pub trait BranchPort: Send + Sync {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef>;
@@ -609,11 +672,19 @@ pub trait BranchPort: Send + Sync {
     fn diff_branches(&self, req: &DiffBranchReq) -> Result<DiffPage>;
     fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport>;
     fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64>;
-    /// CAS set-if-absent adoption of a legacy owner onto an existing branch record.
-    ///
-    /// Adopting the same owner again is an idempotent no-op; a different existing owner returns
-    /// [`Error::Conflict`] without modifying the branch record.
-    fn adopt_legacy_owner(&self, branch_id: &BranchId, owner: &BranchOwner) -> Result<()>;
+    /// No immutable, incarnation-bound historical owner resolver exists.
+    fn adopt_legacy_owner(&self, _: &BranchId, _: &BranchOwner) -> Result<()> {
+        Err(Error::Unauthorized)
+    }
+    fn inspect_orphan(&self, _: &LegacyObservation) -> Result<Option<OrphanHold>> {
+        Ok(None)
+    }
+    fn finalize_orphan(&self, _: &OrphanHold) -> Result<()> {
+        Err(Error::FeatureNotActive)
+    }
+    fn unresolved_owners(&self) -> Result<UnresolvedOwners> {
+        Err(Error::FeatureNotActive)
+    }
     /// Report the active branch reference frame format (`GJBR01` vs `GJBR02`).
     fn branch_frame_format(&self) -> Result<BranchFrameFormat>;
 }
@@ -671,7 +742,7 @@ mod tests {
             parent_branch: None,
             scope: BranchScope::Table("orders".into()),
             as_of: Some(AsOfPoint::Generation(42)),
-            owner: Some(BranchOwner::parse("alice")?),
+            owner: Some(BranchOwner::parse("v1 https://issuer.test root sub alice")?),
         };
         req.validate()?;
         assert_eq!(

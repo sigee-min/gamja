@@ -29,16 +29,29 @@ impl RdbEngine {
         let cluster = &session.cluster;
         self.catalog.ensure_bootstrap(cluster)?;
         session.check_timeout()?;
+        let selected = self.catalog.get_database(cluster, &session.database)?;
+        if let Some(db) = &selected {
+            RdbBranchAdapter::new(self, session).upgrade_database(db)?;
+        }
         let _schema = self.schema_guard.lock();
-        if let Some(db) = self.catalog.get_database(cluster, &session.database)? {
-            RdbBranchAdapter::new(self, session).upgrade_database(&db)?;
+        if selected.as_ref().is_some_and(|db| db.branch_id.is_some())
+            && self.catalog.get_database(cluster, &session.database)? != selected
+        {
+            return Err(RdbError::from_model_error(model::Error::conflict(
+                "SQL database changed before DDL",
+            )));
         }
         match stmt {
             Statement::CreateDatabase {
                 name,
                 if_not_exists,
                 template,
-            } => self.exec_create_database(session, &name, if_not_exists, template.as_deref()),
+            } => {
+                if template.is_some() {
+                    drop(_schema);
+                }
+                self.exec_create_database(session, &name, if_not_exists, template.as_deref())
+            }
             Statement::DropDatabase { name, if_exists } => {
                 let Some(db) = self.catalog.get_database(cluster, &name)? else {
                     if if_exists {
@@ -50,9 +63,13 @@ impl RdbEngine {
                     ));
                 };
                 if let Some(id) = &db.branch_id {
-                    RdbBranchAdapter::new(self, session).delete_branch(&DeleteBranchReq {
-                        branch_id: BranchId::parse(id)?,
-                    })?;
+                    drop(_schema);
+                    RdbBranchAdapter::new(self, session).delete_selected(
+                        &DeleteBranchReq {
+                            branch_id: BranchId::parse(id)?,
+                        },
+                        Some(&db),
+                    )?;
                     return Ok(empty_result(RdbCommandTag::DropDatabase, session.tx_id));
                 }
                 {

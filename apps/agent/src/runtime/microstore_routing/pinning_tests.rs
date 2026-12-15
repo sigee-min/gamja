@@ -396,6 +396,7 @@ fn rdb_sql_write_add_disk_read_preserves_database_family_routes() -> Result<()> 
         SqsConfig::default(),
     );
     let (_ext, rdb) = build_rdb_extension(RdbExtensionDeps {
+        branch_writer: table_router.clone(),
         microstore_router: Arc::clone(&fx.router),
         slab: Arc::clone(&fx.slab),
         table: Arc::clone(&table_router) as Arc<dyn TablePort>,

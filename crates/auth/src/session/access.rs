@@ -210,6 +210,27 @@ impl Authority {
             .map(|ctx| ctx.access)
     }
 
+    /// Derive current ownership only from the same checked session as the
+    /// administrator decision. A session is never historical ownership proof.
+    pub async fn checked_branch_owner(
+        &self,
+        cookie: &str,
+    ) -> Result<(contracts::branch::BranchOwner, bool)> {
+        use contracts::branch::BranchOwner;
+        let _permit = self.enter()?;
+        let ctx = self.resolve_checked_session_context(cookie, None).await?;
+        let owner = match ctx.session.principal {
+            Principal::LocalAdmin => BranchOwner::local_admin(),
+            Principal::External { .. } => BranchOwner::try_from(
+                ctx.access
+                    .authz_principal
+                    .as_ref()
+                    .ok_or(Error::Unauthorized)?,
+            )?,
+        };
+        Ok((owner, ctx.access.is_admin))
+    }
+
     pub async fn user_session(&self, cookie: &str) -> Result<ConsoleSession> {
         let _permit = self.enter()?;
         let ctx = self.resolve_checked_session_context(cookie, None).await?;

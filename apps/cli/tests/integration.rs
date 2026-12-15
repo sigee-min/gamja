@@ -245,6 +245,11 @@ impl ProjectionRpcHandler for MockClusterRpc {
             ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
                 self.projections.lock().get(id.as_str()).cloned(),
             )),
+            // The pre-activation CLI fixture accepts only the old wire.
+            ProjectionRpcReq::Origin(_)
+            | ProjectionRpcReq::CreateOverlay(..)
+            | ProjectionRpcReq::Inspect(_)
+            | ProjectionRpcReq::DeleteBound(..) => Err(model::Error::FeatureNotActive),
             ProjectionRpcReq::Delete(r) => {
                 self.projections.lock().remove(r.projection_id.as_str());
                 Ok(ProjectionRpcResp::Unit)
@@ -967,6 +972,9 @@ fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
         created_at_ms: 123,
         updated_at_ms: 124,
         owner_principal: "alice".into(),
+        owner: Some(
+            contracts::branch::BranchOwner::parse("v1 https://issuer.test demo sub alice").unwrap(),
+        ),
         error: None,
     };
     let mut step = 0;

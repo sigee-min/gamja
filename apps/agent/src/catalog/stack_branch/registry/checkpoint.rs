@@ -4,6 +4,9 @@ use super::*;
 pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_etag: u64) -> Item {
     let stack = &row.stack;
     let mut item = Item::new();
+    if let Some(owner) = &stack.owner {
+        item.insert(QUALIFIED_OWNER.into(), AttributeValue::S(owner.encode()));
+    }
     item.insert(
         attrs::PK.to_owned(),
         AttributeValue::S(branch_stack_pk(&stack.account, &stack.name)),
@@ -197,6 +200,7 @@ fn decode_ref(
         created_at_ms: req_u64(item, attrs::CREATED_AT_MS)?,
         updated_at_ms: req_u64(item, attrs::UPDATED_AT_MS)?,
         owner_principal: req_str(item, attrs::OWNER_PRINCIPAL)?,
+        owner: stored_owner(item),
         error: opt_str(item, attrs::ERROR),
     };
     Ok((stack, anchored_count))

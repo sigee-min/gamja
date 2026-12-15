@@ -206,7 +206,8 @@ fn fenced_retirement_resumes_after_promotion_without_revisiting_leading_rows() -
         containers::RetireKind,
     };
     let mut pair = K4ReplicatedAgentPair::start("retire-history", 83)?;
-    let parent = BranchId::parse("retire-parent")?;
+    // Each shard owns a distinct branch pair in the shared decision domain.
+    let parent_id = |shard| BranchId::parse(format!("retire-parent-{shard}"));
     let live = DatasetId(101);
     let retiring = DatasetId(102);
     let kind = RetireKind::Bucket;
@@ -215,9 +216,13 @@ fn fenced_retirement_resumes_after_promotion_without_revisiting_leading_rows() -
     let mut cursors = BTreeMap::new();
     for shard in pair.primary().microstore_router().shards_from_id(None)? {
         let store = shard.branch_store();
+        let parent = parent_id(shard.shard_id)?;
         for (branch_id, parent_branch) in [
             (parent.clone(), None),
-            (BranchId::parse("retire-child")?, Some(parent.clone())),
+            (
+                BranchId::parse(format!("retire-child-{}", shard.shard_id))?,
+                Some(parent.clone()),
+            ),
         ] {
             store.create_branch(&CreateBranchReq {
                 branch_id,
@@ -256,6 +261,7 @@ fn fenced_retirement_resumes_after_promotion_without_revisiting_leading_rows() -
     pair.restart(true)?;
     for shard in pair.primary().microstore_router().shards_from_id(None)? {
         let store = shard.branch_store();
+        let parent = parent_id(shard.shard_id)?;
         store.fence_dataset_history(retiring, kind)?;
         assert_eq!(
             shard.snapshot()?.get(&fence)?.unwrap().as_slice(),
@@ -879,7 +885,26 @@ fn pinned_block_checkpoint_after_promotion_preserves_the_cut() -> Result<()> {
         )?;
         clone.read(0, &mut bytes)?;
         assert_eq!(bytes, [1; SECTOR_BYTES]);
+        let reopened = shard.open_volume_cow_branch(
+            access.shard,
+            access.volume,
+            clone.branch_id().clone(),
+            None,
+            owner.slab_port().clone(),
+        )?;
         clone.delete()?;
+        // A reopened handle remains bound to its old reservation across ID reuse.
+        let replacement = shard.clone_volume_cow_branch(
+            access.shard,
+            access.volume,
+            clone.branch_id().clone(),
+            None,
+            owner.slab_port().clone(),
+        )?;
+        assert!(matches!(reopened.delete(), Err(Error::Conflict(_))));
+        replacement.read(0, &mut bytes)?;
+        assert_eq!(bytes, [2; SECTOR_BYTES]);
+        replacement.delete()?;
         shard.branch_store().release_snapshot_anchor(id, 2)?;
         shard.runtime().read_fence()?;
     }
@@ -1066,6 +1091,7 @@ mod owned_pins {
         branch::{AsOfPoint, BranchFrameFormatSource, DeleteBranchReq},
         branch_cow::pins::{self, HistoryPinKind as Kind},
         branch_stack::stack_anchor_branch_id,
+        table::decision::BranchPhase,
     };
     use pool::branch::{AnchorPhase, BranchStore};
     use std::{collections::BTreeSet, sync::Arc};
@@ -1078,30 +1104,45 @@ mod owned_pins {
     }
 
     fn create(store: &BranchStore, i: usize) -> Result<()> {
-        store.fenced_create_branch_for_dataset(
-            &CreateBranchReq {
-                branch_id: member(i)?,
-                parent_branch: None,
-                scope: BranchScope::Bucket(format!("photos-{i}")),
-                as_of: None,
-                owner: None,
-            },
-            STACK,
-            1,
-            Some(DatasetId(i as u64 + 1)),
-        )?;
+        let req = CreateBranchReq {
+            branch_id: member(i)?,
+            parent_branch: None,
+            scope: BranchScope::Bucket(format!("photos-{i}")),
+            as_of: None,
+            owner: None,
+        };
+        let dataset = Some(DatasetId(i as u64 + 1));
+        if let Some(port) = store.frame_format_source().mounted_writer()? {
+            let hold = port
+                .reserve_install(&req, store.store().id(), STACK.as_bytes())?
+                .unwrap();
+            store.install_member(&req, STACK, 1, dataset, Some(&hold), || Ok(()))?;
+            hold.successor(BranchPhase::Live)?
+                .publish(port.as_ref(), Some(&hold))?;
+        } else {
+            store.fenced_create_branch_for_dataset(&req, STACK, 1, dataset)?;
+        }
         Ok(())
     }
 
     fn remove(store: &BranchStore, i: usize, phase: AnchorPhase) -> Result<()> {
-        store.fenced_delete_branch(
-            &DeleteBranchReq {
-                branch_id: member(i)?,
-            },
-            STACK,
-            2,
-            phase,
-        )
+        let req = DeleteBranchReq {
+            branch_id: member(i)?,
+        };
+        let Some(port) = store.frame_format_source().mounted_writer()? else {
+            return store.fenced_delete_branch(&req, STACK, 2, phase);
+        };
+        let stamp = store.member_stamp(STACK, &req.branch_id)?.unwrap();
+        let release = match stamp.phase {
+            BranchPhase::Creating => port.reserve_release(&stamp, store.store().id())?,
+            BranchPhase::Deleting => stamp,
+            other => panic!("unexpected member stamp {other:?}"),
+        };
+        store.release_member(&req, STACK, 2, phase, Some(&release))?;
+        release
+            .successor(BranchPhase::Vacant)?
+            .publish(port.as_ref(), Some(&release))?;
+        Ok(())
     }
 
     fn remaining(store: &BranchStore) -> Result<BTreeSet<Vec<u8>>> {
@@ -1209,7 +1250,9 @@ mod owned_pins {
                 let populated = measure(n, 160, phase)?;
                 let count = n as u64;
                 // Reservation shift, member cleanup across reopen, anchor release.
-                assert_eq!(baseline, [11 + 4 * count, 7 * count, count + 2]);
+                // Each member also verifies its incarnation and reservation stamp,
+                // guards the frame and anchor, and checks the final tombstone.
+                assert_eq!(baseline, [11 + 4 * count, 12 * count, count + 2]);
                 assert_eq!(baseline, populated);
             }
         }
@@ -1290,12 +1333,13 @@ mod owned_pins {
         let mut expected = Vec::new();
         for shard in pair.primary().microstore_router().shards().iter() {
             let store = shard.branch_store();
+            let first = 2 * shard.shard_id as usize;
             let cut = store.anchor_snapshot_cut_for_datasets(
                 STACK,
                 AsOfPoint::Latest,
                 None,
                 1,
-                &[DatasetId(1), DatasetId(2)],
+                &[DatasetId(first as u64 + 1), DatasetId(first as u64 + 2)],
                 false,
             )?;
             store.pin_history(DatasetId(9), cut.base_generation, Kind::Branch, &foreign)?;
@@ -1305,10 +1349,10 @@ mod owned_pins {
                 Kind::Branch,
                 &foreign,
             ));
-            create(&store, 0)?;
-            create(&store, 1)?;
+            create(&store, first)?;
+            create(&store, first + 1)?;
             store.fence_snapshot_anchor(STACK, 2, AnchorPhase::Deleting)?;
-            remove(&store, 0, AnchorPhase::Deleting)?;
+            remove(&store, first, AnchorPhase::Deleting)?;
         }
         assert_eq!(expected.len(), 4);
         pair.restart(true)?;
@@ -1320,8 +1364,9 @@ mod owned_pins {
             .zip(&expected)
         {
             let store = shard.branch_store();
-            remove(&store, 0, AnchorPhase::Deleting)?;
-            remove(&store, 1, AnchorPhase::Deleting)?;
+            let first = 2 * shard.shard_id as usize;
+            remove(&store, first, AnchorPhase::Deleting)?;
+            remove(&store, first + 1, AnchorPhase::Deleting)?;
             store.release_snapshot_anchor(STACK, 2)?;
             let generation = pins::decode(key, &[])?.generation;
             assert_eq!(remaining(&store)?, BTreeSet::from([key.clone()]));
@@ -1331,13 +1376,14 @@ mod owned_pins {
         for node in [pair.primary(), pair.follower()] {
             for (shard, key) in node.microstore_router().shards().iter().zip(&expected) {
                 let store = shard.branch_store();
+                let first = 2 * shard.shard_id as usize;
                 assert!(remaining(&store)?.is_empty());
                 let generation = pins::decode(key, &[])?.generation;
                 let snap = store.store().snapshot()?;
                 for (kind, id) in [
                     (Kind::PitSaga, stack_anchor_branch_id(STACK)?),
-                    (Kind::Branch, member(0)?),
-                    (Kind::Branch, member(1)?),
+                    (Kind::Branch, member(first)?),
+                    (Kind::Branch, member(first + 1)?),
                 ] {
                     assert!(snap.get(&pins::owner_key(generation, kind, &id))?.is_none());
                 }

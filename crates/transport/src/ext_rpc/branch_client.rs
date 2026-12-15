@@ -71,6 +71,40 @@ impl BranchClient {
 
     pub fn call(&self, req: &BranchRpcReq) -> Result<BranchRpcResp> {
         match req {
+            BranchRpcReq::OwnerInventory => {
+                let pages = fanout_binary_call(
+                    &self.target,
+                    PATH_BRANCH_CALL,
+                    req,
+                    encode_branch_rpc_req,
+                    decode_branch_rpc_resp,
+                )?;
+                let mut expected = None;
+                let mut seen = BTreeMap::new();
+                let mut result = contracts::branch_rpc::UnresolvedOwners::default();
+                for page in pages {
+                    let BranchRpcResp::InventoryPart {
+                        coverage,
+                        local,
+                        unresolved,
+                    } = page
+                    else {
+                        return Err(unexpected_rpc_reply("InventoryPart"));
+                    };
+                    if expected.as_ref().is_some_and(|prior| *prior != coverage)
+                        || seen.insert(local.group, local).is_some()
+                    {
+                        return Err(Error::conflict("inconsistent branch inventory"));
+                    }
+                    expected = Some(coverage);
+                    result.frames.extend(unresolved.frames);
+                    result.stacks.extend(unresolved.stacks);
+                }
+                if expected.is_none_or(|e| seen.is_empty() || seen.into_values().ne(e.groups)) {
+                    return Err(Error::conflict("incomplete branch inventory"));
+                }
+                Ok(BranchRpcResp::Inventory(result))
+            }
             BranchRpcReq::ListBranches { .. } => {
                 let pages = fanout_binary_call(
                     &self.target,
@@ -84,7 +118,24 @@ impl BranchClient {
                     match page {
                         BranchRpcResp::Branches(items) => {
                             for item in items {
-                                by_id.entry(item.branch_id.clone()).or_insert(item);
+                                // Partitioned forks can report different local generations
+                                // and overlay counts, but must agree on identity.
+                                use std::collections::btree_map::Entry;
+                                let prior = match by_id.entry(item.branch_id.clone()) {
+                                    Entry::Vacant(slot) => {
+                                        slot.insert(item);
+                                        continue;
+                                    }
+                                    Entry::Occupied(slot) => slot.into_mut(),
+                                };
+                                if prior.owner != item.owner
+                                    || prior.scope != item.scope
+                                    || prior.parent_branch != item.parent_branch
+                                    || prior.created_at_ms != item.created_at_ms
+                                    || prior.status != item.status
+                                {
+                                    return Err(Error::conflict("conflicting branch identity"));
+                                }
                             }
                         }
                         _ => return Err(unexpected_rpc_reply("Branches")),
@@ -258,6 +309,10 @@ impl StackBranchPort for BranchClient {
 
 fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
     match req {
+        BranchRpcReq::InspectOrphan(row) => keyed_bytes(b"branch\0", row.id.as_bytes()),
+        BranchRpcReq::FinalizeOrphan(hold) | BranchRpcReq::ConfirmRetirement(hold) => {
+            keyed_bytes(b"branch\0", hold.observation.id.as_bytes())
+        }
         BranchRpcReq::GetBranch(id) => keyed_bytes(b"branch\0", id.as_bytes()),
         BranchRpcReq::CreateBranch(r) => keyed_bytes(b"branch\0", r.branch_id.as_bytes()),
         BranchRpcReq::DiffBranches(r) => keyed_bytes(b"branch\0", r.source_branch.as_bytes()),
@@ -274,6 +329,7 @@ fn branch_shard_key(req: &BranchRpcReq) -> Vec<u8> {
         BranchRpcReq::ListBranches { .. }
         | BranchRpcReq::ListBlockVolumes
         | BranchRpcReq::ResolveAsOf(_)
+        | BranchRpcReq::OwnerInventory
         | BranchRpcReq::GetFrameFormat => Vec::new(),
     }
 }

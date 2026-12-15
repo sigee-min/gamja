@@ -180,6 +180,13 @@ impl ProjectionStore {
     }
 
     /// Fetch projection metadata by [`ProjectionId`].
+    pub fn projection_stamp(
+        &self,
+        id: &ProjectionId,
+    ) -> Result<Option<contracts::table::decision::ProjectionClaim>> {
+        keys::claim(&self.store.snapshot()?, id)
+    }
+
     pub fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef> {
         self.read_projection(projection_id)
             .map(|(_, mounted, _)| mounted.record)
@@ -230,6 +237,7 @@ impl ProjectionStore {
             }
             Some((_, None)) | None => return Err(Error::NotFound),
         };
+        keys::check_mount(&snapshot, &record.record)?;
         // The first access after reopen resumes any interrupted index retirement using
         // the configured durability port. Read-only/fenced handles remain readable.
         overlay::resume_receipt_retirements(

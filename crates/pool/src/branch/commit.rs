@@ -51,24 +51,38 @@ fn encode_kv_ops_batch(guards: &[KvGuard<'_>], ops: &[KvOp<'_>]) -> Result<Vec<u
 
 fn apply_local_kv_ops(
     store: &Store,
+    guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
     needs_cow: bool,
-) -> std::result::Result<(), KvCommitFailure> {
+) -> std::result::Result<bool, KvCommitFailure> {
     if !needs_cow {
         let overlay_guard = store
             .begin_overlay_write_wait(WRITE_WAIT)
             .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-        return overlay_guard.commit_kv_ops(ops, WRITE_WAIT);
+        return overlay_guard.commit_kv_ops_checked(guards, ops, WRITE_WAIT);
     }
     store
         .transaction_wait(WRITE_WAIT, |tx| {
+            // Writer admission has flushed the WAL. Check the committed root before
+            // staging edits, without charging guard reads to the write budget.
+            for guard in guards {
+                let matches = match *guard {
+                    KvGuard::Absent(key) => tx.get_committed(key)?.is_none(),
+                    KvGuard::Equal(key, expected) => {
+                        tx.get_committed(key)?.as_deref() == Some(expected)
+                    }
+                };
+                if !matches {
+                    return Ok(false);
+                }
+            }
             for op in ops {
                 match op {
                     KvOp::Put(k, v) => tx.put(k, v)?,
                     KvOp::Delete(k) => tx.delete(k)?,
                 }
             }
-            Ok(())
+            Ok(true)
         })
         .map_err(KvCommitFailure::MayBeDurable)
 }
@@ -115,14 +129,8 @@ fn commit_routed_kv_ops<'a>(
     match status {
         KvCommitStatus::Committed => {}
         KvCommitStatus::ConditionFailed => return Ok(false),
-        KvCommitStatus::Unbridged if guards.is_empty() => {
-            apply_local_kv_ops(store, &ops, needs_cow)?;
-        }
         KvCommitStatus::Unbridged => {
-            let overlay_guard = store
-                .begin_overlay_write_wait(WRITE_WAIT)
-                .map_err(KvCommitFailure::RejectedBeforeDurability)?;
-            if !overlay_guard.commit_kv_ops_checked(guards, &ops, WRITE_WAIT)? {
+            if !apply_local_kv_ops(store, guards, &ops, needs_cow)? {
                 return Ok(false);
             }
         }
@@ -181,7 +189,11 @@ pub(super) fn commit_conditional_branch_ops(
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
 ) -> Result<bool> {
-    commit_routed_kv_ops(store, durability, guards, ops.len(), false, || {
+    // Guarded catalog changes still need a CoW generation for branch pins.
+    let needs_cow = ops.iter().any(|op| match op {
+        KvOp::Put(key, _) | KvOp::Delete(key) => key.starts_with(branch::keys::PIN),
+    });
+    commit_routed_kv_ops(store, durability, guards, ops.len(), needs_cow, || {
         (Cow::Borrowed(ops), true)
     })
     .map_err(KvCommitFailure::into_error)

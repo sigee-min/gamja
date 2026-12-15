@@ -454,7 +454,11 @@ fn stack_branch_rpc_accepts_only_console_and_cli_admin_peers() -> Result<()> {
     let config = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     let server = start_multiplex_tls(config, services, &cert, &key, &ca_pem)?;
     let body = encode_stack_branch_rpc_req(&StackBranchRpcReq::List {
-        ctx: StackAuthContext::new("alice", "root", "us-east-1"),
+        ctx: StackAuthContext::new(
+            "alice",
+            contracts::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
+            "us-east-1",
+        ),
         req: ListStackReq::default(),
     })?;
     let mut headers = HeaderMap::new();

@@ -61,13 +61,38 @@ where
     Resp: Send + 'static,
     F: Fn(Option<PeerRole>, Req) -> Result<Resp> + Send + Sync + 'static,
 {
+    wire_route_with_headers(
+        path,
+        qos,
+        io_class,
+        rbac,
+        decode,
+        encode,
+        move |role, _, req| handler(role, req),
+    )
+}
+
+fn wire_route_with_headers<Req, Resp, F>(
+    path: &str,
+    qos: QosTier,
+    io_class: Class,
+    rbac: ExtensionRbacPolicy,
+    decode: fn(&[u8]) -> Result<Req>,
+    encode: fn(&Resp) -> Result<Vec<u8>>,
+    handler: F,
+) -> ExtensionRoute
+where
+    Req: Send + 'static,
+    Resp: Send + 'static,
+    F: Fn(Option<PeerRole>, &http::HeaderMap, Req) -> Result<Resp> + Send + Sync + 'static,
+{
     let handler = Arc::new(handler);
     let custom: Arc<dyn CustomRouteHandler> =
         Arc::new(move |ctx: ExtensionContext| -> CustomRouteFuture {
             let h = Arc::clone(&handler);
             Box::pin(run_blocking(move || {
                 let req = decode(&ctx.body)?;
-                let resp = h(ctx.peer.map(|peer| peer.role), req)?;
+                let resp = h(ctx.peer.map(|peer| peer.role), &ctx.headers, req)?;
                 encode(&resp)
             }))
         });
@@ -117,7 +142,15 @@ impl RpcServiceExtension for BranchRpcExtension {
             decode_branch_rpc_req,
             encode_branch_rpc_resp,
             move |role, req| {
-                if matches!(req, BranchRpcReq::AdoptLegacyOwner { .. })
+                if (matches!(&req, BranchRpcReq::CreateBranch(create) if create.owner.is_some())
+                    || matches!(
+                        req,
+                        BranchRpcReq::AdoptLegacyOwner { .. }
+                            | BranchRpcReq::OwnerInventory
+                            | BranchRpcReq::InspectOrphan(_)
+                            | BranchRpcReq::FinalizeOrphan(_)
+                            | BranchRpcReq::ConfirmRetirement(_)
+                    ))
                     && role != Some(PeerRole::Console)
                 {
                     return Err(Error::Unauthorized);
@@ -165,6 +198,9 @@ impl RpcServiceExtension for BranchRpcExtension {
 
 /// Sync handler implemented by `gamja-agent` for `/v1/projection/*`.
 pub trait ProjectionRpcHandler: Send + Sync + 'static {
+    fn qualified_owners(&self) -> bool {
+        false
+    }
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp>;
 }
 
@@ -186,7 +222,7 @@ impl RpcServiceExtension for ProjectionRpcExtension {
 
     fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
         let hr = Arc::clone(&self.handler);
-        router.register(wire_route(
+        router.register(wire_route_with_headers(
             PATH_PROJECTION_READ,
             QosTier::P0,
             Class::Control,
@@ -199,7 +235,32 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |_, req| match req {
+            move |role, headers, req| match req {
+                ProjectionRpcReq::Get(_)
+                    if headers
+                        .get(contracts::projection_rpc::PROJECTION_FEATURE_PROBE)
+                        .is_some_and(|v| v == contracts::controller::BRANCH_QUALIFIED_OWNER_V1) =>
+                {
+                    Ok(ProjectionRpcResp::QualifiedOwners(hr.qualified_owners()))
+                }
+                ProjectionRpcReq::Origin(_)
+                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
+                {
+                    hr.handle(req)
+                }
+                ProjectionRpcReq::Inspect(_)
+                    if matches!(
+                        role,
+                        Some(
+                            PeerRole::Console
+                                | PeerRole::CliAdmin
+                                | PeerRole::Agent
+                                | PeerRole::Controller
+                        )
+                    ) =>
+                {
+                    hr.handle(req)
+                }
                 ProjectionRpcReq::List | ProjectionRpcReq::Get(_) => hr.handle(req),
                 _ => Err(Error::Unauthorized),
             },
@@ -218,8 +279,15 @@ impl RpcServiceExtension for ProjectionRpcExtension {
             ]),
             decode_projection_rpc_req,
             encode_projection_rpc_resp,
-            move |_, req| match req {
-                ProjectionRpcReq::Create(_) | ProjectionRpcReq::Delete(_) => hw.handle(req),
+            move |role, req| match req {
+                ProjectionRpcReq::CreateOverlay(..)
+                    if matches!(role, Some(PeerRole::Console | PeerRole::CliAdmin)) =>
+                {
+                    hw.handle(req)
+                }
+                ProjectionRpcReq::Create(_)
+                | ProjectionRpcReq::Delete(_)
+                | ProjectionRpcReq::DeleteBound(..) => hw.handle(req),
                 _ => Err(Error::Unauthorized),
             },
         ))?;

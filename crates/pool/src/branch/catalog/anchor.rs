@@ -13,15 +13,17 @@ use super::{
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
-    codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
+    codec::{State, decode_ref, encode_branch_ref},
     keys,
 };
 use contracts::{
     branch::{AsOfPoint, BranchRef, BranchStatus, CreateBranchReq, DeleteBranchReq},
     branch_cow::pins::HistoryPinKind,
     branch_stack::stack_anchor_branch_id,
+    table::decision::BranchReservation,
 };
 use model::{DatasetId, Error, Result, binary};
+use volume::KvGuard;
 
 const ANCHOR_VERSION: u8 = 1;
 const ANCHOR_ENCODED_LEN: usize = 1 + 8 + 8 + 8 + 1;
@@ -175,8 +177,33 @@ impl BranchStore {
         expected_epoch: u64,
         dataset: Option<DatasetId>,
     ) -> Result<BranchRef> {
+        self.install_member(req, stack_id, expected_epoch, dataset, None, || Ok(()))
+    }
+
+    /// A resumed saga must prove membership before using an old physical stamp.
+    pub fn member_stamp(
+        &self,
+        stack: &str,
+        id: &contracts::branch::BranchId,
+    ) -> Result<Option<BranchReservation>> {
+        let snap = self.store.snapshot()?;
+        if let Some(meta) = snap.get_with(&keys::branch_meta_key(id), decode_ref)? {
+            keys::verify_member(&snap, stack, &meta)?;
+        }
+        snap.get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)
+    }
+
+    pub fn install_member(
+        &self,
+        req: &CreateBranchReq,
+        stack_id: &str,
+        expected_epoch: u64,
+        dataset: Option<DatasetId>,
+        hold: Option<&BranchReservation>,
+        check_local: impl FnOnce() -> Result<()>,
+    ) -> Result<BranchRef> {
         req.validate()?;
-        let frame_format = self.branch_create_format()?;
+        let frame_format = self.frame_format.create_format(req.owner.as_ref())?;
         let _ = validate_stack_id(stack_id)?;
         if req.parent_branch.is_some() {
             return Err(Error::InvalidArgument(
@@ -214,11 +241,14 @@ impl BranchStore {
             ));
         }
 
+        let stamp_key = BranchReservation::stamp_key(&req.branch_id);
+        let previous = snap.get_with(&stamp_key, BranchReservation::decode)?;
         let meta_key = keys::branch_meta_key(&req.branch_id);
         if let Some(existing) = snap.get_with(&meta_key, decode_ref)? {
             keys::verify_member(&snap, stack_id, &existing)?;
             drop(snap);
-            if existing.status == BranchStatus::Active
+            if previous.as_ref() == hold
+                && existing.status == BranchStatus::Active
                 && existing.scope == req.scope
                 && existing.base_generation == anchor.base_generation
                 && existing.owner == req.owner
@@ -234,6 +264,9 @@ impl BranchStore {
             ));
         }
 
+        self.frame_format.check_admission(hold)?;
+        BranchReservation::check_install(&req.branch_id, previous.as_ref(), hold)?;
+        check_local()?;
         let initialize_children = branch::view::initialize_child_index(&snap)?;
         let base_generation = anchor.base_generation;
         let base_timestamp_ms = anchor.base_timestamp_ms;
@@ -259,6 +292,13 @@ impl BranchStore {
         };
         let encoded_state = state.encode().to_vec();
         let mut ops = vec![OwnedKvOp::Put(meta_key, encoded_ref)];
+        let prior = previous
+            .as_ref()
+            .map(BranchReservation::encode)
+            .transpose()?;
+        if let Some(row) = hold {
+            ops.push(OwnedKvOp::Put(stamp_key.clone(), row.encode()?));
+        }
         stage_pins(
             &mut ops,
             base_generation,
@@ -279,7 +319,17 @@ impl BranchStore {
             ));
         }
         self.pin_cache.note_pin_created();
-        if let Err(err) = self.commit_anchor_ops(dataset.as_slice(), &ops) {
+        if let Err(err) = self.commit_catalog_changes(
+            dataset.as_slice(),
+            &[
+                KvGuard::Equal(&anchor_key, &anchor.encode()),
+                KvGuard::Absent(&keys::branch_meta_key(&req.branch_id)),
+                prior.as_deref().map_or(KvGuard::Absent(&stamp_key), |v| {
+                    KvGuard::Equal(&stamp_key, v)
+                }),
+            ],
+            &ops.iter().map(OwnedKvOp::as_kv_op).collect::<Vec<_>>(),
+        ) {
             self.pin_cache.note_pin_deleted();
             return Err(err);
         }
@@ -300,6 +350,17 @@ impl BranchStore {
         stack_id: &str,
         expected_epoch: u64,
         required_phase: AnchorPhase,
+    ) -> Result<()> {
+        self.release_member(req, stack_id, expected_epoch, required_phase, None)
+    }
+
+    pub fn release_member(
+        &self,
+        req: &DeleteBranchReq,
+        stack_id: &str,
+        expected_epoch: u64,
+        required_phase: AnchorPhase,
+        hold: Option<&BranchReservation>,
     ) -> Result<()> {
         req.validate()?;
         let _ = validate_stack_id(stack_id)?;
@@ -368,6 +429,16 @@ impl BranchStore {
             return Ok(());
         };
         keys::verify_member(&snap, stack_id, &branch_ref)?;
+        let previous = snap.get_with(
+            &BranchReservation::stamp_key(&req.branch_id),
+            BranchReservation::decode,
+        )?;
+        BranchReservation::check_release(
+            &req.branch_id,
+            previous.as_ref(),
+            hold,
+            branch_ref.status == BranchStatus::Deleted,
+        )?;
         if branch::view::has_live_child(&snap, &req.branch_id)? {
             return Err(Error::conflict("branch has children"));
         }
@@ -379,14 +450,18 @@ impl BranchStore {
             req.branch_id.as_str(),
         )?;
         if branch_ref.status != BranchStatus::Deleted {
-            let mut fenced = branch_ref.clone();
-            fenced.status = BranchStatus::Deleted;
-            let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
-            let fence_ops = [
-                OwnedKvOp::Put(meta_key, encoded),
-                OwnedKvOp::Delete(keys::fork_timestamp_key(&branch_ref)),
-            ];
-            commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
+            let key = keys::branch_anchor_key(stack_id);
+            let bytes = anchor.map(ShardSnapshotAnchor::encode);
+            let guard = match &bytes {
+                Some(raw) => KvGuard::Equal(&key, raw),
+                None => KvGuard::Absent(&key),
+            };
+            self.mark_deleted(
+                &branch_ref,
+                stored,
+                Some(guard),
+                previous.as_ref().zip(hold),
+            )?;
         }
         self.finalize_fenced_branch_delete(&branch_ref)
     }

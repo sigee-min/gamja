@@ -194,7 +194,7 @@ pub(super) struct FeatureWatch {
 
 impl FeatureWatch {
     pub(super) fn apply(&self) {
-        if !self.format.is_gjbr02() {
+        if !self.format.qualified_owners() {
             self.format.observe_features(&self.map.active_features());
         }
     }

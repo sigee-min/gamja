@@ -49,6 +49,7 @@ pub(super) struct StackRow {
 
 #[derive(Clone)]
 struct ListCursor {
+    owner: contracts::branch::BranchOwner,
     region: String,
     prefix: Option<String>,
     key: TableKey,
@@ -83,6 +84,60 @@ pub(super) struct StackRegistry {
     recovery: Mutex<BTreeMap<&'static str, TableKey>>,
     #[cfg(test)]
     pub(super) list_reads: Mutex<ListReads>,
+}
+
+impl super::StackBranchService {
+    pub(crate) fn unresolved_stack_owners(&self) -> model::Result<Vec<String>> {
+        use contracts::table::{ScanReq, TableScanPort};
+        let registry = &self.registry;
+        // The periodic recovery cursor may probe a single shard on a later tick.
+        // Certification always starts with fresh discovery across all mounts.
+        let Some(table_id) = registry.directory.discover_platform(
+            &TableName::parse(BRANCH_STACKS_TABLE)?,
+            &mut PlatformDiscovery::default(),
+        )?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut req = ScanReq {
+            table_id,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: true,
+            segment: 0,
+            total_segments: 1,
+            limit: 128,
+            exclusive_start_key: None,
+        };
+        let mut ids = Vec::new();
+        loop {
+            let page = registry.directory.scan(&req)?;
+            for item in page.items {
+                let Some(AttributeValue::S(pk)) = item.get(attrs::PK) else {
+                    return Err(Error::corruption("invalid stack key"));
+                };
+                // Plans have slash-free keys. Only named checkpoints carry an owner.
+                if !pk.contains('/') {
+                    continue;
+                }
+                if !matches!((stored_scope(&item), item.get(attrs::STACK_NAME),stored_owner(&item)),
+                    (Some((account,_)),Some(AttributeValue::S(name)),Some(owner))
+                        if owner.account_id()==account && *pk == branch_stack_pk(account,name))
+                {
+                    ids.push(pk.clone());
+                }
+            }
+            let Some(next) = page.last_evaluated_key else {
+                return Ok(ids);
+            };
+            if req.exclusive_start_key.as_ref() == Some(&next) {
+                return Err(Error::corruption("stalled stack inventory"));
+            }
+            req.exclusive_start_key = Some(next);
+        }
+    }
 }
 
 impl StackRegistry {
@@ -331,7 +386,8 @@ impl StackRegistry {
                     self.cursors
                         .get(token)
                         .filter(|c| {
-                            c.region == ctx.region
+                            c.owner.owns(&ctx.owner)
+                                && c.region == ctx.region
                                 && c.prefix.as_deref() == prefix
                                 && matches!(&c.key.pk, KeyScalar::String(a) if a == &ctx.account)
                         })
@@ -373,6 +429,7 @@ impl StackRegistry {
             self.cursors.insert(
                 token.clone(),
                 ListCursor {
+                    owner: ctx.owner.clone(),
                     region: ctx.region.clone(),
                     prefix: prefix.map(str::to_owned),
                     key,
@@ -421,6 +478,7 @@ impl StackRegistry {
                 (stored_scope(item), item.get(attrs::STACK_NAME), item.get(attrs::PK)),
                 (Some((account, _)), Some(AttributeValue::S(name)), Some(AttributeValue::S(pk)))
                     if branch_stack_pk(account, name) == *pk
+                        && stored_owner(item).is_some_and(|owner| owner.account_id() == account)
             );
             if !valid {
                 malformed(item, errors);
@@ -541,10 +599,22 @@ fn malformed(item: &Item, errors: &mut usize) {
     );
 }
 
+// The old owner_principal field is an audit label, even if it happens to
+// contain a parseable identity. Only this versioned attribute is evidence.
+pub(super) const QUALIFIED_OWNER: &str = "qualified_owner_v1";
+
+fn stored_owner(item: &Item) -> Option<contracts::branch::BranchOwner> {
+    let AttributeValue::S(encoded) = item.get(QUALIFIED_OWNER)? else {
+        return None;
+    };
+    contracts::branch::BranchOwner::parse(encoded).ok()
+}
+
 // A regional deployment may isolate registries, but shared tables must be safe too.
 // Compare typed attributes before decoding any member plan or attempting recovery.
 fn in_scope(item: &Item, ctx: &StackAuthContext) -> bool {
     stored_scope(item) == Some((ctx.account.as_str(), ctx.region.as_str()))
+        && stored_owner(item).is_some_and(|owner| owner.owns(&ctx.owner))
 }
 
 fn stored_scope(item: &Item) -> Option<(&str, &str)> {
@@ -607,6 +677,10 @@ impl StackRegistry {
                 AttributeValue::S(point_partition(ctx, scope)),
             ),
             ("name".into(), AttributeValue::S(point.name.clone())),
+            (
+                QUALIFIED_OWNER.into(),
+                AttributeValue::S(ctx.owner.encode()),
+            ),
             (attrs::REGION.into(), AttributeValue::S(ctx.region.clone())),
             (
                 "expires_at".into(),
@@ -652,6 +726,7 @@ impl StackRegistry {
             .map_err(|e| StackBranchError::Internal(e.to_string()))?;
         if point.expires_at <= now
             || point.name != name
+            || !stored_owner(&item).is_some_and(|owner| owner.owns(&ctx.owner))
             || req_str(&item, attrs::REGION)? != ctx.region
         {
             return Err(missing());
@@ -685,7 +760,8 @@ impl StackRegistry {
                 self.cursors
                     .get(token)
                     .filter(|c| {
-                        c.region == ctx.region
+                        c.owner.owns(&ctx.owner)
+                            && c.region == ctx.region
                             && c.prefix.is_none()
                             && c.key.pk == KeyScalar::String(pk.clone())
                     })
@@ -716,7 +792,9 @@ impl StackRegistry {
             .map_err(map_table_err)?;
         let mut items = Vec::new();
         for item in result.items {
-            if req_str(&item, attrs::REGION)? != ctx.region {
+            if !stored_owner(&item).is_some_and(|owner| owner.owns(&ctx.owner))
+                || req_str(&item, attrs::REGION)? != ctx.region
+            {
                 continue;
             }
             let point: RestorePoint = serde_json::from_str(&req_str(&item, "point")?)
@@ -730,6 +808,7 @@ impl StackRegistry {
             self.cursors.insert(
                 token.clone(),
                 ListCursor {
+                    owner: ctx.owner.clone(),
                     region: ctx.region.clone(),
                     prefix: None,
                     key,
@@ -808,13 +887,15 @@ impl StackRegistry {
                 sk: Some(KeyScalar::String(point.name.clone())),
             },
             ConditionExpr {
-                expression: "#point = :point AND #region = :region".into(),
+                expression: "#point = :point AND #region = :region AND #owner = :owner".into(),
                 expr_attr_names: BTreeMap::from([
                     ("#point".into(), "point".into()),
+                    ("#owner".into(), QUALIFIED_OWNER.into()),
                     ("#region".into(), attrs::REGION.into()),
                 ]),
                 expr_attr_values: BTreeMap::from([
                     (":point".into(), AttributeValue::S(raw)),
+                    (":owner".into(), AttributeValue::S(ctx.owner.encode())),
                     (":region".into(), AttributeValue::S(ctx.region.clone())),
                 ]),
             },
@@ -862,7 +943,7 @@ impl StackRegistry {
         };
         let ctx = StackAuthContext::new(
             &row.stack.owner_principal,
-            &row.stack.account,
+            row.stack.qualified_owner()?.clone(),
             &row.stack.region,
         );
         let mut source = self

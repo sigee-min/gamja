@@ -224,7 +224,69 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
     let published_state = state_view.clone();
     let decision_view = decisions.clone();
     let published = view.clone();
+    let topology = Arc::new(parking_lot::RwLock::new(vec![
+        left.record(),
+        right.record(),
+    ]));
+    let roster = topology.clone();
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        if req.path == "/v1/ctrl/watch-delta" {
+            use contracts::{agent::NodeState, controller::*, replication::ReplicaRole};
+            let replica_groups = roster.read().clone();
+            let agents = replica_groups
+                .iter()
+                .flat_map(|g| {
+                    g.members.iter().map(move |&replica_id| AgentRecord {
+                        replica_id,
+                        pool_id: "test".into(),
+                        node_id: format!("node-{}", replica_id.0[0]),
+                        rack: String::new(),
+                        rpc_addr: "127.0.0.1:7444".into(),
+                        metrics_addr: None,
+                        role: if replica_id == g.leader_replica {
+                            ReplicaRole::Primary
+                        } else {
+                            ReplicaRole::Follower
+                        },
+                        node_state: NodeState::Active,
+                        last_heartbeat_ms: 1,
+                        last_status: None,
+                        zone: None,
+                        media_class: None,
+                        tier_role: None,
+                        labels: Default::default(),
+                        primary_affinity: None,
+                    })
+                })
+                .collect();
+            let reply = WatchTopologyDeltaReply {
+                revision: 7,
+                epoch: 1,
+                leader_id: ReplicaId([1; 16]),
+                leader_addr: "https://127.0.0.1:7443".into(),
+                delta: None,
+                full_snapshot: Some(ClusterMapEpoch {
+                    revision: 7,
+                    epoch: 1,
+                    min_term: 1,
+                    decision_group: None,
+                    agents,
+                    replica_groups,
+                    unavailable_replicas: vec![],
+                }),
+                active_features: Some(vec![
+                    BRANCH_FRAME_V2.into(),
+                    BRANCH_QUALIFIED_OWNER_V1.into(),
+                ]),
+                next_snapshot_cursor: None,
+            };
+            return Box::pin(async move {
+                ControllerHttpResponse::binary(
+                    200,
+                    binary_codec::encode_watch_topology_delta_reply(&reply).unwrap(),
+                )
+            });
+        }
         let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
         let view = if body["table_id"] == serde_json::json!(decision_table)
             || body["create"]["name"] == decision_spec.name
@@ -285,6 +347,7 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
             )
             .with_table_id_authority(Arc::new(controller.clone())),
         );
+        router.branch_frame_format().mount_writer(tables.clone())?;
         let srv = start_multiplex_tls(
             config(),
             MultiplexServices::default().with_table(
@@ -452,11 +515,8 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
             vec![ea.clone(), eb.clone()],
             &[left.record(), right.record()],
         )?;
-        b.attach_decision_peers(move |group| agents.table_client_for_group(group))?;
-        for (router, pair) in [(&a, &left), (&b, &right)] {
-            let quorum = pair.quorum.clone();
-            router.attach_leader_term(move || Ok(quorum.term()))?;
-        }
+        attach(&a, &left.quorum, &agents)?;
+        attach(&b, &right.quorum, &agents)?;
         let tx = TransactWriteReq {
             client_request_token: Some("platform-owner-retry".into()),
             items: vec![
@@ -516,6 +576,52 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
                 .item,
             Some(item("token", "once"))
         );
+        // B must route to A over the authenticated Agent connection. A bound
+        // message cannot bounce through B or use a stale directory term.
+        let hold = super::decision::inspect_branch(1);
+        let lookup = BranchDecision::Read(hold.branch.clone());
+        let claim = BranchDecision::CompareExchange {
+            expected: None,
+            next: hold.clone(),
+        };
+        assert_eq!(b.branch_decision(claim)?, Some(hold.clone()));
+        assert_eq!(a.branch_decision(lookup.clone())?, Some(hold.clone()));
+        projection_race(&a, &b)?;
+        let cover = b.branch_cover()?;
+        assert!(b.discover_branch(&hold, &cover)?.is_empty());
+        let stale = hold.successor(BranchPhase::Creating)?;
+        assert!(b.discover_branch(&stale, &cover).is_err());
+        let observation = contracts::branch::LegacyObservation::new(
+            contracts::branch::BranchId::parse("cluster-orphan")?,
+            b"alice",
+        );
+        let ticket = b
+            .inspect_orphan(observation.clone())?
+            .ok_or(Error::NotFound)?;
+        assert_eq!(a.inspect_orphan(observation.clone())?, Some(ticket.clone()));
+        topology.write()[0].term = AuthorityTerm(2);
+        assert!(b.inspect_orphan(observation.clone()).is_err());
+        assert!(b.finalize_orphan(&ticket).is_err());
+        assert!(b.discover_branch(&hold, &cover).is_err());
+        topology.write()[0] = left.record();
+        assert_eq!(b.inspect_orphan(observation)?, Some(ticket.clone()));
+        a.finalize_orphan(&ticket)?;
+        b.finalize_orphan(&ticket)?;
+        let bound = |term| DecisionRequest::Branch {
+            authority: Some(DecisionAuthority {
+                group: left.quorum.group(),
+                term,
+            }),
+            request: Box::new(lookup.clone()),
+        };
+        assert!(b.decision(&bound(left.quorum.term())).is_err());
+        assert!(
+            a.decision(&bound(AuthorityTerm(left.quorum.term().get() + 1)))
+                .is_err()
+        );
+        decisions.write().groups.clear();
+        assert!(a.decision(&bound(left.quorum.term())).is_err());
+        assert!(b.branch_decision(lookup).is_err());
         // Neither the cached directory nor B's schema and binding can
         // authorize a request after loss of committed placement.
         view.write().groups.clear();
@@ -1336,5 +1442,85 @@ fn function_queue_approval_on_wheel_visibility_expiry() -> Result<()> {
         );
     });
     quorum.shutdown();
+    Ok(())
+}
+
+fn projection_race(a: &MicroStoreTableRouter, other: &Arc<MicroStoreTableRouter>) -> Result<()> {
+    use BranchPhase::*;
+    let b = other.as_ref();
+    let peer = other.clone();
+    let id = contracts::unified_view::ProjectionId::parse("shared-view")?;
+    assert_ne!(
+        BranchDecision::ProjectionRead(id.clone()).key(),
+        BranchDecision::Read(id.as_str().to_owned()).key()
+    );
+    let mut origin = super::decision::inspect_branch(3);
+    origin.placement.participant = b.decision_authority()?.unwrap();
+    origin.phase = Live;
+    origin.revision = 3;
+    let cow = ProjectionClaim {
+        id: id.clone(),
+        phase: Inspect,
+        operation: [1; 16],
+        fingerprint: [2; 32],
+        placement: origin.placement,
+        origin: Some(Box::new(origin)),
+        revision: 1,
+        incarnation: 1,
+    };
+    let read_only = ProjectionClaim {
+        placement: BranchPlacement {
+            participant: a.decision_authority()?.unwrap(),
+            ..cow.placement
+        },
+        operation: [3; 16],
+        fingerprint: [4; 32],
+        origin: None,
+        ..cow.clone()
+    };
+    let (x, y) = model::exec::global_fanout_pool().join(
+        || read_only.publish(a, None),
+        move || cow.publish(peer.as_ref(), None),
+    )?;
+    let mut prior = match (x, y) {
+        (Ok(row), Err(Error::Conflict(_))) | (Err(Error::Conflict(_)), Ok(row)) => row,
+        other => panic!("expected one projection claim: {other:?}"),
+    };
+    assert_eq!(ProjectionClaim::lookup(b, &id)?.as_ref(), Some(&prior));
+    assert_eq!(prior.clone().publish(a, None)?, prior);
+    for phase in [Creating, Live] {
+        prior = ProjectionClaim {
+            phase,
+            revision: prior.revision + 1,
+            ..prior.clone()
+        }
+        .publish(b, Some(&prior))?;
+    }
+    let delete = ProjectionClaim {
+        phase: Deleting,
+        revision: 4,
+        operation: [5; 16],
+        ..prior.clone()
+    }
+    .publish(a, Some(&prior))?;
+    let vacant = ProjectionClaim {
+        phase: Vacant,
+        revision: 5,
+        ..delete.clone()
+    }
+    .publish(b, Some(&delete))?;
+    let new = ProjectionClaim {
+        phase: Inspect,
+        revision: 6,
+        incarnation: 6,
+        operation: [6; 16],
+        ..vacant.clone()
+    }
+    .publish(a, Some(&vacant))?;
+    assert!(matches!(
+        delete.publish(b, Some(&prior)),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(ProjectionClaim::lookup(a, &id)?, Some(new));
     Ok(())
 }

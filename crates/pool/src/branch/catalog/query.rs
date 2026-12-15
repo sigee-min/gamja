@@ -18,6 +18,33 @@ impl BranchStore {
         get_branch_from_snapshot(&snap, branch_id)
     }
 
+    /// Read placement evidence and the origin from a single pinned generation.
+    pub fn stamped_branch(
+        &self,
+        id: &BranchId,
+    ) -> Result<(BranchRef, contracts::table::decision::BranchReservation)> {
+        use contracts::table::decision::BranchReservation;
+        let snap = self.store.snapshot()?;
+        let stamp = snap
+            .get_with(&BranchReservation::stamp_key(id), BranchReservation::decode)?
+            .ok_or(Error::NotFound)?;
+        Ok((get_branch_from_snapshot(&snap, id)?, stamp))
+    }
+
+    /// Include retiring frames that a user-visible branch listing omits.
+    pub fn unresolved_owners(&self) -> Result<Vec<String>> {
+        let snap = self.store.snapshot()?;
+        let mut ids = Vec::new();
+        crate::scan_prefix_paged(&snap, keys::META).visit(|_, value| {
+            let frame = decode_ref(value)?;
+            if frame.owner.is_some_and(|o| !o.is_qualified()) {
+                ids.push(frame.branch_id.as_str().to_owned());
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
+
     /// List all branches in the catalog, optionally filtered by [`BranchScope`].
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         let snap = self.store.snapshot()?;

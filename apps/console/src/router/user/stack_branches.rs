@@ -28,10 +28,10 @@ where
 
 // Exhaustive destructuring makes new contract fields a compile-time decision.
 macro_rules! ordered_record {
-    ($record:ty, $pattern:ident { $($field:ident $(: $wrap:ident)?),+ $(,)? }) => {
+    ($record:ty, $pattern:ident {  $($field:ident $(: $wrap:ident)?),+ $(,)? $(; skip $hidden:ident)? }) => {
         impl Serialize for Ordered<'_, $record> {
             fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                let $pattern { $($field),+ } = self.0;
+                let $pattern { $($field),+ $(, $hidden: _)? } = self.0;
                 let mut map = serializer.serialize_map(None)?;
                 $(map.serialize_entry(stringify!($field), &$($wrap)?($field))?;)+
                 map.end()
@@ -62,7 +62,7 @@ ordered_record!(
         stack_id,
         state,
         step,
-        updated_at_ms,
+        updated_at_ms; skip owner
     }
 );
 ordered_record!(
@@ -227,6 +227,7 @@ mod tests {
                     created_at_ms: 13,
                     updated_at_ms: 14,
                     owner_principal: "owner".into(),
+                    owner: None,
                     error: None,
                 })
                 .collect(),

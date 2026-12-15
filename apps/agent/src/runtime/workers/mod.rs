@@ -375,8 +375,22 @@ mod tests {
                 2,
                 Some(vec![contracts::controller::BRANCH_FRAME_V2.to_owned()]),
             ),
-            (3, None),
+            (
+                3,
+                Some(vec![
+                    contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
+                ]),
+            ),
             (4, Some(Vec::new())),
+            (
+                5,
+                Some(vec![
+                    contracts::controller::BRANCH_FRAME_V2.into(),
+                    contracts::controller::BRANCH_QUALIFIED_OWNER_V1.into(),
+                ]),
+            ),
+            (6, None),
+            (7, Some(vec![contracts::controller::BRANCH_FRAME_V2.into()])),
         ] {
             let mut reply = snapshot(revision, 1);
             reply.active_features = features;
@@ -389,6 +403,7 @@ mod tests {
             assert!(watch.map.apply_if_current(revision - 1, decoded).unwrap());
             watch.apply();
             assert_eq!(watch.format.is_gjbr02(), revision >= 2);
+            assert_eq!(watch.format.qualified_owners(), revision >= 5);
             assert_eq!(
                 watch.map.active_features().is_empty(),
                 revision == 1 || revision == 4

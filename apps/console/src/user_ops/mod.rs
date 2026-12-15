@@ -26,10 +26,7 @@ use auth::Authority;
 use contracts::table::PlatformTableClient;
 use model::Result;
 use serde::Serialize;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::Arc;
 use transport::{AgentPool, ControllerClient};
 
 #[derive(Clone, Debug, Serialize)]
@@ -61,7 +58,6 @@ pub struct UserOpsService {
     pub(crate) rdb_region: String,
     pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
-    branch_migration_done: AtomicBool,
     pub(crate) branch_migration_metrics: Arc<BranchMigrationMetrics>,
 }
 
@@ -121,7 +117,6 @@ impl UserOpsService {
             rdb_region: "us-east-1".to_owned(),
             rdb_allow_insecure_http: false,
             public_origin,
-            branch_migration_done: AtomicBool::new(false),
             branch_migration_metrics: Arc::new(BranchMigrationMetrics::default()),
         })
     }
@@ -141,14 +136,6 @@ impl UserOpsService {
         }
         self.rdb_allow_insecure_http = allow_insecure_http;
         self
-    }
-
-    pub(crate) fn branch_migration_done_cached(&self) -> bool {
-        self.branch_migration_done.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn mark_branch_migration_done_cached(&self) {
-        self.branch_migration_done.store(true, Ordering::Release);
     }
 
     pub(crate) fn branch_migration_metrics(&self) -> Arc<BranchMigrationMetrics> {
@@ -523,12 +510,18 @@ pub(crate) mod tests {
         };
         use std::collections::BTreeMap;
 
-        let ops = test_user_ops(None)
+        let mut ops = test_user_ops(None)
             .await
             .with_owner_state_backend(Arc::new(
                 crate::shared::owner_state::InMemoryOwnerStateBackend::default(),
             ))
             .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
+        ops.catalogs.projections = crate::projection_ops::ProjectionCatalogService::with_backend(
+            Arc::new(crate::projection_ops::InMemoryProjectionBackend {
+                branches: Some(ops.catalogs.branches.clone()),
+                ..Default::default()
+            }),
+        );
 
         let actor = auth::authz::ActorAuthority::root();
         let store = ops.authority.authorizer().store();
@@ -597,7 +590,7 @@ pub(crate) mod tests {
             ]}"#,
         );
 
-        let mk_auth = |ns: &str, role: &str, user: &str, subject: &str| {
+        let mk_auth = |ns: &str, role: &str, user: &str, subject: &str, issuer: &str| {
             let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
                 kind: PrincipalKind::RoleSession,
                 arn: format!("arn:gamja:iam::{ns}:role/{role}"),
@@ -606,7 +599,7 @@ pub(crate) mod tests {
                 role_name: Some(role.into()),
                 role_session_name: Some(user.into()),
                 source_identity: None,
-                issuer: Some("https://idp".into()),
+                issuer: Some(issuer.into()),
                 sub: Some(subject.into()),
                 aud: Vec::new(),
                 tags: BTreeMap::new(),
@@ -631,9 +624,15 @@ pub(crate) mod tests {
             }
         };
 
-        let tenant_a = mk_auth("tenant-a", "dev-a", "alice", "alice");
-        let tenant_b = mk_auth("tenant-b", "dev-b", "bob", "bob");
-        let no_branch_b = mk_auth("tenant-b", "no-branch-b", "bob-limited", "bob-limited");
+        let tenant_a = mk_auth("tenant-a", "dev-a", "alice", "alice", "https://idp");
+        let tenant_b = mk_auth("tenant-b", "dev-b", "bob", "bob", "https://idp");
+        let no_branch_b = mk_auth(
+            "tenant-b",
+            "no-branch-b",
+            "bob-limited",
+            "bob-limited",
+            "https://idp",
+        );
         let unauthed = UserHttpAuth {
             principal: "ghost".into(),
             cookie: String::new(),
@@ -662,12 +661,12 @@ pub(crate) mod tests {
             .await
             .expect("tenant-a must create its own bucket branch");
         assert_eq!(
-            a_created.owner.as_ref().map(|o| o.as_str()),
+            a_created.owner.as_ref().map(|o| o.subject_id()),
             Some(tenant_a.principal.as_str())
         );
 
         // Display still falls back to the session name. It grants no branch access.
-        let invalid = mk_auth("tenant-a", "dev-a", "alice", " alice");
+        let invalid = mk_auth("tenant-a", "dev-a", "alice", " alice", "https://idp");
         assert_eq!(invalid.principal, tenant_a.principal);
         assert!(matches!(
             ops.validate_user_branch_selector(&invalid, Some("main"))
@@ -725,9 +724,64 @@ pub(crate) mod tests {
             .await
             .expect("tenant-b must create its own branch");
         assert_eq!(
-            b_created.owner.as_ref().map(|o| o.as_str()),
+            b_created.owner.as_ref().map(|o| o.subject_id()),
             Some(tenant_b.principal.as_str())
         );
+
+        // Each caller can perform every branch action in tenant-b and use
+        // the shared bucket. Only the qualified owner differs.
+        for (caller, expected) in [
+            (
+                mk_auth("tenant-b", "dev-b", "alice", "alice", "https://idp"),
+                &a_created,
+            ),
+            (
+                mk_auth("tenant-b", "dev-b", "bob", "bob", "https://other-idp"),
+                &b_created,
+            ),
+        ] {
+            let id = &expected.branch_id;
+            assert_eq!(
+                expected.owner.as_ref().unwrap().subject_id(),
+                caller.principal
+            );
+            assert!(matches!(
+                ops.validate_user_branch_selector(&caller, Some(id.as_str()))
+                    .await,
+                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
+            ));
+            assert!(
+                ops.user_list_branches(&caller, None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .all(|b| &b.branch_id != id)
+            );
+            assert!(matches!(
+                ops.user_merge_branch(
+                    &caller,
+                    MergeBranchReq {
+                        source_branch: id.clone(),
+                        target_branch: BranchId::main(),
+                        strategy: MergeStrategy::FailOnConflict,
+                        merge_id: None
+                    }
+                )
+                .await,
+                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
+            ));
+            assert!(matches!(
+                ops.user_delete_branch(
+                    &caller,
+                    &DeleteBranchReq {
+                        branch_id: id.clone()
+                    }
+                )
+                .await,
+                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
+            ));
+            assert_eq!(&ops.catalogs.branches.get_branch(id).unwrap(), expected);
+        }
 
         // An unowned (`owner: None`) branch is denied to non-admin users after the migration marker.
         let legacy = BranchId::parse("legacy-shared").unwrap();
@@ -784,13 +838,13 @@ pub(crate) mod tests {
                     parent_branch: None,
                     scope: BranchScope::Bucket("shared-bucket".into()),
                     as_of: None,
-                    owner: Some(contracts::branch::BranchOwner::parse("alice").unwrap()),
+                    owner: a_created.owner.clone(),
                 },
             )
             .await
             .unwrap();
         assert_eq!(
-            spoof_created.owner.as_ref().map(|o| o.as_str()),
+            spoof_created.owner.as_ref().map(|o| o.subject_id()),
             Some("bob")
         );
         assert!(matches!(

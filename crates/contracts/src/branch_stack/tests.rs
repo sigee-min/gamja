@@ -92,7 +92,11 @@ fn branch_iam_catalog_replaces_legacy_storage_branch_manage() {
 
 #[test]
 fn create_req_validation_and_permissions() {
-    let ctx = StackAuthContext::new("alice", "root", "us-east-1");
+    let ctx = StackAuthContext::new(
+        "alice",
+        crate::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
+        "us-east-1",
+    );
     let req = CreateStackReq {
         name: "exp-1".into(),
         members: vec![

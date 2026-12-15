@@ -132,7 +132,18 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     let client = conn.connect_agent_pool()?.projection_client()?;
-    match client.call(&ProjectionRpcReq::Create(Box::new(req)))? {
+    let request = match &req.spec.mode {
+        ProjectionMode::ReadOnly => ProjectionRpcReq::Create(Box::new(req)),
+        ProjectionMode::CowBranchOverlay { branch_id } => {
+            let ProjectionRpcResp::Origin(Some(proof)) =
+                client.call(&ProjectionRpcReq::Origin(branch_id.clone()))?
+            else {
+                return Err(unexpected_reply("Origin"));
+            };
+            ProjectionRpcReq::CreateOverlay(Box::new(req), proof)
+        }
+    };
+    match client.call(&request)? {
         ProjectionRpcResp::Create(proj) => out_fmt.present(&proj),
         _ => Err(unexpected_reply("Create")),
     }
@@ -208,7 +219,12 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     let client = conn.connect_agent_pool()?.projection_client()?;
-    match client.call(&ProjectionRpcReq::Delete(req))? {
+    let ProjectionRpcResp::Inspect(Some(mounted)) =
+        client.call(&ProjectionRpcReq::Inspect(projection_id.clone()))?
+    else {
+        return Err(unexpected_reply("Inspect"));
+    };
+    match client.call(&ProjectionRpcReq::DeleteBound(req, mounted.incarnation))? {
         ProjectionRpcResp::Unit => out_fmt.present(&json!({
             "deleted": true,
             "projection_id": projection_id.as_str(),

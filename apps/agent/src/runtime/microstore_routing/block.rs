@@ -137,6 +137,7 @@ impl MicroStoreBlockRouter {
     /// Create a zero-copy COW branch clone of `(volume, shard)` on its owning [`MicroStoreShard`].
     pub fn clone_volume_cow_branch(
         &self,
+        writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
         volume: VolumeId,
         shard: ShardId,
         branch_id: BranchId,
@@ -144,18 +145,21 @@ impl MicroStoreBlockRouter {
     ) -> Result<pool::block::BlockBranchVolume> {
         let ms = self.shard_for_volume(volume)?;
         let owner = self.shard_owner(&ms, shard)?;
-        ms.clone_volume_cow_branch(
+        pool::block::BlockBranchVolume::clone_routed(
+            ms.branch_store(),
             shard,
             volume,
             branch_id,
             as_of,
             Arc::clone(owner.slab_port()),
+            Some(writer),
         )
     }
 
     /// Open an existing zero-copy COW branch clone of `(volume, shard)`.
     pub fn open_volume_cow_branch(
         &self,
+        writer: Arc<dyn contracts::table::decision::BranchWriterPort>,
         volume: VolumeId,
         shard: ShardId,
         branch_id: BranchId,
@@ -163,12 +167,14 @@ impl MicroStoreBlockRouter {
     ) -> Result<pool::block::BlockBranchVolume> {
         let ms = self.shard_for_volume(volume)?;
         let owner = self.shard_owner(&ms, shard)?;
-        ms.open_volume_cow_branch(
+        pool::block::BlockBranchVolume::open_routed(
+            ms.branch_store(),
             shard,
             volume,
             branch_id,
             as_of,
             Arc::clone(owner.slab_port()),
+            Some(writer),
         )
     }
 

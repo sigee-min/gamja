@@ -2147,6 +2147,26 @@ fn bucket_branch_rpc(
     )
 }
 
+// A branch fork provisions the decision table from the same embedded ID allocator.
+// Advance the allocator to a shard that can be fenced independently.
+fn place_staging_generation(
+    router: &MicroStoreRouter,
+    table_router: &MicroStoreTableRouter,
+    serving_shards: &[u32],
+) -> Result<()> {
+    let probe = TableSpec::from(plain_table_schema(TableId(1), "placement_probe"));
+    for _ in 0..32 {
+        let next = EmbeddedTableIdCatalog.user_table_id(table_router)?;
+        let target = router.shard_for_key_healthy(&next.0.to_be_bytes())?;
+        if !serving_shards.contains(&target.shard_id) {
+            return Ok(());
+        }
+        let probe_id = table_router.create_table(&probe)?.id;
+        table_router.delete_table(probe_id)?;
+    }
+    panic!("no independent staging shard");
+}
+
 fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
     let dir = tempfile::tempdir()?;
     let K4BucketFixture {
@@ -2216,6 +2236,16 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         branches.push((branch, vectors));
     }
 
+    place_staging_generation(
+        &router,
+        &table_router,
+        &[
+            router.primary_shard().shard_id,
+            router
+                .shard_for_key_healthy(&active.0.to_be_bytes())?
+                .shard_id,
+        ],
+    )?;
     req.provider_id = Some("p1".into());
     rag.put_bucket_auto_index(&req)?;
     let job = rag.zero_egress_worker().get_bucket_job("k4docs")?.unwrap();
@@ -2497,12 +2527,29 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     let mut r1 = put_req("k4docs", true);
     r1.provider_id = Some("p1".into());
     rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r1))?;
-    // Hidden gen 1 invisible in K=4 `list_tables()`.
-    assert_eq!(table_router.list_tables()?.len(), 1);
+    // The fork provisions the decision table. Only the active generation and
+    // that platform table may be listed, on either side of the swap.
+    let decision = table_router.get_table_schema_by_name(&TableName::parse(
+        &contracts::table::platform_specs::tx_decisions_spec().name,
+    )?)?;
+    let check_visible = |active| -> Result<()> {
+        let mut expected = [active, decision.id];
+        expected.sort_unstable();
+        assert_eq!(
+            table_router
+                .list_tables()?
+                .into_iter()
+                .map(|schema| schema.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        Ok(())
+    };
+    check_visible(g0_id)?;
     auth_rt.auto_rag().drain_bucket_jobs(16)?;
     let g1_id = table_router.get_table_schema_by_name(&tname)?.id;
     assert_ne!(g0_id, g1_id);
-    assert_eq!(table_router.list_tables()?.len(), 1);
+    check_visible(g1_id)?;
 
     let old_shard = router.shard_for_key_healthy(&g0_id.0.to_be_bytes())?;
     let new_shard = router.shard_for_key_healthy(&g1_id.0.to_be_bytes())?;
@@ -2558,16 +2605,7 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
             old_shard.shard_id,
             new_shard.shard_id,
         ];
-        let probe = TableSpec::from(plain_table_schema(TableId(1), "placement_probe"));
-        for _ in 0..32 {
-            let next = EmbeddedTableIdCatalog.user_table_id(table_router.as_ref())?;
-            let target = router.shard_for_key_healthy(&next.0.to_be_bytes())?;
-            if !serving_shards.contains(&target.shard_id) {
-                break;
-            }
-            let probe_id = table_router.create_table(&probe)?.id;
-            table_router.delete_table(probe_id)?;
-        }
+        place_staging_generation(&router, &table_router, &serving_shards)?;
         let mut r2 = put_req("k4docs", true);
         r2.provider_id = Some("p0".into());
         rpc.handle(AutoRagRpcReq::PutBucketAutoIndex(r2))?;
