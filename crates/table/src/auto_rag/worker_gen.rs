@@ -448,17 +448,12 @@ impl AutoRagWorker {
         })
     }
 
-    /// List all persisted bucket auto-index job records.
+    /// List visible bucket auto-index job records.
     pub fn list_bucket_jobs(&self) -> Result<Vec<BucketAutoIndexJobRecord>> {
         let snap = self.engine.store().snapshot()?;
-        let mut out = Vec::new();
-        scan_snapshot_prefix(&snap, AUTO_RAG_JOB_PREFIX, None, true, |_k, v| {
-            let job = decode_bucket_job(v)?;
-            super::store::require_visible(&snap, &job.policy_id)?;
-            out.push(job);
-            Ok(true)
-        })?;
-        Ok(out)
+        super::store::scan_visible(&snap, AUTO_RAG_JOB_PREFIX, decode_bucket_job, |row| {
+            &row.policy_id
+        })
     }
 
     /// Delete durable bucket auto-index job state for `bucket`.

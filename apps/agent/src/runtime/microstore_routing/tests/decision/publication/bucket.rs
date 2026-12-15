@@ -894,6 +894,77 @@ fn auto_index_promotion_completes_interrupted_projection() -> Result<()> {
 }
 
 #[test]
+fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Result<()> {
+    use crate::{runtime::S3EventSubscriberRegistry, table_runtime::AgentAutoRagRpc};
+    let dir = TempDir::new()?;
+    {
+        let node = Node::open(dir.path())?;
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let rpc = AgentAutoRagRpc::new(Arc::new(t.clone()));
+        let runtime = rpc.authority_engine()?;
+        let p = interrupt_index(&t, true, None)?;
+        interrupt_projection(&t, &p, Cut::Projected)?;
+        let cat = catalog(&t)?;
+        cat.create(Create {
+            name: "invoices".into(),
+            ..ordinary()
+        })?;
+        runtime.auto_rag().put_bucket_auto_index(
+            &serde_json::from_str(r#"{"bucket":"invoices","enabled":true}"#).unwrap(),
+        )?;
+    }
+    let node = Node::open(dir.path())?;
+    let t = Arc::new(node.tables(Arc::new(EmbeddedTableIdCatalog)));
+    let cat = catalog(&t)?;
+    let rpc = Arc::new(AgentAutoRagRpc::new(t.clone()));
+    let registry = S3EventSubscriberRegistry::new(
+        cat.clone(),
+        contracts::table::PlatformTableClient::from_unified(t.clone()),
+        rpc.clone(),
+        false,
+    );
+    // Startup hydrates subscribers before spawning publication recovery.
+    registry.refresh()?;
+    let runtime = rpc.authority_engine()?;
+    let rag = runtime.auto_rag();
+    let jobs = || rag.with_index_owner(false, |w| w.list_bucket_jobs());
+    let visible = jobs()?;
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].policy_id, "bucket.invoices");
+    assert!(
+        registry
+            .bucket_config("invoices")?
+            .unwrap()
+            .matches_auto_rag_key("invoice.txt")
+    );
+    assert!(!rpc.enabled_policy_filters()?.contains_key("orders"));
+    assert!(matches!(
+        rag.get_policy("bucket.orders"),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        rag.with_index_owner(false, |w| w.get_bucket_job("orders")),
+        Err(Error::Conflict(_))
+    ));
+    let svc = StackPublicationService::new(t);
+    assert_eq!(
+        svc.reconcile(&svc.bucket_owner(&cat), &mut None).unwrap(),
+        1
+    );
+    registry.refresh()?;
+    assert_eq!(jobs()?.len(), 2);
+    for bucket in ["invoices", "orders"] {
+        assert!(
+            registry
+                .bucket_config(bucket)?
+                .unwrap()
+                .matches_auto_rag_key("invoice.txt")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_index_restart_before_or_after_decision() -> Result<()> {
     for (commit, cut) in [
         (false, None),

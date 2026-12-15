@@ -354,12 +354,34 @@ pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Optio
     Ok(policy)
 }
 
-pub(super) fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
-    if contracts::auto_rag::is_bucket_auto_index_policy_id(id)
+/// A point read must report the fence. A scan omits just the staged bucket
+/// from the same snapshot and still propagates decoding and storage errors.
+pub(super) fn scan_visible<T>(
+    snap: &Snapshot,
+    prefix: &[u8],
+    decode: fn(&[u8]) -> Result<T>,
+    policy_id: fn(&T) -> &str,
+) -> Result<Vec<T>> {
+    let mut out = Vec::new();
+    crate::engine::store_io::scan_snapshot_prefix(snap, prefix, None, true, |_, raw| {
+        let entry = decode(raw)?;
+        if !staged(snap, policy_id(&entry))? {
+            out.push(entry);
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+fn staged(snap: &Snapshot, id: &str) -> Result<bool> {
+    Ok(contracts::auto_rag::is_bucket_auto_index_policy_id(id)
         && snap
             .get_with(&super::publication::stage_key(id), |_| Ok(()))?
-            .is_some()
-    {
+            .is_some())
+}
+
+fn require_visible(snap: &Snapshot, id: &str) -> Result<()> {
+    if staged(snap, id)? {
         return Err(Error::conflict("Auto-Index publication pending"));
     }
     Ok(())

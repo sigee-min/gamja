@@ -339,7 +339,9 @@ impl PublicationParticipant for Buckets<'_> {
                 .as_ref()
                 .ok_or_else(changed)?
                 .runtime()?
-                .with_index_owner(false, |w| self.reserve(p, Some(w)));
+                // Staging hides an existing subscription. Both commit and abort
+                // must invalidate matchers built while it was hidden.
+                .with_index_owner(true, |w| self.reserve(p, Some(w)));
         }
         self.reserve(p, None)
     }
@@ -351,9 +353,7 @@ impl PublicationParticipant for Buckets<'_> {
                 .as_ref()
                 .ok_or_else(changed)?
                 .runtime()?
-                .with_index_owner(outcome == Outcome::Commit, |w| {
-                    self.settle(p, outcome, Some(w))
-                });
+                .with_index_owner(true, |w| self.settle(p, outcome, Some(w)));
         }
         self.settle(p, outcome, None)
     }

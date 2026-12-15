@@ -16,7 +16,7 @@ use crate::{
             next_dlq_policy, policy_key, read_tagged_dlq_snap, stats_key, validate_dlq_entry_key,
         },
     },
-    engine::{TableEngine, store_io::scan_snapshot_prefix},
+    engine::TableEngine,
 };
 use contracts::auto_rag::{
     AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagDlqPage, AutoRagObjectEvent, AutoRagPolicy,
@@ -225,17 +225,12 @@ impl AutoRagWorker {
         load_policy_snap(&snap, policy_id)
     }
 
-    /// List all persisted Auto-RAG policies.
+    /// List visible Auto-RAG policies.
     pub fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
-        let mut out = Vec::new();
-        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
-            let policy = decode_policy(v)?;
-            super::store::require_visible(&snap, &policy.policy_id)?;
-            out.push(policy);
-            Ok(true)
-        })?;
-        Ok(out)
+        super::store::scan_visible(&snap, AUTO_RAG_POLICY_PREFIX, decode_policy, |row| {
+            &row.policy_id
+        })
     }
 
     /// Return current [`AutoRagStats`] for `policy_id`.
