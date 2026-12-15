@@ -8,8 +8,7 @@
 //!   and post-failover read parity across all `K = 4` shards.
 
 pub(crate) use super::replicated_pair::{
-    DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_kv,
-    assert_zero_residual_storage,
+    DEFAULT_TEST_SHARD_COUNT, K4ReplicatedAgentPair, assert_zero_residual_storage,
 };
 use super::{
     replicated_pair::{k4_agent_cfg, k4_table_spec},
