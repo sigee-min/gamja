@@ -108,7 +108,7 @@ NON_RUST_PACKAGE_INPUTS = {
     "tools/ci/deploy_edge.py": InputOwner(units=("deploy", "pipeline_tests")),
     **dict.fromkeys(("tools/ci/deploy_release.py", "tools/ci/release.py"),
                     InputOwner(units=("deploy", "pipeline_tests"))),
-    **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/metrics_report.py", "tools/ci/measurements.py",
+    **dict.fromkeys(("tools/ci/metrics.py", "tools/ci/measurements.py",
                      "tools/ci/test_metrics.py"), InputOwner(units=("metrics_tests",))),
     **dict.fromkeys(("tools/ci/sticky_comment.cjs", "tools/ci/test_sticky_comment.mjs"),
                     InputOwner(units=("sticky_tests",))),

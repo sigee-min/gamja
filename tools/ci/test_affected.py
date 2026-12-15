@@ -198,7 +198,7 @@ class CiScopeTest(unittest.TestCase):
         suites = {
             "sticky": (["sticky_comment.cjs", "test_sticky_comment.mjs"],
                        ["node", "--test", "tools/ci/test_sticky_comment.mjs"]),
-            "metrics-tests": (["metrics.py", "metrics_report.py", "measurements.py", "test_metrics.py"],
+            "metrics-tests": (["metrics.py", "measurements.py", "test_metrics.py"],
                               ["python3", "-m", "unittest", "tools/ci/test_metrics.py"]),
         }
         for label, (files, command) in suites.items():
