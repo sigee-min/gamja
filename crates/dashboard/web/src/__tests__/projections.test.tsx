@@ -8,7 +8,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { ProjectionRef } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
-import { BucketsView } from '@/views/user/BucketsView';
+import { BucketTools } from '@/views/user/browser/BucketTools';
 import { RegistryView } from '@/views/user/RegistryView';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
@@ -212,7 +212,7 @@ describe('Admin projection list resource states', () => {
   });
 });
 
-describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/RegistryView)', () => {
+describe('Unified Projections Mount UI (Admin DataView + User Space BucketTools/RegistryView)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminBranches).mockResolvedValue([]);
@@ -442,7 +442,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     },
   );
 
-  it('BucketsView: mounts S3 bucket with CowBranchOverlay, lists projections, copies export, unmounts, zero Pilot DOM', async () => {
+  it('BucketTools: mounts S3 bucket with CowBranchOverlay, lists projections, copies export, unmounts, zero Pilot DOM', async () => {
     const user = userEvent.setup();
     const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
     vi.mocked(api.getCatalog).mockResolvedValue({
@@ -476,11 +476,10 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
     });
 
     const { container } = wrap(
-      <BucketsView
+      <BucketTools
         csrfToken="csrf-user"
         locale="en"
         selectedBucket="ml-data"
-        onSelectBucket={vi.fn()}
       />,
     );
 

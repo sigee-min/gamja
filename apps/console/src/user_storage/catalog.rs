@@ -24,6 +24,12 @@ pub struct Page {
 /// inspecting identity claims or making authorization decisions, which remain in the
 /// console authorization layer.
 pub trait Catalog: Send + Sync {
+    /// HEAD and a bounded prefix from the same object version.
+    #[cfg(feature = "user")]
+    fn preview(&self, _: &str, _: &str) -> Result<(Entry, Vec<u8>)> {
+        Err(model::Error::NotFound)
+    }
+
     fn buckets(&self) -> Vec<String>;
     /// Ordered UTF-8 keys (max 4 KiB), strictly after the exclusive key cursor.
     fn list(&self, bucket: &str, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page>;

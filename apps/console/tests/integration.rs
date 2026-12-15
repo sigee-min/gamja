@@ -5,6 +5,8 @@
 )]
 #[path = "integration/access_denials.rs"]
 mod access_denials;
+#[path = "integration/browser.rs"]
+mod browser;
 mod common;
 #[path = "integration/console_http_handlers.rs"]
 mod console_http_handlers;

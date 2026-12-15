@@ -1,0 +1,271 @@
+use gateway_kit::http::test_support::spawn_http;
+use http_body_util::BodyExt;
+use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use super::*;
+
+#[tokio::test]
+#[ignore = "million-row local latency check"]
+async fn browser_million_table_pages() -> Result<()> {
+    let fx = TenantClusterFixture::start().await?;
+    fx.a.post_j(
+        "/console/api/user/tables",
+        r#"{"name":"team_a_docs","partition_key":{"name":"pk","kind":"S"}}"#,
+    )
+    .await;
+    {
+        let mut state = fx.h.user_tables.lock().unwrap();
+        let id = state.by_name["team_a_docs"].id.0;
+        let rows = state.items.entry(id).or_default();
+        for i in 0..1_000_000 {
+            let pk = AttributeValue::S(format!("row-{i:06}"));
+            rows.insert(format!("{pk:?}|"), Item::from([("pk".into(), pk)]));
+        }
+    }
+    let url = "/console/api/user/tables/team_a_docs/items/query?browser=table";
+    let c = &fx
+        .a
+        .post_j(
+            url,
+            r#"{"operation":"collections","container":"team_a_docs"}"#,
+        )
+        .await["collections"][0];
+    let mut cursor = serde_json::Value::Null;
+    for i in 0..5 {
+        let start = std::time::Instant::now();
+        let page =
+            fx.a.post_j(
+                url,
+                &json!({"operation":"page","request":{"collection":c,"cursor":cursor,"limit":25}})
+                    .to_string(),
+            )
+            .await;
+        let elapsed = start.elapsed();
+        eprintln!("Table page {i} {elapsed:?}");
+        assert!(elapsed < std::time::Duration::from_millis(300));
+        assert_eq!(page["rows"][0][0]["value"], format!("row-{:06}", i * 25));
+        cursor = page["next_cursor"].clone();
+        assert!(cursor.is_string());
+    }
+    fx.shutdown().await
+}
+
+async fn kv_fixture() -> Result<(u16, tokio::task::JoinHandle<()>)> {
+    use kvstore::{RespDecoder, RespValue as Resp};
+    let (cert, key) = common::cluster_leaf(pki::PeerRole::Agent, "kv-test");
+    let tls = pki::tls::server_with_client_auth(&cert, &key, &common::cluster_ca_pem(), true)?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let port = listener.local_addr()?.port();
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut conn = tls.accept(stream).await.unwrap();
+            let mut decoder = RespDecoder::new();
+            let mut buf = bytes::BytesMut::new();
+            while conn.read_buf(&mut buf).await.unwrap_or(0) > 0 {
+                let Some(Resp::Array(args)) = decoder.decode(&mut buf).unwrap() else {
+                    continue;
+                };
+                let Resp::BulkString(cmd) = &args[0] else {
+                    panic!()
+                };
+                let reply: &[u8] = match cmd.as_ref() {
+                    b"AUTH" => {
+                        assert_eq!(args.len(), 3);
+                        b"+OK\r\n"
+                    }
+                    b"SELECT" => b"+OK\r\n",
+                    b"SCAN" => b"*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n",
+                    b"TYPE" => b"+string\r\n",
+                    b"PTTL" => b":-1\r\n",
+                    b"GET" => b"$5\r\nvalue\r\n",
+                    _ => panic!("unexpected KV operation"),
+                };
+                conn.write_all(reply).await.unwrap();
+            }
+        }
+    });
+    Ok((port, task))
+}
+
+fn rdb_records(sql: &str) -> Value {
+    if sql.contains("pg_catalog.pg_database") {
+        json!([[{"stringValue":"appdb"}]])
+    } else if sql.contains("information_schema.tables") {
+        json!([[{"stringValue":"public"},{"stringValue":"items"},{"stringValue":"BASE TABLE"}]])
+    } else if sql.contains("information_schema.columns") {
+        json!([[{"stringValue":"id"},{"longValue":1},{"stringValue":"NO"},{"stringValue":"bigint"}]])
+    } else if sql.contains("information_schema.key_column_usage") {
+        json!([[{"stringValue":"id"},{"longValue":1}]])
+    } else if sql.contains("\"public\".\"items\"") {
+        json!([[{"longValue":42}]])
+    } else {
+        json!([])
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn browser_five_stores_one_session() -> Result<()> {
+    let (port, kv) = kv_fixture().await?;
+    let (addr, rdb) = spawn_http(true, |_, _, req| async move {
+        assert!(req.headers().contains_key("authorization"));
+        let path = req.uri().path().to_owned();
+        let payload: Value =
+            serde_json::from_slice(&req.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let sql = payload["sql"].as_str().unwrap_or_default();
+        let response = match path.as_str() {
+            "/BeginTransaction" => json!({"transactionId":"read"}),
+            "/RollbackTransaction" => json!({"transactionStatus":"Rollback Complete"}),
+            "/Execute" => {
+                let records = rdb_records(sql);
+                json!({"records":records,"numberOfRecordsUpdated":0})
+            }
+            _ => panic!("unexpected RDB operation"),
+        };
+        common::json_http(200, response.to_string())
+    })
+    .await;
+    let dir = tempfile::tempdir()?;
+    let ca = dir.path().join("test-ca.pem");
+    std::fs::write(&ca, common::cluster_ca_pem())?;
+    let password = "browser-fixture-123";
+    let h = TlsClusterHarness::start_configured(password, None, true, None, |cfg| {
+        cfg.rdb_endpoint = Some(format!("http://{addr}"));
+        cfg.kvstore = Some(gamja_console::config::KvConfig {
+            host: "127.0.0.1".into(),
+            port,
+            region: "us-east-1".into(),
+            clusters: vec!["cache".into()],
+            ca_file: Some(ca),
+        });
+    })
+    .await?;
+    let admin = Session::login_local(&h.origin, password).await;
+    let (issuer, idp) = start_tenant_idp().await;
+    let auth = h.node.user.authority().unwrap();
+    auth.reload_external_auth(auth::ExternalAuthState {
+        oidc: Some(auth::OidcConfig::new(&issuer, "console-client")),
+        ..Default::default()
+    })
+    .await?;
+    let policy = json!({"Version":"2012-10-17","Statement":[
+        {"Effect":"Allow","Action":["tables-console:List","tables-console:Describe","tables-console:Query","s3:ListAllMyBuckets","rds-data:*","secretsmanager:GetSecretValue","kvstore:*"],"Resource":"*"},
+        {"Effect":"Allow","Action":["s3:ListBucket","s3:GetObject"],"Resource":["arn:aws:s3:::bucket-a","arn:aws:s3:::bucket-a/*"]}
+    ]});
+    let role = json!({
+        "namespace":"root","name":"reader",
+        "trust_policy_json":trust_oidc_tags_policy(),
+        "inline_policy_json":policy.to_string(),
+        "enabled":true,"max_session_secs":3600
+    });
+    admin
+        .post_j("/auth/v1/authz/roles", &role.to_string())
+        .await;
+    auth.sync_authz_epoch()?;
+    let a = Session::login_oidc(&h).await?;
+    let table = json!({
+        "name":"team_a_docs","partition_key":{"name":"pk","kind":"S"},
+        "vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":2,"metric":"cosine","quantization":"f32"}]
+    });
+    admin
+        .post_j("/console/api/user/tables", &table.to_string())
+        .await;
+    admin
+        .post_j(
+            "/console/api/user/tables/team_a_docs/items/put",
+            r#"{"item":{"pk":{"S":"first"},"emb":{"V":[3,4]}}}"#,
+        )
+        .await;
+    for (service, resource, key) in [
+        ("s3", "bucket-a", "hello.txt"),
+        ("table", "team_a_docs", "first"),
+        ("vector", "team_a_docs", "first"),
+    ] {
+        let url = if service == "s3" {
+            "/console/api/user/catalog?browser=s3".to_owned()
+        } else {
+            format!("/console/api/user/tables/team_a_docs/items/query?browser={service}")
+        };
+        let containers = if service == "s3" {
+            a.post_j(&url, r#"{"operation":"containers"}"#).await
+        } else {
+            a.get_j(&format!("/console/api/user/tables?browser={service}"))
+                .await
+        };
+        assert_eq!(
+            containers["containers"][0]["name"], resource,
+            "{containers}"
+        );
+        let request = json!({"operation":"collections","container":resource}).to_string();
+        let c = &a.post_j(&url, &request).await["collections"][0];
+        let page = a
+            .post_j(
+                &url,
+                &json!({"operation":"page","request":{"collection":c,"limit":25}}).to_string(),
+            )
+            .await;
+        let row = &page["rows"][0];
+        assert_eq!(row[0]["value"], key, "{page}");
+        let item=json!({"operation":"item","collection":c,"key":{"values":[[page["schema"]["key_fields"][0],row[0]]]}}).to_string();
+        let detail = a.post_j(&url, &item).await;
+        match service {
+            "s3" => assert_eq!(detail["item"][5]["value"], "s3-obj"),
+            "vector" => {
+                assert_eq!(detail["item"][1]["value"], "2");
+                assert_eq!(detail["item"][2]["value"], 5.0);
+            }
+            _ => assert_eq!(detail["item"], *row),
+        }
+    }
+    let denied = a
+        .post(
+            "/console/api/user/catalog?browser=s3",
+            r#"{"operation":"collections","container":"bucket-b"}"#,
+        )
+        .await;
+    assert_eq!(denied.status, 403);
+    assert!(denied.json::<Value>().unwrap()["request_id"].is_string());
+    let target = json!({"resource_arn":"arn:gamja:rdb:us-east-1:root:cluster:orders","secret_arn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db","database":"appdb","schema":"public","table":"items"});
+    for operation in ["containers", "collections", "page", "item"] {
+        let mut body = target.clone();
+        body["key"] = json!({"values":[["id",{"type":"int","value":"42"}]]});
+        let response = a
+            .post_j(
+                &format!("/console/api/user/rdb/{operation}"),
+                &body.to_string(),
+            )
+            .await;
+        match operation {
+            "containers" => assert_eq!(response["containers"][1]["name"], "appdb"),
+            "collections" => assert_eq!(response["collections"][0]["name"], "items"),
+            "page" => assert_eq!(response["rows"][0][0]["value"], "42"),
+            _ => assert_eq!(response["item"][0]["value"], "42"),
+        }
+    }
+    for (op, body) in [
+        ("containers", json!({})),
+        ("collections", json!({"cluster":"cache"})),
+        (
+            "page",
+            json!({"cluster":"cache","db":0,"pattern":"*","limit":25}),
+        ),
+        (
+            "item",
+            json!({"cluster":"cache","db":0,"key":{"type":"string","value":"key"}}),
+        ),
+    ] {
+        let response = a
+            .post_j(&format!("/console/api/user/kv/{op}"), &body.to_string())
+            .await;
+        match op {
+            "containers" => assert_eq!(response["containers"][0]["name"], "cache"),
+            "collections" => assert_eq!(response["collections"][0]["id"], "0"),
+            "page" => assert_eq!(response["rows"][0][0]["value"], "key"),
+            _ => assert_eq!(response["item"][2]["value"][0]["value"], "value"),
+        }
+    }
+    for task in [idp, rdb, kv] {
+        task.abort()
+    }
+    h.shutdown().await
+}

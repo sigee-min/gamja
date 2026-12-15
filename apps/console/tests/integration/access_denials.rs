@@ -1,10 +1,9 @@
 //! Live user and admin Console listeners with a cookie-authenticated object reader.
 use crate::common::{Session, TlsClusterHarness};
-use contracts::{ObjectService, headers::CONSOLE_SESSION_COOKIE, iam_actions::s3};
+use contracts::{ObjectService, iam_actions::s3};
 use model::{DatasetId, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
-use transport::http_client::{HttpClient, HttpRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
@@ -32,30 +31,7 @@ async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
     admin.post_j(roles, &role(vec![list.clone()])).await;
     auth.sync_authz_epoch()?;
 
-    let login = auth.oidc_start().await?;
-    let redirect = HttpClient::new(Default::default())?
-        .send(HttpRequest::get(login.authorization_url))
-        .await
-        .unwrap();
-    assert_eq!(redirect.status, 302);
-    let params: std::collections::BTreeMap<_, _> =
-        url::Url::parse(redirect.headers["location"].to_str().unwrap())
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect();
-    let session = auth
-        .oidc_callback(&params["state"], &params["code"], &login.pending_cookie)
-        .await?;
-    let reader = Session {
-        client: Session::anon(),
-        origin: h.origin.clone(),
-        cookie: format!("{CONSOLE_SESSION_COOKIE}={}", session.cookie),
-        csrf: session.csrf_token,
-        principal: session.principal,
-        access_key_id: None,
-        session_token: None,
-    };
+    let reader = Session::login_oidc(&h).await?;
     let version = h.objects.head_object(DatasetId(11), "hello.txt")?.version;
     let download = format!(
         "/console/api/user/objects/download?share=bucket-a&path=hello.txt&version={version}"

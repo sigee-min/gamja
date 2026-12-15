@@ -144,7 +144,7 @@ describe('ConsoleShell & QuickOpenDialog', () => {
     );
 
     const dialog = await screen.findByRole('dialog');
-    expect(within(dialog).getByText('Buckets')).toBeInTheDocument();
+    expect(within(dialog).getByText('Data browser')).toBeInTheDocument();
     expect(within(dialog).getByText('media-bucket')).toBeInTheDocument();
     // User Quick Open must NOT expose Admin views or Diagnostics commands.
     expect(within(dialog).queryByText('Overview')).toBeNull();
@@ -567,7 +567,7 @@ describe('Lazy view recovery', () => {
   it.each([
     ['admin:security', '/console/#/admin/security', new TypeError('Network request failed')],
     ['user:files', '/console/user/#/files', 'Chunk unavailable'],
-    ['user:tables', '/console/user/#/tables', null],
+    ['user:browser', '/console/user/#/browser', null],
   ])('reloads the current route after a failed %s import', async (route, path, rejection) => {
     const consoleErr = vi.spyOn(console, 'error').mockImplementation(() => {});
     const onReset = vi.fn();

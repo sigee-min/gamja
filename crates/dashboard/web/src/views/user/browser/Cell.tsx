@@ -21,7 +21,7 @@ export function formatCellValue(cell: DataSourceValue): string {
   }
 }
 
-export function RdbCellValue({ value }: { value: DataSourceValue }) {
+export function CellValue({ value }: { value: DataSourceValue }) {
   if (value.type === 'null') {
     return <span className="font-code text-xs italic text-ink-3">NULL</span>;
   }

@@ -1,12 +1,13 @@
 import { AlertCircle } from 'lucide-react';
+import { denialRoute } from '@/lib/denialRoute';
 import { ApiError } from '@/lib/api/client';
 
-export interface RdbErrorBannerProps {
+export interface BrowserErrorProps {
   error: Error;
   title?: string;
 }
 
-export function RdbErrorBanner({ error, title }: RdbErrorBannerProps) {
+export function BrowserError({ error, title }: BrowserErrorProps) {
   const apiErr = error instanceof ApiError ? error : null;
   const heading =
     title ??
@@ -16,7 +17,7 @@ export function RdbErrorBanner({ error, title }: RdbErrorBannerProps) {
         ? 'Read-only transaction'
         : apiErr?.code === 'StatementTimeout'
           ? 'Statement timed out'
-          : 'RDB request failed');
+          : 'Request failed');
 
   return (
     <div
@@ -30,6 +31,11 @@ export function RdbErrorBanner({ error, title }: RdbErrorBannerProps) {
         {apiErr?.requestId && (
           <div className="font-code text-2xs text-danger-strong">
             Request ID: {apiErr.requestId}
+            {(apiErr.status === 403 || apiErr.denialId) && (
+              <a className="ml-2 underline" href={denialRoute(apiErr.denialId ?? apiErr.requestId)}>
+                Debug denial
+              </a>
+            )}
           </div>
         )}
       </div>

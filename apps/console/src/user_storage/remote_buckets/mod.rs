@@ -190,7 +190,31 @@ impl Read for ObjectRangeReader<'_> {
     }
 }
 
+impl From<ObjectInfo> for Entry {
+    fn from(info: ObjectInfo) -> Self {
+        Self {
+            key: info.key,
+            size: info.size,
+            modified_unix_seconds: info.modified_unix_seconds,
+            version: Some(info.version.to_string()),
+            content_hash: info.content_hash.map(|h| model::hex::encode(&h.0)),
+        }
+    }
+}
+
 impl UserCatalog for RemoteBucketStorage {
+    #[cfg(feature = "user")]
+    fn preview(&self, bucket: &str, key: &str) -> Result<(Entry, Vec<u8>)> {
+        let (c, _lease) = self.enter_bucket(bucket)?;
+        let info = self.objects.head_object(DatasetId(c.dataset), key)?;
+        let mut bytes = Vec::new();
+        if info.size > 0 {
+            self.objects
+                .get_range(&info, 0, info.size.min(4096), &mut bytes)?;
+        }
+        Ok((Entry::from(info), bytes))
+    }
+
     fn buckets(&self) -> Vec<String> {
         self.buckets_cache
             .get_or_load(self.catalog.as_ref())
@@ -204,17 +228,7 @@ impl UserCatalog for RemoteBucketStorage {
             .objects
             .list_objects(DatasetId(c.dataset), prefix, after, limit)?;
         Ok(Page {
-            objects: page
-                .objects
-                .into_iter()
-                .map(|o| Entry {
-                    key: o.key,
-                    size: o.size,
-                    modified_unix_seconds: o.modified_unix_seconds,
-                    version: Some(o.version.to_string()),
-                    content_hash: o.content_hash.map(|h| model::hex::encode(&h.0)),
-                })
-                .collect(),
+            objects: page.objects.into_iter().map(Entry::from).collect(),
             next_cursor: page.next_cursor,
         })
     }

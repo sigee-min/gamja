@@ -101,7 +101,7 @@ pub fn http_get_raw(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
     ))
 }
 
-fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
+pub fn json_http(st: u16, body: String) -> Response<Full<Bytes>> {
     Response::builder()
         .status(st)
         .header("content-type", "application/json")
@@ -1406,11 +1406,36 @@ impl TablePort for MockTableService {
     }
 }
 impl contracts::table::TableScanPort for MockTableService {
-    fn scan(&self, _: &ScanReq) -> Result<ScanResp> {
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let state = self.state.lock().unwrap();
+        let schema = state.by_id.get(&req.table_id.0).ok_or(Error::NotFound)?;
+        let start = req
+            .exclusive_start_key
+            .as_ref()
+            .map_or(Unbounded, |k| Excluded(rk_tk(k)));
+        let mut rows = state
+            .items
+            .get(&req.table_id.0)
+            .into_iter()
+            .flat_map(|m| m.range((start.clone(), Unbounded)));
+        let items: Vec<_> = rows
+            .by_ref()
+            .take(req.limit)
+            .map(|(_, i)| i.clone())
+            .collect();
+        let last_evaluated_key = if rows.next().is_some() {
+            items
+                .last()
+                .map(|i| TableKey::from_item(i, &schema.key_schema))
+                .transpose()?
+        } else {
+            None
+        };
         Ok(ScanResp {
-            items: vec![],
-            scanned_count: 0,
-            last_evaluated_key: None,
+            scanned_count: items.len(),
+            items,
+            last_evaluated_key,
         })
     }
 }
@@ -1811,6 +1836,36 @@ impl Session {
             session_token: None,
         }
     }
+    pub async fn login_oidc(h: &TlsClusterHarness) -> Result<Self> {
+        use transport::http_client::{HttpClient, HttpRequest};
+        let cookie_name = contracts::headers::CONSOLE_SESSION_COOKIE;
+        let auth = h.node.user.authority().unwrap();
+        let login = auth.oidc_start().await?;
+        let redirect = HttpClient::new(Default::default())?
+            .send(HttpRequest::get(login.authorization_url))
+            .await
+            .unwrap();
+        assert_eq!(redirect.status, 302);
+        let params: std::collections::BTreeMap<_, _> =
+            url::Url::parse(redirect.headers["location"].to_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .into_owned()
+                .collect();
+        let session = auth
+            .oidc_callback(&params["state"], &params["code"], &login.pending_cookie)
+            .await?;
+        Ok(Session {
+            client: Session::anon(),
+            origin: h.origin.clone(),
+            cookie: format!("{cookie_name}={}", session.cookie),
+            csrf: session.csrf_token,
+            principal: session.principal,
+            access_key_id: None,
+            session_token: None,
+        })
+    }
+
     pub async fn login_web_identity_role(
         h: &TlsClusterHarness,
         role_arn: &str,
@@ -2118,6 +2173,7 @@ async fn start_console(
     with_ep: bool,
     ap_addr: Option<SocketAddr>,
     bootstrap: BootstrapSettings,
+    configure_user: impl FnOnce(&mut ConsoleConfig),
 ) -> (ConsoleNodes, String) {
     // The public origin needs the admin's actual port before either node starts.
     // Keep this listener open and transfer it to the admin; never reserve then rebind.
@@ -2150,7 +2206,7 @@ async fn start_console(
         .await
         .unwrap();
     let origin = format!("https://{}", admin.http_addr());
-    let user_cfg = ConsoleConfig {
+    let mut user_cfg = ConsoleConfig {
         base: gateway_kit::BaseConfig {
             metrics_bind: None,
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
@@ -2160,6 +2216,7 @@ async fn start_console(
         autopilot_url: None,
         ..cfg
     };
+    configure_user(&mut user_cfg);
     let user = ConsoleUserNode::start(user_cfg).await.unwrap();
     USER_NODES
         .lock()
@@ -2231,7 +2288,7 @@ impl DirectHarness {
             (None, None)
         };
         let (node, origin) =
-            start_console(dir.path(), pw, metrics_bind, false, ap_addr, boot).await;
+            start_console(dir.path(), pw, metrics_bind, false, ap_addr, boot, |_| {}).await;
         Ok(Self {
             _dir: dir,
             node,
@@ -2259,6 +2316,7 @@ pub struct TlsClusterHarness {
     pub origin: String,
     pub objects: Arc<MemObjects>,
     pub platform_tables: Arc<MemTable>,
+    pub user_tables: Arc<Mutex<TableState>>,
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
@@ -2276,6 +2334,16 @@ impl TlsClusterHarness {
         webhook_url: Option<String>,
         with_ep: bool,
         ap_cap: Option<CapturedApRequests>,
+    ) -> Result<Self> {
+        Self::start_configured(pw, webhook_url, with_ep, ap_cap, |_| {}).await
+    }
+
+    pub async fn start_configured(
+        pw: &str,
+        webhook_url: Option<String>,
+        with_ep: bool,
+        ap_cap: Option<CapturedApRequests>,
+        configure_user: impl FnOnce(&mut ConsoleConfig),
     ) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
         let ca_pem = cluster_ca_pem();
@@ -2392,6 +2460,7 @@ impl TlsClusterHarness {
         let dlq_c = dlq.clone();
         let outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>> = Arc::default();
         let outbox_c = Arc::clone(&outbox);
+        let user_tables = ts.clone();
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
             let quarantine_table = Arc::clone(&quarantine_table);
             let outbox = Arc::clone(&outbox_c);
@@ -2528,7 +2597,8 @@ impl TlsClusterHarness {
         } else {
             (None, None)
         };
-        let (node, origin) = start_console(dir.path(), pw, None, with_ep, ap_addr, boot).await;
+        let (node, origin) =
+            start_console(dir.path(), pw, None, with_ep, ap_addr, boot, configure_user).await;
         Ok(Self {
             _dir: dir,
             node,
@@ -2536,6 +2606,7 @@ impl TlsClusterHarness {
             ctrl_srv,
             origin,
             objects,
+            user_tables,
             platform_tables,
             branch_state,
             files,

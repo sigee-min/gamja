@@ -3,13 +3,13 @@ import { en, type TranslationKey as BaseKey } from './en';
 import { ko } from './ko';
 
 export type { Locale };
-export type TranslationKey = BaseKey | 'nav.kv';
+export type TranslationKey = BaseKey;
 
 const STORAGE_KEY = 'gamja.locale';
 
 export const DICT = {
-  en: { ...en, 'nav.kv': 'KV browser' },
-  ko: { ...ko, 'nav.kv': 'KV 브라우저' },
+  en,
+  ko,
 } as const satisfies Record<Locale, Record<TranslationKey, string>>;
 
 function readInitialLocale(): Locale {

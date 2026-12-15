@@ -21,6 +21,14 @@ use crate::{
 };
 use model::{Error, Result};
 
+fn browser_kind(query: &str) -> Option<bool> {
+    match query {
+        "browser=table" => Some(false),
+        "browser=vector" => Some(true),
+        _ => None,
+    }
+}
+
 fn merge_branch_selector(header: Option<&str>, body: Option<String>) -> Result<Option<String>> {
     let body_trimmed = body.as_deref().map(str::trim).filter(|s| !s.is_empty());
     match (header, body_trimmed) {
@@ -53,6 +61,17 @@ impl UserRouterState {
         match (ctx.method, sub_path) {
             (UserRouteMethod::Get, None) => {
                 ctx.reject_unsupported_branch()?;
+                if let Some(vector) = browser_kind(ctx.query) {
+                    return self
+                        .user_ops
+                        .browse_tables(
+                            ctx.auth,
+                            None,
+                            vector,
+                            crate::user::browser::Request::Containers,
+                        )
+                        .await;
+                }
                 Ok(to_val(self.user_ops.list_tables(ctx.auth).await?)?)
             }
             (UserRouteMethod::Post, None) => {
@@ -80,6 +99,13 @@ impl UserRouterState {
         validate_segment_id(name)?;
         match subroute {
             TablePostSubroute::ItemsQuery => {
+                if let Some(vector) = browser_kind(ctx.query) {
+                    ctx.reject_unsupported_branch()?;
+                    return self
+                        .user_ops
+                        .browse_tables(auth, Some(name), vector, parse_json(body_bytes)?)
+                        .await;
+                }
                 let mut req: TableItemsQueryRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
                 req.as_of_ms = merge_as_of_selector(ctx.as_of_hdr, req.as_of_ms)?;
@@ -87,7 +113,7 @@ impl UserRouterState {
                     .validate_user_branch_selector(auth, req.branch_name.as_deref())
                     .await?;
                 Ok(to_val(
-                    self.user_ops.query_table_items(auth, name, req).await?,
+                    self.user_ops.query_table_items(auth, name, req).await?.1,
                 )?)
             }
             TablePostSubroute::ItemsPut => {

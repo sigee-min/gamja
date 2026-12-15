@@ -7,7 +7,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { AutoRagStatusReply } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
-import { BucketsView } from '@/views/user/BucketsView';
+import { BucketTools } from '@/views/user/browser/BucketTools';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -117,7 +117,7 @@ const HYBRID_DLQ_STATUS: AutoRagStatusReply = {
   ],
 };
 
-describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
+describe('Auto-RAG Policy UI (User BucketTools + Admin DataView)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(api.listAdminBranches).mockResolvedValue([]);
@@ -128,7 +128,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
     vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
   });
 
-  it('BucketsView: displays BM25/Hybrid badges, cache hits, creates policy, replays DLQ, deletes, zero Pilot DOM', async () => {
+  it('BucketTools: displays BM25/Hybrid badges, cache hits, creates policy, replays DLQ, deletes, zero Pilot DOM', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getCatalog).mockResolvedValue({
       buckets: ['ml-data'],
@@ -166,11 +166,10 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
     });
 
     const { container } = wrap(
-      <BucketsView
+      <BucketTools
         csrfToken="csrf-user"
         locale="en"
         selectedBucket="ml-data"
-        onSelectBucket={vi.fn()}
       />,
     );
 

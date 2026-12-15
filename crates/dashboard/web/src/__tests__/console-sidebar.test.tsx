@@ -48,8 +48,8 @@ describe('ConsoleSidebar', () => {
       session: { ...ADMIN_SESSION, is_admin: false },
       workspace: 'user',
       navItems: USER_PAGES,
-      homePage: 'buckets',
-      activePage: 'buckets',
+      homePage: 'browser',
+      activePage: 'browser',
     });
     await user.click(screen.getByRole('button', { name: 'Account menu' }));
     expect(await screen.findByRole('menuitem', { name: 'Sign out' })).toBeInTheDocument();
