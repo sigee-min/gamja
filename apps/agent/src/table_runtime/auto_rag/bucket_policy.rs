@@ -54,6 +54,7 @@ pub(super) fn build_toggle_policy(
     target_table: &str,
     req: &PutBucketAutoIndexReq,
     prev: Option<&AutoRagPolicy>,
+    observed: Option<&AutoRagPolicy>,
     providers: &BTreeMap<String, EmbedEndpointConfig>,
     now: u64,
 ) -> Result<AutoRagPolicy> {
@@ -65,18 +66,27 @@ pub(super) fn build_toggle_policy(
         .provider_id
         .clone()
         .or_else(|| prev.and_then(|p| p.provider_id.clone()));
-    let dense_embed = if req.enabled || req.provider_id.is_some() {
-        provider_id
-            .as_ref()
-            .map(|id| {
-                providers.get(id).cloned().ok_or_else(|| {
-                    Error::InvalidArgument("unknown bucket auto-index provider".into())
-                })
-            })
-            .transpose()?
+    let retaining = !req.enabled && req.provider_id.is_none();
+    let endpoint = if retaining {
+        prev.and_then(|p| p.dense_embed.as_ref())
     } else {
-        prev.and_then(|p| p.dense_embed.clone())
+        provider_id.as_ref().and_then(|id| providers.get(id))
     };
+    // Only a provider-free disable may carry an existing credential forward.
+    match (
+        observed.and_then(AutoRagPolicy::credentials),
+        endpoint.and_then(|e| e.credentials.as_ref()),
+    ) {
+        (None, None) => {}
+        (Some(old), Some(next)) if retaining && old == next => {}
+        _ => return Err(Error::Unauthorized),
+    }
+    if !retaining && provider_id.is_some() && endpoint.is_none() {
+        return Err(Error::InvalidArgument(
+            "unknown bucket auto-index provider".into(),
+        ));
+    }
+    let dense_embed = endpoint.cloned();
     let include_prefixes = match &req.include_prefixes {
         Some(v) => v.clone(),
         None => prev.map(|p| p.include_prefixes.clone()).unwrap_or_default(),
@@ -102,7 +112,7 @@ pub(super) fn build_toggle_policy(
         None
     };
     let policy = AutoRagPolicy {
-        source_owner: None,
+        source_owner: prev.and_then(|p| p.source_owner.clone()),
         binding: Some(match prev {
             None => PolicyBinding::new(PolicyOwner::Operator)?,
             Some(old) => match &old.binding {

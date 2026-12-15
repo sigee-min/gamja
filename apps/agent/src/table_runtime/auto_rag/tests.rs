@@ -1808,14 +1808,98 @@ fn reserved_recovery_fences_borrowed_job_and_rebuilds_without_inheriting_progres
     Ok(())
 }
 
+fn legacy_inline_frame(old: &AutoRagPolicy) -> Result<Vec<u8>> {
+    use contracts::auto_rag::codec::{AUTO_RAG_POLICY_MAGIC, encode_policy};
+    use model::binary::{seal_blake3_frame, verify_blake3_frame};
+    let frame = encode_policy(old)?;
+    let mut body = verify_blake3_frame(&frame, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
+    let pos = body.windows(12).position(|w| w == b"legacy-model").unwrap() + 12;
+    body.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
+    Ok(seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body))
+}
+
+#[test]
+fn recovered_reserved_secret_can_only_be_retained_on_disable() -> Result<()> {
+    use contracts::auto_rag::{
+        AUTO_RAG_POLICY_PREFIX, bucket_auto_index_policy_id,
+        rpc::{PolicyMutation, RecoveryWrite},
+    };
+    let fx = TestFixture::open(4)?;
+    let id = bucket_auto_index_policy_id("kb")?;
+    let mut provider = EmbedEndpointConfig {
+        endpoint_url: "https://embed.example.com/v1".into(),
+        model: "legacy-model".into(),
+        credentials: None,
+        dimensions: 4,
+        allow_local_loopback: false,
+    };
+    let mut old = mk_policy("legacy", "", "old_index", Some(provider.clone()));
+    old.policy_id = id.clone();
+    let raw = legacy_inline_frame(&old)?;
+    let key = [AUTO_RAG_POLICY_PREFIX, id.as_bytes()].concat();
+    provider.credentials = Some(contracts::auto_rag::SecretRef {
+        secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:fresh".into(),
+        role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+    });
+    let rpc = AgentAutoRagRpc::new(fx.table_router_with_config(
+        crate::table_runtime::TableRuntimeConfig {
+            auto_rag_providers: Arc::new([("trusted".into(), provider.clone())].into()),
+            ..Default::default()
+        },
+    ));
+    let engine = rpc.authority_engine()?;
+    let rt = engine.auto_rag();
+    rt.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
+    engine
+        .engine()
+        .store()
+        .transaction(|tx| tx.put(&key, &raw))?;
+    let call = |change| {
+        rpc.handle(AutoRagRpcReq::Mutate {
+            policy_id: id.clone(),
+            change,
+        })
+    };
+    let AutoRagRpcResp::Preflight(mut rows) = call(PolicyMutation::Preflight)? else {
+        panic!("expected preflight")
+    };
+    call(PolicyMutation::Rebind(Box::new(RecoveryWrite {
+        review: rows.pop().unwrap(),
+        source: rt.live_owner("kb")?,
+        credentials: provider.credentials.clone(),
+        binding: None,
+        target_table: "fresh_index".into(),
+    })))?;
+    let worker = rt.zero_egress_worker();
+    let bound = worker.get_policy(&id)?.unwrap();
+    assert!(bound.enabled);
+    assert_eq!(bound.dense_embed, Some(provider));
+    let mut toggle: contracts::auto_rag::PutBucketAutoIndexReq =
+        serde_json::from_str(r#"{"bucket":"kb","enabled":false}"#).unwrap();
+    assert!(!rt.put_bucket_auto_index(&toggle)?.enabled);
+    let disabled = worker.get_policy(&id)?.unwrap();
+    assert_eq!(disabled.credentials(), bound.credentials());
+    toggle.enabled = true;
+    assert!(matches!(
+        rt.put_bucket_auto_index(&toggle),
+        Err(Error::Unauthorized)
+    ));
+    toggle.enabled = false;
+    toggle.provider_id = Some("other".into());
+    assert!(matches!(
+        rt.put_bucket_auto_index(&toggle),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(worker.get_policy(&id)?, Some(disabled));
+    Ok(())
+}
+
 #[test]
 fn legacy_replacement_uses_only_resolved_credential_after_activation() -> Result<()> {
     use contracts::auto_rag::{
         AUTO_RAG_POLICY_PREFIX, PolicyBinding, PolicyOwner, SecretRef,
-        codec::{AUTO_RAG_POLICY_MAGIC, encode_policy},
         rpc::{PolicyMutation, RecoveryWrite},
     };
-    use model::binary::{seal_blake3_frame, verify_blake3_frame};
     let fixture = TestFixture::open(4)?;
     let rpc = AgentAutoRagRpc::new(fixture.table_router());
     let engine = rpc.authority_engine()?;
@@ -1839,11 +1923,7 @@ fn legacy_replacement_uses_only_resolved_credential_after_activation() -> Result
             allow_local_loopback: true,
         }),
     );
-    let frame = encode_policy(&old)?;
-    let mut body = verify_blake3_frame(&frame, AUTO_RAG_POLICY_MAGIC, 2)?.to_vec();
-    let pos = body.windows(12).position(|w| w == b"legacy-model").unwrap() + 12;
-    body.splice(pos..=pos, [1, 0, 3, b'o', b'l', b'd']);
-    let raw = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &body);
+    let raw = legacy_inline_frame(&old)?;
     let key = [AUTO_RAG_POLICY_PREFIX, b"legacy"].concat();
     engine
         .engine()

@@ -2130,7 +2130,7 @@ paths:
     post:
       tags: [Admin Data Management]
       summary: List Auto-RAG policies requiring operator intervention
-      description: Requires storage:AutoRagManage. Send no request body. Cookie sessions require a matching Origin and CSRF token.
+      description: Requires storage:AutoRagManage. The body is ignored. An empty JSON object is accepted. Cookie sessions require a matching Origin and CSRF token.
       security:
         - SessionCookie: []
           CsrfToken: []

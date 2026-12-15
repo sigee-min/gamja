@@ -246,12 +246,10 @@ impl AutoRagRuntime {
                 &target_table,
                 req,
                 existing_policy,
+                observed.as_ref(),
                 &self.bucket_providers,
                 now,
             )?;
-            if next_policy.credentials().is_some() {
-                return Err(Error::Unauthorized);
-            }
             if worker.has_source() {
                 next_policy.source_owner = Some(self.live_owner(&req.bucket)?);
             }

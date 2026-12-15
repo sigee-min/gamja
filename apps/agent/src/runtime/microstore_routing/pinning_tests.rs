@@ -156,9 +156,16 @@ impl TestFixture {
     }
 
     pub(crate) fn table_router(&self) -> Arc<MicroStoreTableRouter> {
+        self.table_router_with_config(TableRuntimeConfig::default())
+    }
+
+    pub(crate) fn table_router_with_config(
+        &self,
+        config: TableRuntimeConfig,
+    ) -> Arc<MicroStoreTableRouter> {
         Arc::new(MicroStoreTableRouter::new(
             Arc::clone(&self.router),
-            TableRuntimeConfig::default(),
+            config,
             Arc::clone(&self.slab),
             None,
         ))
