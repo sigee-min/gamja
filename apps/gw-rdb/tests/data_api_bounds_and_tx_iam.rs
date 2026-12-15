@@ -733,7 +733,7 @@ fn signed_data_api_request(
     access_key: &str,
     secret_key: &str,
 ) -> Request<Full<Bytes>> {
-    signed_request(path, body_json, access_key, secret_key, None)
+    signed_request(path, body_json, access_key, secret_key, None, now_secs())
 }
 fn signed_request(
     path: &str,
@@ -741,11 +741,12 @@ fn signed_request(
     access_key: &str,
     secret_key: &str,
     stack_header: Option<&str>,
+    signed_at: u64,
 ) -> Request<Full<Bytes>> {
     let body = serde_json::to_vec(body_json).unwrap();
     let payload_hash = sha256_hex(&body);
     let host = "127.0.0.1:8086";
-    let amz_date = format_amz_date(now_secs());
+    let amz_date = format_amz_date(signed_at);
     let mut headers = vec![
         ("host", host),
         ("x-amz-content-sha256", payload_hash.as_str()),
@@ -1693,7 +1694,19 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
     const ADMIN: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:admin";
     const ROLE: &str = "arn:gamja:secretsmanager:us-east-1:root:secret:app";
-    struct Vault(AtomicUsize);
+    use model::time::Clock;
+    struct CatalogClock(AtomicU64);
+    impl Clock for CatalogClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    struct Vault {
+        version: AtomicUsize,
+        clock: Arc<CatalogClock>,
+        expire: std::sync::atomic::AtomicBool,
+    }
     impl SecretResolver for Vault {
         fn resolve_db_secret<'a>(
             &'a self,
@@ -1702,6 +1715,10 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         ) -> Pin<Box<dyn Future<Output = Result<ResolvedDbSecret, DataApiError>> + Send + 'a>>
         {
             assert_eq!(arn, ADMIN);
+            // The challenge carries the evidence issued before this lookup.
+            if self.expire.swap(false, Ordering::SeqCst) {
+                assert_eq!(self.clock.0.fetch_add(1, Ordering::SeqCst) % 1000, 999);
+            }
             Box::pin(async {
                 Ok(ResolvedDbSecret {
                     username: "postgres".into(),
@@ -1717,7 +1734,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
             _: &'a SecretLookupCreds,
         ) -> Pin<Box<dyn Future<Output = Result<RolePassword, DataApiError>> + Send + 'a>> {
             assert_eq!((arn, role), (ROLE, "app"));
-            let n = self.0.load(Ordering::SeqCst);
+            let n = self.version.load(Ordering::SeqCst);
             let version = format!("version-{n}");
             Box::pin(async move {
                 match req {
@@ -1738,7 +1755,8 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
             })
         }
     }
-    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let clock = Arc::new(CatalogClock(AtomicU64::new(now_secs() * 1000 + 999)));
+    let stack = LiveRdbStack::start_with_clock(None, 4, None, None, clock.clone()).await;
     let authority = stack.authority();
     let (ak,sk)=mint_akia_key(&authority,"publisher",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#).await;
     authority.authorizer().record_security_sync();
@@ -1785,13 +1803,29 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         AgentPoolConfig::mtls(&stack.ca_pem, &cert, &key).unwrap(),
     )
     .unwrap();
-    let vault = Arc::new(Vault(AtomicUsize::new(1)));
+    let config = auth::OriginAuthFileSettings {
+        allow_insecure_loopback: true,
+        ..Default::default()
+    }
+    .to_auth_config()
+    .unwrap();
+    let auth::ReadonlyAuthorityOpen::Ready(verifier) = auth::Authority::open_readonly_classified(
+        pool.platform_tables(),
+        Box::new(config),
+        clock.clone(),
+    )
+    .await
+    .unwrap() else {
+        panic!("credential authority was not initialized")
+    };
+    let vault = Arc::new(Vault {
+        version: AtomicUsize::new(1),
+        clock: clock.clone(),
+        expire: false.into(),
+    });
     let app = RdsDataApiApp::new(
         Arc::new(NoopRdbPort),
-        Arc::new(
-            RdsDataVerifier::new("us-east-1", 300, stack.gw.authority().cloned())
-                .with_stack_pool(pool),
-        ),
+        Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(verifier)).with_stack_pool(pool)),
         Some(vault.clone()),
         DataApiOptions {
             default_cluster: "default".into(),
@@ -1819,13 +1853,6 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
         let body = json!({"adminSecretArn":ADMIN,"plan":plan});
         let bytes = serde_json::to_vec(&body).unwrap();
         c.payload = model::ChunkId::from_bytes(&bytes).0;
-        // Stack IAM evidence expires at the next whole second. Start in
-        // the first half of a second so both live checks and owner RPCs
-        // have room to run. Send each intent once, including denials.
-        let phase_ms = model::time::now_ms() % 1000;
-        if phase_ms >= 500 {
-            tokio::time::sleep(Duration::from_millis(1000 - phase_ms)).await;
-        }
         let response = app
             .clone()
             .handle_http_body(signed_request(
@@ -1834,6 +1861,7 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
                 &ak,
                 &sk,
                 Some(&c.encode(&bytes).unwrap()),
+                clock.now_secs(),
             ))
             .await;
         let code = response.status();
@@ -1893,7 +1921,12 @@ async fn signed_catalog_rotation_fences_the_version_and_changes_pgwire_login() {
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
     assert_eq!(state["applied"]["versionId"], "version-1");
     assert_eq!(state["currentVersionId"], "version-1");
-    vault.0.store(2, Ordering::SeqCst);
+    // The same authorized read succeeds at deadline - 1 ms, but must
+    // fail when the agent receives the challenge at the exclusive deadline.
+    vault.expire.store(true, Ordering::SeqCst);
+    send(observe.clone(), read.clone(), StatusCode::FORBIDDEN).await;
+    assert_eq!(clock.now_ms() % 1000, 0);
+    vault.version.store(2, Ordering::SeqCst);
     let state = send(observe.clone(), read.clone(), StatusCode::OK).await;
     assert_eq!(state["applied"]["versionId"], "version-1");
     assert_eq!(state["currentVersionId"], "version-2");

@@ -77,6 +77,23 @@ impl LiveRdbStack {
         memory_bytes: Option<usize>,
         gc_interval_secs: Option<u64>,
     ) -> Self {
+        Self::start_with_clock(
+            id_vault_url,
+            shard_count,
+            memory_bytes,
+            gc_interval_secs,
+            Arc::new(model::time::SystemClock),
+        )
+        .await
+    }
+
+    pub async fn start_with_clock(
+        id_vault_url: Option<String>,
+        shard_count: usize,
+        memory_bytes: Option<usize>,
+        gc_interval_secs: Option<u64>,
+        clock: Arc<dyn model::time::Clock>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = if shard_count == 1 {
             let img = dir.path().join("agent-rdb-e2e.img");
@@ -109,7 +126,7 @@ impl LiveRdbStack {
             _ => None,
         })
         .unwrap();
-        let agent = AgentNode::start(agent_cfg).unwrap();
+        let agent = AgentNode::start_with_clock(agent_cfg, clock).unwrap();
         assert_eq!(agent.microstore_router().shards().len(), shard_count);
         let rpc_addr = agent.rpc_addr();
 
