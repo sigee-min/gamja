@@ -134,7 +134,11 @@ async function mount(
   const click = async (name: string) => user.click(await screen.findByRole('button', { name }));
   await click('Branch stacks');
   if (created && mode !== 'denied') await click('trial');
-  return { user, click, requests };
+  const select = async (name: string, option: string | RegExp) => {
+    await user.click(await screen.findByRole('combobox', { name }));
+    await user.click(await screen.findByRole('option', { name: option }));
+  };
+  return { user, click, requests, select };
 }
 it('creates a stack, edits its table in the grid, previews, promotes and reads main', async () => {
   const { user, click, requests } = await mount('new');
@@ -188,9 +192,9 @@ it('distinguishes denied listing from an empty workspace', async () => {
   expect(screen.queryByText(/No stacks/)).toBeNull();
 });
 it('confirms the chosen restore point and exposes the safety stack', async () => {
-  const { click, user } = await mount('rollback');
+  const { click, select } = await mount('rollback');
   await click('Rollback');
-  await user.selectOptions(await screen.findByLabelText('Restore point'), 'snapshot');
+  await select('Restore point', /^yesterday/);
   await click('Confirm rollback to yesterday');
   expect(
     await screen.findByRole('link', { name: 'Open safety stack pre-rollback-1' }),
@@ -198,21 +202,21 @@ it('confirms the chosen restore point and exposes the safety stack', async () =>
 });
 
 it('binds fork to the restore point identity and exact resources', async () => {
-  const { user, click } = await mount('new');
+  const { user, click, select } = await mount('new');
   await click('Create stack');
   await user.type(screen.getByLabelText('Stack name'), 'trial');
   await click('Table');
   await user.click(await screen.findByLabelText('orders'));
-  await user.selectOptions(screen.getByLabelText('Create from'), 'Restore point');
-  await user.selectOptions(await screen.findByLabelText('Restore point'), 'snapshot');
+  await select('Create from', 'Restore point');
+  await select('Restore point', /^yesterday/);
   await click('Create');
   expect(await screen.findByText('Browse branch')).toBeVisible();
 });
 it('previews each merge strategy and submits the exact previewed request', async () => {
-  const { user, click, requests } = await mount('rollback');
+  const { select, click, requests } = await mount('rollback');
   await click('Merge');
   await screen.findByText(/0 conflicts/);
-  await user.selectOptions(screen.getByLabelText('Strategy'), 'prefer_main');
+  await select('Strategy', 'prefer_main');
   await screen.findByText(/0 conflicts · prefer_main/);
   await click('Confirm merge');
   await screen.findByText(/merged into main/);
@@ -227,14 +231,14 @@ it('previews each merge strategy and submits the exact previewed request', async
 });
 
 it('uses member-scoped opaque cursors, metadata and page filters', async () => {
-  const { user, click } = await mount('paged');
-  await user.selectOptions(await screen.findByLabelText('Member'), '1');
+  const { select, click } = await mount('paged');
+  await select('Member', 's3 / docs');
   expect(await screen.findByText('a.txt')).toBeVisible();
   expect(screen.getByText('9 bytes')).toBeVisible();
   expect(screen.getByText('ETag etag-a')).toBeVisible();
-  await user.selectOptions(screen.getByLabelText('Filter this diff page'), 'deleted');
+  await select('Filter this diff page', 'Deleted');
   expect(screen.queryByText('a.txt')).toBeNull();
-  await user.selectOptions(screen.getByLabelText('Filter this diff page'), 'added');
+  await select('Filter this diff page', 'Added');
   await click('Next page');
   expect(await screen.findByText('b.txt')).toBeVisible();
 });

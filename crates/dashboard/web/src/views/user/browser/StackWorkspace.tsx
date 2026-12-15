@@ -1,5 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  type SelectProps,
+} from '@/components/ui/select';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { CursorPaginationBar } from '@/components/shared/PaginationBar';
@@ -34,7 +42,18 @@ type Props = {
 type Context = Pick<Props, 'locale' | 'csrf'>;
 const panel = 'space-y-3 rounded-xl border border-line bg-surface p-4';
 const controls = 'flex flex-wrap items-center gap-2';
-const select = 'rounded border border-line bg-surface p-2';
+
+function WorkspaceSelect({ label, children, ...props }: SelectProps & { label: string }) {
+  return (
+    <Select {...props}>
+      <SelectTrigger aria-label={label} className="w-auto">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>{children}</SelectContent>
+    </Select>
+  );
+}
+
 const date = (ms: number) => new Date(ms).toLocaleString();
 function useStack(csrf: string, name: string, pending = false) {
   const status = useResource(
@@ -233,8 +252,9 @@ function Points({
   csrf,
   locale,
   members,
+  point,
   choose,
-}: { members: Member[]; choose: (p?: Point) => void } & Context) {
+}: { members: Member[]; point?: Point; choose: (p?: Point) => void } & Context) {
   const points = useCursorPage(
     JSON.stringify(members),
     (cursor, signal) => stacks(csrf).points(members, cursor, signal),
@@ -244,19 +264,18 @@ function Points({
   if (!points.data) return <p>Loading restore points…</p>;
   return (
     <>
-      <select
-        className={select}
-        aria-label="Restore point"
-        defaultValue=""
-        onChange={(e) => choose(points.data?.items.find((p) => p.stack_id === e.target.value))}
+      <WorkspaceSelect
+        label="Restore point"
+        value={point?.stack_id ?? "none"}
+        onValueChange={(value) => choose(points.data?.items.find((p) => p.stack_id === value))}
       >
-        <option value="">Select restore point</option>
+        <SelectItem value="none">Select restore point</SelectItem>
         {points.data.items.map((p) => (
-          <option key={p.stack_id} value={p.stack_id}>
+          <SelectItem key={p.stack_id} value={p.stack_id}>
             {p.name} · {date(p.as_of_ms)}
-          </option>
+          </SelectItem>
         ))}
-      </select>
+      </WorkspaceSelect>
       {!points.data.items.length && <p>No matching restore points on this page.</p>}
       <div onClick={() => choose(undefined)}>
         <CursorPaginationBar
@@ -324,19 +343,18 @@ function Create({
           />
           <div key={revision}>{resources(picker)}</div>
           <p>{members.map((m) => m.service + ' / ' + m.resource).join(', ')}</p>
-          <select
-            aria-label="Create from"
-            className={select}
+          <WorkspaceSelect
+            label="Create from"
             value={mode}
-            onChange={(e) => {
-              setMode(e.target.value);
+            onValueChange={(value) => {
+              setMode(value);
               choose(undefined);
             }}
           >
-            <option>Now</option>
-            <option>Time</option>
-            <option>Restore point</option>
-          </select>
+            <SelectItem value="Now">Now</SelectItem>
+            <SelectItem value="Time">Time</SelectItem>
+            <SelectItem value="Restore point">Restore point</SelectItem>
+          </WorkspaceSelect>
           {mode === 'Time' && (
             <Input
               aria-label="Local time"
@@ -346,7 +364,7 @@ function Create({
             />
           )}
           {mode === 'Restore point' && members.length > 0 && (
-            <Points key={JSON.stringify(members)} {...{ members, csrf, locale, choose }} />
+            <Points key={JSON.stringify(members)} {...{ members, csrf, locale, point, choose }} />
           )}
           {error ? (
             <Failure
@@ -393,21 +411,20 @@ function StackDetail(props: DetailProps) {
   return (
     <>
       <div className={controls}>
-        <select
-          className={select}
-          aria-label="Member"
-          value={member}
-          onChange={(e) => {
-            setMember(Number(e.target.value));
+        <WorkspaceSelect
+          label="Member"
+          value={String(member)}
+          onValueChange={(value) => {
+            setMember(Number(value));
             setBrowse(false);
           }}
         >
           {stack.members.map((m, i) => (
-            <option key={m.branch_id} value={i}>
+            <SelectItem key={m.branch_id} value={String(i)}>
               {m.service} / {m.resource}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </WorkspaceSelect>
         {m.service === 'table' && (
           <Button onClick={() => setBrowse(!browse)}>
             {browse ? 'View diff' : 'Browse branch'}
@@ -456,7 +473,7 @@ function image(value?: Image) {
   return JSON.stringify('Table' in value ? value.Table : value.Rdb, null, 2);
 }
 function Diff({ stack, csrf, locale, member }: DetailProps & { member: number }) {
-  const [filter, setFilter] = useState('');
+  const [filter, setFilter] = useState('all');
   const page = useCursorPage(
     stack.stack_id,
     (cursor, signal) => stacks(csrf).diff(stack, member, cursor, signal),
@@ -466,19 +483,18 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
   return (
     <>
       <div className={controls}>
-        <select
-          className={select}
-          aria-label="Filter this diff page"
+        <WorkspaceSelect
+          label="Filter this diff page"
           value={filter}
-          onChange={(e) => setFilter(e.target.value)}
+          onValueChange={setFilter}
         >
-          <option value="">All changes</option>
+          <SelectItem value="all">All changes</SelectItem>
           {['Added', 'Modified', 'Deleted'].map((k) => (
-            <option key={k} value={k.toLowerCase()}>
+            <SelectItem key={k} value={k.toLowerCase()}>
               {k}
-            </option>
+            </SelectItem>
           ))}
-        </select>
+        </WorkspaceSelect>
         <Button onClick={() => void page.restart()} loading={page.refreshing}>
           Refresh diff
         </Button>
@@ -501,7 +517,7 @@ function Diff({ stack, csrf, locale, member }: DetailProps & { member: number })
                 </thead>
                 <tbody className="divide-y divide-line">
                   {data.page.entries.map((e, i) =>
-                    filter && filter !== e.change ? null : (
+                    filter !== 'all' && filter !== e.change ? null : (
                       <tr key={i} className="align-top">
                         <td className="p-2">{e.change}</td>
                         <td className="p-2 break-all">{keyLabel(e.key)}</td>
@@ -601,17 +617,18 @@ function Confirm({
         {busy && !rollback && <Progress name={stack.name} csrf={csrf} />}
         <p>{stack.members.map((m) => m.resource).join(', ')}</p>
         {action === 'Merge' && (
-          <select
-            aria-label="Strategy"
+          <WorkspaceSelect
+            label="Strategy"
             disabled={busy}
             value={strategy}
-            className={select}
-            onChange={(e) => setStrategy(e.target.value as Strategy)}
+            onValueChange={(value) => setStrategy(value as Strategy)}
           >
             {['fail_on_conflict', 'prefer_main', 'prefer_branch'].map((s) => (
-              <option key={s}>{s}</option>
+              <SelectItem key={s} value={s}>
+                {s}
+              </SelectItem>
             ))}
-          </select>
+          </WorkspaceSelect>
         )}
         {problem ? (
           <Failure
@@ -623,7 +640,7 @@ function Confirm({
             }}
           />
         ) : rollback ? (
-          <Points members={membersOf(stack)} {...{ csrf, locale, choose }} />
+          <Points members={membersOf(stack)} {...{ csrf, locale, point, choose }} />
         ) : preview.refreshing ? (
           <p>Checking conflicts…</p>
         ) : !current ? (
