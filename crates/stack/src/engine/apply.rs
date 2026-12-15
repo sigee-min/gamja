@@ -26,7 +26,12 @@ pub async fn apply<S: StackStatePort + ?Sized>(
     opts: &ApplyOptions,
 ) -> Result<ApplyReport, EngineError> {
     let initial_lease = state
-        .acquire_lease(target, &opts.holder, opts.lease_ttl)
+        .acquire_lease(
+            target,
+            &opts.holder,
+            super::LeaseIntent::Apply,
+            opts.lease_ttl,
+        )
         .await?;
     let lease_slot = Mutex::new(initial_lease);
     let ctx = ExecContext {

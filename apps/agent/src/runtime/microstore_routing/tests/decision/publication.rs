@@ -96,6 +96,7 @@ fn acquire(t: &MicroStoreTableRouter, holder: &str) -> Lease {
         .handle(Request {
             target: descriptor().intent.target,
             op: Operation::AcquireLease {
+                intent: contracts::stack_rpc::LeaseIntent::Apply,
                 holder: holder.into(),
                 manager: "cli".into(),
                 takeover: true,

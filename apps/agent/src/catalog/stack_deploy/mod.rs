@@ -10,7 +10,7 @@ mod tests;
 use super::super::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
     request_id::Ulid,
-    stack_rpc::{Call, Operation, Reply, Response, Status, Summary},
+    stack_rpc::{Call, LeaseIntent, Operation, Reply, Response, Status, Summary},
     table::{
         EnsurePlatformTablesRequest, PlatformTableEnsurePort, TableId, TablePort,
         platform_specs::{STACK_REGISTRY_TABLE, stack_registry_spec},
@@ -110,6 +110,8 @@ struct Header {
     released: Option<Lease>,
     summary: Summary,
     lease: Option<Lease>,
+    // Only an applying lease nominates a manager. A live lease without a
+    // candidate can inspect evidence but cannot commit or publish.
     candidate: Option<String>,
     spec: Option<spec::Manifest>,
 }
@@ -134,10 +136,16 @@ impl Header {
         }
         self.check(lease, now)?;
         Ok(
-            matches!(receipt, Receipt::Journal(digest) if self.last_journal.as_ref() == Some(digest)),
+            matches!(receipt, Receipt::Journal(digest) if self.candidate.is_some() && self.last_journal.as_ref() == Some(digest)),
         )
     }
 
+    fn require_apply(&self) -> Result<()> {
+        self.candidate
+            .as_ref()
+            .map(|_| ())
+            .ok_or_else(|| storage("observation-only lease"))
+    }
     fn activate(&mut self) {
         self.summary.state = if self.destroy {
             Status::Destroying
@@ -245,6 +253,12 @@ impl Db<'_> {
         {
             return Ok(Response::Unit);
         }
+        if matches!(
+            op,
+            Journal { .. } | FinalizeUnchanged { .. } | Commit { .. }
+        ) {
+            h.require_apply()?;
+        }
         if h.blockers.is_none()
             && matches!(
                 op,
@@ -266,6 +280,7 @@ impl Db<'_> {
             } => return self.read(h, cursor, etag, state_only),
             ListDeployments { .. } => return Err(storage("invalid list dispatch")),
             AcquireLease {
+                intent,
                 holder,
                 manager,
                 takeover,
@@ -290,11 +305,13 @@ impl Db<'_> {
                     expires_at_ms: expires(now, ttl_ms)?,
                 };
                 h.lease = Some(l.clone());
-                h.candidate = Some(manager);
-                h.destroy = destroy;
+                h.candidate = (intent == LeaseIntent::Apply).then_some(manager);
                 h.released = None;
-                h.last_journal = None;
-                h.activate();
+                if intent == LeaseIntent::Apply {
+                    h.destroy = destroy;
+                    h.last_journal = None;
+                    h.activate();
+                }
                 response = Response::Lease(l)
             }
             RenewLease { mut lease, ttl_ms } => {
@@ -304,8 +321,7 @@ impl Db<'_> {
             }
             ReleaseLease { .. } => {
                 h.released = h.lease.take();
-                h.candidate = None;
-                if h.summary.state != Status::Idle {
+                if h.candidate.take().is_some() && h.summary.state != Status::Idle {
                     h.summary.state = Status::Failed
                 }
             }

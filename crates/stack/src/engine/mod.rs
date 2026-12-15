@@ -22,8 +22,8 @@ pub use error::{DriverError, EngineError, GraphError, PlanError, StateError};
 pub use graph::ResourceGraph;
 pub use plan::{drift, plan};
 pub use state::{
-    DeploymentRecord, InventoryItem, JournalEntry, Lease, Pending, PendingOp, Retirement,
-    StackStatePort, StackTarget,
+    DeploymentRecord, InventoryItem, JournalEntry, Lease, LeaseIntent, Pending, PendingOp,
+    Retirement, StackStatePort, StackTarget,
 };
 pub use types::{
     AppliedChange, ApplyOptions, ApplyReport, Change, ChangeAction, ChangeReason,

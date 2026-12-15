@@ -9,9 +9,9 @@ use serde_json::json;
 use stack::engine::{
     ApplyOptions, ChangeAction, ChangeReason, DEFAULT_CONCURRENCY, DEFAULT_LEASE_TTL,
     DeletionPolicy, DeploymentRecord, DriverRegistry, EngineError, GraphError, JournalEntry,
-    PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan, PlanError, PlanOptions, ResourceAddr,
-    ResourceGraph, ResourceKind, ResourceNode, StackStatePort, StackTarget, StateError, apply,
-    drift, plan,
+    LeaseIntent, PLAN_FORMAT_V1, Pending, PendingOp, PhysicalId, Plan, PlanError, PlanOptions,
+    ResourceAddr, ResourceGraph, ResourceKind, ResourceNode, StackStatePort, StackTarget,
+    StateError, apply, drift, plan,
 };
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -899,20 +899,20 @@ async fn lease_renewal_keeps_lease_alive_and_expired_lease_allows_takeover() {
     let tgt = target();
 
     let lease1 = state
-        .acquire_lease(&tgt, "holder-1", DEFAULT_LEASE_TTL)
+        .acquire_lease(&tgt, "holder-1", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("acquire 1");
     clock.advance(Duration::from_millis(29_999));
     assert!(matches!(
         state
-            .acquire_lease(&tgt, "holder-2", DEFAULT_LEASE_TTL)
+            .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await,
         Err(StateError::StackBusy { .. })
     ));
 
     clock.advance(Duration::from_millis(1));
     let lease2 = state
-        .acquire_lease(&tgt, "holder-2", DEFAULT_LEASE_TTL)
+        .acquire_lease(&tgt, "holder-2", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("takeover after 30s TTL");
     assert_ne!(lease1.token, lease2.token);
@@ -1601,7 +1601,12 @@ async fn resume_handles_pending_create_absent_live_and_deployment_record_json_ro
 
     // Simulate a crash right after journaling Pending::Create and BEFORE driver.create ran.
     let crashed_lease = state
-        .acquire_lease(&tgt, "crashed-before-create", DEFAULT_LEASE_TTL)
+        .acquire_lease(
+            &tgt,
+            "crashed-before-create",
+            LeaseIntent::Apply,
+            DEFAULT_LEASE_TTL,
+        )
         .await
         .expect("lease");
     state
@@ -2720,7 +2725,7 @@ async fn pending_orphan_recovers_without_a_registered_driver() {
     let id = f.record().await.inventory()[&retained.addr].id.clone();
     let lease = f
         .state
-        .acquire_lease(&target(), "crashed", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target(), "crashed", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .unwrap();
     f.state
@@ -2814,7 +2819,12 @@ async fn delayed_remote_create_and_retirement_cannot_commit_after_lease_takeover
         ));
         let takeover = f
             .state
-            .acquire_lease(&target(), "new-holder", DEFAULT_LEASE_TTL)
+            .acquire_lease(
+                &target(),
+                "new-holder",
+                LeaseIntent::Apply,
+                DEFAULT_LEASE_TTL,
+            )
             .await
             .unwrap();
         let before = f.cluster.live_resources();
@@ -2917,7 +2927,12 @@ async fn state_journal_rejects_duplicate_physical_identity_atomically() {
     let b = ResourceAddr::new(ResourceKind::Queue, "b");
     let lease = f
         .state
-        .acquire_lease(&target(), "journal-test", DEFAULT_LEASE_TTL)
+        .acquire_lease(
+            &target(),
+            "journal-test",
+            LeaseIntent::Apply,
+            DEFAULT_LEASE_TTL,
+        )
         .await
         .unwrap();
     let result = f
@@ -3726,7 +3741,7 @@ async fn retirement_recovery_keeps_distinct_ids_and_sorted_wire_order() {
     let addr = ResourceAddr::new(ResourceKind::Function, "worker");
     let lease = f
         .state
-        .acquire_lease(&target(), "writer", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target(), "writer", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .expect("lease");
     for i in (1..=500).rev() {

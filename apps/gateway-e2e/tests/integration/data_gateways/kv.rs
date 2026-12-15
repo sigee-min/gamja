@@ -97,7 +97,7 @@ pub(super) async fn lifecycle(
     assert!(replacement.is_success(), "{replacement:?}");
     assert_ne!(replacement.applied[0].id.as_ref(), Some(&original));
     stale.lease = state
-        .acquire_lease(&target, "stale", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target, "stale", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
     stale.operation_id = "dc".repeat(32);
     let body =

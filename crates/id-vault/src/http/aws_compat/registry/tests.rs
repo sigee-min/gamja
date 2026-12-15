@@ -97,6 +97,7 @@ fn acquire(destroy: bool) -> Call<Registry> {
     Request {
         target: target("secure"),
         op: Operation::AcquireLease {
+            intent: contracts::stack_rpc::LeaseIntent::Apply,
             holder: "owner".into(),
             manager: "cli".into(),
             ttl_ms: MAX_LEASE_TTL_MS,

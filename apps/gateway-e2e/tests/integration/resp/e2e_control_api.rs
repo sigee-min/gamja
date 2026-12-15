@@ -932,6 +932,7 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
             &Request {
                 target: target.clone(),
                 op: Operation::AcquireLease {
+                    intent: contracts::stack_rpc::LeaseIntent::Apply,
                     holder: "writer".into(),
                     manager: "cli".into(),
                     takeover: true,

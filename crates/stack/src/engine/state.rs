@@ -7,7 +7,7 @@ use crate::engine::types::{
     ResourceAddr, ResourceNode,
 };
 use async_trait::async_trait;
-pub use contracts::stack_rpc::{Lease, StackTarget};
+pub use contracts::stack_rpc::{Lease, LeaseIntent, StackTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -467,6 +467,7 @@ pub trait StackStatePort: Send + Sync {
         &self,
         target: &StackTarget,
         holder: &str,
+        intent: LeaseIntent,
         ttl: Duration,
     ) -> Result<Lease, StateError>;
 

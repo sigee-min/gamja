@@ -151,7 +151,7 @@ pub(super) async fn lifecycle(
     let po = PlanOptions::default();
     let initial = state.load(&target).await.unwrap();
     let lease = state
-        .acquire_lease(&target, "other", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target, "other", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .unwrap();
     assert!(matches!(
@@ -159,6 +159,7 @@ pub(super) async fn lifecycle(
         Err(EngineError::StackBusy { .. })
     ));
     state.release_lease(&target, &lease).await.unwrap();
+    let before = state.get(&target).await.unwrap().0;
     let (deny_ak,deny_sk)=mint_akia_key(&authority,"denied",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"rds-data:*","Resource":"*"}]}"#).await;
     let denied = DriverSet::standard(client(deny_ak, deny_sk));
     assert!(matches!(
@@ -168,10 +169,12 @@ pub(super) async fn lifecycle(
             ..
         })
     ));
+    assert_eq!(before, state.get(&target).await.unwrap().0);
     let first = plan(&target, &desired, &state, &drivers, &po)
         .await
         .unwrap();
     clean(&serde_json::to_vec(&first).unwrap());
+    assert_eq!(before, state.get(&target).await.unwrap().0);
     assert_eq!(initial, state.load(&target).await.unwrap());
     assert!(
         trace
@@ -228,6 +231,10 @@ pub(super) async fn lifecycle(
         .await
         .unwrap();
     assert!(noop.is_success() && noop.applied.is_empty(), "{noop:?}");
+    let settled = state.get(&target).await.unwrap().0;
+    assert_eq!(settled.state, contracts::stack_rpc::Status::Idle);
+    assert!(plan(&target, &desired, &state, &denied, &po).await.is_err());
+    assert_eq!(settled, state.get(&target).await.unwrap().0);
     version.store(3, Ordering::SeqCst);
     trace.rotate_on_update.store(true, Ordering::SeqCst);
     let stale = apply(&target, &desired, &state, &drivers, &opts)
@@ -261,6 +268,24 @@ pub(super) async fn lifecycle(
     );
     assert!(!login("private-login-2").await);
     assert!(login("private-login-4").await);
+    let app_addr = ResourceAddr::rdb_role("shop", "app").unwrap();
+    let app_id = state.load(&target).await.unwrap().inventory()[&app_addr]
+        .id
+        .clone();
+    version.store(5, Ordering::SeqCst);
+    *trace.lose.lock() = Some((Kind::RdbRole, Action::Update(app_id.0)));
+    let interrupted = apply(&target, &desired, &state, &drivers, &opts)
+        .await
+        .unwrap();
+    assert!(!interrupted.is_success() && trace.lose.lock().is_none());
+    assert!(login("private-login-5").await);
+    let recovered = apply(&target, &desired, &state, &drivers, &opts)
+        .await
+        .unwrap();
+    assert!(
+        recovered.is_success() && recovered.applied.is_empty(),
+        "{recovered:?}"
+    );
     let mut pg = stack.connect_postgres_iam("shop").await;
     for sql in [
         "REVOKE reader FROM app",
@@ -349,7 +374,7 @@ pub(super) async fn lifecycle(
         .unwrap()
         .clone();
     create.lease = state
-        .acquire_lease(&target, "recreate", DEFAULT_LEASE_TTL)
+        .acquire_lease(&target, "recreate", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await
         .unwrap();
     create.operation_id = "cd".repeat(32);

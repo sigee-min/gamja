@@ -246,7 +246,12 @@ async fn leased_plan<S: StackStatePort + Clone + 'static>(
     let key = target.clone();
     let release = tokio::spawn(async move {
         let lease = owner
-            .acquire_lease(&key, "stack-plan", super::DEFAULT_LEASE_TTL)
+            .acquire_lease(
+                &key,
+                "stack-plan",
+                super::LeaseIntent::Observe,
+                super::DEFAULT_LEASE_TTL,
+            )
             .await?;
         if ready.send(lease.clone()).is_ok() {
             let _ = done.await;

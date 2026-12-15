@@ -99,7 +99,7 @@ pub(super) async fn review(
     if id.is_some_and(|id| *id != live.id) {
         return Err(DriverError::Conflict);
     }
-    if let Some(old) = review.previous {
+    if let Some(old) = review.record.and_then(|r| r.inventory().get(&node.addr)) {
         // The service canonicalizes engine aliases on write.
         live.fields["engine"] = old.context["engine"].clone();
         if old.context["port"].is_null() && d["port"].is_null() {

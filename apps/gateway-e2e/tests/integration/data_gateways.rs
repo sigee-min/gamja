@@ -509,7 +509,12 @@ pki_dir={pki:?}"
     let next = Holder(
         &target,
         state
-            .acquire_lease(&target, "receipt-reader", DEFAULT_LEASE_TTL)
+            .acquire_lease(
+                &target,
+                "receipt-reader",
+                LeaseIntent::Apply,
+                DEFAULT_LEASE_TTL,
+            )
             .await?,
         &state,
     );
@@ -774,7 +779,7 @@ name="shop-race"
     let holder = Holder(
         &target,
         state
-            .acquire_lease(&target, "mismatch", DEFAULT_LEASE_TTL)
+            .acquire_lease(&target, "mismatch", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         &state,
     );
@@ -925,7 +930,7 @@ async fn publish_lost(
     let original = Holder(
         target,
         state
-            .acquire_lease(target, "original", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "original", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );
@@ -993,7 +998,7 @@ async fn lost_reply(
     let next = Holder(
         target,
         state
-            .acquire_lease(target, "verify", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "verify", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );
@@ -1003,7 +1008,7 @@ async fn lost_reply(
     let next = Holder(
         target,
         state
-            .acquire_lease(target, "current", DEFAULT_LEASE_TTL)
+            .acquire_lease(target, "current", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
             .await?,
         state,
     );

@@ -158,7 +158,7 @@ async fn observation_peak_only_includes_active_probes() {
                 if prune {
                     let lease = f
                         .state
-                        .acquire_lease(&target, "writer", DEFAULT_LEASE_TTL)
+                        .acquire_lease(&target, "writer", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
                         .await
                         .unwrap();
                     for i in 0..N {

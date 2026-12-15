@@ -17,6 +17,7 @@ use std::time::Duration;
 struct TargetState {
     record: DeploymentRecord,
     lease: Option<Lease>,
+    observing: bool,
     revoke_after_commit: Option<ResourceAddr>,
 }
 
@@ -87,6 +88,7 @@ impl StackStatePort for InMemoryStackState {
         &self,
         target: &StackTarget,
         holder: &str,
+        intent: crate::engine::LeaseIntent,
         ttl: Duration,
     ) -> Result<Lease, StateError> {
         let now_ms = self.clock.now_ms();
@@ -108,6 +110,7 @@ impl StackStatePort for InMemoryStackState {
             holder: holder.to_owned(),
             expires_at_ms: now_ms.saturating_add(Self::ttl_ms(ttl)),
         };
+        entry.observing = intent == crate::engine::LeaseIntent::Observe;
         entry.lease = Some(lease.clone());
         Ok(lease)
     }
@@ -164,6 +167,9 @@ impl StackStatePort for InMemoryStackState {
             holder: lease.holder.clone(),
         })?;
         Self::verify_lease(state, lease, now_ms)?;
+        if state.observing {
+            return Err(StateError::Storage("observation only".into()));
+        }
 
         let revoke = matches!(&entry, JournalEntry::Committed { addr, .. }
             if state.revoke_after_commit.as_ref() == Some(addr));
@@ -188,6 +194,9 @@ impl StackStatePort for InMemoryStackState {
             holder: lease.holder.clone(),
         })?;
         Self::verify_lease(state, lease, now_ms)?;
+        if state.observing {
+            return Err(StateError::Storage("observation only".into()));
+        }
 
         let unresolved = state.record.pending().len() + state.record.retiring().len();
         if unresolved > 0 {

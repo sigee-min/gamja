@@ -217,7 +217,7 @@ fn probes<'a>(
             .map(move |(node, item, desired)| async move {
                 let mut review = crate::engine::Review {
                     fence,
-                    previous: item,
+                    record: Some(record),
                     prepared: None,
                 };
                 let live = observe(&node, item, desired, drivers, &mut review).await?;

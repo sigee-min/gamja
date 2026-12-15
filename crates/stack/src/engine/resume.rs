@@ -37,7 +37,7 @@ pub(crate) async fn project_pending(
     // Defer removals until the ordered pass releases its mutable borrow.
     let start = projected.entries.len();
     for (probe, id, recorded) in projected.record.retirement_probes() {
-        match describe(&probe, id, drivers, &names, fence).await? {
+        match describe(&probe, id, drivers, record, &names, fence).await? {
             Live::Absent => projected.entries.push(JournalEntry::Retired {
                 addr: probe.addr,
                 id: id.clone(),
@@ -55,6 +55,7 @@ async fn describe(
     node: &ResourceNode,
     id: &PhysicalId,
     drivers: &DriverRegistry,
+    record: &DeploymentRecord,
     names: &super::state::BindingNames<'_>,
     fence: Option<&dyn super::MutationFence>,
 ) -> Result<Live, EngineError> {
@@ -65,7 +66,8 @@ async fn describe(
             Some(id),
             &mut super::Review {
                 fence,
-                ..Default::default()
+                record: Some(record),
+                prepared: None,
             },
         )
         .await
@@ -127,7 +129,7 @@ async fn resolve_one(
             Live::Absent => Ok(removed()),
         },
         PendingOp::Update { id } | PendingOp::Adopt { id } => {
-            match describe(&probe, id, drivers, names, fence).await? {
+            match describe(&probe, id, drivers, record, names, fence).await? {
                 Live::Present {
                     id,
                     observed,
@@ -140,11 +142,12 @@ async fn resolve_one(
                         .get(&pending.addr)
                         .is_some_and(|old| old.id == item.id && old.adopted);
                     if !driver.diff(&probe, &observed).is_empty() || bindings != pending.bindings {
-                        item.digest = record
+                        let old = record
                             .inventory()
                             .get(&pending.addr)
-                            .map(|i| i.digest.clone())
-                            .unwrap_or_default();
+                            .filter(|i| i.id == item.id);
+                        item.digest = old.map(|i| i.digest.clone()).unwrap_or_default();
+                        item.context = old.map(|i| i.context.clone()).unwrap_or_default();
                     }
                     item.bindings = bindings;
                     Ok(item.committed(pending.addr.clone()))
@@ -155,15 +158,17 @@ async fn resolve_one(
         PendingOp::Delete { .. } if driver.replay_pending_delete() => {
             Err(EngineError::ApplyRequired(pending.addr.clone()))
         }
-        PendingOp::Delete { id } => match describe(&probe, id, drivers, names, fence).await? {
-            Live::Absent => Ok(removed()),
-            Live::Present { .. } => Ok(record
-                .inventory()
-                .get(&pending.addr)
-                .cloned()
-                .unwrap_or_else(|| pending.item(id.clone()))
-                .committed(pending.addr.clone())),
-        },
+        PendingOp::Delete { id } => {
+            match describe(&probe, id, drivers, record, names, fence).await? {
+                Live::Absent => Ok(removed()),
+                Live::Present { .. } => Ok(record
+                    .inventory()
+                    .get(&pending.addr)
+                    .cloned()
+                    .unwrap_or_else(|| pending.item(id.clone()))
+                    .committed(pending.addr.clone())),
+            }
+        }
         PendingOp::Replace { old, strategy } => {
             if *strategy == ReplaceStrategy::CreateBeforeDelete
                 && let Live::Present { id, bindings, .. } = recover_create().await?
@@ -190,6 +195,7 @@ async fn resolve_one(
                 &old.probe(pending.addr.clone()),
                 &old.id,
                 drivers,
+                record,
                 names,
                 fence,
             )

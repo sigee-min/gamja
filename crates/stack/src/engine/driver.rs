@@ -28,7 +28,7 @@ pub trait MutationFence: Send + Sync {
 #[derive(Default)]
 pub struct Review<'a> {
     pub fence: Option<&'a dyn MutationFence>,
-    pub previous: Option<&'a super::InventoryItem>,
+    pub record: Option<&'a super::DeploymentRecord>,
     pub prepared: Option<ResourceNode>,
 }
 

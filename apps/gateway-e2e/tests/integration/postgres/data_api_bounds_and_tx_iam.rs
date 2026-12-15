@@ -1336,6 +1336,7 @@ async fn catalog_fixture(drivers: bool) {
             &contracts::stack_rpc::Request {
                 target: target.clone(),
                 op: Operation::AcquireLease {
+                    intent: contracts::stack_rpc::LeaseIntent::Apply,
                     holder: "publisher".into(),
                     manager: "cli".into(),
                     takeover: true,

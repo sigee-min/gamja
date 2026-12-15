@@ -148,7 +148,7 @@ pub(super) async fn describe(
     let prune = d.get("adminSecret").is_none();
     if !prune {
         let cluster = d["cluster"].as_str().unwrap_or("default");
-        if let Some(old) = review.previous
+        if let Some(old) = review.record.and_then(|r| r.inventory().get(&node.addr))
             && old.context["cluster"] != cluster
         {
             return Err(DriverError::failed("cluster is immutable"));
@@ -232,8 +232,25 @@ pub(super) async fn describe(
     if id.is_some_and(|id| id != &o.id) {
         return Err(DriverError::Conflict);
     }
-    if let Some(item) = review.previous {
-        o.bindings = item.bindings.clone();
+    if node.addr.kind == ResourceKind::RdbRole
+        && let Some(record) = review.record
+    {
+        let (db, _) = node.addr.logical.split_once(':').ok_or_else(invalid)?;
+        let mut bind = |addr| {
+            if let Some(item) = record.inventory().get(&addr) {
+                o.bindings.push(DependencyBinding {
+                    addr,
+                    id: item.id.clone(),
+                });
+            }
+        };
+        bind(ResourceAddr::new(ResourceKind::RdbDatabase, db));
+        for parent in o.fields["memberOf"].as_array().ok_or_else(invalid)? {
+            // External grants are still visible in the field diff.
+            if let Ok(addr) = ResourceAddr::rdb_role(db, text(parent)?) {
+                bind(addr);
+            }
+        }
     }
     Ok(o.live())
 }

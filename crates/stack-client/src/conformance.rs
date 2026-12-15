@@ -53,14 +53,14 @@ pub async fn lifecycle(s: &impl StackStatePort) -> Result<()> {
     let ttl = Duration::from_secs(30);
     let a = StackTarget::new("suite", "a", "main");
     let b = StackTarget::new("suite", "b", "main");
-    let l = s.acquire_lease(&a, "a", ttl).await?;
+    let l = s.acquire_lease(&a, "a", LeaseIntent::Apply, ttl).await?;
     assert!(matches!(
-        s.acquire_lease(&a, "other", ttl).await,
+        s.acquire_lease(&a, "other", LeaseIntent::Apply, ttl).await,
         Err(StateError::StackBusy { .. })
     ));
     let l = s.renew_lease(&a, &l, ttl).await?;
     s.check_lease(&a, &l).await?;
-    let other = s.acquire_lease(&b, "b", ttl).await?;
+    let other = s.acquire_lease(&b, "b", LeaseIntent::Apply, ttl).await?;
     s.journal(&a, &l, publish(0, "old0")).await?;
     s.journal(&a, &l, replace(0)).await?;
     for id in ["new0", "old0"] {
@@ -128,7 +128,7 @@ pub async fn packing_case(
         .collect::<Vec<_>>();
     let t = StackTarget::new(format!("packing-{n}"), "shop", "main");
     let l = s
-        .acquire_lease(&t, "batch", Duration::from_secs(30))
+        .acquire_lease(&t, "batch", LeaseIntent::Apply, Duration::from_secs(30))
         .await?;
     s.submit(
         &t,

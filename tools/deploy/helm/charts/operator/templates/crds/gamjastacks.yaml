@@ -278,6 +278,12 @@
                           - "deploy"
                           - "skip"
                         "type": "string"
+                      "port":
+                        "format": "uint16"
+                        "maximum": 65535
+                        "minimum": 0
+                        "nullable": true
+                        "type": "integer"
                       "tags":
                         "additionalProperties":
                           "type": "string"
