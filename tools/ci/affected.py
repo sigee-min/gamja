@@ -384,6 +384,12 @@ def ci_scope(changed_files, metadata, *, full=False, base_metadata=None, fallbac
             if name in tests and name in old:
                 removed = test_entries(old[name]) - test_entries(pkg)
                 tests[name] -= removed
+                # Git also reports deleted children of a moved integration root.
+                for entry in removed:
+                    source = Path(entry)
+                    tree = source.parent if source.name == "main.rs" else source.with_suffix("")
+                    tests[name] = {path for path in tests[name] if tree not in Path(path).parents
+                                   or (Path(pkg["manifest_path"]).parent / path).exists()}
     triggers = sorted(filter(is_workspace_trigger, paths))
     if triggers:
         fallback = "global input: " + triggers[0]

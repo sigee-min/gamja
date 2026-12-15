@@ -35,7 +35,7 @@ zeroize.workspace = true
 [dev-dependencies]
 stack = { path = "../../crates/stack" }
 branch = { path = "../../crates/branch" }
-gamja-console = { path = "../console", default-features = false, features = ["test-support"] }
+gamja-console = { path = "../console", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 async-trait.workspace = true

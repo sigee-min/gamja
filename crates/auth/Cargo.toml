@@ -45,11 +45,7 @@ ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8"
 tempfile.workspace = true
 
 [[test]]
-name = "saml_scim_range"
-required-features = ["scim-admin"]
-
-[[test]]
-name = "scim_revocation"
+name = "scim"
 required-features = ["scim-admin"]
 
 [[bench]]

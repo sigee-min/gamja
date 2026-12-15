@@ -20,18 +20,7 @@ MAIN_ONLY = {
 # Nonstandard module trees whose names differ from the Cargo target.
 FIXTURES = {
     ("gamja-gw-s3", "suite"): {"lib"},
-    ("stack", "fixtures"): {"test:spec"},
-    ("stack", "support"): {"test:reconcile_engine"},
-    ("stack", "performance"): {"test:reconcile_engine"},
-    ("function", "support"): {"test:esm_hardening", "test:esm_integration"},
-    (CONSOLE_PACKAGE, "common"): {"test:integration"},
-    ("gamja-gw-kvstore", "common"): {"test:e2e_control_api", "test:e2e_kvstore",
-                                      "test:e2e_kvstore_session", "test:e2e_plane_isolation"},
-    ("gamja-gw-rdb", "common"): {"test:rdb_browser_typed_seek", "test:data_api_result_cap",
-                                 "test:console_rdb_cookie", "test:data_api_bounds_and_tx_iam",
-                                 "test:branch_projection_migration", "test:e2e_conformance"},
-    ("gamja-edge", "common"): {"test:upstream_tls_parity", "test:h2c_and_sse", "test:mtls_and_rotation",
-                               "test:tcp_frontdoor", "test:security_and_lifecycle"},
+    ("function", "support"): {"test:integration"},
 }
 CONTRACTS = {"contracts": {"test:architecture", "test:decision_evidence"}}
 
@@ -53,7 +42,7 @@ def inventory(pkg):
     return result
 
 
-def fixture_targets(pkg, paths, available):
+def fixture_targets(pkg, paths, available, *, broad=False):
     """Match integration entry points and their module trees. Shared fixtures
     belong to the crate's integration targets, never its reverse dependents."""
     tests = {key for key in available if key.startswith("test:")}
@@ -76,6 +65,11 @@ def fixture_targets(pkg, paths, available):
             if path == str(source) or modules in Path(path).parents:
                 exact.add(key)
         if not exact and len(tests) != 1 and path.split("/")[1] != "common":
+            # Global diffs skip base metadata and include deleted module paths.
+            # All ordinary targets are already selected. Only exact current
+            # fixtures may opt into a dedicated sandbox binary.
+            if broad:
+                continue
             raise ValueError(f"unmapped test input {pkg['name']}/{path}")
         selected.update(exact or tests)
     return selected
@@ -88,7 +82,9 @@ def fast_targets(packages, direct, consumers, fixtures, runtime, broad, sandbox,
         if name == METRICS_PACKAGE or (name in UI_PACKAGES and name not in ui):
             continue
         available = inventory(pkg)
-        owned = fixture_targets(pkg, fixtures[name], available) if name in fixtures and name not in direct else set()
+        owned = set()
+        if name in fixtures and name not in direct and (not broad or name in SANDBOX):
+            owned = fixture_targets(pkg, fixtures[name], available, broad=broad)
         if broad or name in direct:
             chosen = set(available)
         else:
@@ -121,14 +117,14 @@ def binary_ids(targets):
 
 def cargo_groups(scope):
     """Cargo applies each target switch to every selected package. Keep unit
-    consumers apart from roots with homonymous integration targets. A fixture
-    subset gets its own group to avoid selecting a sibling's namesake."""
+    consumers apart from roots with homonymous integration targets. Subsets
+    can share a build exactly when they select the same switches."""
     if scope["full"]:
         return [(scope["test_packages"], ["--workspace"])]
     groups = {}
     for pkg, keys in sorted(scope["targets"].items()):
-        group = ("@libs" if keys == ["lib"] else "@owners"
-                 if pkg in scope["standard_packages"] and pkg not in MAIN_ONLY else pkg)
+        group = ("@owners" if keys != ["lib"] and pkg in scope["standard_packages"]
+                 and pkg not in MAIN_ONLY else tuple(keys))
         groups.setdefault(group, []).append(pkg)
     result = []
     for packages in groups.values():
@@ -138,7 +134,7 @@ def cargo_groups(scope):
             flags.append("--" + kind)
             if name:
                 flags.append(name)
-        if "auth" in packages and any(k.startswith("test:") for k in scope["targets"]["auth"]):
+        if "auth" in packages and "test:scim" in scope["targets"]["auth"]:
             flags.extend(["--features", "auth/scim-admin"])
         result.append((packages, flags))
     return result
