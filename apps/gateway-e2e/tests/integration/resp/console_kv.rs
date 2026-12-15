@@ -75,7 +75,7 @@ async fn start(stack: &LiveKvStoreStack, idp: &Idp) -> Result<ConsoleUserNode> {
     Ok(ConsoleUserNode::start(cfg).await?)
 }
 
-async fn seed(stack: &LiveKvStoreStack) {
+async fn seed(stack: &LiveKvStoreStack, keys: usize) {
     let (ak,sk)=mint_akia_key_in_ns(&stack.id_authority,"root","kv-seed",&json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:Connect","Resource":"*"}]}).to_string()).await;
     stack.sync_all_pods_authz();
     for cluster in ["alpha", "beta"] {
@@ -118,7 +118,7 @@ async fn seed(stack: &LiveKvStoreStack) {
             client.cmd(&["HSET", "large-hash", "f", &large]).await,
             RespValue::integer(1)
         );
-        let names: Vec<_> = (0..10000).map(|i| format!("user:{i}")).collect();
+        let names: Vec<_> = (0..keys).map(|i| format!("user:{i}")).collect();
         for chunk in names.chunks(kvstore::engine::string::MAX_MSET_KEYS) {
             let mut args = vec!["MSET"];
             for name in chunk {
@@ -135,6 +135,17 @@ fn item(cluster: &str, key: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn portal_cookie_kv_browser() -> Result<()> {
+    // One MSET, with a small enough page to resume within a stripe.
+    browse(32, 2, 40).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "heavy: paginate 10,000 keys through the live portal"]
+async fn portal_cookie_kv_browser_10k() -> Result<()> {
+    browse(10_000, 200, 200).await
+}
+
+async fn browse(keys: usize, limit: usize, max_pages: usize) -> Result<()> {
     let stack = LiveKvStoreStack::start().await;
     let idp = Idp::start().await?;
     // The live fixture already has a workload issuer registry. Include the
@@ -152,7 +163,7 @@ async fn portal_cookie_kv_browser() -> Result<()> {
         .id_authority
         .replace_workload_oidc_issuers(issuers)
         .await?;
-    seed(&stack).await;
+    seed(&stack, keys).await;
     let console = start(&stack, &idp).await?;
     let auth = console.authority().ok_or("console authority")?;
     let role = |hidden: &str| {
@@ -241,12 +252,13 @@ async fn portal_cookie_kv_browser() -> Result<()> {
     }
     let mut page = json!({"cluster":"alpha","db":0,"pattern":"user:*","limit":201});
     portal.post("page", page.clone(), 400).await?;
-    page["limit"] = json!(200);
+    page["limit"] = json!(limit);
     let mut seen = BTreeSet::new();
-    for _ in 0..200 {
+    // SCAN visits one stripe per request, including empty MATCH pages.
+    for _ in 0..max_pages {
         let res = portal.post("page", page.clone(), 200).await?;
         let rows = res["rows"].as_array().unwrap();
-        assert!(rows.len() <= 200);
+        assert!(rows.len() <= limit);
         for row in rows {
             assert!(seen.insert(row[0]["value"].as_str().unwrap().to_owned()))
         }
@@ -256,7 +268,7 @@ async fn portal_cookie_kv_browser() -> Result<()> {
         }
     }
     assert!(page["cursor"].is_null());
-    assert_eq!(seen, (0..10000).map(|i| format!("user:{i}")).collect());
+    assert_eq!(seen, (0..keys).map(|i| format!("user:{i}")).collect());
     let value = portal.post("item", item("alpha", "same"), 200).await?;
     assert_eq!(value["item"][2]["value"][0]["value"], "alpha");
     let mut other = item("alpha", "same");

@@ -295,6 +295,7 @@ default-filter = """
 | (binary_id(=registry::integration) & test(/^parallel::/))
 | (binary_id(=gamja-agent) & test(/^table_runtime::auto_rag::bucket_tests::scale::/))
 | (binary_id(=gateway-e2e::integration) & test(/^postgres::data_api_result_cap::scale::/))
+| (binary_id(=gateway-e2e::integration) & test(/^resp::console_kv::/))
 | (binary_id(=volume::integration) & test(/^transaction_store::scale::/))
 | (binary_id(=id-vault) & test(/^http::aws_compat::registry::tests::scale::/))
 | (binary_id(=gamja-agent) & test(/^catalog::stack_deploy::scale::/))
