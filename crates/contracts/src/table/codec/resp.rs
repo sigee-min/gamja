@@ -1,13 +1,11 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{
-    FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, decode_framed, encode_framed,
-};
+use super::{FrameKind, Reader, TableRpcResponse, Writer, decode_framed};
 use crate::table::{
     dto::{
         BatchGetResp, BatchGetTableItems, BatchWriteResp, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
-        MAX_VECTOR_TOP_K, PollCdcResp, PrepareTransactResp, TableMetricsSnapshot,
-        TransactWriteResp, VectorQueryResp, VectorSearchHit,
+        MAX_VECTOR_TOP_K, PrepareTransactResp, TableMetricsSnapshot, TransactWriteResp,
+        VectorQueryResp, VectorSearchHit,
     },
     expr::{
         DeleteItemResp, GetItemResp, MAX_QUERY_LIMIT, PutItemResp, QueryResp, ScanResp,
@@ -37,24 +35,19 @@ enum RespTag {
     Ack = 10,
     VectorQuery = 11,
     CompactVectors = 12,
-    TableSchema = 13,
     DirectorySnapshot = 14,
     PartitionRange = 15,
-    PollCdc = 16,
     Metrics = 17,
     HybridQuery = 18,
     MultiVectorQuery = 19,
-    TableList = 20,
-    TableSchemaV2 = 21,
-    TableListV2 = 22,
-    TableSchemaV3 = 23,
-    TableListV3 = 24,
-    PollCdcV4 = 25,
+    TableSchema = 23,
+    TableList = 24,
+    PollCdc = 25,
     Decision = 26,
 }
 
 impl RespTag {
-    const fn of(resp: &TableRpcResponse, version: TableWireVersion) -> Self {
+    const fn of(resp: &TableRpcResponse) -> Self {
         match resp {
             TableRpcResponse::PutItem(_) => Self::PutItem,
             TableRpcResponse::GetItem(_) => Self::GetItem,
@@ -70,25 +63,14 @@ impl RespTag {
             TableRpcResponse::Ack => Self::Ack,
             TableRpcResponse::VectorQuery(_) => Self::VectorQuery,
             TableRpcResponse::CompactVectors(_) => Self::CompactVectors,
-            TableRpcResponse::TableSchema(_) => match version {
-                TableWireVersion::V1 => Self::TableSchema,
-                TableWireVersion::V2 => Self::TableSchemaV2,
-                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableSchemaV3,
-            },
+            TableRpcResponse::TableSchema(_) => Self::TableSchema,
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
-            TableRpcResponse::PollCdc(_) => match version {
-                TableWireVersion::V4 => Self::PollCdcV4,
-                _ => Self::PollCdc,
-            },
+            TableRpcResponse::PollCdc(_) => Self::PollCdc,
             TableRpcResponse::Metrics(_) => Self::Metrics,
             TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
             TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
-            TableRpcResponse::TableList(_) => match version {
-                TableWireVersion::V1 => Self::TableList,
-                TableWireVersion::V2 => Self::TableListV2,
-                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableListV3,
-            },
+            TableRpcResponse::TableList(_) => Self::TableList,
         }
     }
 
@@ -107,19 +89,14 @@ impl RespTag {
             10 => Ok(Self::Ack),
             11 => Ok(Self::VectorQuery),
             12 => Ok(Self::CompactVectors),
-            13 => Ok(Self::TableSchema),
             14 => Ok(Self::DirectorySnapshot),
             15 => Ok(Self::PartitionRange),
-            16 => Ok(Self::PollCdc),
             17 => Ok(Self::Metrics),
             18 => Ok(Self::HybridQuery),
             19 => Ok(Self::MultiVectorQuery),
-            20 => Ok(Self::TableList),
-            21 => Ok(Self::TableSchemaV2),
-            22 => Ok(Self::TableListV2),
-            23 => Ok(Self::TableSchemaV3),
-            24 => Ok(Self::TableListV3),
-            25 => Ok(Self::PollCdcV4),
+            23 => Ok(Self::TableSchema),
+            24 => Ok(Self::TableList),
+            25 => Ok(Self::PollCdc),
             26 => Ok(Self::Decision),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
@@ -132,121 +109,58 @@ struct DecodedPage {
     scanned_count: usize,
 }
 
-/// Encodes a `TableRpcResponse` using an explicit negotiated [`TableWireVersion`].
-pub fn encode_rpc_response_versioned(
-    resp: &TableRpcResponse,
-    version: TableWireVersion,
-) -> Result<Vec<u8>> {
-    encode_framed(FrameKind::RpcResponse, |w| {
-        w.write_rpc_resp_versioned(resp, version)
-    })
-}
-
 pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp(None))
-}
-
-/// Decodes a response and requires generation metadata for a V4 CDC poll.
-pub fn decode_rpc_response_versioned(
-    bytes: &[u8],
-    version: TableWireVersion,
-) -> Result<TableRpcResponse> {
-    decode_framed(bytes, FrameKind::RpcResponse, |r| {
-        r.read_rpc_resp(Some(version))
-    })
+    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
 }
 
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.write_rpc_resp_versioned(resp, TableWireVersion::V4)
-    }
-
-    pub(crate) fn write_rpc_resp_versioned(
-        &mut self,
-        resp: &TableRpcResponse,
-        version: TableWireVersion,
-    ) -> Result<()> {
-        let tag = RespTag::of(resp, version);
+        self.u8(RespTag::of(resp) as u8);
         match resp {
-            TableRpcResponse::PutItem(r) => self.write_opt_item_resp(tag, r.attributes.as_ref()),
-            TableRpcResponse::GetItem(r) => self.write_opt_item_resp(tag, r.item.as_ref()),
-            TableRpcResponse::UpdateItem(r) => self.write_opt_item_resp(tag, r.attributes.as_ref()),
-            TableRpcResponse::DeleteItem(r) => self.write_opt_item_resp(tag, r.attributes.as_ref()),
-            TableRpcResponse::Query(r) => self.write_page_resp(
-                tag,
-                &r.items,
-                r.last_evaluated_key.as_ref(),
-                r.scanned_count,
-            ),
-            TableRpcResponse::Scan(r) => self.write_page_resp(
-                tag,
-                &r.items,
-                r.last_evaluated_key.as_ref(),
-                r.scanned_count,
-            ),
+            TableRpcResponse::PutItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
+            TableRpcResponse::GetItem(r) => self.write_opt_item_resp(r.item.as_ref()),
+            TableRpcResponse::UpdateItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
+            TableRpcResponse::DeleteItem(r) => self.write_opt_item_resp(r.attributes.as_ref()),
+            TableRpcResponse::Query(r) => {
+                self.write_page_resp(&r.items, r.last_evaluated_key.as_ref(), r.scanned_count)
+            }
+            TableRpcResponse::Scan(r) => {
+                self.write_page_resp(&r.items, r.last_evaluated_key.as_ref(), r.scanned_count)
+            }
             TableRpcResponse::BatchGet(r) => self.write_batch_get_resp(r),
             TableRpcResponse::BatchWrite(r) => self.write_batch_write_resp(r),
             TableRpcResponse::TransactWrite(r) => self.write_transact_write_resp(r),
-            TableRpcResponse::Decision(r) => {
-                self.u8(tag as u8);
-                self.write_decision_reply(r)
-            }
+            TableRpcResponse::Decision(r) => self.write_decision_reply(r),
             TableRpcResponse::PrepareTransact(r) => self.write_prepare_transact_resp(r),
-            TableRpcResponse::Ack => {
-                self.u8(tag as u8);
-                Ok(())
-            }
+            TableRpcResponse::Ack => Ok(()),
             TableRpcResponse::VectorQuery(r) => self.write_vector_query_resp(r),
             TableRpcResponse::CompactVectors(r) => self.write_compact_vectors_resp(r),
-            TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s, version),
+            TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s),
             TableRpcResponse::DirectorySnapshot(d) => self.write_validated_directory_resp(d),
             TableRpcResponse::PartitionRange(p) => self.write_validated_partition_resp(p),
-            TableRpcResponse::PollCdc(r) => self.write_poll_cdc_resp(tag, r),
+            TableRpcResponse::PollCdc(r) => self.write_poll_cdc_body(r),
             TableRpcResponse::Metrics(m) => self.write_metrics_resp(m),
-            TableRpcResponse::HybridQuery(r) => {
-                self.u8(tag as u8);
-                self.write_hybrid_query_resp(r)
-            }
-            TableRpcResponse::MultiVectorQuery(r) => {
-                self.u8(tag as u8);
-                self.write_multi_vector_query_resp(r)
-            }
-            TableRpcResponse::TableList(tables) => {
-                self.u8(tag as u8);
-                self.vec(tables, |w, s| {
-                    s.validate()?;
-                    if !version.supports_stream_schema()
-                        && (s.schema_version != 0 || s.stream_specification.is_some())
-                    {
-                        return Err(Error::Conflict(
-                            "stream metadata requires table wire version 3".into(),
-                        ));
-                    }
-                    match version {
-                        TableWireVersion::V1 => w.write_schema_v1(s),
-                        TableWireVersion::V2 => w.write_schema_v2(s),
-                        TableWireVersion::V3 | TableWireVersion::V4 => w.write_schema_v3(s),
-                    }
-                })
-            }
+            TableRpcResponse::HybridQuery(r) => self.write_hybrid_query_resp(r),
+            TableRpcResponse::MultiVectorQuery(r) => self.write_multi_vector_query_resp(r),
+            TableRpcResponse::TableList(tables) => self.vec(tables, |w, s| {
+                s.validate()?;
+                w.write_schema(s)
+            }),
         }
     }
 
     // -- Item & Page responses -----------------------------------------------
 
-    fn write_opt_item_resp(&mut self, tag: RespTag, item: Option<&Item>) -> Result<()> {
-        self.u8(tag as u8);
+    fn write_opt_item_resp(&mut self, item: Option<&Item>) -> Result<()> {
         self.opt(item, Self::write_item)
     }
 
     fn write_page_resp(
         &mut self,
-        tag: RespTag,
         items: &[Item],
         last_evaluated_key: Option<&TableKey>,
         scanned_count: usize,
     ) -> Result<()> {
-        self.u8(tag as u8);
         self.vec(items, Self::write_item)?;
         self.opt(last_evaluated_key, Self::write_key)?;
         self.u32(scanned_count as u32);
@@ -256,7 +170,6 @@ impl Writer<'_> {
     // -- Batch & Transaction responses ---------------------------------------
 
     fn write_batch_get_resp(&mut self, r: &BatchGetResp) -> Result<()> {
-        self.u8(RespTag::BatchGet as u8);
         self.vec(&r.tables, |w, t| {
             w.u64(t.table_id.0);
             w.vec(&t.items, Self::write_item)?;
@@ -265,18 +178,15 @@ impl Writer<'_> {
     }
 
     fn write_batch_write_resp(&mut self, r: &BatchWriteResp) -> Result<()> {
-        self.u8(RespTag::BatchWrite as u8);
         self.write_batch_write_tables(&r.unprocessed)
     }
 
     fn write_transact_write_resp(&mut self, r: &TransactWriteResp) -> Result<()> {
-        self.u8(RespTag::TransactWrite as u8);
         self.u64(r.committed_at_ms);
         Ok(())
     }
 
     fn write_prepare_transact_resp(&mut self, r: &PrepareTransactResp) -> Result<()> {
-        self.u8(RespTag::PrepareTransact as u8);
         self.bool(r.prepared);
         Ok(())
     }
@@ -284,7 +194,6 @@ impl Writer<'_> {
     // -- Vector responses ----------------------------------------------------
 
     fn write_vector_query_resp(&mut self, r: &VectorQueryResp) -> Result<()> {
-        self.u8(RespTag::VectorQuery as u8);
         self.vec(&r.hits, |w, hit| {
             w.write_key(&hit.key)?;
             w.opt(hit.item.as_ref(), Self::write_item)?;
@@ -295,7 +204,6 @@ impl Writer<'_> {
     }
 
     fn write_compact_vectors_resp(&mut self, r: &CompactVectorsResp) -> Result<()> {
-        self.u8(RespTag::CompactVectors as u8);
         self.u64(r.compacted_vectors);
         self.u64(r.segment_bytes);
         Ok(())
@@ -303,56 +211,24 @@ impl Writer<'_> {
 
     // -- Schema & Topology responses -----------------------------------------
 
-    fn write_validated_schema_resp(
-        &mut self,
-        s: &TableSchema,
-        version: TableWireVersion,
-    ) -> Result<()> {
+    fn write_validated_schema_resp(&mut self, s: &TableSchema) -> Result<()> {
         s.validate()?;
-        if !version.supports_stream_schema()
-            && (s.schema_version != 0 || s.stream_specification.is_some())
-        {
-            return Err(Error::Conflict(
-                "stream metadata requires table wire version 3".into(),
-            ));
-        }
-        match version {
-            TableWireVersion::V1 => {
-                self.u8(RespTag::TableSchema as u8);
-                self.write_schema_v1(s)
-            }
-            TableWireVersion::V2 => {
-                self.u8(RespTag::TableSchemaV2 as u8);
-                self.write_schema_v2(s)
-            }
-            TableWireVersion::V3 | TableWireVersion::V4 => {
-                self.u8(RespTag::TableSchemaV3 as u8);
-                self.write_schema_v3(s)
-            }
-        }
+        self.write_schema(s)
     }
 
     fn write_validated_directory_resp(&mut self, d: &PartitionDirectorySnapshot) -> Result<()> {
         d.validate()?;
-        self.u8(RespTag::DirectorySnapshot as u8);
         self.write_directory(d)
     }
 
     fn write_validated_partition_resp(&mut self, p: &PartitionRange) -> Result<()> {
         p.validate()?;
-        self.u8(RespTag::PartitionRange as u8);
         self.write_partition(p)
     }
 
     // -- CDC & Telemetry responses -------------------------------------------
 
-    fn write_poll_cdc_resp(&mut self, tag: RespTag, r: &PollCdcResp) -> Result<()> {
-        self.u8(tag as u8);
-        self.write_poll_cdc_body(r, tag == RespTag::PollCdcV4)
-    }
-
     fn write_metrics_resp(&mut self, m: &TableMetricsSnapshot) -> Result<()> {
-        self.u8(RespTag::Metrics as u8);
         self.u64(m.table_id.0);
         self.u64(m.item_count);
         self.u64(m.total_bytes);
@@ -366,10 +242,7 @@ impl Writer<'_> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn read_rpc_resp(
-        &mut self,
-        version: Option<TableWireVersion>,
-    ) -> Result<TableRpcResponse> {
+    pub(crate) fn read_rpc_resp(&mut self) -> Result<TableRpcResponse> {
         match RespTag::decode(self.u8()?)? {
             RespTag::PutItem => Ok(TableRpcResponse::PutItem(PutItemResp {
                 attributes: self.read_opt_item_resp()?,
@@ -415,14 +288,8 @@ impl<'a> Reader<'a> {
             RespTag::CompactVectors => Ok(TableRpcResponse::CompactVectors(
                 self.read_compact_vectors_resp()?,
             )),
-            RespTag::TableSchema => Ok(TableRpcResponse::TableSchema(Box::new(
-                self.read_validated_schema_resp(false)?,
-            ))),
-            RespTag::TableSchemaV2 => Ok(TableRpcResponse::TableSchema(Box::new(
-                self.read_validated_schema_resp(true)?,
-            ))),
-            RespTag::TableSchemaV3 => {
-                let schema = self.read_schema_v3()?;
+            RespTag::TableSchema => {
+                let schema = self.read_schema()?;
                 schema.validate()?;
                 Ok(TableRpcResponse::TableSchema(Box::new(schema)))
             }
@@ -432,13 +299,7 @@ impl<'a> Reader<'a> {
             RespTag::PartitionRange => Ok(TableRpcResponse::PartitionRange(
                 self.read_validated_partition_resp()?,
             )),
-            RespTag::PollCdc if version == Some(TableWireVersion::V4) => {
-                Err(Error::backend_message(
-                    "CDC generation metadata unavailable until the table node supports table wire V4",
-                ))
-            }
-            RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(false)?)),
-            RespTag::PollCdcV4 => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(true)?)),
+            RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body()?)),
             RespTag::Metrics => Ok(TableRpcResponse::Metrics(self.read_metrics_resp()?)),
             RespTag::HybridQuery => Ok(TableRpcResponse::HybridQuery(
                 self.read_hybrid_query_resp()?,
@@ -447,17 +308,7 @@ impl<'a> Reader<'a> {
                 self.read_multi_vector_query_resp()?,
             )),
             RespTag::TableList => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema_v1()?;
-                s.validate()?;
-                Ok(s)
-            })?)),
-            RespTag::TableListV2 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema_v2()?;
-                s.validate()?;
-                Ok(s)
-            })?)),
-            RespTag::TableListV3 => Ok(TableRpcResponse::TableList(self.vec(4096, |r| {
-                let s = r.read_schema_v3()?;
+                let s = r.read_schema()?;
                 s.validate()?;
                 Ok(s)
             })?)),
@@ -534,16 +385,6 @@ impl<'a> Reader<'a> {
 
     // -- Schema & Topology responses -----------------------------------------
 
-    fn read_validated_schema_resp(&mut self, with_incarnation: bool) -> Result<TableSchema> {
-        let s = if with_incarnation {
-            self.read_schema_v2()?
-        } else {
-            self.read_schema_v1()?
-        };
-        s.validate()?;
-        Ok(s)
-    }
-
     fn read_validated_directory_resp(&mut self) -> Result<PartitionDirectorySnapshot> {
         let d = self.read_directory()?;
         d.validate()?;
@@ -578,11 +419,8 @@ mod tests {
     use crate::{
         shared_ids::ReplicaGroupId,
         table::{
-            codec::{
-                TABLE_WIRE_MAGIC, TableWireVersion, decode_rpc_response, encode_rpc_response,
-                encode_rpc_response_versioned,
-            },
-            dto::{BatchWriteOp, BatchWriteTableOps, CdcEventKind, TableStreamRecord},
+            codec::{TABLE_WIRE_MAGIC, decode_rpc_response, encode_rpc_response},
+            dto::{BatchWriteOp, BatchWriteTableOps, CdcEventKind, PollCdcResp, TableStreamRecord},
             dto_hybrid::{
                 ExecutionPath, HybridQueryResp, HybridScoredItem, MultiVectorQueryResp,
                 QueryPlanInfo, ScoredTableItem,
@@ -791,13 +629,13 @@ mod tests {
     }
 
     #[test]
-    fn all_response_variants_and_versioned_tags_roundtrip_deterministically() {
+    fn all_response_variants_and_tags_roundtrip_deterministically() {
         let item = minimal_item();
         let key = minimal_key();
-        let schema = minimal_schema();
-        let mut v3_schema = schema.clone();
-        v3_schema.schema_version = 1;
-        v3_schema.stream_specification = Some(StreamSpecification {
+        let mut schema = minimal_schema();
+        schema.incarnation = 42;
+        schema.schema_version = 1;
+        schema.stream_specification = Some(StreamSpecification {
             enabled: true,
             view_type: Some(StreamViewType::NewAndOldImages),
             label_ms: 1_700_000_000_000,
@@ -919,10 +757,7 @@ mod tests {
                     segment_bytes: 2048,
                 }),
             ),
-            (
-                23,
-                TableRpcResponse::TableSchema(Box::new(v3_schema.clone())),
-            ),
+            (23, TableRpcResponse::TableSchema(Box::new(schema.clone()))),
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
@@ -930,7 +765,22 @@ mod tests {
                 TableRpcResponse::PollCdc(PollCdcResp {
                     records: cdc_records,
                     high_watermark: 3,
-                    stream_generations: vec![],
+                    stream_generations: vec![
+                        StreamGeneration {
+                            label_ms: 1_700_000_000_001,
+                            view_type: StreamViewType::OldImage,
+                            enabled: false,
+                            activation_seq: 1,
+                            closure_seq: Some(4),
+                        },
+                        StreamGeneration {
+                            label_ms: 1_700_000_000_002,
+                            view_type: StreamViewType::NewAndOldImages,
+                            enabled: true,
+                            activation_seq: 7,
+                            closure_seq: None,
+                        },
+                    ],
                 }),
             ),
             (
@@ -978,7 +828,7 @@ mod tests {
                     }),
                 }),
             ),
-            (24, TableRpcResponse::TableList(vec![v3_schema.clone()])),
+            (24, TableRpcResponse::TableList(vec![schema.clone()])),
             (
                 26,
                 TableRpcResponse::Decision(crate::table::decision::DecisionReply::Absent),
@@ -992,96 +842,76 @@ mod tests {
             assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
             assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
             assert_eq!(encoded[7], expected_tag);
+            assert_eq!(
+                crate::table::encode_platform_rpc_response(&resp).unwrap(),
+                encoded
+            );
+            assert_eq!(
+                crate::table::decode_platform_rpc_response(&encoded).unwrap(),
+                resp
+            );
             let decoded = decode_rpc_response(&encoded).unwrap();
             assert_eq!(decoded, resp);
             // Re-encoding the decoded value must produce byte-identical output.
             assert_eq!(encode_rpc_response(&decoded).unwrap(), encoded);
         }
 
-        // Cover every versioned schema/list and CDC wire tag.
-        let versioned_cases: Vec<(TableWireVersion, u8, TableRpcResponse)> = vec![
-            (
-                TableWireVersion::V1,
-                13,
-                TableRpcResponse::TableSchema(Box::new(schema.clone())),
-            ),
-            (
-                TableWireVersion::V1,
-                20,
-                TableRpcResponse::TableList(vec![schema.clone()]),
-            ),
-            (
-                TableWireVersion::V2,
-                21,
-                TableRpcResponse::TableSchema(Box::new(schema.clone())),
-            ),
-            (
-                TableWireVersion::V2,
-                22,
-                TableRpcResponse::TableList(vec![schema]),
-            ),
-            (
-                TableWireVersion::V3,
-                23,
-                TableRpcResponse::TableSchema(Box::new(v3_schema.clone())),
-            ),
-            (
-                TableWireVersion::V3,
-                24,
-                TableRpcResponse::TableList(vec![v3_schema]),
-            ),
-            (
-                TableWireVersion::V3,
-                16,
-                TableRpcResponse::PollCdc(PollCdcResp {
-                    records: vec![],
-                    high_watermark: 9,
-                    stream_generations: vec![],
-                }),
-            ),
-            (
-                TableWireVersion::V4,
-                25,
-                TableRpcResponse::PollCdc(PollCdcResp {
-                    records: vec![],
-                    high_watermark: 9,
-                    stream_generations: vec![
-                        StreamGeneration {
-                            label_ms: 1_700_000_000_001,
-                            view_type: StreamViewType::OldImage,
-                            enabled: false,
-                            activation_seq: 1,
-                            closure_seq: Some(4),
-                        },
-                        StreamGeneration {
-                            label_ms: 1_700_000_000_002,
-                            view_type: StreamViewType::NewAndOldImages,
-                            enabled: true,
-                            activation_seq: 7,
-                            closure_seq: None,
-                        },
-                    ],
-                }),
-            ),
-        ];
-        for (version, expected_tag, resp) in versioned_cases {
-            seen_tags.insert(expected_tag);
-            let encoded = encode_rpc_response_versioned(&resp, version).unwrap();
-            assert_eq!(&encoded[..6], TABLE_WIRE_MAGIC);
-            assert_eq!(encoded[6], RPC_RESP_FRAME_KIND);
-            assert_eq!(encoded[7], expected_tag);
-            let decoded = decode_rpc_response(&encoded).unwrap();
-            assert_eq!(decoded, resp);
-            assert_eq!(
-                encode_rpc_response_versioned(&decoded, version).unwrap(),
-                encoded
-            );
-        }
-
         let valid_tags: BTreeSet<u8> = (0u8..=u8::MAX)
             .filter(|&tag| RespTag::decode(tag).is_ok())
             .collect();
         assert_eq!(seen_tags, valid_tags);
+    }
+
+    #[test]
+    fn original_v4_schema_list_and_generation_frames() {
+        // Captured before removing negotiation. The list contains the same schema.
+        let schema: &[u8] = &[
+            71, 74, 84, 66, 48, 49, 6, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 3, 116, 98, 108, 0, 0,
+            0, 0, 2, 112, 107, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 100,
+            0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 3, 0, 0, 1, 139, 207, 229,
+            104, 0,
+        ];
+        let list = [b"GJTB01\x06\x18\0\0\0\x01".as_slice(), &schema[8..]].concat();
+        let generations: &[u8] = &[
+            71, 74, 84, 66, 48, 49, 6, 25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 1,
+            139, 207, 229, 104, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0,
+            1, 139, 207, 229, 104, 2, 3, 1, 0, 0, 0, 0, 0, 0, 0, 7, 0,
+        ];
+        for bytes in [schema, &list, generations] {
+            let response = decode_rpc_response(bytes).unwrap();
+            assert_eq!(encode_rpc_response(&response).unwrap(), bytes);
+            assert_eq!(
+                crate::table::decode_platform_rpc_response(bytes).unwrap(),
+                response
+            );
+            assert_eq!(
+                crate::table::encode_platform_rpc_response(&response).unwrap(),
+                bytes
+            );
+        }
+        let TableRpcResponse::TableSchema(s) = decode_rpc_response(schema).unwrap() else {
+            panic!("expected a schema response")
+        };
+        assert_eq!((s.incarnation, s.schema_version), (42, 1));
+        assert_eq!(s.stream_specification.unwrap().label_ms, 1_700_000_000_000);
+        let TableRpcResponse::PollCdc(poll) = decode_rpc_response(generations).unwrap() else {
+            panic!("expected a CDC response")
+        };
+        assert_eq!(poll.high_watermark, 9);
+        assert_eq!(poll.stream_generations[0].closure_seq, Some(4));
+        assert_eq!(poll.stream_generations[1].activation_seq, 7);
+        for tag in [13, 16, 20, 21, 22] {
+            assert!(RespTag::decode(tag).is_err());
+        }
+        for bytes in [
+            frame(16, &[0; 12]),
+            frame(25, &[0; 12]),
+            generations[..generations.len() - 1].to_vec(),
+        ] {
+            assert!(decode_rpc_response(&bytes).is_err());
+            assert!(crate::table::decode_platform_rpc_response(&bytes).is_err());
+        }
     }
 
     #[test]
@@ -1101,6 +931,6 @@ mod tests {
         bad_cdc.extend_from_slice(&1u64.to_be_bytes()); // sequence
         bad_cdc.extend_from_slice(&1u64.to_be_bytes()); // timestamp_ms
         bad_cdc.push(3); // invalid CdcEventKind tag
-        assert!(decode_rpc_response(&frame(16, &bad_cdc)).is_err());
+        assert!(decode_rpc_response(&frame(25, &bad_cdc)).is_err());
     }
 }

@@ -207,16 +207,6 @@ impl<'a> Reader<'a> {
         })
     }
 
-    /// Decodes a legacy v1 `TableSchema` payload (pre-`incarnation`, defaulting `incarnation` to `0`).
-    pub(crate) fn read_schema_v1(&mut self) -> Result<TableSchema> {
-        self.read_schema_versioned(false)
-    }
-
-    /// Decodes a version 2 `TableSchema` payload including the trailing `incarnation: u64`.
-    pub(crate) fn read_schema_v2(&mut self) -> Result<TableSchema> {
-        self.read_schema_versioned(true)
-    }
-
     pub(crate) fn read_table_schema_update(&mut self) -> Result<TableSchemaUpdate> {
         match self.u8()? {
             0 => {
@@ -246,30 +236,21 @@ impl<'a> Reader<'a> {
         })
     }
 
-    pub(crate) fn read_schema_v3(&mut self) -> Result<TableSchema> {
-        let mut schema = self.read_schema_v2()?;
+    pub(crate) fn read_schema(&mut self) -> Result<TableSchema> {
+        let id = TableId(self.u64()?);
+        let mut schema = self.read_spec_fields()?.into_schema(id);
         schema.schema_version = self.u64()?;
         schema.stream_specification = self.read_stream_specification()?;
         Ok(schema)
     }
 
-    fn read_schema_versioned(&mut self, with_incarnation: bool) -> Result<TableSchema> {
-        let id = TableId(self.u64()?);
-        Ok(self.read_spec_fields(with_incarnation)?.into_schema(id))
-    }
-
-    /// Decodes an id-less [`TableSpec`] (every schema field including `incarnation`, no id).
     pub(crate) fn read_table_spec(&mut self) -> Result<TableSpec> {
-        self.read_spec_fields(true)
-    }
-
-    pub(crate) fn read_table_spec_v3(&mut self) -> Result<TableSpec> {
-        let mut spec = self.read_table_spec()?;
+        let mut spec = self.read_spec_fields()?;
         spec.stream_specification = self.read_stream_specification()?;
         Ok(spec)
     }
 
-    fn read_spec_fields(&mut self, with_incarnation: bool) -> Result<TableSpec> {
+    fn read_spec_fields(&mut self) -> Result<TableSpec> {
         let name = self.str(255)?;
         let ownership = match self.u8()? {
             0 => TableOwnership::User,
@@ -354,7 +335,7 @@ impl<'a> Reader<'a> {
                 write_capacity_units: self.u64()?,
             },
             created_at_ms: self.u64()?,
-            incarnation: if with_incarnation { self.u64()? } else { 0 },
+            incarnation: self.u64()?,
             stream_specification: None,
         })
     }

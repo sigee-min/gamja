@@ -14,11 +14,10 @@ use contracts::table::{
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
     StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName, TablePort,
     TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
-    TableWireVersion, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-    VectorQueryReq, VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
-    decode_platform_rpc_response_versioned, decode_rpc_response, decode_rpc_response_versioned,
-    encode_ensure_platform_tables_request, encode_platform_rpc_request_versioned,
-    encode_rpc_request, encode_rpc_request_versioned,
+    TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+    VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
+    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
+    encode_platform_rpc_request, encode_rpc_request,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -58,7 +57,7 @@ impl TableClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            connection: connection.with_table_wire_version(TableWireVersion::V3),
+            connection,
             is_platform: false,
             split_primary: None,
             schema_fences: Arc::from([]),
@@ -94,10 +93,6 @@ impl TableClient {
             };
             &fenced
         };
-        let version = match req {
-            TableRpcRequest::PollCdc(_) => TableWireVersion::V4,
-            _ => TableWireVersion::V3,
-        };
         let cap = if self.is_platform {
             MAX_PLATFORM_WIRE_FRAME_BYTES
         } else {
@@ -109,28 +104,20 @@ impl TableClient {
                 .map_or(cap, |grant| cap.min(grant as usize)),
             _ => cap,
         };
-        self.send_op_versioned(wire_req, version, response_limit)
-    }
-
-    fn send_op_versioned(
-        &self,
-        wire_req: &TableRpcRequest,
-        version: TableWireVersion,
-        response_limit: usize,
-    ) -> Result<TableRpcResponse> {
-        let conn = if version == TableWireVersion::V3 {
-            self.connection.clone()
-        } else {
-            self.connection.with_table_wire_version(version)
-        };
         if self.is_platform {
-            let payload = encode_platform_rpc_request_versioned(wire_req, version)?;
-            let raw = conn.raw_binary(table_wire::PATH_PLATFORM_RPC, payload, response_limit)?;
-            decode_platform_rpc_response_versioned(&raw, version)
+            let payload = encode_platform_rpc_request(wire_req)?;
+            let raw = self.connection.raw_binary(
+                table_wire::PATH_PLATFORM_RPC,
+                payload,
+                response_limit,
+            )?;
+            decode_platform_rpc_response(&raw)
         } else {
-            let payload = encode_rpc_request_versioned(wire_req, version)?;
-            let raw = conn.raw_binary(table_wire::PATH_OP, payload, response_limit)?;
-            decode_rpc_response_versioned(&raw, version)
+            let payload = encode_rpc_request(wire_req)?;
+            let raw = self
+                .connection
+                .raw_binary(table_wire::PATH_OP, payload, response_limit)?;
+            decode_rpc_response(&raw)
         }
     }
 

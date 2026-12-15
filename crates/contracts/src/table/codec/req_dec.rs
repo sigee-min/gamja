@@ -160,7 +160,7 @@ impl<'a> Reader<'a> {
             tag @ (7 | BATCH_GET_TAG) => self.read_batch_req(tag),
             tag @ (8..=11 | super::TRANSACT_BEFORE_TAG) => self.read_transact_req(tag),
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
-            tag @ (14..=17 | 20 | 24..=25 | 29..=31) => self.read_directory_metrics_req(tag),
+            tag @ (14..=17 | 20 | 24..=25 | 30..=31) => self.read_directory_metrics_req(tag),
             tag @ (18 | super::EPOCH_GSI_TAG) => self.read_cdc_req(tag),
             27 => self.read_fenced_req(),
             32 => self.read_decision_request().map(TableRpcRequest::Decision),
@@ -424,12 +424,8 @@ impl<'a> Reader<'a> {
                 id.validate()?;
                 Ok(TableRpcRequest::GetMetrics(id))
             }
-            29 | 30 => {
-                let spec = if tag == 30 {
-                    self.read_table_spec_v3()?
-                } else {
-                    self.read_table_spec()?
-                };
+            30 => {
+                let spec = self.read_table_spec()?;
                 spec.validate()?;
                 Ok(TableRpcRequest::CreateTable(Box::new(spec)))
             }

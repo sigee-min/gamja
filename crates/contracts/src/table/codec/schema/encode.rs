@@ -252,34 +252,11 @@ impl Writer<'_> {
         });
     }
 
-    fn write_schema_body(&mut self, s: &TableSchema) -> Result<()> {
-        self.u64(s.id.0);
-        write_schema_fields!(self, s);
-        Ok(())
-    }
-
     /// Encodes an id-less [`TableSpec`]: every schema field (including `incarnation`) but the id.
     pub(crate) fn write_table_spec(&mut self, s: &TableSpec) -> Result<()> {
         write_schema_fields!(self, s);
         self.u64(s.incarnation);
-        Ok(())
-    }
-
-    /// Encodes a version 1 (pre-incarnation) `TableSchema` payload without the trailing `incarnation`.
-    pub(crate) fn write_schema_v1(&mut self, s: &TableSchema) -> Result<()> {
-        self.write_schema_body(s)
-    }
-
-    /// Encodes a version 2 `TableSchema` payload including the trailing `incarnation: u64`.
-    pub(crate) fn write_schema_v2(&mut self, s: &TableSchema) -> Result<()> {
-        self.write_schema_body(s)?;
-        self.u64(s.incarnation);
-        Ok(())
-    }
-
-    pub(crate) fn write_table_spec_v3(&mut self, spec: &TableSpec) -> Result<()> {
-        self.write_table_spec(spec)?;
-        self.write_stream_specification(spec.stream_specification.as_ref())
+        self.write_stream_specification(s.stream_specification.as_ref())
     }
 
     pub(crate) fn write_table_schema_update(&mut self, update: &TableSchemaUpdate) -> Result<()> {
@@ -309,8 +286,10 @@ impl Writer<'_> {
         })
     }
 
-    pub(crate) fn write_schema_v3(&mut self, schema: &TableSchema) -> Result<()> {
-        self.write_schema_v2(schema)?;
+    pub(crate) fn write_schema(&mut self, schema: &TableSchema) -> Result<()> {
+        self.u64(schema.id.0);
+        write_schema_fields!(self, schema);
+        self.u64(schema.incarnation);
         self.u64(schema.schema_version);
         self.write_stream_specification(schema.stream_specification.as_ref())?;
         Ok(())

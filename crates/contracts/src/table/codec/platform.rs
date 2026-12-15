@@ -1,8 +1,8 @@
 //! Binary `GJTB01` wire codecs for `PlatformManaged` RPC frames and `EnsurePlatformTables`.
 
 use super::{
-    FrameKind, MAX_PLATFORM_WIRE_FRAME_BYTES, TableRpcRequest, TableRpcResponse, TableWireVersion,
-    decode_framed, decode_framed_with_limits, encode_framed, encode_framed_into_with_limits,
+    FrameKind, MAX_PLATFORM_WIRE_FRAME_BYTES, TableRpcRequest, TableRpcResponse, decode_framed,
+    decode_framed_with_limits, encode_framed, encode_framed_into_with_limits,
 };
 use crate::table::{
     item::MAX_PLATFORM_ITEM_BYTES,
@@ -15,21 +15,13 @@ use model::Result;
 
 /// Encodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn encode_platform_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
-    encode_platform_rpc_request_versioned(req, TableWireVersion::V3)
-}
-
-/// Encodes a `TableRpcRequest` for `PlatformManaged` tables using an explicit [`TableWireVersion`].
-pub fn encode_platform_rpc_request_versioned(
-    req: &TableRpcRequest,
-    version: TableWireVersion,
-) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(256);
     encode_framed_into_with_limits(
         FrameKind::RpcRequest,
         &mut buf,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
         MAX_PLATFORM_ITEM_BYTES,
-        |w| w.write_rpc_req_versioned(req, version),
+        |w| w.write_rpc_req(req),
     )?;
     Ok(buf)
 }
@@ -47,48 +39,25 @@ pub fn decode_platform_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
 
 /// Encodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn encode_platform_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_platform_rpc_response_versioned(resp, TableWireVersion::V4)
-}
-
-/// Encodes a `TableRpcResponse` for `PlatformManaged` tables using an explicit [`TableWireVersion`].
-pub fn encode_platform_rpc_response_versioned(
-    resp: &TableRpcResponse,
-    version: TableWireVersion,
-) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(256);
     encode_framed_into_with_limits(
         FrameKind::RpcResponse,
         &mut buf,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
         MAX_PLATFORM_ITEM_BYTES,
-        |w| w.write_rpc_resp_versioned(resp, version),
+        |w| w.write_rpc_resp(resp),
     )?;
     Ok(buf)
 }
 
 /// Decodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn decode_platform_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_platform_rpc_response_with_version(bytes, None)
-}
-
-/// Decodes a platform response and requires generation metadata for a V4 CDC poll.
-pub fn decode_platform_rpc_response_versioned(
-    bytes: &[u8],
-    version: TableWireVersion,
-) -> Result<TableRpcResponse> {
-    decode_platform_rpc_response_with_version(bytes, Some(version))
-}
-
-fn decode_platform_rpc_response_with_version(
-    bytes: &[u8],
-    version: Option<TableWireVersion>,
-) -> Result<TableRpcResponse> {
     decode_framed_with_limits(
         bytes,
         FrameKind::RpcResponse,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
         MAX_PLATFORM_ITEM_BYTES,
-        |r| r.read_rpc_resp(version),
+        |r| r.read_rpc_resp(),
     )
 }
 

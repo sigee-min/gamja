@@ -4,7 +4,6 @@ mod errors;
 mod rpc_mux;
 mod security;
 mod streaming;
-mod table_wire_compat;
 
 use crate::{
     ClientConfig, ObjectClient, ServerConfig, ServerHandle, start_objects,

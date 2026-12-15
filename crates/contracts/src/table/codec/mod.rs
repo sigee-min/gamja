@@ -23,14 +23,11 @@ use frame::{
 };
 pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
-    decode_platform_rpc_request, decode_platform_rpc_response,
-    decode_platform_rpc_response_versioned, encode_ensure_platform_tables_reply,
+    decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_platform_rpc_request,
-    encode_platform_rpc_request_versioned, encode_platform_rpc_response,
-    encode_platform_rpc_response_versioned,
+    encode_platform_rpc_response,
 };
-pub use req_enc::{TableWireVersion, encode_rpc_request_versioned};
-pub use resp::{decode_rpc_response, decode_rpc_response_versioned, encode_rpc_response_versioned};
+pub use resp::decode_rpc_response;
 
 use super::{
     dto::{
@@ -65,7 +62,6 @@ pub const MAX_PLATFORM_WIRE_FRAME_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FrameKind {
     AttributeValue = 1,
-    TableSchema = 2,
     PartitionRange = 3,
     PartitionDirectory = 4,
     RpcRequest = 5,
@@ -73,8 +69,8 @@ enum FrameKind {
     TransactAction = 7,
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
-    TableSchemaV2 = 10,
-    TableSchemaV3 = 11,
+    // Standalone schema kinds 2 and 10 are retired.
+    TableSchema = 11,
     // Earlier tags lacked the authority deadline or durable replica routes.
     Decision = 14,
 }
@@ -342,32 +338,15 @@ fn hash_with_scratch(
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
-    encode_framed(FrameKind::TableSchemaV3, |w| w.write_schema_v3(schema))
+    encode_framed(FrameKind::TableSchema, |w| w.write_schema(schema))
 }
 
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
-    if bytes.len() > MAX_WIRE_FRAME_BYTES || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
-        return Err(Error::corruption("invalid table wire frame size"));
-    }
-    if &bytes[..6] != TABLE_WIRE_MAGIC {
-        return Err(Error::corruption("invalid table wire magic"));
-    }
-
-    let mut r = Reader {
-        buf: (&bytes[7..]).into(),
-        max_item_bytes: MAX_ITEM_BYTES,
-    };
-    let schema = match bytes[6] {
-        k if k == FrameKind::TableSchema as u8 => r.read_schema_v1()?,
-        k if k == FrameKind::TableSchemaV2 as u8 => r.read_schema_v2()?,
-        k if k == FrameKind::TableSchemaV3 as u8 => r.read_schema_v3()?,
-        _ => return Err(Error::corruption("unexpected table wire frame kind")),
-    };
-    if r.buf.len() != 0 {
-        return Err(Error::corruption("trailing bytes in table wire frame"));
-    }
-    schema.validate()?;
-    Ok(schema)
+    decode_framed(bytes, FrameKind::TableSchema, |r| {
+        let schema = r.read_schema()?;
+        schema.validate()?;
+        Ok(schema)
+    })
 }
 
 pub fn encode_partition_range(range: &PartitionRange) -> Result<Vec<u8>> {

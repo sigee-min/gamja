@@ -25,6 +25,12 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 - **Pure Role-Only Multi-Tenant IAM, STS & OIDC**: `crates/auth` enforces pure Role-Only AWS-compatible IAM (`auth::authz` namespaces, policies, trust policies, variable-templated Role policies with `aws:PrincipalTag/*`, permission boundaries), OIDC, SAML 2.0, SCIM 2.0, AWS IRSA-compatible `AssumeRoleWithWebIdentity`, managed `GJSA...` service accounts, declarative `gamja authz {apply,explain}`, and fail-closed ransomware quarantine (`gamja shield`).
 - **Web Console & Optional AI Ops**: `gamja-console-user` and `gamja-console-admin` (`:8080` each) embed the React 19 + shadcn/ui User Portal and Admin Console under strict CSP, with optional proxying to the isolated 2-plane `gamja-autopilot` (`:8082`) daemon.
 
+## Deployment compatibility
+
+Upgrade all internal Table RPC clients and servers together to V4. Mixed releases and rolling upgrades across this boundary are unsupported. Resume traffic only after every peer has upgraded.
+
+Function storage requires a fresh install when moving from pre-#599 Lambda naming. Startup neither detects nor migrates those tables, queues, or code objects. Existing data remains untouched and is unavailable to Function. Current Function installations can restart with their existing data. This change leaves stored formats unchanged.
+
 ## Quick Start
 
 ### Docker Compose (Local 2-Zone MSA Stack)

@@ -2,8 +2,6 @@
 
 #[path = "store_integration/delete_limit.rs"]
 mod delete_limit;
-#[path = "store_integration/legacy_guard.rs"]
-mod legacy_guard;
 #[path = "store_integration/sharded.rs"]
 mod sharded;
 
@@ -97,7 +95,11 @@ fn publish(version: u64) -> VersionPublish {
 
 #[tokio::test]
 async fn function_crud_cas_namespace_and_marker() {
-    let (_, store) = metadata();
+    use contracts::table::{PartitionDirectoryPort, TableName};
+    let (table, store) = metadata();
+    table
+        .get_table_schema_by_name(&TableName::parse("_gamja.function.functions").unwrap())
+        .unwrap();
     assert!(store.get_function(NS, "alpha").await.unwrap().is_none());
     let alpha = record(NS, "alpha");
     store.create_function(alpha.clone()).await.unwrap();

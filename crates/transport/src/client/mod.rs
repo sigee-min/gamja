@@ -94,7 +94,6 @@ pub(crate) struct Connection {
     object_owner_epoch: Option<HeaderValue>,
     object_scope: Option<HeaderValue>,
     files_dataset: Option<HeaderValue>,
-    table_wire_version: Option<contracts::table::TableWireVersion>,
     projection_probe: bool,
 }
 
@@ -165,7 +164,6 @@ impl Connection {
             object_owner_epoch: None,
             object_scope: None,
             files_dataset: None,
-            table_wire_version: None,
             projection_probe: false,
         })
     }
@@ -175,15 +173,6 @@ impl Connection {
             projection_probe: true,
             ..self.clone()
         }
-    }
-
-    pub(crate) fn with_table_wire_version(
-        &self,
-        version: contracts::table::TableWireVersion,
-    ) -> Self {
-        let mut cloned = self.clone();
-        cloned.table_wire_version = Some(version);
-        cloned
     }
 
     pub(crate) fn close_transport(&self) {
@@ -263,12 +252,6 @@ impl Connection {
             headers.insert(
                 contracts::projection_rpc::PROJECTION_FEATURE_PROBE,
                 HeaderValue::from_static(contracts::controller::BRANCH_QUALIFIED_OWNER_V1),
-            );
-        }
-        if let Some(version) = self.table_wire_version {
-            headers.insert(
-                contracts::headers::TABLE_WIRE_VERSION,
-                HeaderValue::from_static(version.as_header_value()),
             );
         }
         if let Some(principal) = contracts::shield::current_caller_principal()
