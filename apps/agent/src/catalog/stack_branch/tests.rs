@@ -102,10 +102,17 @@ impl K4Fixture {
     }
 
     pub(in crate::catalog) fn open_new(start_ms: u64) -> Self {
+        Self::open_with_format(
+            start_ms,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        )
+    }
+
+    fn open_with_format(start_ms: u64, format: contracts::branch::BranchFrameFormatSource) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let clock = FakeClock::new(start_ms);
-        let parts = Self::open_at(&root, Arc::clone(&clock), None);
+        let parts = Self::open_at(&root, Arc::clone(&clock), None, format);
         Self {
             parts: Some(parts),
             root,
@@ -118,6 +125,7 @@ impl K4Fixture {
         root: &Path,
         clock: Arc<FakeClock>,
         fault_hook: Option<super::SagaFaultHook>,
+        format: contracts::branch::BranchFrameFormatSource,
     ) -> K4Parts {
         let fabric = Arc::new(
             replication::slab::SlabFabric::open_embedded_image(
@@ -143,7 +151,7 @@ impl K4Fixture {
                 disks,
                 16 << 20,
                 Some(fabric),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+                format,
             )
             .unwrap(),
         );
@@ -235,7 +243,12 @@ impl K4Fixture {
             );
         }
 
-        self.parts = Some(Self::open_at(&root, clock, None));
+        self.parts = Some(Self::open_at(
+            &root,
+            clock,
+            None,
+            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+        ));
     }
 
     fn create_bucket(&self, name: &str) -> DatasetId {
@@ -3870,8 +3883,34 @@ fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
     peer.reopen_clean();
     mount(&peer).release_table_fork(&delete, "inventory", &removing)?;
     assert_eq!(mount(&fx).get_branch(&req.branch_id)?, first);
-    mount(&fx).release_table_fork(&delete, "inventory", &removing)?;
-    let vacant = removing
+    let recover = |fx: &K4Fixture| -> Result<BranchReservation> {
+        let rpc = AgentBranchRpc::new(
+            fx.branch_router.clone(),
+            fx.slab.clone(),
+            fx.tables(),
+            Arc::new(crate::table_runtime::AgentAutoRagRpc::new(fx.tables())),
+            None,
+            fx.stack.clone(),
+        );
+        rpc.fork_for_release(&delete)?.ok_or(Error::NotFound)
+    };
+    // Interrupt the coordinator after its deletion fence, then again
+    // after its last cleanup commit but before publishing Vacant.
+    assert!(matches!(
+        interrupt_branch_cleanup(mount(&fx)).release_table_fork(&delete, "inventory", &removing),
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let fenced = recover(&fx)?;
+    assert_eq!(fenced, removing);
+    mount(&fx).release_table_fork(&delete, "inventory", &fenced)?;
+    fx.reopen_clean();
+    assert!(fx.branch_router.get_branch(&delete.branch_id)?.is_none());
+    let recovered = recover(&fx)?;
+    assert_eq!(recovered, removing);
+    for group in [&peer, &fx] {
+        mount(group).release_table_fork(&delete, "inventory", &recovered)?;
+    }
+    let vacant = recovered
         .successor(BranchPhase::Vacant)?
         .publish(fx.tables().as_ref(), Some(&removing))?;
     let mut inspect = vacant.successor(BranchPhase::Inspect)?;
@@ -4460,5 +4499,181 @@ fn branch_slot_legacy_inventory_binds_the_physical_shard_once() -> Result<()> {
     assert!(fx.tables().inspect_orphan(observed)?.is_none());
     assert_eq!(fx.tables().branch_decision(lookup())?, Some(bound));
     assert_eq!(fx.branch_router.get_branch(&id)?, Some(frame));
+    Ok(())
+}
+
+#[test]
+fn branch_slot_projection_legacy_mount_survives_activation() -> Result<()> {
+    use crate::runtime::AgentProjectionRpc;
+    use contracts::{
+        branch::BranchFrameFormatSource,
+        projection_rpc::{ProjectionRpcReq as Req, ProjectionRpcResp as Resp},
+        unified_view::{
+            CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+            ProjectionMode, ProjectionRbacScope, ProjectionSource,
+        },
+    };
+    use transport::ProjectionRpcHandler;
+    let format = BranchFrameFormatSource::new_gjbr01();
+    format.latch_gjbr02();
+    let mut fx = K4Fixture::open_with_format(1_700_000_000_000, format);
+    let rpc = |fx: &K4Fixture| {
+        AgentProjectionRpc::routed(fx.router.clone(), fx.catalog.clone(), fx.tables())
+    };
+    let id = ProjectionId::parse("legacy-mount")?;
+    let create = Req::Create(Box::new(CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: id.clone(),
+        export_path: "/legacy".into(),
+        source: ProjectionSource::OciRepositoryTag {
+            repository: "repo/app".into(),
+            reference: "v1".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: vec![],
+            allow_read_roles: vec![],
+            allow_write_roles: vec![],
+            read_only_for_non_owners: true,
+        },
+        entries: vec![],
+    })));
+    let delete = DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    rpc(&fx).handle(create.clone())?;
+    assert!(matches!(
+        rpc(&fx).handle(Req::Inspect(id.clone())),
+        Err(Error::FeatureNotActive)
+    ));
+    assert!(matches!(
+        rpc(&fx).handle(Req::DeleteBound(delete.clone(), 0)),
+        Err(Error::FeatureNotActive)
+    ));
+    assert_eq!(rpc(&fx).handle(Req::Delete(delete.clone()))?, Resp::Unit);
+    assert_eq!(rpc(&fx).handle(Req::Get(id.clone()))?, Resp::Get(None));
+    let Resp::Create(old) = rpc(&fx).handle(create.clone())? else {
+        panic!("missing mount")
+    };
+    // The old agent could also create an unstamped COW mount. Preserve
+    // its existing branch and RBAC without minting a new origin proof.
+    let Req::Create(mut cow) = create.clone() else {
+        unreachable!()
+    };
+    let overlay = ProjectionId::parse("legacy-overlay")?;
+    let branch_id = contracts::branch::BranchId::parse("legacy-origin")?;
+    cow.spec.projection_id = overlay.clone();
+    cow.spec.export_path = "/overlay".into();
+    cow.spec.mode = ProjectionMode::CowBranchOverlay {
+        branch_id: branch_id.clone(),
+    };
+    let Resp::Create(old_overlay) =
+        AgentProjectionRpc::new(fx.router.clone(), fx.catalog.clone()).handle(Req::Create(cow))?
+    else {
+        panic!("missing overlay")
+    };
+    fx.reopen_clean();
+    assert!(rpc(&fx).qualified_owners());
+    assert_eq!(
+        rpc(&fx).handle(Req::Get(id.clone()))?,
+        Resp::Get(Some(old.clone()))
+    );
+    assert_eq!(
+        rpc(&fx).handle(Req::List)?,
+        Resp::List(vec![old.clone(), old_overlay.clone()])
+    );
+    assert_eq!(
+        rpc(&fx).handle(Req::Get(overlay.clone()))?,
+        Resp::Get(Some(old_overlay.clone()))
+    );
+    let Resp::Inspect(Some(cow)) = rpc(&fx).handle(Req::Inspect(overlay.clone()))? else {
+        panic!("missing legacy overlay")
+    };
+    assert_eq!(cow.projection, old_overlay);
+    rpc(&fx).handle(Req::DeleteBound(
+        DeleteProjectionReq {
+            projection_id: overlay,
+        },
+        cow.incarnation,
+    ))?;
+    assert!(fx.branch_router.get_branch(&branch_id)?.is_some());
+    assert_eq!(rpc(&fx).handle(Req::List)?, Resp::List(vec![old.clone()]));
+    assert!(matches!(
+        rpc(&fx).handle(create.clone()),
+        Err(Error::Conflict(_))
+    ));
+    let Resp::Inspect(Some(mount)) = rpc(&fx).handle(Req::Inspect(id.clone()))? else {
+        panic!("missing legacy mount")
+    };
+    assert_eq!(mount.projection, old);
+    assert_eq!(mount.incarnation, 0);
+    assert_eq!(
+        rpc(&fx).handle(Req::DeleteBound(delete.clone(), mount.incarnation))?,
+        Resp::Unit
+    );
+    assert_eq!(rpc(&fx).handle(Req::List)?, Resp::List(vec![]));
+    rpc(&fx).handle(create)?;
+    assert!(rpc(&fx).handle(Req::DeleteBound(delete, 0)).is_err());
+    assert!(matches!(rpc(&fx).handle(Req::Get(id))?, Resp::Get(Some(_))));
+    Ok(())
+}
+
+fn interrupt_branch_cleanup(store: pool::branch::BranchStore) -> pool::branch::BranchStore {
+    let bridge = Arc::new(contracts::test_support::LocalDurability::default());
+    bridge.before.arm_at(|n| {
+        if n == 2 {
+            return Err(Error::OutcomeUnknown("crash after deletion fence".into()));
+        }
+        Ok(())
+    });
+    store.with_durability(bridge)
+}
+
+#[test]
+fn branch_slot_embedded_delete_resumes_from_fence_and_removed_frame() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::decision::{BranchDecision, BranchPhase, BranchReservationPort},
+    };
+    for removed in [false, true] {
+        let mut fx = K4Fixture::open_new(1_700_000_000_000);
+        let id = BranchId::parse("interrupted-delete")?;
+        let req = CreateBranchReq {
+            branch_id: id.clone(),
+            scope: BranchScope::Table("inventory".into()),
+            parent_branch: None,
+            as_of: None,
+            owner: None,
+        };
+        fx.branch_router.create_branch(&req)?;
+        let delete = DeleteBranchReq {
+            branch_id: id.clone(),
+        };
+        let store = |fx: &K4Fixture| {
+            fx.branch_router
+                .shard_for_scope(&req.scope)
+                .unwrap()
+                .branch_store()
+        };
+        fx.router.branch_frame_format().mount_writer(fx.tables())?;
+        let err = interrupt_branch_cleanup(store(&fx))
+            .delete_branch(&delete)
+            .unwrap_err();
+        assert!(matches!(err, Error::OutcomeUnknown(_)), "{err:?}");
+        let lookup = BranchDecision::Read(id.as_str().into());
+        let deleting = fx.tables().branch_decision(lookup.clone())?.unwrap();
+        assert_eq!(deleting.phase, BranchPhase::Deleting);
+        if removed {
+            store(&fx).delete_routed_branch(&delete, Some(&deleting))?;
+            fx.reopen_clean();
+            fx.router.branch_frame_format().mount_writer(fx.tables())?;
+        }
+        store(&fx).delete_branch(&delete)?;
+        assert_eq!(
+            fx.tables().branch_decision(lookup)?,
+            Some(deleting.successor(BranchPhase::Vacant)?)
+        );
+        assert!(matches!(store(&fx).get_branch(&id), Err(Error::NotFound)));
+    }
     Ok(())
 }

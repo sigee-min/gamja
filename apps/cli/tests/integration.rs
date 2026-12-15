@@ -245,23 +245,12 @@ impl ProjectionRpcHandler for MockClusterRpc {
             ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
                 self.projections.lock().get(id.as_str()).cloned(),
             )),
-            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::CreateOverlay(..) => {
-                Err(model::Error::Unauthorized)
-            }
-            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
-                self.projections
-                    .lock()
-                    .get(id.as_str())
-                    .cloned()
-                    .map(|projection| {
-                        Box::new(contracts::projection_rpc::MountedProjection {
-                            projection,
-                            incarnation: 1,
-                        })
-                    }),
-            )),
-            ProjectionRpcReq::DeleteBound(_, n) if n != 1 => Err(model::Error::Unauthorized),
-            ProjectionRpcReq::Delete(r) | ProjectionRpcReq::DeleteBound(r, _) => {
+            // The pre-activation CLI fixture accepts only the old wire.
+            ProjectionRpcReq::Origin(_)
+            | ProjectionRpcReq::CreateOverlay(..)
+            | ProjectionRpcReq::Inspect(_)
+            | ProjectionRpcReq::DeleteBound(..) => Err(model::Error::FeatureNotActive),
+            ProjectionRpcReq::Delete(r) => {
                 self.projections.lock().remove(r.projection_id.as_str());
                 Ok(ProjectionRpcResp::Unit)
             }

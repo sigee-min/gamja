@@ -1148,6 +1148,30 @@ fn multi_replica_group_sharded_routing_distributes_deterministically_across_lead
         panic!("expected ProjectionList");
     };
     assert_eq!(all_projs.len(), 16);
+    // The mock implements the 0.1.1 wire and rejects all new variants.
+    let id = all_projs[0].projection_id.clone();
+    let ProjectionRpcResp::Inspect(Some(mount)) =
+        proj_cli.call(&ProjectionRpcReq::Inspect(id.clone()))?
+    else {
+        panic!("missing legacy projection")
+    };
+    assert_eq!(mount.projection, all_projs[0]);
+    assert_eq!(mount.incarnation, 0);
+    let delete = contracts::projection::DeleteProjectionReq {
+        projection_id: id.clone(),
+    };
+    assert!(matches!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete.clone(), 1)),
+        Err(model::Error::FeatureNotActive)
+    ));
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::DeleteBound(delete, mount.incarnation))?,
+        ProjectionRpcResp::Unit
+    );
+    assert_eq!(
+        proj_cli.call(&ProjectionRpcReq::Get(id))?,
+        ProjectionRpcResp::Get(None)
+    );
 
     let rag_cli = console_pool.autorag_client()?;
     for i in 0..16 {

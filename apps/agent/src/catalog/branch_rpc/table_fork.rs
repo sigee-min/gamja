@@ -169,28 +169,69 @@ impl AgentBranchRpc {
     }
 
     pub(super) fn release_branch(&self, req: &DeleteBranchReq) -> Result<()> {
-        if let Some(meta) = self.branch_router.get_branch(&req.branch_id)?
-            && let BranchScope::Table(table) = &meta.scope
-        {
-            let store = self
-                .branch_router
-                .shard_for_branch(&req.branch_id)?
-                .branch_store();
-            let stamp = store.store().snapshot()?.get_with(
-                &BranchReservation::stamp_key(&req.branch_id),
-                BranchReservation::decode,
-            )?;
-            if let Some(install) = stamp.filter(|s| s.fork.is_some()) {
-                let deleting = self
+        if let Some(deleting) = self.fork_for_release(req)? {
+            return self.reconcile_fork(&deleting, TableForkOp::Release(req.clone()));
+        }
+        self.branch_router.delete_branch(req)
+    }
+
+    pub(in crate::catalog) fn fork_for_release(
+        &self,
+        req: &DeleteBranchReq,
+    ) -> Result<Option<BranchReservation>> {
+        req.validate()?;
+        let stamp_key = BranchReservation::stamp_key(&req.branch_id);
+        let stamp = |shard: &pool::MicroStoreShard| -> Result<Option<BranchReservation>> {
+            let row = shard
+                .branch_store()
+                .store()
+                .snapshot()?
+                .get_with(&stamp_key, BranchReservation::decode)?;
+            if row
+                .as_ref()
+                .is_some_and(|r| r.branch != req.branch_id.as_str())
+            {
+                return Err(Error::conflict("table fork identity changed"));
+            }
+            Ok(row.filter(|r| r.fork.is_some()))
+        };
+        let Some(meta) = self.branch_router.get_branch(&req.branch_id)? else {
+            // A tombstone is invisible to catalog lookup. Its stamp survives
+            // even the coordinator's final physical cleanup. Only resume the
+            // exact release still held in the decision domain.
+            // Reuse on another shard can leave an older release stamp.
+            // Revisions increase across incarnations and the decision must
+            // still match the selected stamp exactly.
+            let mut latest: Option<(BranchReservation, [u8; 16])> = None;
+            for shard in self.branch_router.router().shards().iter() {
+                shard.check_healthy()?;
+                if let Some(row) = stamp(shard)?
+                    && row.phase == BranchPhase::Deleting
+                    && row.placement.shard == shard.shard_id
+                    && latest
+                        .as_ref()
+                        .is_none_or(|(old, _)| old.revision < row.revision)
+                {
+                    latest = Some((row, shard.store_id()));
+                }
+            }
+            return match latest {
+                Some((row, store_id)) => self.table_router.release_from_stamp(row, store_id),
+                None => Ok(None),
+            };
+        };
+        if let BranchScope::Table(table) = &meta.scope {
+            let shard = self.branch_router.shard_for_branch(&req.branch_id)?;
+            if let Some(install) = stamp(&shard)? {
+                return self
                     .table_router
-                    .reserve_release(&install, store.store().id())?;
-                return self.reconcile_fork(&deleting, TableForkOp::Release(req.clone()));
+                    .release_from_stamp(install, shard.store_id());
             }
             if self.fork_binding(table)?.is_some() {
                 return Err(Error::conflict("unproven legacy fork membership"));
             }
         }
-        self.branch_router.delete_branch(req)
+        Ok(None)
     }
 
     pub(super) fn owner_fork(&self, req: &TableForkRequest) -> Result<()> {

@@ -41,13 +41,46 @@ impl ProjectionClient {
         }
     }
 
+    // Old agents ignore the opt-in header and return an ordinary Get.
+    // Probe the very connections used for discovery, before sending any
+    // new variant. Never infer support from GJBR02 or downgrade on errors.
+    fn qualified_connections(&self) -> Result<Option<Vec<Connection>>> {
+        let connections = self.target.all_connections()?;
+        let probe = encode_projection_rpc_req(&ProjectionRpcReq::Get(
+            contracts::projection::ProjectionId::parse("projection-feature-probe")?,
+        ))?;
+        let mut active = None;
+        for conn in &connections {
+            let enabled = match binary_call_on(
+                &conn.projection_probe(),
+                PATH_PROJECTION_READ,
+                probe.clone(),
+                decode_projection_rpc_resp,
+            )? {
+                ProjectionRpcResp::QualifiedOwners(enabled) => enabled,
+                ProjectionRpcResp::Get(_) => false,
+                _ => return Err(unexpected_rpc_reply("projection features")),
+            };
+            if active
+                .replace(enabled)
+                .is_some_and(|prior| prior != enabled)
+            {
+                return Err(model::Error::FeatureNotActive);
+            }
+        }
+        Ok(active.ok_or(model::Error::NotFound)?.then_some(connections))
+    }
+
     /// The ready set is a transport optimization only. A positive reply
     /// requires durable placement at the receiver. Never send a mutation
     /// while searching for the unique endpoint.
-    fn locate(&self, request: &ProjectionRpcReq) -> Result<(Connection, ProjectionRpcResp)> {
+    fn locate(
+        connections: Vec<Connection>,
+        request: &ProjectionRpcReq,
+    ) -> Result<(Connection, ProjectionRpcResp)> {
         let bytes = encode_projection_rpc_req(request)?;
         let mut result = None;
-        for conn in self.target.all_connections()? {
+        for conn in connections {
             let response = binary_call_on(
                 &conn,
                 PATH_PROJECTION_READ,
@@ -74,6 +107,18 @@ impl ProjectionClient {
     }
 
     pub fn call(&self, req: &ProjectionRpcReq) -> Result<ProjectionRpcResp> {
+        let connections = match req {
+            ProjectionRpcReq::Get(_) if matches!(&self.target,RpcTarget::Pooled(p) if p.is_multi_group()) => {
+                self.qualified_connections()?
+            }
+            ProjectionRpcReq::Origin(_)
+            | ProjectionRpcReq::CreateOverlay(..)
+            | ProjectionRpcReq::Inspect(_)
+            | ProjectionRpcReq::DeleteBound(..) => self.qualified_connections()?,
+            _ => None,
+        };
+        let active = connections.is_some();
+        let qualified = || connections.ok_or(model::Error::FeatureNotActive);
         match req {
             ProjectionRpcReq::List => {
                 let pages = fanout_binary_call(
@@ -100,19 +145,45 @@ impl ProjectionClient {
                 }
                 Ok(ProjectionRpcResp::List(by_id.into_values().collect()))
             }
-            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
-                self.locate(req).map(|(_, v)| v)
-            }
-            ProjectionRpcReq::Get(_) if matches!(&self.target,RpcTarget::Pooled(p) if p.is_multi_group()) => {
-                match self.locate(req) {
-                    Ok((_, v)) => Ok(v),
-                    Err(model::Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
-                    Err(e) => Err(e),
+            ProjectionRpcReq::Inspect(id) if !active => {
+                let ProjectionRpcResp::Get(projection) = binary_call_keyed(
+                    &self.target,
+                    &keyed_bytes(b"projection\0", id.as_bytes()),
+                    PATH_PROJECTION_READ,
+                    &ProjectionRpcReq::Get(id.clone()),
+                    encode_projection_rpc_req,
+                    decode_projection_rpc_resp,
+                )?
+                else {
+                    return Err(unexpected_rpc_reply("legacy projection"));
+                };
+                let projection = projection.ok_or(model::Error::NotFound)?;
+                if projection.projection_id != *id {
+                    return Err(unexpected_rpc_reply("legacy projection ID"));
                 }
+                Ok(ProjectionRpcResp::Inspect(Some(Box::new(
+                    contracts::projection_rpc::MountedProjection {
+                        projection,
+                        incarnation: 0,
+                    },
+                ))))
             }
+            ProjectionRpcReq::DeleteBound(delete, 0) if !active => {
+                self.call(&ProjectionRpcReq::Delete(delete.clone()))
+            }
+            ProjectionRpcReq::Origin(_) | ProjectionRpcReq::Inspect(_) => {
+                Self::locate(qualified()?, req).map(|(_, v)| v)
+            }
+            ProjectionRpcReq::Get(_) if active => match Self::locate(qualified()?, req) {
+                Ok((_, v)) => Ok(v),
+                Err(model::Error::NotFound) => Ok(ProjectionRpcResp::Get(None)),
+                Err(e) => Err(e),
+            },
             ProjectionRpcReq::CreateOverlay(_, proof) => {
-                let (conn, observed) =
-                    self.locate(&ProjectionRpcReq::Origin(proof.branch.branch_id.clone()))?;
+                let (conn, observed) = Self::locate(
+                    qualified()?,
+                    &ProjectionRpcReq::Origin(proof.branch.branch_id.clone()),
+                )?;
                 if observed != ProjectionRpcResp::Origin(Some(proof.clone())) {
                     return Err(model::Error::conflict("projection origin changed"));
                 }
@@ -124,8 +195,10 @@ impl ProjectionClient {
                 )
             }
             ProjectionRpcReq::DeleteBound(delete, expected) => {
-                let (conn, observed) =
-                    self.locate(&ProjectionRpcReq::Inspect(delete.projection_id.clone()))?;
+                let (conn, observed) = Self::locate(
+                    qualified()?,
+                    &ProjectionRpcReq::Inspect(delete.projection_id.clone()),
+                )?;
                 if !matches!(observed,ProjectionRpcResp::Inspect(Some(mount)) if mount.incarnation==*expected)
                 {
                     return Err(model::Error::conflict("projection replaced"));

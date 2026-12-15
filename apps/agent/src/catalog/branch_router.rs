@@ -557,22 +557,10 @@ impl MicroStoreBranchRouter {
             Some(s) if s.branch != req.branch_id.as_str() || s.fork.is_some() => {
                 return Err(Error::conflict("branch identity changed"));
             }
-            Some(s) if s.phase == BranchPhase::Creating => {
-                Some(port.reserve_release(&s, store.store().id())?)
-            }
-            Some(s) if s.phase == BranchPhase::Deleting => {
-                let current = port
-                    .branch_decision(BranchDecision::Read(s.branch.clone()))?
-                    .ok_or(Error::NotFound)?;
-                if current == s.successor(BranchPhase::Vacant)? {
-                    return Ok(());
-                }
-                if current != s {
-                    return Err(Error::conflict("branch release changed"));
-                }
-                Some(s)
-            }
-            Some(_) => return Err(Error::conflict("invalid physical branch state")),
+            Some(s) => match port.release_from_stamp(s, store.store().id())? {
+                Some(hold) => Some(hold),
+                None => return Ok(()),
+            },
             None => None,
         };
         remove(&store, hold.as_ref())?;

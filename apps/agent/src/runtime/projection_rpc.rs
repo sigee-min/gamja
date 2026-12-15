@@ -196,7 +196,10 @@ impl AgentProjectionRpc {
             Err(e) => return Err(e),
         };
         if claim.phase == Inspect {
-            tables.check_projection_slot(&claim)?;
+            if tables.projection_slot_occupied(&claim)? {
+                self.advance(&claim, Vacant)?;
+                return Err(Error::conflict("projection ID already mounted"));
+            }
             claim = self.advance(&claim, Creating)?;
         }
         if tables.projection_placement(placement.shard)? != placement
@@ -227,15 +230,69 @@ impl AgentProjectionRpc {
         Ok(mounted)
     }
 
+    // Zero is excluded by ProjectionClaim::validate. After activation every
+    // new mount requires a claim, so a legacy delete cannot remove a reuse.
+    // Neither an unpublished Inspect nor a Vacant decision owns a mount.
+    fn legacy_mount(&self, id: &ProjectionId) -> Result<Option<Box<MountedProjection>>> {
+        let shard = self.shard_for_projection(id)?;
+        let store = shard.projection_store();
+        let projection = match store.get_projection(id) {
+            Ok(p) => p,
+            Err(Error::NotFound) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !self.router.is_key_pinned(&Self::route_key(id))
+            || store.projection_stamp(id)?.is_some()
+            || ProjectionClaim::lookup(self.authority()?, id)?
+                .is_some_and(|c| !matches!(c.phase, BranchPhase::Inspect | BranchPhase::Vacant))
+        {
+            return Err(Error::conflict("unproven legacy projection"));
+        }
+        Ok(Some(Box::new(MountedProjection {
+            projection,
+            incarnation: 0,
+        })))
+    }
+
+    fn delete_legacy(
+        &self,
+        req: DeleteProjectionReq,
+        inspected: bool,
+    ) -> Result<ProjectionRpcResp> {
+        req.validate()?;
+        let _guard = self.mutation_lock.lock();
+        if self.qualified_owners()
+            && (!inspected || self.legacy_mount(&req.projection_id)?.is_none())
+        {
+            return Err(Error::conflict("projection delete requires incarnation"));
+        }
+        let route_key = Self::route_key(&req.projection_id);
+        let shard = self.router.shard_for_key_healthy(&route_key)?;
+        // `NotFound` also discards unpublished staging, so the unpin cannot strand
+        // an indeterminate create's inode rows on this shard.
+        let outcome = match Self::store_for_shard(&shard).delete_projection(&req) {
+            Ok(()) => Ok(ProjectionRpcResp::Unit),
+            Err(Error::NotFound) => Err(Error::NotFound),
+            Err(err) => return Err(err),
+        };
+        self.router.unpin_key(&route_key)?;
+        Self::store_for_shard(&shard).release_reclaimed_projection(&req.projection_id)?;
+        outcome
+    }
+
     fn inspect(&self, id: &ProjectionId) -> Result<Option<Box<MountedProjection>>> {
         let tables = self.authority()?;
         let Some(pin) = ProjectionClaim::lookup(tables, id)? else {
-            return Ok(None);
+            return self.legacy_mount(id);
         };
+        if matches!(pin.phase, BranchPhase::Vacant | BranchPhase::Inspect) {
+            let mount = self.legacy_mount(id)?;
+            if mount.is_some() || pin.phase == BranchPhase::Vacant {
+                return Ok(mount);
+            }
+        }
         let placement = tables.projection_placement(pin.placement.shard)?;
-        if placement.participant.group != pin.placement.participant.group
-            || pin.phase == BranchPhase::Vacant
-        {
+        if placement.participant.group != pin.placement.participant.group {
             return Ok(None);
         }
         if pin.phase == BranchPhase::Deleting {
@@ -454,10 +511,22 @@ impl AgentProjectionRpc {
 }
 
 impl ProjectionRpcHandler for AgentProjectionRpc {
+    fn qualified_owners(&self) -> bool {
+        self.decisions.is_some() && self.router.branch_frame_format().qualified_owners()
+    }
+
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
-        let active =
-            self.decisions.is_some() && self.router.branch_frame_format().qualified_owners();
+        let active = self.qualified_owners();
         match req {
+            ProjectionRpcReq::Origin(_)
+            | ProjectionRpcReq::CreateOverlay(..)
+            | ProjectionRpcReq::Inspect(_)
+            | ProjectionRpcReq::DeleteBound(..)
+                if !active =>
+            {
+                Err(Error::FeatureNotActive)
+            }
+            ProjectionRpcReq::DeleteBound(req, 0) => self.delete_legacy(req, true),
             ProjectionRpcReq::Origin(id) => Ok(ProjectionRpcResp::Origin(
                 self.origin(&id)?.map(|(p, _)| Box::new(p)),
             )),
@@ -532,34 +601,16 @@ impl ProjectionRpcHandler for AgentProjectionRpc {
             ProjectionRpcReq::Create(req) => {
                 let proj = self.create_projection_with(&req, |shard, validated| {
                     let store = Self::store_for_shard(shard);
-                    if self.decisions.is_some() && !req.spec.mode.is_read_only() {
+                    if self.qualified_owners()
+                        || (self.decisions.is_some() && !req.spec.mode.is_read_only())
+                    {
                         return Err(Error::FeatureNotActive);
                     }
                     store.create_validated_projection(validated)
                 })?;
                 Ok(ProjectionRpcResp::Create(proj))
             }
-            ProjectionRpcReq::Delete(req) => {
-                req.validate()?;
-                if active
-                    && ProjectionClaim::lookup(self.authority()?, &req.projection_id)?.is_some()
-                {
-                    return Err(Error::conflict("projection delete requires incarnation"));
-                }
-                let _guard = self.mutation_lock.lock();
-                let route_key = Self::route_key(&req.projection_id);
-                let shard = self.router.shard_for_key_healthy(&route_key)?;
-                // `NotFound` also discards unpublished staging, so the unpin cannot strand
-                // an indeterminate create's inode rows on this shard.
-                let outcome = match Self::store_for_shard(&shard).delete_projection(&req) {
-                    Ok(()) => Ok(ProjectionRpcResp::Unit),
-                    Err(Error::NotFound) => Err(Error::NotFound),
-                    Err(err) => return Err(err),
-                };
-                self.router.unpin_key(&route_key)?;
-                Self::store_for_shard(&shard).release_reclaimed_projection(&req.projection_id)?;
-                outcome
-            }
+            ProjectionRpcReq::Delete(req) => self.delete_legacy(req, false),
         }
     }
 }

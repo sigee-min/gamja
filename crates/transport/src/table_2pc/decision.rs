@@ -57,7 +57,7 @@ impl DecisionStore<'_> {
     fn execute(&self, request: &DecisionRequest) -> Result<DecisionReply> {
         let spec = platform_specs::tx_decisions_spec();
         let name = TableName::parse(&spec.name)?;
-        // Only Reserve provisions a missing table. Existing authorities upgrade
+        // Only initial reservations and projection discovery provision a missing table. Existing authorities upgrade
         // in place through the engine's checkpointed platform migration.
         let existing = self.directory.get_table_schema_by_name(&name);
         let provision = matches!(existing, Err(Error::NotFound)) && request.provisions_table();

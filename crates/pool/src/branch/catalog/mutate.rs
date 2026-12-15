@@ -468,7 +468,9 @@ impl BranchStore {
             if stamp.fork.is_some() || stamp.branch != req.branch_id.as_str() {
                 return Err(Error::conflict("wrong branch owner"));
             }
-            let release = port.reserve_release(&stamp, self.store.id())?;
+            let Some(release) = port.release_from_stamp(stamp, self.store.id())? else {
+                return Ok(());
+            };
             self.delete_routed_branch(req, Some(&release))?;
             release
                 .successor(BranchPhase::Vacant)?
@@ -497,22 +499,7 @@ impl BranchStore {
             .as_deref()
             .ok_or_else(|| Error::conflict("missing fork binding"))?
             .created_ms;
-        match self.delete_catalog_branch(req, Some((table, created_ms)), None, Some(hold)) {
-            Err(Error::NotFound)
-                if self
-                    .store
-                    .snapshot()?
-                    .get_with(
-                        &BranchReservation::stamp_key(&req.branch_id),
-                        BranchReservation::decode,
-                    )?
-                    .as_ref()
-                    == Some(hold) =>
-            {
-                Ok(())
-            }
-            result => result,
-        }
+        self.delete_catalog_branch(req, Some((table, created_ms)), None, Some(hold))
     }
 
     pub fn release_restore_pin(
@@ -540,10 +527,24 @@ impl BranchStore {
             self.bridge(),
             req.branch_id.as_str(),
         )?;
-        let (branch_ref, stored) =
-            branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         let stamp_key = BranchReservation::stamp_key(&req.branch_id);
         let stamp = snap_check.get_with(&stamp_key, BranchReservation::decode)?;
+        // Cleanup removes the frame but retains its release stamp. Only
+        // that exact deletion can acknowledge a missing frame.
+        let (branch_ref, stored) =
+            match branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id) {
+                Err(Error::NotFound)
+                    if stack.is_none()
+                        && let Some(row) = hold
+                        && row.phase == BranchPhase::Deleting
+                        && row.branch == req.branch_id.as_str()
+                        && row.fork.is_some() == expected.is_some()
+                        && stamp.as_ref() == Some(row) =>
+                {
+                    return Ok(());
+                }
+                result => result?,
+            };
         let deleting = branch_ref.status == BranchStatus::Deleted;
         BranchReservation::check_release(&req.branch_id, stamp.as_ref(), hold, deleting)?;
         if let Some(stack) = stack {

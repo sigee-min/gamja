@@ -619,6 +619,10 @@ pub struct MockProjectionStateHandler {
 }
 
 impl ProjectionRpcHandler for MockProjectionStateHandler {
+    fn qualified_owners(&self) -> bool {
+        true
+    }
+
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         use contracts::projection::*;
         match req {

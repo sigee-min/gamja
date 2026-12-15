@@ -220,7 +220,8 @@ impl MigrationPass {
             return Ok(None);
         }
         self.recover_receipts(branches, owners)?;
-        if self.unresolved || !owners.legacy_branch_page(None)?.rows.is_empty() {
+        let check = owners.legacy_branch_page(None)?;
+        if self.unresolved || !check.rows.is_empty() || check.next.is_some() {
             return Ok(Some(MigrationOutcome::Unresolved));
         }
         let inventory = branches.unresolved_owners()?;

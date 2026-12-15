@@ -841,8 +841,16 @@ pub enum DecisionRequest {
 
 impl DecisionRequest {
     pub fn provisions_table(&self) -> bool {
+        // A legacy mount can be the first projection inspected after
+        // activation. Resolve absence through the same authority as a
+        // first create, never by treating a failed lookup as an empty row.
         matches!(self, Self::Reserve(_))
-            || matches!(self, Self::Branch { request, .. } if matches!(request.as_ref(), BranchDecision::CompareExchange {expected: None, ..}|BranchDecision::ProjectionCas{expected:None,..}))
+            || matches!(self, Self::Branch { request, .. } if matches!(
+                request.as_ref(),
+                BranchDecision::CompareExchange {expected: None, ..}
+                | BranchDecision::ProjectionCas{expected:None,..}
+                | BranchDecision::ProjectionRead(_)
+            ))
     }
 
     pub fn id(&self) -> Option<DecisionId> {
@@ -954,6 +962,29 @@ pub trait BranchWriterPort: BranchReservationPort {
         store_id: [u8; 16],
         lineage: &[u8],
     ) -> Result<Option<BranchReservation>>;
+    /// Resume only the exact durable deletion, or its completed successor.
+    fn release_from_stamp(
+        &self,
+        stamp: BranchReservation,
+        store_id: [u8; 16],
+    ) -> Result<Option<BranchReservation>> {
+        match stamp.phase {
+            BranchPhase::Creating => self.reserve_release(&stamp, store_id).map(Some),
+            BranchPhase::Deleting => {
+                let current = self
+                    .branch_decision(BranchDecision::Read(stamp.branch.clone()))?
+                    .ok_or(Error::NotFound)?;
+                if current == stamp.successor(BranchPhase::Vacant)? {
+                    return Ok(None);
+                }
+                if current != stamp {
+                    return Err(Error::conflict("branch release changed"));
+                }
+                Ok(Some(stamp))
+            }
+            _ => Err(Error::conflict("invalid physical branch state")),
+        }
+    }
     fn reserve_release(
         &self,
         install: &BranchReservation,

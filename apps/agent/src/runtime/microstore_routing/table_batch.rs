@@ -1361,7 +1361,7 @@ impl MicroStoreTableRouter {
         Ok(found)
     }
 
-    pub(crate) fn check_projection_slot(&self, pin: &ProjectionClaim) -> Result<()> {
+    pub(crate) fn projection_slot_occupied(&self, pin: &ProjectionClaim) -> Result<bool> {
         let here = self.projection_placement(pin.placement.shard)?;
         if here.participant.group != pin.placement.participant.group
             || here.participant.term < pin.placement.participant.term
@@ -1380,10 +1380,7 @@ impl MicroStoreTableRouter {
             }
             self.local_projection_slot(pin)?.is_some()
         };
-        if occupied {
-            return Err(Error::conflict("projection ID already mounted"));
-        }
-        Ok(())
+        Ok(occupied)
     }
 
     fn probe_mounts(

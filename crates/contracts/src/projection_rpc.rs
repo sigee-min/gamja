@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 /// Canonical `:7000` RPC paths for read-only and read-write unified projection operations.
 pub const PATH_PROJECTION_READ: &str = "/v1/projection/read";
+pub const PROJECTION_FEATURE_PROBE: &str = "x-gamja-projection-feature";
 pub const PATH_PROJECTION_WRITE: &str = "/v1/projection/write";
 
 /// Returned by the physical owner under a live branch reservation. Never
@@ -50,6 +51,8 @@ pub enum ProjectionRpcResp {
     Unit,
     Origin(Option<Box<ProjectionOrigin>>),
     Inspect(Option<Box<MountedProjection>>),
+    /// Only sent in response to an opted-in Get, never to legacy clients.
+    QualifiedOwners(bool),
 }
 
 pub fn encode_projection_rpc_req(req: &ProjectionRpcReq) -> Result<Vec<u8>> {

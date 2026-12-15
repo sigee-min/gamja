@@ -95,6 +95,7 @@ pub(crate) struct Connection {
     object_scope: Option<HeaderValue>,
     files_dataset: Option<HeaderValue>,
     table_wire_version: Option<contracts::table::TableWireVersion>,
+    projection_probe: bool,
 }
 
 impl Connection {
@@ -165,7 +166,15 @@ impl Connection {
             object_scope: None,
             files_dataset: None,
             table_wire_version: None,
+            projection_probe: false,
         })
+    }
+
+    pub(crate) fn projection_probe(&self) -> Self {
+        Self {
+            projection_probe: true,
+            ..self.clone()
+        }
     }
 
     pub(crate) fn with_table_wire_version(
@@ -249,6 +258,12 @@ impl Connection {
         }
         if let Some(ds) = &self.files_dataset {
             headers.insert(contracts::headers::DATASET, ds.clone());
+        }
+        if self.projection_probe {
+            headers.insert(
+                contracts::projection_rpc::PROJECTION_FEATURE_PROBE,
+                HeaderValue::from_static(contracts::controller::BRANCH_QUALIFIED_OWNER_V1),
+            );
         }
         if let Some(version) = self.table_wire_version {
             headers.insert(
