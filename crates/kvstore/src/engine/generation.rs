@@ -1,11 +1,9 @@
-//! One-way adoption. M was the old root. Replacing it with an untyped,
-//! permanent high-water mark defeats both old attribute_not_exists writes
-//! and stale root CAS operations. Only R can hold a published root now.
+//! R holds the current root. M permanently fences generation reuse.
 
 use super::{
     KvEngine,
     schema::{self, ATTR_PK, ATTR_SK, KeyMeta, KeyType, META_SK, WATERMARK_SK},
-    storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err},
+    storage::WriteErr,
 };
 use crate::resp::RespValue;
 use contracts::table::{
@@ -14,24 +12,12 @@ use contracts::table::{
 };
 use std::collections::{BTreeMap, HashSet};
 
-/// Recognize a complete permanent fence, excluding pre-adoption roots in the same slot.
 pub fn is_generation_watermark(item: &Item) -> bool {
-    matches!(watermark(item), Ok(Some(_)))
+    watermark(item).is_ok()
 }
 
-// Only a complete M row can prove absence. A projection cannot distinguish
-// a permanent mark from one carrying a payload or legacy metadata.
-fn watermark(item: &Item) -> Result<Option<u64>, RespValue> {
-    let Some(high) = schema::get_u64_attr(item, HIGH)? else {
-        return Ok(None);
-    };
-    if item.len() != 3
-        || !matches!(item.get(ATTR_PK), Some(AttributeValue::S(_)))
-        || !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK)
-    {
-        return Err(RespValue::error("ERR corrupt generation watermark"));
-    }
-    Ok(Some(high))
+fn watermark(item: &Item) -> Result<u64, RespValue> {
+    contracts::table::kv_retirement::watermark(item).map_err(super::storage::map_table_err)
 }
 
 pub(super) struct Publication {
@@ -85,54 +71,26 @@ pub(super) struct GenerationSlots {
 }
 
 impl KvEngine {
-    /// Only the cutover may interpret M as metadata. Read the whole item even
-    /// for projected commands, and never return its contents to the caller.
-    /// A concurrent adopter can publish R between the initial miss and M read.
-    fn cutover(&self, pk: &str, mut item: Item) -> Result<u64, RespValue> {
-        for _ in 0..MAX_TX_CONFLICT_RETRIES {
-            if let Some(high) = watermark(&item)? {
-                return Ok(high);
-            }
-            let mut old = schema::parse_meta(item)?;
-            let high = self.highest_retained_version(pk)?.max(old.version);
-            let actions = vec![
-                self.watermark_put(pk, high, schema::meta_cas_condition(Some(&old))),
-                TransactWriteAction::Put {
-                    table_id: self.table_id(),
-                    item: schema::meta_item(pk.to_owned(), &mut old),
-                    condition: Some(schema::attr_not_exists_condition()),
-                },
-            ];
-            match self.transact_write_cond(actions) {
-                Ok(()) => return Ok(high),
-                Err(WriteErr::Conflict) => {
-                    item = self
-                        .get_item(schema::table_key(pk, WATERMARK_SK))?
-                        .ok_or_else(conflict_err)?;
-                }
-                Err(WriteErr::Fatal(e)) => return Err(e),
-            }
-        }
-        Err(conflict_err())
-    }
-
     pub(super) fn root_item(
         &self,
         pk: &str,
         projection: Option<String>,
     ) -> Result<Option<Item>, RespValue> {
-        let key = schema::table_key(pk, META_SK);
-        if let Some(root) = self.read_item(key.clone(), projection.clone())? {
-            return Ok(Some(root));
+        let root = self.read_item(schema::table_key(pk, META_SK), projection)?;
+        if root.is_none() {
+            // Only a valid permanent mark or an unused slot can prove absence.
+            self.read_mark(pk)?;
         }
-        let Some(item) = self.get_item(schema::table_key(pk, WATERMARK_SK))? else {
-            return Ok(None);
-        };
-        self.cutover(pk, item)?;
-        self.read_item(key, projection)
+        Ok(root)
     }
 
-    // Bound transient legacy payloads even when every key needs adoption.
+    fn read_mark(&self, pk: &str) -> Result<Option<u64>, RespValue> {
+        self.get_item(schema::table_key(pk, WATERMARK_SK))?
+            .as_ref()
+            .map(watermark)
+            .transpose()
+    }
+
     fn read_marks(&self, keys: &[TableKey]) -> Result<BTreeMap<String, u64>, RespValue> {
         let mut marks = BTreeMap::new();
         for chunk in
@@ -143,7 +101,7 @@ impl KvEngine {
                     return Err(RespValue::error("ERR missing partition key"));
                 };
                 let pk = pk.clone();
-                let high = self.cutover(&pk, item)?;
+                let high = watermark(&item)?;
                 marks.insert(pk, high);
             }
         }
@@ -156,7 +114,7 @@ impl KvEngine {
         projection: Option<&str>,
         absent: &mut BTreeMap<String, Option<u64>>,
     ) -> Result<Vec<Item>, RespValue> {
-        let mut rows = self.read_batch(keys, projection)?;
+        let rows = self.read_batch(keys, projection)?;
         let seen: HashSet<_> = rows
             .iter()
             .filter_map(|row| match row.get(ATTR_PK) {
@@ -174,12 +132,6 @@ impl KvEngine {
             })
             .collect();
         let marks = self.read_marks(&missing)?;
-        let moved: Vec<_> = marks
-            .keys()
-            .map(|pk| schema::table_key(pk, META_SK))
-            .collect();
-        // Recheck R after observing M, including concurrent adoption.
-        rows.extend(self.read_batch(&moved, projection)?);
         for key in missing {
             if let KeyScalar::String(pk) = key.pk {
                 let high = marks.get(&pk).copied();
@@ -225,17 +177,10 @@ impl KvEngine {
                 root: schema::meta_cas_condition(prev),
             });
         }
-        self.plan_publication(
-            pk,
-            prev,
-            self.get_item(schema::table_key(pk, WATERMARK_SK))?
-                .map(|item| watermark(&item)?.ok_or_else(conflict_err))
-                .transpose()?,
-        )
+        self.plan_publication(pk, prev, self.read_mark(pk)?)
     }
 
-    /// The transaction checks both observations. Replan if they straddle
-    /// adoption or a new generation.
+    /// Retry if the two observations straddle publication.
     pub(super) fn generation_slots<'a>(
         &self,
         order: impl Iterator<Item = &'a String>,
@@ -308,12 +253,11 @@ impl KvEngine {
                 )
             }
             None => {
-                // If an old writer raced an absent observation, the M absence
-                // guard fails, forcing a fresh command plan.
-                let max = self
-                    .highest_retained_version(pk)?
-                    .max(prev.map_or(0, |m| m.version));
-                (max, schema::attr_not_exists_condition())
+                if prev.is_some() {
+                    return Err(RespValue::error("ERR missing generation watermark"));
+                }
+                self.require_empty_partition(pk)?;
+                (0, schema::attr_not_exists_condition())
             }
         };
         let high = highest

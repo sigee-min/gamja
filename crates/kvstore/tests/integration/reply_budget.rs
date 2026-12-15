@@ -560,6 +560,7 @@ fn malformed_watermarks_fail_identically_for_single_batch_and_planning() {
     for high in [
         AttributeValue::S("1".into()),
         AttributeValue::N("-1".into()),
+        AttributeValue::N("0".into()),
     ] {
         let mut row = mark.clone();
         row.insert(HIGH.into(), high);
@@ -633,10 +634,8 @@ fn scan_returns_a_cursor_even_after_an_empty_stripe() {
 }
 
 #[test]
-fn set_preserves_legacy_value_and_rechecks_conditions_after_recreation() {
-    use contracts::table::{
-        AttributeValue, PutItemReq, ReturnValues, TablePort, kv_retirement::HIGH,
-    };
+fn set_rechecks_conditions_after_recreation() {
+    use contracts::table::kv_retirement::HIGH;
     use kvstore::engine::schema;
     let table = Arc::new(InMemoryTablePort::new());
     let clock = Arc::new(MockClock::new(1000));
@@ -649,27 +648,16 @@ fn set_preserves_legacy_value_and_rechecks_conditions_after_recreation() {
     let mut session = SessionState::new(1, "ns", "cl", false);
     let pk = schema::data_pk(&session.keyspace(), b"k").unwrap();
     assert_eq!(
-        exec(&engine, &mut session, &["SET", "k", "legacy", "PX", "1"]),
+        exec(&engine, &mut session, &["SET", "k", "initial", "PX", "1"]),
         RespValue::ok()
     );
-    let mut old = table.get_raw_row(&pk, schema::META_SK).unwrap();
-    assert!(table.delete_raw_row(&pk, schema::META_SK));
-    old.insert("sk".into(), AttributeValue::S(schema::WATERMARK_SK.into()));
-    table
-        .put_item(&PutItemReq {
-            table_id: TableId(99),
-            item: old,
-            condition: None,
-            return_values: ReturnValues::None,
-        })
-        .unwrap();
     assert_eq!(
         exec(&engine, &mut session, &["SET", "k", "bad", "NX"]),
         RespValue::Null
     );
     assert_eq!(
         exec(&engine, &mut session, &["GET", "k"]),
-        RespValue::bulk("legacy")
+        RespValue::bulk("initial")
     );
     clock.advance_ms(1);
     assert_eq!(

@@ -35,8 +35,19 @@ pub fn parse_subrow_version(sk: &str) -> Option<u64> {
     u64::from_str_radix(hex, 16).ok()
 }
 
-/// The task key includes the original incarnation even for adopted roots
-/// whose incarnation predates the numeric generation allocator.
+/// A permanent watermark has no payload, TTL or root metadata.
+pub fn watermark(item: &Item) -> Result<u64> {
+    let high = number(item, HIGH)?;
+    if high == 0
+        || item.len() != 3
+        || !matches!(item.get(ATTR_PK), Some(AttributeValue::S(_)))
+        || !matches!(item.get(ATTR_SK), Some(AttributeValue::S(sk)) if sk == WATERMARK_SK)
+    {
+        return Err(Error::corruption("invalid KVStore watermark"));
+    }
+    Ok(high)
+}
+
 pub struct Retirement {
     pub incarnation: u128,
     pub through: u64,

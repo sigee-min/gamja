@@ -302,9 +302,6 @@ impl PlatformTableAutopilotStore {
     }
 
     pub(super) fn restore_records(&self, row: &Item, revision: u64) -> Save<PersistedEngineState> {
-        if !row.contains_key("digest") {
-            return decode(payload(row)?);
-        }
         let cp = Self::read_checkpoint(row, revision)?;
         let state = PersistedEngineState {
             asks: cp
@@ -351,12 +348,7 @@ impl PlatformTableAutopilotStore {
             return Err("stale effect reservation".into());
         }
         let mut cp = match row {
-            Some(row) if row.contains_key("digest") => Self::read_checkpoint(&row, fence.revision)?,
-            Some(row) => {
-                let mut legacy: PersistedEngineState = decode(payload(&row)?)?;
-                legacy.outbox = Some(event.clone());
-                return self.commit(fence, StateWrite::Snapshot(&legacy));
-            }
+            Some(row) => Self::read_checkpoint(&row, fence.revision)?,
             None => Checkpoint {
                 version: 1,
                 approval_window: Some(Default::default()),
@@ -423,20 +415,15 @@ impl PlatformTableAutopilotStore {
             return Err("stale engine state".into());
         }
         let prior = match row.as_ref() {
-            Some(row) if row.contains_key("digest") => Self::read_checkpoint(row, fence.revision)?,
-            _ => Checkpoint::default(),
+            Some(row) => Self::read_checkpoint(row, fence.revision)?,
+            None => Checkpoint::default(),
         };
         let mut cache = std::mem::take(&mut *self.cache.lock());
         cache.cards.retain(|_, (id, _)| id.strong_count() != 0);
         cache
             .prescriptions
             .retain(|_, (id, _)| id.strong_count() != 0);
-        let previous_sequence = match row.as_ref() {
-            Some(row) if !row.contains_key("digest") => {
-                decode::<PersistedEngineState>(payload(row)?)?.next_card_seq
-            }
-            _ => prior.next_card_seq,
-        };
+        let previous_sequence = prior.next_card_seq;
         let mut writer = Writer {
             store: self,
             fence,

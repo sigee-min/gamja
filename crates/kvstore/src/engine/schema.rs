@@ -243,7 +243,7 @@ pub fn decode_key_bytes(encoded: &str) -> Result<Vec<u8>, RespValue> {
 }
 
 pub use contracts::table::kv_retirement::parse_subrow_version;
-pub(super) use contracts::table::kv_retirement::{HASH, LIST, SET, SUBROW_PREFIXES, ZM, ZS};
+pub(super) use contracts::table::kv_retirement::{HASH, LIST, SET, ZM, ZS};
 
 /// Build data partition key `d:{ns}:{cluster}:{db}:{key_hex}` with strict length validation.
 pub fn data_pk(ks: &Keyspace, key: &[u8]) -> Result<String, RespValue> {

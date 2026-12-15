@@ -275,7 +275,7 @@ fn journal_preflight_bounds_strong_reads_and_fences() {
     };
     let plan = |entries, expected| {
         let mut header = Header {
-            blockers: Some(0),
+            blockers: 0,
             ..Default::default()
         };
         let before = runtime.bridge().read_fences_total();
@@ -549,7 +549,7 @@ fn crash_before_publish() {
                 vec![publish(1, "id")],
                 &mut vec![],
                 &mut Header {
-                    blockers: Some(0),
+                    blockers: 0,
                     ..Header::default()
                 },
             )
@@ -1268,9 +1268,82 @@ fn blocker_count_survives_reopen_and_failed_journal() {
     )
     .unwrap();
     assert_eq!(
-        invoke(&svc, &t, commit).unwrap_err(),
+        invoke(&svc, &t, commit.clone()).unwrap_err(),
         StateError::PendingNotEmpty(40)
     );
+    for start in [0, 10, 20, 30] {
+        invoke(
+            &svc,
+            &t,
+            submit(
+                (start..start + 10)
+                    .map(|i| JournalEntry::Retired {
+                        addr: addr(i),
+                        id: format!("old{i}").into(),
+                    })
+                    .collect(),
+            ),
+        )
+        .unwrap();
+    }
+    drop(svc);
+    f.reopen_clean();
+    let svc = Service::new(f.tables());
+    PAGES.set(0);
+    invoke(&svc, &t, commit).unwrap();
+    assert_eq!(PAGES.take(), 0);
+}
+
+#[test]
+fn missing_blocker_count_rejects_replay_without_scanning_or_rewriting() {
+    let mut f = K4Fixture::open_new(1000);
+    let t = target("missing-count");
+    let (lease, bytes) = {
+        let svc = Service::new(f.tables());
+        let lease = acquire(&svc, &t, false);
+        let id = svc.table_id().unwrap();
+        let table = svc.router.engine_for_table(id).unwrap();
+        let db = Db {
+            table: table.as_ref(),
+            id,
+            t: &t,
+        };
+        let mut value = serde_json::to_value(db.header().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            value.as_object_mut().unwrap().remove("blockers"),
+            Some(serde_json::json!(0))
+        );
+        let bytes = pack(&value).unwrap();
+        let action = db.write(db.dep(), Some(bytes.clone()), None);
+        table
+            .transact_write(&contracts::table::TransactWriteReq::untokenized(vec![
+                action,
+            ]))
+            .unwrap();
+        (lease, bytes)
+    };
+    f.reopen_clean();
+    let svc = Service::new(f.tables());
+    PAGES.set(0);
+    let error = invoke(
+        &svc,
+        &t,
+        Operation::Journal {
+            lease,
+            entries: vec![replace(0)],
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{error:?}").contains("blockers"));
+    assert_eq!(PAGES.take(), 0);
+    let id = svc.table_id().unwrap();
+    let table = svc.router.engine_for_table(id).unwrap();
+    let db = Db {
+        table: table.as_ref(),
+        id,
+        t: &t,
+    };
+    assert_eq!(db.get(&db.dep()).unwrap(), Some(bytes));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

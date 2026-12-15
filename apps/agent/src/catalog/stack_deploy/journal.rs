@@ -134,19 +134,16 @@ impl Db<'_> {
                 return Err(storage("journal exceeds transaction limit"));
             }
         }
-        // Defer legacy header initialization until the batch fits.
-        let count = header.blockers.map_or_else(|| self.count_blockers(), Ok)?;
+        let count = header.blockers;
         let pending = if count > before {
             self.pending_before(&changes)?
         } else {
             0
         };
-        header.blockers = Some(
-            count
-                .checked_sub(before + pending)
-                .and_then(|n| n.checked_add(r.pending().len() + r.retiring().len()))
-                .ok_or_else(|| storage("invalid blocker count"))?,
-        );
+        header.blockers = count
+            .checked_sub(before + pending)
+            .and_then(|n| n.checked_add(r.pending().len() + r.retiring().len()))
+            .ok_or_else(|| storage("invalid blocker count"))?;
         let mut actions = Vec::new();
         let mut written = BTreeSet::new();
         for (key, (before, after)) in changes.rows {

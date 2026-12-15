@@ -11,13 +11,10 @@ use contracts::{
         AutoRagEventKind, AutoRagObjectEvent, ReconcileBucketAutoIndexResp,
         bucket_auto_index_policy_id,
     },
-    table::TableName,
     validation::validate_bucket_name,
 };
 use model::{Error, Result, io, time::now_ms};
-use std::{
-    cmp::Ordering, collections::VecDeque, sync::Arc, sync::atomic::Ordering as AtomicOrdering,
-};
+use std::{cmp::Ordering, collections::VecDeque, sync::Arc};
 
 const RECONCILE_PAGE_SIZE: usize = 256;
 
@@ -40,8 +37,8 @@ impl AutoRagRuntime {
     ) -> Result<ReconcileBucketAutoIndexResp> {
         let policy_id = bucket_auto_index_policy_id(bucket)?;
         let (policy, mut job, expected_epoch) = {
-            let mut epoch = self.policy_gate.write();
-            let mut policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
+            let epoch = self.policy_gate.read();
+            let policy = self.get_policy(&policy_id)?.ok_or(Error::NotFound)?;
             self.check_binding(&policy)?;
             if policy.source_bucket != bucket {
                 return Err(Error::NotFound);
@@ -57,24 +54,9 @@ impl AutoRagRuntime {
             {
                 self.finish_initial_create(&policy, &intent)?;
             }
-            let job = match worker.get_bucket_job(bucket)? {
-                Some(job) => job,
-                None => {
-                    self.check_unshared_bucket_table(&policy_id, &policy.target_table)?;
-                    let name = TableName::parse(&policy.target_table)?;
-                    let schema = self.catalog_port().get_table_by_name(&name)?;
-                    let observed = policy;
-                    policy = self.trusted_legacy_policy(&observed, None)?;
-                    if let Some(binding) = &observed.binding {
-                        policy.binding = Some(binding.next_revision()?);
-                    }
-                    let job = self.adopt_legacy_bucket_job(&policy, &schema)?;
-                    worker.put_bucket_policy_and_job(&policy, &job, Some(&observed))?;
-                    *epoch = epoch.saturating_add(1);
-                    self.policy_epoch.store(*epoch, AtomicOrdering::Release);
-                    job
-                }
-            };
+            let job = worker
+                .get_bucket_job(bucket)?
+                .ok_or_else(|| super::bucket_toggle::unowned_table(&policy.target_table))?;
             (policy, job, *epoch)
         };
         if let BucketBinding::Broken(err) = self.recover_bucket_binding(&policy, &mut job)? {
@@ -93,10 +75,6 @@ impl AutoRagRuntime {
         let worker = self.worker_for_policy(&policy, expected_epoch)?;
         let active_gen = job.active_generation;
         let active_table_id = job.active_table_id;
-        if active_gen == 0 {
-            worker.seed_legacy_bucket_doc_metadata(&policy)?;
-        }
-
         let mut bucket_cursor: Option<String> = None;
         let mut bucket_eof = false;
         let mut bucket_buf: VecDeque<AutoRagListedObject> = VecDeque::new();

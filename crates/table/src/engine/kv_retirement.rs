@@ -8,7 +8,7 @@ use crate::keys;
 use contracts::{
     slab::release_intent::build_release_intent_entry,
     table::{
-        AttributeValue, Item, KeyScalar, TableId, TableKey, TableSchema, kv_retirement::*,
+        AttributeValue, KeyScalar, TableId, TableKey, TableSchema, kv_retirement::*,
         platform_specs::KVSTORE_DATA_TABLE,
     },
 };
@@ -28,7 +28,7 @@ pub(crate) fn slot(pk: &KeyScalar, sk: &str) -> TableKey {
 pub(crate) fn high(tx: &TableWriteTx, id: TableId, pk: &KeyScalar) -> Result<u64> {
     let (mark, _) = load_row_tx(tx, id, &slot(pk, WATERMARK_SK))?
         .ok_or_else(|| Error::corruption("missing KVStore watermark"))?;
-    number(&mark, HIGH)
+    watermark(&mark)
 }
 
 pub(crate) fn family(id: TableId, pk: &KeyScalar, tag: &str) -> Result<Vec<u8>> {
@@ -42,37 +42,6 @@ pub(crate) fn generation(key: &TableKey) -> Result<u64> {
         return Err(Error::corruption("invalid collection sort key"));
     };
     parse_subrow_version(sk).ok_or_else(|| Error::corruption("invalid collection generation"))
-}
-
-/// TTL can reach an old M root before any gateway adopts it. Replace it
-/// directly with the permanent mark in the same transaction as its task.
-pub(crate) fn expire_legacy(
-    tx: &mut TableWriteTx,
-    id: TableId,
-    key: &TableKey,
-    old: &Item,
-) -> Result<Item> {
-    let pk = &key.pk;
-    let KeyScalar::String(name) = pk else {
-        return Err(Error::corruption("invalid KVStore partition"));
-    };
-    let mut through = number(old, ATTR_VERSION)?;
-    for tag in SUBROW_PREFIXES {
-        let start = family(id, pk, tag)?;
-        let end = keys::prefix_end(&start);
-        let snap = tx.snapshot_ref().ok_or(Error::NotFound)?;
-        if let Some((raw, _)) = snap.scan_reverse(end.as_deref(), 1)?.entries.first()
-            && raw.starts_with(&start)
-        {
-            through = through.max(generation(&keys::decode_row_key(id, raw)?)?);
-        }
-    }
-    enqueue(tx, id, pk, Retirement::from_root(old, through)?)?;
-    Ok(Item::from([
-        (ATTR_PK.into(), AttributeValue::S(name.clone())),
-        (ATTR_SK.into(), AttributeValue::S(WATERMARK_SK.into())),
-        (HIGH.into(), AttributeValue::N(through.to_string())),
-    ]))
 }
 
 fn enqueue(tx: &mut TableWriteTx, id: TableId, pk: &KeyScalar, task: Retirement) -> Result<()> {
@@ -148,29 +117,17 @@ pub(super) fn project(tx: &mut TableWriteTx, t: &ItemTransition<'_>) -> Result<(
     let Some(KeyScalar::String(sk)) = &t.key.sk else {
         return Ok(());
     };
-    // First publication can discover orphaned rows. A legacy root
-    // adopted in place may also have older children, even for strings.
-    // Never include the generation being published in the scan.
-    if sk == WATERMARK_SK
-        && let Some(mark) = t.new_item
-        && mark.contains_key(HIGH)
-    {
-        let next = match t.old.item.as_ref() {
-            None => number(mark, HIGH)?,
-            Some(old) if !old.contains_key(HIGH) => number(old, ATTR_VERSION)?,
-            Some(_) => return Ok(()),
-        };
-        if next > 1 {
-            enqueue(
-                tx,
-                id,
-                pk,
-                Retirement {
-                    incarnation: u128::from(next - 1),
-                    through: next - 1,
-                },
-            )?;
+    if sk == WATERMARK_SK {
+        let next = watermark(
+            t.new_item
+                .ok_or_else(|| Error::corruption("cannot remove KVStore watermark"))?,
+        )?;
+        if let Some(old) = &t.old.item
+            && watermark(old)? >= next
+        {
+            return Err(Error::corruption("non-increasing KVStore watermark"));
         }
+        return Ok(());
     }
     if sk != META_SK {
         return Ok(());

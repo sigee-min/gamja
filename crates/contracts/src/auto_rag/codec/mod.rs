@@ -483,6 +483,15 @@ mod tests {
             decode_bucket_job,
         )?;
 
+        let encoded = encode_bucket_job(&job)?;
+        let magic = AUTO_RAG_JOB_MAGIC;
+        // Reseal without ownership and activation, or partway through retirement.
+        for missing in [20, 19, 11, 2, 1] {
+            let body = &encoded[magic.len()..encoded.len() - 32 - missing];
+            let truncated = model::binary::seal_blake3_frame(magic, body);
+            assert!(decode_bucket_job(&truncated).is_err());
+        }
+
         let intent = crate::auto_rag::BucketAutoIndexCreationIntent {
             target_table: "docs_rag".into(),
             incarnation: 42,

@@ -22,7 +22,6 @@ impl AutoRagWorker {
         &self,
         policy: &'a AutoRagPolicy,
         target_table_id: TableId,
-        preserve_existing: bool,
     ) -> Result<impl Fn(&DocChunkIndexRecord, Option<&str>, &str, &str, u64) -> bool + 'a> {
         let schema = self.table_target.get_table_schema_by_id(target_table_id)?;
         let cdc = self.fastcdc;
@@ -40,9 +39,8 @@ impl AutoRagWorker {
                     Some(cdc),
                 );
                 record.permits_reuse(&policy.policy_id, &policy.source_bucket, key, derivation)
-                    && (preserve_existing
-                        || (size <= policy.max_object_bytes
-                            && record.source_etag.as_deref() == Some(etag)))
+                    && size <= policy.max_object_bytes
+                    && record.source_etag.as_deref() == Some(etag)
             },
         )
     }

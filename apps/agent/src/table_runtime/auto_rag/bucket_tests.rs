@@ -981,14 +981,6 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
     rt.drain_bucket_jobs(64)?;
     let tid = engine.get_table_schema_by_name(&tname)?.id;
 
-    // Simulate a legacy manifest without ordered metadata for an object that disappears.
-    fx.owner.raw_store().commit_kv_ops(
-        &[volume::KvOp::Delete(
-            b"\x82rag_doc/bucket.docs/g0/k-000.txt",
-        )],
-        Duration::from_secs(1),
-    )?;
-
     // Suppress events: delete exactly 100 objects, add 5 new objects, and mutate 3 ETags directly.
     for i in 0..100 {
         reader.remove("docs", &format!("k-{i:03}.txt"));
@@ -1034,6 +1026,16 @@ fn ac3_suppressed_event_deletes_and_reconcile() -> Result<()> {
             1
         );
     }
+    // A manifest alone cannot authorize an orphan deletion or recreate ordered metadata.
+    let doc = b"\x82rag_doc/bucket.docs/g0/k-100.txt";
+    let store = fx.owner.raw_store();
+    assert_eq!(count_store_prefix(&store, doc)?, 1);
+    store.commit_kv_ops(&[volume::KvOp::Delete(doc)], Duration::from_secs(1))?;
+    reader.remove("docs", "k-100.txt");
+    let report = rt.reconcile_bucket_auto_index("docs")?;
+    assert_eq!(report.deleted_orphans, 0);
+    assert_eq!(count_store_prefix(&store, doc)?, 0);
+    assert_eq!(query_doc_chunks(&engine, tid, "docs", "k-100.txt")?, 1);
     Ok(())
 }
 
@@ -1272,7 +1274,7 @@ fn put_event(bucket: &str, key: &str) -> CloudEvent {
 }
 
 #[test]
-fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
+fn missing_job_never_authorizes_adoption_or_cleanup() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("adoption.img"), 64 << 20)?;
     let engine = fx.tr.engine().clone();
@@ -1328,24 +1330,24 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
         );
 
         let prior = rt.get_policy(&policy.policy_id)?.unwrap().binding.unwrap();
+        assert!(rt.get_bucket_auto_index(bucket).is_err());
         if via_put {
-            let status = rt.put_bucket_auto_index(&put_req(bucket, true))?;
-            assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
+            assert!(rt.put_bucket_auto_index(&put_req(bucket, true)).is_err());
         }
-        let report = rt.reconcile_bucket_auto_index(bucket)?;
-        assert_eq!(report.deleted_orphans, 1);
+        assert!(rt.reconcile_bucket_auto_index(bucket).is_err());
+        assert!(rt.put_bucket_auto_index(&put_req(bucket, false)).is_err());
+        assert!(rt.delete_bucket_auto_index(bucket).is_err());
         assert_eq!(
             rt.get_policy(&policy.policy_id)?.unwrap().binding,
-            Some(prior.next_revision()?)
+            Some(prior)
         );
-        assert_eq!(
+        assert!(rt.zero_egress_worker().get_bucket_job(bucket)?.is_none());
+        assert!(
             rt.zero_egress_worker()
-                .get_bucket_job(bucket)?
-                .ok_or(Error::NotFound)?
-                .active_table_id,
-            tid
+                .list_indexed_docs_page(&policy.policy_id, 0, None, 1)?
+                .is_empty()
         );
-        assert_eq!(query_doc_chunks(&engine, tid, bucket, "deleted.txt")?, 0);
+        assert_eq!(query_doc_chunks(&engine, tid, bucket, "deleted.txt")?, 1);
         let manifest_prefix = [
             b"\x82rag_idx/".as_slice(),
             policy.policy_id.as_bytes(),
@@ -1354,7 +1356,7 @@ fn same_bucket_legacy_index_adopts_on_put_and_reconcile() -> Result<()> {
         .concat();
         assert_eq!(
             count_store_prefix(&fx.owner.raw_store(), &manifest_prefix)?,
-            0
+            1
         );
     }
     Ok(())
@@ -1421,6 +1423,10 @@ fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Resu
         return_values: ReturnValues::None,
     })?;
 
+    let policy = rag.get_policy(&policy.policy_id)?.unwrap();
+    let mut job = AutoRagRuntime::fresh_job(&policy, tid, 1, 1);
+    job.owned = false;
+    rag.zero_egress_worker().put_bucket_job(&job)?;
     let status = rag.put_bucket_auto_index(&put_req("borrowed", true))?;
     assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
     assert_eq!(status.provider_id.as_deref(), Some("prov-a"));
@@ -1462,7 +1468,7 @@ fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Resu
         rag.delete_bucket_auto_index("borrowed").unwrap_err(),
     ] {
         assert!(matches!(error, Error::Conflict(message)
-            if message.starts_with("AutoIndexLegacyTableNotOwned:") && message.contains("new target_table")));
+            if message.starts_with("AutoIndexTableConflict:") && message.contains(&policy.target_table)));
     }
     assert_eq!(
         rag.reconcile_bucket_auto_index("borrowed")?.deleted_orphans,
@@ -1521,7 +1527,7 @@ fn borrowed_legacy_table_keeps_mixed_rows_and_resumes_partial_backfill() -> Resu
 }
 
 #[test]
-fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
+fn ordinary_policy_accepts_live_ingest_without_adoption() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("empty-legacy.img"), 64 << 20)?;
     let engine = fx.tr.engine();
@@ -1534,12 +1540,15 @@ fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
     schema.vector_indexes[0].nlist = 4;
     engine.create_table(&schema)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
-    assert_eq!(
-        rag.put_bucket_auto_index(&put_req("empty-legacy", true))?
-            .state,
-        BucketAutoIndexPhase::Backfilling
+    assert!(
+        rag.put_bucket_auto_index(&put_req("empty-legacy", true))
+            .is_err()
     );
-    rag.drain_bucket_jobs(4)?;
+    assert!(
+        rag.zero_egress_worker()
+            .get_bucket_job("empty-legacy")?
+            .is_none()
+    );
     assert!(rag.enqueue_cloud_event(
         put_event("empty-legacy", "new.txt"),
         Some(b"new object".to_vec())
@@ -1550,7 +1559,7 @@ fn empty_legacy_index_accepts_live_ingest_after_adoption() -> Result<()> {
 }
 
 #[test]
-fn disabled_legacy_policy_adopts_existing_table_on_enable() -> Result<()> {
+fn disabled_policy_without_reservation_cannot_claim_existing_table() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let fx = SingleNodeFixture::create(&dir.path().join("disabled-legacy.img"), 64 << 20)?;
     let engine = fx.tr.engine();
@@ -1562,13 +1571,16 @@ fn disabled_legacy_policy_adopts_existing_table_on_enable() -> Result<()> {
     engine.create_table(&default_rag_table_schema(table_id, &policy)?)?;
     rag.upsert_policy(&policy, UpsertPrecondition::Any)?;
 
-    let status = rag.put_bucket_auto_index(&put_req(bucket, true))?;
-    assert!(status.enabled);
-    assert_eq!(status.state, BucketAutoIndexPhase::Backfilling);
-    assert_eq!(status.provider_id.as_deref(), Some("prov-a"));
-    let job = rag.zero_egress_worker().get_bucket_job(bucket)?.unwrap();
-    assert_eq!(job.active_table_id, table_id);
-    assert!(!job.owned);
+    assert!(rag.put_bucket_auto_index(&put_req(bucket, true)).is_err());
+    assert!(rag.delete_bucket_auto_index(bucket).is_err());
+    assert!(!rag.get_policy(&policy.policy_id)?.unwrap().enabled);
+    assert!(rag.zero_egress_worker().get_bucket_job(bucket)?.is_none());
+    assert_eq!(
+        engine
+            .get_table_schema_by_name(&TableName::parse(&policy.target_table)?)?
+            .id,
+        table_id
+    );
     Ok(())
 }
 

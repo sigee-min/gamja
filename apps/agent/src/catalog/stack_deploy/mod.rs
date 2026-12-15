@@ -105,7 +105,7 @@ struct Header {
     revision: String,
     #[serde(default)]
     destroy: bool,
-    blockers: Option<usize>,
+    blockers: usize,
     last_journal: Option<stack::engine::Digest>,
     released: Option<Lease>,
     summary: Summary,
@@ -155,11 +155,8 @@ impl Header {
     }
 
     fn settle(&mut self) -> Result<()> {
-        let count = self
-            .blockers
-            .ok_or_else(|| storage("missing blocker count"))?;
-        if count != 0 {
-            return Err(StateError::PendingNotEmpty(count));
+        if self.blockers != 0 {
+            return Err(StateError::PendingNotEmpty(self.blockers));
         }
         self.summary.state = Status::Idle;
         self.summary.manager.clone_from(&self.candidate);
@@ -258,18 +255,6 @@ impl Db<'_> {
             Journal { .. } | FinalizeUnchanged { .. } | Commit { .. }
         ) {
             h.require_apply()?;
-        }
-        if h.blockers.is_none()
-            && matches!(
-                op,
-                AcquireLease { .. } | Commit { .. } | FinalizeUnchanged { .. }
-            )
-        {
-            h.blockers = Some(if previous.is_none() {
-                0
-            } else {
-                self.count_blockers()?
-            });
         }
         let deadline = h.lease.as_ref().map(|l| l.expires_at_ms);
         match op {

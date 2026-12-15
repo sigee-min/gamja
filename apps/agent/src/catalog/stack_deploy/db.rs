@@ -76,35 +76,6 @@ impl Db<'_> {
         start: Option<&str>,
         limit: usize,
     ) -> Result<(Vec<Item>, Option<String>)> {
-        self.query_page(prefix, start, limit, None)
-    }
-
-    // Initialize headers written before transactional blocker accounting.
-    pub fn count_blockers(&self) -> Result<usize> {
-        let mut count = 0;
-        for kind in ["pend", "ret"] {
-            let prefix = self.prefix(kind);
-            let mut cursor = None;
-            loop {
-                let (rows, next) =
-                    self.query_page(&prefix, cursor.as_deref(), 100, Some("sk".into()))?;
-                count += rows.len();
-                cursor = next;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-        }
-        Ok(count)
-    }
-
-    fn query_page(
-        &self,
-        prefix: &str,
-        start: Option<&str>,
-        limit: usize,
-        projection_expr: Option<String>,
-    ) -> Result<(Vec<Item>, Option<String>)> {
         #[cfg(test)]
         super::tests::PAGES.set(super::tests::PAGES.get() + 1);
         if start.is_some_and(|s| !s.starts_with(prefix)) {
@@ -124,7 +95,7 @@ impl Db<'_> {
                     ]),
                 },
                 filter: None,
-                projection_expr,
+                projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
                 consistent_read: true,
                 scan_index_forward: true,

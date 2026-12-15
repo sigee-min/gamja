@@ -10,7 +10,7 @@ use contracts::{
     auto_rag::{
         AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy, BucketAutoIndexJobRecord,
         DocChunkIndexRecord, GenerationRetirement, MAX_AUTO_RAG_OBJECT_BYTES, PendingGeneration,
-        RetiringGeneration, auto_index_legacy_table_not_owned,
+        RetiringGeneration,
     },
     table::{MAX_BATCH_WRITE_ITEMS, TableId, TableName},
 };
@@ -128,7 +128,6 @@ impl AutoRagRuntime {
                 &reader,
                 &objects,
                 (pending.table_id, pending.generation),
-                false,
             )?;
             if fail_count > 0 {
                 // Keep this page's checkpoint until all eligible objects are indexed.
@@ -204,7 +203,6 @@ impl AutoRagRuntime {
                 &reader,
                 &objects,
                 (job.active_table_id, job.active_generation),
-                !job.owned,
             )?;
             job.backfill_indexed = job.backfill_indexed.saturating_add(ok_count);
             job.backfill_failed = job.backfill_failed.saturating_add(fail_count);
@@ -333,7 +331,7 @@ impl AutoRagRuntime {
         pending: PendingGeneration,
     ) -> Result<()> {
         if !job.owned {
-            return Err(auto_index_legacy_table_not_owned(&job.target_table));
+            return Err(super::bucket_toggle::unowned_table(&job.target_table));
         }
         let activated_at = self
             .catalog_port()
@@ -390,7 +388,6 @@ impl AutoRagRuntime {
         reader: &Arc<dyn AutoRagObjectReader>,
         objects: &[AutoRagListedObject],
         target: (TableId, u64),
-        preserve_existing: bool,
     ) -> Result<(u64, u64)> {
         let (target_table_id, generation) = target;
         let matched: Vec<AutoRagListedObject> = objects
@@ -402,7 +399,7 @@ impl AutoRagRuntime {
             return Ok((0, 0));
         }
 
-        let can_skip = worker.backfill_can_skip(policy, target_table_id, preserve_existing)?;
+        let can_skip = worker.backfill_can_skip(policy, target_table_id)?;
         let key_refs: Vec<&str> = matched.iter().map(|o| o.key.as_str()).collect();
         let existing = worker.get_index_records_for_generation(
             &policy.policy_id,

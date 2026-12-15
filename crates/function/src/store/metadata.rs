@@ -50,11 +50,9 @@ impl PlatformFunctionMetadataStore {
     /// Resolve and provision the canonical Function platform tables. This performs blocking I/O.
     pub fn new(client: PlatformTableClient) -> FunctionResult<Self> {
         let open = |spec| RowTable::new(&client, spec);
-        let functions = open(function_functions_spec())?.with_function_generation();
-        let versions = open(function_versions_spec())?.with_version_generation(functions.clone());
         Ok(Self {
-            functions,
-            versions,
+            functions: open(function_functions_spec())?,
+            versions: open(function_versions_spec())?,
             aliases: open(function_aliases_spec())?,
             event_invoke_configs: open(function_event_invoke_configs_spec())?,
             event_source_mappings: open(function_event_source_mappings_spec())?,
