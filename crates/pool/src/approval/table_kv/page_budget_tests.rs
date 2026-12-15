@@ -275,6 +275,29 @@ impl RoutedCluster {
         }
         Ok((coord, peers))
     }
+
+    fn finish_primary(
+        &self,
+        followers: &[Arc<ReplicaApplier>],
+        committed_order: u64,
+    ) -> Result<()> {
+        // Shutdown queues the final read fence and a barrier behind each peer's appends.
+        self.routers[0]
+            .demote_all_to_follower()
+            .expect("primary")
+            .shutdown();
+        for follower in followers {
+            assert_eq!(follower.last_log().order, committed_order);
+            assert_eq!(
+                follower.replicated_log().committed_floor()?,
+                committed_order,
+                "replica {:?} held {} but missed the commit fence",
+                follower.replica_id(),
+                follower.last_log().order
+            );
+        }
+        Ok(())
+    }
 }
 
 fn assert_over_budget(job: Completion) {
@@ -315,28 +338,10 @@ fn release_lagging_peer(
     release.send(()).unwrap();
 }
 
-fn wait_for_prefix(follower: &ReplicaApplier, target: u64) {
-    let start = std::time::Instant::now();
-    loop {
-        let held = follower.last_log().order;
-        if held >= target {
-            return;
-        }
-        assert!(
-            start.elapsed() < PEER_TIMEOUT,
-            "replica {:?} still holds order {held}, expected {target}",
-            follower.replica_id()
-        );
-        std::thread::yield_now();
-    }
-}
-
-fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
-    let (rejected_frame, rejected_keys) = over_budget_frame();
-    let cluster = RoutedCluster::open(dir)?;
-    // Stall the future primary. The other follower can still form a majority.
-    let (entered, blocked) = mpsc::channel();
-    let (coord, followers) = cluster.attach_with(dir, 0, AuthorityTerm(1), |inner| {
+fn stall_first_follower(
+    entered: mpsc::Sender<mpsc::Sender<()>>,
+) -> impl Fn(Arc<ReplicaApplier>) -> Arc<dyn QuorumReplica> {
+    move |inner| {
         if inner.replica_id() == rep_id(2) {
             Arc::new(GatedPeer {
                 inner,
@@ -346,7 +351,16 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
         } else {
             inner
         }
-    })?;
+    }
+}
+
+fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
+    let (rejected_frame, rejected_keys) = over_budget_frame();
+    let cluster = RoutedCluster::open(dir)?;
+    // Stall the future primary. The other follower can still form a majority.
+    let (entered, blocked) = mpsc::channel();
+    let (coord, followers) =
+        cluster.attach_with(dir, 0, AuthorityTerm(1), stall_first_follower(entered))?;
     let start_order = cluster.roots[0].last_order();
     let primary = &cluster.writers[0];
     let left = submit(primary, 1, encode(&[TableKvOp::Put(LEFT, b"ok")]))?;
@@ -368,24 +382,7 @@ fn routed_replay(dir: &Path, reject: bool) -> Result<[u64; 3]> {
     assert_eq!(cluster.roots[0].last_order(), start_order + 2);
     assert_eq!(committed_order, start_order + 2);
     release_lagging_peer(&followers[0], blocked, committed_order);
-    for follower in &followers {
-        wait_for_prefix(follower, committed_order);
-    }
-    // Deliver the commit fence through the normal primary handoff.
-    cluster.routers[0]
-        .demote_all_to_follower()
-        .expect("primary")
-        .shutdown();
-    for follower in &followers {
-        assert_eq!(follower.last_log().order, committed_order);
-        assert_eq!(
-            follower.replicated_log().committed_floor()?,
-            committed_order,
-            "replica {:?} held {} but missed the commit fence",
-            follower.replica_id(),
-            follower.last_log().order
-        );
-    }
+    cluster.finish_primary(&followers, committed_order)?;
     let assert_log = |root: &Runtime| -> Result<()> {
         assert_eq!(root.projected_order(), committed_order);
         assert_eq!(
@@ -1029,19 +1026,12 @@ mod exclusive_deadline {
             rt.commit_conditional_before(1, &frame, bound(31))?,
             KvCommitStatus::ConditionFailed
         );
-        for peer in followers {
-            peer.replicated_log()
-                .commit_through(coord.committed_order())?;
-        }
+        cluster.finish_primary(&followers, coord.committed_order())?;
         for replica in &cluster.writers {
             let store = replica.pool().raw_store();
             assert!(store.get(LEFT)?.is_none());
             assert_eq!(store.get(RIGHT)?.as_deref(), Some(b"ordinary".as_slice()));
         }
-        cluster.routers[0]
-            .demote_all_to_follower()
-            .unwrap()
-            .shutdown();
         Ok(())
     }
 
@@ -1113,15 +1103,7 @@ mod exclusive_deadline {
             }
             set_time(101);
             let expected = verify(rt)?;
-            for follower in followers {
-                follower
-                    .replicated_log()
-                    .commit_through(coord.committed_order())?;
-            }
-            cluster.routers[0]
-                .demote_all_to_follower()
-                .unwrap()
-                .shutdown();
+            cluster.finish_primary(&followers, coord.committed_order())?;
             expected
         };
         let cluster = RoutedCluster::open(dir.path())?;
@@ -1183,20 +1165,39 @@ mod exclusive_deadline {
             rt.commit_conditional_before(4, &frame, bound(43))?,
             KvCommitStatus::Committed
         );
-        for follower in followers {
-            follower
-                .replicated_log()
-                .commit_through(coord.committed_order())?;
-        }
+        cluster.finish_primary(&followers, coord.committed_order())?;
         for replica in &cluster.writers {
             let store = replica.pool().raw_store();
             assert_eq!(store.get(LEFT)?.as_deref(), Some(b"accepted".as_slice()));
             assert!(store.get(RIGHT)?.is_none());
         }
-        cluster.routers[0]
-            .demote_all_to_follower()
-            .unwrap()
-            .shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_drains_an_intent_delayed_past_quorum() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cluster = RoutedCluster::open(dir.path())?;
+        let (entered, blocked) = mpsc::channel();
+        let (coord, followers) = cluster.attach_with(
+            dir.path(),
+            0,
+            AuthorityTerm(1),
+            stall_first_follower(entered),
+        )?;
+        let rt = &cluster.writers[0];
+        let frame = encode(&[TableKvOp::Put(LEFT, b"guarded")]);
+        let mut batch = ValidatedTableKvBatch::new(&rt.pool().raw_store(), frame)?;
+        batch.deadline = Some(deadline::DeadlinePhase::Intent(bound(12)));
+        set_time(99);
+        let intent = submit_validated(rt, 1, batch)?;
+        assert_eq!(rt.dispatch_batch(Duration::ZERO)?, 1);
+        intent.blocking_wait()?;
+
+        let order = coord.committed_order();
+        release_lagging_peer(&followers[0], blocked, order);
+        cluster.finish_primary(&followers, order)?;
+        assert!(cluster.writers[1].pool().raw_store().get(LEFT)?.is_none());
         Ok(())
     }
 
@@ -1206,7 +1207,7 @@ mod exclusive_deadline {
         let frame = encode(&[TableKvOp::Put(LEFT, b"guarded")]);
         {
             let cluster = RoutedCluster::open(dir.path())?;
-            let (_coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
+            let (coord, followers) = cluster.attach(dir.path(), 0, AuthorityTerm(1))?;
             let primary = &cluster.writers[0];
             let mut batch = ValidatedTableKvBatch::new(&primary.pool().raw_store(), frame.clone())?;
             batch.deadline = Some(deadline::DeadlinePhase::Intent(bound(12)));
@@ -1216,14 +1217,7 @@ mod exclusive_deadline {
             assert_eq!(primary.dispatch_batch(Duration::from_secs(3))?, 1);
             assert_eq!(handle.join().unwrap()?, None);
             assert!(primary.pool().raw_store().get(LEFT)?.is_none());
-            for peer in followers {
-                peer.replicated_log()
-                    .commit_through(_coord.committed_order())?;
-            }
-            cluster.routers[0]
-                .demote_all_to_follower()
-                .unwrap()
-                .shutdown();
+            cluster.finish_primary(&followers, coord.committed_order())?;
         }
         let cluster = RoutedCluster::open(dir.path())?;
         for router in &cluster.routers {
@@ -1267,19 +1261,13 @@ mod exclusive_deadline {
             );
             set_time(999);
             let order = coord.committed_order();
-            for follower in &followers {
-                follower.replicated_log().commit_through(order)?;
-            }
+            cluster.finish_primary(&followers, order)?;
             for writer in &cluster.writers {
                 assert_eq!(
                     writer.pool().raw_store().get(LEFT)?.as_deref(),
                     Some(b"original".as_slice())
                 );
             }
-            cluster.routers[0]
-                .demote_all_to_follower()
-                .unwrap()
-                .shutdown();
             followers[0].promote_to_term(AuthorityTerm(2), order)?;
             drop((coord, followers));
             let (_coord, _followers) = cluster.attach(dir.path(), 1, AuthorityTerm(2))?;
