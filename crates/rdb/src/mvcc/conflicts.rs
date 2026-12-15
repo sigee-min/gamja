@@ -5,7 +5,7 @@ use super::{
     outbox::{encode_outbox_key, encode_outbox_record},
 };
 use crate::storage::branch_io::{
-    BranchCommitRequest, CommitOutcome, LogicalMutation, StoreCommitGuard, commit_at,
+    BranchCommitRequest, CommitMode, CommitOutcome, LogicalMutation, StoreCommitGuard, commit_at,
 };
 use contracts::rdb::{RdbError, RdbIsolationLevel, RdbResult, RdbTxId};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -70,7 +70,7 @@ pub(super) fn publish_tx_locked(
             },
         },
         now_ms,
-        false,
+        CommitMode::Transaction,
     )
     .map_err(RdbError::from_model_error)?;
     Ok((outbox_kv, outcome))

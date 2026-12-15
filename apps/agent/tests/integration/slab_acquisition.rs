@@ -1681,26 +1681,19 @@ fn takeover_replays_spilled_cold_manifest_migration() -> Result<()> {
     pair.shutdown()
 }
 
-#[test]
-fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
-    use contracts::{
-        rdb::{RdbPort, RdbSessionContext, RdbValue},
-        slab::release_intent::{RELEASE_INTENT_PREFIX, decode_acquisition_intent},
-        storage::KvDurabilityPort,
-        table::PlatformTableClient,
-        test_support::MemTable,
-    };
+mod clustered_ddl {
+    use super::*;
+    use contracts::{slab::release_intent::RELEASE_INTENT_PREFIX, storage::KvDurabilityPort};
     use gamja_agent::table_runtime::PoolDurabilityBridge;
-    use rdb::{RdbConfig, RdbEngine, RdbStoreRouter};
+    use rdb::RdbStoreRouter;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
     use volume::Store;
-
-    struct Cut {
-        bridge: PoolDurabilityBridge,
-        interrupt: AtomicBool,
+    pub(super) struct Cut {
+        pub(super) bridge: PoolDurabilityBridge,
+        pub(super) interrupt: AtomicBool,
     }
     impl KvDurabilityPort for Cut {
         fn acquisitions(&self) -> Option<&dyn AcquisitionPort> {
@@ -1733,7 +1726,7 @@ fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
             Ok(())
         }
     }
-    struct Router(Arc<Cut>);
+    pub(super) struct Router(pub(super) Arc<Cut>);
     impl RdbStoreRouter for Router {
         fn store_for_shard(&self, _: &[u8]) -> Result<Arc<Store>> {
             Ok(self.0.bridge.runtime().pool().raw_store())
@@ -1746,6 +1739,23 @@ fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
             vec![self.store_for_shard(&[]).unwrap()]
         }
     }
+}
+#[test]
+fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
+    use clustered_ddl::{Cut, Router};
+    use contracts::{
+        rdb::{RdbPort, RdbSessionContext, RdbValue},
+        slab::release_intent::{RELEASE_INTENT_PREFIX, decode_acquisition_intent},
+        table::PlatformTableClient,
+        test_support::MemTable,
+    };
+    use gamja_agent::table_runtime::PoolDurabilityBridge;
+    use rdb::{RdbConfig, RdbEngine};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
     let mut pair = K4ReplicatedAgentPair::start("toast-ddl", 99)?;
     let raw = vec![77; 8192];
     let cid = ContentId::from_bytes(&raw);
@@ -1883,6 +1893,138 @@ fn clustered_ddl_replays_toast_intents_after_promotion() -> Result<()> {
     pair.shutdown()
 }
 
+#[test]
+fn bound_toast_pages_truncate() -> Result<()> {
+    reclaim_pages("TRUNCATE TABLE docs", "postgres")
+}
+#[test]
+fn bound_toast_pages_drop() -> Result<()> {
+    reclaim_pages("DROP TABLE docs", "postgres")
+}
+#[test]
+fn bound_toast_pages_history() -> Result<()> {
+    reclaim_pages("TRUNCATE TABLE docs", "history")
+}
+#[test]
+fn bound_toast_pages_overlay() -> Result<()> {
+    reclaim_pages("DROP DATABASE dev", "dev")
+}
+#[test]
+fn bound_toast_pages_tombstone() -> Result<()> {
+    reclaim_pages("TRUNCATE TABLE docs", "dev")
+}
+
+fn reclaim_pages(ddl: &str, target: &str) -> Result<()> {
+    use clustered_ddl::{Cut, Router};
+    use contracts::{
+        rdb::{RdbPort, RdbSessionContext, RdbValue},
+        slab::release_intent::RELEASE_INTENT_PREFIX,
+        table::PlatformTableClient,
+        test_support::MemTable,
+    };
+    use gamja_agent::table_runtime::PoolDurabilityBridge;
+    use rdb::{RdbConfig, RdbEngine};
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let pair = K4ReplicatedAgentPair::start("toast-pages", 101)?;
+    let raw = vec![38; 8192];
+    let other = vec![39; 8192];
+    let route = Acquisition::new(Acquisition::operation_id(2, [47; 28]), 0, b"pages", &raw);
+    let lane = pair.primary().slab_acquisition_runtime(route)?;
+    let slab = pair.primary().slab_fabric();
+    let store = lane.pool().raw_store();
+    assert_eq!(store.limits().max_write_operations, 512);
+    let cut = Arc::new(Cut {
+        bridge: PoolDurabilityBridge::new(lane.clone()),
+        interrupt: AtomicBool::new(false),
+    });
+    let catalog = Arc::new(MemTable::new());
+    let engine = RdbEngine::open(
+        Arc::new(Router(cut)),
+        slab.clone(),
+        PlatformTableClient::new(catalog.clone(), catalog),
+        None,
+        RdbConfig::default(),
+        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    let execute = |db: &str, sql: &str, args: &[RdbValue]| {
+        let session = RdbSessionContext {
+            database: db.into(),
+            ..Default::default()
+        };
+        tokio::task::block_in_place(|| rt.block_on(engine.execute_statement(&session, sql, args)))
+            .unwrap_or_else(|err| panic!("{db} {sql}: {err:?}"));
+    };
+    let fill = |db: &str| {
+        for start in (0..128).step_by(16) {
+            let values = (start..start + 16)
+                .map(|n| {
+                    if n == start {
+                        format!("({n},$1,$2)")
+                    } else {
+                        format!("({n},$1,NULL)")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            execute(
+                db,
+                &format!("INSERT INTO docs (id,body,other) VALUES {values}"),
+                &[RdbValue::Bytea(raw.clone()), RdbValue::Bytea(other.clone())],
+            );
+        }
+    };
+    let check = |want: u64| -> Result<()> {
+        lane.read_fence()?;
+        for node in [pair.primary(), pair.follower()] {
+            let replica = node.slab_acquisition_runtime(route)?.pool().raw_store();
+            volume::drain_slab_release_intents(&replica, node.slab_fabric())?;
+            assert!(
+                replica
+                    .snapshot()?
+                    .scan_prefix(RELEASE_INTENT_PREFIX, None, 1)?
+                    .entries
+                    .is_empty()
+            );
+        }
+        counts(&pair, ContentId::from_bytes(&raw), want, want);
+        counts(&pair, ContentId::from_bytes(&other), want / 16, want / 16);
+        Ok(())
+    };
+    let create = "CREATE TABLE docs (id INT PRIMARY KEY, body BYTEA, other BYTEA)";
+    execute("postgres", create, &[]);
+
+    if target == "dev" {
+        execute("postgres", "CREATE DATABASE dev TEMPLATE postgres", &[]);
+    }
+    fill(if target == "dev" { "dev" } else { "postgres" });
+    check(128)?;
+    if target == "history" {
+        execute("postgres", "CREATE DATABASE dev TEMPLATE postgres", &[]);
+    }
+    execute(
+        if target == "dev" && ddl.starts_with("TRUNCATE") {
+            "dev"
+        } else {
+            "postgres"
+        },
+        ddl,
+        &[],
+    );
+    if target == "history" {
+        check(128)?;
+        execute("postgres", "DROP DATABASE dev", &[]);
+    }
+    check(0)?;
+    drop(engine);
+    drop(store);
+    drop(lane);
+    pair.shutdown()
+}
 // Restore the row by replaying the actual INSERT approvals. Mount each
 // historical MetaWal at the pre-DDL cut, then deliver the original TRUNCATE
 // with its original guards, payload and projection origin.

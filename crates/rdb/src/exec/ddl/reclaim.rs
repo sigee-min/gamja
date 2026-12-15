@@ -7,7 +7,7 @@ use crate::{
     exec::RdbEngine,
     storage::{
         branch_io::{
-            LogicalMutation, Retirement, StoreCommitGuard, preflight,
+            LogicalMutation, ReclaimPage, Retirement, StoreCommitGuard, preflight,
             prune_unpinned_rdb_history_durable, scan_prefix_all, store_commit_lock,
         },
         keys::{
@@ -226,7 +226,6 @@ impl RdbEngine {
                         store,
                         durability.as_ref(),
                         None,
-                        None,
                         &mutations,
                     )?;
                     volume::drain_slab_release_intents(store, self.slab.as_ref())?;
@@ -268,19 +267,21 @@ impl RdbEngine {
             let visible = scan_prefix_all(store, &snap, Some(branch_name), None, prefix)
                 .map_err(RdbError::from_model_error)?;
             drop(snap);
-            for chunk in visible.chunks(RECLAIM_BATCH_LIMIT) {
+            let mut remaining = visible.as_slice();
+            while !remaining.is_empty() {
+                let chunk = &remaining[..remaining.len().min(RECLAIM_BATCH_LIMIT)];
                 let mutations: Vec<LogicalMutation> = chunk
                     .iter()
                     .map(|(k, _)| LogicalMutation::Delete(k.clone()))
                     .collect();
-                self.tx_manager.commit_ddl_locked(
+                let count = self.tx_manager.commit_ddl_locked(
                     guard,
                     store,
                     durability.as_ref(),
-                    None,
                     Some(branch_name),
                     &mutations,
                 )?;
+                remaining = &remaining[count..];
                 volume::drain_slab_release_intents(store, self.slab.as_ref())?;
             }
         }
@@ -319,10 +320,14 @@ fn delete_main_prefix_and_toast(
             break;
         }
         let mut retired = Retirement::default();
+        let mut budget = ReclaimPage::default();
         let mut ops = Vec::with_capacity(page.entries.len());
         for (k, v) in &page.entries {
             if is_rdb_row_key(k) {
                 retired.collect(&snap, k, v)?;
+            }
+            if !budget.admit(store, ops.len() + 1, &mut retired)? {
+                break;
             }
             ops.push(KvOp::Delete(k));
         }

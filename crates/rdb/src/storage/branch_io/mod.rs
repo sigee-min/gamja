@@ -11,7 +11,7 @@ pub use adapter::RdbBranchAdapter;
 mod ops;
 pub(crate) mod preflight;
 mod toast;
-pub(crate) use toast::Retirement;
+pub(crate) use toast::{ReclaimPage, Retirement};
 
 pub use branch::pin_cache::{StoreCommitGuard, StoreCommitLock, store_commit_lock};
 pub use ops::{
@@ -19,7 +19,7 @@ pub use ops::{
     commit_branch_mutations_locked, read_key, scan_prefix_all, visit_prefix_stream,
     visit_range_stream,
 };
-pub(crate) use ops::{commit_at, superseded_intra_tx_toast};
+pub(crate) use ops::{CommitMode, commit_at, superseded_intra_tx_toast};
 
 use super::keys::{RDB_NS_PREFIX, is_rdb_row_key};
 use crate::storage::commit_rdb_kv_ops_durable;
@@ -184,18 +184,18 @@ fn delete_overlay_prefix_with_toast(
         if !snap.may_contain_prefix(prefix) {
             break;
         }
-        let page = snap.scan_prefix(
-            prefix,
-            None,
-            DELETE_BATCH_LIMIT.min(store.limits().max_write_operations.saturating_sub(1).max(1)),
-        )?;
+        let page = snap.scan_prefix(prefix, None, DELETE_BATCH_LIMIT)?;
         if page.entries.is_empty() {
             break;
         }
         let mut retired = Retirement::default();
+        let mut budget = ReclaimPage::default();
         let mut ops = Vec::with_capacity(page.entries.len());
         for (k, v) in &page.entries {
             preflight::collect_overlay(&mut retired, &snap, k, v, is_ohist)?;
+            if !budget.admit(store, ops.len() + 1, &mut retired)? {
+                break;
+            }
             ops.push(KvOp::Delete(k));
         }
         if retired.commit(store, durability, 0, &snap, &ops)? {
@@ -240,8 +240,6 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
     }
     let _ = drain_rdb_release_intents(store, slab)?;
     let rdb_hist_prefix = bkeys::history_namespace(RDB_NS_PREFIX);
-    let page_limit =
-        (store.limits().max_write_operations.saturating_sub(2) / 2).clamp(1, DELETE_BATCH_LIMIT);
     let hist_lock = branch::history_maintenance_lock(store);
     let mut total_pruned = 0usize;
     let mut cursor: Option<Vec<u8>> = None;
@@ -262,7 +260,7 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             }
             break;
         }
-        let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), page_limit)?;
+        let page = snap.scan_prefix(&rdb_hist_prefix, cursor.as_deref(), DELETE_BATCH_LIMIT)?;
         if page.entries.is_empty() {
             drop(page);
             drop(snap);
@@ -272,12 +270,11 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             }
             break;
         }
-        let page_len = page.entries.len();
-        let next_cursor = page.entries.last().map(|(k, _)| k.clone());
+        let mut budget = ReclaimPage::default();
         let mut del_keys: Vec<Vec<u8>> = Vec::new();
-        let mut pruned_in_page = 0usize;
         let mut removed_through = bkeys::history_floor(&snap, bkeys::RDB_FLOOR)?;
         let mut retired = Retirement::default();
+        let mut through = None;
         for (hk, hv) in &page.entries {
             let (user_key, write_gen) = bkeys::decode_branch_hist_key(hk)?;
             let is_unneeded = match min_pin {
@@ -290,12 +287,17 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
                 {
                     retired.collect(&snap, &user_key, raw)?;
                 }
+                // One floor watermark and both indexes of each removed pre-image.
+                if !budget.admit(store, 1 + del_keys.len() + 2, &mut retired)? {
+                    break;
+                }
                 del_keys.push(hk.clone());
                 del_keys.push(bkeys::branch_hist_gen_key(write_gen, &user_key)?);
                 removed_through = removed_through.max(write_gen);
-                pruned_in_page += 1;
             }
+            through = Some(hk);
         }
+        cursor = through.cloned();
         drop(page);
         let mut has_intent = false;
         if !del_keys.is_empty() {
@@ -303,19 +305,12 @@ pub(crate) fn prune_unpinned_rdb_history_durable(
             let mut ops = vec![KvOp::Put(bkeys::RDB_FLOOR, &watermark)];
             ops.extend(del_keys.iter().map(|k| KvOp::Delete(k)));
             has_intent = retired.commit(store, durability, 0, &snap, &ops)?;
-            total_pruned += pruned_in_page;
+            total_pruned += budget.rows;
         }
         drop(snap);
         drop(hist_guard);
         if has_intent {
             let _ = drain_rdb_release_intents(store, slab)?;
-        }
-        cursor = next_cursor;
-        if page_len < page_limit {
-            if min_pin.is_none() {
-                prune_branch_ts_if_no_history(store, durability)?;
-            }
-            break;
         }
     }
     Ok(total_pruned)

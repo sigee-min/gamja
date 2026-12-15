@@ -21,7 +21,7 @@ use volume::{KvOp, Snapshot, Store};
 #[derive(Default)]
 pub(super) struct ToastBatch {
     publish: Vec<AcquiredExtent>,
-    retire: Retirement,
+    pub(super) retire: Retirement,
     epoch: Option<u64>,
 }
 
@@ -137,6 +137,59 @@ fn checked(owner: &[u8], bytes: &[u8]) -> Result<References> {
         ));
     }
     Ok(refs)
+}
+
+/// Track the last complete row so a rejected candidate cannot release
+/// acquisitions belonging to the next page.
+#[derive(Default)]
+pub(crate) struct ReclaimPage {
+    pub(crate) rows: usize,
+    bound: usize,
+    embedded: usize,
+}
+
+impl ReclaimPage {
+    pub(crate) fn admit(
+        &mut self,
+        store: &Store,
+        edits: usize,
+        retired: &mut Retirement,
+    ) -> Result<bool> {
+        // A bound retirement adds the sequence assertion and intent put.
+        // Each ledger transition asserts, replaces and removes its pending key.
+        let bound = retired.bound.len();
+        let base = edits
+            + usize::from(bound != 0 || !retired.embedded.is_empty())
+            + usize::from(bound != 0);
+        // Approval also bounds worst-case CoW projection pages independently
+        // of operation count. Assertions are reads, each receipt changes two keys.
+        use volume::{
+            journal::approval::ProjectionOrigin,
+            tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
+        };
+        let writes = base - usize::from(bound != 0) + 2 * bound;
+        let pages = ProjectionOrigin::max_pages()
+            + writes * max_appended_pages([(MAX_KEY_BYTES, Some(MAX_VALUE_BYTES))]);
+        if base <= 256
+            && base + 3 * bound <= store.limits().max_write_operations.min(512)
+            // A single row cannot be split. Let approval check its exact key
+            // and value sizes if the conservative page estimate is too high.
+            && (self.rows == 0 || pages <= volume::budget::MAX_WRITE_BYTES / volume::PAGE_BYTES)
+        {
+            self.rows += 1;
+            self.bound = bound;
+            self.embedded = retired.embedded.len();
+            return Ok(true);
+        }
+        retired.bound.truncate(self.bound);
+        retired.embedded.truncate(self.embedded);
+        if self.rows == 0 {
+            return Err(Error::InvalidArgument(
+                "single RDB reclaim row exceeds transaction budget".into(),
+            ));
+        }
+        Ok(false)
+    }
 }
 
 #[derive(Default)]
