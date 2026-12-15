@@ -45,8 +45,8 @@ gamja-agent = { path = "../agent" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
-mlua = { version = "0.11", features = ["lua54", "vendored", "serialize"] }
-jsonschema = { version = "0.37", default-features = false }
+mlua = { workspace = true }
+jsonschema = { workspace = true }
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 id-vault = { path = "../../crates/id-vault" }
