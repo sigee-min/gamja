@@ -4,7 +4,7 @@ use branch::{
     keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
 };
 use contracts::{
-    branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus},
+    branch::{BranchId, BranchRef, BranchScope, BranchStatus},
     table::{
         AttributeType, AttributeValue, DeleteItemReq, DistanceMetric, FusionStrategy, GetItemReq,
         HybridQueryReq, Item, KeyAttribute, KeyScalar, KeySchema, LocalSecondaryIndex,
@@ -435,10 +435,7 @@ pub fn create_branch_meta(
                 status: BranchStatus::Active,
                 owner: None,
             };
-            tx.put(
-                &branch_meta_key(&bid),
-                &encode_branch_ref(&meta, BranchFrameFormat::Gjbr02)?,
-            )?;
+            tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
             tx.put(
                 &branch_pin_key(base_generation, &bid),
                 &base_generation.to_be_bytes(),

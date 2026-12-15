@@ -52,7 +52,6 @@ impl Node {
             disks,
             16 << 20,
             Some(fabric.clone()),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let guard = router.shards();
         let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();

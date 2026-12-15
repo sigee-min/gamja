@@ -655,11 +655,7 @@ mod tests {
     fn committed_delete_updates_gauge_without_read_view_under_exhaustion() -> Result<()> {
         let (_dir, store) = open_test_store(4)?;
         let slab = test_slab_port_for_store(&store);
-        let engine = TableEngine::new(
-            Arc::clone(&store),
-            slab,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(Arc::clone(&store), slab);
         let key = ColdVectorManifest::meta_key(TableId(7), 1)?;
         let raw = encode_manifest(4096)?;
         store.commit_kv_ops(&[KvOp::Put(&key, &raw)], Duration::from_secs(5))?;
@@ -690,11 +686,7 @@ mod tests {
         let (_dir, store) = open_test_store(4)?;
         let base_slab = test_slab_port_for_store(&store);
         let slab = Arc::new(FailingGetSlabPort::new(base_slab));
-        let engine = TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
 
         let key = ColdVectorManifest::meta_key(TableId(9), 1)?;
         let raw = encode_slab_manifest(slab.as_ref(), 8192)?;
@@ -737,11 +729,7 @@ mod tests {
         let (_dir, store) = open_test_store(4)?;
         let base_slab = test_slab_port_for_store(&store);
         let slab = Arc::new(FailingGetSlabPort::new(base_slab));
-        let engine = TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
 
         let raw = encode_slab_manifest(slab.as_ref(), 1024)?;
         slab.set_fail_get(true);

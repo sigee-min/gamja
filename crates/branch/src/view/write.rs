@@ -6,10 +6,10 @@ use super::{
     stored_branch_from_snapshot,
 };
 use crate::{
-    codec::{State, encode_branch_rewrite},
+    codec::{State, encode_branch_ref},
     keys,
 };
-use contracts::branch::{BranchFrameFormat, BranchId, BranchRef, BranchStatus};
+use contracts::branch::{BranchId, BranchRef, BranchStatus};
 use model::{Error, Result};
 use std::{collections::HashSet, hash::Hash};
 use volume::Snapshot;
@@ -17,8 +17,6 @@ use volume::Snapshot;
 pub struct OverlayWrite<'a, K> {
     snap: &'a Snapshot,
     meta: BranchRef,
-    stored: BranchFrameFormat,
-    format: BranchFrameFormat,
     state: State,
     history: bool,
     seen: HashSet<K>,
@@ -29,10 +27,9 @@ impl<'a, K: AsRef<[u8]> + Eq + Hash> OverlayWrite<'a, K> {
     pub fn open(
         snap: &'a Snapshot,
         id: &BranchId,
-        format: BranchFrameFormat,
         inactive: impl FnOnce() -> Error,
     ) -> Result<Self> {
-        let (meta, stored) = stored_branch_from_snapshot(snap, id)?;
+        let meta = stored_branch_from_snapshot(snap, id)?;
         if &meta.branch_id != id {
             return Err(Error::Corruption("branch catalog identity mismatch".into()));
         }
@@ -47,8 +44,6 @@ impl<'a, K: AsRef<[u8]> + Eq + Hash> OverlayWrite<'a, K> {
         Ok(Self {
             snap,
             meta,
-            stored,
-            format,
             state,
             history: needs_overlay_history(snap, id)?,
             seen: HashSet::new(),
@@ -63,7 +58,7 @@ impl<'a, K: AsRef<[u8]> + Eq + Hash> OverlayWrite<'a, K> {
     /// The overlay key count is fixed width, so this also sizes the final rewrite.
     pub fn catalog_bytes(&self) -> Result<usize> {
         Ok(keys::branch_meta_key(&self.meta.branch_id).len()
-            + encode_branch_rewrite(&self.meta, self.stored, self.format)?.len()
+            + encode_branch_ref(&self.meta)?.len()
             + keys::branch_state_key(&self.meta.branch_id).len()
             + State::ENCODED_BYTES)
     }
@@ -102,7 +97,7 @@ impl<'a, K: AsRef<[u8]> + Eq + Hash> OverlayWrite<'a, K> {
     pub fn finish(mut self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.entries.push((
             keys::branch_meta_key(&self.meta.branch_id),
-            encode_branch_rewrite(&self.meta, self.stored, self.format)?,
+            encode_branch_ref(&self.meta)?,
         ));
         self.entries.push((
             keys::branch_state_key(&self.meta.branch_id),

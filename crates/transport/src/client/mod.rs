@@ -94,7 +94,6 @@ pub(crate) struct Connection {
     object_owner_epoch: Option<HeaderValue>,
     object_scope: Option<HeaderValue>,
     files_dataset: Option<HeaderValue>,
-    projection_probe: bool,
 }
 
 impl Connection {
@@ -164,15 +163,7 @@ impl Connection {
             object_owner_epoch: None,
             object_scope: None,
             files_dataset: None,
-            projection_probe: false,
         })
-    }
-
-    pub(crate) fn projection_probe(&self) -> Self {
-        Self {
-            projection_probe: true,
-            ..self.clone()
-        }
     }
 
     pub(crate) fn close_transport(&self) {
@@ -247,12 +238,6 @@ impl Connection {
         }
         if let Some(ds) = &self.files_dataset {
             headers.insert(contracts::headers::DATASET, ds.clone());
-        }
-        if self.projection_probe {
-            headers.insert(
-                contracts::projection_rpc::PROJECTION_FEATURE_PROBE,
-                HeaderValue::from_static(contracts::controller::BRANCH_QUALIFIED_OWNER_V1),
-            );
         }
         if let Some(principal) = contracts::shield::current_caller_principal()
             && contracts::shield::validate_caller_principal(&principal).is_ok()

@@ -186,20 +186,6 @@ impl ControlSyncBackend for LiveControlSyncBackend {
     }
 }
 
-/// Apply gates on every discovery wake, even when the placement epoch is unchanged.
-pub(super) struct FeatureWatch {
-    pub(super) map: SharedClusterMap,
-    pub(super) format: contracts::BranchFrameFormatSource,
-}
-
-impl FeatureWatch {
-    pub(super) fn apply(&self) {
-        if !self.format.qualified_owners() {
-            self.format.observe_features(&self.map.active_features());
-        }
-    }
-}
-
 /// One non-blocking incremental `/v1/ctrl/watch-delta` sync of the shared [`SharedClusterMap`],
 /// then apply the locally materialized topology and reconcile any lagging local user table schemas.
 pub(super) fn sync_topology_from_cluster_map(

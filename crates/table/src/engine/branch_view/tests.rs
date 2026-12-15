@@ -241,7 +241,7 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
     let bid = create_branch_meta(&store, "exp/hardcut", None, "orders", Some(1), 5_000);
     let mkey = branch_meta_key(&bid);
     let raw = store.get(&mkey).unwrap().expect("stored branch ref frame");
-    assert!(raw.starts_with(Magic::BranchRefV2.as_bytes()));
+    assert!(raw.starts_with(Magic::BranchRef.as_bytes()));
     let parsed = decode_ref(&raw).unwrap();
     assert_eq!(parsed.branch_id, bid);
 
@@ -279,16 +279,14 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
 }
 
 #[test]
-fn activated_table_write_preserves_legacy_until_adoption() -> model::Result<()> {
+fn table_write_preserves_qualified_owner() -> model::Result<()> {
     use crate::{
         engine::TableEngine,
         test_support::{branch_ctx, simple_schema},
     };
-    use branch::codec::{
-        decode_ref_v1, decode_ref_with_format, encode_branch_ref, encode_branch_rewrite,
-    };
+    use branch::codec::encode_branch_ref;
     use contracts::{
-        branch::{BranchFrameFormat, BranchOwner},
+        branch::BranchOwner,
         table::{AttributeValue, PutItemReq, ReturnValues, TableId},
     };
 
@@ -296,7 +294,7 @@ fn activated_table_write_preserves_legacy_until_adoption() -> model::Result<()> 
     let engine = TableEngine::new_for_test(store.clone());
     let schema = simple_schema(TableId(112), "pending", "pk", false);
     engine.create_table(&schema)?;
-    let id = create_branch_meta(&store, "legacy", None, &schema.name, None, 1_000);
+    let id = create_branch_meta(&store, "owned", None, &schema.name, None, 1_000);
     let key = branch_meta_key(&id);
     let read = || store.snapshot()?.get(&key)?.ok_or(Error::NotFound);
     let write = |raw: &[u8]| {
@@ -305,8 +303,9 @@ fn activated_table_write_preserves_legacy_until_adoption() -> model::Result<()> 
             volume::DEFAULT_KV_COMMIT_TIMEOUT,
         )
     };
-    let meta = decode_ref(&read()?)?;
-    write(&encode_branch_ref(&meta, BranchFrameFormat::Gjbr01)?)?;
+    let mut meta = decode_ref(&read()?)?;
+    meta.owner = Some(BranchOwner::parse("v1 https://issuer.test root sub alice")?);
+    write(&encode_branch_ref(&meta)?)?;
     let put = |pk: &str| {
         engine.put_item_branch(
             &PutItemReq {
@@ -319,20 +318,9 @@ fn activated_table_write_preserves_legacy_until_adoption() -> model::Result<()> 
         )
     };
     put("first")?;
-    let mut legacy = decode_ref_v1(&read()?)?;
-    assert_eq!(legacy.overlay_key_count, 1);
-    assert_eq!(legacy.owner, None);
-    // Model the catalog adoption outside the table engine's dependency boundary.
-    legacy.owner = Some(BranchOwner::parse("v1 https://issuer.test root sub alice")?);
-    write(&encode_branch_rewrite(
-        &legacy,
-        BranchFrameFormat::Gjbr01,
-        BranchFrameFormat::Gjbr02,
-    )?)?;
     put("second")?;
-    let (updated, format) = decode_ref_with_format(&read()?)?;
-    assert_eq!(format, BranchFrameFormat::Gjbr02);
-    assert_eq!(updated.owner, legacy.owner);
+    let updated = decode_ref(&read()?)?;
+    assert_eq!(updated.owner, meta.owner);
     assert_eq!(updated.overlay_key_count, 2);
     Ok(())
 }

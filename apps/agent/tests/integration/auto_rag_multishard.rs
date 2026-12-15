@@ -97,7 +97,6 @@ fn open_k4_router(
         disks,
         16 << 20,
         Some(fabric),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     )?);
     assert_eq!(router.shards().len(), 4);
     let table_router = Arc::new(MicroStoreTableRouter::new(

@@ -1,6 +1,6 @@
 # Stack branches
 
-Use the data edge URL and the same AWS credentials and region you use for signed requests to the cluster. A stack records one consistent cut across its members. The agent must have the branch frame v2 feature active. The caller needs the branch action and the corresponding data permissions for each member.
+Use the data edge URL and the same AWS credentials and region you use for signed requests to the cluster. A stack records one consistent cut across its members. Upgrade the entire fleet together before using [qualified GJBR02 branch records](../apps/website/content/docs/branching-time-travel.mdx). The caller needs the branch action and the corresponding data permissions for each member.
 
 ```sh
 edge=https://data.example.org

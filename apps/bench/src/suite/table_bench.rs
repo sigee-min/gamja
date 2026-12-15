@@ -49,10 +49,7 @@ fn build_kv_table_schema(id: TableId) -> TableSchema {
     }
 }
 
-pub(super) fn run(
-    args: &Args,
-    branch_frame_format: contracts::branch::BranchFrameFormatSource,
-) -> Result<Vec<BenchMetric>> {
+pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("table");
     fs::create_dir(&dir)?;
 
@@ -64,7 +61,7 @@ pub(super) fn run(
         store.block_container(),
         Some(Arc::clone(&store)),
     )?);
-    let engine = Arc::new(TableEngine::new(store, slab, branch_frame_format));
+    let engine = Arc::new(TableEngine::new(store, slab));
 
     let tid_kv = TableId(301);
     let tid_vec = TableId(302);

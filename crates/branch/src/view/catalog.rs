@@ -1,10 +1,7 @@
 //! Branch catalog lookups and dependency checks against a pinned snapshot.
 
-use crate::{
-    codec::{decode_ref, decode_ref_with_format},
-    keys,
-};
-use contracts::branch::{BranchFrameFormat, BranchId, BranchRef, BranchScope, BranchStatus};
+use crate::{codec::decode_ref, keys};
+use contracts::branch::{BranchId, BranchRef, BranchScope, BranchStatus};
 pub use contracts::branch_cow::BRANCH_CHILD_READY as CHILD_READY;
 use model::{Error, Result};
 use volume::Snapshot;
@@ -42,17 +39,13 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
             owner: None,
         });
     }
-    stored_branch_from_snapshot(snap, branch_id).map(|(meta, _)| meta)
+    stored_branch_from_snapshot(snap, branch_id)
 }
 
-/// Read a persisted catalog entry with its original format for a guarded rewrite.
-pub fn stored_branch_from_snapshot(
-    snap: &Snapshot,
-    branch_id: &BranchId,
-) -> Result<(BranchRef, BranchFrameFormat)> {
+/// Read a persisted catalog entry for a guarded rewrite.
+pub fn stored_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result<BranchRef> {
     let key = keys::branch_meta_key(branch_id);
-    snap.get_with(&key, decode_ref_with_format)?
-        .ok_or(Error::NotFound)
+    snap.get_with(&key, decode_ref)?.ok_or(Error::NotFound)
 }
 
 /// Internal branch state uses NUL-delimited suffixes for child edges.

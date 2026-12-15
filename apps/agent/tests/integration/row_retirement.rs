@@ -137,7 +137,6 @@ fn lost_row_delete_reply_before_and_after_publication() -> Result<()> {
                 applied,
             }),
             rt.engine().slab_port().clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         assert!(matches!(
             engine.delete_item(&delete),
@@ -237,7 +236,6 @@ fn process_loss_during_row_retirement() -> Result<()> {
                     applied: false,
                 }),
                 rt.engine().slab_port().clone(),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             );
             assert!(matches!(
                 engine.delete_item(&delete),

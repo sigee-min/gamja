@@ -83,6 +83,7 @@ pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
     pub(super) table_acquisitions: super::acquisition::TableRecovery,
     shard_id: AtomicU32,
+    pub(crate) branch_writer: crate::microstore::BranchWriter,
     pub(in crate::approval) recovered_acquisitions: parking_lot::Mutex<Option<u64>>,
     shard_router: parking_lot::RwLock<Option<ShardProjectHook>>,
     shard_supersede_router: parking_lot::RwLock<Option<ShardSupersedeHook>>,
@@ -122,6 +123,7 @@ impl Runtime {
             bound,
             table_acquisitions: Default::default(),
             shard_id: AtomicU32::new(0),
+            branch_writer: Arc::default(),
             recovered_acquisitions: parking_lot::Mutex::new(None),
             shard_router: parking_lot::RwLock::new(None),
             shard_supersede_router: parking_lot::RwLock::new(None),
@@ -347,19 +349,17 @@ impl Runtime {
         self.bound.pool.filesystem(dataset, create)
     }
 
-    pub fn block_owner(
-        self: &Arc<Self>,
-        shard: ShardId,
-        frame_format: contracts::branch::BranchFrameFormatSource,
-    ) -> Block {
+    pub fn block_owner(self: &Arc<Self>, shard: ShardId) -> Block {
         Block::new(
             self.clone(),
-            Arc::new(pool_block::NativeBlockShard::new(
-                self.bound.pool.store.clone(),
-                shard,
-                self.bound.pool.blob.slab().clone(),
-                frame_format,
-            )),
+            Arc::new(
+                pool_block::NativeBlockShard::new(
+                    self.bound.pool.store.clone(),
+                    shard,
+                    self.bound.pool.blob.slab().clone(),
+                )
+                .with_writer(self.branch_writer.clone()),
+            ),
         )
     }
 

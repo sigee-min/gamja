@@ -168,12 +168,7 @@ impl Writer<'_> {
     }
     fn write_branch(&mut self, record: &BranchReservation) -> Result<()> {
         record.validate()?;
-        self.u8(match (record.fork.is_some(), record.retirement.is_some()) {
-            (false, false) => 1,
-            (true, false) => 2,
-            (false, true) => 4,
-            (true, true) => 5,
-        });
+        self.u8(if record.fork.is_some() { 2 } else { 1 });
         self.str(&record.branch)?;
         self.u64(record.revision);
         self.u64(record.incarnation);
@@ -183,9 +178,6 @@ impl Writer<'_> {
             self.u64(fork.created_ms);
             self.u64(fork.schema);
             self.write_directory(&fork.directory)?;
-        }
-        if let Some(digest) = &record.retirement {
-            self.buf.extend_from_slice(digest);
         }
         Ok(())
     }
@@ -433,7 +425,7 @@ impl Reader<'_> {
     }
     fn read_branch(&mut self) -> Result<BranchReservation> {
         let version = self.u8()?;
-        if !matches!(version, 1 | 2 | 4 | 5) {
+        if !matches!(version, 1 | 2) {
             return Err(Error::corruption("invalid branch reservation version"));
         }
         let record = BranchReservation {
@@ -443,17 +435,12 @@ impl Reader<'_> {
             operation: self.take()?,
             placement: self.read_placement()?,
             phase: self.read_phase()?,
-            fork: if matches!(version, 2 | 5) {
+            fork: if version == 2 {
                 Some(Box::new(TableForkBinding {
                     created_ms: self.u64()?,
                     schema: self.u64()?,
                     directory: self.read_directory()?,
                 }))
-            } else {
-                None
-            },
-            retirement: if version >= 4 {
-                Some(self.take()?)
             } else {
                 None
             },

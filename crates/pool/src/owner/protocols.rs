@@ -16,13 +16,11 @@ impl Pool {
     pub(crate) fn block_owner(
         &self,
         shard: contracts::routing::ShardId,
-        frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> crate::block::NativeBlockShard {
         crate::block::NativeBlockShard::new(
             Arc::clone(&self.store),
             shard,
             self.blob.slab().clone(),
-            frame_format,
         )
     }
 
@@ -32,9 +30,8 @@ impl Pool {
     pub fn offline_block_owner(
         &self,
         shard: contracts::routing::ShardId,
-        frame_format: contracts::branch::BranchFrameFormatSource,
     ) -> crate::block::NativeBlockShard {
-        self.block_owner(shard, frame_format)
+        self.block_owner(shard)
     }
 
     /// Unapproved user object service (internal/offline only; live serving MUST use `approval::Owner`).
@@ -82,15 +79,8 @@ impl Pool {
         )?))
     }
 
-    pub fn projection_store(
-        &self,
-        frame_format: contracts::branch::BranchFrameFormatSource,
-    ) -> crate::projection::ProjectionStore {
-        crate::projection::ProjectionStore::new(
-            Arc::clone(&self.store),
-            Arc::clone(&self.blob),
-            frame_format,
-        )
+    pub fn projection_store(&self) -> crate::projection::ProjectionStore {
+        crate::projection::ProjectionStore::new(Arc::clone(&self.store), Arc::clone(&self.blob))
     }
 
     pub fn worm_lock_store(&self) -> crate::backup::WormLockStore {

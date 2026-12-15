@@ -234,8 +234,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
     {
         let pool = Pool::create_image(&img, 128 << 20, Limits::default())?;
         let store = pool.raw_store();
-        let reader =
-            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let reader = pool.projection_store();
         let files = store.limits().max_write_operations + 64;
         reader.create_projection(&mount(id.as_str(), files))?;
         reader.create_projection(&survivor)?;
@@ -250,9 +249,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
             resume: Mutex::new(resume_rx),
         });
         let probe = Arc::new(probe);
-        let deleter = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .with_durability(probe.clone());
+        let deleter = pool.projection_store().with_durability(probe.clone());
         let req = DeleteProjectionReq {
             projection_id: id.clone(),
         };
@@ -284,9 +281,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
     {
         let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
         let store = pool.raw_store();
-        let reader = pool
-            .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-            .with_durability(fenced());
+        let reader = pool.projection_store().with_durability(fenced());
         assert_eq!(inode_rows(&store, &id)?, remaining);
         assert_hidden(&reader, &id)?;
         assert_eq!(inode_rows(&store, &id)?, remaining);
@@ -294,8 +289,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
 
         // A catalog list on the writable reopened handle resumes cleanup even without a
         // per-id request, and must not affect an adjacent projection id.
-        let writable =
-            pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let writable = pool.projection_store();
         assert_eq!(
             writable.list_projections()?,
             vec![writable.get_projection(survivor_id)?]
@@ -306,7 +300,7 @@ fn deleting_projection_is_hidden_between_batches_and_replayed_on_reopen() -> Res
     }
     // The reclaimed marker survives reopen as route-release evidence until released.
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     assert_hidden(&proj, &id)?;
     assert_eq!(inode_rows(&pool.raw_store(), &id)?, 0);
     assert_eq!(proj.catalog_state(&id)?, Some(CatalogState::Reclaimed));
@@ -337,14 +331,11 @@ fn deletion_ack_loss_at_visibility_and_finalization_boundaries_converges() -> Re
         {
             let pool = Pool::create_image(&img, 64 << 20, Limits::default())?;
             let store = pool.raw_store();
-            let proj =
-                pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+            let proj = pool.projection_store();
             proj.create_projection(&req)?;
             initial = inode_rows(&store, id)?;
             let probe = Arc::new(DeleteProbe::new(Arc::clone(&store), id, interrupt));
-            let deleter = pool
-                .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-                .with_durability(probe.clone());
+            let deleter = pool.projection_store().with_durability(probe.clone());
             assert!(matches!(
                 deleter.delete_projection(&delete),
                 Err(Error::OutcomeUnknown(_))
@@ -362,7 +353,7 @@ fn deletion_ack_loss_at_visibility_and_finalization_boundaries_converges() -> Re
         }
         let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
         let store = pool.raw_store();
-        let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+        let proj = pool.projection_store();
         match interrupt {
             Interrupt::HideLost => {
                 assert_eq!(proj.catalog_state(id)?, Some(CatalogState::Mounted));
@@ -408,16 +399,14 @@ fn same_id_create_cannot_publish_until_pending_deletion_finishes() -> Result<()>
     let id = ProjectionId::parse("same-id")?;
     let pool = Pool::create_image(&img, 64 << 20, Limits::default())?;
     let store = pool.raw_store();
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     proj.create_projection(&mount(id.as_str(), 5))?;
     let probe = Arc::new(DeleteProbe::new(
         Arc::clone(&store),
         &id,
         Interrupt::HideLanded,
     ));
-    let deleter = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .with_durability(probe);
+    let deleter = pool.projection_store().with_durability(probe);
     let delete = DeleteProjectionReq {
         projection_id: id.clone(),
     };
@@ -426,9 +415,7 @@ fn same_id_create_cannot_publish_until_pending_deletion_finishes() -> Result<()>
         Err(Error::OutcomeUnknown(_))
     ));
     let replacement = mount(id.as_str(), 1);
-    let fenced = pool
-        .projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02())
-        .with_durability(fenced());
+    let fenced = pool.projection_store().with_durability(fenced());
     assert!(matches!(
         fenced.create_projection(&replacement),
         Err(Error::ResourceExhausted(_))
@@ -461,7 +448,7 @@ fn reclaimed_marker_is_confirmed_only_without_unpublished_staging() -> Result<()
         Limits::default(),
     )?;
     let store = pool.raw_store();
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let absent = ProjectionId::parse("never-created")?;
     assert!(!proj.is_deletion_reclaimed(&absent)?);
     assert!(!proj.release_reclaimed_projection(&absent)?);
@@ -562,8 +549,8 @@ fn range_read_pins_mounted_lifetime_until_stream_completion() -> Result<()> {
         )],
     });
     let id = &req.spec.projection_id;
-    let reader = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
-    let deleter = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let reader = pool.projection_store();
+    let deleter = pool.projection_store();
     reader.create_projection(&req)?;
     let inode = reader.lookup(id, 1, "file.bin", "alice", &[])?.inode;
     let mut writer = CheckedWriter {
@@ -613,7 +600,7 @@ fn replicated_hide_and_inode_delete_cannot_tear_admitted_read() -> Result<()> {
         Limits::default(),
     )?;
     let store = pool.raw_store();
-    let proj = pool.projection_store(contracts::branch::BranchFrameFormatSource::new_gjbr02());
+    let proj = pool.projection_store();
     let files = store.limits().max_write_operations + 64;
 
     let cases = [

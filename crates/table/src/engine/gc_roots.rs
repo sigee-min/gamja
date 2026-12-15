@@ -292,7 +292,6 @@ mod tests {
                     p.clone(),
                     ReplicatedTableKvBridge::primary(p.clone(), f.clone()),
                     missing.clone(),
-                    cluster.primary_engines[s].branch_frame_format.clone(),
                 );
                 assert!(matches!(
                     visit_table_snapshot_extents(
@@ -450,11 +449,7 @@ mod tests {
             .unwrap(),
         );
         let slab = Arc::new(MemSlab::tracing_reads());
-        let engine = TableEngine::new(
-            Arc::clone(&store),
-            Arc::clone(&slab) as Arc<dyn SlabPort>,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
 
         let schema = TableSchema {
             id: TableId(1),

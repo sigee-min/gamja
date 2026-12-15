@@ -393,7 +393,6 @@ impl TestCluster {
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&cat_store),
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -409,7 +408,6 @@ impl TestCluster {
             None,
             config,
             router.clock.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         (stores, cat_store, router, engine)
     }
@@ -1296,7 +1294,6 @@ mod branch_port {
         let pool_generation = pool::branch::BranchStore::with_clock(
             c.store_for_db("postgres"),
             Arc::new(move || time),
-            BranchFrameFormatSource::new_gjbr02(),
         )
         .put_main(b"non-sql", b"pool")
         .unwrap();
@@ -1334,8 +1331,7 @@ mod branch_port {
                 ..meta.clone()
             };
             let key = branch::keys::branch_meta_key(&sibling.branch_id);
-            let value =
-                branch::codec::encode_branch_ref(&sibling, BranchFrameFormat::Gjbr02).unwrap();
+            let value = branch::codec::encode_branch_ref(&sibling).unwrap();
             c.stores[idx]
                 .commit_kv_ops(
                     &[volume::KvOp::Put(&key, &value)],
@@ -1585,7 +1581,7 @@ mod branch_port {
     }
 
     #[tokio::test]
-    async fn legacy_template_upgrades_once_and_drops_after_reopen() {
+    async fn template_reopens_and_drops_without_residual_state() {
         use branch::keys;
         let c = TestCluster::new();
         let main = sess("postgres");
@@ -1600,35 +1596,12 @@ mod branch_port {
         sql(&c, "dev", "UPDATE docs SET val='old' WHERE id=1").await;
         let (create, _, _) = requests();
         let id = &create.branch_id;
-        let mut meta = RdbBranchAdapter::new(&c.engine, &main)
+        let meta = RdbBranchAdapter::new(&c.engine, &main)
             .get_branch(id)
             .unwrap();
-        meta.scope = BranchScope::Namespace("dev".into());
-        let encoded = branch::codec::encode_branch_ref(&meta, BranchFrameFormat::Gjbr01).unwrap();
-        c.store_for_db("postgres")
-            .commit_kv_ops(
-                &[volume::KvOp::Put(&keys::branch_meta_key(id), &encoded)],
-                volume::DEFAULT_KV_COMMIT_TIMEOUT,
-            )
-            .unwrap();
         let c = c.restart();
-        let durability = c.router.durability_for(&c.store_for_db("postgres"));
-        durability.reject_after.store(1, Ordering::SeqCst);
-        assert!(
-            c.engine
-                .execute_statement(&sess("dev"), "UPDATE docs SET val='failed' WHERE id=1", &[])
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            RdbBranchAdapter::new(&c.engine, &main)
-                .get_branch(id)
-                .unwrap(),
-            meta
-        );
         sql(&c, "dev", "UPDATE docs SET val='new' WHERE id=1").await;
         let c = c.restart();
-        meta.scope = create.scope;
         assert_eq!(
             RdbBranchAdapter::new(&c.engine, &main)
                 .get_branch(id)
@@ -1664,5 +1637,57 @@ mod branch_port {
             );
         }
         assert!(c.slab.live_extents() == 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_template_scope_cannot_publish_after_reopen() {
+        use branch::keys;
+        let c = TestCluster::new();
+        let main = sess("postgres");
+        sql(
+            &c,
+            "postgres",
+            "CREATE TABLE docs (id INT PRIMARY KEY, val TEXT)",
+        )
+        .await;
+        sql(&c, "postgres", "INSERT INTO docs VALUES (1,'base')").await;
+        sql(&c, "postgres", "CREATE DATABASE dev TEMPLATE postgres").await;
+        sql(&c, "dev", "UPDATE docs SET val='old' WHERE id=1").await;
+        let (create, _, _) = requests();
+        let id = &create.branch_id;
+        let mut meta = RdbBranchAdapter::new(&c.engine, &main)
+            .get_branch(id)
+            .unwrap();
+        meta.scope = BranchScope::Namespace("dev".into());
+        let encoded = branch::codec::encode_branch_ref(&meta).unwrap();
+        c.store_for_db("postgres")
+            .commit_kv_ops(
+                &[volume::KvOp::Put(&keys::branch_meta_key(id), &encoded)],
+                volume::DEFAULT_KV_COMMIT_TIMEOUT,
+            )
+            .unwrap();
+        let c = c.restart();
+        assert!(
+            c.engine
+                .execute_statement(&sess("dev"), "UPDATE docs SET val='failed' WHERE id=1", &[])
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            RdbBranchAdapter::new(&c.engine, &main)
+                .get_branch(id)
+                .unwrap(),
+            meta
+        );
+        assert_eq!(
+            c.store_for_db("postgres")
+                .snapshot()
+                .unwrap()
+                .get(&keys::branch_meta_key(id))
+                .unwrap()
+                .unwrap()
+                .as_slice(),
+            encoded
+        );
     }
 }

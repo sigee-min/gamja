@@ -526,12 +526,7 @@ mod tests {
             gsi_batch_limit: 32,
             ..TableRuntimeConfig::default()
         };
-        let tr = TableRuntime::open(
-            owner.raw_store(),
-            owner.runtime().clone(),
-            cfg,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?;
+        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
         let tid = TableId(951);
         tr.create_table(&gsi_test_schema(tid))?;
 
@@ -605,7 +600,6 @@ mod tests {
             owner.runtime().clone(),
             cfg,
             sink.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         let tid = TableId(952);
         tr.create_table(&gsi_test_schema(tid))?;
@@ -639,12 +633,7 @@ mod tests {
             cdc_retention_ms: 150,
             ..TableRuntimeConfig::default()
         };
-        let tr = TableRuntime::open(
-            owner.raw_store(),
-            owner.runtime().clone(),
-            cfg,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?;
+        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
 
         let make_stream_schema = |tid: TableId, name: &str| TableSchema {
             id: tid,

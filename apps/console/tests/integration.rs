@@ -1342,7 +1342,6 @@ async fn console_user_space_branches_projections_and_autorag_isolation() -> Resu
     store.record_bucket_owner("bucket-b", "tenant-b", "4:1")?;
     fx.a.run_cases(
         r#"
-GET /console/api/admin/branches?unresolved=true | 403
 POST /console/api/user/branches | 403 | {"branch_id":"tenant-a/x","scope":{"kind":"bucket","target":"bucket-b"}}
 POST /console/api/user/branches | 200 | {"branch_id":"tenant-a/a-bucket","scope":{"kind":"bucket","target":"bucket-a"}} | {"status":"active"}
 POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/s3/b","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
@@ -1424,7 +1423,6 @@ POST /console/api/user/autorag/rag-a/delete | 403 | {}
     fx.adm
         .run_cases(
             r#"
-GET /console/api/admin/branches?unresolved=true | 200 | - | {"count":2,"legacy":[],"frames":["unresolved/frame"],"stacks":["unresolved-stack"]}
 POST /console/api/admin/branches | 200 | {"branch_id":"admin/r1","scope":{"kind":"namespace","target":"global"}}
 POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fail_on_conflict","merge_id":"admin-r1-merge"} | {"merge_id":"admin-r1-merge","strategy":"fail_on_conflict","applied":0,"skipped":0,"conflicts":[]}
 POST /console/api/admin/branches/delete | 200 | {"branch_id":"admin/r1"}

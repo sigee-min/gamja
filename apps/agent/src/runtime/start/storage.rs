@@ -227,11 +227,6 @@ pub(super) fn open_storage_plane(
     let maintenance = ActiveMaintenanceTracker::new();
     let tree_state = Arc::new(TreeSyncState::new(config.identity.node_id.clone()));
 
-    let branch_frame_format = if bootstrap_handle.is_some() {
-        contracts::branch::BranchFrameFormatSource::new_gjbr01()
-    } else {
-        contracts::branch::BranchFrameFormatSource::new_gjbr02()
-    };
     let microstore_router = Arc::new(pool::MicroStoreRouter::open_with_primary_disk(
         pool::PrimaryDiskMicroStoreSpec {
             config: microstore_config,
@@ -242,7 +237,6 @@ pub(super) fn open_storage_plane(
             image_capacity: cap,
             fabric: Some(Arc::clone(&slab_plane.fabric)),
             memory_budget: node_memory_budget,
-            branch_frame_format,
         },
     )?);
     slab_plane.attach_microstore_router(&microstore_router);

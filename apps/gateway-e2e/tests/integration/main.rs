@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod cluster;
-mod cluster_feature_watch_tests;
 mod cold_boot_blackout;
 mod data_gateways;
 mod enrolled;

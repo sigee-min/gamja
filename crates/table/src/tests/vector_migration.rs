@@ -59,9 +59,8 @@ impl RecordingMigration {
         replica: &Arc<Store>,
         slab: Arc<dyn SlabPort>,
         fault: Option<Fault>,
-        format: contracts::branch::BranchFrameFormatSource,
     ) -> (TableEngine, Arc<Self>) {
-        let mut engine = TableEngine::new(owner.clone(), slab, format);
+        let mut engine = TableEngine::new(owner.clone(), slab);
         let bridge = Arc::new(Self {
             probe: engine.clone(),
             inner: ReplicatedTableKvBridge::primary(owner.clone(), replica.clone()),
@@ -286,13 +285,8 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
             Err(Error::Corruption(_))
         ));
 
-        let (interrupted, bridge) = RecordingMigration::attach(
-            &primary,
-            &follower,
-            slab,
-            Some(*fault),
-            cluster.primary_engines[shard].branch_frame_format.clone(),
-        );
+        let (interrupted, bridge) =
+            RecordingMigration::attach(&primary, &follower, slab, Some(*fault));
         let result = interrupted.activate_vector_directory_format();
         match fault {
             Fault::AppliedUnknown | Fault::UnappliedUnknown => {
@@ -341,13 +335,7 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
             )
         };
         let slab: Arc<dyn SlabPort> = cluster.slab.clone();
-        let (engine, bridge) = RecordingMigration::attach(
-            owner,
-            replica,
-            slab,
-            None,
-            cluster.primary_engines[shard].branch_frame_format.clone(),
-        );
+        let (engine, bridge) = RecordingMigration::attach(owner, replica, slab, None);
         // Both unknown outcomes already acquired the replacement. An unapplied
         // publication must reuse that exact extent on takeover.
         let staged = matches!(fault, Fault::UnappliedUnknown).then(|| {
@@ -393,12 +381,8 @@ fn exercise_directory_upgrade(hidden: bool) -> Result<()> {
             assert_eq!(dir.encode()?, encoded);
         }
         // Limit the recording probe to activation. Maintenance has its own lock protocol.
-        let engine = TableEngine::with_bridge(
-            owner.clone(),
-            bridge.inner.clone(),
-            cluster.slab.clone(),
-            engine.branch_frame_format.clone(),
-        );
+        let engine =
+            TableEngine::with_bridge(owner.clone(), bridge.inner.clone(), cluster.slab.clone());
         if hidden {
             assert!(engine.list_tables()?.is_empty());
             engine.bind_table_name_for_generation(&name, tid, &|| 1_000)?;
@@ -546,7 +530,6 @@ fn companion_conversion_survives_restart_and_promotion() -> Result<()> {
             replica,
             cluster.slab.clone(),
             Some(Fault::AppliedUnknown),
-            engine.branch_frame_format.clone(),
         );
         assert!(matches!(
             interrupted.activate_vector_directory_format(),

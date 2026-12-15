@@ -53,9 +53,7 @@ impl Decode for SmokeRecord {
     }
 }
 
-pub(super) fn run_codec(
-    _branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<u64> {
+pub(super) fn run_codec() -> Result<u64> {
     let mut rng = DeterministicRng::new(CODEC_SEED);
     let payload_template = rng.fill_bytes(CODEC_PAYLOAD_LEN);
     let magic = Magic::VolumeJournalRecord.as_bytes();
@@ -99,9 +97,7 @@ pub(super) fn run_codec(
     Ok(ops)
 }
 
-pub(super) fn run_volume(
-    _branch_frame_format: &contracts::branch::BranchFrameFormatSource,
-) -> Result<u64> {
+pub(super) fn run_volume() -> Result<u64> {
     let dir = tempfile::tempdir()?;
     let store = StoreFixture::Volume.open(dir.path())?;
     let mut rng = DeterministicRng::new(VOLUME_SEED);

@@ -117,9 +117,7 @@ define_magics! {
 
     // --- Branch & Objects (crates/branch, crates/objects) ---
     /// Branch reference sealed binary frame (`crates/branch/src/codec.rs`).
-    BranchRef => b"GJBR01",
-    /// Branch reference v2 sealed binary frame carrying optional owner (`crates/branch/src/codec.rs`).
-    BranchRefV2 => b"GJBR02",
+    BranchRef => b"GJBR02",
     /// Resumable branch merge progress sealed binary frame (`crates/branch/src/codec.rs`).
     BranchMergeProgress => b"GJBM01",
     /// Branch object record header (`crates/objects/src/branch_codec.rs`).
@@ -430,7 +428,7 @@ mod tests {
     fn fixed_array_helpers_match_slice_bytes() {
         assert_eq!(&Magic::SlabExtentPtr.as_4(), b"GSX1");
         assert_eq!(&Magic::PoolProjectionInode.as_5(), b"PRJI1");
-        assert_eq!(&Magic::BranchRef.as_6(), b"GJBR01");
+        assert_eq!(&Magic::BranchRef.as_6(), b"GJBR02");
         assert_eq!(&Magic::VolumeDevice.as_8(), b"GAMJAV01");
         assert_eq!(Magic::S3Metadata.as_bytes(), b"GAMJA_S3_META\0");
         assert_eq!(Magic::BranchReceipt.as_bytes(), b"\x82BR_RCPT\0");

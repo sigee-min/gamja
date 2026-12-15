@@ -194,7 +194,6 @@ mod tests {
                     media_class: MediaClass::Nvme,
                     shards_override: Some(4),
                 }],
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )
         };
         let open_ring =

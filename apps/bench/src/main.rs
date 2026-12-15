@@ -26,14 +26,13 @@ const LOCKFILE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../
 const DATASET: DatasetId = DatasetId(1);
 
 fn main() -> ExitCode {
-    let branch_frame_format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
     match settings::arguments().and_then(|arguments| match arguments {
         None => {
             println!("{}", settings::USAGE);
             Ok(true)
         }
         Some(args) if args.vector_bench && args.suite_filter == "branch" => {
-            let report = vector::run_branch(&args, branch_frame_format)?;
+            let report = vector::run_branch(&args)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -42,7 +41,7 @@ fn main() -> ExitCode {
             Ok(true)
         }
         Some(args) if args.vector_bench => {
-            let report = vector::run(&args, branch_frame_format)?;
+            let report = vector::run(&args)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -60,7 +59,7 @@ fn main() -> ExitCode {
             Ok(report.errors == 0)
         }
         Some(args) if args.suite_bench => {
-            let report = suite::run(&args, branch_frame_format)?;
+            let report = suite::run(&args)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

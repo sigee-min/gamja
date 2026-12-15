@@ -387,11 +387,7 @@ mod tests {
         let group = Group::create_image(dir.path().join("lifecycle.img"), 32 << 20).unwrap();
         let store = Arc::new(Store::new(group, Limits::default()).unwrap());
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
-        let tables = Arc::new(TableEngine::new(
-            store.clone(),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
         (
             dir,
             SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default()),

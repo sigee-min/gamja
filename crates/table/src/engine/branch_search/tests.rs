@@ -456,11 +456,7 @@ fn run_three_set_property_suite(main_rows: usize, changed_rows: usize, num_queri
             Some(Arc::clone(&store)),
         )
         .unwrap();
-        let engine = Arc::new(TableEngine::new(
-            Arc::clone(&store),
-            Arc::new(slab),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        let engine = Arc::new(TableEngine::new(Arc::clone(&store), Arc::new(slab)));
         (dir, store, engine)
     } else {
         setup_engine("branch-three-set-prop.img", 64 << 20)

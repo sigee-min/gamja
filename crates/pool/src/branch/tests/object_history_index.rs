@@ -20,10 +20,7 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(
-        Arc::clone(&raw),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&raw));
     let objects = pool.user_objects();
     let ds = DatasetId(77);
     let key = "history";
@@ -101,9 +98,9 @@ pub(super) fn interrupt_after_cut_release() -> contracts::test_support::LocalDur
 fn timestamp_cut_is_unavailable_after_restart_before_history_reclamation() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("released-cut.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     let raw = open_test_store(&image, 64 << 20);
-    let branches = BranchStore::new(Arc::clone(&raw), format.clone());
+    let branches = BranchStore::new(Arc::clone(&raw));
     let cut = branches.put_main(b"key", b"before")?;
     let timestamp = AsOfPoint::TimestampMs(u64::MAX);
     assert_eq!(branches.resolve_as_of(timestamp)?, cut);
@@ -119,7 +116,7 @@ fn timestamp_cut_is_unavailable_after_restart_before_history_reclamation() -> mo
     drop((interrupted, raw));
 
     let reopened = Arc::new(volume::Store::open(&[image], Limits::default())?);
-    let branches = BranchStore::new(Arc::clone(&reopened), format);
+    let branches = BranchStore::new(Arc::clone(&reopened));
     assert!(matches!(
         branches.resolve_as_of(timestamp),
         Err(model::Error::NotFound)
@@ -156,10 +153,7 @@ fn timestamp_cut_published_during_release_keeps_its_preimage() -> model::Result<
         Limits::default(),
     )?);
     let raw = pool.raw_store();
-    let branches = BranchStore::new(
-        Arc::clone(&raw),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&raw));
     let dataset = DatasetId(77);
     let key = "history";
     let user_key = branch_obj_key(dataset, key)?;
@@ -212,10 +206,7 @@ fn timestamp_cut_published_during_release_keeps_its_preimage() -> model::Result<
 fn backfill_rejects_an_object_preimage_without_its_index_entry() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let raw = open_test_store(&dir.path().join("object-legacy.img"), 64 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&raw),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&raw));
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "legacy")?;
     let generation = 17;
@@ -265,10 +256,7 @@ fn backfill_preserves_object_put_recorded_before_index_is_ready() -> model::Resu
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(
-        Arc::clone(&raw),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&raw));
     let ds = DatasetId(77);
     let user_key = branch_obj_key(ds, "pending")?;
 
@@ -332,10 +320,7 @@ fn backfill_retries_when_a_live_write_wins_after_planning() -> model::Result<()>
         Limits::default(),
     )?;
     let raw = pool.raw_store();
-    let branches = BranchStore::new(
-        Arc::clone(&raw),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&raw));
     let base = raw.snapshot()?.generation();
     let ds = DatasetId(77);
     branches.pin_history(
@@ -414,9 +399,9 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
 
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("guide.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
-    let branches = BranchStore::with_clock(pool.raw_store(), Arc::new(|| 1_000), format.clone());
+    let branches = BranchStore::with_clock(pool.raw_store(), Arc::new(|| 1_000));
     let ds = DatasetId(77);
     let key = "runbook.txt";
     pool.user_objects()
@@ -440,7 +425,7 @@ fn guide_history_reads_main_at_the_live_fork_timestamp() -> model::Result<()> {
         .put_object_bytes(ds, key, b"updated", ObjectCondition::Any, &[])?;
     drop((branches, pool));
     let pool = Pool::open(&[image], Limits::default())?;
-    let branches = BranchStore::new(pool.raw_store(), format);
+    let branches = BranchStore::new(pool.raw_store());
     let view = branches.open_view(&main, Some(at))?;
     let raw = view
         .get(&branch_obj_key(ds, key)?)?
@@ -514,10 +499,7 @@ fn child_index_rebuild_protects_existing_cuts_and_leaf_skips_sibling_metadata() 
     };
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("child-index.img"), 32 << 20);
-    let branches = BranchStore::new(
-        store.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(store.clone());
     let scope = BranchScope::Bucket("data".into());
     let parent = BranchId::parse("p")?;
     let leaf = BranchId::parse("p/leaf")?;

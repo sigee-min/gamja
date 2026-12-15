@@ -524,7 +524,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
         leader_addr: "https://ctrl-1:7443".into(),
         delta: Some(delta),
         full_snapshot: None,
-        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
+        active_features: Some(vec!["cluster_map_epoch_v1".into()]),
         next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
@@ -559,7 +559,7 @@ fn watch_topology_delta_request_and_reply_contracts() {
             replica_groups: vec![sample_group_record(1, None)],
             unavailable_replicas: vec![replica_id(5)],
         }),
-        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
+        active_features: Some(vec!["cluster_map_epoch_v1".into()]),
         next_snapshot_cursor: None,
     };
     assert_sealed_codec_contract(
@@ -868,7 +868,7 @@ fn paginated_full_resync_100k_agents_and_groups_within_frame_bound() {
             replica_groups,
             unavailable_replicas,
         }),
-        active_features: Some(vec![crate::controller::BRANCH_FRAME_V2.into()]),
+        active_features: Some(vec!["cluster_map_epoch_v1".into()]),
         next_snapshot_cursor: None,
     };
 

@@ -96,7 +96,6 @@ impl MultiShardEnv {
                 extra_disks,
                 image_capacity: 16 << 20,
                 fabric: Some(fabric),
-                branch_frame_format: contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             },
         )?);
         assert_eq!(router.shards().len(), shard_count);
@@ -994,10 +993,7 @@ fn promotion_reloads_durable_counters_before_serving_writes() -> Result<()> {
             &[img],
             limits.clone(),
         )?);
-        let router = Arc::new(MicroStoreRouter::for_primary_owner(
-            Arc::clone(&owner),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?);
+        let router = Arc::new(MicroStoreRouter::for_primary_owner(Arc::clone(&owner))?);
         let workers = ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
         Ok((owner, router, workers, base))
     };

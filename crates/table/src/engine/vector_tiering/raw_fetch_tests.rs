@@ -189,11 +189,7 @@ fn hot_and_cold_rerank_match_full_posting_extraction_bit_for_bit() -> Result<()>
             Duration::from_secs(5),
         )?;
         let slab = Arc::new(slab);
-        let engine = TableEngine::new(
-            Arc::clone(&store),
-            slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = TableEngine::new(Arc::clone(&store), slab.clone());
         let cached = engine
             .get_or_open_spfresh_index(&store.snapshot()?, table_id, vidx_id)?
             .unwrap();
@@ -314,11 +310,7 @@ fn cold_raw_dedup_preserves_batch_and_output_order_for_sorted_and_unsorted_targe
                 manifest,
                 mut meta,
             } = fixture(encoding);
-            let engine = TableEngine::new(
-                Arc::clone(&store),
-                slab.clone(),
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-            );
+            let engine = TableEngine::new(Arc::clone(&store), slab.clone());
             let mut targets: Vec<_> = requests
                 .iter()
                 .enumerate()
@@ -389,11 +381,7 @@ fn cold_raw_fetch_rejects_missing_chunks_and_invalid_partial_slots() -> Result<(
         mut meta,
     } = fixture(RawEncoding::Float32);
     let (_dir, store) = temp_store("cold-raw-errors.img", 32 << 20)?;
-    let engine = TableEngine::new(
-        store,
-        slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::new(store, slab.clone());
     let mut out = [-1.0; 2 * DIM];
     let missing_slot = CHUNKS_PER_LIST * CHUNK_VECS;
     let targets = [(0, 1, 0), (1, 1, missing_slot)];

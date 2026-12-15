@@ -37,7 +37,7 @@ impl RdbEngine {
             self.check_transaction_database(tx_id, db)?;
         }
         if let Some(db) = &selected {
-            RdbBranchAdapter::new(self, session).upgrade_database(db)?;
+            RdbBranchAdapter::new(self, session).validate_database_branch(db)?;
         }
         let target = match &stmt {
             Statement::DropDatabase { name, .. } => {

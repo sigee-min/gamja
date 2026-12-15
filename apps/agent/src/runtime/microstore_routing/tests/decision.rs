@@ -913,7 +913,6 @@ pub(super) fn inspect_branch(operation: u8) -> BranchReservation {
             epoch: 1,
             revision: 7,
         },
-        retirement: None,
         fork: None,
         phase: BranchPhase::Inspect,
     }

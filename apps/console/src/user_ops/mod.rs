@@ -17,7 +17,6 @@ use crate::shared::owner_state::{
 };
 use crate::{
     shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
-    user::branch_migration::BranchMigrationMetrics,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
     user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
@@ -59,7 +58,6 @@ pub struct UserOpsService {
     pub(crate) rdb_region: String,
     pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
-    pub(crate) branch_migration_metrics: Arc<BranchMigrationMetrics>,
 }
 
 pub struct UserOpsParams {
@@ -119,7 +117,6 @@ impl UserOpsService {
             rdb_region: "us-east-1".to_owned(),
             rdb_allow_insecure_http: false,
             public_origin,
-            branch_migration_metrics: Arc::new(BranchMigrationMetrics::default()),
         })
     }
 
@@ -138,10 +135,6 @@ impl UserOpsService {
         }
         self.rdb_allow_insecure_http = allow_insecure_http;
         self
-    }
-
-    pub(crate) fn branch_migration_metrics(&self) -> Arc<BranchMigrationMetrics> {
-        Arc::clone(&self.branch_migration_metrics)
     }
 
     #[cfg(test)]
@@ -237,7 +230,7 @@ impl UserOpsService {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) fn fixture_user_ops(
     authority: Arc<Authority>,
     pool: AgentPool,
@@ -414,7 +407,7 @@ pub(crate) mod tests {
             .upsert_policy(&policy_req, "tenant-a", None)
             .unwrap();
 
-        // Broad resource permissions must not confer ownership, even with an unreadable legacy partition.
+        // Broad resource permissions must not confer ownership.
         let actor = auth::authz::ActorAuthority::root();
         ops.authority
             .authorizer()
@@ -644,9 +637,6 @@ pub(crate) mod tests {
             authz_principal: None,
         };
 
-        // Complete the one-shot legacy migration so GJBR02 owner-based authorization is active.
-        ops.run_branch_owner_migration().await.unwrap();
-
         // Tenant A creates a bucket branch on `shared-bucket` AND a namespace branch on `tenant-a`.
         let a_bucket_id = BranchId::parse("tenant-a/b1").unwrap();
         let a_created = ops
@@ -785,7 +775,7 @@ pub(crate) mod tests {
             assert_eq!(&ops.catalogs.branches.get_branch(id).unwrap(), expected);
         }
 
-        // An unowned (`owner: None`) branch is denied to non-admin users after the migration marker.
+        // An unowned (`owner: None`) branch is denied to non-admin users.
         let legacy = BranchId::parse("legacy-shared").unwrap();
         ops.catalogs
             .branches

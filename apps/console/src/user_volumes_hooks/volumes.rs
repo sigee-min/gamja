@@ -495,16 +495,6 @@ mod tests {
         fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
             Ok(0)
         }
-        fn adopt_legacy_owner(
-            &self,
-            _branch_id: &BranchId,
-            _owner: &contracts::branch::BranchOwner,
-        ) -> Result<()> {
-            Err(Error::NotFound)
-        }
-        fn branch_frame_format(&self) -> Result<contracts::branch::BranchFrameFormat> {
-            Ok(contracts::branch::BranchFrameFormat::Gjbr02)
-        }
     }
 
     #[tokio::test]

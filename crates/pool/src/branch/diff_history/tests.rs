@@ -5,8 +5,7 @@ use super::super::{
 use super::*;
 use contracts::{
     branch::{
-        BranchDiffKind, BranchFrameFormatSource, BranchId, BranchScope, CreateBranchReq,
-        DiffBranchReq, TypedChangePayload,
+        BranchDiffKind, BranchId, BranchScope, CreateBranchReq, DiffBranchReq, TypedChangePayload,
     },
     table::{Item, KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey},
 };
@@ -110,7 +109,7 @@ fn wide_row_preflight_and_apply_agree_across_tombstone_boundary() -> Result<()> 
         Group::create_image(dir.path().join("rows.img"), 64 << 20)?,
         Limits::default(),
     )?);
-    let branches = BranchStore::new(store.clone(), BranchFrameFormatSource::new_gjbr02());
+    let branches = BranchStore::new(store.clone());
     let key = |id: u8| [TABLE_KEY_PREFIX, &[id]].concat();
     let wide = vec![b'x'; 32 * 1024];
     for id in 1..=3 {

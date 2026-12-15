@@ -1,5 +1,5 @@
-mod frame_format;
 mod object_history_index;
+mod owner;
 
 use super::*;
 use crate::{
@@ -57,10 +57,7 @@ fn create_branch(
 fn branch_creation_is_o1_zero_copy_and_main_fast_path_bypasses() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("o1.img"), 128 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
     let payload = vec![b'x'; 2048];
     for batch in 0..4 {
         store.transaction(|tx| {
@@ -141,7 +138,6 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
         let branches = BranchStore::with_clock(
             Arc::clone(&store),
             Arc::new(move || clock_c.load(Ordering::Relaxed)),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         gen_t1 = branches.put_main(b"app/k1", b"main-v1")?;
         branches.put_main(b"app/k2", b"main-v1-k2")?;
@@ -200,10 +196,7 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
         Group::open(std::slice::from_ref(&img))?,
         Limits::default(),
     )?);
-    let branches = BranchStore::new(
-        Arc::clone(&reopened),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&reopened));
     let view_a = branches.open_view(&b_a, None)?;
     assert_eq!(
         (
@@ -276,10 +269,10 @@ fn branch_isolation_nested_parent_time_travel_and_reopen_durability() -> model::
 fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("binary-keys.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     let id = BranchId::parse("binary")?;
     {
-        let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+        let branches = BranchStore::new(open_test_store(&image, 64 << 20));
         branches.put_main(b"k", b"short")?;
         branches.put_main(b"k\0live", b"long")?;
         branches.put_main(b"other", b"stable")?;
@@ -295,7 +288,7 @@ fn reopened_history_matches_binary_keys_across_pages() -> model::Result<()> {
         }
         branches.put_main(b"k", b"latest")?;
     }
-    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?), format);
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?));
     let view = branches.open_view(&id, None)?;
     assert_eq!(view.get(b"k")?.as_deref(), Some(b"short".as_slice()));
     assert_eq!(view.get(b"k\0live")?.as_deref(), Some(b"long".as_slice()));
@@ -320,12 +313,12 @@ fn ordered_history_migrates_both_spaces_and_pages_binary_neighbors() -> model::R
     let main = BranchId::main();
     let id = BranchId::parse("parent")?;
     let users = [b"k".as_slice(), b"k\0", b"k\0\0", b"k\0\xff", b"k\xff"];
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     let child = BranchId::parse("child")?;
     let cut;
     {
         let store = open_test_store(&path, 64 << 20);
-        let branches = BranchStore::new(store.clone(), format.clone());
+        let branches = BranchStore::new(store.clone());
         branches.put_main(users[0], b"short")?;
         branches.put_main(users[1], b"nul")?;
         cut = branches.put_main(users[3], b"deleted")?;
@@ -371,7 +364,7 @@ fn ordered_history_migrates_both_spaces_and_pages_binary_neighbors() -> model::R
     }
     for _ in 0..2 {
         let store = Arc::new(Store::open(std::slice::from_ref(&path), Limits::default())?);
-        let branches = BranchStore::new(store.clone(), format.clone());
+        let branches = BranchStore::new(store.clone());
         let snap = store.snapshot()?;
         for prefix in [k::LEGACY_HIST, k::LEGACY_OHIST] {
             assert!(snap.scan_prefix(prefix, None, 1)?.entries.is_empty());
@@ -458,11 +451,11 @@ fn exact_history_miss_visits_no_binary_neighbors() -> model::Result<()> {
 fn serialized_catalog_time_survives_reversed_arrival_and_reopen() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("serialized.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     {
         let store = open_test_store(&path, 64 << 20);
-        let early = BranchStore::with_clock(store.clone(), Arc::new(|| 1000), format.clone());
-        let late = BranchStore::with_clock(store, Arc::new(|| 2000), format.clone());
+        let early = BranchStore::with_clock(store.clone(), Arc::new(|| 1000));
+        let late = BranchStore::with_clock(store, Arc::new(|| 2000));
         let (tx, rx) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();
         std::thread::scope(|scope| -> model::Result<()> {
@@ -480,7 +473,7 @@ fn serialized_catalog_time_survives_reversed_arrival_and_reopen() -> model::Resu
             Ok(())
         })?;
     }
-    let branches = BranchStore::new(Arc::new(Store::open(&[path], Limits::default())?), format);
+    let branches = BranchStore::new(Arc::new(Store::open(&[path], Limits::default())?));
     let cut = AsOfPoint::TimestampMs(2000);
     let id = BranchId::parse("clock")?;
     branches.create_branch(&CreateBranchReq {
@@ -509,7 +502,6 @@ fn open_historical_handle_survives_delete_recreate_and_prune() -> model::Result<
             let clock = clock.clone();
             move || clock.load(Ordering::Relaxed)
         }),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     branches.put_main(b"k", b"original")?;
     clock.store(2000, Ordering::Relaxed);
@@ -556,10 +548,10 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
     for selected in [&kinds[..1], &kinds[1..2], &kinds[2..], &kinds[..]] {
         let dir = tempfile::tempdir()?;
         let image = dir.path().join("protected.img");
-        let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
         let id = BranchId::parse("keep")?;
         let dataset = DatasetId(9);
-        let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+        let branches = BranchStore::new(open_test_store(&image, 64 << 20));
         let base = branches.put_main(b"k", b"before")?;
         for &kind in selected {
             branches.pin_history(dataset, base, kind, &id)?;
@@ -568,7 +560,7 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
         assert_eq!(branches.prune_history_through(Some(latest))?, 1);
         drop(branches);
         let store = Arc::new(Store::open(&[image], Limits::default())?);
-        let branches = BranchStore::new(Arc::clone(&store), format);
+        let branches = BranchStore::new(Arc::clone(&store));
         let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", latest)?;
         for &kind in selected {
             assert_eq!(branches.prune_history_through(None)?, 0);
@@ -614,9 +606,9 @@ fn explicit_history_release_respects_each_pin_across_restart() -> model::Result<
 fn interrupted_prune_persists_the_exact_committed_floor() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("partial.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
+
     let store = open_test_store(&image, 64 << 20);
-    let branches = BranchStore::new(store.clone(), format.clone());
+    let branches = BranchStore::new(store.clone());
     let first = branches.put_main(b"k", b"first")?;
     let boundary = branches.put_main(b"k", b"boundary")?;
     branches.put_main(b"k", b"last")?;
@@ -632,7 +624,7 @@ fn interrupted_prune_persists_the_exact_committed_floor() -> model::Result<()> {
     assert!(matches!(interrupted, Err(model::Error::OutcomeUnknown(_))));
     drop(branches);
     drop(store);
-    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?), format);
+    let branches = BranchStore::new(Arc::new(Store::open(&[image], Limits::default())?));
     let at = |g| branches.open_view(&BranchId::main(), Some(AsOfPoint::Generation(g)));
     assert!(matches!(at(first), Err(model::Error::NotFound)));
     assert_eq!(
@@ -648,8 +640,8 @@ fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Resu
     use contracts::branch_cow::pins::HistoryPinKind;
     let dir = tempfile::tempdir()?;
     let image = dir.path().join("interrupted-release.img");
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
-    let branches = BranchStore::new(open_test_store(&image, 64 << 20), format.clone());
+
+    let branches = BranchStore::new(open_test_store(&image, 64 << 20));
     let base = branches.put_main(b"k", b"before")?;
     let id = BranchId::parse("protected")?;
     branches.pin_history(DatasetId(9), base, HistoryPinKind::PitSaga, &id)?;
@@ -662,7 +654,7 @@ fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Resu
     ));
     drop(interrupted);
     let store = Arc::new(Store::open(&[image], Limits::default())?);
-    let branches = BranchStore::new(Arc::clone(&store), format);
+    let branches = BranchStore::new(Arc::clone(&store));
     for generation in [base, latest] {
         let (hist, index) = branch::keys::branch_hist_pair_keys(b"k", generation)?;
         let snap = store.snapshot()?;
@@ -691,10 +683,7 @@ fn interrupted_release_reopens_with_protected_pairs_and_retries() -> model::Resu
 fn receipt_roots_require_an_object_domain_and_valid_payload() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("roots.img"), 64 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
     let id = BranchId::parse("roots")?;
     create_branch(&branches, &id, None, BranchScope::Bucket("bucket".into()))?;
     let view = branches.open_view(&id, None)?;
@@ -735,10 +724,7 @@ fn receipt_publication_inspects_the_merged_pre_write_record() -> model::Result<(
     let new_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "new")?;
     let base_key = contracts::branch_cow::branch_obj_key(DatasetId(1), "base")?;
     store.transaction(|tx| tx.put(&base_key, b"main-value"))?;
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
     let receipt = model::PreparedReceipt {
         dataset_id: DatasetId(1),
         operation_id: OperationId(7),
@@ -820,10 +806,7 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
         base_receipt = rcpt;
         pool.raw_store().seal_active_data_segments()?;
 
-        let branches = BranchStore::new(
-            pool.raw_store(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let branches = BranchStore::new(pool.raw_store());
         cut = branches.record_timestamp(1_000)?;
         branches.pin_history(
             dataset,
@@ -874,10 +857,7 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
     }
 
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     let mut got = Vec::new();
     pool.blob()
         .read_range(&branch_receipt, 0, branch_receipt.logical_bytes, &mut got)?;
@@ -961,10 +941,7 @@ fn retention_window_roots_history_until_expiry_after_branch_drop() -> model::Res
         .run_once(OnlineGcRequest::default())?;
     drop((branches, pool));
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     let ts_only_view =
         branches.open_view(&BranchId::main(), Some(AsOfPoint::TimestampMs(1_000)))?;
     let ts_only_meta = ts_only_view
@@ -1155,11 +1132,7 @@ fn typed_diff_and_merge_strategies_and_resumable_checkpoint() -> model::Result<(
             .with_applier(applier.clone())
             .with_table_decoder(Arc::new(FakeTableDecoder)),
     );
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_merge_registry(registry);
+    let branches = BranchStore::new(Arc::clone(&store)).with_merge_registry(registry);
     let row_key = |id: &str| {
         [
             b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x01/row/".as_slice(),
@@ -1494,10 +1467,7 @@ fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards
         &vec![0x77u8; SECTOR_BYTES],
     )?;
 
-    let bs = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let bs = BranchStore::new(Arc::clone(&store));
     // Cross-volume restore attempt fails closed.
     assert!(matches!(
         crate::block::restore_volume_cow_branch(&bs, None, vol_b, &snap_id),
@@ -1615,10 +1585,7 @@ fn block_cow_snapshot_concurrent_restore_across_shared_store_volumes() -> model:
     shard.detach(vol_a, epoch, att_a)?;
     shard.detach(vol_b, epoch, att_b)?;
 
-    let bs = Arc::new(BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    ));
+    let bs = Arc::new(BranchStore::new(Arc::clone(&store)));
     let barrier = Arc::new(Barrier::new(3));
 
     let (bs_a, bar_a, id_a) = (Arc::clone(&bs), Arc::clone(&barrier), snap_a_base.clone());
@@ -1748,31 +1715,52 @@ fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -
         },
     ];
     for meta in &samples {
-        let encoded =
-            branch::codec::encode_branch_ref(meta, contracts::branch::BranchFrameFormat::Gjbr01)?;
-        assert!(encoded.starts_with(b"GJBR01"));
+        let encoded = branch::codec::encode_branch_ref(meta)?;
+        assert!(encoded.starts_with(b"GJBR02"));
         assert_eq!(branch::codec::decode_ref(&encoded)?, *meta);
     }
 
-    // Seed a legacy catalog entry to verify reads reject tampering and legacy JSON.
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr01(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
     let bid = BranchId::parse("exp/stored")?;
-    let created = frame_format::seed_legacy_branch(
-        &store,
-        &CreateBranchReq {
-            branch_id: bid.clone(),
-            parent_branch: None,
-            scope: BranchScope::Table("t1".into()),
-            as_of: None,
-            owner: None,
-        },
-    )?;
+    let created = branches.create_branch(&CreateBranchReq {
+        branch_id: bid.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table("t1".into()),
+        as_of: None,
+        owner: None,
+    })?;
     let meta_key = branch::keys::branch_meta_key(&bid);
     let stored = store.get(&meta_key)?.expect("stored branch meta");
-    assert!(stored.starts_with(b"GJBR01"));
+    assert!(stored.starts_with(b"GJBR02"));
+
+    let body = model::binary::verify_blake3_frame(&stored, branch::codec::REF_MAGIC, 3)?;
+    for (magic, version, suffix) in [
+        (b"GJBR01", 1u16, &[][..]),
+        (b"GJBR02", 2, &b"\x01\x00\x05alice"[..]),
+        (b"GJBR02", 2, &b"\x02\x00\x05alice"[..]),
+    ] {
+        let incompatible = model::binary::seal_blake3_frame_with(magic, 128, |out| {
+            out.extend_from_slice(&version.to_be_bytes());
+            out.extend_from_slice(&body[2..body.len() - 1]);
+            out.extend_from_slice(suffix);
+            Ok::<(), model::Error>(())
+        })?;
+        store.transaction(|tx| tx.put(&meta_key, &incompatible))?;
+        assert!(matches!(
+            branches.get_branch(&bid),
+            Err(model::Error::Corruption(_))
+        ));
+        assert!(matches!(
+            branches.delete_branch(&DeleteBranchReq {
+                branch_id: bid.clone()
+            }),
+            Err(model::Error::Corruption(_))
+        ));
+        assert_eq!(
+            store.get(&meta_key)?.as_deref(),
+            Some(incompatible.as_slice())
+        );
+    }
 
     // Corrupt a byte inside the stored frame -> Error::Corruption.
     let mut corrupted = stored.to_vec();
@@ -1809,10 +1797,7 @@ fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::
     let img = dir.path().join("block-pin-cache.img");
     let store = open_test_store(&img, 128 << 20);
     let shard = crate::block::NativeBlockShard::new_for_test(Arc::clone(&store), ShardId(7));
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
     assert!(Arc::ptr_eq(shard.pin_cache(), branches.pin_cache()));
 
     let access = contracts::block::Access {
@@ -2051,10 +2036,7 @@ fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> mode
     let gen_after_setup;
     {
         let store = open_test_store(&img, 128 << 20);
-        let branches = BranchStore::new(
-            Arc::clone(&store),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let branches = BranchStore::new(Arc::clone(&store));
         branches.put_main(b"k/base", b"base-v1")?;
         branches.put_main(b"k/del", b"del-v1")?;
         create_branch(
@@ -2108,10 +2090,7 @@ fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> mode
     // Reopen via Store::open without manual flush -> RPO=0 WAL recovery preserves all overlay state.
     let reopened = Arc::new(Store::open(std::slice::from_ref(&img), Limits::default())?);
     assert_eq!(reopened.generation()?, gen_after_setup);
-    let branches = BranchStore::new(
-        Arc::clone(&reopened),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&reopened));
     assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 23);
     let view = branches.open_view(&parent_id, None)?;
     assert_eq!(view.get(b"k/a")?.as_deref(), Some(b"val-a2".as_slice()));
@@ -2208,11 +2187,7 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("bridge-pool.img"), 64 << 20);
     let bridge = Arc::new(FencingPoolBranchBridge::new());
-    let branches = BranchStore::with_bridge(
-        Arc::clone(&store),
-        bridge.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
 
     let b1 = BranchId::parse("exp/bridge-1")?;
     let b2 = BranchId::parse("exp/bridge-2")?;
@@ -2329,11 +2304,7 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
     rt_p.attach_quorum(coord.clone())?;
     let workers = DispatchWorkers::start(&rt_p, 1);
 
-    let f_branches = BranchStore::with_runtime(
-        rt_f.pool().raw_store(),
-        rt_f.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let f_branches = BranchStore::with_runtime(rt_f.pool().raw_store(), rt_f.clone());
     assert!(matches!(
         create_branch(
             &f_branches,
@@ -2344,11 +2315,7 @@ fn pool_branch_catalog_overlay_and_merge_route_through_bridge_and_tier1_quorum()
         Err(model::Error::Conflict(_))
     ));
 
-    let p_branches = BranchStore::with_runtime(
-        rt_p.pool().raw_store(),
-        rt_p.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let p_branches = BranchStore::with_runtime(rt_p.pool().raw_store(), rt_p.clone());
     let rep_b = BranchId::parse("exp/replicated")?;
     create_branch(
         &p_branches,
@@ -2388,10 +2355,7 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
 
     {
         let store = open_test_store(&img, 64 << 20);
-        let branches = BranchStore::new(
-            Arc::clone(&store),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let branches = BranchStore::new(Arc::clone(&store));
         branches.put_main(b"n/k1", b"main-k1")?;
         branches.put_main(b"n/k2", b"main-k2")?;
         branches.put_main(b"n/k3", b"main-k3")?;
@@ -2444,10 +2408,7 @@ fn nested_child_branch_isolates_newer_parent_writes_merges_and_reopen() -> model
     }
 
     let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
-    let branches = BranchStore::new(
-        Arc::clone(&reopened),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&reopened));
     let p_view = branches.open_view(&parent, None)?;
     let c_view = branches.open_view(&child, None)?;
     let g_view = branches.open_view(&grandchild, None)?;
@@ -2533,11 +2494,7 @@ fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly()
     let img = dir.path().join("b7-delete-fence.img");
     let store = open_test_store(&img, 64 << 20);
     let bridge = Arc::new(contracts::test_support::LocalDurability::default());
-    let branches = BranchStore::with_bridge(
-        Arc::clone(&store),
-        bridge.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
 
     // Seed base values on main.
     branches.put_main(b"b7/secret", b"main-secret-should-not-leak")?;
@@ -2594,10 +2551,7 @@ fn interrupted_branch_delete_fences_before_overlay_cleanup_and_resumes_cleanly()
     drop(store);
 
     let reopened = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
-    let recovered = BranchStore::new(
-        Arc::clone(&reopened),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let recovered = BranchStore::new(Arc::clone(&reopened));
     assert_eq!(recovered.resume_pending_deletions()?, 1);
     assert_eq!(recovered.resume_pending_deletions()?, 0);
 
@@ -2635,11 +2589,7 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
     let img = dir.path().join("b7-worm-recovery.img");
     let store = open_test_store(&img, 64 << 20);
     let bridge = Arc::new(contracts::test_support::LocalDurability::default());
-    let branches = BranchStore::with_bridge(
-        Arc::clone(&store),
-        bridge.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::with_bridge(Arc::clone(&store), bridge.clone());
 
     let b_worm = BranchId::parse("exp/a-worm-locked")?;
     let b_err = BranchId::parse("exp/b-transient-err")?;
@@ -2676,10 +2626,7 @@ fn resume_pending_deletions_enforces_worm_guard_and_continues_draining_on_error(
     store.commit_kv_ops(
         &[volume::KvOp::Put(
             &branch::keys::branch_meta_key(&b_worm),
-            &branch::codec::encode_branch_ref(
-                &worm_meta,
-                contracts::branch::BranchFrameFormat::Gjbr02,
-            )?,
+            &branch::codec::encode_branch_ref(&worm_meta)?,
         )],
         std::time::Duration::from_secs(5),
     )?;
@@ -2745,11 +2692,7 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
     let img = dir.path().join("b7-worm-mutex.img");
     let store = open_test_store(&img, 64 << 20);
     let bridge = Arc::new(contracts::test_support::LocalDurability::default());
-    let branches = Arc::new(BranchStore::with_bridge(
-        Arc::clone(&store),
-        bridge.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    ));
+    let branches = Arc::new(BranchStore::with_bridge(Arc::clone(&store), bridge.clone()));
     let worm = Arc::new(WormLockStore::new(Arc::clone(&store)));
 
     // Part 1: Reject WORM seal on a branch with a pending deletion fence.
@@ -2875,10 +2818,7 @@ fn worm_seal_and_branch_delete_fence_are_mutually_exclusive() -> model::Result<(
 fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("branch-hgen.img"), 64 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
 
     // Fresh store without branches/history: zero open writes.
     assert!(!branch::is_history_index_ready(&store.snapshot()?)?);
@@ -2943,10 +2883,7 @@ fn branch_store_history_index_tracks_drift_gc_and_open_backfill() -> model::Resu
         ],
         volume::DEFAULT_KV_COMMIT_TIMEOUT,
     )?;
-    let reopened = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let reopened = BranchStore::new(Arc::clone(&store));
     let drift = reopened.changed_since(Some(b"ns1/"), 0, None, 16)?;
     assert_eq!(drift.keys.len(), 1);
     assert_eq!(drift.keys[0].generation, 55);
@@ -2964,10 +2901,7 @@ fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_clea
     let payload_after = pattern_bytes(160_000, 902);
     let pool = Pool::create_image(&img, 512 << 20, Limits::default())?;
     let objects = pool.user_objects();
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     let ds = DatasetId(42);
 
     // Put pre-cut object on `main`.
@@ -3065,10 +2999,7 @@ fn anchor_snapshot_cut_retains_gc_roots_before_member_creation_and_releases_clea
 fn branch_store_prune_scopes_to_pool_and_preserves_rdb_and_table_history() -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("branch-owner-scope.img"), 64 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
 
     let b1 = BranchId::parse("feature/shared-shard")?;
     branches.create_branch(&CreateBranchReq {
@@ -3125,10 +3056,7 @@ fn anchor_snapshot_cut_preserves_immutable_generation_across_epoch_bump_and_main
 -> model::Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_test_store(&dir.path().join("anchor-immutable.img"), 128 << 20);
-    let branches = BranchStore::new(
-        Arc::clone(&store),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(Arc::clone(&store));
 
     branches.put_main(b"app/k", b"before-cut")?;
     let stack_id = "01JANCHORIMMUTABLE00000001";
@@ -3198,10 +3126,7 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
     let img = dir.path().join("all-pub-paths.img");
     let pool = Pool::create_image(&img, 512 << 20, Limits::default())?;
     let objects = pool.user_objects();
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     let ds = DatasetId(77);
 
     // Seed keys across main before branching.
@@ -3283,10 +3208,7 @@ fn all_pool_object_publication_paths_preserve_branch_cow_history() -> model::Res
     drop(branches);
     drop(pool);
     let pool = Pool::open(std::slice::from_ref(&img), Limits::default())?;
-    let branches = BranchStore::new(
-        pool.raw_store(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = BranchStore::new(pool.raw_store());
     // Verify EVERY single key on the branch still resolves to its exact pre-branch live receipt!
     let view = branches.open_view(&bid, None)?;
     let assert_branch_matches = |key: &str, expected: &model::ObjectInfo| {

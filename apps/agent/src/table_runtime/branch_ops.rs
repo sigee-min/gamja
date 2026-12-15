@@ -64,12 +64,8 @@ impl TableRuntime {
                 .with_applier(Arc::new(TableMergeApplier::new(table_port)))
                 .with_table_decoder(decoder),
         );
-        BranchStore::with_runtime(
-            Arc::clone(&self.store),
-            Arc::clone(&self.runtime),
-            self.branch_frame_format.clone(),
-        )
-        .with_merge_registry(registry)
+        BranchStore::with_runtime(Arc::clone(&self.store), Arc::clone(&self.runtime))
+            .with_merge_registry(registry)
     }
 
     pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {

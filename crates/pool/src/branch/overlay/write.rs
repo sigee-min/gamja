@@ -198,7 +198,7 @@ impl OverlayMutation<'_> {
         let store = view.inner.store();
         let overlay_snap = view.inner.snapshot()?;
         let snap = overlay_snap.store_snapshot();
-        let mut write = OverlayWrite::open(snap, branch_id, view.frame_format.current(), || {
+        let mut write = OverlayWrite::open(snap, branch_id, || {
             Error::Conflict(format!("branch '{branch_id}' is not active").into())
         })?;
         let inspected = inspect(&overlay_snap)?;

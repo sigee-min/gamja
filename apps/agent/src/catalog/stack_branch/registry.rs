@@ -86,60 +86,6 @@ pub(super) struct StackRegistry {
     pub(super) list_reads: Mutex<ListReads>,
 }
 
-impl super::StackBranchService {
-    pub(crate) fn unresolved_stack_owners(&self) -> model::Result<Vec<String>> {
-        use contracts::table::{ScanReq, TableScanPort};
-        let registry = &self.registry;
-        // The periodic recovery cursor may probe a single shard on a later tick.
-        // Certification always starts with fresh discovery across all mounts.
-        let Some(table_id) = registry.directory.discover_platform(
-            &TableName::parse(BRANCH_STACKS_TABLE)?,
-            &mut PlatformDiscovery::default(),
-        )?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut req = ScanReq {
-            table_id,
-            index_name: None,
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: true,
-            segment: 0,
-            total_segments: 1,
-            limit: 128,
-            exclusive_start_key: None,
-        };
-        let mut ids = Vec::new();
-        loop {
-            let page = registry.directory.scan(&req)?;
-            for item in page.items {
-                let Some(AttributeValue::S(pk)) = item.get(attrs::PK) else {
-                    return Err(Error::corruption("invalid stack key"));
-                };
-                // Plans have slash-free keys. Only named checkpoints carry an owner.
-                if !pk.contains('/') {
-                    continue;
-                }
-                if !matches!((stored_scope(&item), item.get(attrs::STACK_NAME),stored_owner(&item)),
-                    (Some((account,_)),Some(AttributeValue::S(name)),Some(owner))
-                        if owner.account_id()==account && *pk == branch_stack_pk(account,name))
-                {
-                    ids.push(pk.clone());
-                }
-            }
-            let Some(next) = page.last_evaluated_key else {
-                return Ok(ids);
-            };
-            if req.exclusive_start_key.as_ref() == Some(&next) {
-                return Err(Error::corruption("stalled stack inventory"));
-            }
-            req.exclusive_start_key = Some(next);
-        }
-    }
-}
-
 impl StackRegistry {
     pub(super) fn new(
         table: Arc<dyn TablePort>,

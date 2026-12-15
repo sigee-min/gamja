@@ -155,7 +155,9 @@ impl<'a> RdbBranchAdapter<'a> {
         if frame.is_none()
             || (previous.is_none() && hold.is_some_and(|h| h.phase == BranchPhase::Creating))
         {
-            self.engine.branch_frame_format.check_admission(hold)?;
+            if self.engine.branch_writer.is_some() && hold.is_none() {
+                return Err(Error::conflict("branch reservation required"));
+            }
             BranchReservation::check_install(id, previous.as_ref(), hold)?;
         } else if hold.is_some_and(|h| h.phase == BranchPhase::Deleting) {
             BranchReservation::check_release(
@@ -229,7 +231,7 @@ impl<'a> RdbBranchAdapter<'a> {
         Ok(())
     }
 
-    /// Drain writes admitted before activation before certifying absence.
+    /// Serialize the inventory check with local catalog mutations.
     /// The mount walk is entirely local and the lock never spans an RPC.
     pub fn inspect_quiescent(
         router: &dyn crate::RdbStoreRouter,
@@ -285,6 +287,24 @@ impl<'a> RdbBranchAdapter<'a> {
         Ok(found)
     }
 
+    pub(crate) fn validate_database_branch(&self, db: &crate::catalog::DatabaseMeta) -> Result<()> {
+        if let Some(id) = db.branch_id.as_deref() {
+            let store = self
+                .engine
+                .store_for_database(db.parent_db_id.unwrap_or(db.db_id))
+                .map_err(Error::backend)?;
+            let id = BranchId::parse(id)?;
+            let meta = branch::view::get_branch_from_snapshot(&store.snapshot()?, &id)?;
+            if meta.branch_id != id
+                || db_name(&id) != db.name
+                || !matches!(meta.scope, BranchScope::Database(_))
+            {
+                return Err(Error::conflict("invalid SQL TEMPLATE branch reference"));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn delete_selected(
         &self,
         req: &DeleteBranchReq,
@@ -302,19 +322,6 @@ impl<'a> RdbBranchAdapter<'a> {
         let (store, mut meta) = self.locate(id)?;
         if let Some(stack) = self.stack {
             bkeys::verify_member(&store.snapshot()?, stack, &meta)?;
-        }
-        if matches!(meta.scope, BranchScope::Namespace(_)) {
-            drop(_schema);
-            self.upgrade_template(&store, id.as_str())?;
-            _schema = self.engine.schema_guard.lock();
-            let (current, upgraded) = self.locate(id)?;
-            meta.scope = upgraded.scope.clone();
-            if !Arc::ptr_eq(&current, &store) || upgraded != meta {
-                return Err(Error::conflict("SQL lineage changed before delete"));
-            }
-            if let Some(stack) = self.stack {
-                bkeys::verify_member(&store.snapshot()?, stack, &meta)?;
-            }
         }
         let BranchScope::Database(name) = &meta.scope else {
             return Err(Error::InvalidArgument("expected database scope".into()));
@@ -417,12 +424,7 @@ impl<'a> RdbBranchAdapter<'a> {
                 return Err(Error::conflict("SQL branch changed before deletion"));
             }
             meta.status = BranchStatus::Deleted;
-            tombstone = encode_branch_ref(
-                &meta,
-                self.engine
-                    .branch_frame_format
-                    .write_format(meta.owner.as_ref())?,
-            )?;
+            tombstone = encode_branch_ref(&meta)?;
             self.commit(
                 &store,
                 id,
@@ -589,12 +591,7 @@ impl<'a> RdbBranchAdapter<'a> {
             created_at_ms: now,
         };
         let record = encode_catalog_record(&CatalogRecord::Database(db.clone()))?;
-        let encoded = encode_branch_ref(
-            &meta,
-            self.engine
-                .branch_frame_format
-                .write_format(meta.owner.as_ref())?,
-        )?;
+        let encoded = encode_branch_ref(&meta)?;
         let state = State {
             base_main_write_gen: base,
             base_target_overlay_gen: cutoff,
@@ -646,9 +643,6 @@ impl<'a> RdbBranchAdapter<'a> {
 impl BranchPort for RdbBranchAdapter<'_> {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
-        self.engine
-            .branch_frame_format
-            .write_format(req.owner.as_ref())?;
         if self.stack.is_none() {
             bkeys::require_unmanaged(&req.branch_id)?;
         }
@@ -685,7 +679,7 @@ impl BranchPort for RdbBranchAdapter<'_> {
             if let Some(stack) = self.stack {
                 lineage.extend_from_slice(stack.as_bytes());
             }
-            port.reserve_install(req, target.id(), &lineage)?
+            Some(port.reserve_install(req, target.id(), &lineage)?)
         } else {
             None
         };
@@ -733,12 +727,7 @@ impl BranchPort for RdbBranchAdapter<'_> {
         }
         drop(snap);
         meta.status = BranchStatus::Active;
-        let encoded = encode_branch_ref(
-            &meta,
-            self.engine
-                .branch_frame_format
-                .write_format(meta.owner.as_ref())?,
-        )?;
+        let encoded = encode_branch_ref(&meta)?;
         {
             let lock = store_commit_lock(&store);
             let _writer = lock.lock();
@@ -801,8 +790,5 @@ impl BranchPort for RdbBranchAdapter<'_> {
             .store_for_database(db.parent_db_id.unwrap_or(db.db_id))
             .map_err(Error::backend)?;
         resolve(&store.snapshot()?, point)
-    }
-    fn branch_frame_format(&self) -> Result<BranchFrameFormat> {
-        Ok(self.engine.branch_frame_format.current())
     }
 }

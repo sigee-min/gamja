@@ -45,10 +45,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
         )?;
         let rt = open_shared_runtime_with_fabric(&img, Arc::clone(&cluster_slab))?;
         let w = DispatchWorkers::start(&rt, 1);
-        let blk = rt.block_owner(
-            shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let blk = rt.block_owner(shard);
         blk.create(
             access.volume,
             access.owner_epoch,
@@ -98,11 +95,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
 
     f2.peer.set_offline(true);
     let block_data = vec![0xB1; 2 * SECTOR_BYTES];
-    p.rt.block_owner(
-        shard,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )
-    .write(access, 0, &block_data)?;
+    p.rt.block_owner(shard).write(access, 0, &block_data)?;
     let s3_data = b"replicated-s3-object-payload-v1";
     let obj_p =
         p.rt.user_objects()
@@ -167,11 +160,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     for img in &imgs {
         let rt = open_shared_runtime_with_fabric(img, Arc::clone(&cluster_slab))?;
         let mut blk_out = vec![0u8; block_data.len()];
-        rt.block_owner(
-            shard,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
-        .read(access, 0, &mut blk_out)?;
+        rt.block_owner(shard).read(access, 0, &mut blk_out)?;
         assert_eq!(blk_out, block_data);
         let mut fs_out = vec![0u8; file_data.len()];
         assert_eq!(
@@ -597,7 +586,6 @@ fn tier1_multishard_k4_uniform_replication_fencing_restart_and_failover() -> Res
             disks,
             32 << 20,
             Some(fabric),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), 4);
         router.project_secondary_tails()?;
@@ -1034,7 +1022,6 @@ fn replicated_block_snapshot_create_overlay_restore_and_delete_across_k3_replica
             shard.engine_composition_store().0,
             block_shard,
             Arc::clone(&slab_port),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
         .create(vol, epoch, (8 * SECTOR_BYTES) as u64)?;
     }

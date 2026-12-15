@@ -1890,7 +1890,6 @@ fn rdb_engine(t: &MicroStoreTableRouter) -> Arc<rdb::RdbEngine> {
         contracts::table::PlatformTableClient::from_unified(Arc::new(t.clone())),
         None,
         Default::default(),
-        t.router.branch_frame_format().clone(),
     )
 }
 

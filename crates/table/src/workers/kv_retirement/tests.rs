@@ -74,7 +74,6 @@ fn legacy_expiry_demotion_ambiguous_release_and_stale_replay() -> Result<()> {
         cluster.primary_stores[s].clone(),
         fault.clone(),
         cluster.slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     );
     let id = engine
         .ensure_platform_tables(&EnsurePlatformTablesRequest {
@@ -341,12 +340,7 @@ fn fault_engine(cluster: &K4TableCluster, slab: Arc<dyn SlabPort>) -> (TableEngi
         demote: AtomicBool::new(false),
         lose: AtomicBool::new(false),
     });
-    let engine = TableEngine::with_bridge(
-        cluster.primary_stores[1].clone(),
-        fault.clone(),
-        slab,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::with_bridge(cluster.primary_stores[1].clone(), fault.clone(), slab);
     (engine, fault)
 }
 

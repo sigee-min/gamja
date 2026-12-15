@@ -88,7 +88,6 @@ impl K4PoolReplica {
             disks,
             32 << 20,
             Some(fabric),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         assert_eq!(router.shards().len(), DEFAULT_TEST_SHARD_COUNT);
         router.project_secondary_tails()?;

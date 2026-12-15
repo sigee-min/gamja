@@ -51,10 +51,7 @@ pub(super) fn fixture(name: &str, tenant_id: &str) -> Result<Fixture> {
         volume::Limits::default(),
     )?);
     let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
-        owner.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?);
+    let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(owner.clone())?);
     let mut cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     cfg.datasets.buckets_enabled = true;
     let catalog = Catalog::open(

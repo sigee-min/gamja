@@ -1180,11 +1180,7 @@ fn cold_bytes_reopen_and_dense_prune_preserve_other_index() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         a.segment_bytes
@@ -1257,11 +1253,7 @@ fn cold_bytes_reopen_and_sparse_prune_and_table_delete() -> Result<()> {
         store.block_container(),
         None,
     )?);
-    let engine = TableEngine::new(
-        Arc::clone(&store),
-        slab.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let engine = TableEngine::new(Arc::clone(&store), slab.clone());
     assert_eq!(
         engine.vector_perf_metrics().cold_lrc_segment_bytes,
         seal.segment_bytes
@@ -1833,12 +1825,7 @@ fn bounded_delta_windows_survive_restart_and_follower_promotion() -> Result<()> 
             replica: ReplicatedTableKvBridge::primary(store.clone(), follower.clone()),
             armed: Default::default(),
         });
-        let engine = &TableEngine::with_bridge(
-            store.clone(),
-            stop.clone(),
-            cluster.slab.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        );
+        let engine = &TableEngine::with_bridge(store.clone(), stop.clone(), cluster.slab.clone());
         engine.create_table(&full_schema(
             tid,
             TAG,

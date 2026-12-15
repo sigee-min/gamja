@@ -9,10 +9,7 @@ use crate::{
 };
 use contracts::{
     ObjectService,
-    branch::{
-        BranchFrameFormatSource, BranchId, BranchMergeApplier, CreateBranchReq, DiffKey,
-        TypedChangePayload,
-    },
+    branch::{BranchId, BranchMergeApplier, CreateBranchReq, DiffKey, TypedChangePayload},
     branch_cow::branch_obj_key,
 };
 use model::{DatasetId, ObjectCondition};
@@ -58,8 +55,7 @@ fn paged_object_diffs_keep_the_effective_bucket_in_both_directions() -> Result<(
         crate::Pool::create_image(dir.path().join("diff.img"), 128 << 20, Limits::default())?;
     let objects = pool.user_objects();
     let registry = MergeApplierRegistry::new().with_s3_objects(objects.clone());
-    let branches = BranchStore::new(pool.raw_store(), BranchFrameFormatSource::new_gjbr02())
-        .with_merge_registry(Arc::new(registry));
+    let branches = BranchStore::new(pool.raw_store()).with_merge_registry(Arc::new(registry));
     let keys = ["a", "b", "c"];
     for key in keys {
         objects.put_object_bytes(DATASET, key, b"base", ObjectCondition::Any, &[])?;
@@ -175,12 +171,8 @@ fn catalog(runtime: &Arc<Runtime>) -> BranchStore {
     let registry = MergeApplierRegistry::new()
         .with_s3_objects(objects.clone())
         .with_applier(Arc::new(RaceOnApply(objects)));
-    BranchStore::with_runtime(
-        runtime.pool().raw_store(),
-        runtime.clone(),
-        BranchFrameFormatSource::new_gjbr02(),
-    )
-    .with_merge_registry(Arc::new(registry))
+    BranchStore::with_runtime(runtime.pool().raw_store(), runtime.clone())
+        .with_merge_registry(Arc::new(registry))
 }
 
 #[test]
@@ -306,8 +298,7 @@ fn long_conflict_keys_overflow_across_pages_before_fencing() -> Result<()> {
     let registry = MergeApplierRegistry::new()
         .with_s3_objects(objects.clone())
         .with_applier(Arc::new(S3MergeApplier::new(objects.clone())));
-    let branches = BranchStore::new(pool.raw_store(), BranchFrameFormatSource::new_gjbr02())
-        .with_merge_registry(Arc::new(registry));
+    let branches = BranchStore::new(pool.raw_store()).with_merge_registry(Arc::new(registry));
     let source = BranchId::parse("overflow")?;
     let keys: Vec<_> = (0..=MAX_CONFLICT_KEY_BYTES / 4000)
         .map(|i| format!("{i:x<4000}"))

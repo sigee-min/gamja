@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     ca::{CaRootRecord, JoinTokenRecord},
-    store::{MAX_DELTA_RING, commands::RaftMeta, feature_gate},
+    store::{MAX_DELTA_RING, commands::RaftMeta},
 };
 use contracts::{
     controller::{
@@ -58,8 +58,6 @@ pub(in crate::store) struct TopologySnapshot {
         PersistentMap<(u64, [u8; 16]), Arc<JoinTokenSummary>>,
     pub(in crate::store) agents_by_replica: PersistentMap<ReplicaId, Arc<AgentRecord>>,
     pub(in crate::store) agents_by_node: PersistentMap<Arc<str>, ReplicaId>,
-    // Derived alongside the agent indexes, so gate transitions need no fleet scan.
-    pub(super) incompatible_readers: [usize; 2],
     pub(in crate::store) agents_sorted: SortedAgentsMap,
     pub(in crate::store) replica_groups: PersistentMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>,
     pub(in crate::store) placement_policies: PersistentMap<Arc<str>, Arc<PlacementPolicyRecord>>,
@@ -79,7 +77,6 @@ impl Default for TopologySnapshot {
             join_token_summaries: PersistentMap::new(),
             agents_by_replica: PersistentMap::new(),
             agents_by_node: PersistentMap::new(),
-            incompatible_readers: [0; 2],
             agents_sorted: PersistentMap::new(),
             replica_groups: PersistentMap::new(),
             placement_policies: PersistentMap::new(),
@@ -141,39 +138,6 @@ impl TopologySnapshot {
             })
     }
 
-    fn readers_ready(&self, gate: &ClusterFeatureGate) -> bool {
-        self.incompatible_readers[usize::from(feature_gate::qualified_active(gate))] == 0
-            && !self.agents_by_replica.is_empty()
-    }
-
-    fn count_reader(&mut self, agent: &AgentRecord, add: bool) {
-        let version = feature_gate::parse_version(feature_gate::agent_version(agent));
-        for (count, floor) in self.incompatible_readers.iter_mut().zip([
-            feature_gate::MIN_BRANCH_READER,
-            feature_gate::MIN_QUALIFIED_READER,
-        ]) {
-            if !feature_gate::meets(version.as_ref(), &floor) {
-                if add {
-                    *count += 1;
-                } else {
-                    *count -= 1;
-                }
-            }
-        }
-    }
-
-    pub(in crate::store) fn filter_gate(
-        &self,
-        gate: Arc<ClusterFeatureGate>,
-    ) -> Arc<ClusterFeatureGate> {
-        let ready = self.readers_ready(&gate);
-        feature_gate::for_fleet(gate, ready)
-    }
-
-    pub(in crate::store) fn effective_gate(&self) -> Arc<ClusterFeatureGate> {
-        self.filter_gate(self.feature_gate.clone())
-    }
-
     pub(in crate::store) fn apply_delta(
         &mut self,
         prev_revision: u64,
@@ -186,7 +150,6 @@ impl TopologySnapshot {
         }
 
         self.apply_join_token_delta(delta.join_tokens, delta.evicted_tokens);
-        let was_ready = self.readers_ready(&self.feature_gate);
         let gate_changed = delta.feature_gate.is_some();
         if let Some(gate) = delta.feature_gate {
             self.feature_gate = Arc::new(gate);
@@ -210,11 +173,7 @@ impl TopologySnapshot {
             |p| p.policy_id.as_str(),
         );
         if record_ring {
-            // A watch may have consumed activation while a reader was incompatible.
-            // Preserve both suppression and restoration at their committed revisions.
-            let readiness_changed = was_ready != self.readers_ready(&self.feature_gate)
-                && feature_gate::branch_active(&self.feature_gate);
-            let gate_update = (gate_changed || readiness_changed).then(|| self.effective_gate());
+            let gate_update = gate_changed.then(|| self.feature_gate.clone());
             let mut unavailable = delta.unavailable_replicas;
             unavailable.sort();
             unavailable.dedup();
@@ -275,7 +234,6 @@ impl TopologySnapshot {
 
         for replica_id in removed {
             if let Some(old) = self.agents_by_replica.remove(replica_id) {
-                self.count_reader(&old, false);
                 remove_agent_from_sorted(&mut self.agents_sorted, &old);
                 sync_node_index_after_removal(
                     &mut self.agents_by_node,
@@ -286,10 +244,9 @@ impl TopologySnapshot {
             }
         }
         for mut agent in agents {
-            if feature_gate::requires_fence(&self.feature_gate, &agent) {
-                feature_gate::fence(&mut agent);
+            if crate::store::pending_fence(&agent) {
+                agent.node_state = contracts::agent::NodeState::Fenced;
             }
-            self.count_reader(&agent, true);
             let arc_agent = Arc::new(agent);
             if record_ring {
                 dedup_agents.insert(arc_agent.replica_id, Arc::clone(&arc_agent));
@@ -298,7 +255,6 @@ impl TopologySnapshot {
                 .agents_by_replica
                 .insert(arc_agent.replica_id, Arc::clone(&arc_agent))
             {
-                self.count_reader(&old, false);
                 if old.node_id == arc_agent.node_id {
                     self.agents_sorted.insert(
                         (Arc::from(arc_agent.node_id.as_str()), arc_agent.replica_id),
@@ -334,19 +290,15 @@ impl TopologySnapshot {
 
     pub(super) fn rebuild_agent_projections(&mut self) {
         let mut sorted: SortedAgentsMap = PersistentMap::new();
-        self.incompatible_readers = [0; 2];
-        // The persistent root is shared. Repair pre-enforcement records in the same
-        // pass that rebuilds the indexes, without materializing a second fleet.
         for stored in self.agents_by_replica.clone().values() {
             let mut agent = Arc::clone(stored);
             if agent.node_state != contracts::agent::NodeState::Fenced
-                && feature_gate::requires_fence(&self.feature_gate, &agent)
+                && crate::store::pending_fence(&agent)
             {
-                feature_gate::fence(Arc::make_mut(&mut agent));
+                Arc::make_mut(&mut agent).node_state = contracts::agent::NodeState::Fenced;
                 self.agents_by_replica
                     .insert(agent.replica_id, Arc::clone(&agent));
             }
-            self.count_reader(&agent, true);
             sorted.insert((Arc::from(agent.node_id.as_str()), agent.replica_id), agent);
         }
         let mut by_node: PersistentMap<Arc<str>, ReplicaId> = PersistentMap::new();

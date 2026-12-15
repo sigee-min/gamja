@@ -12,7 +12,7 @@ use super::{
     diff_scan::{ScanCtx, scan_typed_page},
 };
 use branch::{
-    codec::{MergeProgress, decode_merge_progress, encode_branch_rewrite, encode_merge_progress},
+    codec::{MergeProgress, decode_merge_progress, encode_branch_ref, encode_merge_progress},
     keys,
     view::{get_branch_from_snapshot, stored_branch_from_snapshot},
 };
@@ -149,7 +149,7 @@ pub(super) fn merge_branch_with_page_size(
 
     let (source_ref, mut progress) = {
         let snap = store.snapshot()?;
-        let (mut source, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
+        let mut source = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         let binding = snap.get(&binding_key)?;
         let existing = snap.get_with(&merge_key, decode_merge_progress)?;
         let recovering = existing.as_ref().is_some_and(|progress| {
@@ -288,7 +288,7 @@ pub(super) fn merge_branch_with_page_size(
         let _source = keys::lock_overlay(&req.source_branch);
         let live = store.snapshot()?;
         let state = keys::branch_state_key(&req.source_branch);
-        if stored_branch_from_snapshot(&live, &req.source_branch)? != (source.clone(), format)
+        if stored_branch_from_snapshot(&live, &req.source_branch)? != source
             || live.get(&state)?.as_deref() != snap.get(&state)?.as_deref()
             || live.get(&binding_key)?.as_deref() != binding.as_deref()
             || live.get(&merge_key)?.as_deref() != snap.get(&merge_key)?.as_deref()
@@ -319,7 +319,7 @@ pub(super) fn merge_branch_with_page_size(
                 &[
                     OwnedKvOp::Put(
                         keys::branch_meta_key(&source.branch_id),
-                        encode_branch_rewrite(&source, format, format)?,
+                        encode_branch_ref(&source)?,
                     ),
                     OwnedKvOp::Put(binding_key.clone(), merge_id.as_bytes().to_vec()),
                     OwnedKvOp::Put(merge_key.clone(), encode_merge_progress(&progress)?),
@@ -468,7 +468,7 @@ pub(super) fn merge_branch_with_page_size(
         let _catalog = keys::lock_catalog();
         let _source = keys::lock_overlay(&req.source_branch);
         let snap = store.snapshot()?;
-        let (mut source_ref, format) = stored_branch_from_snapshot(&snap, &req.source_branch)?;
+        let mut source_ref = stored_branch_from_snapshot(&snap, &req.source_branch)?;
         let durable = snap.get_with(&merge_key, decode_merge_progress)?;
         if verify_final_effect && durable.as_ref() != Some(&progress) {
             return Err(Error::Corruption(
@@ -496,7 +496,7 @@ pub(super) fn merge_branch_with_page_size(
             &[
                 OwnedKvOp::Put(
                     keys::branch_meta_key(&req.source_branch),
-                    encode_branch_rewrite(&source_ref, format, format)?,
+                    encode_branch_ref(&source_ref)?,
                 ),
                 OwnedKvOp::Put(merge_key, encode_merge_progress(&progress)?),
             ],
@@ -525,7 +525,7 @@ fn unfence_zero_effect_merge(
     let _catalog = keys::lock_catalog();
     let _source = keys::lock_overlay(source_branch);
     let snap = store.snapshot()?;
-    let (mut source, format) = stored_branch_from_snapshot(&snap, source_branch)?;
+    let mut source = stored_branch_from_snapshot(&snap, source_branch)?;
     if source.status != BranchStatus::Merging
         || snap.get(binding_key)?.as_deref() != Some(merge_id.as_bytes())
         || snap.get_with(merge_key, decode_merge_progress)?.as_ref() != Some(expected)
@@ -535,14 +535,13 @@ fn unfence_zero_effect_merge(
         ));
     }
     drop(snap);
-    unfence_zero_effect_merge_locked(store, bridge, &mut source, format, binding_key, merge_key)
+    unfence_zero_effect_merge_locked(store, bridge, &mut source, binding_key, merge_key)
 }
 
 fn unfence_zero_effect_merge_locked(
     store: &Arc<Store>,
     bridge: &dyn KvDurabilityPort,
     source: &mut contracts::branch::BranchRef,
-    format: contracts::branch::BranchFrameFormat,
     binding_key: &[u8],
     merge_key: &[u8],
 ) -> Result<()> {
@@ -553,7 +552,7 @@ fn unfence_zero_effect_merge_locked(
         &[
             OwnedKvOp::Put(
                 keys::branch_meta_key(&source.branch_id),
-                encode_branch_rewrite(source, format, format)?,
+                encode_branch_ref(source)?,
             ),
             OwnedKvOp::Delete(binding_key.to_vec()),
             OwnedKvOp::Delete(merge_key.to_vec()),

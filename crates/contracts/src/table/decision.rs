@@ -69,9 +69,6 @@ pub struct BranchReservation {
     /// None for a single physical owner. The coordinator group remains
     /// stable across leadership changes for a distributed table fork.
     pub fork: Option<Box<TableForkBinding>>,
-    /// One legacy row per canonical ID. Its release remains provable even
-    /// after a later writer has acquired the slot and changed the operation.
-    pub retirement: Option<[u8; 32]>,
     pub phase: BranchPhase,
 }
 
@@ -138,10 +135,6 @@ impl BranchReservation {
         }
     }
 
-    pub fn retirement_digest(&self) -> Result<[u8; 32]> {
-        Ok(model::ChunkId::from_parts([b"branch/retired/v1".as_slice(), &self.encode()?]).0)
-    }
-
     pub fn successor(&self, phase: BranchPhase) -> Result<Self> {
         Ok(Self {
             revision: self
@@ -149,11 +142,6 @@ impl BranchReservation {
                 .checked_add(1)
                 .ok_or_else(|| Error::conflict("branch revision exhausted"))?,
             phase,
-            retirement: if self.phase == BranchPhase::Inspect && phase == BranchPhase::Vacant {
-                Some(self.retirement_digest()?)
-            } else {
-                self.retirement
-            },
             ..self.clone()
         })
     }
@@ -207,20 +195,10 @@ impl BranchReservation {
             return false;
         }
         let Some(old) = prior else {
-            return self.phase == Inspect
-                && self.revision == 1
-                && self.incarnation == 1
-                && self.retirement.is_none();
+            return self.phase == Inspect && self.revision == 1 && self.incarnation == 1;
         };
         if old.validate().is_err()
             || self.branch != old.branch
-            || if (old.phase, self.phase) == (Inspect, Vacant) {
-                old.retirement.is_some()
-                    || self.retirement.is_none()
-                    || self.retirement != old.retirement_digest().ok()
-            } else {
-                self.retirement != old.retirement
-            }
             || (old.phase != Vacant && self.fork != old.fork)
             || (old.phase != Vacant
                 && old.fork.is_some()
@@ -237,20 +215,6 @@ impl BranchReservation {
             (Vacant, Inspect) => {
                 self.incarnation == self.revision && self.operation != old.operation
             }
-            // A unique legacy match binds the inspection once. This does
-            // not confer ownership or permit an install at a new location.
-            (Inspect, Inspect) => {
-                old.revision == old.incarnation
-                    && old.fork.is_none()
-                    && self.operation == old.operation
-                    && self.incarnation == old.incarnation
-            }
-            (Inspect, Creating | Live) => {
-                self.operation == old.operation
-                    && self.incarnation == old.incarnation
-                    && self.placement.epoch == old.placement.epoch
-                    && self.placement.revision == old.placement.revision
-            }
             (Live, Deleting) => {
                 self.incarnation == old.incarnation
                     && self.operation != old.operation
@@ -258,7 +222,7 @@ impl BranchReservation {
                     && self.placement.participant.group == old.placement.participant.group
                     && self.placement.participant.term >= old.placement.participant.term
             }
-            (Creating, Live) | (Deleting, Vacant) | (Inspect, Vacant) => {
+            (Inspect, Creating) | (Creating, Live) | (Deleting, Vacant) => {
                 self.operation == old.operation
                     && self.incarnation == old.incarnation
                     && self.placement == old.placement
@@ -954,14 +918,7 @@ pub trait BranchWriterPort: BranchReservationPort {
         request: &crate::branch::CreateBranchReq,
         store_id: [u8; 16],
         lineage: &[u8],
-    ) -> Result<Option<BranchReservation>>;
-    /// Seal a pre-gate physical frame without deriving or changing its owner.
-    fn reserve_existing(
-        &self,
-        observed: &crate::branch::BranchRef,
-        store_id: [u8; 16],
-        lineage: &[u8],
-    ) -> Result<Option<BranchReservation>>;
+    ) -> Result<BranchReservation>;
     /// Resume only the exact durable deletion, or its completed successor.
     fn release_from_stamp(
         &self,

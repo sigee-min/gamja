@@ -204,7 +204,6 @@ impl MicroStoreTableRouter {
             Arc::clone(&self.slab),
             move |e| Arc::new(RoutedGsiRecordSink::new(e, dyn_gsi_router)),
             self.maintenance.clone(),
-            shard.branch_frame_format.clone(),
         )?;
         runtime
             .engine()

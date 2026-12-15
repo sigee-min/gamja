@@ -1017,14 +1017,12 @@ fn fallback_capture_concurrent_workers_share_store_memory_budget_and_release_cle
 #[test]
 fn member_retention_index_is_exact_across_backfill_restart_and_expiry() -> Result<()> {
     use crate::branch::{AnchorPhase, BranchStore};
-    use contracts::branch::{
-        BranchFrameFormatSource, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq,
-    };
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("branch-index");
     let pool = Pool::create_image(&path, 128 << 20, Limits::default())?;
     let store = pool.raw_store();
-    let branches = BranchStore::new(store.clone(), BranchFrameFormatSource::new_gjbr02());
+    let branches = BranchStore::new(store.clone());
     let worm = pool.worm_lock_store();
     let id = BranchId::parse("stk/index/s3/00")?;
     branches.anchor_snapshot_cut("index", contracts::branch::AsOfPoint::Latest, None, 1)?;
@@ -1093,7 +1091,7 @@ fn member_retention_index_is_exact_across_backfill_restart_and_expiry() -> Resul
     store.flush_delta_overlay()?;
     drop((branches, worm, store, pool));
     let pool = Pool::open(&[path], Limits::default())?;
-    let branches = BranchStore::new(pool.raw_store(), BranchFrameFormatSource::new_gjbr02());
+    let branches = BranchStore::new(pool.raw_store());
     let worm = pool.worm_lock_store();
     worm.delete_or_expire_worm_lock("second", u64::MAX)?;
     assert!(matches!(

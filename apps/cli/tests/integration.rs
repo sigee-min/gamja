@@ -247,14 +247,29 @@ impl ProjectionRpcHandler for MockClusterRpc {
             ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
                 self.projections.lock().get(id.as_str()).cloned(),
             )),
-            // The pre-activation CLI fixture accepts only the old wire.
-            ProjectionRpcReq::Origin(_)
-            | ProjectionRpcReq::CreateOverlay(..)
-            | ProjectionRpcReq::Inspect(_)
-            | ProjectionRpcReq::DeleteBound(..) => Err(model::Error::FeatureNotActive),
-            ProjectionRpcReq::Delete(r) => {
-                self.projections.lock().remove(r.projection_id.as_str());
+            ProjectionRpcReq::Origin(_) => Ok(ProjectionRpcResp::Origin(None)),
+            ProjectionRpcReq::CreateOverlay(..) => Err(model::Error::NotFound),
+            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
+                self.projections
+                    .lock()
+                    .get(id.as_str())
+                    .cloned()
+                    .map(|projection| {
+                        Box::new(contracts::projection_rpc::MountedProjection {
+                            projection,
+                            incarnation: 1,
+                        })
+                    }),
+            )),
+            ProjectionRpcReq::DeleteBound(r, 1) => {
+                self.projections
+                    .lock()
+                    .remove(r.projection_id.as_str())
+                    .ok_or(model::Error::NotFound)?;
                 Ok(ProjectionRpcResp::Unit)
+            }
+            ProjectionRpcReq::Delete(_) | ProjectionRpcReq::DeleteBound(..) => {
+                Err(model::Error::conflict("missing or stale incarnation"))
             }
         }
     }

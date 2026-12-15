@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Single Source of Truth (SSOT) for Gamja's COW branch storage keyspace,
-//! `GJBR01` catalog codec, `as_of` time-travel resolution, and overlay iterators.
+//! `GJBR02` catalog codec, `as_of` time-travel resolution, and overlay iterators.
 
 pub mod change_index;
 pub mod codec;
@@ -29,11 +29,7 @@ pub use change_index::{
     prune_unretained_history, prune_unretained_history_with, require_ordered_history,
     should_stamp_ready_marker,
 };
-pub use codec::{
-    REF_MAGIC, REF_MAGIC_V2, REF_VERSION, REF_VERSION_V2, State, decode_ref, decode_ref_v1,
-    encode_branch_ref,
-};
-pub use contracts::branch::{BranchFrameFormat, BranchFrameFormatSource};
+pub use codec::{REF_MAGIC, REF_VERSION, State, decode_ref, encode_branch_ref};
 pub use iter::{BaseRangeScanner, HistoryIter, RangeScanner, ScanRange};
 pub use keys::{BRANCH_LOCK_SHARDS, HistoryChangeKind, branch_lock_shard};
 pub use pin_cache::{

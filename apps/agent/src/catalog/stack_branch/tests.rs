@@ -102,17 +102,10 @@ impl K4Fixture {
     }
 
     pub(in crate::catalog) fn open_new(start_ms: u64) -> Self {
-        Self::open_with_format(
-            start_ms,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )
-    }
-
-    fn open_with_format(start_ms: u64, format: contracts::branch::BranchFrameFormatSource) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let clock = FakeClock::new(start_ms);
-        let parts = Self::open_at(&root, Arc::clone(&clock), None, format);
+        let parts = Self::open_at(&root, Arc::clone(&clock), None);
         Self {
             parts: Some(parts),
             root,
@@ -125,7 +118,6 @@ impl K4Fixture {
         root: &Path,
         clock: Arc<FakeClock>,
         fault_hook: Option<super::SagaFaultHook>,
-        format: contracts::branch::BranchFrameFormatSource,
     ) -> K4Parts {
         let fabric = Arc::new(
             replication::slab::SlabFabric::open_embedded_image(
@@ -151,7 +143,6 @@ impl K4Fixture {
                 disks,
                 16 << 20,
                 Some(fabric),
-                format,
             )
             .unwrap(),
         );
@@ -243,12 +234,7 @@ impl K4Fixture {
             );
         }
 
-        self.parts = Some(Self::open_at(
-            &root,
-            clock,
-            None,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        ));
+        self.parts = Some(Self::open_at(&root, clock, None));
     }
 
     fn create_bucket(&self, name: &str) -> DatasetId {
@@ -3660,7 +3646,6 @@ fn branch_slot_pool_and_sql_share_local_inventory_across_restart() -> Result<()>
             PlatformTableClient::new(fx.tables(), fx.tables()),
             None,
             Default::default(),
-            fx.router.branch_frame_format().clone(),
         )
         .with_branch_writer(fx.tables())
     };
@@ -3754,6 +3739,187 @@ fn branch_slot_does_not_infer_absence_from_healthy_shards() -> Result<()> {
 }
 
 #[test]
+fn branch_slot_corrupt_input_cannot_acquire_or_release_a_reservation() -> Result<()> {
+    use contracts::{
+        branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::decision::{BranchDecision, BranchReservationPort},
+    };
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    fx.router.mount_writer(fx.tables())?;
+    let req = CreateBranchReq {
+        branch_id: BranchId::parse("invalid-frame")?,
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: Some(contracts::branch::BranchOwner::local_admin()),
+    };
+    let shard = fx.branch_router.shard_for_scope(&req.scope)?;
+    let store = shard.branch_store();
+    let key = [
+        contracts::branch_cow::BRANCH_META_PREFIX,
+        req.branch_id.as_bytes(),
+    ]
+    .concat();
+    contracts::table::PlatformTableClient::new(fx.tables(), fx.tables())
+        .ensure_table(&contracts::table::platform_specs::tx_decisions_spec())?;
+    let lookup = BranchDecision::Read(req.branch_id.as_str().into());
+    let before = fx.tables().branch_decision(lookup.clone())?;
+    let inject = || {
+        shard.raw_store().commit_kv_ops(
+            &[volume::KvOp::Put(&key, b"GJBR01")],
+            volume::DEFAULT_KV_COMMIT_TIMEOUT,
+        )
+    };
+    inject()?;
+    assert!(matches!(
+        store.create_branch(&req),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(fx.tables().branch_decision(lookup.clone())?, before);
+    shard.raw_store().commit_kv_ops(
+        &[volume::KvOp::Delete(&key)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    store.create_branch(&req)?;
+    let live = fx.tables().branch_decision(lookup.clone())?.unwrap();
+    inject()?;
+    assert!(matches!(
+        store.delete_branch(&DeleteBranchReq {
+            branch_id: req.branch_id
+        }),
+        Err(Error::Corruption(_))
+    ));
+    assert_eq!(fx.tables().branch_decision(lookup)?, Some(live));
+    assert_eq!(
+        shard.raw_store().snapshot()?.get(&key)?.unwrap().as_slice(),
+        b"GJBR01"
+    );
+    Ok(())
+}
+
+#[test]
+fn branch_slot_split_import_rollback_and_purge_preserve_frames_and_fence_stale_writes() -> Result<()>
+{
+    use contracts::{
+        branch::{BranchId, BranchOwner, BranchScope, CreateBranchReq, DeleteBranchReq},
+        table::{
+            PlatformTableClient, SplitPurgeReq, SplitSealReq, TransactWriteAction,
+            TransactWriteReq,
+            platform_specs::{console_owners_spec, tx_decisions_spec},
+        },
+    };
+    let fx = K4Fixture::open_new(1_700_000_000_000);
+    fx.router.mount_writer(fx.tables())?;
+    let tables = PlatformTableClient::new(fx.tables(), fx.tables());
+    let id = BranchId::parse("split-preserved")?;
+    let tid = tables.ensure_table(&console_owners_spec())?;
+    let source = fx.tables().engine_for_table(tid)?;
+    let src = source.engine();
+    let row = |kind: &str| {
+        Item::from([
+            ("resource_kind".into(), AttributeValue::S(kind.into())),
+            ("resource_id".into(), AttributeValue::S(id.as_str().into())),
+            ("val".into(), AttributeValue::B(b"alice".to_vec())),
+        ])
+    };
+    let write = PutItemReq {
+        table_id: tid,
+        item: row("table"),
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    src.put_item(&write)?;
+    let replace = TransactWriteReq::untokenized(vec![
+        TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("table".into()),
+                sk: Some(KeyScalar::String(id.as_str().into())),
+            },
+            condition: None,
+        },
+        TransactWriteAction::Put {
+            table_id: tid,
+            item: row("volume"),
+            condition: None,
+        },
+    ]);
+    let cut = KeyScalar::String("b".into()).encode_order_key()?;
+    let frame = source.branch_store().create_branch(&CreateBranchReq {
+        branch_id: id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Table("inventory".into()),
+        as_of: None,
+        owner: Some(BranchOwner::parse("v1 https://issuer.test root sub alice")?),
+    })?;
+    for op in [11, 12] {
+        let peer = K4Fixture::open_new(1_700_000_000_000);
+        let destination = peer.tables().engine_for_table(tid)?;
+        let dst = destination.engine();
+        let (page, next) =
+            src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
+        assert!(next.is_none());
+        assert_eq!(dst.import_range_snapshot_for_op(&page, op)?, 1);
+        assert!(matches!(
+            destination.branch_store().get_branch(&frame.branch_id),
+            Err(Error::NotFound)
+        ));
+        src.seal_split_range(
+            &SplitSealReq::conditional(tid, vec![], Some(cut.clone()), 0, op).with_op_id(op),
+        )?;
+        assert!(src.put_item(&write).is_err());
+        assert!(src.transact_write(&replace).is_err());
+        if op == 11 {
+            dst.seal_split_range(&SplitSealReq::target_abort(tid, cut.clone(), None, op))?;
+            src.seal_split_range(&SplitSealReq::source_abort(tid, vec![], None, op, op))?;
+            src.put_item(&write)?;
+        } else {
+            let (final_page, _) =
+                src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
+            dst.import_range_snapshot_for_op(&final_page, op)?;
+            dst.seal_split_range(&SplitSealReq::target_seal(tid, cut.clone(), None, op))?;
+            assert!(
+                src.purge_fenced_out_split_range(&SplitPurgeReq {
+                    table_id: tid,
+                    keep_start_pk: vec![],
+                    keep_end_pk: Some(cut.clone()),
+                    after_row_key: None,
+                    op_id: op
+                })?
+                .complete
+            );
+            assert!(src.transact_write(&replace).is_err());
+            dst.transact_write(&replace)?;
+        }
+        assert_eq!(source.branch_store().get_branch(&frame.branch_id)?, frame);
+        assert!(matches!(
+            destination.branch_store().get_branch(&frame.branch_id),
+            Err(Error::NotFound)
+        ));
+    }
+    let decision = tables.ensure_table(&tx_decisions_spec())?;
+    let home = fx.tables().engine_for_table(decision)?;
+    let bucket = contracts::table::decision::BranchDecision::Read(id.as_str().into()).bucket();
+    let fence = KeyScalar::Binary(vec![bucket]).encode_order_key()?;
+    home.engine().seal_split_range(
+        &SplitSealReq::conditional(decision, vec![], Some(fence), 0, 13).with_op_id(13),
+    )?;
+    let delete = DeleteBranchReq {
+        branch_id: id.clone(),
+    };
+    assert!(source.branch_store().delete_branch(&delete).is_err());
+    assert_eq!(source.branch_store().get_branch(&id)?, frame);
+    home.engine()
+        .seal_split_range(&SplitSealReq::source_abort(decision, vec![], None, 13, 13))?;
+    source.branch_store().delete_branch(&delete)?;
+    assert!(matches!(
+        source.branch_store().get_branch(&id),
+        Err(Error::NotFound)
+    ));
+    Ok(())
+}
+
+#[test]
 fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
     use contracts::{
         replication::{AuthorityTerm, ReplicaGroupId},
@@ -3806,7 +3972,6 @@ fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
             epoch: 1,
             revision: 1,
         },
-        retirement: None,
         fork: Some(Box::new(binding)),
         phase: BranchPhase::Inspect,
     };
@@ -3824,6 +3989,19 @@ fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
         fx.tables().branch_decision(lookup.clone())?,
         Some(hold.clone())
     );
+    // Inspection alone cannot publish an existing frame or move its placement.
+    let mut moved = hold.successor(BranchPhase::Creating)?;
+    moved.placement.shard += 1;
+    for next in [hold.successor(BranchPhase::Live)?, moved] {
+        assert!(matches!(
+            fx.tables()
+                .branch_decision(BranchDecision::CompareExchange {
+                    expected: Some(Box::new(hold.clone())),
+                    next,
+                }),
+            Err(Error::Conflict(_))
+        ));
+    }
     let mut changed = BranchReservation {
         revision: 2,
         phase: BranchPhase::Creating,
@@ -3873,6 +4051,13 @@ fn branch_slot_fork_directory_is_immutable_through_recovery() -> Result<()> {
     assert_eq!(
         mount(&fx).create_table_fork(&req, &installing, || panic!("duplicate install"))?,
         first
+    );
+    let mut mismatched = req.clone();
+    mismatched.owner = Some(contracts::branch::BranchOwner::local_admin());
+    assert!(
+        mount(&fx)
+            .verify_table_fork(&mismatched, &installing)
+            .is_err()
     );
     assert!(mount(&peer).verify_table_fork(&req, &installing).is_err());
     mount(&peer).create_table_fork(&req, &installing, || Ok(()))?;
@@ -4029,7 +4214,7 @@ fn branch_slot_recovery_requires_physical_release_before_reuse() -> Result<()> {
     };
     let lookup = BranchDecision::Read(req.branch_id.as_str().into());
     let store_id = fx.branch_router.shard_for_scope(&req.scope)?.store_id();
-    let first = fx.tables().reserve_install(&req, store_id, &[])?.unwrap();
+    let first = fx.tables().reserve_install(&req, store_id, &[])?;
     fx.reopen_clean();
     // Restart before installation must resume the exact request.
     let mut changed = req.clone();
@@ -4204,6 +4389,22 @@ fn branch_slot_projection_requires_the_same_origin_across_restart_and_reuse() ->
         panic!("missing replacement")
     };
     assert_eq!(proof.branch.owner, create.owner);
+    let mut wrong_owner = proof.clone();
+    wrong_owner.branch.owner = Some(contracts::branch::BranchOwner::parse(
+        "v1 https://issuer.test other sub alice",
+    )?);
+    let mut stale = proof.clone();
+    stale.placement.revision -= 1;
+    for invalid in [wrong_owner, stale] {
+        assert!(matches!(
+            rpc(&fx).handle(Req::CreateOverlay(req.clone(), invalid)),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(
+            rpc(&fx).handle(Req::Inspect(id.clone()))?,
+            Resp::Inspect(None)
+        );
+    }
     rpc(&fx).handle(Req::CreateOverlay(req, proof))?;
     assert!(rpc(&fx).handle(unmount).is_err());
     fx.branch_router.delete_branch(&DeleteBranchReq {
@@ -4217,413 +4418,6 @@ fn branch_slot_projection_requires_the_same_origin_across_restart_and_reuse() ->
             .create_overlay_file(&id, 1, "stale", 0o644, "alice", &[])
             .is_err()
     );
-    Ok(())
-}
-
-#[test]
-fn branch_slot_stack_inventory_rescans_all_mounts_and_retains_legacy_after_restart() -> Result<()> {
-    use super::registry::{QUALIFIED_OWNER, encode_checkpoint};
-    use contracts::table::platform_specs::branch_stack_pk;
-    let mut fx = K4Fixture::open_new(1_700_000_100_000);
-    let ctx = alice_ctx();
-    fx.create_bucket("scope-photos");
-    assert!(fx.stack.unresolved_stack_owners()?.is_empty());
-    fx.stack.create(&ctx, scoped_req("seed")).unwrap();
-    let row = fx.stack.registry.get(&ctx, "seed").unwrap().unwrap();
-    assert!(fx.stack.unresolved_stack_owners()?.is_empty());
-    let mut item = encode_checkpoint(&row, row.row_etag);
-    assert!(item.remove(QUALIFIED_OWNER).is_some());
-    fx.table_router.put_item(&PutItemReq {
-        table_id: fx.stack.registry.existing_table_id().unwrap().unwrap(),
-        item,
-        condition: None,
-        return_values: ReturnValues::None,
-    })?;
-    let expected = vec![branch_stack_pk(&ctx.account, "seed")];
-    assert_eq!(fx.stack.unresolved_stack_owners()?, expected);
-    fx.reopen_clean();
-    assert_eq!(fx.stack.unresolved_stack_owners()?, expected);
-    Ok(())
-}
-
-#[test]
-fn branch_slot_orphan_fences_raw_writers_and_replays_only_the_confirmed_incarnation() -> Result<()>
-{
-    use contracts::branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation};
-    let mut fx = K4Fixture::open_new(1_700_000_000_000);
-    let id = BranchId::parse("retirement")?;
-    let observed = LegacyObservation::new(id.clone(), b"alice");
-    let req = CreateBranchReq {
-        branch_id: id.clone(),
-        parent_branch: None,
-        scope: BranchScope::Table("inventory".into()),
-        owner: None,
-        as_of: None,
-    };
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    let proof = fx
-        .tables()
-        .inspect_orphan(observed.clone())?
-        .ok_or(Error::NotFound)?;
-    for shard in fx.router.shards().iter() {
-        assert!(shard.branch_store().create_branch(&req).is_err());
-        assert!(
-            shard
-                .branch_store()
-                .create_routed_branch(&req, None, None, || Ok(()))
-                .is_err()
-        );
-    }
-    fx.reopen_clean();
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    assert_eq!(
-        fx.tables().inspect_orphan(observed.clone())?,
-        Some(proof.clone())
-    );
-    assert!(
-        fx.tables()
-            .inspect_orphan(LegacyObservation::new(id.clone(), b"bob"))?
-            .is_none()
-    );
-    let mut stale = proof.clone();
-    stale.observation.digest[0] ^= 1;
-    assert!(fx.tables().finalize_orphan(&stale).is_err());
-    fx.tables().finalize_orphan(&proof)?;
-    fx.reopen_clean();
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    fx.tables().finalize_orphan(&proof)?;
-    let replacement = fx.branch_router.create_branch(&req)?;
-    assert!(fx.tables().finalize_orphan(&proof).is_err());
-    assert!(fx.tables().inspect_orphan(observed)?.is_none());
-    assert_eq!(fx.branch_router.get_branch(&id)?, Some(replacement));
-    Ok(())
-}
-
-#[test]
-fn branch_slot_split_import_rollback_and_purge_preserve_frames_and_fence_stale_writes() -> Result<()>
-{
-    use contracts::{
-        branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation},
-        table::{
-            PlatformTableClient, SplitPurgeReq, SplitSealReq, TransactWriteAction,
-            TransactWriteReq,
-            decision::BranchDecision,
-            platform_specs::{console_owners_spec, tx_decisions_spec},
-        },
-    };
-    let fx = K4Fixture::open_new(1_700_000_000_000);
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    let tables = PlatformTableClient::new(fx.tables(), fx.tables());
-    let id = BranchId::parse("split-orphan")?;
-    let observation = LegacyObservation::new(id.clone(), b"alice");
-    let hold = fx.tables().inspect_orphan(observation.clone())?.unwrap();
-    let tid = tables.ensure_table(&console_owners_spec())?;
-    let source = fx.tables().engine_for_table(tid)?;
-    let src = source.engine();
-    let row = |kind: &str| {
-        Item::from([
-            ("resource_kind".into(), AttributeValue::S(kind.into())),
-            ("resource_id".into(), AttributeValue::S(id.as_str().into())),
-            ("val".into(), AttributeValue::B(b"alice".to_vec())),
-        ])
-    };
-    let legacy = row("branch");
-    let write = PutItemReq {
-        table_id: tid,
-        item: legacy.clone(),
-        condition: None,
-        return_values: ReturnValues::None,
-    };
-    src.put_item(&write)?;
-    let retire = TransactWriteReq::untokenized(vec![
-        TransactWriteAction::Delete {
-            table_id: tid,
-            key: TableKey {
-                pk: KeyScalar::String("branch".into()),
-                sk: Some(KeyScalar::String(id.as_str().into())),
-            },
-            condition: None,
-        },
-        TransactWriteAction::Put {
-            table_id: tid,
-            item: row("branch_retirement_v1"),
-            condition: None,
-        },
-    ]);
-    let cut = KeyScalar::String("b".into()).encode_order_key()?;
-    let frame = source.branch_store().create_branch(&CreateBranchReq {
-        branch_id: BranchId::parse("split-preserved")?,
-        parent_branch: None,
-        scope: BranchScope::Table("inventory".into()),
-        as_of: None,
-        owner: None,
-    })?;
-    for op in [11, 12] {
-        let peer = K4Fixture::open_new(1_700_000_000_000);
-        let destination = peer.tables().engine_for_table(tid)?;
-        let dst = destination.engine();
-        let (page, next) =
-            src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
-        assert!(next.is_none());
-        assert_eq!(dst.import_range_snapshot_for_op(&page, op)?, 1);
-        assert!(matches!(
-            destination.branch_store().get_branch(&frame.branch_id),
-            Err(Error::NotFound)
-        ));
-        assert_eq!(
-            fx.tables().inspect_orphan(observation.clone())?,
-            Some(hold.clone())
-        );
-        src.seal_split_range(
-            &SplitSealReq::conditional(tid, vec![], Some(cut.clone()), 0, op).with_op_id(op),
-        )?;
-        assert!(src.put_item(&write).is_err());
-        assert!(src.transact_write(&retire).is_err());
-        if op == 11 {
-            dst.seal_split_range(&SplitSealReq::target_abort(tid, cut.clone(), None, op))?;
-            src.seal_split_range(&SplitSealReq::source_abort(tid, vec![], None, op, op))?;
-            src.put_item(&write)?;
-        } else {
-            let (final_page, _) =
-                src.export_range_snapshot_page(tid, &cut, None, None, 4 * 1024 * 1024)?;
-            dst.import_range_snapshot_for_op(&final_page, op)?;
-            dst.seal_split_range(&SplitSealReq::target_seal(tid, cut.clone(), None, op))?;
-            assert!(
-                src.purge_fenced_out_split_range(&SplitPurgeReq {
-                    table_id: tid,
-                    keep_start_pk: vec![],
-                    keep_end_pk: Some(cut.clone()),
-                    after_row_key: None,
-                    op_id: op
-                })?
-                .complete
-            );
-            assert!(src.transact_write(&retire).is_err());
-            dst.transact_write(&retire)?;
-        }
-        assert_eq!(source.branch_store().get_branch(&frame.branch_id)?, frame);
-        assert!(matches!(
-            destination.branch_store().get_branch(&frame.branch_id),
-            Err(Error::NotFound)
-        ));
-        assert_eq!(
-            fx.tables().inspect_orphan(observation.clone())?,
-            Some(hold.clone())
-        );
-    }
-    let decision = tables.ensure_table(&tx_decisions_spec())?;
-    let home = fx.tables().engine_for_table(decision)?;
-    let bucket = BranchDecision::Read(id.as_str().into()).bucket();
-    let fence = KeyScalar::Binary(vec![bucket]).encode_order_key()?;
-    home.engine().seal_split_range(
-        &SplitSealReq::conditional(decision, vec![], Some(fence), 0, 13).with_op_id(13),
-    )?;
-    assert!(fx.tables().finalize_orphan(&hold).is_err());
-    home.engine()
-        .seal_split_range(&SplitSealReq::source_abort(decision, vec![], None, 13, 13))?;
-    assert_eq!(fx.tables().inspect_orphan(observation)?, Some(hold));
-    Ok(())
-}
-
-#[test]
-fn branch_slot_lazy_upgrade_binds_the_existing_frame_and_database_lineage() -> Result<()> {
-    use contracts::{
-        branch::{BranchId, BranchScope, CreateBranchReq},
-        table::decision::BranchWriterPort,
-    };
-    let mut fx = K4Fixture::open_new(1_700_000_000_000);
-    let req = CreateBranchReq {
-        branch_id: BranchId::parse("rdb/lazy")?,
-        parent_branch: None,
-        scope: BranchScope::Namespace("lazy".into()),
-        as_of: None,
-        owner: None,
-    };
-    let (frame, store_id) = {
-        let mount = fx.router.shard_by_id(2).unwrap();
-        (mount.branch_store().create_branch(&req)?, mount.store_id())
-    };
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    let lineage = b"cluster-a/database-42";
-    let hold = fx
-        .tables()
-        .reserve_existing(&frame, store_id, lineage)?
-        .ok_or(Error::NotFound)?;
-    assert_eq!(hold.placement.shard, 2);
-    fx.reopen_clean();
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    let other = fx.router.shard_by_id(1).unwrap().store_id();
-    assert!(
-        fx.tables()
-            .reserve_existing(&frame, other, lineage)
-            .is_err()
-    );
-    assert!(
-        fx.tables()
-            .reserve_existing(&frame, store_id, b"cluster-b/database-42")
-            .is_err()
-    );
-    assert!(fx.tables().reserve_install(&req, other, &[]).is_err());
-    assert_eq!(
-        fx.tables().reserve_existing(&frame, store_id, lineage)?,
-        Some(hold)
-    );
-    assert_eq!(fx.branch_router.get_branch(&req.branch_id)?, Some(frame));
-    Ok(())
-}
-
-#[test]
-fn branch_slot_legacy_inventory_binds_the_physical_shard_once() -> Result<()> {
-    use contracts::{
-        branch::{BranchId, BranchScope, CreateBranchReq, LegacyObservation},
-        table::decision::{BranchDecision, BranchPhase, BranchReservationPort},
-    };
-    let mut fx = K4Fixture::open_new(1_700_000_000_000);
-    let id = BranchId::parse("legacy-location")?;
-    let observed = LegacyObservation::new(id.clone(), b"alice");
-    let frame = fx
-        .router
-        .shard_by_id(2)
-        .unwrap()
-        .branch_store()
-        .create_branch(&CreateBranchReq {
-            branch_id: id.clone(),
-            parent_branch: None,
-            scope: BranchScope::Table("inventory".into()),
-            as_of: None,
-            owner: None,
-        })?;
-    let lookup = || BranchDecision::Read(id.as_str().into());
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    assert!(fx.tables().inspect_orphan(observed.clone())?.is_none());
-    let bound = fx
-        .tables()
-        .branch_decision(lookup())?
-        .ok_or(Error::NotFound)?;
-    assert_eq!(bound.phase, BranchPhase::Inspect);
-    assert_eq!(bound.placement.shard, 2);
-    assert_eq!(bound.revision, bound.incarnation + 1);
-    fx.reopen_clean();
-    fx.router.branch_frame_format().mount_writer(fx.tables())?;
-    assert!(fx.tables().inspect_orphan(observed)?.is_none());
-    assert_eq!(fx.tables().branch_decision(lookup())?, Some(bound));
-    assert_eq!(fx.branch_router.get_branch(&id)?, Some(frame));
-    Ok(())
-}
-
-#[test]
-fn branch_slot_projection_legacy_mount_survives_activation() -> Result<()> {
-    use crate::runtime::AgentProjectionRpc;
-    use contracts::{
-        branch::BranchFrameFormatSource,
-        projection_rpc::{ProjectionRpcReq as Req, ProjectionRpcResp as Resp},
-        unified_view::{
-            CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
-            ProjectionMode, ProjectionRbacScope, ProjectionSource,
-        },
-    };
-    use transport::ProjectionRpcHandler;
-    let format = BranchFrameFormatSource::new_gjbr01();
-    format.latch_gjbr02();
-    let mut fx = K4Fixture::open_with_format(1_700_000_000_000, format);
-    let rpc = |fx: &K4Fixture| {
-        AgentProjectionRpc::routed(fx.router.clone(), fx.catalog.clone(), fx.tables())
-    };
-    let id = ProjectionId::parse("legacy-mount")?;
-    let create = Req::Create(Box::new(CreateProjectionReq::new(MountProjectionSpec {
-        projection_id: id.clone(),
-        export_path: "/legacy".into(),
-        source: ProjectionSource::OciRepositoryTag {
-            repository: "repo/app".into(),
-            reference: "v1".into(),
-        },
-        mode: ProjectionMode::ReadOnly,
-        rbac: ProjectionRbacScope {
-            owner_principal: "alice".into(),
-            allowed_principals: vec![],
-            allow_read_roles: vec![],
-            allow_write_roles: vec![],
-            read_only_for_non_owners: true,
-        },
-        entries: vec![],
-    })));
-    let delete = DeleteProjectionReq {
-        projection_id: id.clone(),
-    };
-    rpc(&fx).handle(create.clone())?;
-    assert!(matches!(
-        rpc(&fx).handle(Req::Inspect(id.clone())),
-        Err(Error::FeatureNotActive)
-    ));
-    assert!(matches!(
-        rpc(&fx).handle(Req::DeleteBound(delete.clone(), 0)),
-        Err(Error::FeatureNotActive)
-    ));
-    assert_eq!(rpc(&fx).handle(Req::Delete(delete.clone()))?, Resp::Unit);
-    assert_eq!(rpc(&fx).handle(Req::Get(id.clone()))?, Resp::Get(None));
-    let Resp::Create(old) = rpc(&fx).handle(create.clone())? else {
-        panic!("missing mount")
-    };
-    // The old agent could also create an unstamped COW mount. Preserve
-    // its existing branch and RBAC without minting a new origin proof.
-    let Req::Create(mut cow) = create.clone() else {
-        unreachable!()
-    };
-    let overlay = ProjectionId::parse("legacy-overlay")?;
-    let branch_id = contracts::branch::BranchId::parse("legacy-origin")?;
-    cow.spec.projection_id = overlay.clone();
-    cow.spec.export_path = "/overlay".into();
-    cow.spec.mode = ProjectionMode::CowBranchOverlay {
-        branch_id: branch_id.clone(),
-    };
-    let Resp::Create(old_overlay) =
-        AgentProjectionRpc::new(fx.router.clone(), fx.catalog.clone()).handle(Req::Create(cow))?
-    else {
-        panic!("missing overlay")
-    };
-    fx.reopen_clean();
-    assert!(rpc(&fx).qualified_owners());
-    assert_eq!(
-        rpc(&fx).handle(Req::Get(id.clone()))?,
-        Resp::Get(Some(old.clone()))
-    );
-    assert_eq!(
-        rpc(&fx).handle(Req::List)?,
-        Resp::List(vec![old.clone(), old_overlay.clone()])
-    );
-    assert_eq!(
-        rpc(&fx).handle(Req::Get(overlay.clone()))?,
-        Resp::Get(Some(old_overlay.clone()))
-    );
-    let Resp::Inspect(Some(cow)) = rpc(&fx).handle(Req::Inspect(overlay.clone()))? else {
-        panic!("missing legacy overlay")
-    };
-    assert_eq!(cow.projection, old_overlay);
-    rpc(&fx).handle(Req::DeleteBound(
-        DeleteProjectionReq {
-            projection_id: overlay,
-        },
-        cow.incarnation,
-    ))?;
-    assert!(fx.branch_router.get_branch(&branch_id)?.is_some());
-    assert_eq!(rpc(&fx).handle(Req::List)?, Resp::List(vec![old.clone()]));
-    assert!(matches!(
-        rpc(&fx).handle(create.clone()),
-        Err(Error::Conflict(_))
-    ));
-    let Resp::Inspect(Some(mount)) = rpc(&fx).handle(Req::Inspect(id.clone()))? else {
-        panic!("missing legacy mount")
-    };
-    assert_eq!(mount.projection, old);
-    assert_eq!(mount.incarnation, 0);
-    assert_eq!(
-        rpc(&fx).handle(Req::DeleteBound(delete.clone(), mount.incarnation))?,
-        Resp::Unit
-    );
-    assert_eq!(rpc(&fx).handle(Req::List)?, Resp::List(vec![]));
-    rpc(&fx).handle(create)?;
-    assert!(rpc(&fx).handle(Req::DeleteBound(delete, 0)).is_err());
-    assert!(matches!(rpc(&fx).handle(Req::Get(id))?, Resp::Get(Some(_))));
     Ok(())
 }
 
@@ -4664,7 +4458,7 @@ fn branch_slot_embedded_delete_resumes_from_fence_and_removed_frame() -> Result<
                 .unwrap()
                 .branch_store()
         };
-        fx.router.branch_frame_format().mount_writer(fx.tables())?;
+        fx.router.mount_writer(fx.tables())?;
         let err = interrupt_branch_cleanup(store(&fx))
             .delete_branch(&delete)
             .unwrap_err();
@@ -4675,7 +4469,7 @@ fn branch_slot_embedded_delete_resumes_from_fence_and_removed_frame() -> Result<
         if removed {
             store(&fx).delete_routed_branch(&delete, Some(&deleting))?;
             fx.reopen_clean();
-            fx.router.branch_frame_format().mount_writer(fx.tables())?;
+            fx.router.mount_writer(fx.tables())?;
         }
         store(&fx).delete_branch(&delete)?;
         assert_eq!(

@@ -20,10 +20,7 @@ use contracts::{
         PutBucketAutoIndexReq, is_auto_index_id_conflict, is_auto_index_table_conflict,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
-    branch::{
-        AsOfPoint, BranchFrameFormatSource, BranchId, BranchRef, BranchScope, CreateBranchReq,
-        DeleteBranchReq,
-    },
+    branch::{AsOfPoint, BranchId, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::UploadActivity,
     events::{CloudEvent, EventSeverity},
@@ -154,7 +151,6 @@ struct SingleNodeFixture {
     owner: Arc<pool::approval::Owner>,
     gc: OnlineGcEngine,
     tr: Arc<TableRuntime>,
-    frame_format: BranchFrameFormatSource,
 }
 
 impl SingleNodeFixture {
@@ -176,19 +172,9 @@ impl SingleNodeFixture {
             group_id: ReplicaGroupId([7; 16]),
             ..TableRuntimeConfig::default()
         };
-        let frame_format = BranchFrameFormatSource::new_gjbr02();
-        let tr = TableRuntime::open(
-            owner.raw_store(),
-            owner.runtime().clone(),
-            cfg,
-            frame_format.clone(),
-        )?;
-        Ok(Self {
-            owner,
-            gc,
-            tr,
-            frame_format,
-        })
+
+        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+        Ok(Self { owner, gc, tr })
     }
 
     fn run_gc(&self) -> Result<()> {
@@ -656,7 +642,6 @@ fn reindex_survives_provider_outage_and_interrupted_swap_checkpoint() -> Result<
         fx.owner.raw_store(),
         delay.clone(),
         Arc::clone(fx.tr.engine().slab_port()),
-        fx.frame_format.clone(),
     );
     let reader = Arc::new(InMemBucketReader::new());
     reader.put("docs", "one.txt", "a", b"first document".to_vec());
@@ -1812,7 +1797,6 @@ impl K4BucketFixture {
             disks,
             16 << 20,
             Some(fabric),
-            BranchFrameFormatSource::new_gjbr02(),
         )?);
         let guard = router.shards();
         let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();

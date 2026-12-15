@@ -126,7 +126,6 @@ impl Fixture for RdbImages {
         let tbl_engine = Arc::new(TableEngine::new(
             Arc::clone(&cat_store),
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
         let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
@@ -139,7 +138,6 @@ impl Fixture for RdbImages {
             platform,
             None,
             config.clone(),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         );
         Ok(RdbRunning {
             stores,

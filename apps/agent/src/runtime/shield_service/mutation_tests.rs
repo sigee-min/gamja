@@ -51,10 +51,9 @@ impl Fixture {
             volume::Limits::default(),
         )?);
         let approval = crate::lifecycle::ApprovalWorkers::start(&[(owner.as_ref(), 2)])?;
-        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(
-            Arc::clone(&owner),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-        )?);
+        let router = Arc::new(pool::MicroStoreRouter::for_primary_owner(Arc::clone(
+            &owner,
+        ))?);
         let mut cfg: crate::AgentConfig = toml::from_str(&format!(
             "devices = []\n[nfs_root]\ndataset = {}\ncreate = true\n",
             SHARED_ROOT.0

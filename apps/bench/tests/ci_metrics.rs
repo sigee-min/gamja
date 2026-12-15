@@ -138,8 +138,8 @@ fn sqs_fixture_pins_the_persisted_queue_generation() {
     use contracts::sqs::{CreateQueueReq, SqsPort};
 
     let dir = tempfile::tempdir().unwrap();
-    let format = contracts::branch::BranchFrameFormatSource::new_gjbr02();
-    let engine = bench::ci_metrics::open_sqs_fixture(dir.path(), &format).unwrap();
+
+    let engine = bench::ci_metrics::open_sqs_fixture(dir.path()).unwrap();
     let req = CreateQueueReq {
         queue_name: "ci-metrics-q".into(),
         ..Default::default()

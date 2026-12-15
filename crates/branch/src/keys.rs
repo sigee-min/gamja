@@ -518,15 +518,12 @@ pub fn branch_pin_datasets(raw: &[u8]) -> Result<&[u8]> {
     Err(Error::corruption("invalid dataset pin ownership"))
 }
 
-/// Bind immutable creation facts. Status, overlay size and legacy owner
-/// adoption can change without replacing the underlying incarnation.
+/// Bind the owner and immutable creation facts, excluding mutable status and overlay size.
 pub fn member_identity(stack: &str, meta: &BranchRef, datasets: &[u8]) -> Result<Vec<u8>> {
     let mut initial = meta.clone();
     initial.status = contracts::branch::BranchStatus::Active;
     initial.overlay_key_count = 0;
-    initial.owner = None;
-    let encoded =
-        crate::codec::encode_branch_ref(&initial, contracts::branch::BranchFrameFormat::Gjbr02)?;
+    let encoded = crate::codec::encode_branch_ref(&initial)?;
     let mut hash = blake3::Hasher::new();
     hash.update(stack.as_bytes())
         .update(b"\0")

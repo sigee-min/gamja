@@ -33,7 +33,7 @@ fn put_branch_meta(
         status,
         owner: None,
     };
-    let encoded = codec::encode_ref(&meta).expect("encode branch ref");
+    let encoded = codec::encode_branch_ref(&meta).expect("encode branch ref");
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
             tx.put(&keys::branch_meta_key(&bid), &encoded)
@@ -204,7 +204,7 @@ fn keyspace_round_trips_and_internal_key_classification() {
 }
 
 #[test]
-fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
+fn gjbr02_codec_round_trips_and_rejects_corruption_and_legacy_json() {
     let samples = [
         BranchRef {
             branch_id: BranchId::parse("exp/bin-1").unwrap(),
@@ -255,7 +255,7 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
         model::binary::assert_sealed_codec_contract(
             meta,
             model::binary::Magic::BranchRef,
-            codec::encode_ref,
+            codec::encode_branch_ref,
             codec::decode_ref,
         );
     }
@@ -717,8 +717,8 @@ fn branch_lock_shard_is_deterministic_and_bounded() {
 }
 
 #[test]
-fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
-    use contracts::branch::{BranchFrameFormat, BranchOwner};
+fn gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
+    use contracts::branch::BranchOwner;
     use model::binary::{
         BinaryWriter, Endian, contract::assert_codec_contract, seal_blake3_frame_with,
     };
@@ -735,21 +735,19 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
         owner: None,
     };
 
-    // GJBR01 round-trip (owner: None) and strict v1 decoder.
-    assert_codec_contract(
-        &base,
-        |m| encode_branch_ref(m, BranchFrameFormat::Gjbr01),
-        decode_ref,
-    );
-    let v1_bytes = encode_branch_ref(&base, BranchFrameFormat::Gjbr01).unwrap();
-    assert!(v1_bytes.starts_with(REF_MAGIC));
-    assert_eq!(decode_ref_v1(&v1_bytes).unwrap(), base);
-
+    let old = seal_blake3_frame_with(b"GJBR01", 128, |out| {
+        let frame = encode_branch_ref(&base)?;
+        let body = model::binary::verify_blake3_frame(&frame, REF_MAGIC, 3)?;
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&body[2..body.len() - 1]);
+        Ok::<(), Error>(())
+    })
+    .unwrap();
+    assert!(matches!(decode_ref(&old), Err(Error::Corruption(_))));
     // GJBR02 round-trip with owner None and Some.
-    let v2_none = encode_branch_ref(&base, BranchFrameFormat::Gjbr02).unwrap();
-    assert!(v2_none.starts_with(REF_MAGIC_V2));
+    let v2_none = encode_branch_ref(&base).unwrap();
+    assert!(v2_none.starts_with(REF_MAGIC));
     assert_eq!(decode_ref(&v2_none).unwrap(), base);
-    assert!(decode_ref_v1(&v2_none).is_err());
 
     let mut owned = base.clone();
     use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
@@ -780,27 +778,17 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
     let owner = BranchOwner::try_from(&principal).unwrap();
     assert_eq!(owner.subject_id(), subject);
     owned.owner = Some(owner);
-    assert_codec_contract(
-        &owned,
-        |m| encode_branch_ref(m, BranchFrameFormat::Gjbr02),
-        decode_ref,
-    );
-    let v2_some = encode_branch_ref(&owned, BranchFrameFormat::Gjbr02).unwrap();
-    assert!(v2_some.starts_with(REF_MAGIC_V2));
+    assert_codec_contract(&owned, encode_branch_ref, decode_ref);
+    let v2_some = encode_branch_ref(&owned).unwrap();
+    assert!(v2_some.starts_with(REF_MAGIC));
     assert_eq!(decode_ref(&v2_some).unwrap(), owned);
-
-    // GJBR01 refuses an owned BranchRef fail-closed with FeatureNotActive.
-    assert!(matches!(
-        encode_branch_ref(&owned, BranchFrameFormat::Gjbr01),
-        Err(Error::FeatureNotActive)
-    ));
 
     // Synthesize valid-MAC GJBR02 frames with invalid owner payloads or presence tags;
     // decoder must reject all of them with Error::Corruption.
     let craft_v2 = |presence: u8, bad_owner: Option<&str>| -> Vec<u8> {
-        seal_blake3_frame_with(REF_MAGIC_V2, 128, |out| {
+        seal_blake3_frame_with(REF_MAGIC, 128, |out| {
             let mut w = BinaryWriter::from_vec(std::mem::take(out));
-            w.write_u16_be(REF_VERSION_V2);
+            w.write_u16_be(REF_VERSION);
             w.write_str_u16("exp/bad", 128, "branch_id", Endian::Big)?;
             w.write_opt_str_u16(None, 128, "parent_branch", Endian::Big)?;
             w.write_u8(0);
@@ -828,20 +816,15 @@ fn gjbr01_and_gjbr02_codec_round_trip_and_reject_invalid_owner_bytes() {
         "lead ",
         &format!("{subject}x"),
     ] {
-        let frame = craft_v2(1, Some(bad));
+        let frame = craft_v2(2, Some(bad));
         assert!(
             matches!(decode_ref(&frame), Err(Error::Corruption(_))),
             "expected Corruption for bad GJBR02 owner {bad:?}"
         );
     }
-    let old = craft_v2(1, Some("alice"));
-    let legacy = decode_ref(&old).unwrap();
-    assert!(!legacy.owner.as_ref().unwrap().is_qualified());
-    assert_eq!(
-        encode_branch_ref(&legacy, BranchFrameFormat::Gjbr02).unwrap(),
-        old
-    );
     for (tag, raw) in [
+        (1, "alice"),
+        (2, "legacy alice"),
         (2, "alice"),
         (1, "v1 https://issuer.test root sub alice"),
         (3, "alice"),

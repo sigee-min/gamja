@@ -235,10 +235,7 @@ fn online_gc_closed_segment_reclaim_bounds_scratch_memory_and_classifies_live_vs
         store.seal_active_data_segments()?;
         live_keys.push((key, val));
     }
-    let branches = crate::branch::BranchStore::new(
-        store.clone(),
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    );
+    let branches = crate::branch::BranchStore::new(store.clone());
     branches.create_branch(&contracts::branch::CreateBranchReq {
         branch_id: contracts::branch::BranchId::parse("gc-pin-branch")?,
         parent_branch: None,

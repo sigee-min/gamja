@@ -17,7 +17,7 @@ dashboard = { path = "../../crates/dashboard" }
 ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true
 gamja-agent = { path = "../agent", features = ["test-support"] }
-gamja-console = { path = "../console", features = ["test-support"] }
+gamja-console = { path = "../console" }
 gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gamja-gw-kvstore = { path = "../gw-kvstore" }

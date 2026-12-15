@@ -112,12 +112,7 @@ fn open_table_runtime_with_size(
         auto_rag_poll_interval: Duration::ZERO,
         ..TableRuntimeConfig::default()
     };
-    let rt = TableRuntime::open(
-        owner.raw_store(),
-        owner.runtime().clone(),
-        cfg,
-        contracts::branch::BranchFrameFormatSource::new_gjbr02(),
-    )?;
+    let rt = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
     Ok((owner, rt))
 }
 
@@ -401,9 +396,7 @@ fn ac3_table_three_way_conflict_fail_prefer_main_and_prefer_branch() -> Result<(
 
 #[test]
 fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
-    use contracts::{
-        admission::Credits, branch::BranchFrameFormatSource, branch_cow::branch_obj_key,
-    };
+    use contracts::{admission::Credits, branch_cow::branch_obj_key};
     use model::io::Class;
     let dir = tempfile::tempdir()?;
     let open = || {
@@ -420,7 +413,6 @@ fn projected_main_put_settles_before_merge_conflict() -> Result<()> {
                 shards_override: Some(4),
             }],
             1 << 30,
-            BranchFrameFormatSource::new_gjbr02(),
         )
     };
     let ds = DatasetId(88);
@@ -1616,7 +1608,6 @@ fn delta_reads(rows: i64) -> Result<()> {
                 shards_override: Some(4),
             }],
             4 << 30,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?;
         assert_eq!(stores.shards().len(), 4);
         let tid = TableId(506);
@@ -1631,7 +1622,6 @@ fn delta_reads(rows: i64) -> Result<()> {
                 auto_rag_poll_interval: Duration::ZERO,
                 ..Default::default()
             },
-            stores.branch_frame_format().clone(),
         )?;
         let schema: TableSchema = j(&format!(
             r#"{{
@@ -1846,7 +1836,6 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
                     shards_override: Some(4),
                 }],
                 4 << 30,
-                contracts::branch::BranchFrameFormatSource::new_gjbr02(),
             )?;
             assert_eq!(stores.shards().len(), 4);
 
@@ -1861,7 +1850,6 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
                     auto_rag_poll_interval: Duration::ZERO,
                     ..Default::default()
                 },
-                stores.branch_frame_format().clone(),
             )?;
             Ok((stores, shard, store, rt))
         };

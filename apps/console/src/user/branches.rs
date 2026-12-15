@@ -8,8 +8,8 @@ use crate::{
 use contracts::{
     authz::Arn,
     branch::{
-        AsOfPoint, BranchFrameFormat, BranchId, BranchOwner, BranchRef, BranchScope,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchId, BranchOwner, BranchRef, BranchScope, CreateBranchReq, DeleteBranchReq,
+        DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::stack_arn,
     iam_actions::{branch as branch_act, s3},
@@ -129,7 +129,7 @@ impl UserOpsService {
     }
 
     /// Single canonical ownership check for selectors, list, projections, and every mutation:
-    /// Neither an ownerless branch nor an unresolved legacy owner proves access.
+    /// An ownerless branch does not prove access.
     pub(super) async fn authorize_persisted_branch(
         &self,
         auth: &UserHttpAuth,
@@ -277,10 +277,6 @@ impl UserOpsService {
         )
         .await?;
         self.authorize_branch_scope(auth, &req.scope, true).await?;
-        // Legacy agents cannot decode the owner field in an owned create.
-        if self.catalogs.branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
-            return Err(Error::FeatureNotActive.into());
-        }
         if let Some(parent) = &req.parent_branch
             && !parent.is_main()
         {
@@ -332,7 +328,6 @@ impl UserOpsService {
         req.validate()?;
         self.authorize_branch_id(auth, &req.branch_id, branch_act::DELETE_BRANCH, true)
             .await?;
-        self.catalogs.owners.record_branch_delete(&req.branch_id)?;
         self.catalogs.branches.delete_branch(req)?;
         Ok(())
     }

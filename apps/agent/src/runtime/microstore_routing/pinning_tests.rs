@@ -114,7 +114,6 @@ impl TestFixture {
             disks,
             16 << 20,
             Some(fabric),
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )?);
         let shards_guard = router.shards();
         let mut specs: Vec<(&pool::approval::Owner, usize)> =

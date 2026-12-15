@@ -24,14 +24,6 @@ impl StackBranchService {
         pin_expiry_ms: Option<u64>,
     ) -> StackBranchResult<StackRef> {
         req.validate()?;
-        if !self
-            .branch_router
-            .router()
-            .branch_frame_format()
-            .qualified_owners()
-        {
-            return Err(StackBranchError::FeatureNotActive);
-        }
         ctx.validate()?;
 
         // Canonicalize member ordering so steps and branch IDs are deterministic.
@@ -341,9 +333,6 @@ impl StackBranchService {
                         state: row.stack.state,
                     });
                 }
-                Err(MemberMutationErr::FeatureNotActive) => {
-                    return Err(StackBranchError::FeatureNotActive);
-                }
                 Err(MemberMutationErr::Failed(msg)) => {
                     return self.enter_compensation(row, &label, msg);
                 }
@@ -553,8 +542,7 @@ impl StackBranchService {
                 })
             }) {
             Ok(created) => Ok((created.base_generation, created.base_timestamp_ms)),
-            Err(Error::FeatureNotActive) => Err(MemberMutationErr::FeatureNotActive),
-            Err(Error::Conflict(_)) => Err(MemberMutationErr::Fenced),
+            Err(Error::Conflict(_) | Error::FeatureNotActive) => Err(MemberMutationErr::Fenced),
             Err(err) => Err(MemberMutationErr::Failed(format!(
                 "create member branch: {err}"
             ))),
@@ -645,7 +633,6 @@ impl StackBranchService {
 
 enum MemberMutationErr {
     Fenced,
-    FeatureNotActive,
     Failed(String),
 }
 

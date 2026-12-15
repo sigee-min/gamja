@@ -579,36 +579,6 @@ impl MockBranchStateHandler {
                     },
                 ))
             }
-            BranchRpcReq::AdoptLegacyOwner { .. } => Err(Error::Unauthorized),
-            BranchRpcReq::InspectOrphan(_)
-            | BranchRpcReq::FinalizeOrphan(_)
-            | BranchRpcReq::ConfirmRetirement(_) => Err(Error::FeatureNotActive),
-            BranchRpcReq::OwnerInventory => {
-                use contracts::{
-                    branch_rpc::{OwnerCoverage, UnresolvedOwners},
-                    replication::{AuthorityTerm, ReplicaGroupId},
-                    table::decision::DecisionAuthority,
-                };
-                let local = DecisionAuthority {
-                    group: ReplicaGroupId([1; 16]),
-                    term: AuthorityTerm(1),
-                };
-                Ok(BranchRpcResp::InventoryPart {
-                    coverage: OwnerCoverage {
-                        epoch: 1,
-                        revision: 1,
-                        groups: vec![local],
-                    },
-                    local,
-                    unresolved: UnresolvedOwners {
-                        frames: vec!["unresolved/frame".into()],
-                        stacks: vec!["unresolved-stack".into()],
-                    },
-                })
-            }
-            BranchRpcReq::GetFrameFormat => Ok(BranchRpcResp::FrameFormat(
-                contracts::branch::BranchFrameFormat::Gjbr02,
-            )),
         }
     }
 }
@@ -619,10 +589,6 @@ pub struct MockProjectionStateHandler {
 }
 
 impl ProjectionRpcHandler for MockProjectionStateHandler {
-    fn qualified_owners(&self) -> bool {
-        true
-    }
-
     fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
         use contracts::projection::*;
         match req {
@@ -699,7 +665,8 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
                 Ok(ProjectionRpcResp::Create(pref))
             }
             ProjectionRpcReq::DeleteBound(_, n) if n != 1 => Err(Error::Unauthorized),
-            ProjectionRpcReq::Delete(req) | ProjectionRpcReq::DeleteBound(req, _) => self
+            ProjectionRpcReq::Delete(_) => Err(Error::conflict("missing incarnation")),
+            ProjectionRpcReq::DeleteBound(req, _) => self
                 .projections
                 .lock()
                 .unwrap()

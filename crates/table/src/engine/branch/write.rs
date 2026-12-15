@@ -429,7 +429,6 @@ impl TableEngine {
                     tx,
                     BranchTransition {
                         branch_id: write.branch_id,
-                        frame_format: self.branch_frame_format.current(),
                     },
                     old_item.as_ref(),
                     logical_old,

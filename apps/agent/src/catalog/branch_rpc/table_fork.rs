@@ -101,10 +101,12 @@ impl AgentBranchRpc {
         let store = self
             .table_runtime_for(binding.directory.table_id)?
             .branch_store();
-        let hold = self
-            .table_router
-            .reserve_bound_install(req, store.store().id(), &[], Some(&binding), None)?
-            .ok_or(Error::FeatureNotActive)?;
+        let hold = self.table_router.reserve_bound_install(
+            req,
+            store.store().id(),
+            &[],
+            Some(&binding),
+        )?;
         self.reconcile_fork(&hold, TableForkOp::Create(req.clone()))?;
         store.get_branch(&req.branch_id)
     }

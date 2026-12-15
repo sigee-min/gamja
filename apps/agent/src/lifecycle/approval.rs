@@ -783,7 +783,6 @@ mod tests {
                 shards_override: Some(4),
             }],
             16 << 20,
-            contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         )
     }
 
