@@ -557,14 +557,7 @@ fn companion_conversion_survives_restart_and_promotion() -> Result<()> {
             Err(Error::Corruption(_))
         ));
     }
-    let dir = cluster._owned_dir.unwrap();
-    drop((
-        cluster.primary_engines,
-        cluster.follower_engines,
-        cluster.primary_stores,
-        cluster.follower_stores,
-        cluster.slab,
-    ));
+    let dir = cluster.into_directory()?;
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")

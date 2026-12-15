@@ -129,8 +129,7 @@ fn blocked_writes_and_gc_survive_outage_promotion_and_lost_ack() -> Result<()> {
         authorities.push(authority);
     }
     cluster.slab.seal_active_slab()?;
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (engine, authority) in cluster.primary_engines.iter().zip(&authorities) {
         let engine = attach(engine, authority, &clock)?;
         let reads = || cluster.slab.reader().stats().direct_1hop_reads;
@@ -187,8 +186,7 @@ fn blocked_writes_and_gc_survive_outage_promotion_and_lost_ack() -> Result<()> {
         );
         clock.store(1000, Ordering::SeqCst);
     }
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (index, (engine, authority)) in cluster.primary_engines.iter().zip(&authorities).enumerate()
     {
         let engine = attach(engine, authority, &clock)?;
@@ -345,8 +343,7 @@ fn drop_and_recreate_fence_prepare_and_terminal_replay() -> Result<()> {
         authorities.push(authority);
     }
     for phase in 0..2 {
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for (i, (engine, authority)) in cluster.primary_engines.iter().zip(&authorities).enumerate()
         {
             clock.store(1000, Ordering::SeqCst);

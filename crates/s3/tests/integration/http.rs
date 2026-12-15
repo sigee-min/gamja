@@ -32,12 +32,11 @@ use contracts::{
     ObjectPublication, ObjectService,
     table::{
         AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp, ConditionExpr,
-        DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest,
-        GetItemReq, GetItemResp, KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformTableClient, PlatformTableEnsurePort,
-        PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues, ScanReq, TableId, TableKey,
-        TableName, TablePort, TableScanPort, TableSchema, TransactWriteAction, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        DeleteItemReq, DeleteItemResp, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+        KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PartitionDirectoryPort, PlatformTableClient,
+        PlatformTableEnsurePort, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
+        ScanReq, TableKey, TableName, TablePort, TableScanPort, TransactWriteAction,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
         platform_specs::{s3_multipart_spec, s3_parts_spec, s3_uploads_spec},
     },
     test_support::MemTable,
@@ -420,32 +419,7 @@ impl TablePort for PoolTables {
     }
 }
 
-impl PartitionDirectoryPort for PoolTables {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for PoolTables {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(PoolTables, inner);
 
 fn memory_persistent_state() -> PersistentState {
     PersistentState {
@@ -701,32 +675,7 @@ impl contracts::test_support::TestTablePort for FailTable {
 }
 contracts::test_support::impl_table_port!(FailTable);
 
-impl PartitionDirectoryPort for FailTable {
-    fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        self.inner.get_table_schema(table_id)
-    }
-    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        self.inner.get_table_schema_by_name(name)
-    }
-    fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        self.inner.get_directory(table_id)
-    }
-    fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        self.inner.route_key(table_id, pk_bytes)
-    }
-    fn is_platform_managed_table(&self, table_id: TableId) -> Option<bool> {
-        self.inner.is_platform_managed_table(table_id)
-    }
-}
-
-impl PlatformTableEnsurePort for FailTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.inner.ensure_platform_tables(req)
-    }
-}
+contracts::delegate_table_metadata!(FailTable, inner);
 
 fn native_state(pool: &pool::Pool) -> PersistentState {
     PersistentState {

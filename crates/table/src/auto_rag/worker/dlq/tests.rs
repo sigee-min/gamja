@@ -80,8 +80,7 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
     }
 
     assert!(slab_live_extent_count(&cluster.slab) > 0);
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (engine, id) in cluster.primary_engines.iter().zip(ids) {
         let worker = AutoRagWorker::zero_egress(engine.clone());
         check(&worker, pid, 1, 1)?;

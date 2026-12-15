@@ -149,8 +149,7 @@ fn rejects_invalid_windows_before_approval_and_replays_after_promotion() -> Resu
         if round == 0 {
             assert!(slab_live_extent_count(&cluster.slab) > 0);
             // Reopen the persisted follower images as primaries and reverse replication.
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
         }
     }
     for primary in &cluster.primary_engines {
@@ -280,8 +279,7 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
     // Reopen both roles before exercising the retired page again. The
     // promoted follower must reject it before even asking for a route.
     cluster.restart();
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for s in 0..cluster.shard_count() {
         let primary = &cluster.primary_engines[s];
         let stores = [&cluster.primary_stores[s], &cluster.follower_stores[s]];
@@ -336,8 +334,7 @@ fn retirement_between_admission_and_binding_cannot_install_a_revision() -> Resul
             ));
         }
         if round == 0 {
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-            cluster.restart();
+            cluster.promote();
             for primary in &cluster.primary_engines {
                 assert_eq!(primary.import_range_snapshot_for_op(&upgrade, 8)?, 1);
                 assert_eq!(primary.import_range_snapshot_for_op(&upgrade, 8)?, 1);

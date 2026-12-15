@@ -229,8 +229,7 @@ fn one_snapshot_read_per_transition_across_restart_and_promotion() -> Result<()>
         }
         let keys = vec![vec![tkey("survivor", Some(1))]; cluster.shard_count()];
         assert_primary_to_follower_failover_parity(&mut cluster, ID, &keys)?;
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for engine in cluster
             .primary_engines
             .iter()

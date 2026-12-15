@@ -411,84 +411,8 @@ fn read_typed_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use contracts::slab::{Codec, CompactReport, ContentId, SlabId};
-    use model::{
-        binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract},
-        cdc::Sketch,
-    };
-    use parking_lot::Mutex;
-    use std::{collections::BTreeMap, io::Read};
-
-    #[derive(Default)]
-    struct MemSlab {
-        chunks: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-        next_off: Mutex<u32>,
-    }
-
-    impl MemSlab {
-        fn live_refs(&self) -> usize {
-            self.chunks.lock().values().map(|(_, refs)| *refs).sum()
-        }
-    }
-
-    impl SlabPort for MemSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            let mut off_guard = self.next_off.lock();
-            let off = *off_guard;
-            *off_guard = off.saturating_add(raw.len() as u32 + 16);
-            self.chunks
-                .lock()
-                .insert(off, (Bytes::copy_from_slice(raw), 1));
-            Ok(ExtentPtr {
-                content_id: ContentId::from_bytes(raw),
-                slab_id: SlabId(1),
-                byte_offset: off,
-                stored_len: raw.len() as u32,
-                raw_len: raw.len() as u32,
-                codec: Codec::Raw,
-                delta_base: None,
-            })
-        }
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-        }
-        fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            Ok(Vec::new())
-        }
-        fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-            Ok(vec![self.put(raw)?])
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            if let Some((_, refs)) = self.chunks.lock().get_mut(&ptr.byte_offset) {
-                *refs += 1;
-            }
-            Ok(*ptr)
-        }
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.chunks
-                .lock()
-                .get(&ptr.byte_offset)
-                .map(|(b, _)| b.clone())
-                .ok_or(Error::NotFound)
-        }
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            ptrs.iter().map(|p| self.get(p)).collect()
-        }
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            let mut map = self.chunks.lock();
-            if let Some((_, refs)) = map.get_mut(&ptr.byte_offset) {
-                *refs = refs.saturating_sub(1);
-                if *refs == 0 {
-                    map.remove(&ptr.byte_offset);
-                }
-            }
-            Ok(())
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            Ok(CompactReport::default())
-        }
-    }
+    use contracts::test_support::MemSlab;
+    use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
 
     #[test]
     fn tuple_codec_sealed_contract_inline_and_toast_release() {
@@ -512,7 +436,7 @@ mod tests {
             |bytes| decode_tuple(bytes, &schema, &slab),
         );
         assert_rejects_legacy_json(|bytes| decode_tuple(bytes, &schema, &slab));
-        assert_eq!(slab.live_refs(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
 
         let big_text = "A".repeat(8192);
         let big_bytes = vec![0xABu8; 6144];
@@ -524,7 +448,7 @@ mod tests {
         ];
         let enc = encode_tuple(1, &schema, &big_row, &slab).unwrap();
         assert_eq!(enc.allocated_toast_ptrs.len(), 2);
-        assert_eq!(slab.live_refs(), 2);
+        assert_eq!(slab.live_refcounts(), 2);
         assert!(enc.bytes.len() < 512);
 
         let dec = decode_tuple(&enc.bytes, &schema, &slab).unwrap();
@@ -534,7 +458,7 @@ mod tests {
         let ptrs = collect_toast_ptrs_raw(&enc.bytes).unwrap();
         assert_eq!(ptrs, enc.allocated_toast_ptrs);
         slab.release_batch(&ptrs).unwrap();
-        assert_eq!(slab.live_refs(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
 
         // Encoding error midway through TOASTed columns automatically rolls back via ScopedSlabWrite.
         let mismatched_row = vec![
@@ -545,7 +469,7 @@ mod tests {
         ];
         assert!(encode_tuple(1, &schema, &mismatched_row, &slab).is_err());
         assert_eq!(
-            slab.live_refs(),
+            slab.live_refcounts(),
             0,
             "ScopedSlabWrite must roll back TOAST extents on mid-row encode error"
         );

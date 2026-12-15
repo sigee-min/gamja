@@ -329,9 +329,8 @@ mod tests {
         },
     };
     use contracts::table::{
-        AttributeValue, CompactVectorsReq, CompactVectorsResp, GetItemResp, KeyScalar,
-        PartitionDirectorySnapshot, PartitionId, TableConflict, VectorQueryReq, VectorQueryResp,
-        VectorSearchPort,
+        AttributeValue, GetItemResp, KeyScalar, PartitionDirectorySnapshot, PartitionId,
+        TableConflict,
     };
     use model::{Error as ModelError, Result as ModelResult};
     use parking_lot::Mutex;
@@ -408,14 +407,7 @@ mod tests {
     }
     impl_table_port!(MockGetPort, scan);
 
-    impl VectorSearchPort for MockGetPort {
-        fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {
-            Err(ModelError::InvalidArgument("unused".into()))
-        }
-        fn compact_vectors(&self, _: &CompactVectorsReq) -> ModelResult<CompactVectorsResp> {
-            Err(ModelError::InvalidArgument("unused".into()))
-        }
-    }
+    contracts::reject_vector_search!(MockGetPort);
 
     /// Minimal projection helper matching DynamoDB `ProjectionExpression` + `ExpressionAttributeNames`.
     fn apply_mock_projection(full: Item, req: &GetItemReq) -> Item {

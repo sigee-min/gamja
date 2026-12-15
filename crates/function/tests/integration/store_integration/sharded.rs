@@ -2,14 +2,12 @@
 #![allow(clippy::unwrap_used)]
 
 use std::{
-    io::Read,
     path::Path,
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use contracts::slab::{CompactReport, ExtentPtr, SlabPort};
 use contracts::table::*;
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
 
@@ -21,37 +19,7 @@ const VERSIONS_TABLE: TableId = TableId(2);
 const ALIASES_TABLE: TableId = TableId(3);
 
 // These small metadata records fit inline. Fail if the fixture ever needs a slab.
-struct InlineOnly;
-
-impl SlabPort for InlineOnly {
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        unreachable!("metadata must fit inline")
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        unreachable!("metadata must fit inline")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        unreachable!("metadata must fit inline")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        unreachable!("metadata must fit inline")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        unreachable!("metadata must fit inline")
-    }
-    fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
-        unreachable!("metadata must fit inline")
-    }
-    fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        unreachable!("metadata must fit inline")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        unreachable!("metadata must fit inline")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        unreachable!("metadata must fit inline")
-    }
-}
+use contracts::test_support::InlineOnly;
 
 /// Routes requests to four independent volume images, with Lambda tables on
 /// distinct shards. The table engines perform all actual writes and locking.

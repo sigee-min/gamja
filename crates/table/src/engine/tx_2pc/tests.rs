@@ -1079,8 +1079,7 @@ mod secondary_keys {
             blocked(writer)?;
             authorities.push(authority);
         }
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for (reader, authority) in cluster.primary_engines.iter().zip(authorities) {
             reader.attach_decisions(authority.clone())?;
             authority.finish(tx_id, decision::Outcome::Abort);
@@ -1342,8 +1341,7 @@ mod secondary_keys {
             assert_eq!(pending(&store, bucket)?, expected);
             assert_eq!(shard.scanned.load(Ordering::Relaxed), 3);
         }
-        let dir = cluster._owned_dir.take().unwrap();
-        drop(cluster);
+        let dir = cluster.into_directory()?;
         let module = module_path!().split_once("::").unwrap().1;
         let status = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")
@@ -1358,7 +1356,10 @@ mod secondary_keys {
 
     fn verify_promoted(mut cluster: crate::test_support::K4TableCluster) -> Result<()> {
         use crate::test_support::slab_live_extent_count;
-        for (i, engine) in cluster.primary_engines.drain(..).enumerate() {
+        for (i, engine) in std::mem::take(&mut cluster.primary_engines)
+            .into_iter()
+            .enumerate()
+        {
             let shard = counted(engine);
             let store = decision_store(&shard);
             let bucket = i as u8;
@@ -1655,8 +1656,7 @@ mod secondary_keys {
             );
         }
         assert!(slab_live_extent_count(&cluster.slab) > 0);
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         attach_clock(&mut cluster.primary_engines);
         for (i, engine) in cluster.primary_engines.iter().enumerate() {
             engine.attach_decisions(decisions[i].clone())?;

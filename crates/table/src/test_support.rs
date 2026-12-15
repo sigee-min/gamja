@@ -562,3 +562,92 @@ pub fn assert_primary_to_follower_failover_parity(
     }
     Ok(())
 }
+
+/// Record only successful applications. Local writes accept ordinary mutations
+/// only. Conditional commits must go through the replicated fixture.
+pub enum CommitTarget {
+    Local(Arc<Store>),
+    Replica(Arc<ReplicatedTableKvBridge>),
+}
+
+pub struct RecordingBridge {
+    target: CommitTarget,
+    pub calls: contracts::test_support::LocalDurability,
+    pub commits: parking_lot::Mutex<Vec<(TableId, Vec<u8>)>>,
+}
+
+impl RecordingBridge {
+    pub fn new(target: CommitTarget) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            calls: Default::default(),
+            commits: Default::default(),
+        })
+    }
+    pub fn reset(&self) {
+        self.calls.reset();
+        self.commits.lock().clear();
+    }
+    pub fn fence(&self) {
+        self.calls
+            .before
+            .arm(|| Err(model::Error::OutcomeUnknown("bridge fenced".into())));
+        self.calls
+            .commit
+            .arm(|| Err(model::Error::OutcomeUnknown("quorum unavailable".into())));
+    }
+    pub fn counts(&self) -> (usize, usize, usize) {
+        (
+            self.calls.writes.count(),
+            self.commits.lock().len(),
+            self.calls.approvals.count(),
+        )
+    }
+}
+
+impl contracts::storage::KvDurabilityPort for RecordingBridge {
+    fn before_write(&self, scope: u64) -> Result<()> {
+        self.calls.before_write(scope)
+    }
+
+    fn commit_kv_ops(&self, scope: u64, buf: &[u8]) -> Result<bool> {
+        use contracts::storage::{KvBatchOp, Tkv1Limits, decode_tkv1_ops};
+        self.calls.commit.check()?;
+        match &self.target {
+            CommitTarget::Local(store) => {
+                assert_eq!(&buf[..4], b"TKV1");
+                let ops = decode_tkv1_ops(buf, &Tkv1Limits::default(), |_| true)?;
+                store.transaction_wait(Duration::from_secs(5), |tx| {
+                    for op in &ops {
+                        match op {
+                            KvBatchOp::Put(k, v) => tx.put(k, v)?,
+                            KvBatchOp::Delete(k) => tx.delete(k)?,
+                            _ => panic!("unexpected conditional operation in local batch"),
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            CommitTarget::Replica(replica) => assert!(replica.commit_kv_ops(scope, buf)?),
+        }
+        self.commits.lock().push((TableId(scope), buf.to_vec()));
+        Ok(true)
+    }
+    fn commit_conditional_kv_ops(
+        &self,
+        scope: u64,
+        buf: &[u8],
+    ) -> Result<contracts::storage::KvCommitStatus> {
+        use contracts::storage::KvCommitStatus;
+        match self.target {
+            CommitTarget::Local(_) => Ok(KvCommitStatus::Unbridged),
+            CommitTarget::Replica(_) => {
+                self.commit_kv_ops(scope, buf)?;
+                Ok(KvCommitStatus::Committed)
+            }
+        }
+    }
+    fn after_commit(&self, scope: u64, generation: u64) -> Result<()> {
+        self.calls.after_commit(scope, generation)
+    }
+}

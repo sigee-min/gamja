@@ -620,10 +620,7 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
         mapper::dispatch_target,
         test_support::{MapCluster, TestTablePort, split_dir, test_adm},
     };
-    use contracts::table::{
-        CompactVectorsReq, CompactVectorsResp, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp,
-        VectorQueryReq, VectorQueryResp, VectorSearchPort,
-    };
+    use contracts::table::{KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct RecordingQueryPort {
@@ -642,14 +639,7 @@ fn query_alias_collision_routes_and_authorizes_same_partition_for_base_lsi_and_g
         }
     }
     crate::test_support::impl_table_port!(RecordingQueryPort, scan);
-    impl VectorSearchPort for RecordingQueryPort {
-        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-            unreachable!()
-        }
-        fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
-            unreachable!()
-        }
-    }
+    contracts::reject_vector_search!(RecordingQueryPort);
 
     let mut schema = typed_tenant_schema(AttributeType::String);
     schema.lsis = vec![LocalSecondaryIndex {

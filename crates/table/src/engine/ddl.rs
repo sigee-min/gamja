@@ -836,8 +836,7 @@ mod tests {
                     .is_none()
             );
         }
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for engine in &cluster.primary_engines {
             engine.delete_table(id)?;
         }
@@ -1130,8 +1129,7 @@ mod tests {
             engine.delete_table(id)?;
             assert_eq!(cluster.slab.get(&survivor)?, vec![s as u8 + 1; 512]);
         }
-        std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-        cluster.restart();
+        cluster.promote();
         for (s, survivor) in survivors.iter().enumerate() {
             assert!(matches!(
                 cluster.primary_engines[s].delete_table(id),
@@ -1226,7 +1224,7 @@ mod tests {
             }
             return Ok(());
         }
-        let mut cluster = K4TableCluster::new(tag)?;
+        let cluster = K4TableCluster::new(tag)?;
         let plan = delete(full_schema(tid, name, QuantizationKind::Float32, 128, 7));
         let image = contracts::table::encode_table_schema(&plan.schema)?;
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
@@ -1264,8 +1262,7 @@ mod tests {
                 Err(Error::Conflict(_))
             ));
         }
-        let dir = cluster._owned_dir.take().unwrap();
-        drop(cluster);
+        let dir = cluster.into_directory()?;
         let module = module_path!().split_once("::").unwrap().1;
         let status = std::process::Command::new(std::env::current_exe()?)
             .arg("--exact")

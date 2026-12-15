@@ -21,12 +21,10 @@ use contracts::{
     routing::{OwnerEpoch, OwnerMap, ShardId},
     table::{
         AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, EnsurePlatformTablesReply,
-        EnsurePlatformTablesRequest, EnsuredPlatformTable, GetItemReq, GetItemResp, Item,
-        KeyScalar, PlatformTableClient, PlatformTableEnsurePort, PrepareTransactReq,
-        PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, TableId, TableKey,
-        TableMetricsSnapshot, TablePort, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-        UpdateItemReq, UpdateItemResp,
+        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyScalar,
+        PlatformTableClient, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
+        QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot, TablePort,
+        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
 };
 use csi::controller_server::Controller as _;
@@ -36,7 +34,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tonic::Request;
@@ -54,8 +52,7 @@ struct TableRpcCounts {
 
 #[derive(Default)]
 struct MockCsiPlatformTable {
-    tables: Mutex<BTreeMap<String, TableId>>,
-    next_id: AtomicU64,
+    tables: Arc<contracts::test_support::MemTable>,
     items: Mutex<BTreeMap<(TableId, String, String), Item>>,
     get_item_calls: AtomicUsize,
     witness_get_calls: AtomicUsize,
@@ -71,21 +68,7 @@ struct MockCsiPlatformTable {
 
 impl MockCsiPlatformTable {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            tables: Mutex::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
-            items: Mutex::new(BTreeMap::new()),
-            get_item_calls: AtomicUsize::new(0),
-            witness_get_calls: AtomicUsize::new(0),
-            query_calls: AtomicUsize::new(0),
-            put_item_calls: AtomicUsize::new(0),
-            delete_item_calls: AtomicUsize::new(0),
-            transact_write_calls: AtomicUsize::new(0),
-            fail_put_after_commit_countdown: AtomicUsize::new(0),
-            fail_transact_after_commit: AtomicBool::new(false),
-            fail_get_after_write_fault: AtomicBool::new(false),
-            fail_get_item: AtomicBool::new(false),
-        })
+        Arc::default()
     }
 
     fn fail_put_after_commit_on(&self, nth: usize, also_fail_reads: bool) {
@@ -122,25 +105,23 @@ impl MockCsiPlatformTable {
         false
     }
 
+    fn volume_table_id(&self) -> TableId {
+        use contracts::table::{PartitionDirectoryPort, TableName};
+        self.tables
+            .get_table_schema_by_name(&TableName::parse("_gamja.csi.volumes").unwrap())
+            .expect("csi volumes table exists")
+            .id
+    }
+
     fn has_volume(&self, cluster: &[u8; 16], volume_id: &str) -> bool {
-        let table_id = *self
-            .tables
-            .lock()
-            .unwrap()
-            .get("_gamja.csi.volumes")
-            .expect("csi volumes table exists");
+        let table_id = self.volume_table_id();
         let pk = config::hex(*cluster);
         let sk = format!("volume/{volume_id}");
         self.items.lock().unwrap().contains_key(&(table_id, pk, sk))
     }
 
     fn mutate_volume(&self, cluster: &[u8; 16], volume_id: &str, f: impl FnOnce(&mut Volume)) {
-        let table_id = *self
-            .tables
-            .lock()
-            .unwrap()
-            .get("_gamja.csi.volumes")
-            .expect("csi volumes table exists");
+        let table_id = self.volume_table_id();
         let pk = config::hex(*cluster);
         let sk = format!("volume/{volume_id}");
         let mut guard = self.items.lock().unwrap();
@@ -185,12 +166,7 @@ impl MockCsiPlatformTable {
         lane: usize,
         payload: Vec<u8>,
     ) {
-        let table_id = *self
-            .tables
-            .lock()
-            .unwrap()
-            .get("_gamja.csi.volumes")
-            .expect("csi volumes table exists");
+        let table_id = self.volume_table_id();
         let pk = config::hex(*cluster);
         let sk = format!("published-owner/{volume_id}/{lane}");
         let item = BTreeMap::from([
@@ -202,10 +178,7 @@ impl MockCsiPlatformTable {
     }
 
     fn client(self: &Arc<Self>) -> PlatformTableClient {
-        PlatformTableClient::new(
-            Arc::clone(self) as Arc<dyn TablePort>,
-            Arc::clone(self) as Arc<dyn PlatformTableEnsurePort>,
-        )
+        PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.tables.clone())
     }
 
     fn item_pk_sk(item: &Item) -> (String, String) {
@@ -230,32 +203,6 @@ impl MockCsiPlatformTable {
             _ => String::new(),
         };
         (pk, sk)
-    }
-}
-
-impl PlatformTableEnsurePort for MockCsiPlatformTable {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> model::Result<EnsurePlatformTablesReply> {
-        let mut guard = self.tables.lock().unwrap();
-        let mut out = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let (table_id, created) = if let Some(&id) = guard.get(&spec.name) {
-                (id, false)
-            } else {
-                let id = TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
-                guard.insert(spec.name.clone(), id);
-                (id, true)
-            };
-            out.push(EnsuredPlatformTable {
-                table_id,
-                name: spec.name.clone(),
-                service: spec.service,
-                created,
-            });
-        }
-        Ok(EnsurePlatformTablesReply { tables: out })
     }
 }
 

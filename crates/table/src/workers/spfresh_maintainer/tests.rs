@@ -27,33 +27,14 @@ use contracts::{
 };
 use model::Result;
 use replication::slab::SlabFabric;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::{Arc, atomic::Ordering};
 use vector::{
     DistanceMetric, QuantizerKind,
     spfresh::{CentroidDirectory, DirEntry, LireOutcome, PostingList, SpfreshConfig},
 };
 use volume::{Limits, Snapshot, Store, device::Group};
 
-#[derive(Default)]
-struct CommitCounterBridge {
-    commits: AtomicUsize,
-}
-
-impl CommitCounterBridge {
-    fn count(&self) -> usize {
-        self.commits.load(Ordering::Relaxed)
-    }
-}
-
-impl KvDurabilityPort for CommitCounterBridge {
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
-        self.commits.fetch_add(1, Ordering::Relaxed);
-        Ok(false)
-    }
-}
+use contracts::test_support::LocalDurability;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RetainedLogicalBytes {
@@ -229,8 +210,8 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
     let dir_tmp = tempfile::tempdir()?;
     let img_path = dir_tmp.path().join("spfresh-multi-batch-del.img");
     let store = open_store(&img_path);
-    let commits = Arc::new(CommitCounterBridge::default());
-    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), commits.clone());
+    let durability = Arc::new(LocalDurability::default());
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), durability.clone());
 
     let tid = TableId(701);
     let dim = 64usize;
@@ -311,7 +292,7 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
     };
 
     let manifest_key = VecIndexManifest::meta_key(tid, vidx_id)?;
-    let commits_before = commits.count();
+    let commits_before = durability.commits.count();
     let plan = PersistPlan {
         manifest_key: &manifest_key,
         outcome: &outcome,
@@ -326,7 +307,7 @@ fn persist_multi_batch_deleted_lists_updates_manifest_and_survives_reopen() -> R
     };
     let mut state = PersistState::new(None, Vec::new(), initial_inventory);
     persist_mutation_batches(&engine, &target, &ctx, &plan, &mut state)?;
-    let tx_commits = commits.count() - commits_before;
+    let tx_commits = durability.commits.count() - commits_before;
 
     // Verify multiple transactions were required to drain all deleted lists.
     assert!(
@@ -580,8 +561,8 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
         Group::create_image(&img_path, 32 << 20)?,
         limits.clone(),
     )?);
-    let commits = Arc::new(CommitCounterBridge::default());
-    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), commits.clone());
+    let durability = Arc::new(LocalDurability::default());
+    let engine = TableEngine::with_bridge_for_test(Arc::clone(&store), durability.clone());
 
     let tid = TableId(703);
     let dim = 8usize;
@@ -623,9 +604,9 @@ fn maintain_once_multi_batch_deletions_matches_retained_inventory_and_reopen() -
     for i in keep..total_vecs {
         del(&engine, tid, tkey("pk-a", Some(i)))?;
     }
-    let commits_before_del = commits.count();
+    let commits_before_del = durability.commits.count();
     let r2 = maint.maintain_once(tid, "vec-idx")?;
-    let del_tx_commits = commits.count() - commits_before_del;
+    let del_tx_commits = durability.commits.count() - commits_before_del;
     assert!(
         del_tx_commits >= 3,
         "expected multi-batch maintenance commits during bulk delete, got {del_tx_commits}"
@@ -1394,7 +1375,7 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
         return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
     }
 
-    let mut cluster = K4TableCluster::new(TAG)?;
+    let cluster = K4TableCluster::new(TAG)?;
     assert!(cluster.shard_count() >= 4);
     for (shard, engine) in cluster.primary_engines.iter().enumerate() {
         engine.create_table(&full_schema(
@@ -1484,8 +1465,7 @@ fn interrupted_hot_append_recovers_after_restart_and_promotion() -> Result<()> {
             );
         }
     }
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")
@@ -1553,7 +1533,7 @@ fn interrupted_delete_only_publication_recovers_before_maintenance() -> Result<(
         assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
         return model::fs::atomic_write(&root.join("verified"), b"ok", Some(0o600));
     }
-    let mut cluster = K4TableCluster::new(TAG)?;
+    let cluster = K4TableCluster::new(TAG)?;
     assert!(cluster.shard_count() >= 4);
     for (shard, engine) in cluster.primary_engines.iter().enumerate() {
         engine.create_table(&full_schema(
@@ -1652,8 +1632,7 @@ fn interrupted_delete_only_publication_recovers_before_maintenance() -> Result<(
             assert!(engine.recover_lire(&ctx).is_err());
         }
     }
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")
@@ -1847,7 +1826,7 @@ fn bounded_delta_windows_survive_restart_and_follower_promotion() -> Result<()> 
             Ok(())
         }
     }
-    let mut cluster = K4TableCluster::new(TAG)?;
+    let cluster = K4TableCluster::new(TAG)?;
     assert!(cluster.shard_count() >= 4);
     for (store, follower) in cluster.primary_stores.iter().zip(&cluster.follower_stores) {
         let stop = Arc::new(StopAfterWindow {
@@ -1930,8 +1909,7 @@ fn bounded_delta_windows_survive_restart_and_follower_promotion() -> Result<()> 
                 .is_clean_empty_at(store.generation()?)
         );
     }
-    let dir = cluster._owned_dir.take().unwrap();
-    drop(cluster);
+    let dir = cluster.into_directory()?;
     let module = module_path!().split_once("::").unwrap().1;
     let status = std::process::Command::new(std::env::current_exe()?)
         .arg("--exact")

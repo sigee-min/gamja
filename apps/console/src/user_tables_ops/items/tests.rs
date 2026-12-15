@@ -42,12 +42,10 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
         controller::ReplicaGroupRecord,
         replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
         table::{
-            AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, CompactVectorsReq,
-            CompactVectorsResp, HybridQueryReq, HybridQueryResp, KeyAttribute, KeySchema,
-            MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
-            PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
-            ProvisionedThroughput, ScanReq, ScanResp, StreamConsumerPort, TableId,
-            TableMetricsSnapshot, TableName, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+            AbortTransactReq, AttributeType, AttributeValue, CommitTransactReq, KeyAttribute,
+            KeySchema, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
+            PartitionRange, PollCdcReq, PollCdcResp, ProvisionedThroughput, ScanReq, ScanResp,
+            StreamConsumerPort, TableId, TableMetricsSnapshot, TableName,
         },
     };
     use std::{
@@ -112,20 +110,7 @@ fn run_scan_items_traverses_and_paginates_across_split_partitions() -> Result<()
             })
         }
     }
-    impl VectorSearchPort for SplitScanPort {
-        fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-            Err(Error::NotFound)
-        }
-        fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-            Err(Error::NotFound)
-        }
-        fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
-            Err(Error::NotFound)
-        }
-        fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-            Err(Error::NotFound)
-        }
-    }
+    contracts::reject_vector_search!(SplitScanPort);
     impl StreamConsumerPort for SplitScanPort {
         fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
             Err(Error::NotFound)

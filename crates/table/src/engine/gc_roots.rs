@@ -172,100 +172,18 @@ mod tests {
             K4TableCluster, ReplicatedTableKvBridge, assert_zero_residual_storage, tkey,
         },
     };
-    use bytes::Bytes;
+    use contracts::test_support::MemSlab;
     use contracts::{
         branch::BranchId,
+        slab::StagedExtents,
         storage::{KvBatchOp, KvDurabilityPort, encode_tkv1_ops},
-    };
-    use contracts::{
-        slab::{Codec, CompactReport, ContentId, SlabId, StagedExtents},
         table::{
             AttributeType, AttributeValue, KeyAttribute, KeySchema, ProvisionedThroughput,
             PutItemReq, ReturnValues, TableId, TableOwnership, TablePort, TableSchema,
         },
     };
-    use model::cdc::Sketch;
-    use parking_lot::Mutex;
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        io::Read,
-    };
+    use std::collections::{BTreeMap, BTreeSet};
     use volume::{Limits, device::Group};
-
-    #[derive(Default)]
-    struct CountingSlab {
-        live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-        next_off: Mutex<u32>,
-        reads: Mutex<Vec<ExtentPtr>>,
-    }
-
-    impl CountingSlab {
-        fn live_refs(&self) -> usize {
-            self.live.lock().values().map(|(_, rc)| *rc).sum()
-        }
-        fn live_offsets(&self) -> BTreeSet<u32> {
-            self.live.lock().keys().copied().collect()
-        }
-    }
-
-    impl SlabPort for CountingSlab {
-        fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-            let mut off = self.next_off.lock();
-            let cur = *off;
-            *off = cur.saturating_add(raw.len() as u32 + 32);
-            self.live
-                .lock()
-                .insert(cur, (Bytes::copy_from_slice(raw), 1));
-            Ok(ExtentPtr {
-                content_id: ContentId::from_bytes(raw),
-                slab_id: SlabId(9),
-                byte_offset: cur,
-                stored_len: raw.len() as u32,
-                raw_len: raw.len() as u32,
-                codec: Codec::Raw,
-                delta_base: None,
-            })
-        }
-        fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-        }
-        fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            Ok(Vec::new())
-        }
-        fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-            Ok(vec![self.put(raw)?])
-        }
-        fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-            if let Some((_, rc)) = self.live.lock().get_mut(&ptr.byte_offset) {
-                *rc += 1;
-            }
-            Ok(*ptr)
-        }
-        fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-            self.reads.lock().push(*ptr);
-            self.live
-                .lock()
-                .get(&ptr.byte_offset)
-                .map(|(b, _)| b.clone())
-                .ok_or(model::Error::NotFound)
-        }
-        fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-            ptrs.iter().map(|p| self.get(p)).collect()
-        }
-        fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-            let mut map = self.live.lock();
-            if let Some((_, rc)) = map.get_mut(&ptr.byte_offset) {
-                *rc = rc.saturating_sub(1);
-                if *rc == 0 {
-                    map.remove(&ptr.byte_offset);
-                }
-            }
-            Ok(())
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            Ok(CompactReport::default())
-        }
-    }
 
     fn spill(ptrs: &[ExtentPtr]) -> Result<Vec<u8>> {
         let mut raw = if ptrs.len() == 1 {
@@ -283,7 +201,7 @@ mod tests {
 
     #[test]
     fn only_manifest_keys_read_spills_and_manifest_failures_abort_tracing() -> Result<()> {
-        let slab = CountingSlab::default();
+        let slab = MemSlab::tracing_reads();
         let child = slab.put(b"bucket")?;
         let manifest = ColdSparseManifest {
             manifest_epoch: 1,
@@ -313,17 +231,17 @@ mod tests {
             assert_eq!(trace(&ordinary, &raw)?, outer);
             assert!(trace(&ordinary, &manifest)?.is_empty());
         }
-        assert!(slab.reads.lock().is_empty());
+        assert!(slab.read_trace().lock().is_empty());
         assert_eq!(trace(&key, &manifest)?, [child]);
         assert_eq!(trace(&key, &raw)?, [outer[0], outer[1], child]);
-        assert_eq!(*slab.reads.lock(), outer);
+        assert_eq!(*slab.read_trace().lock(), outer);
         assert!(trace(&keys::spfresh_cold_meta_key(tid, 1)?, &manifest).is_err());
         assert!(trace(&key, &[ROW_TAG_SLAB_MULTI]).is_err());
         slab.release(&outer[0])?;
         assert!(matches!(trace(&key, &raw), Err(model::Error::NotFound)));
         slab.release(&outer[1])?;
         slab.release(&child)?;
-        assert_eq!(slab.live_refs(), 0);
+        assert_eq!(slab.live_refcounts(), 0);
         Ok(())
     }
 
@@ -364,13 +282,12 @@ mod tests {
         }
         for promote in [false, true] {
             if promote {
-                std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-                cluster.restart();
+                cluster.promote();
             }
             for (s, fixture) in fixtures.iter().enumerate() {
                 let p = &cluster.primary_stores[s];
                 let f = &cluster.follower_stores[s];
-                let missing = Arc::new(CountingSlab::default());
+                let missing = Arc::new(MemSlab::tracing_reads());
                 let bad = TableEngine::with_bridge(
                     p.clone(),
                     ReplicatedTableKvBridge::primary(p.clone(), f.clone()),
@@ -385,9 +302,9 @@ mod tests {
                     ),
                     Err(model::Error::NotFound)
                 ));
-                missing.reads.lock().clear();
+                missing.read_trace().lock().clear();
                 assert!(matches!(bad.delete_table(tid), Err(model::Error::NotFound)));
-                assert!(missing.reads.lock().contains(&fixture.roots[0]));
+                assert!(missing.read_trace().lock().contains(&fixture.roots[0]));
                 for store in [p, f] {
                     fixture.check(store, cluster.slab.as_ref())?;
                 }
@@ -532,7 +449,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let slab = Arc::new(CountingSlab::default());
+        let slab = Arc::new(MemSlab::tracing_reads());
         let engine = TableEngine::new(
             Arc::clone(&store),
             Arc::clone(&slab) as Arc<dyn SlabPort>,
@@ -580,12 +497,12 @@ mod tests {
                 return_values: ReturnValues::None,
             })
             .unwrap();
-        assert!(slab.live_refs() >= 1);
+        assert!(slab.live_refcounts() >= 1);
 
         let visitor =
             TableExtentRootVisitor::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
         assert_eq!(visitor.domain(), ExtentRootDomain::Table);
-        slab.reads.lock().clear();
+        slab.read_trace().lock().clear();
         let mut traced = BTreeSet::new();
         visitor
             .visit_extent_roots(Some(store.id()), &mut |root: TracedExtentRoot| {
@@ -595,20 +512,20 @@ mod tests {
             })
             .unwrap();
         assert_eq!(traced, slab.live_offsets());
-        assert!(slab.reads.lock().is_empty());
+        assert!(slab.read_trace().lock().is_empty());
 
         // 2. Dropping an armed `StagedExtents` without `disarm_after_kv_commit` leaks 0 extents.
-        let before = slab.live_refs();
+        let before = slab.live_refcounts();
         {
             let mut staged = StagedExtents::new(Arc::clone(&slab) as Arc<dyn SlabPort>);
             let ptr = slab.put(b"staged-uncommitted-payload").unwrap();
             staged.track(ptr);
-            assert_eq!(slab.live_refs(), before + 1);
+            assert_eq!(slab.live_refcounts(), before + 1);
         }
-        assert_eq!(slab.live_refs(), before);
+        assert_eq!(slab.live_refcounts(), before);
     }
 
-    fn insert_index_roots(store: &Store, slab: &CountingSlab, range: std::ops::Range<usize>) {
+    fn insert_index_roots(store: &Store, slab: &MemSlab, range: std::ops::Range<usize>) {
         let rows: Vec<_> = range
             .map(|i| {
                 let key = [AUTO_RAG_IDX_PREFIX, &i.to_be_bytes()].concat();
@@ -634,7 +551,7 @@ mod tests {
             Limits::default(),
         )
         .unwrap();
-        let slab = CountingSlab::default();
+        let slab = MemSlab::tracing_reads();
         let mut start = 0;
         for end in [0, MAX_SCAN, 2 * MAX_SCAN, 2 * MAX_SCAN + 1] {
             if start < end {
@@ -682,7 +599,7 @@ mod tests {
             limits,
         )
         .unwrap();
-        let slab = CountingSlab::default();
+        let slab = MemSlab::tracing_reads();
         insert_index_roots(&store, &slab, 0..volume::tree::MAX_SCAN);
         let result = visit_table_snapshot_extents(
             &store.snapshot().unwrap(),

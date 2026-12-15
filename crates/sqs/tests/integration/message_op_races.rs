@@ -7,13 +7,8 @@
 //! 3. Concurrent `change_visibility` calls on the same receipt (KV commit order and runtime
 //!    timer/Ready publish order always agree).
 
-use bytes::Bytes;
-use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult},
-    storage::KvDurabilityPort,
-};
-use model::{Error, Result as ModelResult, cdc::Sketch, time::Clock};
+use contracts::sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult};
+use model::time::Clock;
 use parking_lot::Mutex;
 use sqs::{
     catalog::QueueRecord,
@@ -25,11 +20,10 @@ use sqs::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap},
-    io::Read,
+    collections::BTreeMap,
     sync::{
         Arc, Barrier,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 use tokio::sync::Notify;
@@ -37,7 +31,6 @@ use volume::{KvOp, Limits, Store, device::Group};
 
 const VIS_SECS: u32 = 30;
 const BODY_BYTES: usize = 5 * 1024;
-type WriteHook = Box<dyn Fn() + Send + Sync>;
 
 struct ManualClock(AtomicU64);
 
@@ -47,145 +40,15 @@ impl Clock for ManualClock {
     }
 }
 
-#[derive(Default)]
-struct TrackingSlab {
-    blobs: Mutex<HashMap<[u8; 32], (usize, Bytes)>>,
-    next_id: AtomicU64,
-    releases: AtomicUsize,
-}
+use contracts::test_support::ContentSlab;
 
-impl TrackingSlab {
-    fn live(&self) -> usize {
-        self.blobs.lock().len()
-    }
-
-    fn releases(&self) -> usize {
-        self.releases.load(Ordering::SeqCst)
-    }
-}
-
-impl SlabPort for TrackingSlab {
-    fn put(&self, raw: &[u8]) -> ModelResult<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        self.blobs
-            .lock()
-            .entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed)),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> ModelResult<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> ModelResult<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> ModelResult<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> ModelResult<ExtentPtr> {
-        let mut g = self.blobs.lock();
-        let (rc, _) = g.get_mut(&ptr.content_id.0).ok_or(Error::NotFound)?;
-        *rc += 1;
-        Ok(*ptr)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> ModelResult<Bytes> {
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> ModelResult<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> ModelResult<()> {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        let mut g = self.blobs.lock();
-        if let Some((rc, _)) = g.get_mut(&ptr.content_id.0) {
-            if *rc <= 1 {
-                g.remove(&ptr.content_id.0);
-            } else {
-                *rc -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> ModelResult<()> {
-        for (_, ptr) in items {
-            self.release(ptr)?;
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> ModelResult<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
-
-#[derive(Default)]
-struct HookedDurability {
-    before_calls: AtomicUsize,
-    on_before_once: Mutex<Option<WriteHook>>,
-    on_after_once: Mutex<Option<WriteHook>>,
-}
-
-impl HookedDurability {
-    fn set_before_once(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.on_before_once.lock() = Some(Box::new(hook));
-    }
-
-    fn set_after_once(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self.on_after_once.lock() = Some(Box::new(hook));
-    }
-}
-
-impl KvDurabilityPort for HookedDurability {
-    fn before_write(&self, _scope_id: u64) -> ModelResult<()> {
-        self.before_calls.fetch_add(1, Ordering::SeqCst);
-        let hook = self.on_before_once.lock().take();
-        if let Some(f) = hook {
-            f();
-        }
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> ModelResult<bool> {
-        Ok(false)
-    }
-
-    fn after_commit(&self, _scope_id: u64, _generation: u64) -> ModelResult<()> {
-        let hook = self.on_after_once.lock().take();
-        if let Some(f) = hook {
-            f();
-        }
-        Ok(())
-    }
-}
+use contracts::test_support::LocalDurability;
 
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
-    slab: Arc<TrackingSlab>,
-    durability: Arc<HookedDurability>,
+    slab: Arc<ContentSlab>,
+    durability: Arc<LocalDurability>,
     clock: Arc<ManualClock>,
     queue: QueueRecord,
 }
@@ -206,8 +69,8 @@ impl Harness {
         Self {
             _dir: dir,
             store,
-            slab: Arc::new(TrackingSlab::default()),
-            durability: Arc::new(HookedDurability::default()),
+            slab: Arc::new(ContentSlab::tracking_attempts()),
+            durability: Arc::new(LocalDurability::default()),
             clock: Arc::new(ManualClock(AtomicU64::new(now))),
             queue,
         }
@@ -558,11 +421,11 @@ fn expired_change_visibility_never_commits_future_deadline() {
         let entry = wheel.lock().advance(now).remove(0);
         rt.handle_timer_event(&h.queue, &entry).unwrap();
 
-        let writes_before = h.durability.before_calls.load(Ordering::SeqCst);
+        let writes_before = h.durability.writes.count();
         let err = rt.change_visibility(&h.queue, &receipt, 600).unwrap_err();
         assert_eq!(err.code, SqsErrorCode::MessageNotInflight);
         assert_eq!(
-            h.durability.before_calls.load(Ordering::SeqCst),
+            h.durability.writes.count(),
             writes_before,
             "expired receipt must never attempt a durable KV write"
         );

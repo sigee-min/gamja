@@ -18,6 +18,7 @@ tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }
 url.workspace = true
 
 [dev-dependencies]
+contracts = { path = "../contracts", features = ["test-support"] }
 allocation-counter.workspace = true
 gamja-agent = { path = "../../apps/agent" }
 pki = { path = "../pki" }

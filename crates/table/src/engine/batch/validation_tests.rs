@@ -149,9 +149,10 @@ fn validation_visit_benchmark_and_k4_recovery() -> Result<()> {
             check_rows(follower, &mixed)?;
         }
         if round == 0 {
-            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            cluster.promote();
+        } else {
+            cluster.restart();
         }
-        cluster.restart();
     }
     check_rows(&cluster.primary_engines[0], &full)?;
     check_rows(&cluster.follower_engines[0], &full)?;

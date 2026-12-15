@@ -1,13 +1,10 @@
 use super::*;
 use contracts::{
-    slab::{CompactReport, ContentId, SlabId},
+    slab::{ContentId, SlabId},
     table::MAX_PLATFORM_ITEM_BYTES,
 };
-use model::cdc::Sketch;
-use std::{
-    io::Read,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
 struct CountingSlab {
@@ -16,6 +13,7 @@ struct CountingSlab {
 }
 
 impl SlabPort for CountingSlab {
+    contracts::reject_slab_writes!();
     fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.chunks.first().cloned().ok_or(Error::NotFound)
@@ -31,28 +29,6 @@ impl SlabPort for CountingSlab {
             .take(ptrs.len())
             .cloned()
             .collect())
-    }
-
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        panic!("unexpected write")
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected write")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        panic!("unexpected pin")
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        panic!("unexpected release")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        panic!("unexpected compaction")
     }
 }
 

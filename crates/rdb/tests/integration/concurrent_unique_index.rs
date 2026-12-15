@@ -5,21 +5,16 @@
 //! isolation, and restart parity across a `K = 4` multi-shard cluster).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::SlabPort,
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
+use model::Result;
 use parking_lot::{Condvar, Mutex};
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
+    collections::BTreeSet,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
@@ -29,50 +24,6 @@ use tokio::sync::Barrier;
 use volume::{Limits, Store, device::Group};
 
 const SHARD_COUNT: usize = 4;
-
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
 
 const SCAN_PAUSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -136,100 +87,7 @@ impl Drop for ScanReleaseGuard {
     }
 }
 
-#[derive(Default)]
-struct InMemSlab {
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    next_off: Mutex<u32>,
-    /// Optional one-shot bounded pause gate triggered on the next `SlabPort::get` call to
-    /// deterministically force a peer commit between scan and reservation.
-    pause_next_get: Mutex<Option<Arc<ScanPauseGate>>>,
-}
-
-impl InMemSlab {
-    fn arm_pause_next_get(&self, gate: Arc<ScanPauseGate>) {
-        *self.pause_next_get.lock() = Some(gate);
-    }
-}
-
-impl SlabPort for InMemSlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, refs)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *refs += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        let bytes = self
-            .live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)?;
-        let gate = self.pause_next_get.lock().take();
-        if let Some(gate) = gate {
-            gate.pause_scan();
-        }
-        Ok(bytes)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some((_, refs)) = live.get_mut(&ptr.byte_offset) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0 {
-                live.remove(&ptr.byte_offset);
-            }
-        }
-        Ok(())
-    }
-
-    fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
-        for p in ptrs {
-            self.release(p)?;
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::MemSlab;
 
 struct K4Router {
     shards: Vec<Arc<Store>>,
@@ -267,8 +125,8 @@ impl RdbStoreRouter for K4Router {
 fn open_k4_engine(
     dir: &Path,
     create: bool,
-    slab: Arc<InMemSlab>,
-    cat_slab: Arc<InMemSlab>,
+    slab: Arc<MemSlab>,
+    cat_slab: Arc<MemSlab>,
 ) -> Arc<RdbEngine> {
     let router = Arc::new(K4Router::open(dir, create));
     let cat_path = dir.join("catalog.img");
@@ -283,7 +141,7 @@ fn open_k4_engine(
         cat_slab as Arc<dyn SlabPort>,
         contracts::branch::BranchFrameFormatSource::new_gjbr02(),
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = Arc::new(LocalEnsure(Arc::clone(&table_engine)));
+    let ensure: Arc<dyn PlatformTableEnsurePort> = table_engine.clone();
     let pt_client = PlatformTableClient::new(table_engine as Arc<dyn TablePort>, ensure);
     let _ = shard_key_for_database(1);
     RdbEngine::open(
@@ -303,8 +161,8 @@ fn default_session() -> RdbSessionContext {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_read_committed_inserts_enforce_unique_btree_index_with_barrier() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -445,8 +303,8 @@ async fn concurrent_read_committed_inserts_enforce_unique_btree_index_with_barri
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_read_committed_updates_enforce_unique_index_and_same_row_ordering() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -656,8 +514,8 @@ async fn concurrent_read_committed_updates_enforce_unique_index_and_same_row_ord
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -685,7 +543,10 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
     // 1. Stale DELETE scan: peer updates row 1's unique slug and commits between DELETE's scan
     //    and row reservation. DELETE must fail closed (40001) and leave the peer's row & index intact.
     let del_gate = ScanPauseGate::new();
-    slab.arm_pause_next_get(Arc::clone(&del_gate));
+    {
+        let gate = Arc::clone(&del_gate);
+        slab.after_next_read(move || gate.pause_scan());
+    }
 
     let eng_del = Arc::clone(&engine);
     let sess_del = base.clone();
@@ -743,7 +604,10 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
     // 2. Stale UPDATE scan: peer updates row 2's unique slug and commits between UPDATE's scan
     //    and row reservation. UPDATE must fail closed (40001) without overwriting the new slug.
     let upd_gate = ScanPauseGate::new();
-    slab.arm_pause_next_get(Arc::clone(&upd_gate));
+    {
+        let gate = Arc::clone(&upd_gate);
+        slab.after_next_read(move || gate.pause_scan());
+    }
 
     let eng_upd = Arc::clone(&engine);
     let sess_upd = base.clone();
@@ -807,8 +671,8 @@ async fn stale_update_and_delete_scans_revalidate_after_reserving_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nulls_rollback_savepoint_and_statement_error_preserve_unique_semantics() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -933,8 +797,8 @@ async fn nulls_rollback_savepoint_and_statement_error_preserve_unique_semantics(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_insert_reuse_multi_index_no_deadlock_and_cow_branch_isolation() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -1107,8 +971,8 @@ async fn delete_insert_reuse_multi_index_no_deadlock_and_cow_branch_isolation() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     let dir = tempfile::tempdir().unwrap();
-    let slab = Arc::new(InMemSlab::default());
-    let cat_slab = Arc::new(InMemSlab::default());
+    let slab = Arc::new(MemSlab::default());
+    let cat_slab = Arc::new(MemSlab::default());
     let engine = open_k4_engine(dir.path(), true, Arc::clone(&slab), Arc::clone(&cat_slab));
     let base = default_session();
 
@@ -1214,7 +1078,10 @@ async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     //    between scan and shared reservation. The stale UPDATE must fail closed (40001) and
     //    never recreate row 10.
     let gate = ScanPauseGate::new();
-    slab.arm_pause_next_get(Arc::clone(&gate));
+    {
+        let gate = Arc::clone(&gate);
+        slab.after_next_read(move || gate.pause_scan());
+    }
 
     let eng_stale = Arc::clone(&engine);
     let sess_stale = base.clone();
@@ -1262,7 +1129,10 @@ async fn pk_only_table_serializes_in_place_update_with_pk_changing_update() {
     //    bytes under the shared reservation must fail closed (40001) and leave the replacement
     //    row at id = 30 intact.
     let reuse_gate = ScanPauseGate::new();
-    slab.arm_pause_next_get(Arc::clone(&reuse_gate));
+    {
+        let gate = Arc::clone(&reuse_gate);
+        slab.after_next_read(move || gate.pause_scan());
+    }
 
     let eng_reuse = Arc::clone(&engine);
     let sess_reuse = base.clone();

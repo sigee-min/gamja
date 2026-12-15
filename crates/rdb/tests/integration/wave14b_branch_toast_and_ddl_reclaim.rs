@@ -9,202 +9,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use branch::keys as bkeys;
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbPort, RdbSessionContext, RdbValue},
-    slab::{
-        Codec, CompactReport, ContentId, ExtentPtr, ExtentRootDomain, ExtentRootVisitor, SlabId,
-        SlabPort, TracedExtentRoot,
-    },
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::{ExtentRootDomain, ExtentRootVisitor, SlabPort, TracedExtentRoot},
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use model::{Error, Result};
 use rdb::{RdbConfig, RdbEngine, RdbExtentRootVisitor, RdbStoreRouter};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     sync::Arc,
 };
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
-
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
 
 /// Compaction-aware reference-counted in-memory `SlabPort` test double.
 ///
 /// Tracks `live` extents (refcount > 0) and `dead` (refcount == 0, awaiting `compact()`).
 /// `compact()` physically purges all `dead` extents, and `get()` rejects both evicted and
 /// zero-ref extents with `Error::NotFound` so any Use-After-Free fails deterministically.
-#[derive(Default)]
-struct CompactingCountingSlab {
-    pins: contracts::test_support::TestPins,
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    dead: Mutex<BTreeMap<u32, Bytes>>,
-    applied_tokens: Mutex<std::collections::HashSet<[u8; 32]>>,
-    fail_idempotent: std::sync::atomic::AtomicBool,
-    next_off: Mutex<u32>,
-}
-
-impl CompactingCountingSlab {
-    fn live_refs(&self) -> usize {
-        self.live.lock().values().map(|(_, refs)| *refs).sum()
-    }
-
-    fn live_offsets(&self) -> BTreeSet<u32> {
-        self.live.lock().keys().copied().collect()
-    }
-
-    fn dead_count(&self) -> usize {
-        self.dead.lock().len()
-    }
-}
-
-impl SlabPort for CompactingCountingSlab {
-    contracts::test_slab_acquisitions!();
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, refs)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *refs += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some((_, refs)) = live.get_mut(&ptr.byte_offset) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0
-                && let Some((bytes, _)) = live.remove(&ptr.byte_offset)
-            {
-                self.dead.lock().insert(ptr.byte_offset, bytes);
-            }
-        }
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
-        if self
-            .fail_idempotent
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err(Error::OutcomeUnknown(
-                "injected crash before draining RDB release intents".into(),
-            ));
-        }
-        let mut tokens = self.applied_tokens.lock();
-        let mut to_release = Vec::new();
-        for &(tok, ptr) in items {
-            if tokens.insert(tok) {
-                to_release.push(ptr);
-            }
-        }
-        drop(tokens);
-        for ptr in to_release {
-            self.release(&ptr)?;
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        let mut dead = self.dead.lock();
-        let bytes: u64 = dead.values().map(|b| b.len() as u64).sum();
-        let count = dead.len();
-        dead.clear();
-        Ok(CompactReport {
-            compacted_slabs: count,
-            reclaimed_bytes: bytes,
-            ..CompactReport::default()
-        })
-    }
-}
+use contracts::test_support::MemSlab;
 
 /// 4-shard deterministic `RdbStoreRouter` (`K = 4` independent `volume::Store` instances).
 struct FourShardRouter {
@@ -227,11 +51,19 @@ struct MultiShardFixture {
     _dir: tempfile::TempDir,
     stores: Vec<Arc<Store>>,
     router: Arc<dyn RdbStoreRouter>,
-    slab: Arc<CompactingCountingSlab>,
+    slab: Arc<MemSlab>,
     engine: Arc<RdbEngine>,
 }
 
 impl MultiShardFixture {
+    fn interrupt_release(&self) {
+        self.slab.before_release.arm(|| {
+            Err(Error::OutcomeUnknown(
+                "injected crash before draining RDB release intents".into(),
+            ))
+        });
+    }
+
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut stores = Vec::with_capacity(4);
@@ -249,17 +81,16 @@ impl MultiShardFixture {
             )
             .unwrap(),
         );
-        let cat_slab = Arc::new(CompactingCountingSlab::default());
+        let cat_slab = Arc::new(MemSlab::default());
         let tbl_engine = Arc::new(TableEngine::new(
             cat_store,
             cat_slab as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
 
-        let slab = Arc::new(CompactingCountingSlab::default());
+        let slab = Arc::new(MemSlab::default());
         let router: Arc<dyn RdbStoreRouter> = Arc::new(FourShardRouter {
             stores: stores.clone(),
         });
@@ -356,7 +187,7 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
 
     // Update and delete with 0 active branches: must write 0 branch history/ts keys and release TOAST immediately.
     f.engine
@@ -367,7 +198,7 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::TS), 0);
@@ -379,7 +210,7 @@ async fn main_writes_zero_history_keys_when_zero_branches_active() {
         .await
         .unwrap();
     let report = f.slab.compact().unwrap();
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
     assert_eq!(f.slab.dead_count(), 0);
     assert!(report.compacted_slabs >= 2);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
@@ -411,7 +242,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
 
     // 0ms COW branch: `dev` from `postgres`.
     f.engine
@@ -439,7 +270,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
     let mid_compact = f.slab.compact().unwrap();
     assert_eq!(mid_compact.compacted_slabs, 0);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         3,
         "2 pinned pre-image TOAST extents + 1 updated live main TOAST extent must remain pinned"
     );
@@ -491,7 +322,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
     let drop_compact = f.slab.compact().unwrap();
     assert_eq!(drop_compact.compacted_slabs, 3);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         1,
         "only main's live row 1 TOAST remains"
     );
@@ -508,7 +339,7 @@ async fn branched_toast_survives_main_update_delete_and_slab_compact_then_reclai
         .await
         .unwrap();
     let _ = f.slab.compact().unwrap();
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 }
 
 #[tokio::test]
@@ -556,7 +387,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
             .await
             .unwrap();
     }
-    assert!(f.slab.live_refs() >= 5);
+    assert!(f.slab.live_refcounts() >= 5);
 
     f.engine
         .execute_statement(&sess, "TRUNCATE TABLE items RESTART IDENTITY", &[])
@@ -597,7 +428,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/v"), 0);
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 
     // 3. DROP SCHEMA CASCADE across multiple tables (spanning multiple shards)
     f.engine
@@ -633,7 +464,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
             .await
             .unwrap();
     }
-    assert_eq!(f.slab.live_refs(), 6);
+    assert_eq!(f.slab.live_refcounts(), 6);
 
     f.engine
         .execute_statement(&sess, "DROP SCHEMA analytics CASCADE", &[])
@@ -643,7 +474,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 
     // 4. DROP DATABASE -> 0 residual keys & 0 leaked slab refs across all 4 shards!
     f.engine
@@ -678,7 +509,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
             .await
             .unwrap();
     }
-    assert_eq!(f.slab.live_refs(), 6);
+    assert_eq!(f.slab.live_refcounts(), 6);
 
     f.engine
         .execute_statement(&sess, "DROP DATABASE appdb", &[])
@@ -689,7 +520,7 @@ async fn ddl_reclamation_zero_residual_keys_and_toast_across_four_shards() {
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/q"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/v"), 0);
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 }
 
 #[tokio::test]
@@ -773,7 +604,7 @@ async fn ddl_truncate_and_drop_table_preserve_active_branch_toast_until_branch_d
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::PIN), 0);
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 }
 
 #[tokio::test]
@@ -839,7 +670,7 @@ async fn rdb_extent_root_visitor_traces_all_live_extents_and_tx_rollback_leaks_z
         f.slab.live_offsets(),
         "RdbExtentRootVisitor must trace 100% of live TOAST extents (main, history, and branch overlay)"
     );
-    let live_before_abort = f.slab.live_refs();
+    let live_before_abort = f.slab.live_refcounts();
 
     // Interactive transaction rollback + savepoint rollback must release staged TOAST via `StagedExtents` RAII!
     let begin = f
@@ -866,7 +697,7 @@ async fn rdb_extent_root_visitor_traces_all_live_extents_and_tx_rollback_leaks_z
         .unwrap();
     let _ = f.slab.compact().unwrap();
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         live_before_abort,
         "ROLLBACK must release 100% of staged TOAST extents via StagedExtents RAII guard"
     );
@@ -894,7 +725,7 @@ async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
 
     f.engine
         .execute_statement(&main_sess, "CREATE DATABASE feat TEMPLATE postgres", &[])
@@ -910,12 +741,10 @@ async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
 
     // Inject crash after KV deletion commits during `DROP DATABASE feat` (before slab release drains).
-    f.slab
-        .fail_idempotent
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    f.interrupt_release();
     let drop_res = f
         .engine
         .execute_statement(&main_sess, "DROP DATABASE feat", &[])
@@ -925,12 +754,10 @@ async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
         "DROP DATABASE must surface injected slab release fault"
     );
     // Branch-only TOAST ref is still held until recovery drains durable release intents.
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
 
     // Recover after restart: clear fault and drain intents across all 4 shards.
-    f.slab
-        .fail_idempotent
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    f.slab.before_release.clear();
     let mut drained = 0usize;
     for store in f.router.all_stores() {
         drained +=
@@ -942,7 +769,7 @@ async fn interrupted_rdb_branch_cleanup_recovers_durable_release_intents() {
     }
     assert_eq!(drained, 1);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         1,
         "recovered branch cleanup must release exact 1 branch-only TOAST ref"
     );
@@ -1041,7 +868,7 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
 
     let shard = find_store_with_rdb_history(&f);
     // Remove branch pin + clear `HIST_GEN` + delete `HIST_GEN_MARKER` to simulate a legacy
@@ -1106,7 +933,7 @@ async fn backfill_racing_rdb_history_gc_on_shared_shard_leaves_zero_orphaned_ind
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         1,
         "only live main row v2 TOAST ref must remain"
     );
@@ -1160,7 +987,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
 
     let shard = find_store_with_rdb_history(&f);
     // Add Pool-owned history entries on the exact same shared shard store, then drop branch pin.
@@ -1187,7 +1014,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
     let pool_pruned = branch::prune_unpinned_history(&shard, branch::PruneOwner::Pool).unwrap();
     assert_eq!(pool_pruned, 2);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         2,
         "Pool GC must not drop RDB pre-images or touch RDB TOAST refs"
     );
@@ -1208,7 +1035,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 0);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 0);
     assert_eq!(
-        f.slab.live_refs(),
+        f.slab.live_refcounts(),
         1,
         "RDB GC must release the historical TOAST extent after Pool GC ran first"
     );
@@ -1231,7 +1058,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
         )
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 2);
+    assert_eq!(f.slab.live_refcounts(), 2);
     shard
         .commit_kv_ops(
             &[
@@ -1246,7 +1073,7 @@ async fn pool_gc_before_rdb_gc_on_shared_shard_preserves_rdb_toast_release_inten
     let rdb_pruned_2 =
         rdb::storage::branch_io::prune_unpinned_rdb_history(&shard, f.slab.as_ref()).unwrap();
     assert!(rdb_pruned_2 >= 1);
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST), 1);
     assert_eq!(f.count_keys_with_prefix(bkeys::HIST_GEN), 1);
 
@@ -1339,7 +1166,7 @@ async fn truncate_rejects_legacy_second_page_before_any_index_or_row_edit() {
     };
     replace(&legacy.bytes);
     let image = shard_images(&f);
-    let refs = f.slab.live_refs();
+    let refs = f.slab.live_refcounts();
     let offsets = f.slab.live_offsets();
     let err = f
         .engine
@@ -1348,7 +1175,7 @@ async fn truncate_rejects_legacy_second_page_before_any_index_or_row_edit() {
         .unwrap_err();
     assert!(format!("{err:?}").contains("legacy TOAST"));
     assert_eq!(shard_images(&f), image);
-    assert_eq!(f.slab.live_refs(), refs);
+    assert_eq!(f.slab.live_refcounts(), refs);
     assert_eq!(f.slab.live_offsets(), offsets);
     replace(&rows[last]);
     f.slab.release_batch(&legacy.allocated_toast_ptrs).unwrap();
@@ -1356,7 +1183,7 @@ async fn truncate_rejects_legacy_second_page_before_any_index_or_row_edit() {
         .execute_statement(&session, "DROP TABLE docs", &[])
         .await
         .unwrap();
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/r"), 0);
     assert_eq!(f.count_keys_with_prefix(b"\x83rdb/i"), 0);
 }
@@ -1439,7 +1266,7 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
             .unwrap_err();
         assert!(format!("{err:?}").contains("legacy TOAST"));
         assert_eq!(shard_images(&f), image);
-        assert_eq!(f.slab.live_refs(), 1);
+        assert_eq!(f.slab.live_refcounts(), 1);
         store
             .commit_kv_ops(
                 &[volume::KvOp::Delete(&overlay)],
@@ -1458,7 +1285,7 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
         .unwrap_err();
     assert!(format!("{err:?}").contains("legacy TOAST"));
     assert_eq!(shard_images(&f), image);
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
     // Restore the fixture's original frame, then test an explicit last pin.
     replace(&key, &original);
     let seq = f.engine.pin_time_travel("last").unwrap();
@@ -1477,14 +1304,14 @@ async fn last_pin_conflict_preserves_history_and_branch_across_all_shards() {
     let err = f.engine.unpin_time_travel("last", seq).unwrap_err();
     assert!(format!("{err:?}").contains("legacy TOAST"));
     assert_eq!(shard_images(&f), image);
-    assert_eq!(f.slab.live_refs(), 1);
+    assert_eq!(f.slab.live_refcounts(), 1);
     replace(&key, &original);
     f.slab.release_batch(&legacy.allocated_toast_ptrs).unwrap();
     f.engine.unpin_time_travel("last", seq).unwrap();
     for prefix in [bkeys::PIN, bkeys::HIST, bkeys::HIST_GEN] {
         assert_eq!(f.count_keys_with_prefix(prefix), 0);
     }
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
 }
 
 #[tokio::test]
@@ -1508,10 +1335,8 @@ async fn truncate_persists_toast_intent_before_drain() {
             .await
             .unwrap();
     }
-    assert_eq!(f.slab.live_refs(), 1);
-    f.slab
-        .fail_idempotent
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(f.slab.live_refcounts(), 1);
+    f.interrupt_release();
     assert!(
         f.engine
             .execute_statement(&session, "TRUNCATE TABLE docs", &[])
@@ -1520,10 +1345,8 @@ async fn truncate_persists_toast_intent_before_drain() {
     );
     let prefix = contracts::slab::release_intent::RELEASE_INTENT_PREFIX;
     assert_eq!(f.count_keys_with_prefix(prefix), 1);
-    assert_eq!(f.slab.live_refs(), 1);
-    f.slab
-        .fail_idempotent
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(f.slab.live_refcounts(), 1);
+    f.slab.before_release.clear();
     for store in f.router.all_stores() {
         volume::drain_slab_release_intents(&store, f.slab.as_ref()).unwrap();
         assert_eq!(
@@ -1531,6 +1354,6 @@ async fn truncate_persists_toast_intent_before_drain() {
             0
         );
     }
-    assert_eq!(f.slab.live_refs(), 0);
+    assert_eq!(f.slab.live_refcounts(), 0);
     assert_eq!(f.count_keys_with_prefix(prefix), 0);
 }

@@ -6,12 +6,12 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
+    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort},
     table::TableId,
 };
-use model::{Error, Result, cdc::Sketch};
+use model::{Error, Result};
 use parking_lot::Mutex;
-use std::{collections::HashMap, io::Read, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use vector::{
     DistanceMetric, QuantizerKind, RawEncoding,
     spfresh::{CentroidDirectory, PostingList, PostingListId, SpfreshConfig},
@@ -44,21 +44,8 @@ impl ReadSlab {
 }
 
 impl SlabPort for ReadSlab {
-    fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-        panic!("unexpected slab write")
-    }
-    fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected slab write")
-    }
-    fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected slab write")
-    }
-    fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-        panic!("unexpected slab write")
-    }
-    fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-        panic!("unexpected slab pin")
-    }
+    contracts::reject_slab_writes!();
+
     fn get(&self, _: &ExtentPtr) -> Result<Bytes> {
         panic!("cold raw fetch should use batch reads")
     }
@@ -67,12 +54,6 @@ impl SlabPort for ReadSlab {
         ptrs.iter()
             .map(|ptr| self.chunks.get(ptr).cloned().ok_or(Error::NotFound))
             .collect()
-    }
-    fn release(&self, _: &ExtentPtr) -> Result<()> {
-        panic!("unexpected slab release")
-    }
-    fn compact(&self) -> Result<CompactReport> {
-        panic!("unexpected slab compaction")
     }
 }
 

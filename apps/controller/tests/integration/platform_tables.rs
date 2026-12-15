@@ -74,20 +74,7 @@ impl TablePort for SyncTracker {
     }
 }
 
-impl VectorSearchPort for SyncTracker {
-    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-        Ok(VectorQueryResp {
-            hits: vec![],
-            probed_lists: 0,
-        })
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        Ok(CompactVectorsResp {
-            compacted_vectors: 0,
-            segment_bytes: 0,
-        })
-    }
-}
+contracts::reject_vector_search!(SyncTracker);
 
 impl TableSplitPort for SyncTracker {
     fn find_median_split_key(

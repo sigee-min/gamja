@@ -9,22 +9,18 @@
 //!    `SHOW`/`EXPLAIN` capping, writes never truncated, invalid cap rejection, restart survival).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use bytes::Bytes;
 use contracts::{
     rdb::{
         MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES, RdbColumnType,
         RdbCommandTag, RdbErrorCode, RdbIsolationLevel, RdbPort, RdbResponse, RdbResultCap,
         RdbSessionContext, RdbValue, encode_rdb_response, rdb_query_result_frame_bytes,
     },
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    sqs::{self, SendMessageReq, SendMessageResp, SqsFuture, SqsPort},
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::SlabPort,
+    sqs::SqsPort,
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
+    test_support::RecordingSqs,
 };
-use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use model::Result;
 use rdb::{
     RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database,
     storage::{
@@ -32,137 +28,11 @@ use rdb::{
         tuple::encode_tuple,
     },
 };
-use std::{
-    collections::BTreeMap,
-    io::Read,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{path::PathBuf, sync::Arc, time::Duration};
 use table::engine::TableEngine;
 use volume::{KvOp, Limits, Store, device::Group};
 
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
-
-#[derive(Default)]
-struct InMemorySlab {
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    next_off: Mutex<u32>,
-    extent_reads: AtomicUsize,
-}
-
-impl SlabPort for InMemorySlab {
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, refs)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *refs += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.extent_reads.fetch_add(1, Ordering::Relaxed);
-        self.live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some(entry) = live.get_mut(&ptr.byte_offset) {
-            entry.1 = entry.1.saturating_sub(1);
-            if entry.1 == 0 {
-                live.remove(&ptr.byte_offset);
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::MemSlab;
 
 struct FourShardRouter {
     stores: Vec<Arc<Store>>,
@@ -181,80 +51,13 @@ impl RdbStoreRouter for FourShardRouter {
     }
 }
 
-#[derive(Default)]
-struct RecordingSqs {
-    sent: AtomicUsize,
-}
-
-macro_rules! unused_sqs_methods {
-    ($($name:ident($request:ty) -> $response:ty),* $(,)?) => {
-        $(fn $name<'a>(&'a self, _: &'a $request) -> SqsFuture<'a, $response> {
-            Box::pin(async { Err(sqs::SqsError::internal("unexpected SQS call")) })
-        })*
-    };
-}
-
-impl SqsPort for RecordingSqs {
-    fn get_queue_url<'a>(
-        &'a self,
-        req: &'a sqs::GetQueueUrlReq,
-    ) -> SqsFuture<'a, sqs::GetQueueUrlResp> {
-        Box::pin(async move {
-            Ok(sqs::GetQueueUrlResp {
-                queue_url: format!(
-                    "https://sqs.us-east-1.gamja.local/{}/{}",
-                    req.namespace, req.queue_name
-                ),
-            })
-        })
-    }
-
-    fn send_message<'a>(&'a self, _: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        self.sent.fetch_add(1, Ordering::Relaxed);
-        Box::pin(async {
-            Ok(SendMessageResp {
-                message_id: "recorded".into(),
-                md5_of_message_body: String::new(),
-                md5_of_message_attributes: None,
-                md5_of_message_system_attributes: None,
-                sequence_number: None,
-            })
-        })
-    }
-
-    unused_sqs_methods! {
-        create_queue(sqs::CreateQueueReq) -> sqs::CreateQueueResp,
-        delete_queue(sqs::DeleteQueueReq) -> (),
-        get_queue_attributes(sqs::GetQueueAttributesReq) -> sqs::GetQueueAttributesResp,
-        set_queue_attributes(sqs::SetQueueAttributesReq) -> (),
-        list_queues(sqs::ListQueuesReq) -> sqs::ListQueuesResp,
-        purge_queue(sqs::PurgeQueueReq) -> (),
-        send_message_batch(sqs::SendMessageBatchReq) -> sqs::SendMessageBatchResp,
-        receive_message(sqs::ReceiveMessageReq) -> sqs::ReceiveMessageResp,
-        delete_message(sqs::DeleteMessageReq) -> (),
-        delete_message_batch(sqs::DeleteMessageBatchReq) -> sqs::DeleteMessageBatchResp,
-        change_message_visibility(sqs::ChangeMessageVisibilityReq) -> (),
-        change_message_visibility_batch(sqs::ChangeMessageVisibilityBatchReq) -> sqs::ChangeMessageVisibilityBatchResp,
-        add_permission(sqs::AddPermissionReq) -> (),
-        remove_permission(sqs::RemovePermissionReq) -> (),
-        tag_queue(sqs::TagQueueReq) -> (),
-        untag_queue(sqs::UntagQueueReq) -> (),
-        list_queue_tags(sqs::ListQueueTagsReq) -> sqs::ListQueueTagsResp,
-        list_dead_letter_source_queues(sqs::ListDeadLetterSourceQueuesReq) -> sqs::ListDeadLetterSourceQueuesResp,
-        start_message_move_task(sqs::StartMessageMoveTaskReq) -> sqs::StartMessageMoveTaskResp,
-        cancel_message_move_task(sqs::CancelMessageMoveTaskReq) -> sqs::CancelMessageMoveTaskResp,
-        list_message_move_tasks(sqs::ListMessageMoveTasksReq) -> sqs::ListMessageMoveTasksResp,
-        get_queue_authz_info(str) -> sqs::QueueAuthzInfo,
-    }
-}
-
 struct FourShardFixture {
     _dir: tempfile::TempDir,
     shard_paths: Vec<PathBuf>,
     cat_path: PathBuf,
     stores: Vec<Arc<Store>>,
-    slab: Arc<InMemorySlab>,
-    cat_slab: Arc<InMemorySlab>,
+    slab: Arc<MemSlab>,
+    cat_slab: Arc<MemSlab>,
     sqs: Arc<RecordingSqs>,
     engine: Arc<RdbEngine>,
 }
@@ -266,9 +69,11 @@ impl FourShardFixture {
             .map(|i| dir.path().join(format!("shard-{i}.img")))
             .collect();
         let cat_path = dir.path().join("catalog.img");
-        let slab = Arc::new(InMemorySlab::default());
-        let cat_slab = Arc::new(InMemorySlab::default());
-        let sqs = Arc::new(RecordingSqs::default());
+        let slab = Arc::new(MemSlab::default());
+        let cat_slab = Arc::new(MemSlab::default());
+        let sqs = Arc::new(RecordingSqs::with_lookup(
+            "https://sqs.us-east-1.gamja.local",
+        ));
         let (stores, engine) = Self::open_engine(
             &shard_paths,
             &cat_path,
@@ -294,8 +99,8 @@ impl FourShardFixture {
         shard_paths: &[PathBuf],
         cat_path: &PathBuf,
         create_bytes: Option<u64>,
-        slab: &Arc<InMemorySlab>,
-        cat_slab: &Arc<InMemorySlab>,
+        slab: &Arc<MemSlab>,
+        cat_slab: &Arc<MemSlab>,
         sqs: &Arc<RecordingSqs>,
         config: RdbConfig,
     ) -> (Vec<Arc<Store>>, Arc<RdbEngine>) {
@@ -317,8 +122,7 @@ impl FourShardFixture {
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router: Arc<dyn RdbStoreRouter> = Arc::new(FourShardRouter {
             stores: stores.clone(),
@@ -1597,7 +1401,7 @@ async fn undersized_result_envelope_discards_select_outbox_before_publication() 
         .unwrap_err();
     assert_eq!(err.code, RdbErrorCode::OutOfMemory);
     assert!(err.message.contains("RPC response envelope"));
-    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 0);
+    assert_eq!(fix.sqs.messages().len(), 0);
 
     let tx_id = fix
         .engine
@@ -1624,7 +1428,7 @@ async fn undersized_result_envelope_discards_select_outbox_before_publication() 
     assert_eq!(staged, 0);
 
     fix.engine.commit_tx(&tx, tx_id).await.unwrap();
-    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 0);
+    assert_eq!(fix.sqs.messages().len(), 0);
     let db = fix
         .engine
         .catalog()
@@ -1637,5 +1441,5 @@ async fn undersized_result_envelope_discards_select_outbox_before_publication() 
     );
 
     fix.engine.execute_statement(&s, sql, &[]).await.unwrap();
-    assert_eq!(fix.sqs.sent.load(Ordering::Relaxed), 4);
+    assert_eq!(fix.sqs.messages().len(), 4);
 }

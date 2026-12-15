@@ -441,8 +441,7 @@ fn migration_fences_staged_writes_and_prepared_pages_across_takeover() -> Result
             assert_index_agrees_with_scan(&peer);
         }
     }
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (i, driver) in cluster.primary_engines.iter().enumerate() {
         if i >= 2 {
             assert!(matches!(driver.scan_impl(&scan), Err(Error::Conflict(_))));

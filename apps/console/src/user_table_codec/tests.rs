@@ -2,12 +2,10 @@ use super::{MAX_ENCODED_CURSOR_LEN, client_for_key, decode_cursor, encode_cursor
 use contracts::controller::ReplicaGroupRecord;
 use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
 use contracts::table::{
-    AbortTransactReq, AttributeValue, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
-    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, KeyScalar, MAX_PARTITION_KEY_BYTES,
-    MAX_PARTITIONS_PER_TABLE, MAX_SORT_KEY_BYTES, MultiVectorQueryReq, MultiVectorQueryResp,
-    PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq,
-    PollCdcResp, StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort,
-    TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    AbortTransactReq, AttributeValue, CommitTransactReq, GetItemReq, GetItemResp, KeyScalar,
+    MAX_PARTITION_KEY_BYTES, MAX_PARTITIONS_PER_TABLE, MAX_SORT_KEY_BYTES, PartitionDirectoryPort,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, PollCdcReq, PollCdcResp,
+    StreamConsumerPort, TableId, TableKey, TableMetricsSnapshot, TableName, TablePort, TableSchema,
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -62,20 +60,7 @@ impl contracts::test_support::TestTablePort for RoutingStubPort {
 }
 contracts::test_support::impl_table_port!(RoutingStubPort);
 
-impl VectorSearchPort for RoutingStubPort {
-    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
-        Err(Error::NotFound)
-    }
-    fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        Err(Error::NotFound)
-    }
-    fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
-        Err(Error::NotFound)
-    }
-    fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        Err(Error::NotFound)
-    }
-}
+contracts::reject_vector_search!(RoutingStubPort);
 
 impl StreamConsumerPort for RoutingStubPort {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {

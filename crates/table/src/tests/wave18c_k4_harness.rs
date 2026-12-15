@@ -191,8 +191,7 @@ fn wave18c_k4_table_delete_ttl_2pc_split_drop_zero_residual_and_failover() -> Re
     assert_eq!(target.import_range_snapshot_for_op(&page, 41)?, 2);
     // Lose the warm-copy reply, restart and promote the replicated images.
     cluster.restart();
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     let target = &cluster.primary_engines[1];
     let generations = || -> Result<_> {
         Ok((
@@ -383,8 +382,7 @@ fn guarded_split_purge_requires_persisted_range_after_failover() -> Result<()> {
     cluster.restart();
     assert_rejected_purges(&cluster, &req)?;
     // Promote the persisted follower images and replicate back to the former primaries.
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     assert_rejected_purges(&cluster, &req)?;
     for (s, engine) in cluster.primary_engines.iter().enumerate() {
         let (cursor, mut purged) = cursors[s].clone();
@@ -513,8 +511,7 @@ fn bounded_source_abort_restores_only_the_acquired_range_after_takeover() -> Res
         engine.seal_split_range(&original)?;
         engine.seal_split_range(&acquire)?;
     }
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     for (s, engine) in cluster.primary_engines.iter().enumerate() {
         let active = engine.split_state(tid)?;
         assert_eq!(active.owner_token, 12);
@@ -588,8 +585,7 @@ fn split_retirement_requires_role_and_import_ownership_after_takeover() -> Resul
     cluster.restart();
     check_seal_replays(&cluster, &abort(11), &stale)?;
 
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     check_seal_replays(&cluster, &abort(11), &stale)?;
 
     let pk = "cypress-902";
@@ -625,8 +621,7 @@ fn split_retirement_requires_role_and_import_ownership_after_takeover() -> Resul
         ));
     }
 
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     let wrong_range = SplitSealReq::target_seal(tid, mid.clone(), None, 13);
     let mut wrong_owner = target(13);
     wrong_owner.expected_owner_token = Some(14);
@@ -658,8 +653,7 @@ fn split_retirement_requires_role_and_import_ownership_after_takeover() -> Resul
         );
     }
     check_seal_replays(&cluster, &target(13), &invalid)?;
-    std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
-    cluster.restart();
+    cluster.promote();
     check_seal_replays(&cluster, &target(13), &invalid)?;
     for engine in &cluster.primary_engines {
         assert!(matches!(

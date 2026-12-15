@@ -4,16 +4,9 @@
 //! their durable write commits. A storage failure leaves the runtime exactly as before, a retry
 //! re-attempts the durable operation, and a restarted runtime agrees with the persisted record.
 
-use bytes::Bytes;
-use contracts::{
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult},
-    storage::KvDurabilityPort,
-};
+use contracts::sqs::{ReceiveMessageReq, SendMessageReq, SqsErrorCode, SqsMessage, SqsResult};
 use model::{
-    Error, Result as ModelResult,
     binary::{Endian, seal_versioned_frame},
-    cdc::Sketch,
     time::Clock,
 };
 use parking_lot::Mutex;
@@ -27,11 +20,10 @@ use sqs::{
     },
 };
 use std::{
-    collections::{BTreeMap, HashMap},
-    io::Read,
+    collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,140 +43,15 @@ impl Clock for ManualClock {
 }
 
 /// Refcounted slab whose reads can be failed on demand.
-#[derive(Default)]
-struct FaultySlab {
-    blobs: Mutex<HashMap<[u8; 32], (usize, Bytes)>>,
-    next_id: AtomicU64,
-    releases: AtomicUsize,
-    fail_get: AtomicBool,
-}
+use contracts::test_support::ContentSlab;
 
-impl FaultySlab {
-    fn live(&self) -> usize {
-        self.blobs.lock().len()
-    }
-
-    fn drop_ref(&self, cid: &[u8; 32]) {
-        let mut g = self.blobs.lock();
-        if let Some((rc, _)) = g.get_mut(cid) {
-            if *rc <= 1 {
-                g.remove(cid);
-            } else {
-                *rc -= 1;
-            }
-        }
-    }
-}
-
-impl SlabPort for FaultySlab {
-    fn put(&self, raw: &[u8]) -> ModelResult<ExtentPtr> {
-        let cid = ContentId::from_bytes(raw);
-        self.blobs
-            .lock()
-            .entry(cid.0)
-            .and_modify(|(rc, _)| *rc += 1)
-            .or_insert_with(|| (1, Bytes::copy_from_slice(raw)));
-        Ok(ExtentPtr {
-            content_id: cid,
-            slab_id: SlabId(self.next_id.fetch_add(1, Ordering::Relaxed)),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> ModelResult<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn Read) -> ModelResult<Vec<ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame_bytes: usize) -> ModelResult<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> ModelResult<ExtentPtr> {
-        let mut g = self.blobs.lock();
-        let (rc, _) = g.get_mut(&ptr.content_id.0).ok_or(Error::NotFound)?;
-        *rc += 1;
-        Ok(*ptr)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> ModelResult<Bytes> {
-        if self.fail_get.load(Ordering::SeqCst) {
-            return Err(Error::Io(std::io::Error::other(
-                "injected slab read failure",
-            )));
-        }
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .map(|(_, b)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> ModelResult<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> ModelResult<()> {
-        self.releases.fetch_add(1, Ordering::SeqCst);
-        self.drop_ref(&ptr.content_id.0);
-        Ok(())
-    }
-
-    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> ModelResult<()> {
-        for (_, ptr) in items {
-            self.release(ptr)?;
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> ModelResult<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
-
-/// Durability port failing every write (`before_write`) while armed.
-#[derive(Default)]
-struct FaultyWrites(AtomicBool);
-
-impl FaultyWrites {
-    fn arm(&self, fail: bool) {
-        self.0.store(fail, Ordering::SeqCst);
-    }
-}
-
-impl KvDurabilityPort for FaultyWrites {
-    fn before_write(&self, _scope_id: u64) -> ModelResult<()> {
-        if self.0.load(Ordering::SeqCst) {
-            return Err(Error::Io(std::io::Error::other(
-                "injected durable write failure",
-            )));
-        }
-        Ok(())
-    }
-
-    fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> ModelResult<bool> {
-        Ok(false)
-    }
-
-    fn after_commit(&self, _scope_id: u64, _generation: u64) -> ModelResult<()> {
-        Ok(())
-    }
-}
+use contracts::test_support::LocalDurability;
 
 struct Harness {
     _dir: tempfile::TempDir,
     store: Arc<Store>,
-    slab: Arc<FaultySlab>,
-    writes: Arc<FaultyWrites>,
+    slab: Arc<ContentSlab>,
+    writes: Arc<LocalDurability>,
     clock: Arc<ManualClock>,
     queue: QueueRecord,
 }
@@ -203,8 +70,8 @@ impl Harness {
         Self {
             _dir: dir,
             store,
-            slab: Arc::new(FaultySlab::default()),
-            writes: Arc::new(FaultyWrites::default()),
+            slab: Arc::new(ContentSlab::tracking_attempts()),
+            writes: Arc::new(LocalDurability::default()),
             clock: Arc::new(ManualClock(AtomicU64::new(now))),
             queue: make_queue(name, fifo, now),
         }
@@ -317,7 +184,9 @@ fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
     h.send(&rt, &body('a'), Some("g"));
     h.send(&rt, &body('b'), Some("g"));
 
-    h.writes.arm(true);
+    h.writes
+        .before
+        .fail_io_after(0, "injected durable write failure");
     assert!(h.receive(&rt, 10).is_err());
     assert_eq!(
         rt.approximate_counts(),
@@ -330,7 +199,7 @@ fn failed_receive_commit_leaves_fifo_messages_ready_in_order() {
         "no visibility timer without a commit"
     );
 
-    h.writes.arm(false);
+    h.writes.before.clear();
     let batch = h.receive(&rt, 10).unwrap();
     let bodies: Vec<char> = batch
         .iter()
@@ -355,7 +224,9 @@ fn failed_receive_payload_read_leaves_message_ready() {
     let (rt, wheel) = h.open();
     h.send(&rt, &body('r'), None);
 
-    h.slab.fail_get.store(true, Ordering::SeqCst);
+    h.slab
+        .before_read
+        .fail_io_after(0, "injected slab read failure");
     assert!(h.receive(&rt, 1).is_err());
     assert_eq!(rt.approximate_counts(), (1, 0, 0));
     assert_eq!(wheel.lock().active_count(), 0);
@@ -365,7 +236,7 @@ fn failed_receive_payload_read_leaves_message_ready() {
         "tentative reservation released"
     );
 
-    h.slab.fail_get.store(false, Ordering::SeqCst);
+    h.slab.before_read.clear();
     let batch = h.receive(&rt, 1).unwrap();
     assert_eq!(batch.len(), 1);
     assert_eq!(receive_count(&batch[0]), "1");
@@ -378,7 +249,9 @@ fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
     h.send(&rt, &body('d'), None);
     let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
 
-    h.writes.arm(true);
+    h.writes
+        .before
+        .fail_io_after(0, "injected durable write failure");
     assert!(rt.delete_message(&h.queue, &receipt).is_err());
     assert!(
         rt.delete_message(&h.queue, &receipt).is_err(),
@@ -386,17 +259,14 @@ fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
     );
     assert_eq!(rt.approximate_counts(), (0, 1, 0));
     assert_eq!(wheel.lock().active_count(), 1, "visibility timer kept");
-    assert_eq!(
-        (h.slab.live(), h.slab.releases.load(Ordering::SeqCst)),
-        (1, 0)
-    );
+    assert_eq!((h.slab.live(), h.slab.releases()), (1, 0));
 
     // A restart after the failed delete still owns the durable inflight message.
     let (restarted, _) = h.open();
     assert_eq!(restarted.approximate_counts(), (0, 1, 0));
     drop(restarted);
 
-    h.writes.arm(false);
+    h.writes.before.clear();
     rt.delete_message(&h.queue, &receipt).unwrap();
     rt.delete_message(&h.queue, &receipt).unwrap();
     assert_eq!(rt.approximate_counts(), (0, 0, 0));
@@ -406,7 +276,7 @@ fn failed_delete_keeps_receipt_retryable_and_restart_agrees_with_store() {
         "timer cancelled after the commit"
     );
     assert_eq!(
-        (h.slab.live(), h.slab.releases.load(Ordering::SeqCst)),
+        (h.slab.live(), h.slab.releases()),
         (0, 1),
         "payload released exactly once"
     );
@@ -427,7 +297,9 @@ fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
     h.send(&rt, &body('v'), None);
     let receipt = h.receive(&rt, 1).unwrap().remove(0).receipt_handle;
 
-    h.writes.arm(true);
+    h.writes
+        .before
+        .fail_io_after(0, "injected durable write failure");
     assert!(rt.change_visibility(&h.queue, &receipt, 600).is_err());
     assert!(rt.change_visibility(&h.queue, &receipt, 0).is_err());
     assert_eq!(rt.approximate_counts(), (0, 1, 0));
@@ -436,7 +308,7 @@ fn failed_change_visibility_preserves_prior_timer_and_durable_deadline() {
         1,
         "prior visibility timer kept"
     );
-    h.writes.arm(false);
+    h.writes.before.clear();
 
     // A restart reloads the original durable deadline, not the failed extension.
     let (restarted, restarted_wheel) = h.open();

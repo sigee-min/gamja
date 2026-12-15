@@ -12,167 +12,21 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use branch::keys as bkeys;
-use bytes::Bytes;
 use contracts::{
     rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
-    slab::{Codec, CompactReport, ContentId, ExtentPtr, SlabId, SlabPort},
-    table::{
-        EnsurePlatformTablesReply, EnsurePlatformTablesRequest, EnsuredPlatformTable,
-        PlatformTableClient, PlatformTableEnsurePort, TableId, TableName, TablePort,
-    },
+    slab::SlabPort,
+    table::{PlatformTableClient, PlatformTableEnsurePort, TablePort},
 };
-use model::{Error, Result, cdc::Sketch};
-use parking_lot::Mutex;
+use model::Result;
 use rdb::{RdbConfig, RdbEngine, RdbStoreRouter, shard_key_for_database};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::Read,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
+use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use table::engine::TableEngine;
 use volume::{Limits, Store, device::Group};
-
-struct LocalEnsure(Arc<TableEngine>);
-
-impl PlatformTableEnsurePort for LocalEnsure {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        let mut next_id = self
-            .0
-            .list_tables()?
-            .iter()
-            .map(|s| s.id.get())
-            .max()
-            .unwrap_or(0)
-            + 1;
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            let name = TableName::parse(&spec.name)?;
-            match self.0.get_table_schema_by_name(&name) {
-                Ok(existing) => tables.push(EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                }),
-                Err(Error::NotFound) => {
-                    let id = TableId(next_id);
-                    next_id += 1;
-                    let schema = spec.to_table_schema(id, 1)?;
-                    self.0.create_table(&schema)?;
-                    tables.push(EnsuredPlatformTable {
-                        table_id: id,
-                        name: schema.name,
-                        service: spec.service,
-                        created: true,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(EnsurePlatformTablesReply { tables })
-    }
-}
 
 /// Reference-counted in-memory `SlabPort` with exact `get` / `get_batch` read counters to
 /// prove zero non-matching TOAST reads on indexed `SELECT`/`UPDATE`/`DELETE`/`FK`/`UNIQUE`
 /// and early termination on streaming `OFFSET`/`LIMIT` & `OutOfMemory`.
-#[derive(Default)]
-struct ReadCountingSlab {
-    pins: contracts::test_support::TestPins,
-    live: Mutex<BTreeMap<u32, (Bytes, usize)>>,
-    next_off: Mutex<u32>,
-    extent_reads: AtomicUsize,
-}
-
-impl ReadCountingSlab {
-    fn reset_reads(&self) {
-        self.extent_reads.store(0, Ordering::SeqCst);
-    }
-
-    fn extent_reads(&self) -> usize {
-        self.extent_reads.load(Ordering::SeqCst)
-    }
-
-    fn live_refs(&self) -> usize {
-        self.live.lock().values().map(|(_, refs)| *refs).sum()
-    }
-}
-
-impl SlabPort for ReadCountingSlab {
-    contracts::test_slab_acquisitions!(release);
-    fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
-        let mut off_guard = self.next_off.lock();
-        let off = *off_guard;
-        *off_guard = off.saturating_add(raw.len() as u32 + 64);
-        self.live
-            .lock()
-            .insert(off, (Bytes::copy_from_slice(raw), 1));
-        Ok(ExtentPtr {
-            content_id: ContentId::from_bytes(raw),
-            slab_id: SlabId(1),
-            byte_offset: off,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(&self, chunks: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, _input: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-        Ok(Vec::new())
-    }
-
-    fn put_aligned(&self, raw: &[u8], _frame: usize) -> Result<Vec<ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
-        if let Some((_, refs)) = self.live.lock().get_mut(&ptr.byte_offset) {
-            *refs += 1;
-            return Ok(*ptr);
-        }
-        Err(Error::NotFound)
-    }
-
-    fn get(&self, ptr: &ExtentPtr) -> Result<Bytes> {
-        self.extent_reads.fetch_add(1, Ordering::SeqCst);
-        self.live
-            .lock()
-            .get(&ptr.byte_offset)
-            .map(|(b, _)| b.clone())
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, ptr: &ExtentPtr) -> Result<()> {
-        let mut live = self.live.lock();
-        if let Some((_, refs)) = live.get_mut(&ptr.byte_offset) {
-            *refs = refs.saturating_sub(1);
-            if *refs == 0 {
-                live.remove(&ptr.byte_offset);
-            }
-        }
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<CompactReport> {
-        Ok(CompactReport::default())
-    }
-}
+use contracts::test_support::MemSlab;
 
 /// 4-shard deterministic `RdbStoreRouter` (`K = 4`).
 struct FourShardRouter {
@@ -201,8 +55,8 @@ struct FourShardFixture {
     shard_paths: Vec<PathBuf>,
     cat_path: PathBuf,
     stores: Vec<Arc<Store>>,
-    slab: Arc<ReadCountingSlab>,
-    cat_slab: Arc<ReadCountingSlab>,
+    slab: Arc<MemSlab>,
+    cat_slab: Arc<MemSlab>,
     engine: Arc<RdbEngine>,
 }
 
@@ -213,8 +67,8 @@ impl FourShardFixture {
             .map(|i| dir.path().join(format!("shard-{i}.img")))
             .collect();
         let cat_path = dir.path().join("catalog.img");
-        let slab = Arc::new(ReadCountingSlab::default());
-        let cat_slab = Arc::new(ReadCountingSlab::default());
+        let slab = Arc::new(MemSlab::default());
+        let cat_slab = Arc::new(MemSlab::default());
         let (stores, engine) =
             Self::open_engine(&shard_paths, &cat_path, true, &slab, &cat_slab, config);
         Self {
@@ -232,8 +86,8 @@ impl FourShardFixture {
         shard_paths: &[PathBuf],
         cat_path: &PathBuf,
         create: bool,
-        slab: &Arc<ReadCountingSlab>,
-        cat_slab: &Arc<ReadCountingSlab>,
+        slab: &Arc<MemSlab>,
+        cat_slab: &Arc<MemSlab>,
         config: RdbConfig,
     ) -> (Vec<Arc<Store>>, Arc<RdbEngine>) {
         let mut stores = Vec::with_capacity(shard_paths.len());
@@ -256,8 +110,7 @@ impl FourShardFixture {
             Arc::clone(cat_slab) as Arc<dyn SlabPort>,
             contracts::branch::BranchFrameFormatSource::new_gjbr02(),
         ));
-        let ensure: Arc<dyn PlatformTableEnsurePort> =
-            Arc::new(LocalEnsure(Arc::clone(&tbl_engine)));
+        let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
         let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
         let router: Arc<dyn RdbStoreRouter> = Arc::new(FourShardRouter {
             stores: stores.clone(),
@@ -574,7 +427,7 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
             .await
             .unwrap();
     }
-    assert_eq!(f.slab.live_refs(), 60);
+    assert_eq!(f.slab.live_refcounts(), 60);
 
     // 1. EXPLAIN verifies PkPoint, BTreeIndexPoint, BTreeIndexRange, PkRange.
     let exp_pk = f
@@ -626,7 +479,7 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
     );
 
     // 2. PK point SELECT reads EXACTLY 1 TOAST extent (0 non-matching rows hydrated!).
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let pk_res = f
         .engine
         .execute_statement(&sess, "SELECT id, email FROM users WHERE id = 42", &[])
@@ -635,13 +488,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
     assert_eq!(pk_res.rows.len(), 1);
     assert_eq!(pk_res.rows[0].values[0], RdbValue::Int4(42));
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "PkPoint SELECT must read only 1 TOAST row"
     );
 
     // 3. Unique B-tree index point SELECT reads EXACTLY 1 TOAST extent.
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let u_res = f
         .engine
         .execute_statement(
@@ -654,13 +507,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
     assert_eq!(u_res.rows.len(), 1);
     assert_eq!(u_res.rows[0].values[0], RdbValue::Int4(17));
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "BTreeIndexPoint SELECT must read only 1 TOAST row"
     );
 
     // 4. Composite UNIQUE B-tree index point SELECT reads EXACTLY 1 TOAST extent.
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let cu_res = f
         .engine
         .execute_statement(
@@ -672,10 +525,10 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(cu_res.rows.len(), 1);
     assert_eq!(cu_res.rows[0].values[0], RdbValue::Int4(12));
-    assert_eq!(f.slab.extent_reads(), 1);
+    assert_eq!(f.slab.reads.count(), 1);
 
     // 5. B-tree range SELECT (`age BETWEEN 50 AND 52` -> 3 matching rows) reads EXACTLY 3 TOAST extents.
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let rng_res = f
         .engine
         .execute_statement(
@@ -687,13 +540,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(rng_res.rows.len(), 3);
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         3,
         "BTreeIndexRange must read only 3 matching TOAST rows"
     );
 
     // 6. PK range SELECT (`id > 57` -> 3 rows: 58, 59, 60) reads EXACTLY 3 TOAST extents.
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let pk_rng = f
         .engine
         .execute_statement(&sess, "SELECT id FROM users WHERE id > 57 ORDER BY id", &[])
@@ -701,13 +554,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(pk_rng.rows.len(), 3);
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         3,
         "PkRange must read only 3 matching TOAST rows"
     );
 
     // 7. FOREIGN KEY parent existence check (referencing PK and UNIQUE email): ZERO TOAST reads!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     f.engine
         .execute_statement(
             &sess,
@@ -718,12 +571,12 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .await
         .unwrap();
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         0,
         "FK parent checks against PK & UNIQUE index must read 0 TOAST blobs"
     );
     // Missing parent fails closed with ForeignKeyViolation and 0 TOAST reads!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let fk_err = f
         .engine
         .execute_statement(
@@ -735,10 +588,10 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .await
         .unwrap_err();
     assert_eq!(fk_err.code, RdbErrorCode::ForeignKeyViolation);
-    assert_eq!(f.slab.extent_reads(), 0);
+    assert_eq!(f.slab.reads.count(), 0);
 
     // 8. Non-conflicting INSERT into table with multiple UNIQUE constraints reads 0 existing TOAST blobs!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let bio61 = toast_blob("user-61", 6144);
     f.engine
         .execute_statement(
@@ -752,13 +605,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .await
         .unwrap();
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         0,
         "UNIQUE constraint check on INSERT must use backing B-tree index with 0 table scans"
     );
 
     // Duplicate composite UNIQUE fails closed via O(1) B-tree index lookup (reads only the 1 conflicting row).
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let dup_err = f
         .engine
         .execute_statement(
@@ -770,10 +623,10 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .await
         .unwrap_err();
     assert_eq!(dup_err.code, RdbErrorCode::UniqueViolation);
-    assert_eq!(f.slab.extent_reads(), 1);
+    assert_eq!(f.slab.reads.count(), 1);
 
     // 9. Indexed JOIN (`orders JOIN users ON orders.user_id = users.id`): reads ONLY 1 user TOAST!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let join_res = f
         .engine
         .execute_statement(
@@ -789,13 +642,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         RdbValue::Text("u42@example.com".into())
     );
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "indexed JOIN must lookup only matched RHS user row without full-scanning users"
     );
 
     // 10. Indexed UPDATE (by secondary index `email`) reads ONLY 1 TOAST row!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let upd = f
         .engine
         .execute_statement(
@@ -807,13 +660,13 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(upd.rows_affected, 1);
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "B-tree indexed UPDATE must decode only 1 row"
     );
 
     // 11. Indexed DELETE (by PK `id = 61`) reads ONLY 1 TOAST row!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let del = f
         .engine
         .execute_statement(&sess, "DELETE FROM users WHERE id = 61", &[])
@@ -821,7 +674,7 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(del.rows_affected, 1);
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "PK indexed DELETE must decode only 1 row"
     );
@@ -854,7 +707,7 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         )
         .await
         .unwrap();
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let tag_res = f
         .engine
         .execute_statement(&sess, "SELECT id FROM tags WHERE code = 'C19'", &[])
@@ -862,7 +715,7 @@ async fn wave17_2_access_plan_pushdown_zero_full_table_toast_reads() {
         .unwrap();
     assert_eq!(tag_res.rows[0].values[0], RdbValue::Int4(19));
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         1,
         "ALTER TABLE ADD CONSTRAINT UNIQUE must back queries with an O(1) B-tree index"
     );
@@ -1115,7 +968,7 @@ async fn wave17_4_streaming_offset_limit_short_circuit_and_oom_memory_caps() {
 
     // 1. Streaming `OFFSET 5 LIMIT 3` without WHERE skips 5 rows WITHOUT decoding TOAST
     //    and terminates immediately after 3 rows (reads EXACTLY 3 TOAST blobs out of 80!).
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let page = f
         .engine
         .execute_statement(&sess, "SELECT id, body FROM big_docs OFFSET 5 LIMIT 3", &[])
@@ -1123,13 +976,13 @@ async fn wave17_4_streaming_offset_limit_short_circuit_and_oom_memory_caps() {
         .unwrap();
     assert_eq!(page.rows.len(), 3);
     assert_eq!(
-        f.slab.extent_reads(),
+        f.slab.reads.count(),
         3,
         "OFFSET 5 LIMIT 3 must skip 5 raw rows and stop after 3 TOAST reads"
     );
 
     // 2. Streaming `WHERE parity = 'even' LIMIT 3` filters inline and short-circuits after row 6!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let filtered = f
         .engine
         .execute_statement(
@@ -1141,14 +994,14 @@ async fn wave17_4_streaming_offset_limit_short_circuit_and_oom_memory_caps() {
         .unwrap();
     assert_eq!(filtered.rows.len(), 3);
     assert!(
-        f.slab.extent_reads() <= 10,
+        f.slab.reads.count() <= 10,
         "streaming WHERE + LIMIT 3 should stop after ~6 rows, read {} extents",
-        f.slab.extent_reads()
+        f.slab.reads.count()
     );
 
     // 3. Unbounded SELECT exceeding `max_query_bytes` (32 KiB) fails closed with OutOfMemory (53200)
     //    and stops streaming immediately rather than materializing all 80 rows!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let q_oom = f
         .engine
         .execute_statement(&sess, "SELECT id, body FROM big_docs", &[])
@@ -1157,13 +1010,13 @@ async fn wave17_4_streaming_offset_limit_short_circuit_and_oom_memory_caps() {
     assert_eq!(q_oom.code, RdbErrorCode::OutOfMemory);
     assert_eq!(q_oom.sqlstate(), "53200");
     assert!(
-        f.slab.extent_reads() < 15,
+        f.slab.reads.count() < 15,
         "query OOM guard must abort streaming early, read {} extents",
-        f.slab.extent_reads()
+        f.slab.reads.count()
     );
 
     // 4. `COPY ... TO STDOUT` exceeding `max_copy_out_bytes` (32 KiB) fails closed with OutOfMemory!
-    f.slab.reset_reads();
+    f.slab.reads.reset();
     let copy_oom = f
         .engine
         .copy_out(&sess, "COPY big_docs TO STDOUT")
@@ -1172,9 +1025,9 @@ async fn wave17_4_streaming_offset_limit_short_circuit_and_oom_memory_caps() {
     assert_eq!(copy_oom.code, RdbErrorCode::OutOfMemory);
     assert_eq!(copy_oom.sqlstate(), "53200");
     assert!(
-        f.slab.extent_reads() < 15,
+        f.slab.reads.count() < 15,
         "COPY TO STDOUT OOM guard must abort streaming early, read {} extents",
-        f.slab.extent_reads()
+        f.slab.reads.count()
     );
 
     // 5. `COPY big_docs (id, parity) TO STDOUT` (small columns only, < 32 KiB) succeeds cleanly!

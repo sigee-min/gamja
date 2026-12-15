@@ -105,6 +105,7 @@ impl MockSqs {
 }
 
 impl SqsPort for MockSqs {
+    contracts::reject_sqs_management!();
     fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
         Box::pin(async move {
             let url = format!("/{}/{}", req.namespace, req.queue_name);
@@ -379,88 +380,6 @@ impl SqsPort for MockSqs {
             })
         })
     }
-
-    fn delete_queue<'a>(&'a self, _: &'a contracts::sqs::DeleteQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_attributes<'a>(
-        &'a self,
-        _: &'a contracts::sqs::GetQueueAttributesReq,
-    ) -> SqsFuture<'a, contracts::sqs::GetQueueAttributesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_queues<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListQueuesReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn purge_queue<'a>(&'a self, _: &'a contracts::sqs::PurgeQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn send_message_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::SendMessageBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::SendMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn delete_message_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::DeleteMessageBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::DeleteMessageBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn change_message_visibility_batch<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ChangeMessageVisibilityBatchReq,
-    ) -> SqsFuture<'a, contracts::sqs::ChangeMessageVisibilityBatchResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn add_permission<'a>(&'a self, _: &'a contracts::sqs::AddPermissionReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn remove_permission<'a>(
-        &'a self,
-        _: &'a contracts::sqs::RemovePermissionReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn tag_queue<'a>(&'a self, _: &'a contracts::sqs::TagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn untag_queue<'a>(&'a self, _: &'a contracts::sqs::UntagQueueReq) -> SqsFuture<'a, ()> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_queue_tags<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListQueueTagsReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListQueueTagsResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_dead_letter_source_queues<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListDeadLetterSourceQueuesReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListDeadLetterSourceQueuesResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn cancel_message_move_task<'a>(
-        &'a self,
-        _: &'a contracts::sqs::CancelMessageMoveTaskReq,
-    ) -> SqsFuture<'a, contracts::sqs::CancelMessageMoveTaskResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn list_message_move_tasks<'a>(
-        &'a self,
-        _: &'a contracts::sqs::ListMessageMoveTasksReq,
-    ) -> SqsFuture<'a, contracts::sqs::ListMessageMoveTasksResp> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
-    fn get_queue_authz_info<'a>(
-        &'a self,
-        _: &'a str,
-    ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
-        Box::pin(async { Err(SqsError::internal("unused")) })
-    }
 }
 
 fn sample_env(ns: &str, fn_name: &str, req_id: &str) -> AsyncInvocationEnvelope {
@@ -719,17 +638,16 @@ mod real_storage {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use contracts::{
-        slab::{CompactReport, ExtentPtr, SlabPort},
+        slab::SlabPort,
         sqs::{GetQueueAttributesReq, ListMessageMoveTasksReq, PurgeQueueReq},
         storage::KvDurabilityPort,
     };
-    use model::{Result, cdc::Sketch, time::Clock};
+    use model::{Result, time::Clock};
     use sqs::{
         SqsConfig, SqsEngine, SqsStoreRouter,
         cell::store::{CellDurableStore, queue_hash},
     };
     use std::{
-        io::Read,
         path::Path,
         sync::{atomic::AtomicBool, mpsc},
         time::Duration,
@@ -738,36 +656,7 @@ mod real_storage {
     use volume::{Limits, Store, device::Group};
 
     // Test messages fit inline; a slab allocation would indicate the fixture is no longer small.
-    struct InlineSlab;
-    impl SlabPort for InlineSlab {
-        fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn put_batch(&self, _: &[(&[u8], Sketch)]) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_stream(&self, _: &mut dyn Read) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
-            unreachable!()
-        }
-        fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
-            unreachable!()
-        }
-        fn get(&self, _: &ExtentPtr) -> Result<bytes::Bytes> {
-            unreachable!()
-        }
-        fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
-            unreachable!()
-        }
-        fn release(&self, _: &ExtentPtr) -> Result<()> {
-            unreachable!()
-        }
-        fn compact(&self) -> Result<CompactReport> {
-            unreachable!()
-        }
-    }
+    use contracts::test_support::InlineOnly;
 
     struct ManualClock(AtomicU64);
     impl Clock for ManualClock {
@@ -871,7 +760,7 @@ mod real_storage {
             destination_gate: Default::default(),
             source_gate: Default::default(),
         });
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(
             router.stores[0].clone(),
             slab.clone(),
@@ -905,7 +794,7 @@ mod real_storage {
         let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
         let pk = engine.queue_storage_key(&pk).unwrap();
         let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
-        let durable = CellDurableStore::new(store, Arc::new(InlineSlab));
+        let durable = CellDurableStore::new(store, Arc::new(InlineOnly));
         let mut count = 0;
         durable
             .visit_queue_messages(&queue_hash(&pk), |_| {
@@ -1659,7 +1548,7 @@ mod real_storage {
             })
         });
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(
             open_store("catalog.img"),
             slab.clone(),
@@ -1899,7 +1788,7 @@ mod real_storage {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog_store = Arc::new(
             Store::new(
                 Group::create_image(dir.path().join("catalog.img"), 32 << 20).unwrap(),
@@ -2172,104 +2061,6 @@ mod real_storage {
         }
     }
 
-    macro_rules! delegate_unused_sqs_port_methods {
-        () => {
-            fn delete_queue<'a>(
-                &'a self,
-                _: &'a contracts::sqs::DeleteQueueReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn get_queue_attributes<'a>(
-                &'a self,
-                _: &'a contracts::sqs::GetQueueAttributesReq,
-            ) -> SqsFuture<'a, contracts::sqs::GetQueueAttributesResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn list_queues<'a>(
-                &'a self,
-                _: &'a contracts::sqs::ListQueuesReq,
-            ) -> SqsFuture<'a, contracts::sqs::ListQueuesResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn purge_queue<'a>(
-                &'a self,
-                _: &'a contracts::sqs::PurgeQueueReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn send_message_batch<'a>(
-                &'a self,
-                _: &'a contracts::sqs::SendMessageBatchReq,
-            ) -> SqsFuture<'a, contracts::sqs::SendMessageBatchResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn delete_message_batch<'a>(
-                &'a self,
-                _: &'a contracts::sqs::DeleteMessageBatchReq,
-            ) -> SqsFuture<'a, contracts::sqs::DeleteMessageBatchResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn change_message_visibility_batch<'a>(
-                &'a self,
-                _: &'a contracts::sqs::ChangeMessageVisibilityBatchReq,
-            ) -> SqsFuture<'a, contracts::sqs::ChangeMessageVisibilityBatchResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn add_permission<'a>(
-                &'a self,
-                _: &'a contracts::sqs::AddPermissionReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn remove_permission<'a>(
-                &'a self,
-                _: &'a contracts::sqs::RemovePermissionReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn tag_queue<'a>(&'a self, _: &'a contracts::sqs::TagQueueReq) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn untag_queue<'a>(
-                &'a self,
-                _: &'a contracts::sqs::UntagQueueReq,
-            ) -> SqsFuture<'a, ()> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn list_queue_tags<'a>(
-                &'a self,
-                _: &'a contracts::sqs::ListQueueTagsReq,
-            ) -> SqsFuture<'a, contracts::sqs::ListQueueTagsResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn list_dead_letter_source_queues<'a>(
-                &'a self,
-                _: &'a contracts::sqs::ListDeadLetterSourceQueuesReq,
-            ) -> SqsFuture<'a, contracts::sqs::ListDeadLetterSourceQueuesResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn cancel_message_move_task<'a>(
-                &'a self,
-                _: &'a contracts::sqs::CancelMessageMoveTaskReq,
-            ) -> SqsFuture<'a, contracts::sqs::CancelMessageMoveTaskResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn list_message_move_tasks<'a>(
-                &'a self,
-                _: &'a contracts::sqs::ListMessageMoveTasksReq,
-            ) -> SqsFuture<'a, contracts::sqs::ListMessageMoveTasksResp> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-            fn get_queue_authz_info<'a>(
-                &'a self,
-                _: &'a str,
-            ) -> SqsFuture<'a, contracts::sqs::QueueAuthzInfo> {
-                Box::pin(async { Err(SqsError::internal("unused")) })
-            }
-        };
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn filtered_redrive_retry_is_idempotent_after_lost_destination_ack_and_failed_source_delete()
      {
@@ -2364,7 +2155,7 @@ mod real_storage {
             ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
                 self.inner.start_message_move_task(req)
             }
-            delegate_unused_sqs_port_methods!();
+            contracts::reject_sqs_management!();
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -2388,7 +2179,7 @@ mod real_storage {
             let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
             let pk = engine.queue_storage_key(&pk).unwrap();
             let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
-            let durable = CellDurableStore::new(store, Arc::new(InlineSlab));
+            let durable = CellDurableStore::new(store, Arc::new(InlineOnly));
             let mut count = 0usize;
             durable
                 .visit_queue_messages(&queue_hash(&pk), |_| {
@@ -2672,7 +2463,7 @@ mod real_storage {
             ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
                 Box::pin(async move { self.current().start_message_move_task(req).await })
             }
-            delegate_unused_sqs_port_methods!();
+            contracts::reject_sqs_management!();
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -2695,7 +2486,7 @@ mod real_storage {
         });
         let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let dest_gate = Arc::new(WriteGate::default());
-        let slab: Arc<dyn SlabPort> = Arc::new(InlineSlab);
+        let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let catalog = Arc::new(TableEngine::new(
             open_store("catalog.img"),
             slab.clone(),

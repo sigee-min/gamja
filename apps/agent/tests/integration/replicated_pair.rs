@@ -274,12 +274,12 @@ pub use k4_storage::{
 
 /// Reusable `K = 4` Primary + Follower `AgentNode` cluster pair for failover parity proofs.
 pub struct K4ReplicatedAgentPair {
-    _dir: Option<tempfile::TempDir>,
     clock: std::sync::Arc<dyn model::time::Clock>,
     pub(crate) primary_cfg: AgentConfig,
     pub(crate) follower_cfg: AgentConfig,
     pub(crate) primary: Option<AgentNode>,
     pub(crate) follower: Option<AgentNode>,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl K4ReplicatedAgentPair {
@@ -411,8 +411,8 @@ impl K4ReplicatedAgentPair {
 
     /// Restart both nodes from their persisted data, optionally promoting the follower.
     pub fn restart(&mut self, swap_roles: bool) -> Result<()> {
-        self.primary.take().unwrap().shutdown()?;
-        self.follower.take().unwrap().shutdown()?;
+        assert!(self.primary.is_some() && self.follower.is_some());
+        self.stop()?;
         let mut listeners = bind_ephemeral_listeners(2).into_iter();
         let primary = listeners.next().unwrap();
         let follower = listeners.next().unwrap();
@@ -483,12 +483,7 @@ impl K4ReplicatedAgentPair {
 
     /// Shut down Primary, shut down Follower, and restart Follower alone on its persisted `K = 4` data.
     pub fn failover_restart_follower(&mut self) -> Result<()> {
-        if let Some(p) = self.primary.take() {
-            p.shutdown()?;
-        }
-        if let Some(f) = self.follower.take() {
-            f.shutdown()?;
-        }
+        self.stop()?;
         let mut restart_cfg = self.follower_cfg.clone();
         restart_cfg.network.rpc_bind = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         let restarted = AgentNode::start(restart_cfg)?;
@@ -500,14 +495,14 @@ impl K4ReplicatedAgentPair {
         Ok(())
     }
 
+    fn stop(&mut self) -> Result<()> {
+        let primary = self.primary.take().map(AgentNode::shutdown).transpose();
+        let follower = self.follower.take().map(AgentNode::shutdown).transpose();
+        primary.and(follower).map(|_| ())
+    }
+
     pub fn shutdown(mut self) -> Result<()> {
-        if let Some(p) = self.primary.take() {
-            p.shutdown()?;
-        }
-        if let Some(f) = self.follower.take() {
-            f.shutdown()?;
-        }
-        Ok(())
+        self.stop()
     }
 }
 

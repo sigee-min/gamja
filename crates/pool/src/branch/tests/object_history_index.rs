@@ -8,10 +8,7 @@ use contracts::{
     storage::{KvCommitStatus, KvDurabilityPort},
 };
 use parking_lot::Mutex;
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp};
 
 #[test]
@@ -86,19 +83,18 @@ fn ready_index_lists_object_mutations_and_prunes_pairs() -> model::Result<()> {
     Ok(())
 }
 
-#[derive(Default)]
-pub(super) struct InterruptAfterCutRelease(AtomicUsize);
-
-impl KvDurabilityPort for InterruptAfterCutRelease {
-    fn before_write(&self, _scope_id: u64) -> model::Result<()> {
-        if self.0.fetch_add(1, Ordering::Relaxed) == 0 {
+pub(super) fn interrupt_after_cut_release() -> contracts::test_support::LocalDurability {
+    let bridge = contracts::test_support::LocalDurability::default();
+    bridge.before.arm_at(|call| {
+        if call == 1 {
             Ok(())
         } else {
             Err(model::Error::OutcomeUnknown(
                 "interrupted after cut release".into(),
             ))
         }
-    }
+    });
+    bridge
 }
 
 #[test]
@@ -115,7 +111,7 @@ fn timestamp_cut_is_unavailable_after_restart_before_history_reclamation() -> mo
     let (history, index) = branch_hist_pair_keys(b"key", ceiling)?;
     assert!(raw.snapshot()?.get(&history)?.is_some());
 
-    let interrupted = branches.with_durability(Arc::new(InterruptAfterCutRelease::default()));
+    let interrupted = branches.with_durability(Arc::new(interrupt_after_cut_release()));
     assert!(matches!(
         interrupted.prune_history_through(Some(ceiling)),
         Err(model::Error::OutcomeUnknown(_))

@@ -28,7 +28,8 @@ use replication::{
 use std::{path::Path, sync::Arc, time::Duration};
 
 /// Constitutional default multi-shard count (`Law 4`: `K >= 4`).
-pub const DEFAULT_TEST_SHARD_COUNT: usize = 4;
+pub use contracts::test_support::k4::SHARDS as DEFAULT_TEST_SHARD_COUNT;
+use contracts::test_support::k4::{Fixture, K4};
 
 /// Blob manifest/shared-manifest and branch prefixes expected to reach `0`
 /// after deleting all user blobs, block volumes, and branches + running Online GC.
@@ -37,6 +38,26 @@ pub const POOL_ZERO_RESIDUAL_PREFIXES: &[&[u8]] =
 
 const BLOCK_V1_PREFIX: &[u8] = b"\x82pool/block/v1/";
 const BLOCK_SCOPE_KEY_BYTES: usize = BLOCK_V1_PREFIX.len() + 4 + 16;
+
+pub struct ReplicaImages {
+    root: std::path::PathBuf,
+    tag: &'static str,
+    group: ReplicaGroupId,
+    index: u8,
+    fabric: Arc<SlabFabric>,
+}
+impl Fixture for ReplicaImages {
+    type Running = K4PoolReplica;
+    fn open(&self, _: bool) -> Result<K4PoolReplica> {
+        K4PoolReplica::open(
+            &self.root,
+            self.tag,
+            self.group,
+            self.index,
+            self.fabric.clone(),
+        )
+    }
+}
 
 pub struct K4PoolReplica {
     pub router: Arc<MicroStoreRouter>,
@@ -213,14 +234,9 @@ pub struct ExpectedShardState {
 }
 
 /// Bundled Primary + Follower `K = 4` replicated pool pair for failover parity verification.
-pub struct K4PoolFailoverPair<'a> {
-    pub dir: &'a Path,
-    pub follower_tag: &'a str,
-    pub group: ReplicaGroupId,
-    pub follower_idx: u8,
-    pub fabric: Arc<SlabFabric>,
-    pub primary: K4PoolReplica,
-    pub follower: K4PoolReplica,
+pub struct K4PoolFailoverPair {
+    pub primary: K4<ReplicaImages>,
+    pub follower: K4<ReplicaImages>,
     pub coord: Arc<QuorumCoordinator>,
     pub workers: Vec<DispatchWorkers>,
 }
@@ -229,17 +245,12 @@ pub struct K4PoolFailoverPair<'a> {
 /// verifies uniform Follower write-fencing on all `K = 4` shards, live replication parity,
 /// Primary step-down/shutdown + Follower reopen from disk, and exact post-failover read parity.
 pub fn assert_primary_to_follower_failover_parity(
-    pair: K4PoolFailoverPair<'_>,
+    pair: K4PoolFailoverPair,
     expected: &[ExpectedShardState],
 ) -> Result<()> {
     let K4PoolFailoverPair {
-        dir,
-        follower_tag,
-        group,
-        follower_idx,
-        fabric,
         primary,
-        follower,
+        mut follower,
         coord,
         workers,
     } = pair;
@@ -337,9 +348,10 @@ pub fn assert_primary_to_follower_failover_parity(
     for w in workers {
         w.shutdown()?;
     }
-    drop((coord, primary, follower));
-
-    let restarted = K4PoolReplica::open(dir, follower_tag, group, follower_idx, fabric)?;
+    drop(coord);
+    primary.shutdown()?;
+    follower.restart(|_| {})?;
+    let restarted = follower;
     for s in expected {
         let r_shard = restarted
             .router
@@ -394,9 +406,21 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
         let fabric = make_cluster_slab(&dir.path().join("repl-slab"))?;
 
         // Provision block volumes across all 4 shards on both Primary & Follower.
-        let p_init = K4PoolReplica::open(dir.path(), "p", group, 1, Arc::clone(&fabric))?;
-        let f_init = K4PoolReplica::open(dir.path(), "f", group, 2, Arc::clone(&fabric))?;
-        for node in [&p_init, &f_init] {
+        let open = |tag, index| {
+            K4::start(
+                ReplicaImages {
+                    root: dir.path().to_owned(),
+                    tag,
+                    group,
+                    index,
+                    fabric: fabric.clone(),
+                },
+                true,
+            )
+        };
+        let mut primary = open("p", 1)?;
+        let mut follower = open("f", 2)?;
+        for node in [&primary, &follower] {
             let ws = node.start_workers();
             for s in 0..DEFAULT_TEST_SHARD_COUNT as u32 {
                 let shard = node.router.shard_by_id(s).unwrap();
@@ -414,10 +438,10 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
                 w.shutdown()?;
             }
         }
-        drop((p_init, f_init));
-
-        let primary = K4PoolReplica::open(dir.path(), "p", group, 1, Arc::clone(&fabric))?;
-        let follower = K4PoolReplica::open(dir.path(), "f", group, 2, Arc::clone(&fabric))?;
+        primary.stop()?;
+        follower.stop()?;
+        primary.restart(|_| {})?;
+        follower.restart(|_| {})?;
         let coord = attach_k4_quorum(group, 1, 1, &primary, &[&follower])?;
         let workers = primary.start_workers();
 
@@ -490,11 +514,6 @@ fn wave18c_k4_pool_blob_block_branch_zero_residual_and_failover() -> Result<()> 
 
         assert_primary_to_follower_failover_parity(
             K4PoolFailoverPair {
-                dir: dir.path(),
-                follower_tag: "f",
-                group,
-                follower_idx: 2,
-                fabric,
                 primary,
                 follower,
                 coord,
