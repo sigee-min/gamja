@@ -57,7 +57,42 @@ pub struct Boundary {
     pub committed: AtomicUsize,
 }
 
+fn connect(
+    role: pki::PeerRole,
+    services: transport::MultiplexServices,
+) -> Result<(transport::AgentPool, transport::ServerHandle)> {
+    let pki = super::ClusterTestPki::new();
+    let (cert, key) = pki.leaf(pki::PeerRole::Agent, "agent-1");
+    let (client_cert, client_key) = pki.leaf(role, "gw-1");
+    let ca = pki.ca_pem().as_bytes();
+    let server = transport::start_multiplex_tls(
+        transport::ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
+        services,
+        cert.as_bytes(),
+        key.as_bytes(),
+        ca,
+    )?;
+    let pool = transport::AgentPool::direct(
+        transport::AgentEndpoint::direct(server.address()),
+        transport::AgentPoolConfig::mtls(ca, client_cert.as_bytes(), client_key.as_bytes())?,
+    )?;
+    Ok((pool, server))
+}
+
 impl Boundary {
+    pub fn serve(
+        self: &Arc<Self>,
+        role: pki::PeerRole,
+    ) -> Result<(transport::AgentPool, transport::ServerHandle)> {
+        self.prepare()?;
+        connect(
+            role,
+            transport::MultiplexServices::default()
+                .with_publications(self.clone())
+                .with_table(transport::TableServices::new(self.tables.tables().clone())),
+        )
+    }
+
     pub fn new(auth: Arc<Authority>, tables: PlatformTableClient) -> Arc<Self> {
         Arc::new(Self {
             auth,
@@ -88,6 +123,23 @@ impl Boundary {
             namespace:"root".into(),display_name:None,description:None,
             boundary_policy_json:deny.then(||r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#.into()),
         })?;
+        Ok(())
+    }
+
+    fn commit(
+        &self,
+        guards: &contracts::stack_rpc::mutation::EpochGuards,
+        deadline: u64,
+        actions: Vec<contracts::table::TransactWriteAction>,
+    ) -> Result<()> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        self.revoke()?;
+        let (guarded, _) =
+            guards.guard(actions, deadline, |spec| self.tables.ensure_table(&spec))?;
+        self.tables
+            .tables()
+            .transact_write(&TransactWriteReq::untokenized(guarded))?;
+        self.committed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
@@ -129,6 +181,34 @@ impl ServiceOwner for Boundary {
         let e = call.evaluation;
         let c = e.context;
         assert_eq!(e.account, "root");
+        if matches!(
+            c.kind,
+            Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::FunctionCode
+        ) {
+            assert_eq!(
+                e.region,
+                if matches!(c.kind, Kind::IamRole | Kind::IamPolicy) {
+                    "eu-west-2"
+                } else {
+                    "us-east-1"
+                }
+            );
+            let (id, actions) = match call.effect {
+                Effect::InspectReceipt => return Ok(ServiceReply::Missing),
+                Effect::Iam(image) => image.publication(
+                    &c,
+                    &e.guards,
+                    self.tables.ensure_table(&auth_policies_spec())?,
+                )?,
+                Effect::Function(image) => (
+                    image.instance.clone(),
+                    image.publication(&c, |spec| self.tables.ensure_table(&spec))?,
+                ),
+                _ => return Err(Error::Unauthorized),
+            };
+            self.commit(&e.guards, c.lease.expires_at_ms, actions)?;
+            return Ok(ServiceReply::Published(id));
+        }
         assert_eq!(e.region, "us-east-1");
         assert_eq!(c.name, "orders");
         assert!(!e.userid.is_empty());
@@ -196,18 +276,11 @@ impl ServiceOwner for Boundary {
             | (Kind::Table, Effect::CreateTable { .. } | Effect::Stream(_)) => vec![],
             _ => return Err(Error::Unauthorized),
         };
-        self.attempts.fetch_add(1, Ordering::SeqCst);
-        self.revoke()?;
-        let (guarded, _) = e.guards.guard(actions, c.lease.expires_at_ms, |spec| {
-            self.tables.ensure_table(&spec)
-        })?;
-        self.tables
-            .tables()
-            .transact_write(&TransactWriteReq::untokenized(guarded))?;
+        self.commit(&e.guards, c.lease.expires_at_ms, actions)?;
         if delete {
             *self.retired.lock() = Some(receipt);
         }
-        self.committed.fetch_add(1, Ordering::SeqCst);
+
         Ok(ServiceReply::Published(bucket.bucket_instance_id()))
     }
 }
@@ -226,9 +299,7 @@ where
     use Ordering::SeqCst;
     use contracts::headers::STACK_MUTATION;
     use pki::PeerRole;
-    use transport::{
-        ExtensionRbacPolicy, ExtensionRoute, MultiplexServices, ServerConfig, TableServices,
-    };
+    use transport::{ExtensionRbacPolicy, ExtensionRoute, MultiplexServices, TableServices};
     let tables = Arc::new(contracts::test_support::MemTable::new());
     let platform = PlatformTableClient::from_unified(tables.clone());
     let (auth, ak, sk) = super::static_key_with_tables(
@@ -260,21 +331,7 @@ where
         PeerRole::GatewayTable => Kind::Table,
         _ => unreachable!(),
     };
-    let pki = super::ClusterTestPki::new();
-    let (cert, key) = pki.leaf(PeerRole::Agent, "agent-1");
-    let (client_cert, client_key) = pki.leaf(role, "gw-1");
-    let ca = pki.ca_pem().as_bytes();
-    let server = transport::start_multiplex_tls(
-        ServerConfig::mtls("127.0.0.1:0".parse().unwrap()),
-        services,
-        cert.as_bytes(),
-        key.as_bytes(),
-        ca,
-    )?;
-    let pool = transport::AgentPool::direct(
-        transport::AgentEndpoint::direct(server.address()),
-        transport::AgentPoolConfig::mtls(ca, client_cert.as_bytes(), client_key.as_bytes())?,
-    )?;
+    let (pool, server) = connect(role, services)?;
     let send = build(auth, pool);
     for (index, (action, target, body)) in cases.into_iter().enumerate() {
         let mut c = context(kind, action, body);

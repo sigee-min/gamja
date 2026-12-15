@@ -1069,3 +1069,46 @@ fn stack_requires_matching_signed_data_route() {
     request.path = "/stack/v1/unregistered";
     denied(EdgeRole::Data, &request);
 }
+
+#[test]
+fn stack_iam_routes_only_exact_console_operations() {
+    let cfg = RouterConfig::unified_default();
+    let plain = sigv4_header("iam");
+    let signed = plain.replace(
+        "SignedHeaders=host,",
+        "SignedHeaders=host;x-gamja-stack-mutation,",
+    );
+    for collection in ["policies", "roles"] {
+        let base = format!("/auth/v1/authz/{collection}");
+        for (method, suffix, ok) in [
+            ("POST", "", true),
+            ("GET", "", false),
+            ("PUT", "/root/orders", true),
+            ("GET", "/root/orders", true),
+            ("DELETE", "/root/orders", true),
+            ("POST", "/root/orders", false),
+            ("PUT", "/root/orders/extra", false),
+        ] {
+            let path = format!("{base}{suffix}");
+            let mut request = RequestMeta {
+                authorization: Some(&signed),
+                ..req(method, &path)
+            };
+            let control = route(EdgeRole::Control, &cfg, &request);
+            if ok {
+                assert_eq!(control, RouteTarget::Proxy(UpstreamService::ConsoleAdmin));
+            } else {
+                assert!(matches!(control, RouteTarget::Deny { .. }));
+            }
+            assert!(matches!(
+                route(EdgeRole::Data, &cfg, &request),
+                RouteTarget::Deny { .. }
+            ));
+            request.authorization = Some(&plain);
+            assert!(matches!(
+                route(EdgeRole::Control, &cfg, &request),
+                RouteTarget::Deny { .. }
+            ));
+        }
+    }
+}

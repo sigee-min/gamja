@@ -603,3 +603,144 @@ pub fn resolve_explain_principal(
         "explain requires role_arn, assumed-role ARN, or 'anonymous'".into(),
     ))
 }
+
+impl Authority {
+    pub(super) async fn publish_iam(
+        &self,
+        allow: crate::sigv4::stack::StackAllow,
+        body: Bytes,
+        pool: transport::AgentPool,
+    ) -> Result<Response<Full<Bytes>>> {
+        use contracts::stack_rpc::{
+            self,
+            mutation::{Action, Effect, Kind, ServiceCall, ServiceReply},
+        };
+        let actor = ActorAuthority::from_principal(allow.caller());
+        let recover = allow.context().action == Action::Recover;
+        let role = (allow.context().kind == Kind::IamRole).then(|| {
+            contracts::authz::Arn::iam_role(&allow.context().target.account, &allow.context().name)
+                .to_gamja_arn()
+        });
+        let mut call = ServiceCall {
+            evaluation: allow.into_evaluation(),
+            effect: if recover {
+                Effect::Recover
+            } else {
+                Effect::InspectReceipt
+            },
+        };
+        let mut reply = pool.publish_stack_resource(&call).await?;
+        if !recover && matches!(reply, ServiceReply::Missing) {
+            let store = self.authz_store().clone();
+            call = self
+                .run_authz_blocking(move || {
+                    let evaluation = &call.evaluation;
+                    let projection = store.stack_image(
+                        &actor,
+                        &evaluation.context,
+                        &evaluation.guards,
+                        &body,
+                    )?;
+                    call.effect = Effect::Iam(Box::new(projection));
+                    Ok(call)
+                })
+                .await?;
+            reply = pool.publish_stack_resource(&call).await?;
+            if matches!(reply, ServiceReply::Published(_)) {
+                self.authz_store()
+                    .local_epochs_handle()
+                    .observe_policy(call.evaluation.guards.policy_advance()?);
+            }
+        }
+        if matches!(reply, ServiceReply::Published(_))
+            && let Some(arn) = role
+        {
+            self.sts_cache.invalidate_role(&arn);
+        }
+        Ok(Response::new(Full::new(Bytes::from(stack_rpc::encode(
+            &reply,
+        )?))))
+    }
+}
+
+impl crate::authz::AuthzStore {
+    fn stack_image(
+        &self,
+        actor: &ActorAuthority,
+        c: &contracts::stack_rpc::mutation::MutationContext,
+        guards: &contracts::stack_rpc::mutation::EpochGuards,
+        body: &[u8],
+    ) -> Result<contracts::stack_rpc::iam::Projection> {
+        use contracts::stack_rpc::mutation::{Action, Kind};
+        fn changes<T>(
+            step: crate::cas::CasStep<T>,
+        ) -> Result<Vec<crate::table_store::AuthRecordMutation>> {
+            match step {
+                crate::cas::CasStep::Apply { changes, .. } => Ok(changes),
+                _ => Err(Error::Unauthorized),
+            }
+        }
+        let ns = &c.target.account;
+        let name = &c.name;
+        let bind = |namespace: Option<&String>, key: Option<&String>| {
+            if namespace.is_some_and(|n| n != ns)
+                || key.is_some_and(|k| k != name)
+                || (c.action == Action::Create && key.is_none())
+            {
+                return Err(Error::Unauthorized);
+            }
+            Ok(())
+        };
+        let plan = match (c.kind, &c.action) {
+            (Kind::IamPolicy, Action::Delete(_)) => {
+                changes(self.plan_delete_policy(actor, ns, name)?()?)?
+            }
+            (Kind::IamRole, Action::Delete(_)) => {
+                changes(self.plan_delete_role(actor, ns, name)?()?)?
+            }
+            (Kind::IamPolicy, Action::Create | Action::Update(_)) => {
+                let b: super::types::HttpPolicyBody =
+                    serde_json::from_slice(body).map_err(|_| Error::Unauthorized)?;
+                bind(b.namespace.as_ref(), b.name.as_ref())?;
+                changes(self.plan_upsert_policy(
+                    actor,
+                    ns.clone(),
+                    name.clone(),
+                    b.description,
+                    PolicyInput::Raw(b.policy_json.into_json_string()?),
+                )?()?)?
+            }
+            (Kind::IamRole, Action::Create | Action::Update(_)) => {
+                let b: HttpRoleBody =
+                    serde_json::from_slice(body).map_err(|_| Error::Unauthorized)?;
+                bind(b.namespace.as_ref(), b.name.as_ref())?;
+                changes(self.plan_upsert_role(
+                    actor,
+                    RoleUpsertInput {
+                        namespace: ns.clone(),
+                        name: name.clone(),
+                        description: b.description,
+                        trust_policy: PolicyInput::Raw(b.trust_policy_json.into_json_string()?),
+                        attached_policies: b.attached_policies,
+                        inline_policy: b
+                            .inline_policy_json
+                            .map(PolicyDocInput::into_json_string)
+                            .transpose()?
+                            .map(PolicyInput::Raw),
+                        permission_boundary: b.permission_boundary,
+                        max_session_secs: b.max_session_secs,
+                        allow_console_admin: b.allow_console_admin,
+                        enabled: b.enabled,
+                    },
+                )?()?)?
+            }
+            _ => return Err(Error::Unauthorized),
+        };
+        let id = self.authz.resolve_ro()?.ok_or(Error::FeatureNotActive)?;
+        let actions = plan
+            .iter()
+            .map(|p| self.authz.record_action(id, p))
+            .collect::<Vec<_>>();
+        contracts::stack_rpc::iam::Projection::capture(c, guards, &actions)
+    }
+}

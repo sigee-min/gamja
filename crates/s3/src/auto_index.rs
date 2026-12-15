@@ -694,6 +694,17 @@ mod tests {
         body: &[u8],
         access_key: Option<&str>,
     ) -> (StatusCode, Vec<u8>) {
+        send_request(addr, method, path_and_query, body, access_key, false).await
+    }
+
+    async fn send_request(
+        addr: std::net::SocketAddr,
+        method: Method,
+        path_and_query: &str,
+        body: &[u8],
+        access_key: Option<&str>,
+        stack: bool,
+    ) -> (StatusCode, Vec<u8>) {
         let host = format!("127.0.0.1:{}", addr.port());
         let mut req_builder = Request::builder()
             .method(method.clone())
@@ -711,6 +722,12 @@ mod tests {
                 ),
                 (contracts::headers::amz::DATE.to_owned(), amz_date.clone()),
             ]);
+            if stack {
+                hdrs.insert(
+                    contracts::headers::STACK_MUTATION.to_owned(),
+                    "unsupported".into(),
+                );
+            }
             let (path, query) = path_and_query
                 .split_once('?')
                 .unwrap_or((path_and_query, ""));
@@ -814,6 +831,21 @@ mod tests {
         });
 
         let put_body = br#"{"enabled":true}"#;
+
+        // Even an authorized toggle must not fall back to the ordinary owner.
+        for (method, body) in [(Method::PUT, &put_body[..]), (Method::DELETE, &b""[..])] {
+            let (status, _) = send_request(
+                addr,
+                method,
+                "/docs?gamja-auto-index",
+                body,
+                Some("admin-key"),
+                true,
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert!(port.calls.lock().is_empty());
 
         // 1. Unsigned request -> 403 AccessDenied.
         let (st, _) = send_signed(addr, Method::GET, "/docs?gamja-auto-index", b"", None).await;

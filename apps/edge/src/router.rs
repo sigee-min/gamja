@@ -312,6 +312,37 @@ fn route_control(
     // 4. Generic control-plane SigV4 APIs (e.g. AWS IAM/ElastiCache/RDS Query on `/`).
     if let Some(svc) = sigv4_svc {
         if is_admin_console_path(req.path) {
+            // This is only a routing signal. Console verifies the full header,
+            // body, account, entity and permission before reaching IAM.
+            if svc == ServiceId::Iam.sigv4_name()
+                && !req.console_session_present
+                && req.query.is_none()
+                && req.authorization.is_some_and(|auth| {
+                    auth.split(',').any(|part| {
+                        part.trim()
+                            .strip_prefix("SignedHeaders=")
+                            .is_some_and(|names| {
+                                names
+                                    .split(';')
+                                    .any(|h| h == contracts::headers::STACK_MUTATION)
+                            })
+                    })
+                })
+                && let Some(path) = req.path.strip_prefix("/auth/v1/authz/")
+            {
+                let mut parts = path.split('/');
+                if matches!(parts.next(), Some("policies" | "roles"))
+                    && match (req.method, parts.next(), parts.next(), parts.next()) {
+                        ("POST", None, None, None) => true,
+                        ("GET" | "PUT" | "DELETE", Some(ns), Some(name), None) => {
+                            !ns.is_empty() && !name.is_empty()
+                        }
+                        _ => false,
+                    }
+                {
+                    return RouteTarget::Proxy(UpstreamService::ConsoleAdmin);
+                }
+            }
             return RouteTarget::Deny {
                 status: 404,
                 reason: "sigv4 service conflicts with admin console path",

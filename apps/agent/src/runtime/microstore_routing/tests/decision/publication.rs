@@ -740,6 +740,8 @@ fn forward(
     use pki::PeerRole;
     let role = match evaluation.context.kind {
         wire::Kind::Bucket | wire::Kind::BucketPolicy => PeerRole::GatewayS3,
+        wire::Kind::IamPolicy | wire::Kind::IamRole => PeerRole::Console,
+        wire::Kind::Function | wire::Kind::FunctionCode => PeerRole::GatewayFunction,
         wire::Kind::Table => PeerRole::GatewayTable,
         wire::Kind::Queue => PeerRole::GatewaySqs,
     };
@@ -763,6 +765,319 @@ fn forward(
 fn recover_create(t: &MicroStoreTableRouter, mut e: wire::Evaluated) -> Result<wire::ServiceReply> {
     e.context.action = wire::Action::Recover;
     forward(t, e, wire::Effect::Recover)
+}
+
+#[test]
+fn existing_service_recovery_routes_stay_read_only() -> Result<()> {
+    use wire::{Kind, ServiceReply};
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = acquire(t, "existing");
+    for (kind, service, permission) in [
+        (Kind::Bucket, "s3", "s3:GetBucketLocation"),
+        (Kind::BucketPolicy, "s3", "s3:GetBucketPolicy"),
+        (Kind::Table, "dynamodb", "dynamodb:DescribeTable"),
+        (Kind::Queue, "sqs", "sqs:GetQueueAttributes"),
+    ] {
+        let mut e = evaluation(&lease, kind);
+        if kind == Kind::BucketPolicy {
+            e.context
+                .dependencies
+                .insert("bucket".into(), "10:1".into());
+        }
+        let digest = e.context.intent_digest()?;
+        e.context.action = wire::Action::Recover;
+        assert_eq!(e.context.intent_digest()?, digest);
+        assert_eq!(e.context.service().sigv4_name(), service);
+        assert_eq!(e.context.permission()?, permission);
+        assert!(matches!(
+            forward(t, e, wire::Effect::Recover)?,
+            ServiceReply::Missing
+        ));
+    }
+    Ok(())
+}
+
+const EXECUTION: &str = "arn:gamja:iam::acme:role/execution";
+
+fn function_call(lease: &Lease) -> wire::Evaluated {
+    let mut e = evaluation(lease, wire::Kind::Function);
+    e.context
+        .dependencies
+        .insert(EXECUTION.into(), format!("{EXECUTION}/1"));
+    e
+}
+
+fn publish_function_create(t: &MicroStoreTableRouter) -> Result<Lease> {
+    use contracts::stack_rpc::function::{Projection, Row};
+    let lease = acquire(t, "writer");
+    t.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![platform_specs::function_functions_spec()],
+    })?;
+    let create = || {
+        wire::Effect::Function(Box::new(Projection {
+            instance: "original".into(),
+            previous_etag: None,
+            cleanup: None,
+            children: vec![],
+            next: Some(Row {
+                etag: "first".into(),
+                revision: "revision".into(),
+                payload: serde_json::json!({
+                    "namespace":"acme","name":"orders","settings":{"role_arn":EXECUTION},
+                    "instance_id":"original","revision_id":"revision"
+                })
+                .to_string(),
+            }),
+        }))
+    };
+    assert!(forward(t, function_call(&lease), create()).is_err());
+    assert!(matches!(
+        recover_create(t, function_call(&lease))?,
+        wire::ServiceReply::Missing
+    ));
+    t.put_item(&PutItemReq {
+        table_id: t
+            .get_table_schema_by_name(&TableName::parse(
+                &platform_specs::auth_policies_spec().name,
+            )?)?
+            .id,
+        item: [
+            ("pk".into(), AttributeValue::S("ns:acme".into())),
+            ("sk".into(), AttributeValue::S("role/execution".into())),
+            (
+                "stack_owner".into(),
+                AttributeValue::S(format!("{EXECUTION}/1")),
+            ),
+        ]
+        .into(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let stale = function_call(&lease);
+    assert!(release(t, &lease));
+    let next = acquire(t, "fresh");
+    assert!(forward(t, stale, create()).is_err());
+    assert!(matches!(
+        recover_create(t, function_call(&next))?,
+        wire::ServiceReply::Missing
+    ));
+    assert!(
+        matches!(forward(t,function_call(&next),create())?,wire::ServiceReply::Published(id) if id=="original")
+    );
+    Ok(next)
+}
+
+fn recover_function(t: &MicroStoreTableRouter, lease: Lease) -> Result<()> {
+    assert!(release(t, &lease));
+    let next = acquire(t, "takeover");
+    assert!(recover_create(t, function_call(&lease)).is_err());
+    let mut mismatch = function_call(&next);
+    mismatch.context.payload = [2; 32];
+    assert!(recover_create(t, mismatch).is_err());
+    assert!(
+        matches!(recover_create(t,function_call(&next))?,wire::ServiceReply::RecoveredFunction{incarnation,revision_id,arn} if incarnation=="original" && revision_id=="revision" && arn=="arn:gamja:function:east:acme:function:orders")
+    );
+    Ok(())
+}
+
+#[test]
+fn function_parent_cas_fences_stale_updates_and_cleanup() -> Result<()> {
+    use contracts::stack_rpc::function::{Projection, Row};
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let lease = publish_function_create(t)?;
+    let versions = platform_specs::function_versions_spec();
+    t.ensure_platform_tables(&EnsurePlatformTablesRequest {
+        tables: vec![versions.clone()],
+    })?;
+    let count = |name: &str| -> Result<_> {
+        let id = t.get_table_schema_by_name(&TableName::parse(name)?)?.id;
+        Ok(t.table_metrics(id)?.item_count)
+    };
+    let parent = platform_specs::function_functions_spec();
+    for (op, delete, etag, rev, success) in [
+        (1, false, "wrong", "revision", false),
+        (2, false, "first", "revision", true),
+        (3, true, "first", "updated", false),
+        (4, true, "second", "revision", false),
+        (5, true, "second", "updated", true),
+    ] {
+        let call = || {
+            let mut e = function_call(&lease);
+            e.context.operation_id = format!("{op:064x}");
+            e.context.action = if delete {
+                e.context.dependencies.clear();
+                wire::Action::Delete("original".into())
+            } else {
+                wire::Action::Update("original".into())
+            };
+            e.context
+                .dependencies
+                .insert("RevisionId".into(), rev.into());
+            e
+        };
+        let effect=wire::Effect::Function(Box::new(Projection{
+            previous_etag:Some(etag.into()),instance:"original".into(),children:vec![],
+            next:(!delete).then(||Row{etag:"second".into(),revision:"updated".into(),payload:serde_json::json!({
+                "namespace":"acme","name":"orders","settings":{"role_arn":EXECUTION},"instance_id":"original","revision_id":"updated"
+            }).to_string()}),
+            cleanup:delete.then(||Row{etag:"cleanup".into(),revision:"purge".into(),payload:serde_json::json!({
+                "id":"purge","namespace":"acme","function_name":"orders","deleted_instance_id":"original","deleted_invocation_partition":"acme/orders/original","deleted_blob_keys":[],"versions":[]
+            }).to_string()}),
+        }));
+        let result = forward(t, call(), effect);
+        let receipt = forward(t, call(), wire::Effect::InspectReceipt)?;
+        if success {
+            assert!(matches!(result?,wire::ServiceReply::Published(id) if id=="original"));
+            assert!(matches!(receipt,wire::ServiceReply::Published(id) if id=="original"));
+        } else {
+            assert!(result.is_err());
+            assert!(matches!(receipt, wire::ServiceReply::Missing));
+        }
+        assert_eq!(count(&parent.name)?, u64::from(!(success && delete)));
+        assert_eq!(count(&versions.name)?, u64::from(success && delete));
+    }
+    assert!(recover_create(t, function_call(&lease)).is_err());
+    // Acknowledge the committed cleanup exactly as the Function reaper does.
+    t.delete_item(&contracts::table::DeleteItemReq {
+        table_id: t
+            .get_table_schema_by_name(&TableName::parse(&versions.name)?)?
+            .id,
+        key: contracts::stack_rpc::function::key("cleanup", "purge"),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(count(&versions.name)?, 0);
+    assert_eq!(count(&parent.name)?, 0);
+    table_ddl::zero_extents(&node);
+    Ok(())
+}
+
+#[test]
+fn function_receipt_survives_promotion() -> Result<()> {
+    with_promotion(
+        publish_function_create,
+        |t, lease| {
+            assert!(recover_create(t, function_call(&lease)).is_err());
+            Ok(lease)
+        },
+        recover_function,
+    )
+}
+
+#[test]
+fn function_receipt_survives_restart() -> Result<()> {
+    let dir = TempDir::new()?;
+    let lease = {
+        let node = Node::open(dir.path())?;
+        publish_function_create(&node.tables(Arc::new(EmbeddedTableIdCatalog)))?
+    };
+    let node = Node::open(dir.path())?;
+    recover_function(&node.tables(Arc::new(EmbeddedTableIdCatalog)), lease)
+}
+
+fn publish_iam_create(t: &MicroStoreTableRouter, kind: wire::Kind) -> Result<(Lease, String)> {
+    let lease = acquire(t, "writer");
+    let e = evaluation(&lease, kind);
+    let id = t
+        .get_table_schema_by_name(&TableName::parse(
+            platform_specs::auth_policies_spec().name.as_str(),
+        )?)?
+        .id;
+    let counts = br#"{"policies":0,"roles":0}"#;
+    let rev = model::ChunkId::from_bytes(counts).0;
+    let role = kind == wire::Kind::IamRole;
+    let entity = if role {
+        serde_json::json!({"name":"orders","namespace":"acme","attached_policies":[],"permission_boundary":null})
+    } else {
+        serde_json::json!({"name":"orders","namespace":"acme","version":1})
+    };
+    let projection = || {
+        let counts = serde_json::json!({"policies":u64::from(!role),"roles":u64::from(role)});
+        wire::Effect::Iam(
+            serde_json::from_value(serde_json::json!({
+                "counts":{"previous":rev,"value":serde_json::to_vec(&counts).unwrap()},
+                "entity":{"previous":null,"value":serde_json::to_vec(&entity).unwrap()}
+            }))
+            .unwrap(),
+        )
+    };
+    // A failed quota preimage leaves neither an entity nor a receipt.
+    assert!(forward(t, e, projection()).is_err());
+    assert!(matches!(
+        recover_create(t, evaluation(&lease, kind))?,
+        wire::ServiceReply::Missing
+    ));
+    t.put_item(&PutItemReq {
+        table_id: id,
+        item: [
+            ("pk".into(), AttributeValue::S("ns:acme".into())),
+            ("sk".into(), AttributeValue::S("meta/counts".into())),
+            ("rev".into(), AttributeValue::B(rev.to_vec())),
+            ("val".into(), AttributeValue::B(counts.to_vec())),
+        ]
+        .into(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let wire::ServiceReply::Published(owner) = forward(t, evaluation(&lease, kind), projection())?
+    else {
+        panic!("missing IAM publication")
+    };
+    Ok((lease, owner))
+}
+
+fn recover_iam(
+    t: &MicroStoreTableRouter,
+    kind: wire::Kind,
+    (lease, owner): (Lease, String),
+) -> Result<()> {
+    assert!(release(t, &lease));
+    let next = acquire(t, "replacement");
+    assert!(recover_create(t, evaluation(&lease, kind)).is_err());
+    let fresh = || {
+        let mut e = evaluation(&next, kind);
+        e.guards = wire::EpochGuards::new(Some(1), None, None, None, u64::MAX).unwrap();
+        e
+    };
+    assert!(
+        matches!(recover_create(t,fresh())?,wire::ServiceReply::Recovered{incarnation,revision:1,binding:wire::LiveBinding::Iam{arn}} if incarnation==owner && owner==format!("{arn}/1"))
+    );
+    let mut other = fresh();
+    other.context.payload = [2; 32];
+    assert!(recover_create(t, other).is_err());
+    assert!(
+        matches!(forward(t,fresh(),wire::Effect::InspectReceipt)?,wire::ServiceReply::Published(id) if id==owner)
+    );
+    Ok(())
+}
+
+#[test]
+fn iam_role_receipt_survives_promotion() -> Result<()> {
+    let kind = wire::Kind::IamRole;
+    with_promotion(
+        |t| publish_iam_create(t, kind),
+        |t, state| {
+            assert!(recover_create(t, evaluation(&state.0, kind)).is_err());
+            Ok(state)
+        },
+        |t, state| recover_iam(t, kind, state),
+    )
+}
+
+#[test]
+fn iam_policy_receipt_survives_restart() -> Result<()> {
+    let dir = TempDir::new()?;
+    let kind = wire::Kind::IamPolicy;
+    let state = {
+        let node = Node::open(dir.path())?;
+        publish_iam_create(&node.tables(Arc::new(EmbeddedTableIdCatalog)), kind)?
+    };
+    let node = Node::open(dir.path())?;
+    recover_iam(&node.tables(Arc::new(EmbeddedTableIdCatalog)), kind, state)
 }
 
 mod bucket;
@@ -801,7 +1116,7 @@ mod table_ddl {
         Ok(())
     }
 
-    fn zero_extents(node: &Node) {
+    pub(super) fn zero_extents(node: &Node) {
         let cas = node.fabric.cas_index();
         assert_eq!(cas.live_bytes(), 0);
         for slab in node.fabric.directory().list_slab_ids(None, usize::MAX) {

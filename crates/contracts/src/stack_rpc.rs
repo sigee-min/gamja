@@ -1,5 +1,7 @@
 //! GJRPC contracts. Generic payloads keep the engine above contracts.
 pub mod bucket;
+pub mod function;
+pub mod iam;
 pub mod mutation;
 use crate::rpc_wire::{decode_rpc_wire, encode_rpc_wire};
 use model::binary::Magic;

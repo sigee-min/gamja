@@ -52,6 +52,7 @@ pub struct AdminRouterParams {
     pub catalogs: Arc<ResourceCatalogs>,
     pub shield: Arc<ConsoleShieldService>,
     pub cfg: RouterConfig,
+    pub id_vault_region: String,
     pub drain_timeout: Duration,
     /// Hot-reloadable cluster mTLS listener slot (`None`: loopback-only plaintext).
     pub tls: Option<ClusterTlsSlot>,
@@ -68,6 +69,7 @@ pub fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer
         catalogs,
         shield,
         cfg,
+        id_vault_region,
         drain_timeout,
         tls,
     } = params;
@@ -84,6 +86,7 @@ pub fn start_admin_router(params: AdminRouterParams) -> Result<ConsoleHttpServer
             ops,
             catalogs,
             shield,
+            id_vault_region,
             cfg,
         }
     })
@@ -99,6 +102,7 @@ pub(in crate::router) struct AdminRouterState {
     pub(in crate::router) sse_hub: Arc<sse_hub::OutboxSseHub>,
     pub(in crate::router) shield: Arc<ConsoleShieldService>,
     pub(in crate::router) cfg: RouterConfig,
+    id_vault_region: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,14 +140,84 @@ pub(super) fn is_blocked_for_admin(path: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
+// The auth owner consumes this server-only route requirement and verifies the
+// signature against the bounded body before constructing any owner plan.
+fn stack_gate<B>(
+    req: &Request<B>,
+    cfg: &RouterConfig,
+    region: &str,
+    transport: FrontDoorTransport,
+) -> Result<auth::authz::http::StackIamGate> {
+    use super::requirements::{ResolvedRequirement, resolve_route_requirement};
+    crate::shared::auth_gate::ensure_security_fresh(&cfg.security_sync)?;
+    let path = req.uri().path();
+    if req.uri().query().is_some()
+        || super::parse_branch_header(req.headers())?.is_some()
+        || parse_as_of_header(req.headers())?.is_some()
+        || req.headers().contains_key(http::header::COOKIE)
+        || req.headers().contains_key("x-csrf-token")
+        || !req.headers().contains_key(http::header::AUTHORIZATION)
+        || !matches!(
+            path.strip_prefix("/auth/v1/authz/")
+                .and_then(|s| s.split('/').next()),
+            Some("policies" | "roles")
+        )
+    {
+        return Err(Error::Unauthorized);
+    }
+    front_door::CsrfOriginGuard::new(&cfg.public_origin)?
+        .verify_mutation_origin(req.method(), req.headers())?;
+    let Some(ResolvedRequirement::Authorize { action, resource }) =
+        resolve_route_requirement(req.method(), path, "")
+    else {
+        return Err(Error::Unauthorized);
+    };
+    if !matches!(
+        action,
+        "iam:CreatePolicy"
+            | "iam:UpdatePolicy"
+            | "iam:GetPolicy"
+            | "iam:DeletePolicy"
+            | "iam:CreateRole"
+            | "iam:UpdateRole"
+            | "iam:GetRole"
+            | "iam:DeleteRole"
+    ) {
+        return Err(Error::Unauthorized);
+    }
+    Ok(auth::authz::http::StackIamGate {
+        action,
+        resource: resource.into_owned(),
+        region: region.into(),
+        transport,
+        sync_deadline_ms: cfg
+            .security_sync
+            .last_sync_at_ms()
+            .saturating_add(cfg.security_sync.max_staleness_ms())
+            .saturating_add(1),
+    })
+}
+
 impl SurfaceRouter for AdminRouterState {
-    async fn route(&self, req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
+    async fn route(&self, mut req: Request<Incoming>, transport: FrontDoorTransport) -> HttpReply {
         if reject_untrusted_transport(transport) {
             return into_http_reply(boxed_text(403, "untrusted transport"));
         }
         let path = req.uri().path();
         if is_blocked_for_admin(path) {
             return not_found_reply();
+        }
+        if req
+            .headers()
+            .contains_key(contracts::headers::STACK_MUTATION)
+        {
+            let Ok(gate) = stack_gate(&req, &self.cfg, &self.id_vault_region, transport) else {
+                return into_http_reply(boxed_text(403, "invalid stack request"));
+            };
+            req.extensions_mut().insert(gate);
+            req.extensions_mut()
+                .insert(self.ops.provider().agent_pool().clone());
+            return self.authority.handle_http_request(req, transport).await;
         }
         if is_console_ui_api_route(path) {
             return into_http_reply(match self.handle_console_ui_api(req).await {
@@ -419,6 +493,265 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         sync::Arc,
     };
+
+    #[tokio::test]
+    async fn stack_iam_admin_gate_binds_region_route_and_live_identity() -> model::Result<()> {
+        use auth::{SigV4Request, sigv4::sign_request, static_key::CreateStaticKeyRequest};
+        use contracts::{
+            headers::STACK_MUTATION,
+            stack_rpc::{
+                Lease, StackTarget,
+                mutation::{Action, Kind, MutationContext},
+            },
+            table::platform_specs::*,
+        };
+        use transport::public_client::credentials::Credentials;
+        let origin = "https://console.example.test";
+        let tables = crate::shared::tests::test_tables();
+        tables.ensure_tables(&[
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            shield_quarantine_spec(),
+        ])?;
+        let mut auth_cfg = Config::new(origin)?;
+        auth_cfg.providers.bootstrap_admin_password =
+            Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+        let auth = Authority::new(tables.clone(), auth_cfg).await?;
+        let boundary =
+            gateway_kit::http::test_support::stack::Boundary::new(auth.clone(), tables.clone());
+        boundary.deny(false)?;
+        let (pool, _server) = boundary.serve(pki::PeerRole::Console)?;
+        let cfg = RouterConfig {
+            public_origin: origin.into(),
+            security_sync: Arc::new(SecuritySyncTracker::new(
+                model::time::now_ms(),
+                DEFAULT_SECURITY_MAX_STALENESS_MS,
+            )),
+        };
+        let transport =
+            super::FrontDoorTransport::resolved(Some(Ipv4Addr::LOCALHOST.into()), Some(true));
+        let config = crate::config::ConsoleConfig::from_env_with(|k| match k {
+            "GAMJA_ID_VAULT_REGION" => Some("eu-west-2".into()),
+            "GAMJA_FUNCTION_REGION" => Some("ap-south-1".into()),
+            _ => None,
+        })?;
+        assert_eq!(config.id_vault_region, "eu-west-2");
+        assert_eq!(config.function_region, "ap-south-1");
+        let session = auth
+            .local_login(
+                Ipv4Addr::LOCALHOST.into(),
+                "admin",
+                zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()),
+            )
+            .await?;
+        let path = "/auth/v1/authz/policies";
+        let cookie = Request::post(path)
+            .header("cookie", format!("gamja_session={}", session.cookie))
+            .header("origin", origin)
+            .body(())
+            .unwrap();
+        assert!(gate_delegated_request(&auth, &cfg, &cookie).await.is_err());
+        for (kind, route) in [
+            (Kind::IamPolicy, path),
+            (Kind::IamRole, "/auth/v1/authz/roles"),
+        ] {
+            for (suffix, action, permitted) in
+                [("allowed", "*", true), ("denied", "s3:GetObject", false)]
+            {
+                let key=auth.create_static_key_as_root(CreateStaticKeyRequest{
+                    name:format!("deployment-{suffix}-{}",route.len()), description:String::new(),namespace:None,role_arn:None,
+                    policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]}).to_string()),expires_at:None
+                }).await?;
+                let creds = Credentials {
+                    access_key_id: key.access_key,
+                    secret_access_key: key.secret_access_key,
+                    session_token: None,
+                    expires_at: None,
+                };
+                let body = bytes::Bytes::from_static(if kind == Kind::IamRole {
+                    br#"{"name":"orders","trust_policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"sts:AssumeRole","Principal":{"Service":"lambda.amazonaws.com"}}]}}"#
+                } else {
+                    br#"{"name":"orders","policy_json":{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}}"#
+                });
+                let mut context = MutationContext {
+                    target: StackTarget::new("root", "catalog", "main"),
+                    lease: Lease {
+                        holder: "a".into(),
+                        token: "one".into(),
+                        expires_at_ms: u64::MAX,
+                    },
+                    kind,
+                    logical: "orders".into(),
+                    name: "orders".into(),
+                    action: Action::Create,
+                    expected_revision: None,
+                    operation_id: "ab".repeat(32),
+                    dependencies: Default::default(),
+                    payload: model::ChunkId::from_bytes(&body).0,
+                };
+                for (region, account) in [
+                    ("eu-west-2", "root"),
+                    ("ap-south-1", "root"),
+                    ("eu-west-2", "foreign"),
+                ] {
+                    context.target.account = account.into();
+                    let mut req = Request::post(route)
+                        .header("host", "console.example.test")
+                        .header("origin", origin)
+                        .header(STACK_MUTATION, context.encode(&body)?)
+                        .body(body.clone())
+                        .unwrap();
+                    sign_request(&mut req, &creds, region, "iam", model::time::now_secs())?;
+                    let gate = super::stack_gate(&req, &cfg, &config.id_vault_region, transport)?;
+                    let signed = SigV4Request {
+                        method: "POST",
+                        path: route,
+                        query: "",
+                        headers: req.headers(),
+                        body: &body,
+                    };
+                    let result = gate.authorize(&auth, signed).await;
+                    assert_eq!(
+                        result.is_ok(),
+                        permitted && region == "eu-west-2" && account == "root"
+                    );
+                    assert!(
+                        gate.authorize(
+                            &auth,
+                            SigV4Request {
+                                path: "/auth/v1/authz/namespaces",
+                                ..signed
+                            }
+                        )
+                        .await
+                        .is_err()
+                    );
+                    if result.is_ok() {
+                        let store = auth.authz_store();
+                        let read_counts = || -> model::Result<_> {
+                            use contracts::table::{GetItemReq, KeyScalar, TableKey};
+                            Ok(tables
+                                .tables()
+                                .get_item(&GetItemReq {
+                                    table_id: tables.ensure_table(&auth_policies_spec())?,
+                                    key: TableKey {
+                                        pk: KeyScalar::String("ns:root".into()),
+                                        sk: Some(KeyScalar::String("meta/counts".into())),
+                                    },
+                                    consistent_read: true,
+                                    projection_expr: None,
+                                    expr_attr_names: Default::default(),
+                                })?
+                                .item
+                                .unwrap())
+                        };
+                        let initial = read_counts()?;
+                        let mut dispatch = req.clone().map(http_body_util::Full::new);
+                        dispatch.extensions_mut().insert(gate.clone());
+                        dispatch.extensions_mut().insert(pool.clone());
+                        let response = auth.handle_buffered_http_request(dispatch, transport).await;
+                        assert!(response.status().is_success(), "{response:?}");
+                        let present = || -> model::Result<bool> {
+                            Ok(if kind == Kind::IamRole {
+                                store.get_role("root", "orders")?.is_some()
+                            } else {
+                                store.get_policy("root", "orders")?.is_some()
+                            })
+                        };
+                        assert!(present()?);
+                        let epoch = store.epoch()?;
+                        let counts = read_counts()?;
+                        assert_ne!(counts, initial);
+                        let owner = format!(
+                            "{}/{epoch}",
+                            contracts::stack_rpc::iam::Target::new(&context)?.arn
+                        );
+                        for (op, delete, revision, ok) in [
+                            (2, false, epoch + 1, false),
+                            (3, false, epoch, true),
+                            (4, true, epoch, false),
+                            (5, true, epoch + 1, true),
+                        ] {
+                            let mut c = context.clone();
+                            c.operation_id = format!("{op:064x}");
+                            c.expected_revision = Some(revision);
+                            c.action = if delete {
+                                Action::Delete(owner.clone())
+                            } else {
+                                Action::Update(owner.clone())
+                            };
+                            let data = if delete {
+                                bytes::Bytes::new()
+                            } else {
+                                body.clone()
+                            };
+                            c.payload = model::ChunkId::from_bytes(&data).0;
+                            let mut change = Request::builder()
+                                .method(if delete { Method::DELETE } else { Method::PUT })
+                                .uri(format!("{route}/root/orders"))
+                                .header("host", "console.example.test")
+                                .header("origin", origin)
+                                .header(STACK_MUTATION, c.encode(&data)?)
+                                .body(data)
+                                .unwrap();
+                            sign_request(
+                                &mut change,
+                                &creds,
+                                region,
+                                "iam",
+                                model::time::now_secs(),
+                            )?;
+                            let gate = super::stack_gate(&change, &cfg, region, transport)?;
+                            change.extensions_mut().insert(gate);
+                            change.extensions_mut().insert(pool.clone());
+                            let before = store.epoch()?;
+                            let result = auth
+                                .handle_buffered_http_request(
+                                    change.map(http_body_util::Full::new),
+                                    transport,
+                                )
+                                .await;
+                            assert_eq!(result.status().is_success(), ok, "{op}: {result:?}");
+                            assert_eq!(store.epoch()?, before + u64::from(ok));
+                            assert_eq!(present()?, !(ok && delete));
+                            assert_eq!(
+                                &read_counts()?,
+                                if ok && delete { &initial } else { &counts }
+                            );
+                        }
+                    }
+                    let stale = RouterConfig {
+                        public_origin: origin.into(),
+                        security_sync: Arc::new(SecuritySyncTracker::new(
+                            0,
+                            DEFAULT_SECURITY_MAX_STALENESS_MS,
+                        )),
+                    };
+                    assert!(super::stack_gate(&req, &stale, region, transport).is_err());
+                    req.headers_mut()
+                        .insert("authorization", "invalid".parse().unwrap());
+                    assert!(
+                        gate.authorize(
+                            &auth,
+                            SigV4Request {
+                                method: "POST",
+                                path: route,
+                                query: "",
+                                headers: req.headers(),
+                                body: &body
+                            }
+                        )
+                        .await
+                        .is_err()
+                    );
+                    req.headers_mut()
+                        .insert("cookie", "gamja_session=mixed".parse().unwrap());
+                    assert!(super::stack_gate(&req, &cfg, region, transport).is_err());
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn admin_surface_blocks_only_user_portal_api() {

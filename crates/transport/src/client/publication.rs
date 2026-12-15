@@ -11,6 +11,10 @@ use pki::PeerRole;
 pub(crate) fn destination(call: &ServiceCall) -> (PeerRole, &'static str) {
     let c = &call.evaluation.context;
     match c.kind {
+        Kind::IamPolicy | Kind::IamRole => (PeerRole::Console, wire::table::PATH_PLATFORM_RPC),
+        Kind::Function | Kind::FunctionCode => {
+            (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC)
+        }
         Kind::Table => (PeerRole::GatewayTable, wire::table::PATH_OP),
         Kind::Queue => (
             PeerRole::GatewaySqs,

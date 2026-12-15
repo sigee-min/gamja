@@ -23,6 +23,48 @@ use types::{
     parse_query_opts, read_authz_json_body, reject_unsupported_dry_run, split_ns_entity,
 };
 
+/// Constructed only by the admin router after transport, route, origin and freshness checks.
+#[derive(Clone)]
+pub struct StackIamGate {
+    pub action: &'static str,
+    pub resource: String,
+    pub region: String,
+    pub transport: crate::http::front_door::FrontDoorTransport,
+    pub sync_deadline_ms: u64,
+}
+
+impl StackIamGate {
+    pub async fn authorize(
+        &self,
+        authority: &Authority,
+        request: crate::SigV4Request<'_>,
+    ) -> Result<crate::sigv4::stack::StackAllow> {
+        use contracts::stack_rpc::{iam::Target, mutation::MutationContext};
+        let raw = crate::http::front_door::single_header(
+            request.headers,
+            contracts::headers::STACK_MUTATION,
+        )
+        .ok_or(Error::Unauthorized)?;
+        let context = MutationContext::decode(raw, request.body)?;
+        let target = Target::new(&context)?;
+        if self.resource != target.arn && !(request.method == "POST" && self.resource == "*") {
+            return Err(Error::Unauthorized);
+        }
+        let mut check = crate::authz::AuthzRequest::new(self.action, &target.arn);
+        check.source_ip = self.transport.source_ip;
+        check.secure_transport = self.transport.secure_transport;
+        let verifier = crate::sigv4::stack::StackVerifier {
+            region: &self.region,
+            services: &["iam"],
+            max_clock_skew_secs: 300,
+            sync_deadline_ms: self.sync_deadline_ms,
+        };
+        authority
+            .authorize_stack(request, &verifier, check, |_, _| async { Ok(None) })
+            .await
+    }
+}
+
 impl Authority {
     /// Handle `/auth/v1/authz/*` administrative, linting, explain, and capabilities routes.
     pub(crate) async fn handle_authz_route<B>(
@@ -40,6 +82,40 @@ impl Authority {
     {
         let opts = parse_query_opts(query)?;
         let sub = path.strip_prefix("/auth/v1/authz").ok_or(Error::NotFound)?;
+        // A malformed stack request must never fall through to cookie dispatch.
+        if request
+            .headers()
+            .contains_key(contracts::headers::STACK_MUTATION)
+        {
+            let (mut parts, body) = request.into_parts();
+            let gate = parts
+                .extensions
+                .remove::<StackIamGate>()
+                .ok_or(Error::Unauthorized)?;
+            let pool = parts
+                .extensions
+                .remove::<transport::AgentPool>()
+                .ok_or(Error::Unauthorized)?;
+            let body = wire::body(Request::new(body)).await?;
+            let verified = gate
+                .authorize(
+                    self,
+                    crate::SigV4Request {
+                        method: method.as_str(),
+                        path,
+                        query,
+                        headers: &parts.headers,
+                        body: &body,
+                    },
+                )
+                .await?;
+            return self.publish_iam(verified, body, pool).await;
+        }
+        if matches!(sub.split('/').nth(1), Some("policies" | "roles"))
+            && request.headers().contains_key(http::header::AUTHORIZATION)
+        {
+            return Err(Error::Unauthorized);
+        }
 
         match (method, sub) {
             (&Method::GET, "/actions") => {

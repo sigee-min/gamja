@@ -88,7 +88,7 @@ pub(super) fn service_upstream(service: ServiceId) -> Option<UpstreamService> {
         ServiceId::DynamoDb | ServiceId::GamjaVector => UpstreamService::GwTable,
         ServiceId::Kms | ServiceId::SecretsManager | ServiceId::Sts => UpstreamService::IdVault,
         // Native id-vault paths impose their own scope/path pairing.
-        ServiceId::Pki | ServiceId::Ssh | ServiceId::Stack => return None,
+        ServiceId::Pki | ServiceId::Ssh | ServiceId::Stack | ServiceId::Iam => return None,
     })
 }
 

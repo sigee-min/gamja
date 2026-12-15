@@ -45,6 +45,217 @@ const CREATED: StatusCode = StatusCode::CREATED;
 const NO_CONTENT: StatusCode = StatusCode::NO_CONTENT;
 
 #[tokio::test]
+async fn signed_function_publication_checks_revision_and_cleans_up() {
+    use contracts::{
+        headers::STACK_MUTATION,
+        stack_rpc::{
+            self,
+            mutation::{Action, Kind, ServiceReply},
+        },
+        table::{
+            AttributeValue::S, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq,
+            ReturnValues, TableKey, TablePort, platform_specs::auth_policies_spec,
+        },
+    };
+    let mut fixture = Fixture::start(PassRole::Lambda).await;
+    let _server = fixture.connect_stack().await;
+    let f = &fixture;
+    let table_id = PlatformTableClient::from_unified(f.table().clone())
+        .ensure_table(&auth_policies_spec())
+        .unwrap();
+    let mut item = f
+        .table()
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String("ns:root".into()),
+                sk: Some(KeyScalar::String("role/lambda-exec".into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    item.insert("stack_owner".into(), S(format!("{ROLE}/1")));
+    f.table()
+        .put_item(&PutItemReq {
+            table_id,
+            item,
+            condition: None,
+            return_values: ReturnValues::None,
+        })
+        .unwrap();
+    let send = async |method: Method,
+                      path: &str,
+                      body: Option<serde_json::Value>,
+                      action: Action,
+                      revision: Option<&str>,
+                      op: u8| {
+        let mut req = f.prepare(method, path, body);
+        let mut c = gateway_kit::http::test_support::stack::context(
+            if path.ends_with("/code") {
+                Kind::FunctionCode
+            } else {
+                Kind::Function
+            },
+            action,
+            &req.body,
+        );
+        c.operation_id = format!("{op:064x}");
+        c.expected_revision = None;
+        if let Some(r) = revision {
+            c.dependencies.insert("RevisionId".into(), r.into());
+        }
+        if !matches!(c.action, Action::Delete(_)) {
+            c.dependencies.insert(
+                ROLE.into(),
+                format!("{ROLE}/{}", if op == 0 { 2 } else { 1 }),
+            );
+        }
+        req.headers.insert(
+            STACK_MUTATION,
+            c.encode(&req.body).unwrap().parse().unwrap(),
+        );
+        f.sign(&mut req, path);
+        f.send(req).await
+    };
+    let path = format!("{FUNCTIONS}/orders");
+    let revision = async || {
+        let resp = f.request(Method::GET, &path, None, &[]).await;
+        assert_status(&resp, OK);
+        json_body(&resp)["Configuration"]["RevisionId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let create = || {
+        Some(json!({
+            "FunctionName":"orders","Runtime":"nodejs22.x","Handler":"index.handler","Role":ROLE,
+            "Timeout":3,"Code":{"ZipFile":zip(&[("index.js",SIMPLE)])}
+        }))
+    };
+    let rejected = send(Method::POST, FUNCTIONS, create(), Action::Create, None, 0).await;
+    assert_status(&rejected, StatusCode::CONFLICT);
+    f.assert_no_lambda_rows_or_blobs();
+    let created = send(Method::POST, FUNCTIONS, create(), Action::Create, None, 1).await;
+    assert_status(&created, OK);
+    let ServiceReply::Published(id) = stack_rpc::decode(&created.body).unwrap() else {
+        panic!("missing function ID")
+    };
+    let first = revision().await;
+    for (op, rev, status) in [
+        (2, "stale", StatusCode::PRECONDITION_FAILED),
+        (3, &*first, OK),
+    ] {
+        let response = send(
+            Method::PUT,
+            &format!("{path}/configuration"),
+            Some(json!({"Timeout":4,"RevisionId":rev})),
+            Action::Update(id.clone()),
+            Some(rev),
+            op,
+        )
+        .await;
+        assert_status(&response, status);
+    }
+    let second = revision().await;
+    assert_ne!(first, second);
+    let code=send(Method::PUT,&format!("{path}/code"),Some(json!({"ZipFile":zip(&[("index.js","exports.handler = () => false;")]),"RevisionId":second})),Action::Update(id.clone()),Some(&second),4).await;
+    assert_status(&code, OK);
+    let third = revision().await;
+    assert_ne!(second, third);
+    let stale = send(
+        Method::DELETE,
+        &path,
+        None,
+        Action::Delete(id.clone()),
+        Some(&second),
+        5,
+    )
+    .await;
+    assert_status(&stale, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(revision().await, third);
+    assert_status(
+        &send(
+            Method::DELETE,
+            &path,
+            None,
+            Action::Delete(id),
+            Some(&third),
+            6,
+        )
+        .await,
+        OK,
+    );
+    f.service.reconcile_pending_cleanups().await.unwrap();
+    f.assert_no_lambda_rows_or_blobs();
+}
+
+#[tokio::test]
+async fn signed_function_requires_exact_target_and_publication_owner() {
+    use contracts::{
+        headers::STACK_MUTATION,
+        stack_rpc::{
+            Lease, StackTarget,
+            mutation::{Action, Kind, MutationContext},
+        },
+        table::{PlatformTableClient, platform_specs::*},
+    };
+    let fixture = Fixture::start(PassRole::Lambda).await;
+    PlatformTableClient::from_unified(fixture.table().clone())
+        .ensure_tables(&[
+            auth_policies_spec(),
+            auth_resource_policies_spec(),
+            shield_quarantine_spec(),
+            auth_sessions_spec(),
+        ])
+        .unwrap();
+    // This fixture has no agent pool. A valid request reaches publication
+    // and must fail closed there, without staging a bundle or writing a row.
+    for (ns, name, action, status) in [
+        ("foreign", "orders", Action::Create, StatusCode::FORBIDDEN),
+        ("root", "another", Action::Create, StatusCode::FORBIDDEN),
+        ("root", "orders", Action::Recover, StatusCode::FORBIDDEN),
+        (
+            "root",
+            "orders",
+            Action::Create,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    ] {
+        let mut req=fixture.prepare(Method::POST,FUNCTIONS,Some(json!({
+            "FunctionName":"orders","Runtime":"nodejs22.x","Handler":"index.handler","Role":ROLE,
+            "Timeout":3,"Code":{"ZipFile":zip(&[("index.js", SIMPLE)])}
+        })));
+        let c = MutationContext {
+            target: StackTarget::new(ns, "shop", "main"),
+            lease: Lease {
+                holder: "worker".into(),
+                token: "one".into(),
+                expires_at_ms: u64::MAX,
+            },
+            kind: Kind::Function,
+            logical: "orders".into(),
+            name: name.into(),
+            action,
+            expected_revision: None,
+            operation_id: "ab".repeat(32),
+            dependencies: [(ROLE.into(), format!("{ROLE}/1"))].into(),
+            payload: model::ChunkId::from_bytes(&req.body).0,
+        };
+        req.headers.insert(
+            STACK_MUTATION,
+            c.encode(&req.body).unwrap().parse().unwrap(),
+        );
+        fixture.sign(&mut req, FUNCTIONS);
+        assert_status(&fixture.send(req).await, status);
+        fixture.assert_no_lambda_rows_or_blobs();
+    }
+}
+
+#[tokio::test]
 async fn rejects_missing_and_invalid_sigv4_and_requires_the_correct_pass_role_condition() {
     let permitted = Fixture::start(PassRole::Lambda).await;
     let missing = permitted.prepare(Method::GET, FUNCTIONS, None);

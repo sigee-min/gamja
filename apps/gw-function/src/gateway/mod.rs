@@ -136,13 +136,14 @@ impl FunctionGatewayNode {
                     as Arc<dyn contracts::events::TraceEventPublisher>,
             },
         )?;
-        let verifier = GatewaySigV4Authorizer::new(
+        let mut verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),
             &["lambda"],
             300,
             Some(Arc::clone(&authority)),
         )
         .with_sync_tracker(Arc::clone(&sync_tracker));
+        verifier.stack_pool = Some(pool.clone());
         let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
         let listener = TcpListener::bind(config.base.bind).await?;

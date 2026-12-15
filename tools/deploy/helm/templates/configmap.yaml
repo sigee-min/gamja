@@ -85,6 +85,7 @@ data:
     function_endpoint = {{ . | quote }}
     {{- end }}
     function_region = {{ .Values.function.region | quote }}
+    id_vault_region = {{ .Values.idVault.region | quote }}
 
     [auth]
     {{- if .Values.auth.bootstrapAdminPasswordEnv }}

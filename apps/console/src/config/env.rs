@@ -15,6 +15,7 @@ impl ConsoleConfig {
         self.origin_view_mut()
             .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
+        env.set_str("GAMJA_ID_VAULT_REGION", &mut self.id_vault_region);
         env.set_str(gamja_env::FUNCTION_REGION, &mut self.function_region);
         env.set_opt_str("GAMJA_TABLE_ENDPOINT", &mut self.table_endpoint);
         env.set_opt_str("GAMJA_WEBDAV_ENDPOINT", &mut self.webdav_endpoint);

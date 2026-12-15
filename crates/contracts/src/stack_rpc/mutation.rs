@@ -2,7 +2,7 @@
 //! never the identity of a create. No policy conditions travel in this header.
 use super::{Lease, StackTarget};
 use crate::{
-    iam_actions::{dynamodb, s3, sqs},
+    iam_actions::{dynamodb, lambda, s3, sqs},
     public_api::ServiceId,
     validation::validate_segment_id,
 };
@@ -18,9 +18,14 @@ pub enum Kind {
     BucketPolicy,
     Table,
     Queue,
+    Function,
+    /// The code subresource requires a different Lambda permission.
+    FunctionCode,
+    IamPolicy,
+    IamRole,
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Action {
     Create,
@@ -29,7 +34,7 @@ pub enum Action {
     Recover,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct MutationContext {
     pub target: StackTarget,
@@ -51,6 +56,8 @@ impl MutationContext {
             Kind::Bucket | Kind::BucketPolicy => ServiceId::S3,
             Kind::Table => ServiceId::DynamoDb,
             Kind::Queue => ServiceId::Sqs,
+            Kind::Function | Kind::FunctionCode => ServiceId::Lambda,
+            Kind::IamPolicy | Kind::IamRole => ServiceId::Iam,
         }
     }
 
@@ -72,6 +79,20 @@ impl MutationContext {
             (Kind::Queue, Update(_)) => sqs::SET_QUEUE_ATTRIBUTES,
             (Kind::Queue, Delete(_)) => sqs::DELETE_QUEUE,
             (Kind::Queue, Recover) => sqs::GET_QUEUE_ATTRIBUTES,
+            (Kind::Function, Create) => lambda::CREATE_FUNCTION,
+            (Kind::Function, Recover) => lambda::GET_FUNCTION,
+            (Kind::Function, Update(_)) => lambda::UPDATE_FUNCTION_CONFIGURATION,
+            (Kind::Function, Delete(_)) => lambda::DELETE_FUNCTION,
+            (Kind::FunctionCode, Update(_)) => lambda::UPDATE_FUNCTION_CODE,
+            (Kind::FunctionCode, _) => return Err(Error::FeatureNotActive),
+            (Kind::IamPolicy, Create) => "iam:CreatePolicy",
+            (Kind::IamPolicy, Recover) => "iam:GetPolicy",
+            (Kind::IamPolicy, Update(_)) => "iam:UpdatePolicy",
+            (Kind::IamPolicy, Delete(_)) => "iam:DeletePolicy",
+            (Kind::IamRole, Create) => "iam:CreateRole",
+            (Kind::IamRole, Recover) => "iam:GetRole",
+            (Kind::IamRole, Update(_)) => "iam:UpdateRole",
+            (Kind::IamRole, Delete(_)) => "iam:DeleteRole",
         })
     }
 
@@ -82,7 +103,15 @@ impl MutationContext {
             validate_segment_id(part)?;
         }
         model::hex::decode_array_lower::<32>(&self.operation_id, "invalid operation id")?;
-        let needs_revision = self.kind != Kind::Bucket
+        let function = matches!(self.kind, Kind::Function | Kind::FunctionCode);
+        if function
+            && self.dependencies.contains_key("RevisionId")
+                != matches!(self.action, Action::Update(_) | Action::Delete(_))
+        {
+            return Err(Error::Unauthorized);
+        }
+        let needs_revision = !function
+            && self.kind != Kind::Bucket
             && matches!(self.action, Action::Update(_) | Action::Delete(_));
         if needs_revision != self.expected_revision.is_some()
             || (self.kind != Kind::Table && self.expected_revision == Some(0))
@@ -166,7 +195,25 @@ pub struct EpochGuards {
     deadline: u64,
 }
 
+/// A publication writes the operation receipt and the deployment header CAS.
+pub const PUBLICATION_REGISTRY_ITEMS: usize = 2;
+
 impl EpochGuards {
+    const EPOCH_ITEMS: usize = 3;
+    /// Reserve all epoch predicates plus quarantine when no owner write covers an epoch.
+    pub const MAX_CHECKS: usize = Self::EPOCH_ITEMS + 1;
+
+    pub fn policy_advance(&self) -> Result<u64> {
+        self.policy
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or(Error::Unauthorized)
+    }
+
+    pub(super) fn policy_revision(&self) -> Option<[u8; 32]> {
+        self.policy.map(|n| ChunkId::from_bytes(&n.to_be_bytes()).0)
+    }
+
     pub(super) fn resource_revision(&self) -> Option<[u8; 32]> {
         self.resource
             .map(|n| ChunkId::from_bytes(&n.to_be_bytes()).0)
@@ -211,11 +258,12 @@ impl EpochGuards {
         lease_deadline: u64,
         mut resolve: impl FnMut(EnsurePlatformTableSpec) -> Result<TableId>,
     ) -> Result<(Vec<Write>, u64)> {
-        for (spec, sort, value) in [
+        let epochs: [_; Self::EPOCH_ITEMS] = [
             (auth_policies_spec(), "epoch", self.policy),
             (auth_resource_policies_spec(), "epoch", self.resource),
             (auth_sessions_spec(), "revocation_epoch", self.credentials),
-        ] {
+        ];
+        for (spec, sort, value) in epochs {
             let table_id = resolve(spec)?;
             let key = TableKey {
                 pk: KeyScalar::String("meta".into()),
@@ -320,6 +368,9 @@ pub enum Effect {
     Stream(crate::table::TableSchemaUpdate),
     Delete,
     Recover,
+    InspectReceipt,
+    Iam(Box<super::iam::Projection>),
+    Function(Box<super::function::Projection>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -340,6 +391,11 @@ pub enum ServiceReply {
         binding: LiveBinding,
     },
     BucketNotEmpty,
+    RecoveredFunction {
+        incarnation: String,
+        arn: String,
+        revision_id: String,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -347,6 +403,7 @@ pub enum LiveBinding {
     Bucket { generation: u64 },
     Queue { url: String, arn: String },
     Table(Box<crate::table::TableSchema>),
+    Iam { arn: String },
 }
 
 pub trait ServiceOwner: Send + Sync {
