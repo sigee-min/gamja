@@ -38,6 +38,55 @@ impl From<super::PublicationFailure> for Error {
     }
 }
 
+impl Publications {
+    /// Pin the private incarnation that authenticated this exact envelope.
+    /// Keep it out of the signed request and every durable owner descriptor.
+    pub(in crate::catalog::stack_deploy) fn admit(
+        &self,
+        scope: &Scope<'_>,
+        session: contracts::stack_rpc::publication::SigningSession,
+        c: &MutationContext,
+        intent: &Intent,
+    ) -> Result<(super::Lease, Option<super::Receipt>)> {
+        let Caller::Gateway {
+            account,
+            arn,
+            userid,
+        } = scope.principal
+        else {
+            return Err(Error::Unauthorized);
+        };
+        let db = self.db(scope, intent).map_err(unknown)?;
+        let header = self.header(&db).map_err(unknown)?;
+        let live = header.lease.as_ref().ok_or(Error::Unauthorized)?;
+        let now = self.0.router.decision_clock.now_ms();
+        // Apply can prune. Destroy can recover and retire but cannot create or update.
+        if live.holder != c.lease.holder
+            || now >= live.expires_at_ms
+            || now >= c.lease.expires_at_ms
+            || (header.destroy && matches!(c.action, Action::Create | Action::Update(_)))
+        {
+            return Err(Error::Unauthorized);
+        }
+        contracts::stack_rpc::publication::Publication {
+            session,
+            account,
+            arn,
+            userid,
+            region: scope.region,
+            target: &intent.target,
+            destroy: header.destroy,
+        }
+        .verify(&c.lease, &live.token)?;
+        let mut lease = live.clone();
+        lease.expires_at_ms = lease.expires_at_ms.min(c.lease.expires_at_ms);
+        let prior = self
+            .replay_at(scope, &lease, intent, &db, &header)
+            .map_err(unknown)?;
+        Ok((lease, prior))
+    }
+}
+
 impl ServiceOwner for Owners {
     fn execute(&self, request: ServiceCall) -> Result<ServiceReply> {
         let e = request.evaluation;
@@ -91,15 +140,15 @@ impl ServiceOwner for Owners {
             },
         };
         let svc = &self.registry;
-        let prior = svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
+        let (lease, prior) = svc.admit(&scope, e.session, &c, &intent)?;
         scope
             .guards
             .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
         if c.kind == Kind::AutoIndex {
-            return self.auto_index(&scope, &c, &intent, request.effect, prior);
+            return self.auto_index(&scope, &lease, &c, &intent, request.effect, prior);
         }
         if matches!(c.kind, Kind::Bucket | Kind::BucketPolicy) {
-            return self.bucket(&scope, &c, &intent, request.effect, prior);
+            return self.bucket(&scope, &lease, &c, &intent, request.effect, prior);
         }
         let prior = prior.map(|r| r.incarnation);
         if matches!(c.kind, Kind::RdbDatabase | Kind::RdbRole) {
@@ -122,7 +171,7 @@ impl ServiceOwner for Owners {
             let owner_digest = model::ChunkId::from_bytes(&input.body).0;
             let (id, actions) = match publication.plan(input, prior.map(|v| v.0))? {
                 Outcome::Read(reply) => {
-                    svc.replay(&scope, &c.lease, &intent).map_err(unknown)?;
+                    svc.replay(&scope, &lease, &intent).map_err(unknown)?;
                     scope
                         .guards
                         .check_deadline(svc.0.router.decision_clock.as_ref())?;
@@ -139,7 +188,7 @@ impl ServiceOwner for Owners {
             return Ok(ServiceReply::Published(
                 svc.attempt(
                     &scope,
-                    &c.lease,
+                    &lease,
                     &descriptor,
                     &super::TableParticipant(Some(actions)),
                 )?
@@ -150,7 +199,7 @@ impl ServiceOwner for Owners {
             c.kind,
             Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode | Kind::KvCluster
         ) {
-            return self.platform(&scope, &c, &intent, request.effect, prior);
+            return self.platform(&scope, &lease, &c, &intent, request.effect, prior);
         }
         let revision = || c.expected_revision.ok_or(Error::Unauthorized);
         let schema = || {
@@ -212,7 +261,7 @@ impl ServiceOwner for Owners {
                     },
                     _ => return Err(Error::Unauthorized),
                 };
-                svc.publish_queue(&self.queues, &scope, &c.lease, &intent, &change)?
+                svc.publish_queue_from(&self.queues, &scope, &lease, &intent, &change, prior)?
             }
             (Kind::Table, action, effect) => {
                 let plan = match (action, effect) {
@@ -248,7 +297,7 @@ impl ServiceOwner for Owners {
                     return Ok(ServiceReply::Published(prior.0));
                 }
                 let (plan, placement) = svc.plan_table(plan)?;
-                svc.publish_table(&scope, &c.lease, intent, plan, placement)?
+                svc.publish_table(&scope, &lease, intent, plan, placement)?
             }
             _ => return Err(Error::Unauthorized),
         };
@@ -297,6 +346,7 @@ impl Owners {
     fn auto_index(
         &self,
         scope: &Scope<'_>,
+        lease: &super::Lease,
         c: &MutationContext,
         intent: &Intent,
         effect: Effect,
@@ -359,13 +409,14 @@ impl Owners {
             .index_plan(scope, intent, c, request)?;
         let id = self
             .registry
-            .attempt(scope, &c.lease, owner.descriptor()?, &owner)?;
+            .attempt(scope, lease, owner.descriptor()?, &owner)?;
         Ok(ServiceReply::Published(id.0))
     }
 
     fn bucket(
         &self,
         scope: &Scope<'_>,
+        lease: &super::Lease,
         c: &MutationContext,
         intent: &Intent,
         effect: Effect,
@@ -448,7 +499,7 @@ impl Owners {
                 matches!(c.action, Action::Delete(_)),
             )?;
             self.catalog
-                .commit_policy(tables.clone(), scope, &c.lease, intent, parent, plan)
+                .commit_policy(tables.clone(), scope, lease, intent, parent, plan)
                 .map_err(unknown)?
                 .ok_or(Error::Unauthorized)?
         } else {
@@ -458,7 +509,7 @@ impl Owners {
                 guards: &scope.guards,
             };
             self.catalog
-                .publish_bucket(tables.clone(), scope, &c.lease, intent, &owner)
+                .publish_bucket(tables.clone(), scope, lease, intent, &owner)
                 .map_err(unknown)?
         };
         Ok(ServiceReply::Published(id.0))
@@ -469,6 +520,7 @@ impl Owners {
     fn platform(
         &self,
         scope: &Scope<'_>,
+        lease: &super::Lease,
         c: &contracts::stack_rpc::mutation::MutationContext,
         intent: &Intent,
         effect: Effect,
@@ -517,7 +569,7 @@ impl Owners {
             };
             if let Some(cluster) = cluster {
                 let revision = cluster.recover(&id.0)?;
-                svc.replay(scope, &c.lease, intent)
+                svc.replay(scope, lease, intent)
                     .map_err(unknown)?
                     .ok_or(Error::Unauthorized)?;
                 scope
@@ -562,7 +614,7 @@ impl Owners {
             if row.get(attr) != Some(&S(id.0.clone())) {
                 return Err(Error::conflict("stack incarnation changed"));
             }
-            svc.replay(scope, &c.lease, intent)
+            svc.replay(scope, lease, intent)
                 .map_err(unknown)?
                 .ok_or(Error::Unauthorized)?;
             scope
@@ -622,7 +674,7 @@ impl Owners {
         };
         let result = svc.attempt(
             scope,
-            &c.lease,
+            lease,
             &descriptor,
             &super::TableParticipant(Some(actions)),
         )?;

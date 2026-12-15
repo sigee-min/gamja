@@ -2471,7 +2471,9 @@ dependencies = [
  "bytes",
  "contracts",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
+ "gamja-agent",
  "gateway-kit",
  "getrandom 0.4.4",
  "http",
@@ -2484,6 +2486,7 @@ dependencies = [
  "model",
  "parking_lot 0.13.0",
  "pki",
+ "pool",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -2495,6 +2498,7 @@ dependencies = [
  "tower",
  "tower-test",
  "transport",
+ "volume",
 ]
 
 [[package]]
@@ -5885,6 +5889,7 @@ dependencies = [
  "gamja-gw-table",
  "gateway-kit",
  "http",
+ "id-vault",
  "model",
  "parking_lot 0.13.0",
  "pki",

@@ -692,6 +692,7 @@ fn renewal_preserves_pages_but_journal_and_takeover_invalidate_them() {
 
 #[derive(PartialEq)]
 pub(super) enum Stage {
+    Publication,
     Claims,
     Write,
 }
@@ -830,7 +831,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
     let issuer = tables.ensure_table(&idp_oidc_spec())?;
     let clusters = tables.ensure_table(&kvstore_clusters_spec())?;
     let t = target("operator");
-    let lease = acquire(&Service::new(router.clone()), &t, false);
+    let mut lease = acquire(&Service::new(router.clone()), &t, false);
     let body = br#"{"cluster_id":"orders","tls_enabled":true}"#;
     let context = wire::MutationContext {
         target: t.clone(),
@@ -922,6 +923,24 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             .with_operator(payload.into(), ch.repeat(32))
             .unwrap(),
     };
+    use contracts::stack_rpc::publication::{Publication, SigningSession};
+    let session = SigningSession::verified("operator-key")?;
+    let public = |l: &Lease| -> model::Result<_> {
+        let mut c = context.clone();
+        c.lease = l.clone();
+        c.lease.token = Publication {
+            session,
+            account: "acme",
+            arn: "arn:gamja:iam::acme:role/operator",
+            userid: "operator",
+            region: "east",
+            target: &t,
+            destroy: false,
+        }
+        .issue(l, "sealed")?;
+        Ok(c)
+    };
+    let first = public(&lease)?;
     router.put_item(&revision("a"))?;
     let stale = scope("a");
     router.put_item(&revision("b"))?;
@@ -935,6 +954,51 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert!(recover(router.as_ref()).is_err());
         let admitted = scope("b");
         assert_eq!(svc.lookup(&admitted, &descriptor.intent).unwrap(), None);
+        let mut expired = lease.clone();
+        expired.expires_at_ms = model::time::now_ms();
+        for invalid in [&context, &public(&expired)?] {
+            assert!(
+                svc.admit(&admitted, session, invalid, &descriptor.intent)
+                    .is_err()
+            );
+        }
+        let (verified, prior) = svc.admit(&admitted, session, &first, &descriptor.intent)?;
+        assert!(prior.is_none());
+        // Replace the incarnation after the proof and all participant actions
+        // have been checked, immediately before reserving the header CAS.
+        std::thread::scope(|threads| {
+            let (reached, ready) = std::sync::mpsc::channel();
+            let (resume, wait) = std::sync::mpsc::channel();
+            let publish = || svc.publish(&admitted, &verified, &descriptor, &owner);
+            let call = threads.spawn(move || {
+                PAUSE.set(Some(Pause {
+                    stage: Stage::Publication,
+                    reached,
+                    resume: wait,
+                }));
+                publish()
+            });
+            ready.recv().unwrap();
+            let registry = Service::new(router.clone());
+            invoke(
+                &registry,
+                &t,
+                Operation::ReleaseLease {
+                    lease: lease.clone(),
+                },
+            )
+            .unwrap();
+            lease = acquire(&registry, &t, false);
+            resume.send(()).unwrap();
+            assert!(call.join().unwrap().is_err());
+        });
+        assert!(recover(router.as_ref()).is_err());
+        assert!(svc.lookup(&admitted, &descriptor.intent).unwrap().is_none());
+        assert!(
+            svc.admit(&admitted, session, &first, &descriptor.intent)
+                .is_err()
+        );
+        let (lease, _) = svc.admit(&admitted, session, &public(&lease)?, &descriptor.intent)?;
         assert_eq!(
             svc.publish(&admitted, &lease, &descriptor, &owner).unwrap(),
             descriptor.incarnation
@@ -951,6 +1015,28 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert!(svc.replay(&revoked, &lease, &descriptor.intent).is_err());
         assert!(svc.publish(&revoked, &lease, &descriptor, &owner).is_err());
         let fresh = scope("c");
+        let active = public(&lease)?;
+        for invalid in [&first, &context] {
+            assert!(
+                svc.admit(&fresh, session, invalid, &descriptor.intent)
+                    .is_err()
+            );
+        }
+        assert!(
+            svc.admit(
+                &fresh,
+                SigningSession::verified("new-key")?,
+                &active,
+                &descriptor.intent
+            )
+            .is_err()
+        );
+        assert!(
+            svc.admit(&revoked, session, &active, &descriptor.intent)
+                .is_err()
+        );
+        let (_, receipt) = svc.admit(&fresh, session, &active, &descriptor.intent)?;
+        assert_eq!(receipt.unwrap().incarnation, descriptor.incarnation);
         assert_eq!(
             svc.lookup(&fresh, &descriptor.intent).unwrap(),
             Some(descriptor.incarnation.clone())

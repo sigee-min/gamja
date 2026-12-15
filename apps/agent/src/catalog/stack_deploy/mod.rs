@@ -158,16 +158,13 @@ impl Header {
         Ok(())
     }
 
-    fn check(&self, lease: &Lease, now: u64) -> Result<()> {
-        if self.lease.as_ref().is_some_and(|l| {
-            l.token == lease.token && l.holder == lease.holder && l.expires_at_ms > now
-        }) {
-            Ok(())
-        } else {
-            Err(StateError::LeaseLost {
+    fn check(&self, lease: &Lease, now: u64) -> Result<&Lease> {
+        self.lease
+            .as_ref()
+            .filter(|l| l.token == lease.token && l.holder == lease.holder && l.expires_at_ms > now)
+            .ok_or_else(|| StateError::LeaseLost {
                 holder: lease.holder.clone(),
             })
-        }
     }
     fn busy(&self, now: u64) -> Result<()> {
         if let Some(l) = &self.lease
@@ -289,7 +286,7 @@ impl Db<'_> {
                 }
                 let l = Lease {
                     holder,
-                    token: token()?,
+                    token: contracts::stack_rpc::publication::new_secret().map_err(storage)?,
                     expires_at_ms: expires(now, ttl_ms)?,
                 };
                 h.lease = Some(l.clone());

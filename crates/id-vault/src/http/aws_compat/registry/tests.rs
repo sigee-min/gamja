@@ -453,8 +453,10 @@ impl SignedPost {
 }
 
 async fn check_recovery(svc: &IdVaultService) -> Result<()> {
-    let [replay, stale, live]: [SignedPost; 3] = serde_json::from_reader(std::io::stdin()).unwrap();
+    let [replay, stale, swapped, live]: [SignedPost; 4] =
+        serde_json::from_reader(std::io::stdin()).unwrap();
     send(svc, replay.request(), StatusCode::FORBIDDEN).await;
+    send(svc, swapped.request(), StatusCode::FORBIDDEN).await;
     let body = send(svc, stale.request(), StatusCode::CONFLICT).await;
     assert!(matches!(
         stack_rpc::decode::<Reply<Registry>>(&body)?,
@@ -514,6 +516,11 @@ async fn signed_registry_restart_and_follower_promotion() -> Result<()> {
     // Reuse the holder name to prove the token itself is fenced.
     let signed = sign(acquire(true));
     let live = acquire_signed(signed.clone()).await;
+    assert_ne!(live.acquisition_id(), stale.acquisition_id());
+    let mut swapped = live.clone();
+    swapped.token = live
+        .token
+        .replace(live.sealed_token()?, stale.sealed_token()?);
     drop(svc);
     server.shutdown()?;
 
@@ -544,7 +551,12 @@ async fn signed_registry_restart_and_follower_promotion() -> Result<()> {
         };
         serde_json::to_writer(
             child.stdin.take().unwrap(),
-            &[SignedPost::capture(&signed), renew(&stale), renew(&live)],
+            &[
+                SignedPost::capture(&signed),
+                renew(&stale),
+                renew(&swapped),
+                renew(&live),
+            ],
         )
         .unwrap();
         assert!(child.wait()?.success(), "failed phase {phase}");
@@ -628,6 +640,7 @@ async fn check_boundary(
     let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body)? else {
         panic!("lease")
     };
+    let first = lease.clone();
     let renew = |ttl_ms| Request {
         target: target("secure"),
         op: Operation::RenewLease {
@@ -650,6 +663,31 @@ async fn check_boundary(
     let Ok(Response::Lease(lease)) = stack_rpc::decode::<Reply<Registry>>(&body)? else {
         panic!("renewed lease")
     };
+    assert_eq!(lease.acquisition_id(), first.acquisition_id());
+    assert!(lease.token != first.token);
+    let swapped = lease
+        .token
+        .replace(lease.sealed_token()?, first.sealed_token()?);
+    for invalid in [
+        stack_rpc::Lease {
+            token: swapped,
+            ..lease.clone()
+        },
+        stack_rpc::Lease {
+            token: lease.sealed_token()?.to_owned(),
+            ..lease.clone()
+        },
+        stack_rpc::Lease {
+            expires_at_ms: lease.expires_at_ms + 1,
+            ..lease.clone()
+        },
+    ] {
+        let check = Request {
+            target: target("secure"),
+            op: Operation::CheckLease { lease: invalid },
+        };
+        send(&svc, apply.signed(&check, service, now), deny).await;
+    }
     for op in [
         Operation::Journal {
             lease: lease.clone(),

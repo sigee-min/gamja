@@ -137,6 +137,28 @@ impl Boundary<'_> {
         .map_err(Error::backend)
     }
 
+    fn publication<'a>(
+        &'a self,
+        target: &'a StackTarget,
+        destroy: bool,
+    ) -> Result<stack_rpc::publication::Publication<'a>> {
+        let p = &self.caller.principal;
+        Ok(stack_rpc::publication::Publication {
+            session: stack_rpc::publication::SigningSession::verified(
+                self.caller
+                    .access_key_id
+                    .as_deref()
+                    .ok_or(Error::Unauthorized)?,
+            )?,
+            account: p.namespace(),
+            arn: p.arn(),
+            userid: p.userid(),
+            region: &self.svc.iam.region,
+            target,
+            destroy,
+        })
+    }
+
     fn seal(&self, scope: &[u8], value: &impl Serialize) -> Result<String> {
         let key = self
             .svc
@@ -239,7 +261,12 @@ impl Boundary<'_> {
                     // Only a successful acquisition can issue this pair. The agent
                     // still compares the original token and holder atomically
                     // against the live registry header on every operation.
-                    let (destroy, token): (bool, String) = self.open(&scope, &lease.token)?;
+                    let (destroy, token): (bool, String) =
+                        self.open(&scope, lease.sealed_token()?)?;
+                    self.publication(target, destroy)?.verify(lease, &token)?;
+                    if lease.expires_at_ms <= model::time::now_ms() {
+                        return Err(Error::Unauthorized);
+                    }
                     lease.token = token;
                     lease_scope = Some((scope, destroy));
                     write_action(destroy)
@@ -270,7 +297,13 @@ impl Boundary<'_> {
         match &mut reply {
             Ok(Response::Lease(lease)) => {
                 let (scope, destroy) = lease_scope.ok_or(Error::Unauthorized)?;
-                lease.token = self.seal(&scope, &(destroy, &lease.token))?;
+                if !matches!(req.op, AcquireLease { .. } | RenewLease { .. }) {
+                    return Err(Error::Unauthorized);
+                }
+                let sealed = self.seal(&scope, &(destroy, &lease.token))?;
+                lease.token = self
+                    .publication(&req.target, destroy)?
+                    .issue(lease, &sealed)?;
             }
             Ok(Response::Page { items, next }) => {
                 let scope = list_scope.ok_or(Error::Unauthorized)?;

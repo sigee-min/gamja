@@ -926,7 +926,7 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
         ])
         .unwrap();
     let target = StackTarget::new("acme", "shop", "main");
-    let Response::Lease(lease) =
+    let Response::Lease(mut lease) =
         transport::ext_rpc::stack::delegated_call::<stack::registry::Registry>(
             &stack.id_pool,
             &Request {
@@ -945,6 +945,26 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
     else {
         panic!("missing lease")
     };
+    // This fixture owns the private registry endpoint. Bind its lease to the
+    // same signing principal the gateway will resolve for the HTTP request.
+    let session = stack
+        .id_authority
+        .signing_session(&ak)
+        .await
+        .unwrap()
+        .unwrap();
+    let principal = session.authz_principal().unwrap();
+    lease.token = contracts::stack_rpc::publication::Publication {
+        session: contracts::stack_rpc::publication::SigningSession::verified(&ak).unwrap(),
+        account: principal.namespace(),
+        arn: principal.arn(),
+        userid: principal.userid(),
+        region: "us-east-1",
+        target: &target,
+        destroy: false,
+    }
+    .issue(&lease, "fixture-ciphertext")
+    .unwrap();
     let api = stack.pod_a.api_addr();
     let edge = ClusterTlsReloader::new()
         .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)

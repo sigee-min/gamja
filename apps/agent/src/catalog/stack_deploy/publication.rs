@@ -90,6 +90,18 @@ impl From<StateError> for PublicationFailure {
 
 type Attempt<T> = std::result::Result<T, PublicationFailure>;
 
+impl Header {
+    fn check_publication(&self, lease: &Lease, now: u64) -> Result<u64> {
+        if now >= lease.expires_at_ms {
+            return Err(StateError::LeaseLost {
+                holder: lease.holder.clone(),
+            });
+        }
+        let live = self.check(lease, now)?;
+        Ok(live.expires_at_ms.min(lease.expires_at_ms))
+    }
+}
+
 impl Publications {
     pub fn new(router: Arc<MicroStoreTableRouter>) -> Self {
         Self(Service::new(router))
@@ -201,15 +213,26 @@ impl Publications {
     ) -> Result<Option<Receipt>> {
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
-        h.check(lease, self.0.router.decision_clock.now_ms())?;
-        let receipt = self.receipt(&db, &h, scope.region, intent)?;
-        let current = self.header(&db)?;
-        current.check(lease, self.0.router.decision_clock.now_ms())?;
+        self.replay_at(scope, lease, intent, &db, &h)
+    }
+
+    fn replay_at(
+        &self,
+        scope: &Scope<'_>,
+        lease: &Lease,
+        intent: &Intent,
+        db: &Db<'_>,
+        h: &Header,
+    ) -> Result<Option<Receipt>> {
+        h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
+        let receipt = self.receipt(db, h, scope.region, intent)?;
+        let current = self.header(db)?;
+        current.check_publication(lease, self.0.router.decision_clock.now_ms())?;
         if current.etag != h.etag {
             return Err(storage("deployment changed during replay"));
         }
         if receipt.is_some() && scope.guards.is_operator() {
-            self.publish_under_header(scope, &db, &current, lease.expires_at_ms, None)?;
+            self.publish_under_header(scope, db, &current, lease.expires_at_ms, None)?;
         }
         Ok(receipt)
     }
@@ -250,7 +273,7 @@ impl Publications {
         use contracts::table::platform_specs::auth_resource_policies_spec;
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
-        h.check(lease, self.0.router.decision_clock.now_ms())?;
+        let deadline = h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
         if intent.address.kind != stack::engine::ResourceKind::BucketPolicy
             || bucket.name != intent.name.as_str()
             || self.receipt(&db, &h, scope.region, intent)?.is_some()
@@ -264,11 +287,6 @@ impl Publications {
         {
             return Err(storage("invalid policy close"));
         }
-        let deadline = h
-            .lease
-            .as_ref()
-            .ok_or_else(|| storage("missing lease"))?
-            .expires_at_ms;
         self.publish_under_header(
             scope,
             &db,
@@ -346,19 +364,14 @@ impl Publications {
             return Err(storage("invalid publication scope or incarnation").into());
         }
         let mut h = self.header(&db)?;
-        h.check(lease, self.0.router.decision_clock.now_ms())?;
-        let deadline = h
-            .lease
-            .as_ref()
-            .ok_or_else(|| storage("missing lease"))?
-            .expires_at_ms;
+        let deadline = h.check_publication(lease, self.0.router.decision_clock.now_ms())?;
         let binding = digest(descriptor)?;
         if let Some(r) = self.receipt(&db, &h, scope.region, intent)? {
             if r.binding != binding || r.incarnation != descriptor.incarnation {
                 return Err(storage("publication descriptor conflict").into());
             }
             let current = self.header(&db)?;
-            current.check(lease, self.0.router.decision_clock.now_ms())?;
+            current.check_publication(lease, self.0.router.decision_clock.now_ms())?;
             if current.deployment != h.deployment {
                 return Err(storage("deployment replaced").into());
             }
@@ -426,6 +439,8 @@ impl Publications {
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
         let mut rejected_expired = false;
+        #[cfg(test)]
+        super::tests::pause(super::tests::Stage::Publication);
         let result = Table2pcCoordinator::publish_before(
             &PlatformTx(&self.0.router),
             &req,

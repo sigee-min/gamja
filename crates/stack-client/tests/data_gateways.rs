@@ -302,7 +302,9 @@ pki_dir={pki:?}"
         },
     )?;
     let edge_addr = edge.addr;
-    let client = async |name: &str, actions: &str| -> TestResult<Arc<PublicClient>> {
+    let client = async |name: &str,
+                        actions: &str|
+           -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
         let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
             name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
             policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":contracts::iam_actions::sts::ASSUME_ROLE,"Resource":"*"}]}).to_string()),
@@ -335,15 +337,19 @@ pki_dir={pki:?}"
             session_token: Some(sts.session_token.into()),
             expires_at: Some(sts.expiration),
         };
-        Ok(Arc::new(PublicClient::new(
-            &format!("http://{edge_addr}"),
-            REGION,
-            Arc::new(Caller(creds)),
-            log.clone(),
-            HttpClient::new(HttpClientConfig::default())?,
-        )?))
+        let caller = Arc::new(Caller(creds));
+        Ok((
+            Arc::new(PublicClient::new(
+                &format!("http://{edge_addr}"),
+                REGION,
+                caller.clone(),
+                log.clone(),
+                HttpClient::new(HttpClientConfig::default())?,
+            )?),
+            caller,
+        ))
     };
-    let api = client(
+    let (api, caller) = client(
         if matches!(restart, Some((_, true))) {
             "successor"
         } else {
@@ -353,7 +359,7 @@ pki_dir={pki:?}"
     )
     .await?;
     let drivers = DriverSet::standard(api.clone());
-    let (cert, key) = material(PeerRole::CliAdmin, "cli-1")?;
+    let (cert, key) = material(PeerRole::IdVault, "vault-1")?;
     let pool = AgentPool::direct(
         AgentEndpoint::direct(addr),
         AgentPoolConfig::mtls(ca, &cert, &key)?,
@@ -366,11 +372,51 @@ pki_dir={pki:?}"
             &contracts::authz::Arn::s3_object("shop-assets", "*").to_aws_arn(),
         );
     gzip.write_all(spec.as_bytes())?;
-    let state = StackRegistryClient::new(pool, gzip.finish()?);
+    let vault_tables = Arc::new(pool.pooled_platform_table());
+    let ids = id_vault::tables::ensure_vault_tables(vault_tables.as_ref(), vault_tables.as_ref())?;
+    let vault = id_vault::IdVaultService::new(
+        id_vault::tables::VaultStore::new(vault_tables, ids),
+        authority.clone(),
+        Arc::new(id_vault::crypto::StaticAutoUnseal::from_bytes([42; 32])),
+        Default::default(),
+        None,
+    )
+    .with_stack_pool(pool);
+    vault.bootstrap_auto_unseal()?;
+    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let registry = PublicClient::new(
+        &format!("http://{}", listener.local_addr()?),
+        REGION,
+        caller,
+        Arc::new(auth::sigv4::SigV4Signer),
+        HttpClient::new(HttpClientConfig::default())?,
+    )?;
+    let (stop, rx) = tokio::sync::watch::channel(false);
+    let http = tokio::spawn(gateway_kit::http::serve_api_http(
+        listener,
+        None,
+        gateway_kit::http::HttpServerConfig::api(
+            8,
+            Duration::from_secs(5),
+            Duration::from_millis(200),
+        ),
+        rx,
+        move |request, peer| {
+            id_vault::http::handle_hyper_request(
+                vault.clone(),
+                request,
+                peer.map(|addr| addr.ip()),
+                None,
+            )
+        },
+    ));
+    let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
     let shutdown = async move || -> TestResult {
+        stop.send(true)?;
+        http.await??;
         edge.stop().await;
         s3.shutdown().await?;
         table.shutdown().await?;
@@ -459,7 +505,7 @@ pki_dir={pki:?}"
                 .next()
                 .unwrap()
                 .lease
-                .token,
+                .acquisition_id(),
             addr,
             PendingOp::Create,
         ))?;
@@ -777,8 +823,11 @@ name="shop-race"
         .await?;
     }
 
-    let reader =
-        DriverSet::standard(client("reader", contracts::iam_actions::s3::LIST_BUCKET).await?);
+    let reader = DriverSet::standard(
+        client("reader", contracts::iam_actions::s3::LIST_BUCKET)
+            .await?
+            .0,
+    );
     let denied = graph(
         r#"apiVersion="stack.gamja.io/v1alpha1"
 name="shop"
@@ -857,7 +906,8 @@ async fn publish_lost(
         state,
     );
     let op = PendingOp::Create;
-    let operation_id = canonical_json_digest(&(target, &original.1.token, &node.addr, &op))?;
+    let operation_id =
+        canonical_json_digest(&(target, original.1.acquisition_id(), &node.addr, &op))?;
     let pending = Pending {
         addr: node.addr.clone(),
         physical: node.physical.clone(),

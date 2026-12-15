@@ -12,6 +12,7 @@ use contracts::{
 use model::{Error, Result};
 
 pub struct StackAllow {
+    session: contracts::stack_rpc::publication::SigningSession,
     caller: Principal,
     region: String,
     context: MutationContext,
@@ -22,6 +23,7 @@ pub struct StackAllow {
 impl StackAllow {
     pub fn into_evaluation(self) -> contracts::stack_rpc::mutation::Evaluated {
         contracts::stack_rpc::mutation::Evaluated {
+            session: self.session,
             account: self.caller.namespace().to_owned(),
             arn: self.caller.arn().to_owned(),
             userid: self.caller.userid().to_owned(),
@@ -298,6 +300,7 @@ impl Authority {
             Some((issuer, directory)) => guards.with_operator(issuer, directory)?,
         };
         Ok(StackAllow {
+            session: contracts::stack_rpc::publication::SigningSession::verified(&access)?,
             caller: caller.clone(),
             region: region.to_owned(),
             context,

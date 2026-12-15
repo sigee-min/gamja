@@ -492,6 +492,7 @@ impl EpochGuards {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Evaluated {
+    pub session: super::publication::SigningSession,
     pub account: String,
     pub arn: String,
     pub userid: String,
