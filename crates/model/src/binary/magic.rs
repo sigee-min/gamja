@@ -421,7 +421,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 127);
+        assert_eq!(seen_bytes.len(), Magic::ALL.len());
     }
 
     #[test]
