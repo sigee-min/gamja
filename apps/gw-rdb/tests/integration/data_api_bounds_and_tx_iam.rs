@@ -9,7 +9,6 @@ use crate::common;
 
 use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    sigv4::{SigV4Credentials, sha256_hex},
     sts::assume::AssumeRoleRequest,
 };
 use bytes::Bytes;
@@ -32,7 +31,7 @@ use gateway_kit::{PlaneBudgetLimits, PlaneIsolation, PlaneIsolationLimits, plane
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, SizeHint};
-use model::time::{format_amz_date, now_secs};
+use model::time::now_secs;
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
@@ -337,141 +336,18 @@ async fn data_api_releases_budget_immediately_on_request_cancellation() {
 #[tokio::test]
 async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
     let stack = LiveRdbStack::start().await;
-    let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
-    let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
 
     let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
     let (alice_ak, alice_sk) = mint_akia_key(&stack.authority(), "rdb-tx-alice", policy).await;
     let (bob_ak, bob_sk) = mint_akia_key(&stack.authority(), "rdb-tx-bob", policy).await;
 
-    // Caller A (alice) opens a transaction.
-    let (st, _, begin_json) = send_rds_data_request(
+    assert_transaction_owner(
         &stack,
-        stack.gw.data_api_addr(),
-        "/BeginTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres"
-        }),
-        &alice_ak,
-        &alice_sk,
-        None,
+        "cross-caller",
+        (&alice_ak, &alice_sk, None),
+        (&bob_ak, &bob_sk, None),
     )
     .await;
-    assert_eq!(st, 200, "alice BeginTransaction failed: {begin_json}");
-    let tx_id = begin_json["transactionId"].as_str().unwrap().to_owned();
-    assert!(tx_id.starts_with("tx-"));
-
-    // Caller B (bob) must be rejected with 403 AccessDeniedException on all tx operations.
-    let (st, err_type, _) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "SELECT 1"
-        }),
-        &bob_ak,
-        &bob_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 403);
-    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
-
-    let (st, err_type, _) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/BatchExecute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "SELECT 1",
-            "parameterSets": [[]]
-        }),
-        &bob_ak,
-        &bob_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 403);
-    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
-
-    let (st, err_type, _) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/CommitTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_id
-        }),
-        &bob_ak,
-        &bob_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 403);
-    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
-
-    let (st, err_type, _) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/RollbackTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_id
-        }),
-        &bob_ak,
-        &bob_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 403);
-    assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
-
-    // Caller A (alice) can still execute and commit her own transaction cleanly.
-    let (st, _, exec_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "SELECT 1"
-        }),
-        &alice_ak,
-        &alice_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "alice Execute failed: {exec_json}");
-
-    let (st, _, commit_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/CommitTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_id
-        }),
-        &alice_ak,
-        &alice_sk,
-        None,
-    )
-    .await;
-    assert_eq!(st, 200, "alice CommitTransaction failed: {commit_json}");
-
     stack.shutdown().await;
 }
 
@@ -479,8 +355,6 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principal() {
     let stack = LiveRdbStack::start().await;
     let authority = stack.authority();
-    let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
-    let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres";
 
     let role_name = "rdb-tx-shared-sts-role";
     let role_arn = format!("arn:gamja:iam::root:role/{role_name}");
@@ -595,114 +469,60 @@ async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principa
         .to_owned();
     let b_tok = sts_b.credentials.session_token;
 
-    // Session A opens a transaction.
-    let (st, _, begin_json) = send_rds_data_request(
+    assert_transaction_owner(
         &stack,
-        stack.gw.data_api_addr(),
-        "/BeginTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres"
-        }),
-        &a_ak,
-        &a_sk,
-        Some(&a_tok),
+        "cross-STS session",
+        (&a_ak, &a_sk, Some(&a_tok)),
+        (&b_ak, &b_sk, Some(&b_tok)),
     )
     .await;
-    assert_eq!(st, 200, "sts_a BeginTransaction failed: {begin_json}");
-    let tx_id = begin_json["transactionId"].as_str().unwrap().to_owned();
-
-    // Session B (same credential.principal + namespace, distinct STS session userid) must be denied.
-    for (path, body) in [
-        (
-            "/Execute",
-            json!({
-                "resourceArn": resource_arn,
-                "secretArn": secret_arn,
-                "database": "postgres",
-                "transactionId": tx_id,
-                "sql": "SELECT 1"
-            }),
-        ),
-        (
-            "/BatchExecute",
-            json!({
-                "resourceArn": resource_arn,
-                "secretArn": secret_arn,
-                "database": "postgres",
-                "transactionId": tx_id,
-                "sql": "SELECT 1",
-                "parameterSets": [[]]
-            }),
-        ),
-        (
-            "/CommitTransaction",
-            json!({
-                "resourceArn": resource_arn,
-                "secretArn": secret_arn,
-                "transactionId": tx_id
-            }),
-        ),
-        (
-            "/RollbackTransaction",
-            json!({
-                "resourceArn": resource_arn,
-                "secretArn": secret_arn,
-                "transactionId": tx_id
-            }),
-        ),
-    ] {
-        let (st, err_type, resp) = send_rds_data_request(
-            &stack,
-            stack.gw.data_api_addr(),
-            path,
-            &body,
-            &b_ak,
-            &b_sk,
-            Some(&b_tok),
-        )
-        .await;
-        assert_eq!(st, 403, "{path} should reject cross-STS session: {resp}");
-        assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
-    }
-
-    // Session A can still execute and commit its own transaction.
-    let (st, _, exec_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/Execute",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "database": "postgres",
-            "transactionId": tx_id,
-            "sql": "SELECT 1"
-        }),
-        &a_ak,
-        &a_sk,
-        Some(&a_tok),
-    )
-    .await;
-    assert_eq!(st, 200, "sts_a Execute failed: {exec_json}");
-
-    let (st, _, commit_json) = send_rds_data_request(
-        &stack,
-        stack.gw.data_api_addr(),
-        "/CommitTransaction",
-        &json!({
-            "resourceArn": resource_arn,
-            "secretArn": secret_arn,
-            "transactionId": tx_id
-        }),
-        &a_ak,
-        &a_sk,
-        Some(&a_tok),
-    )
-    .await;
-    assert_eq!(st, 200, "sts_a CommitTransaction failed: {commit_json}");
-
     stack.shutdown().await;
+}
+
+async fn assert_transaction_owner(
+    stack: &LiveRdbStack,
+    case: &str,
+    owner: (&str, &str, Option<&str>),
+    other: (&str, &str, Option<&str>),
+) {
+    let request = async |path: &str,
+                         body: &serde_json::Value,
+                         (ak, sk, token): (&str, &str, Option<&str>)| {
+        send_rds_data_request(stack, stack.gw.data_api_addr(), path, body, ak, sk, token).await
+    };
+    let mut context = json!({
+        "resourceArn":"arn:aws:rds:us-east-1:000000000000:cluster:default",
+        "secretArn":"arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres",
+        "database":"postgres"
+    });
+    let (st, _, begin) = request("/BeginTransaction", &context, owner).await;
+    assert_eq!(st, 200, "{case} begin: {begin}");
+    let id = begin["transactionId"].as_str().unwrap();
+    assert!(id.starts_with("tx-"), "{case}");
+    context["transactionId"] = json!(id);
+    let mut execute = context.clone();
+    execute["sql"] = json!("SELECT 1");
+    let mut batch = execute.clone();
+    batch["parameterSets"] = json!([[]]);
+    context.as_object_mut().unwrap().remove("database");
+    for (path, body) in [
+        ("/Execute", &execute),
+        ("/BatchExecute", &batch),
+        ("/CommitTransaction", &context),
+        ("/RollbackTransaction", &context),
+    ] {
+        let (st, err, resp) = request(path, body, other).await;
+        assert_eq!(st, 403, "{case} {path}: {resp}");
+        assert_eq!(
+            err.as_deref(),
+            Some("AccessDeniedException"),
+            "{case} {path}"
+        );
+    }
+    for (path, body) in [("/Execute", &execute), ("/CommitTransaction", &context)] {
+        let (st, _, resp) = request(path, body, owner).await;
+        assert_eq!(st, 200, "{case} owner {path}: {resp}");
+    }
 }
 
 struct FailingSecretResolver {
@@ -744,46 +564,19 @@ fn signed_request(
     signed_at: u64,
 ) -> Request<Full<Bytes>> {
     let body = serde_json::to_vec(body_json).unwrap();
-    let payload_hash = sha256_hex(&body);
-    let host = "127.0.0.1:8086";
-    let amz_date = format_amz_date(signed_at);
-    let mut headers = vec![
-        ("host", host),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date.as_str()),
-    ];
-    if let Some(header) = stack_header {
-        headers.push((contracts::headers::STACK_MUTATION, header));
-    }
-    let auth_header = auth::sigv4::sign_v4(
-        SigV4Credentials {
-            access_key,
-            secret_key,
-            region: "us-east-1",
-            service: "rds-data",
-        },
-        "POST",
+    let extra = stack_header.map(|value| (contracts::headers::STACK_MUTATION, value));
+    common::data_request(
         path,
-        "",
-        &headers,
-        &amz_date,
-        &payload_hash,
-    );
-    let mut builder = Request::builder();
-    if let Some(header) = stack_header {
-        builder = builder.header(contracts::headers::STACK_MUTATION, header);
-    }
-    builder
-        .method(Method::POST)
-        .uri(path)
-        .header(header::HOST, host)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, body.len().to_string())
-        .header("x-amz-date", amz_date)
-        .header("x-amz-content-sha256", payload_hash)
-        .header(header::AUTHORIZATION, auth_header)
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+        &body,
+        "127.0.0.1:8086",
+        access_key,
+        secret_key,
+        extra.as_slice(),
+        signed_at,
+    )
+    .header(header::CONTENT_LENGTH, body.len())
+    .body(Full::new(Bytes::from(body)))
+    .unwrap()
 }
 
 #[tokio::test]
@@ -1126,20 +919,24 @@ async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot
         "secretArn": secret_arn,
         "database": "postgres"
     });
-    let resp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_request(
-            "/BeginTransaction",
-            &begin_body,
-            &owner_ak,
-            &owner_sk,
-        ))
-        .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let tx_1 = read_json_body(resp).await["transactionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(backend.active_len(), 1);
+    let begin = async || {
+        let response = Arc::clone(&app)
+            .handle_http_body(signed_data_api_request(
+                "/BeginTransaction",
+                &begin_body,
+                &owner_ak,
+                &owner_sk,
+            ))
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = read_json_body(response).await["transactionId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(backend.active_len(), 1);
+        id
+    };
+    let tx_1 = begin().await;
 
     // While the sole slot is occupied, a second BeginTransaction fails with the bounded slot cap.
     let cap_resp = Arc::clone(&app)
@@ -1205,20 +1002,7 @@ async fn data_api_denied_rollback_aborts_owner_tx_only_and_releases_bounded_slot
     );
 
     // Slot was released, so a fresh BeginTransaction succeeds immediately under max_slots = 1.
-    let resp = Arc::clone(&app)
-        .handle_http_body(signed_data_api_request(
-            "/BeginTransaction",
-            &begin_body,
-            &owner_ak,
-            &owner_sk,
-        ))
-        .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let tx_2 = read_json_body(resp).await["transactionId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert_eq!(backend.active_len(), 1);
+    let tx_2 = begin().await;
 
     // (b) Denied rollback naming another principal's transaction returns AccessDenied and leaves it active.
     let rb_2 = json!({

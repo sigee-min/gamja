@@ -10,7 +10,6 @@
 
 use crate::common;
 
-use auth::sigv4::{SigV4Credentials, sha256_hex};
 use bytes::Bytes;
 use common::{LiveRdbStack, mint_akia_key};
 use contracts::{
@@ -29,20 +28,15 @@ use gamja_gw_rdb::{
     auth::RdsDataVerifier,
     data_api::{DataApiOptions, RdsDataApiApp},
 };
-use http::{Method, Request, StatusCode, header};
+use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use model::{
     binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
-    time::{format_amz_date, now_secs},
+    time::now_secs,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-};
-use tokio_rustls::{TlsConnector, rustls::pki_types::ServerName};
+use std::{sync::Arc, time::Duration};
 use transport::{AgentEndpoint, AgentPool, AgentPoolConfig, bootstrap::load_committed_pki};
 use volume::KvOp;
 use zeroize::Zeroizing;
@@ -235,37 +229,9 @@ async fn post_execute(
     extra_headers: &[(&str, &str)],
 ) -> (StatusCode, http::HeaderMap, Bytes) {
     let raw = serde_json::to_vec(&body).unwrap();
-    let payload_hash = sha256_hex(&raw);
-    let host = "127.0.0.1:8086";
-    let amz_date = format_amz_date(now_secs());
-    let signed_headers = [
-        ("host", host),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date.as_str()),
-    ];
-    let auth_header = auth::sigv4::sign_v4(
-        SigV4Credentials {
-            access_key: ak,
-            secret_key: sk,
-            region: "us-east-1",
-            service: "rds-data",
-        },
-        "POST",
-        "/Execute",
-        "",
-        &signed_headers,
-        &amz_date,
-        &payload_hash,
-    );
-    let mut builder = Request::builder()
-        .method(Method::POST)
-        .uri("/Execute")
-        .header(header::HOST, host)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::CONTENT_LENGTH, raw.len().to_string())
-        .header("x-amz-date", amz_date)
-        .header("x-amz-content-sha256", payload_hash)
-        .header(header::AUTHORIZATION, auth_header);
+    let mut builder =
+        crate::common::data_request("/Execute", &raw, "127.0.0.1:8086", ak, sk, &[], now_secs())
+            .header(http::header::CONTENT_LENGTH, raw.len());
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }
@@ -275,93 +241,6 @@ async fn post_execute(
     let hdrs = resp.headers().clone();
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     (status, hdrs, bytes)
-}
-
-async fn post_live_execute(
-    stack: &LiveRdbStack,
-    addr: SocketAddr,
-    ak: &str,
-    sk: &str,
-    body_json: &Value,
-    extra_headers: &[(&str, &str)],
-) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    let body = serde_json::to_vec(body_json).unwrap();
-    let payload_hash = sha256_hex(&body);
-    let host = addr.to_string();
-    let amz_date = format_amz_date(now_secs());
-    let signed = [
-        ("host", host.as_str()),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date.as_str()),
-    ];
-    let auth_header = auth::sigv4::sign_v4(
-        SigV4Credentials {
-            access_key: ak,
-            secret_key: sk,
-            region: "us-east-1",
-            service: "rds-data",
-        },
-        "POST",
-        "/Execute",
-        "",
-        &signed,
-        &amz_date,
-        &payload_hash,
-    );
-    let mut req = format!(
-        "POST /Execute HTTP/1.1\r\n\
-         Host: {host}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         X-Amz-Date: {amz_date}\r\n\
-         X-Amz-Content-Sha256: {payload_hash}\r\n\
-         Authorization: {auth_header}\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("Connection: close\r\n\r\n");
-
-    let material = pki::tls::ClusterPeerMaterial::from_pem(
-        &stack.edge_cert_pem,
-        &stack.edge_key_pem,
-        &stack.ca_pem,
-    )
-    .unwrap();
-    let mut cfg = (*material.client_config().unwrap()).clone();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let mut stream = TlsConnector::from(Arc::new(cfg))
-        .connect(ServerName::try_from("localhost").unwrap(), tcp)
-        .await
-        .unwrap();
-    stream.write_all(req.as_bytes()).await.unwrap();
-    stream.write_all(&body).await.unwrap();
-    stream.flush().await.unwrap();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = std::str::from_utf8(&raw[..split]).unwrap();
-    let status: u16 = head
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .nth(1)
-        .unwrap()
-        .parse()
-        .unwrap();
-    let resp_headers = head
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let (k, v) = line.split_once(':')?;
-            Some((k.trim().to_ascii_lowercase(), v.trim().to_owned()))
-        })
-        .collect();
-    (status, resp_headers, raw[split + 4..].to_vec())
 }
 
 fn execute_body(sql: &str) -> Value {
@@ -566,8 +445,15 @@ async fn result_cap<const TOTAL_ROWS: usize>() {
         if format_json {
             request["formatRecordsAs"] = json!("JSON");
         }
-        let (status, response_headers, body) =
-            post_live_execute(&stack, addr, &ak, &sk, &request, &headers).await;
+        let (status, response_headers, body) = crate::common::live_data_request(
+            &stack,
+            addr,
+            "/Execute",
+            &request,
+            (&ak, &sk, None),
+            &headers,
+        )
+        .await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert!(
             response_headers
@@ -592,15 +478,15 @@ async fn result_cap<const TOTAL_ROWS: usize>() {
         }
     }
 
-    let (status, response_headers, body) = post_live_execute(
+    let (status, response_headers, body) = crate::common::live_data_request(
         &stack,
         addr,
-        &ak,
-        &sk,
+        "/Execute",
         &execute_body(&format!(
             "SELECT id, body FROM five_million_table WHERE id > {} ORDER BY id ASC LIMIT 10",
             TOTAL_ROWS - 10
         )),
+        (&ak, &sk, None),
         &[(headers::RDB_RESULT_MAX_ROWS, "10")],
     )
     .await;

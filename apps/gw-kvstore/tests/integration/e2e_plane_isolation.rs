@@ -29,8 +29,7 @@ use gateway_kit::{
     },
 };
 use http::{Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use http_body_util::Full;
 use kvstore::{KvEngine, PubSubBroker, PubSubConfig, RespValue, pubsub::PUBSUB_MAX_CLOCK_SKEW_MS};
 use model::time::{SystemClock, now_secs};
 use serde_json::{Value, json};
@@ -41,25 +40,7 @@ use std::{
 };
 use tokio::net::TcpStream;
 
-async fn fetch_metrics(addr: SocketAddr) -> String {
-    let stream = TcpStream::connect(addr).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/metrics")
-        .header(header::HOST, addr.to_string())
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    String::from_utf8(body.to_vec()).unwrap()
-}
+use gateway_kit::http::test_support::fetch_metrics;
 
 fn edge_reloader(stack: &LiveKvStoreStack) -> ClusterTlsSlot {
     ClusterTlsReloader::new()

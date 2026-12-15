@@ -5,30 +5,22 @@
 
 use crate::common;
 
-use auth::sigv4::{SIGV4_ALGORITHM, derive_signing_key};
 use bytes::Bytes;
 use common::{
     LiveKvStoreStack, PresignTokenParams, RespTestClient, create_oidc_role_in_ns,
     generate_kvstore_auth_token, mint_akia_key_in_ns,
 };
 use contracts::authz::Arn;
-use hmac::{Hmac, KeyInit, Mac};
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use kvstore::RespValue;
-use model::time::{format_amz_date, now_secs};
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+use gateway_kit::http::{
+    ClusterTlsReloader, ClusterTlsSlot,
+    test_support::{SignedCall, h2_connect_at},
 };
+use http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Full};
+use kvstore::RespValue;
+use model::time::now_secs;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-
-type HmacSha256 = Hmac<Sha256>;
+use std::net::SocketAddr;
 
 struct SigV4Creds<'a> {
     service: &'a str,
@@ -36,125 +28,15 @@ struct SigV4Creds<'a> {
     sk: &'a str,
 }
 
-struct MtlsMaterial<'a> {
-    ca_pem: &'a [u8],
-    cert_pem: &'a [u8],
-    key_pem: &'a [u8],
-}
-
-fn build_mtls_connector(
-    ca_pem: &[u8],
-    cert_pem: &[u8],
-    key_pem: &[u8],
-    alpn: &[&[u8]],
-) -> TlsConnector {
-    let mut roots = RootCertStore::empty();
-    for c in CertificateDer::pem_slice_iter(ca_pem) {
-        roots.add(c.unwrap()).unwrap();
-    }
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
-        .map(Result::unwrap)
-        .collect();
-    let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
-    let mut cfg = ClientConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_client_auth_cert(certs, key)
-        .unwrap();
-    cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    TlsConnector::from(Arc::new(cfg))
-}
-
-fn sign_sigv4_headers(
-    method: &str,
-    path: &str,
-    host: &str,
-    body: &[u8],
-    creds: &SigV4Creds<'_>,
-    extra_headers: &[(&str, &str)],
-) -> HeaderMap {
-    let amz_date = format_amz_date(now_secs());
-    let date_stamp = &amz_date[..8];
-    let payload_hash = model::hex::encode(&Sha256::digest(body));
-
-    let mut headers = HeaderMap::new();
-    headers.insert(header::HOST, HeaderValue::from_str(host).unwrap());
-    headers.insert(
-        HeaderName::from_static("x-amz-date"),
-        HeaderValue::from_str(&amz_date).unwrap(),
-    );
-    headers.insert(
-        HeaderName::from_static("x-amz-content-sha256"),
-        HeaderValue::from_str(&payload_hash).unwrap(),
-    );
-    for &(k, v) in extra_headers {
-        headers.insert(
-            HeaderName::from_bytes(k.as_bytes()).unwrap(),
-            HeaderValue::from_str(v).unwrap(),
-        );
-    }
-
-    let mut signed: Vec<(String, String)> = headers
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_ascii_lowercase(),
-                v.to_str().unwrap().trim().to_owned(),
-            )
-        })
-        .collect();
-    signed.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let canonical_headers: String = signed.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
-    let signed_headers: String = signed
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .collect::<Vec<_>>()
-        .join(";");
-    let canonical_req =
-        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
-    let req_hash = model::hex::encode(&Sha256::digest(canonical_req.as_bytes()));
-    let scope = format!("{date_stamp}/us-east-1/{}/aws4_request", creds.service);
-    let string_to_sign = format!("{SIGV4_ALGORITHM}\n{amz_date}\n{scope}\n{req_hash}");
-    let key = derive_signing_key(creds.sk, date_stamp, "us-east-1", creds.service);
-    let mut mac = HmacSha256::new_from_slice(key.as_slice()).unwrap();
-    mac.update(string_to_sign.as_bytes());
-    let sig = model::hex::encode(&mac.finalize().into_bytes());
-    let auth_val = format!(
-        "{SIGV4_ALGORITHM} Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
-        creds.ak
-    );
-    headers.insert(
-        header::AUTHORIZATION,
-        HeaderValue::from_str(&auth_val).unwrap(),
-    );
-    headers
-}
-
 async fn send_h2_mtls(
     addr: SocketAddr,
-    tls_mat: &MtlsMaterial<'_>,
+    client: &ClusterTlsSlot,
     method: Method,
     uri: &str,
     headers: HeaderMap,
     body: Vec<u8>,
 ) -> (StatusCode, Vec<u8>) {
-    let connector =
-        build_mtls_connector(tls_mat.ca_pem, tls_mat.cert_pem, tls_mat.key_pem, &[b"h2"]);
-    let tcp = TcpStream::connect(addr).await.unwrap();
-    let tls = connector
-        .connect(ServerName::try_from("127.0.0.1").unwrap(), tcp)
-        .await
-        .unwrap();
-    let (mut sender, conn) =
-        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
-            .await
-            .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
+    let mut sender = h2_connect_at(client, addr, "127.0.0.1").await;
     let mut req = Request::builder()
         .method(method)
         .uri(format!("https://{addr}{uri}"))
@@ -184,11 +66,9 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     let stack = LiveKvStoreStack::start().await;
     let api_addr = stack.pod_a.api_addr();
     let host = api_addr.to_string();
-    let edge_tls = MtlsMaterial {
-        ca_pem: &stack.ca_pem,
-        cert_pem: &stack.edge_cert_pem,
-        key_pem: &stack.edge_key_pem,
-    };
+    let edge_tls = ClusterTlsReloader::new()
+        .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+        .unwrap();
 
     // Tenant A uses an AWS `elasticache:*` / `arn:aws:elasticache:...` policy.
     let acme_aws_policy = r#"{
@@ -361,13 +241,45 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         sk: &beta_sk,
     };
 
+    // Query and JSON use the same signed path. Keep the signing service
+    // explicit because the native and compatibility APIs accept different scopes.
+    let elasticache = async |credentials: &SigV4Creds<'_>, body: Vec<u8>, action: Option<&str>| {
+        let target;
+        let headers: &[(&str, &str)] = if let Some(action) = action {
+            target = format!("AmazonElastiCache.{action}");
+            &[
+                ("content-type", "application/x-amz-json-1.1"),
+                ("x-amz-target", &target),
+            ]
+        } else {
+            &[("content-type", "application/x-www-form-urlencoded")]
+        };
+        let signed = SignedCall {
+            method: Method::POST,
+            path: "/",
+            service: credentials.service,
+            region: "us-east-1",
+            headers,
+            body: &body,
+        }
+        .signed_builder(&host, credentials.ak, credentials.sk, now_secs())
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0
+        .headers;
+        send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", signed, body).await
+    };
+
     // 1. mTLS PeerRole::Edge allowlist: wrong role (GatewayS3) is rejected fail-closed with 403.
     {
-        let wrong_tls = MtlsMaterial {
-            ca_pem: &stack.ca_pem,
-            cert_pem: &stack.wrong_role_cert_pem,
-            key_pem: &stack.wrong_role_key_pem,
-        };
+        let wrong_tls = ClusterTlsReloader::new()
+            .install_material(
+                &stack.wrong_role_cert_pem,
+                &stack.wrong_role_key_pem,
+                &stack.ca_pem,
+            )
+            .unwrap();
         let (st, _) = send_h2_mtls(
             api_addr,
             &wrong_tls,
@@ -434,16 +346,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
 
     // 3. Immediately visible via AWS ElastiCache Query XML DescribeCacheClusters (SigV4 "elasticache").
     let query_body = b"Action=DescribeCacheClusters&CacheClusterId=native-c1".to_vec();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &query_body,
-        &acme_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, xml_bytes) =
-        send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, query_body).await;
+    let (st, xml_bytes) = elasticache(&acme_ec, query_body, None).await;
     assert_eq!(
         st,
         StatusCode::OK,
@@ -466,18 +369,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         "Tags": [{ "Key": "tier", "Value": "gold" }]
     }))
     .unwrap();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &ec_create,
-        &acme_kv,
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AmazonElastiCache.CreateCacheCluster"),
-        ],
-    );
-    let (st, ec_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, ec_create).await;
+    let (st, ec_raw) = elasticache(&acme_kv, ec_create, Some("CreateCacheCluster")).await;
     assert_eq!(
         st,
         StatusCode::OK,
@@ -554,18 +446,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
             payload["Marker"] = json!(marker);
         }
         let body = serde_json::to_vec(&payload).unwrap();
-        let headers = sign_sigv4_headers(
-            "POST",
-            "/",
-            &host,
-            &body,
-            &acme_ec,
-            &[
-                ("content-type", "application/x-amz-json-1.1"),
-                ("x-amz-target", "AmazonElastiCache.DescribeCacheClusters"),
-            ],
-        );
-        let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+        let (st, raw) = elasticache(&acme_ec, body, Some("DescribeCacheClusters")).await;
         assert_eq!(st, StatusCode::OK);
         let page: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(page["CacheClusters"].as_array().unwrap().len(), 1);
@@ -580,15 +461,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     let mut marker = String::new();
     for expected in ["ec-c2", "native-c1"] {
         let body = format!("Action=DescribeCacheClusters&MaxRecords=1{marker}").into_bytes();
-        let headers = sign_sigv4_headers(
-            "POST",
-            "/",
-            &host,
-            &body,
-            &acme_ec,
-            &[("content-type", "application/x-www-form-urlencoded")],
-        );
-        let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+        let (st, raw) = elasticache(&acme_ec, body, None).await;
         assert_eq!(st, StatusCode::OK);
         let xml = String::from_utf8(raw).unwrap();
         assert_eq!(xml.matches("<CacheClusterId>").count(), 1);
@@ -629,15 +502,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     };
     let body = format!("Action=CreateCacheCluster&CacheClusterId=bad-port&Port={invalid_port}")
         .into_bytes();
-    let headers = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &body,
-        &acme_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", headers, body).await;
+    let (st, raw) = elasticache(&acme_ec, body, None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&raw).contains("InvalidParameterValueException"));
 
@@ -659,15 +524,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     let mod_ec =
         b"Action=ModifyCacheCluster&CacheClusterId=native-c1&TransitEncryptionEnabled=true"
             .to_vec();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &mod_ec,
-        &acme_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, mod_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, mod_ec).await;
+    let (st, mod_raw) = elasticache(&acme_ec, mod_ec, None).await;
     assert_eq!(st, StatusCode::OK);
     assert!(
         String::from_utf8_lossy(&mod_raw)
@@ -675,108 +532,47 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     );
 
     // 7. ElastiCache Tag lifecycle: AddTagsToResource, ListTagsForResource, RemoveTagsFromResource.
-    let add_tags = serde_json::to_vec(&json!({
-        "ResourceName": ec_c2_aws_arn,
-        "Tags": [{ "Key": "owner", "Value": "platform" }]
-    }))
-    .unwrap();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &add_tags,
-        &acme_ec,
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AmazonElastiCache.AddTagsToResource"),
-        ],
-    );
-    let (st, tag_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, add_tags).await;
-    assert_eq!(st, StatusCode::OK);
-    let tag_val: Value = serde_json::from_slice(&tag_raw).unwrap();
-    assert_eq!(tag_val["TagList"].as_array().unwrap().len(), 2);
-
-    let list_tags = serde_json::to_vec(&json!({ "ResourceName": ec_c2_aws_arn })).unwrap();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &list_tags,
-        &acme_ec,
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AmazonElastiCache.ListTagsForResource"),
-        ],
-    );
-    let (st, lt_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, list_tags).await;
-    assert_eq!(st, StatusCode::OK);
-    let lt_val: Value = serde_json::from_slice(&lt_raw).unwrap();
-    assert_eq!(lt_val["TagList"].as_array().unwrap().len(), 2);
-
-    let rm_tags = serde_json::to_vec(&json!({
-        "ResourceName": ec_c2_aws_arn,
-        "TagKeys": ["tier"]
-    }))
-    .unwrap();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &rm_tags,
-        &acme_ec,
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AmazonElastiCache.RemoveTagsFromResource"),
-        ],
-    );
-    let (st, rm_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, rm_tags).await;
-    assert_eq!(st, StatusCode::OK);
-    let rm_val: Value = serde_json::from_slice(&rm_raw).unwrap();
-    assert_eq!(rm_val["TagList"].as_array().unwrap().len(), 1);
-    assert_eq!(rm_val["TagList"][0]["Key"], "owner");
+    for (action, payload, count) in [
+        (
+            "AddTagsToResource",
+            json!({"ResourceName":ec_c2_aws_arn,"Tags":[{"Key":"owner","Value":"platform"}]}),
+            2,
+        ),
+        (
+            "ListTagsForResource",
+            json!({"ResourceName":ec_c2_aws_arn}),
+            2,
+        ),
+        (
+            "RemoveTagsFromResource",
+            json!({"ResourceName":ec_c2_aws_arn,"TagKeys":["tier"]}),
+            1,
+        ),
+    ] {
+        let body = serde_json::to_vec(&payload).unwrap();
+        let (st, raw) = elasticache(&acme_ec, body, Some(action)).await;
+        assert_eq!(st, StatusCode::OK, "{action}");
+        let tags: Value = serde_json::from_slice(&raw).unwrap_or_else(|e| panic!("{action}: {e}"));
+        assert_eq!(tags["TagList"].as_array().unwrap().len(), count, "{action}");
+        if action == "RemoveTagsFromResource" {
+            assert_eq!(tags["TagList"][0]["Key"], "owner", "{action}");
+        }
+    }
 
     // 8. Unsupported ElastiCache action fails closed with UnsupportedOperation.
     let unsup = b"Action=CreateSnapshot&CacheClusterId=ec-c2".to_vec();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &unsup,
-        &acme_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, unsup_raw) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, unsup).await;
+    let (st, unsup_raw) = elasticache(&acme_ec, unsup, None).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert!(String::from_utf8_lossy(&unsup_raw).contains("<Code>UnsupportedOperation</Code>"));
 
     // 9. Cross-tenant isolation: Tenant B cannot see or tag Tenant A's clusters.
     let beta_desc = b"Action=DescribeCacheClusters&CacheClusterId=ec-c2".to_vec();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &beta_desc,
-        &beta_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, beta_raw) =
-        send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, beta_desc).await;
+    let (st, beta_raw) = elasticache(&beta_ec, beta_desc, None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     assert!(String::from_utf8_lossy(&beta_raw).contains("CacheClusterNotFoundFault"));
 
     let beta_tags = serde_json::to_vec(&json!({ "ResourceName": ec_c2_aws_arn })).unwrap();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &beta_tags,
-        &beta_ec,
-        &[
-            ("content-type", "application/x-amz-json-1.1"),
-            ("x-amz-target", "AmazonElastiCache.ListTagsForResource"),
-        ],
-    );
-    let (st, _) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, beta_tags).await;
+    let (st, _) = elasticache(&beta_ec, beta_tags, Some("ListTagsForResource")).await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
     // 10. Connect through the endpoint returned by CreateCluster in RESP2 and
@@ -887,15 +683,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
     drop((cli_a, cli_a3, cli_b));
     // 11. Delete clusters via DeleteCacheCluster and native DELETE /v1/kvstore/clusters/{id}.
     let del_ec = b"Action=DeleteCacheCluster&CacheClusterId=ec-c2".to_vec();
-    let hdrs = sign_sigv4_headers(
-        "POST",
-        "/",
-        &host,
-        &del_ec,
-        &acme_ec,
-        &[("content-type", "application/x-www-form-urlencoded")],
-    );
-    let (st, _) = send_h2_mtls(api_addr, &edge_tls, Method::POST, "/", hdrs, del_ec).await;
+    let (st, _) = elasticache(&acme_ec, del_ec, None).await;
     assert_eq!(st, StatusCode::OK);
 
     let (st, _) = send_h2_mtls(
@@ -1115,7 +903,17 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
         self, Operation, Request, Response, StackTarget,
         mutation::{Action, Kind, MutationContext, ServiceReply},
     };
-    let stack = LiveKvStoreStack::start().await;
+    // IAM evidence expires at the next whole second. Keep the authorizer
+    // and commit decision on one instant while testing revision and lease CAS.
+    struct InstantClock(u64);
+    impl model::time::Clock for InstantClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+    let now = model::time::now_ms();
+    let clock = std::sync::Arc::new(InstantClock(now));
+    let stack = LiveKvStoreStack::start_with_options(false, |_| {}, clock).await;
     let (ak,sk)=mint_akia_key_in_ns(&stack.id_authority,"acme","writer",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"kvstore:*","Resource":"arn:gamja:kvstore:us-east-1:acme:cluster:orders"}]}"#).await;
     stack.sync_all_pods_authz();
     use contracts::table::platform_specs::*;
@@ -1148,11 +946,9 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
         panic!("missing lease")
     };
     let api = stack.pod_a.api_addr();
-    let edge = MtlsMaterial {
-        ca_pem: &stack.ca_pem,
-        cert_pem: &stack.edge_cert_pem,
-        key_pem: &stack.edge_key_pem,
-    };
+    let edge = ClusterTlsReloader::new()
+        .install_material(&stack.edge_cert_pem, &stack.edge_key_pem, &stack.ca_pem)
+        .unwrap();
     let creds = SigV4Creds {
         service: "kvstore",
         ak: &ak,
@@ -1173,14 +969,20 @@ async fn signed_cluster_publication_requires_exact_target_and_live_lease() {
     };
     let send = async |c: &MutationContext, method: Method, path: &str, body: &[u8]| {
         let header = c.encode(body).unwrap();
-        let headers = sign_sigv4_headers(
-            method.as_str(),
+        let headers = SignedCall {
+            method: method.clone(),
             path,
-            &api.to_string(),
+            service: creds.service,
+            region: "us-east-1",
+            headers: &[(contracts::headers::STACK_MUTATION, &header)],
             body,
-            &creds,
-            &[(contracts::headers::STACK_MUTATION, &header)],
-        );
+        }
+        .signed_builder(&api.to_string(), creds.ak, creds.sk, now / 1000)
+        .body(())
+        .unwrap()
+        .into_parts()
+        .0
+        .headers;
         send_h2_mtls(api, &edge, method, path, headers, body.to_vec()).await
     };
     let collection = "/v1/kvstore/clusters";

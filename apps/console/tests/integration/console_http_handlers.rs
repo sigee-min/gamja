@@ -36,9 +36,9 @@ use gamja_console::{
         registry::{Grants, Registry},
     },
 };
+use gateway_kit::http::test_support::spawn_http;
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper::Response;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
@@ -143,99 +143,75 @@ impl Drop for MockIdp {
 }
 impl MockIdp {
     async fn start_with(sub: &str, groups: &[&str], aud: &str) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
         let key = SigningKey::from_bytes(&[19u8; 32]);
         let jwk = json!({
             "kty": "OKP", "crv": "Ed25519", "kid": "test-key", "alg": "EdDSA", "use": "sig",
             "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
         });
-        let disc = json!({
-            "issuer": issuer,
-            "authorization_endpoint": format!("{issuer}/authorize"),
-            "token_endpoint": format!("{issuer}/token"),
-            "jwks_uri": format!("{issuer}/jwks"),
-            "code_challenge_methods_supported": ["S256"],
-        })
-        .to_string();
         let jwks = json!({ "keys": [jwk] }).to_string();
         let flow: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
-        let (iss_c, sub_s, aud_s, flow_c) =
-            (issuer.clone(), sub.to_owned(), aud.to_owned(), flow.clone());
+        let sub = sub.to_owned();
+        let aud = aud.to_owned();
         let grps: Vec<String> = groups.iter().map(|s| (*s).into()).collect();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let (disc, jwks, iss, sub, aud, grps, flow, key) = (
-                    disc.clone(),
-                    jwks.clone(),
-                    iss_c.clone(),
-                    sub_s.clone(),
-                    aud_s.clone(),
-                    grps.clone(),
-                    flow_c.clone(),
-                    key.clone(),
-                );
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let (disc, jwks, iss, sub, aud, grps, flow, key) = (
-                            disc.clone(),
-                            jwks.clone(),
-                            iss.clone(),
-                            sub.clone(),
-                            aud.clone(),
-                            grps.clone(),
-                            flow.clone(),
-                            key.clone(),
+        let flow_c = flow.clone();
+        let (addr, task) = spawn_http(true, move |addr, _, req| {
+            let (jwks, sub, aud, grps, flow, key) = (
+                jwks.clone(),
+                sub.clone(),
+                aud.clone(),
+                grps.clone(),
+                flow_c.clone(),
+                key.clone(),
+            );
+            async move {
+                let iss = format!("http://{addr}");
+                let disc = json!({
+                    "issuer": iss,
+                    "authorization_endpoint": format!("{iss}/authorize"),
+                    "token_endpoint": format!("{iss}/token"),
+                    "jwks_uri": format!("{iss}/jwks"),
+                    "code_challenge_methods_supported": ["S256"],
+                })
+                .to_string();
+                let (code, body) = match req.uri().path() {
+                    "/.well-known/openid-configuration" => (200, disc),
+                    "/jwks" => (200, jwks),
+                    "/token" => {
+                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                        let f: BTreeMap<_, _> =
+                            url::form_urlencoded::parse(&bytes).into_owned().collect();
+                        let (nonce, ch) = flow.lock().take().unwrap();
+                        assert_eq!(
+                            URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes())),
+                            ch
                         );
-                        async move {
-                            let (code, body) = match req.uri().path() {
-                                "/.well-known/openid-configuration" => (200, disc),
-                                "/jwks" => (200, jwks),
-                                "/token" => {
-                                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                                    let f: BTreeMap<_, _> =
-                                        url::form_urlencoded::parse(&bytes).into_owned().collect();
-                                    let (nonce, ch) = flow.lock().take().unwrap();
-                                    assert_eq!(
-                                        URL_SAFE_NO_PAD
-                                            .encode(Sha256::digest(f["code_verifier"].as_bytes())),
-                                        ch
-                                    );
-                                    let now = model::time::now_secs();
-                                    let claims = json!({
-                                        "iss": iss, "sub": sub, "aud": aud,
-                                        "iat": now - 1, "exp": now + 600,
-                                        "groups": grps, "nonce": nonce,
-                                    });
-                                    let mut h = Header::new(Algorithm::EdDSA);
-                                    h.kid = Some("test-key".into());
-                                    let tok = jsonwebtoken::encode(
-                                        &h,
-                                        &claims,
-                                        &EncodingKey::from_ed_der(
-                                            key.to_pkcs8_der().unwrap().as_bytes(),
-                                        ),
-                                    )
-                                    .unwrap();
-                                    (200, json!({ "id_token": tok }).to_string())
-                                }
-                                _ => (404, "{}".into()),
-                            };
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(code)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
+                        let now = model::time::now_secs();
+                        let claims = json!({
+                            "iss": iss, "sub": sub, "aud": aud,
+                            "iat": now - 1, "exp": now + 600,
+                            "groups": grps, "nonce": nonce,
+                        });
+                        let mut h = Header::new(Algorithm::EdDSA);
+                        h.kid = Some("test-key".into());
+                        let tok = jsonwebtoken::encode(
+                            &h,
+                            &claims,
+                            &EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes()),
+                        )
+                        .unwrap();
+                        (200, json!({ "id_token": tok }).to_string())
+                    }
+                    _ => (404, "{}".into()),
+                };
+                Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(Full::new(Bytes::from(body)))
+                    .unwrap()
             }
-        });
+        })
+        .await;
+        let issuer = format!("http://{addr}");
         Self { issuer, flow, task }
     }
 
@@ -273,31 +249,18 @@ impl Drop for TestServer {
 }
 
 async fn serve_console(handler: Arc<ConsoleHttpHandler>) -> (TestServer, Http) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        while let Ok((stream, peer)) = listener.accept().await {
-            let h = handler.clone();
-            tokio::spawn(async move {
-                let svc = service_fn(move |req: Request<Incoming>| {
-                    let h = h.clone();
-                    async move {
-                        let path = req.uri().path();
-                        let transport = FrontDoorTransport::direct_plaintext(peer.ip());
-                        let resp = if ConsoleHttpHandler::handles_path(path) {
-                            h.handle_http_request(req, transport).await
-                        } else {
-                            h.authority.handle_http_request(req, transport).await
-                        };
-                        Ok::<_, std::convert::Infallible>(resp)
-                    }
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            });
+    let (addr, task) = spawn_http(true, move |_, peer, req| {
+        let h = handler.clone();
+        async move {
+            let transport = FrontDoorTransport::direct_plaintext(peer.ip());
+            if ConsoleHttpHandler::handles_path(req.uri().path()) {
+                h.handle_http_request(req, transport).await
+            } else {
+                h.authority.handle_http_request(req, transport).await
+            }
         }
-    });
+    })
+    .await;
     (TestServer { task }, Http::new(addr))
 }
 

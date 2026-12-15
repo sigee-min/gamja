@@ -21,6 +21,47 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpStream;
 
+/// Serve a case-local HTTP/1 peer. Handlers receive the bound address for discovery URLs.
+pub async fn spawn_http<F, Fut, B>(
+    keep_alive: bool,
+    handler: F,
+) -> (SocketAddr, tokio::task::JoinHandle<()>)
+where
+    F: Fn(SocketAddr, SocketAddr, hyper::Request<hyper::body::Incoming>) -> Fut
+        + Send
+        + Sync
+        + 'static,
+    Fut: std::future::Future<Output = Response<B>> + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let handler = Arc::new(handler);
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        // Aborting the fixture also drops any live keep-alive connections.
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, peer) = streaming::net::accept_resilient(&listener).await;
+            while let Some(result) = connections.try_join_next() {
+                result.unwrap();
+            }
+            let handler = handler.clone();
+            connections.spawn(async move {
+                let svc = hyper::service::service_fn(move |req| {
+                    let handler = handler.clone();
+                    async move { Ok::<_, std::convert::Infallible>(handler(addr, peer, req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .keep_alive(keep_alive)
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, task)
+}
 /// Throwaway cluster CA issuing role-specific leaves (`localhost` / `127.0.0.1` SANs).
 pub struct ClusterTestPki {
     ca: CaAuthority,
@@ -68,6 +109,11 @@ impl ClusterTestPki {
         (leaf.cert_pem, kp.key_pem.to_string())
     }
 
+    pub fn leaf_bytes(&self, role: PeerRole, node_id: &str) -> (Vec<u8>, Vec<u8>) {
+        let (cert, key) = self.leaf(role, node_id);
+        (cert.into_bytes(), key.into_bytes())
+    }
+
     /// A [`ClusterTlsSlot`] (listener acceptor + client connector) presenting a `role` leaf.
     pub fn slot(&self, role: PeerRole, node_id: &str) -> ClusterTlsSlot {
         let (cert, key) = self.leaf(role, node_id);
@@ -108,8 +154,22 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    h2_connect_at(client, addr, "localhost").await
+}
+
+/// Dial using the DNS name or IP SAN required by the scenario.
+pub async fn h2_connect_at<B>(
+    client: &ClusterTlsSlot,
+    addr: SocketAddr,
+    server_name: &str,
+) -> hyper::client::conn::http2::SendRequest<B>
+where
+    B: hyper::body::Body + Unpin + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let tcp = TcpStream::connect(addr).await.unwrap();
-    let name = pki::tls::parse_server_name("localhost").unwrap();
+    let name = pki::tls::parse_server_name(server_name).unwrap();
     let tls = client.load().connector.connect(name, tcp).await.unwrap();
     assert_eq!(tls.get_ref().1.alpn_protocol(), Some(pki::tls::ALPN_H2));
     let (sender, conn) =
@@ -202,42 +262,55 @@ pub fn signed_h2_request(
     call: &SignedCall<'_>,
 ) -> Request<Full<Bytes>> {
     let host = format!("localhost:{port}");
-    let amz_date = model::time::format_amz_date(model::time::now_secs());
-    let payload_hash = auth::sigv4::sha256_hex(call.body);
-    let mut signed: Vec<(&str, &str)> = vec![
-        ("host", &host),
-        ("x-amz-date", &amz_date),
-        ("x-amz-content-sha256", &payload_hash),
-    ];
-    signed.extend_from_slice(call.headers);
-    let (path, query) = call.path.split_once('?').unwrap_or((call.path, ""));
-    let authorization = auth::sigv4::sign_v4(
-        auth::sigv4::SigV4Credentials {
-            access_key,
-            secret_key,
-            region: call.region,
-            service: call.service,
-        },
-        call.method.as_str(),
-        path,
-        query,
-        &signed,
-        &amz_date,
-        &payload_hash,
-    );
-    let mut builder = Request::builder()
-        .method(call.method.clone())
+    call.signed_builder(&host, access_key, secret_key, model::time::now_secs())
         .version(http::Version::HTTP_2)
         .uri(format!("https://{host}{}", call.path))
-        .header("x-amz-date", &amz_date)
-        .header("x-amz-content-sha256", &payload_hash)
-        .header(header::AUTHORIZATION, authorization);
-    for (k, v) in call.headers {
-        builder = builder.header(*k, *v);
-    }
-    builder
         .body(Full::new(Bytes::copy_from_slice(call.body)))
         .unwrap()
+}
+
+impl SignedCall<'_> {
+    /// Set the signed headers only. HTTP/1 sends Host while HTTP/2 uses :authority.
+    pub fn signed_builder(
+        &self,
+        host: &str,
+        access_key: &str,
+        secret_key: &str,
+        signed_at: u64,
+    ) -> http::request::Builder {
+        let amz_date = model::time::format_amz_date(signed_at);
+        let payload_hash = auth::sigv4::sha256_hex(self.body);
+        let mut signed: Vec<(&str, &str)> = vec![
+            ("host", host),
+            ("x-amz-date", &amz_date),
+            ("x-amz-content-sha256", &payload_hash),
+        ];
+        signed.extend_from_slice(self.headers);
+        let (path, query) = self.path.split_once('?').unwrap_or((self.path, ""));
+        let authorization = auth::sigv4::sign_v4(
+            auth::sigv4::SigV4Credentials {
+                access_key,
+                secret_key,
+                region: self.region,
+                service: self.service,
+            },
+            self.method.as_str(),
+            path,
+            query,
+            &signed,
+            &amz_date,
+            &payload_hash,
+        );
+        let mut builder = Request::builder()
+            .method(self.method.clone())
+            .header("x-amz-date", &amz_date)
+            .header("x-amz-content-sha256", &payload_hash)
+            .header(header::AUTHORIZATION, authorization);
+        for (k, v) in self.headers {
+            builder = builder.header(*k, *v);
+        }
+        builder
+    }
 }
 
 /// Assert the three-part cluster API listener contract (see module docs) against `addr`.
@@ -336,7 +409,7 @@ pub fn single_slot_planes() -> crate::PlaneIsolationLimitsWire {
     }
 }
 
-pub async fn assert_stream_metrics(addr: SocketAddr, plane: &crate::PlaneIsolation) {
+pub async fn fetch_metrics(addr: SocketAddr) -> String {
     use transport::http_client::{HttpClient, HttpRequest};
     let res = HttpClient::new(Default::default())
         .unwrap()
@@ -344,7 +417,11 @@ pub async fn assert_stream_metrics(addr: SocketAddr, plane: &crate::PlaneIsolati
         .await
         .unwrap();
     assert_eq!(res.status, StatusCode::OK);
-    let body = res.text().unwrap();
+    res.text().unwrap().to_owned()
+}
+
+pub async fn assert_stream_metrics(addr: SocketAddr, plane: &crate::PlaneIsolation) {
+    let body = fetch_metrics(addr).await;
     let snapshot = plane.snapshot();
     for (name, s) in [
         ("preauth", snapshot.preauth),

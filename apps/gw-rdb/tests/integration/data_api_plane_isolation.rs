@@ -3,11 +3,7 @@
 //! `:9090 /metrics`, and graceful drain in `gamja-gw-rdb` (`:8086` Data API).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use auth::{
-    Authority, Config,
-    sigv4::{SigV4Credentials, sha256_hex, sign_v4},
-    static_key::CreateStaticKeyRequest,
-};
+use auth::{Authority, Config, static_key::CreateStaticKeyRequest};
 use bytes::Bytes;
 use contracts::{
     rdb::{
@@ -29,12 +25,10 @@ use gamja_gw_rdb::{
 use gateway_kit::{PlaneBudgetLimits, PlaneClass, PlaneIsolation, PlaneIsolationLimits};
 use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
-use model::time::{format_amz_date, now_secs};
 use serde_json::{Value, json};
 use std::{
     future::Future,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     pin::Pin,
     sync::{
         Arc,
@@ -42,7 +36,6 @@ use std::{
     },
     time::Duration,
 };
-use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 struct FixedClock(u64);
@@ -237,57 +230,13 @@ async fn make_shared_authorities() -> (
 
 fn signed_data_api_req(path: &str, body: &Value, ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let payload = serde_json::to_vec(body).unwrap();
-    let payload_hash = sha256_hex(&payload);
-    let dt = format_amz_date(now_secs());
-    let az = sign_v4(
-        SigV4Credentials {
-            access_key: ak,
-            secret_key: sk,
-            region: "us-east-1",
-            service: "rds-data",
-        },
-        "POST",
-        path,
-        "",
-        &[
-            ("host", "127.0.0.1"),
-            ("x-amz-content-sha256", &payload_hash),
-            ("x-amz-date", &dt),
-        ],
-        &dt,
-        &payload_hash,
-    );
-    Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(header::HOST, "127.0.0.1")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-amz-date", dt)
-        .header("x-amz-content-sha256", payload_hash)
-        .header(header::AUTHORIZATION, az)
+    let host = "127.0.0.1";
+    crate::common::data_request(path, &payload, host, ak, sk, &[], model::time::now_secs())
         .body(Full::new(Bytes::from(payload)))
         .unwrap()
 }
 
-async fn fetch_metrics(addr: SocketAddr) -> String {
-    let stream = TcpStream::connect(addr).await.unwrap();
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .unwrap();
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/metrics")
-        .header(header::HOST, addr.to_string())
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let resp = sender.send_request(req).await.unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = resp.into_body().collect().await.unwrap().to_bytes();
-    String::from_utf8(body.to_vec()).unwrap()
-}
+use gateway_kit::http::test_support::fetch_metrics;
 
 const RESOURCE_ARN: &str = "arn:aws:rds:us-east-1:000000000000:cluster:default";
 const SECRET_ARN: &str = "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/app";

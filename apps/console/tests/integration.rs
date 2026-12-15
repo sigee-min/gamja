@@ -1715,65 +1715,63 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     .await;
 
     // 5. `x-gamja-branch` and `x-gamja-as-of` headers on unsupported endpoints or write mutations fail closed with 400.
-    let unsupported =
-        fx.a.req_with_headers(
-            transport::http_client::Method::GET,
+    use contracts::headers::{AS_OF, BRANCH};
+    use transport::http_client::Method;
+    let historical = (AS_OF, "1700000000000");
+    let query = "/console/api/user/tables/team_a_orders/items/query";
+    for (case, method, path, header, body, expected) in [
+        (
+            "branch on table list",
+            Method::GET,
             "/console/api/user/tables",
-            &[(contracts::headers::BRANCH, "tenant-a/1")],
+            (BRANCH, "tenant-a/1"),
             None,
-        )
-        .await;
-    assert_eq!(unsupported.status, 400);
-
-    let unsupported_as_of =
-        fx.a.req_with_headers(
-            transport::http_client::Method::GET,
+            400,
+        ),
+        (
+            "as-of on table list",
+            Method::GET,
             "/console/api/user/tables",
-            &[(contracts::headers::AS_OF, "1700000000000")],
+            historical,
             None,
-        )
-        .await;
-    assert_eq!(unsupported_as_of.status, 400);
-
-    let as_of_query =
-        fx.a.req_with_headers(
-            transport::http_client::Method::POST,
-            "/console/api/user/tables/team_a_orders/items/query",
-            &[(contracts::headers::AS_OF, "1700000000000")],
-            Some(br#"{"mode":"get","pk":"o1","sk":"v1"}"#),
-        )
-        .await;
-    assert_eq!(as_of_query.status, 200);
-
-    let as_of_conflict =
-        fx.a.req_with_headers(
-            transport::http_client::Method::POST,
-            "/console/api/user/tables/team_a_orders/items/query",
-            &[(contracts::headers::AS_OF, "1700000000000")],
-            Some(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#),
-        )
-        .await;
-    assert_eq!(as_of_conflict.status, 400);
-
-    let as_of_write_rejected =
-        fx.a.req_with_headers(
-            transport::http_client::Method::POST,
+            400,
+        ),
+        (
+            "as-of query",
+            Method::POST,
+            query,
+            historical,
+            Some(br#"{"mode":"get","pk":"o1","sk":"v1"}"#.as_slice()),
+            200,
+        ),
+        (
+            "conflicting as-of",
+            Method::POST,
+            query,
+            historical,
+            Some(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#.as_slice()),
+            400,
+        ),
+        (
+            "as-of write",
+            Method::POST,
             "/console/api/user/tables/team_a_orders/items/put",
-            &[(contracts::headers::AS_OF, "1700000000000")],
-            Some(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#),
-        )
-        .await;
-    assert_eq!(as_of_write_rejected.status, 400);
-
-    let as_of_catalog_rejected =
-        fx.a.req_with_headers(
-            transport::http_client::Method::GET,
+            historical,
+            Some(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#.as_slice()),
+            400,
+        ),
+        (
+            "as-of catalog",
+            Method::GET,
             "/console/api/user/catalog",
-            &[(contracts::headers::AS_OF, "1700000000000")],
+            historical,
             None,
-        )
-        .await;
-    assert_eq!(as_of_catalog_rejected.status, 400);
+            400,
+        ),
+    ] {
+        let response = fx.a.req_with_headers(method, path, &[header], body).await;
+        assert_eq!(response.status, expected, "{case}: {path}");
+    }
 
     fx.shutdown().await
 }
