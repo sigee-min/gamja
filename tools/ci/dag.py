@@ -2,6 +2,8 @@
 import json
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
 
 from workspace_hack_host import LINUX_TARGET, MACOS_TARGET, resolve_features
 
@@ -12,13 +14,18 @@ LAYERS = (
     "stack-client branch replication filesystem objects table rdb",
     "pool auth autopilot gateway-kit dashboard hooks sqs",
     "s3 nfs registry webdav function id-vault kvstore",
-    "gamja gamja-agent gamja-autopilot gamja-console gamja-controller gamja-csi gamja-operator gamja-gw-nfs gamja-gw-registry gamja-gw-s3 gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-gw-table gamja-gw-webdav gamja-id gamja-edge bench workspace-hack",
+    "gateway-e2e gamja gamja-agent gamja-autopilot gamja-console gamja-controller gamja-csi gamja-operator gamja-gw-nfs gamja-gw-registry gamja-gw-s3 gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-gw-table gamja-gw-webdav gamja-id gamja-edge bench workspace-hack",
 )
 STORAGE_ENGINES = "volume kv metadata placement branch replication filesystem objects table rdb pool".split()
 PROTOCOL_AND_CONTROL = "transport gateway-kit hooks auth autopilot dashboard s3 nfs registry webdav function id-vault kvstore".split()
 PROTOCOL_GATEWAYS = "s3 nfs registry webdav function kvstore gamja-gw-s3 gamja-gw-sqs gamja-gw-function gamja-gw-rdb gamja-gw-kvstore gamja-gw-nfs gamja-gw-registry gamja-gw-webdav gamja-gw-table gamja-edge".split()
 
+PROTOCOL_TESTS = "gamja-gw-kvstore gamja-id gamja-gw-rdb s3 stack-client".split()
+TEST_BAN = "gamja-agent gamja-controller gamja-console pool table volume"
+NO_JSON = "volume kv metadata branch replication filesystem objects table rdb vector erasure".split()
+
 ALL = {
+    **dict.fromkeys(PROTOCOL_TESTS, TEST_BAN),
     "gamja-controller": "pool filesystem objects erasure table rdb vector s3 nfs registry webdav auth dashboard tonic autopilot id-vault",
     "gamja-edge": "pool replication volume kv metadata placement branch filesystem objects erasure table rdb vector s3 nfs registry webdav sqs function dashboard tonic hooks autopilot id-vault",
     "gamja-agent": "s3 nfs registry webdav auth dashboard tonic hooks autopilot id-vault",
@@ -55,6 +62,14 @@ DIRECT = {
 CLI_DIRECT = "table rdb vector s3 nfs registry webdav dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication id-vault".split()
 
 
+def external_pins(manifest):
+    for section in (manifest, *manifest.get("target", {}).values()):
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
+            for name, spec in section.get(kind, {}).items():
+                if isinstance(spec, str) or not (spec.get("workspace") or "path" in spec):
+                    yield name
+
+
 def violations(metadata):
     ids = set(metadata["workspace_members"])
     packages = {p["id"]: p["name"] for p in metadata["packages"]}
@@ -68,6 +83,15 @@ def violations(metadata):
     def reject(root, kind, deps):
         if deps:
             yield f"{root} ({kind}): forbidden {', '.join(sorted(deps))}"
+
+    # Metadata expands inherited dependency versions. Only the member
+    # manifest retains whether a dependency used workspace inheritance.
+    for pkg in metadata["packages"]:
+        if pkg["id"] in ids and pkg["name"] != "workspace-hack":
+            manifest = tomllib.loads(Path(pkg["manifest_path"]).read_text())
+            yield from reject(pkg["name"], "external pins", set(external_pins(manifest)))
+    for name in NO_JSON:
+        yield from reject(name, "storage JSON", normal[name] & {"serde_json"})
 
     for name, deps in normal.items():
         yield from reject(name, "layer", {d for d in deps & layers.keys()

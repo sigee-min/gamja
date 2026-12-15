@@ -9,8 +9,8 @@ pub mod multipart;
 pub mod notification;
 pub mod object;
 pub mod server;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 pub use authentication::authenticate_in_process;
 pub use authentication::provider::{

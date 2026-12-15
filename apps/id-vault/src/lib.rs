@@ -1,10 +1,6 @@
 //! Cluster-native `gamja-id` daemon (`:8084` HTTP + `:9090` probes).
 #![forbid(unsafe_code)]
 
-// This cross-service test host already links both daemons as dev dependencies.
-#[cfg(test)]
-mod cluster_feature_watch_tests;
-
 pub mod config;
 pub mod node;
 

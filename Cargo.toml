@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "apps/cli",
+    "apps/gateway-e2e",
     "apps/controller",
     "apps/agent",
     "apps/gw-s3",

@@ -1,28 +1,16 @@
-//! Integration & regression tests for #1584 Data API result cap headers:
-//! - `x-gamja-result-max-rows: 1000` against a 5M-row streaming `SELECT *` returns 1,000 rows,
-//!   sets `x-gamja-result-truncated: true`, and keeps the internal `GJRDB1` RPC frame bounded.
-//! - `x-gamja-result-max-bytes: 1048576` returns a whole-row prefix `<= 1 MiB` (both RPC frame
-//!   and Data API JSON body) and sets `x-gamja-result-truncated: true`.
-//! - Without headers, responses are AWS-shaped with no `x-gamja-result-truncated` header.
-//! - Invalid header values (0, negative, non-integer, > ceilings, duplicate) return 400 `BadRequestException`.
-//! - Capped `UPDATE` is never truncated and reports its full `numberOfRecordsUpdated`.
+//! Result cap header validation and uncapped writes.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use crate::common;
-
 use bytes::Bytes;
-use common::{LiveRdbStack, mint_akia_key};
 use contracts::{
     headers,
     rdb::{
-        MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, MAX_RDB_WIRE_FRAME_BYTES,
-        RdbBatchExecuteResp, RdbBeginTxResp, RdbColumnMeta, RdbColumnType, RdbCommandTag,
-        RdbCopyOutResp, RdbError, RdbFuture, RdbIsolationLevel, RdbPort, RdbQueryResult,
-        RdbRequest, RdbResponse, RdbResultCap, RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId,
-        RdbValue, apply_rdb_result_cap, decode_rdb_request, decode_rdb_response,
-        encode_rdb_request, encode_rdb_response,
+        MAX_RDB_RESULT_CAP_BYTES, MAX_RDB_RESULT_CAP_ROWS, RdbBatchExecuteResp, RdbBeginTxResp,
+        RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
+        RdbIsolationLevel, RdbPort, RdbQueryResult, RdbRequest, RdbResponse, RdbResultCap,
+        RdbRoleAuthInfo, RdbRow, RdbSessionContext, RdbTxId, RdbValue, apply_rdb_result_cap,
+        decode_rdb_request, decode_rdb_response, encode_rdb_request, encode_rdb_response,
     },
-    table::ordered_i64,
 };
 use gamja_gw_rdb::{
     auth::RdsDataVerifier,
@@ -30,15 +18,10 @@ use gamja_gw_rdb::{
 };
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
-use model::{
-    binary::{Endian, Magic, open_sealed_frame, seal_versioned_frame},
-    time::now_secs,
-};
+use model::time::now_secs;
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{sync::Arc, time::Duration};
-use transport::{AgentEndpoint, AgentPool, AgentPoolConfig, bootstrap::load_committed_pki};
-use volume::KvOp;
 use zeroize::Zeroizing;
 
 /// Records cap forwarding for the small request validation fixture.
@@ -229,9 +212,16 @@ async fn post_execute(
     extra_headers: &[(&str, &str)],
 ) -> (StatusCode, http::HeaderMap, Bytes) {
     let raw = serde_json::to_vec(&body).unwrap();
-    let mut builder =
-        crate::common::data_request("/Execute", &raw, "127.0.0.1:8086", ak, sk, &[], now_secs())
-            .header(http::header::CONTENT_LENGTH, raw.len());
+    let mut builder = gateway_kit::http::test_support::data_request(
+        "/Execute",
+        &raw,
+        "127.0.0.1:8086",
+        ak,
+        sk,
+        &[],
+        now_secs(),
+    )
+    .header(http::header::CONTENT_LENGTH, raw.len());
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }
@@ -243,273 +233,12 @@ async fn post_execute(
     (status, hdrs, bytes)
 }
 
-fn execute_body(sql: &str) -> Value {
-    json!({
-        "resourceArn": "arn:aws:rds:us-east-1:123456789012:cluster:default",
-        "secretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-cred",
-        "database": "postgres",
-        "sql": sql,
-        "includeResultMetadata": true
-    })
-}
-
-const DATA_API_ALLOW_POLICY: &str = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
-
-fn encode_five_million_row(schema_version: u64, id: i64, body: &[u8]) -> Vec<u8> {
-    seal_versioned_frame(
-        &Magic::RdbTupleV1.as_6(),
-        1,
-        Endian::Big,
-        48 + body.len(),
-        |w| {
-            w.write_u64_be(schema_version);
-            w.write_u16_be(2);
-            w.write_u16_be(0);
-            w.write_u8(0);
-            w.write_bytes(&id.to_be_bytes());
-            w.write_u8(0);
-            w.write_bytes_u32(body, 16 * 1024 * 1024, "rdb_inline_col", Endian::Big)?;
-            Ok(())
-        },
-    )
-    .unwrap()
-}
-
-mod scale {
-    use super::*;
-    #[tokio::test]
-    async fn data_api_max_rows_and_max_bytes_cap() {
-        result_cap::<100_000>().await;
-    }
-
-    #[tokio::test]
-    #[ignore = "heavy: five million rows"]
-    async fn data_api_max_rows_and_max_bytes_cap_five_million_row_select() {
-        result_cap::<5_000_000>().await;
-    }
-}
-
-async fn result_cap<const TOTAL_ROWS: usize>() {
-    const SQL: &str = "SELECT * FROM five_million_table ORDER BY id";
-    const RDB_ROW_PREFIX: &[u8] = b"\x83rdb/r";
-    const ROW_BODY: &[u8] = b"fixture";
-
-    let stack =
-        LiveRdbStack::start_with_shards_and_tuning(None, 4, Some(512 * 1024 * 1024), Some(0)).await;
-    let authority = stack.authority();
-    let (ak, sk) = mint_akia_key(&authority, "rdb-cap-tester", DATA_API_ALLOW_POLICY).await;
-    authority.authorizer().record_security_sync();
-    stack.sync_gw_authz();
-
-    // The database is assigned to one shard. Give each image enough room for that assignment.
-    let router = stack.agent.microstore_router();
-    let shards = router.shards();
-    for (idx, shard) in shards.iter().enumerate() {
-        let path = stack._dir.path().join(format!("result-cap-data-{idx}.img"));
-        shard.join_online_image(&path, 2 << 30).unwrap();
-    }
-    let material = load_committed_pki(&stack._dir.path().join("gw-rdb-pki"))
-        .unwrap()
-        .unwrap();
-    let rpc = AgentPool::direct(
-        AgentEndpoint::direct(stack.agent.rpc_addr()),
-        AgentPoolConfig::mtls(&material.ca_pem, &material.cert_pem, &material.key_pem).unwrap(),
-    )
-    .unwrap()
-    .rdb_client()
-    .unwrap();
-    let session = RdbSessionContext::default();
-    rpc.execute_statement(
-        &session,
-        "CREATE TABLE five_million_table (id BIGINT PRIMARY KEY, body TEXT NOT NULL)",
-        &[],
-    )
-    .await
-    .unwrap();
-    // Seed row 1 through the real COPY path so the engine creates the exact key prefix and tuple
-    // encoding, then bulk-load rows 2..=TOTAL_ROWS into the owning shard's Store via commit_kv_ops.
-    let first = rpc
-        .copy_in(
-            &session,
-            "COPY five_million_table FROM STDIN",
-            b"1\tfixture\n",
-        )
-        .await
-        .unwrap();
-    assert_eq!(first.rows_affected, 1);
-
-    let (owner_store, row_prefix, schema_version, row_val_len) = {
-        let mut found = None;
-        for shard in shards.iter() {
-            let store = shard.engine_composition_store().0;
-            let scan = store.scan_prefix(RDB_ROW_PREFIX, None, 4).unwrap();
-            if !scan.entries.is_empty() {
-                assert_eq!(scan.entries.len(), 1);
-                let (sample_key, sample_val) = &scan.entries[0];
-                assert_eq!(sample_key.len(), RDB_ROW_PREFIX.len() + 8 + 1 + 8);
-                assert_eq!(sample_key[RDB_ROW_PREFIX.len() + 8], 0x02);
-                assert_eq!(
-                    &sample_key[RDB_ROW_PREFIX.len() + 9..],
-                    &ordered_i64(1).to_be_bytes()
-                );
-                let mut reader = open_sealed_frame(
-                    sample_val,
-                    &Magic::RdbTupleV1.as_6(),
-                    1,
-                    Endian::Big,
-                    "rdb_tuple",
-                )
-                .unwrap();
-                let schema_version = reader.read_u64_be().unwrap();
-                assert_eq!(
-                    encode_five_million_row(schema_version, 1, ROW_BODY),
-                    *sample_val,
-                    "bulk-seed tuple bytes must match engine COPY encoding byte-for-byte"
-                );
-                let mut prefix = [0u8; 14];
-                prefix.copy_from_slice(&sample_key[..14]);
-                found = Some((store, prefix, schema_version, sample_val.len()));
-                break;
-            }
-        }
-        found.expect("row 1 written by COPY must exist on one shard")
-    };
-    drop(shards);
-    drop(router);
-
-    let batch_rows = owner_store.limits().max_write_operations;
-    let key_len = row_prefix.len() + 1 + 8;
-    let mut keys_buf = Vec::with_capacity(batch_rows * key_len);
-    let mut vals_buf = Vec::with_capacity(batch_rows * row_val_len);
-    for start in (2..=TOTAL_ROWS).step_by(batch_rows) {
-        keys_buf.clear();
-        vals_buf.clear();
-        let end = (start + batch_rows).min(TOTAL_ROWS + 1);
-        for id in start..end {
-            keys_buf.extend_from_slice(&row_prefix);
-            keys_buf.push(0x02);
-            keys_buf.extend_from_slice(&ordered_i64(id as i64).to_be_bytes());
-            vals_buf.extend_from_slice(&encode_five_million_row(
-                schema_version,
-                id as i64,
-                ROW_BODY,
-            ));
-        }
-        let ops: Vec<KvOp<'_>> = keys_buf
-            .chunks_exact(key_len)
-            .zip(vals_buf.chunks_exact(row_val_len))
-            .map(|(k, v)| KvOp::Put(k, v))
-            .collect();
-        owner_store
-            .commit_kv_ops(&ops, Duration::from_secs(30))
-            .unwrap_or_else(|err| panic!("bulk seed batch at {start}: {err}"));
-    }
-
-    // Check the exact encoded result from the agent's production RPC execution path.
-    for (cap, frame_bound) in [
-        (
-            RdbResultCap {
-                max_rows: Some(1_000),
-                max_bytes: None,
-            },
-            3 * 1024 * 1024 - 1,
-        ),
-        (
-            RdbResultCap {
-                max_rows: None,
-                max_bytes: Some(1_048_576),
-            },
-            1_048_576,
-        ),
-    ] {
-        let result = rpc
-            .execute_statement_capped(&session, SQL, &[], Some(cap))
-            .await
-            .unwrap();
-        assert!(result.truncated);
-        if let Some(max_rows) = cap.max_rows {
-            assert_eq!(result.rows.len(), max_rows);
-        }
-        assert!(!result.rows.is_empty());
-        let frame = encode_rdb_response(&RdbResponse::Query(result)).unwrap();
-        assert!(frame.len() <= frame_bound && frame.len() <= MAX_RDB_WIRE_FRAME_BYTES);
-    }
-
-    let addr = stack.gw.data_api_addr();
-    for (headers, format_json) in [
-        ([(headers::RDB_RESULT_MAX_ROWS, "1000")], false),
-        ([(headers::RDB_RESULT_MAX_BYTES, "1048576")], false),
-        ([(headers::RDB_RESULT_MAX_BYTES, "65536")], true),
-    ] {
-        let mut request = execute_body(SQL);
-        if format_json {
-            request["formatRecordsAs"] = json!("JSON");
-        }
-        let (status, response_headers, body) = crate::common::live_data_request(
-            &stack,
-            addr,
-            "/Execute",
-            &request,
-            (&ak, &sk, None),
-            &headers,
-        )
-        .await;
-        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
-        assert!(
-            response_headers
-                .iter()
-                .any(|(key, value)| key == headers::RDB_RESULT_TRUNCATED && value == "true")
-        );
-        let parsed: Value = serde_json::from_slice(&body).unwrap();
-        if headers[0].0 == headers::RDB_RESULT_MAX_ROWS {
-            assert_eq!(parsed["records"].as_array().unwrap().len(), 1_000);
-            assert_eq!(parsed["records"][0][0]["longValue"], 1);
-            assert_eq!(parsed["records"][999][0]["longValue"], 1_000);
-        } else if format_json {
-            assert!(body.len() <= 65_536);
-            let rows: Value =
-                serde_json::from_str(parsed["formattedRecords"].as_str().unwrap()).unwrap();
-            assert!(!rows.as_array().unwrap().is_empty());
-        } else {
-            assert!(body.len() <= 1_048_576);
-            let records = parsed["records"].as_array().unwrap();
-            assert!(!records.is_empty());
-            assert!(records.iter().all(|r| r.as_array().unwrap().len() == 2));
-        }
-    }
-
-    let (status, response_headers, body) = crate::common::live_data_request(
-        &stack,
-        addr,
-        "/Execute",
-        &execute_body(&format!(
-            "SELECT id, body FROM five_million_table WHERE id > {} ORDER BY id ASC LIMIT 10",
-            TOTAL_ROWS - 10
-        )),
-        (&ak, &sk, None),
-        &[(headers::RDB_RESULT_MAX_ROWS, "10")],
-    )
-    .await;
-    assert_eq!(status, 200);
-    assert!(
-        !response_headers
-            .iter()
-            .any(|(key, _)| key == headers::RDB_RESULT_TRUNCATED)
-    );
-    let parsed: Value = serde_json::from_slice(&body).unwrap();
-    let records = parsed["records"].as_array().unwrap();
-    assert_eq!(records.len(), 10);
-    assert_eq!(records[0][0]["longValue"], TOTAL_ROWS - 9);
-    assert_eq!(records[9][0]["longValue"], TOTAL_ROWS);
-
-    stack.shutdown().await;
-}
+use gateway_kit::http::test_support::{DATA_API_ALLOW_POLICY, execute_body};
 
 #[tokio::test]
 async fn data_api_no_headers_unchanged_invalid_headers_400_and_update_never_truncated() {
-    let stack = LiveRdbStack::start().await;
-    let authority = stack.authority();
-    let (ak, sk) = mint_akia_key(&authority, "rdb-cap-tester-2", DATA_API_ALLOW_POLICY).await;
+    let (authority, ak, sk) =
+        gateway_kit::http::test_support::static_key_authority(DATA_API_ALLOW_POLICY).await;
     authority.authorizer().record_security_sync();
 
     let backend = Arc::new(HeaderTestBackend::new());
@@ -583,6 +312,4 @@ async fn data_api_no_headers_unchanged_invalid_headers_400_and_update_never_trun
             String::from_utf8_lossy(&body)
         );
     }
-
-    stack.shutdown().await;
 }

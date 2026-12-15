@@ -6,10 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-conformance = ["dep:parking_lot","tokio/rt-multi-thread"]
+conformance = ["stack/test-support", "tokio/rt-multi-thread"]
 
 [dependencies]
-parking_lot = { workspace = true, optional = true }
 async-trait.workspace = true
 http.workspace = true
 contracts = { path = "../contracts", features = ["table"] }
@@ -18,24 +17,6 @@ stack = { path = "../stack" }
 transport = { path = "../transport" }
 tokio = { workspace = true, features = ["rt"] }
 serde_json.workspace = true
-
-[dev-dependencies]
-id-vault = { path = "../id-vault" }
-auth = { path = "../auth" }
-gamja-controller = { path = "../../apps/controller" }
-parking_lot.workspace = true
-pki = { path = "../pki" }
-gamja-agent = { path = "../../apps/agent" }
-gamja-edge = { path = "../../apps/edge", features = ["test-support"] }
-gamja-gw-s3 = { path = "../../apps/gw-s3" }
-gamja-gw-table = { path = "../../apps/gw-table" }
-gamja-gw-sqs = { path = "../../apps/gw-sqs" }
-gateway-kit = { path = "../gateway-kit", features = ["http-mtls"] }
-flate2.workspace = true
-tempfile.workspace = true
-toml.workspace = true
-volume = { path = "../volume", features = ["test-fast-sync"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ url.workspace = true
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
 allocation-counter.workspace = true
-gamja-agent = { path = "../../apps/agent" }
+gamja-agent = { path = "../../apps/agent", features = ["test-support"] }
 pki = { path = "../pki" }
 tempfile.workspace = true
 toml.workspace = true

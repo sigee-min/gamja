@@ -26,20 +26,13 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-branch = { path = "../../crates/branch" }
 pki = { path = "../../crates/pki" }
 base64.workspace = true
-gamja-agent = { path = "../agent" }
-gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 gamja-gw-webdav = { path = "../gw-webdav" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-pool = { path = "../../crates/pool" }
-sha2.workspace = true
 tempfile.workspace = true
-url.workspace = true
-volume = { path = "../../crates/volume" }
 xmltree.workspace = true
 
 [lints]

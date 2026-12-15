@@ -5,13 +5,10 @@
 //! `UploadActivity`), 2-Tier Quorum + EC/SelfHealer replication, Block RPC + BlockAdmin, and
 //! `AgentAdmin` observability & operator RPCs — with ZERO protocol gateway or UI dependencies.
 
-// Share the integration harness with lifecycle tests that need private supervisor access.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
-extern crate self as gamja_agent;
-#[cfg(test)]
-#[path = "../tests/integration/replicated_pair.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-pub mod replicated_pair;
+use test_support::replicated_pair;
 
 mod block;
 mod catalog;

@@ -28,24 +28,7 @@ toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-stack = { path = "../../crates/stack" }
-allocation-counter.workspace = true
-table = { path = "../../crates/table" }
-base64.workspace = true
 contracts = { path = "../../crates/contracts", features = ["table", "control", "test-support"] }
-gamja-agent = { path = "../agent" }
-gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
-hmac.workspace = true
-hyper = { workspace = true, features = ["http1", "server"] }
-hyper-util = { workspace = true, features = ["tokio"] }
-http-body-util.workspace = true
-pool = { path = "../../crates/pool" }
-ring.workspace = true
-serde_json.workspace = true
-sha2.workspace = true
-tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
-volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 
 [lints]
 workspace = true

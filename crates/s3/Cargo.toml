@@ -5,7 +5,12 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-support = ["contracts/test-support", "dep:hmac", "dep:http-body-util"]
+
 [dependencies]
+hmac = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
 gateway-kit = { path = "../gateway-kit", features = ["authority", "http-mtls"] }
 auth = { path = "../auth" }
 contracts = { path = "../contracts", features = ["object", "control", "async-admission", "sqs", "table"] }
@@ -34,20 +39,11 @@ ring.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-# Signed publication exercises both sides of the S3 gateway/Agent RPC boundary.
-gamja-agent = { path = "../../apps/agent" }
-gamja-gw-s3 = { path = "../../apps/gw-s3" }
 gateway-kit = { path = "../gateway-kit", features = ["test-support"] }
-transport = { path = "../transport" }
-toml.workspace = true
+s3 = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 contracts = { path = "../contracts", features = ["files", "test-support"] }
-hmac.workspace = true
 http-body-util.workspace = true
-objects = { path = "../objects" }
-filesystem = { path = "../filesystem" }
-pool = { path = "../pool" }
-volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]
 workspace = true

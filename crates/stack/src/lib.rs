@@ -9,3 +9,6 @@ pub mod publication;
 pub mod registry;
 pub mod spec;
 mod walk;
+
+#[cfg(feature = "test-support")]
+pub mod test_support;

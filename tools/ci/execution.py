@@ -183,7 +183,10 @@ def _run_job(args: argparse.Namespace, workspace: pathlib.Path, reuse: list[str]
     def expression(profile, pkgs):
         if scope["full"]:
             return profile_expr("fast" if profile == "default" else profile, pkgs)
-        return f"default() & ({targets.binary_filter({p: scope['targets'][p] for p in pkgs})})"
+        expr = f"default() & ({targets.binary_filter({p: scope['targets'][p] for p in pkgs})})"
+        if "gateway-e2e" in pkgs:
+            expr += " - test(/^cold_boot_blackout::/)"
+        return expr
 
     def nextest_list(profile: str, label: str, pkgs: list[str], partition: str | None, out: pathlib.Path) -> int:
         extra = ["--run-ignored", "all"] if profile == "default" else []

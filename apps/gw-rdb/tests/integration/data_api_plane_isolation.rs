@@ -231,9 +231,17 @@ async fn make_shared_authorities() -> (
 fn signed_data_api_req(path: &str, body: &Value, ak: &str, sk: &str) -> Request<Full<Bytes>> {
     let payload = serde_json::to_vec(body).unwrap();
     let host = "127.0.0.1";
-    crate::common::data_request(path, &payload, host, ak, sk, &[], model::time::now_secs())
-        .body(Full::new(Bytes::from(payload)))
-        .unwrap()
+    gateway_kit::http::test_support::data_request(
+        path,
+        &payload,
+        host,
+        ak,
+        sk,
+        &[],
+        model::time::now_secs(),
+    )
+    .body(Full::new(Bytes::from(payload)))
+    .unwrap()
 }
 
 use gateway_kit::http::test_support::fetch_metrics;
