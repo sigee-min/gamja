@@ -471,7 +471,7 @@ def _selected_binaries(expr: str, built: dict[str, str]) -> set[str]:
     held: set[str] = set()
     for binary_id, name in built.items():
         pkg = binary_id.split("::", 1)[0]
-        is_metrics = pkg == ci_policy.METRICS_PACKAGE and name == ci_policy.METRICS_BINARY
+        is_metrics = (pkg, name) in {("bench", "ci_metrics"), ("gamja-autopilot", "integration")} and ci_policy.METRICS_TEST_FILTER in expr
         if (pkg in packages and not is_metrics) or (metrics and is_metrics):
             held.add(binary_id)
     return held
@@ -529,6 +529,15 @@ class ShardArchiveTests(unittest.TestCase):
         self.assertEqual(archived[1], {"bench::ci_metrics", "b"})
         self.assertEqual(artifacts.archive_filterset([ci_policy.DEPLOY_UNIT]), "none()")
         self.assertEqual(artifacts.archive_partition_errors(plan, built, archived), [])
+
+    def test_autopilot_latency_binary_has_one_owner_in_full_and_scoped_runs(self) -> None:
+        built = {"gamja-autopilot::integration": "integration", "gamja-autopilot": "gamja_autopilot"}
+        for full in (True, False):
+            plan = {"assignments": [["gamja-autopilot"], [ci_policy.METRICS_UNIT] if full else []]}
+            archived = _archive_like_nextest(plan, built, hotpath=full)
+            self.assertIn("gamja-autopilot::integration", archived[int(full)])
+            self.assertIn("gamja-autopilot", archived[0])
+            self.assertEqual(artifacts.archive_partition_errors(plan, built, archived, metrics_hotpath=full), [])
 
     def test_partition_proof_rejects_missing_duplicate_stray_and_unowned_binaries(self) -> None:
         plan = {"assignments": [["a", ci_policy.METRICS_UNIT], ["b", ci_policy.DEPLOY_UNIT]]}
@@ -2115,6 +2124,7 @@ class ExecutionTests(unittest.TestCase):
         for rel in ci_policy.UI_DIST_DIRS:
             (root / rel).mkdir(parents=True)
             (root / rel / "index.html").write_text("ui", encoding="utf-8")
+            (root / rel / ".gamja-inputs").write_bytes(b"0123456789abcdef")
         report_out = root / "build-report.json"
         args = argparse.Namespace(workspace=str(root),
                                   report_out=str(report_out), plan=json.dumps(plan))
@@ -2178,6 +2188,8 @@ class ExecutionTests(unittest.TestCase):
             wants_ui = bool({"dashboard", "deploy"} & set(plan["assignments"][job - 1]))
             for rel in ci_policy.UI_DIST_DIRS:
                 self.assertEqual((overlay / rel / "index.html").is_file(), wants_ui, (job, rel))
+                if wants_ui:
+                    self.assertEqual((overlay / rel / ci_policy.UI_STAMP).read_bytes(), b"0123456789abcdef")
         self.assertFalse(any(p.startswith(f"{ci_policy.SHARD_STAGE_DIR}/test-{ci_policy.TEST_JOBS + 1}") for p in staged))
         self.assertEqual(report["archive_partition_errors"], [])
         self.assertEqual(report["shard_archive_bytes"], [1000] * ci_policy.TEST_JOBS)

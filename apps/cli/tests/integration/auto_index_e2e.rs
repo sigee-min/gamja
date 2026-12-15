@@ -328,6 +328,15 @@ fn populate_bucket(
 ) {
     let catalog =
         CatalogClient::with_tls(ClientConfig::mtls(agent_rpc), ca_pem, s3_cert, s3_key).unwrap();
+    let pool = DirectPeerPool::new_mtls(ca_pem, s3_cert, s3_key).unwrap();
+    let tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        pool.table_client(agent_rpc, RPC_TIMEOUT)
+            .unwrap()
+            .with_platform(),
+    ));
+    let owners = auth::authz::AuthzStore::new(tables, Default::default()).unwrap();
+    let reservation = owners.reserve_bucket_owner(bucket, "user", None).unwrap();
+    let token = reservation.creation_token.unwrap();
     let container = catalog
         .create(Create {
             kind: Kind::Bucket,
@@ -336,8 +345,16 @@ fn populate_bucket(
             uid: None,
             gid: None,
             mode: None,
-            creation_token: None,
+            creation_token: Some(token.clone()),
         })
+        .unwrap();
+    owners
+        .activate_bucket_owner(
+            bucket,
+            reservation.generation,
+            &container.bucket_instance_id(),
+            &token,
+        )
         .unwrap();
     let objects = ObjectClient::with_tls(ClientConfig::mtls(agent_rpc), 1, ca_pem, s3_cert, s3_key)
         .unwrap()
