@@ -456,14 +456,14 @@ function spawnChrome(userDataDir: string): ChildProcess {
       '--disable-extensions',
       '--no-first-run',
       '--no-default-browser-check',
-      '--remote-debugging-pipe',
+      '--remote-debugging-port=0',
       `--user-data-dir=${userDataDir}`,
       '--no-startup-window',
     ],
     // Give this disposable browser and its helpers a test-owned process group.
     {
       detached: true,
-      stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe'],
       // A hosted Linux runner has no desktop session. Avoid D-Bus
       // autolaunch and desktop portal discovery during headless startup.
       env: process.platform === 'linux' ? {
@@ -510,39 +510,9 @@ async function reapChromeProfile(
 type DevToolsSocket = EventTarget & Pick<WebSocket, 'readyState' | 'send' | 'close'>;
 type ConnectDevTools = (chrome: ChildProcess) => Promise<DevToolsSocket>;
 
-// Chrome reads NUL-delimited CDP requests on fd 3 and writes replies on fd 4.
-// Both descriptors belong to this launch, independent of port files and banners.
-function devToolsPipe(chrome: ChildProcess): DevToolsSocket {
-  const input = chrome.stdio[3];
-  const output = chrome.stdio[4];
-  if (!input || !output) {
-    throw new Error('Chrome DevTools pipes missing');
-  }
-  const socket = Object.assign(new EventTarget(), {
-    readyState: WebSocket.OPEN as WebSocket['readyState'],
-    send(data: string) { input.write(data + '\0'); },
-    close() {
-      socket.readyState = WebSocket.CLOSED;
-      input.destroy();
-      output.destroy();
-    },
-  });
-  let buffer = '';
-  output.setEncoding('utf8');
-  output.on('data', (chunk: string) => {
-    const frames = (buffer + chunk).split('\0');
-    buffer = frames.pop()!;
-    for (const data of frames) socket.dispatchEvent(new MessageEvent('message', { data }));
-  });
-  const disconnected = () => socket.dispatchEvent(new Event('close'));
-  input.on('error', disconnected);
-  output.on('error', disconnected);
-  output.on('end', disconnected);
-  chrome.once('error', disconnected);
-  return socket;
-}
-
 class HeadlessChromeSession {
+  private stage = 'waiting for DevToolsActivePort';
+  private stderr = '';
   private chrome?: ChildProcess;
   private closed?: Promise<void>;
   private ws?: DevToolsSocket;
@@ -620,42 +590,34 @@ class HeadlessChromeSession {
       const pageErrorText = session.pageErrors.length
         ? `\nBrowser exceptions:\n${session.pageErrors.join('\n')}`
         : '';
-      const startupError = new Error(`${err instanceof Error ? err.message : String(err)}${pageErrorText}`, {
-        cause: err,
-      });
+      const chrome = session.chrome;
+      const wasRunning = chrome?.pid && chrome.exitCode === null && chrome.signalCode === null;
+      const stage = session.stage + (wasRunning ? ', running before cleanup' : '');
+      const failure = () => {
+        const stderr = session.stderr.trim().split('\n')
+          .filter(line => !/dbus\//i.test(line)).slice(-10).join('\n');
+        const status = chrome
+          ? `\nChrome (${stage}): exit code=${chrome.exitCode}, signal=${chrome.signalCode}\n${stderr}`
+          : '';
+        return new Error(`${err instanceof Error ? err.message : String(err)}${pageErrorText}${status}`, { cause: err });
+      };
       try {
         await session.close();
       } catch (cleanupError) {
-        throw new AggregateError([startupError, cleanupError], 'Chrome startup and cleanup failed');
+        throw new AggregateError([failure(), cleanupError], 'Chrome startup and cleanup failed');
       }
-      throw startupError;
+      throw failure();
     } finally {
       clearTimeout(timer);
     }
   }
 
-  private async waitForEndpoint(chrome: ChildProcess): Promise<string> {
+  private async waitForEndpoint(): Promise<string> {
     let watcher: ReturnType<typeof watch> | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let stderrText = '';
     const signal = this.stopped.signal;
     try {
       return await new Promise<string>((resolveUrl, rejectUrl) => {
-        timer = setTimeout(() => {
-          rejectUrl(new Error(`Timed out waiting for Chrome DevTools endpoint.\n${stderrText}`));
-        }, 15_000);
         signal.addEventListener('abort', () => rejectUrl(signal.reason), { once: true });
-        chrome.once('error', rejectUrl);
-        chrome.once('exit', (code) => {
-          rejectUrl(new Error(`Chrome exited prematurely (code ${String(code)}).\n${stderrText}`));
-        });
-        chrome.stderr?.on('data', (chunk) => {
-          if (!watcher) return;
-          stderrText += chunk.toString('utf8');
-          const match = stderrText.match(/DevTools listening on (ws:\/\/\S+)\s/);
-          if (match) resolveUrl(match[1]);
-        });
-
         // With port 0 Chrome publishes the port and browser path in its profile
         // even when the launcher suppresses the stderr banner. Watch before
         // reading to cover both an early publication and creation before write.
@@ -678,14 +640,13 @@ class HeadlessChromeSession {
         readEndpoint();
       });
     } finally {
-      clearTimeout(timer);
       watcher?.close();
-      watcher = undefined;
     }
   }
 
-  private async connectDevTools(chrome: ChildProcess): Promise<WebSocket> {
-    const wsUrl = await this.waitForEndpoint(chrome);
+  private async connectDevTools(): Promise<WebSocket> {
+    const wsUrl = await this.waitForEndpoint();
+    this.stage = 'opening DevTools WebSocket';
     this.stopped.signal.throwIfAborted();
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
@@ -713,23 +674,20 @@ class HeadlessChromeSession {
     // Observe close from spawn: unlike exit, it also waits for the stdio pipes to close.
     this.closed = new Promise<void>((resolveClose) => chrome.once('close', () => resolveClose()));
 
-    const ws = connect ? await connect(chrome)
-      : chrome.stdio[3] ? devToolsPipe(chrome) : await this.connectDevTools(chrome);
+    chrome.once('error', (err) => this.stopped.abort(err));
+    chrome.once('exit', () => this.stopped.abort(new Error('Chrome exited prematurely')));
+    chrome.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      this.stderr = (this.stderr + chunk).slice(-64 * 1024);
+    });
+
+    const ws = connect ? await connect(chrome) : await this.connectDevTools();
     this.ws = ws;
     this.stopped.signal.throwIfAborted();
     this.listen(ws);
 
-    let diagnostics = '';
-    chrome.stderr?.on('data', chunk => {
-      diagnostics = (diagnostics + chunk.toString('utf8')).slice(-4096);
-    });
-    const ready = setTimeout(() => {
-      this.stopped.abort(new Error(`Chrome did not answer Target.createTarget.\n${diagnostics}`));
-    }, 15_000);
-    // A live pipe doesn't imply a page exists. Create the only tab and attach
-    // by the command's returned ID, independent of target discovery events.
-    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })
-      .finally(() => clearTimeout(ready))) as { targetId: string };
+    // Confirm browser-level CDP readiness before asking Chrome to create a renderer.
+    await this.send('Browser.getVersion');
+    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
     const { sessionId } = (await this.send('Target.attachToTarget', {
       targetId,
       flatten: true,
@@ -798,6 +756,7 @@ class HeadlessChromeSession {
     if (this.stopped.signal.aborted || ws?.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error('Chrome DevTools WebSocket is not open'));
     }
+    this.stage = method;
     const id = this.nextCommandId++;
     const body: Record<string, unknown> = { id, method, params };
     if (sessionId) {
@@ -909,11 +868,16 @@ function expectPanelControlsUsable(snapshot: LayoutSnapshot, label: string) {
 
 class NavigationRejectingSocket extends EventTarget implements DevToolsSocket {
   readonly readyState = WebSocket.OPEN;
+  private ready = false;
 
   send(data: string) {
     const { id, method, sessionId, params } = JSON.parse(data);
     switch (method) {
+      case 'Browser.getVersion':
+        this.ready = true;
+        return this.respond({ id, result: {} });
       case 'Target.createTarget':
+        expect(this.ready).toBe(true);
         expect(params).toEqual({ url: 'about:blank' });
         return this.respond({ id, result: { targetId: 'target' } });
       case 'Target.attachToTarget':
@@ -982,30 +946,35 @@ async function expectFailedLaunch(options: {
 
 describe('Chrome browser harness startup cleanup', () => {
   it.each([
-    ['endpoint timeout', '', 500, /Timed out starting Chrome browser session/],
-    ['invalid endpoint', 'ws://[invalid', 5_000, /WebSocket|URL/i],
-    ['connection failure', 'ws://127.0.0.1:0/devtools/browser/test', 5_000, /Failed to open Chrome DevTools WebSocket/],
-  ] as const)(
-    'reaps the test-owned group and removes its profile on %s',
-    async (_label, endpoint, timeout, error) => {
-      await expectFailedLaunch({
-        startChrome: () => {
-          // A real detached child, with a bounded lifetime even if the harness regresses.
-          const script = endpoint
-            ? `console.error('DevTools listening on ${endpoint}'); setTimeout(() => {}, 10_000);`
-            : 'setTimeout(() => {}, 10_000);';
-          return spawn(process.execPath, ['-e', script], {
-            detached: true,
-            stdio: ['ignore', 'ignore', 'pipe'],
-          });
-        },
-        error,
-        timeout,
-        expectGroupGone: true,
-      });
-    },
-    10_000,
-  );
+    ['no endpoint', '', /Timed out starting Chrome browser session[\s\S]*running before cleanup.*signal=SIGKILL/],
+    ['invalid endpoint', '1234\n/devtools/browser/invalid', /Timed out starting Chrome browser session/],
+  ] as const)('reaps the test-owned group and removes its profile with %s', async (_, endpoint, error) => {
+    await expectFailedLaunch({
+      startChrome: (profile) => spawn(process.execPath, ['-e', `
+        if (process.argv[2]) require('node:fs').writeFileSync(process.argv[1], process.argv[2]);
+        setTimeout(() => {}, 10_000);
+      `, join(profile, 'DevToolsActivePort'), endpoint], {
+        detached: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      }),
+      error,
+      timeout: 500,
+      expectGroupGone: true,
+    });
+  });
+
+  it('reports the exit status and last stderr lines without D-Bus noise', async () => {
+    await expectFailedLaunch({
+      startChrome: () => spawn(process.execPath, ['-e', `
+        console.error('startup failed');
+        console.error('[123:ERROR:dbus/bus.cc:405] Failed to connect to the bus');
+        console.error('profile unavailable');
+        process.exitCode = 17;
+      `], { detached: true, stdio: ['ignore', 'ignore', 'pipe'] }),
+      error: /Chrome exited prematurely[\s\S]*exit code=17, signal=null\nstartup failed\nprofile unavailable$/,
+      expectGroupGone: true,
+    });
+  });
 
   it('discovers the profile endpoint without a DevTools stderr banner', async () => {
     await expectFailedLaunch({
