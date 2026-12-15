@@ -12,7 +12,8 @@ use zeroize::Zeroizing;
 
 const ROLE_SESSION_CACHE_CAP: usize = 4_096;
 const ROLE_SESSION_CACHE_TTL: Duration = Duration::from_secs(300);
-const MAX_JWT_BYTES: usize = 16 * 1024;
+// Leave space for the role ARN, session name and JSON envelope on the vault RPC.
+const MAX_JWT_BYTES: usize = transport::id_vault_rpc::MAX_REQUEST_BYTES - 1024;
 const MAX_ROLE_ALIAS_BYTES: usize = 256;
 
 /// Verified and cached IAM `RoleSession` derived from an OIDC JWT / WebIdentity presentation.

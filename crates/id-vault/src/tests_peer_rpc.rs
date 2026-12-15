@@ -1,6 +1,6 @@
 //! Internal STS peer RPCs over real cluster mTLS on the id-vault listener composition:
-//! `GatewayFunction` mints and revokes through `IdVaultStsClient`; every other peer role is
-//! denied fail-closed on both RPCs; peer-RPC-only roles never reach the public front door; and
+//! Function uses service sessions and Registry and WebDAV use web identity.
+//! Peer-RPC-only roles never reach the public front door and
 //! roles outside the listener admission set are rejected before routing.
 
 use crate::{
@@ -22,8 +22,9 @@ use serde_json::json;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
 use transport::id_vault_rpc::{
-    AssumeRoleAsServiceRequest, IdVaultRpc, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
-    ResolveServiceSecretRequest, Service,
+    AssumeRoleAsServiceRequest, AssumeRoleWithWebIdentityRequest, IdVaultRpc,
+    ImportAutoRagSecretRequest, ImportedAutoRagSecret, ResolveServiceSecretRequest, Service,
+    WebIdentityPort,
 };
 
 pub(crate) const EXEC_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
@@ -41,6 +42,10 @@ impl Listener {
         let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x5au8; 32])))
             .await
             .unwrap();
+        Self::with_vault(vault).await
+    }
+
+    async fn with_vault(vault: TestVaultHandle) -> Self {
         vault.svc.bootstrap_auto_unseal().unwrap();
         seed_lambda_exec_role(&vault.svc.authority);
         let pki = ClusterTestPki::new();
@@ -156,6 +161,154 @@ pub(crate) fn assume_request() -> AssumeRoleAsServiceRequest {
     }
 }
 
+async fn web_identity_token(authority: &auth::Authority) -> (String, JoinHandle<()>) {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+    use jsonwebtoken::{Algorithm, EncodingKey, Header};
+
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer = format!("http://{}", socket.local_addr().unwrap());
+    let key = SigningKey::from_bytes(&[42; 32]);
+    let discovery = json!({"issuer":issuer, "jwks_uri":format!("{issuer}/jwks"),
+        "authorization_endpoint":format!("{issuer}/authorize"), "token_endpoint":format!("{issuer}/token"),
+        "code_challenge_methods_supported":["S256"]}).to_string();
+    let jwks = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"test","alg":"EdDSA",
+        "use":"sig","x":URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())}]})
+    .to_string();
+    let task = tokio::spawn(async move {
+        loop {
+            let (stream, _) = streaming::net::accept_resilient(&socket).await;
+            let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| {
+                let body = if req.uri().path() == "/jwks" {
+                    &jwks
+                } else {
+                    &discovery
+                };
+                std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
+                    Full::new(Bytes::copy_from_slice(body.as_bytes())),
+                )))
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .keep_alive(false)
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await;
+        }
+    });
+    let mut config = auth::OidcConfig::new(&issuer, "storage");
+    config.allowed_algorithms = vec![Algorithm::EdDSA];
+    authority
+        .reload_external_auth(auth::ExternalAuthState {
+            oidc: Some(config),
+            saml: None,
+            scim: auth::ScimConfig::new(),
+        })
+        .await
+        .unwrap();
+    let now = model::time::now_secs();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = Some("test".into());
+    let jwt = jsonwebtoken::encode(
+        &header,
+        &json!({"iss":issuer,"sub":"alice","aud":"storage","iat":now-1,"exp":now+600}),
+        &EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes()),
+    )
+    .unwrap();
+    (jwt, task)
+}
+
+#[tokio::test]
+async fn web_identity_mint_binds_peer_and_persists_session_and_audit() {
+    let vault = crate::tests::open_test_vault_with_auth(
+        Arc::new(StaticAutoUnseal::from_bytes([0x5au8; 32])),
+        |cfg| cfg.network.allow_insecure_loopback = true,
+    )
+    .await
+    .unwrap();
+    let listener = Listener::with_vault(vault).await;
+    let authority = listener.authority();
+    let (jwt, issuer) = web_identity_token(authority).await;
+    authority
+        .authz_store()
+        .upsert_role(
+            &ActorAuthority::root(),
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: "storage".into(),
+                description: None,
+                trust_policy_json: json!({"Version":"2012-10-17","Statement":[{
+                    "Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity",
+                    "Condition":{"StringEquals":{"gamja:sub":"alice"}}
+                }]})
+                .to_string(),
+                attached_policies: vec![],
+                inline_policy_json: None,
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    authority.sync_authz_epoch().unwrap();
+    let mut request = AssumeRoleWithWebIdentityRequest {
+        token: jwt.into(),
+        role_arn: "arn:gamja:iam::root:role/storage".into(),
+        role_session_name: "gw-webdav".into(),
+        duration_seconds: None,
+    };
+    let audit = &listener._vault.svc.audit;
+    let before = audit.verify_chain().unwrap();
+    for role in [
+        PeerRole::GatewayRegistry,
+        PeerRole::GatewayFunction,
+        PeerRole::Agent,
+        PeerRole::GatewayS3,
+        PeerRole::GatewayRdb,
+        PeerRole::Edge,
+    ] {
+        let result = listener
+            .sts_client(role)
+            .assume_role_with_web_identity(&request)
+            .await;
+        assert!(matches!(result, Err(Error::Unauthorized)), "{role}");
+    }
+    assert_eq!(audit.verify_chain().unwrap(), before);
+    for (role, name) in [
+        (PeerRole::GatewayWebdav, "gw-webdav"),
+        (PeerRole::GatewayRegistry, "gw-registry"),
+    ] {
+        request.role_session_name = name.into();
+        let minted = listener
+            .sts_client(role)
+            .assume_role_with_web_identity(&request)
+            .await
+            .unwrap();
+        assert!(
+            minted
+                .assumed_role_arn
+                .ends_with(&format!("/storage/{name}"))
+        );
+        assert!(
+            authority
+                .signing_session(&minted.access_key_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let event = audit.list(0, 50).unwrap().pop().unwrap();
+        assert_eq!(
+            event.action,
+            contracts::iam_actions::sts::ASSUME_ROLE_WITH_WEB_IDENTITY
+        );
+        assert_eq!(event.actor, format!("arn:gamja:peer:::{role}/{role}-0"));
+        assert_eq!(event.target, request.role_arn);
+        assert_eq!(event.outcome, "intent");
+    }
+    assert_eq!(audit.verify_chain().unwrap(), before + 2);
+    issuer.abort();
+    listener.shutdown().await;
+}
+
 #[tokio::test]
 async fn gateway_function_mints_and_revokes_service_sessions_over_mtls() {
     let listener = Listener::start().await;
@@ -265,13 +418,11 @@ async fn peer_rpc_only_roles_are_kept_off_the_front_door_and_unlisted_roles_off_
             listener.raw_status(PeerRole::Agent, rpc.path()).await,
             expected
         );
-        if rpc.peer_roles() == [PeerRole::Agent] {
-            for role in [PeerRole::GatewayS3, PeerRole::GatewayRdb, PeerRole::Edge] {
-                assert_eq!(
-                    listener.raw_status(role, rpc.path()).await,
-                    StatusCode::UNAUTHORIZED
-                );
-            }
+        for role in [PeerRole::GatewayS3, PeerRole::GatewayRdb, PeerRole::Edge] {
+            assert_eq!(
+                listener.raw_status(role, rpc.path()).await,
+                StatusCode::UNAUTHORIZED
+            );
         }
     }
     assert_eq!(

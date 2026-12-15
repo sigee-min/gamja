@@ -430,6 +430,7 @@ services:
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
       # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-gw-registry
+      GAMJA_ID_VAULT_URL: ${GAMJA_REGISTRY_ID_VAULT_URL:-https://gamja-id:8084}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_REGISTRY_JOIN_TOKEN:-}
       GAMJA_PKI_DIR: /run/gamja/pki
@@ -470,6 +471,7 @@ services:
       # Edge-fronted (#647): only gamja-edge-data reaches this listener (cluster mTLS, PeerRole::Edge);
       # X-Forwarded-* is trusted from that verified Edge peer only, never by IP (#989).
       GAMJA_CERT_DNS: gamja-gw-webdav
+      GAMJA_ID_VAULT_URL: ${GAMJA_WEBDAV_ID_VAULT_URL:-https://gamja-id:8084}
       GAMJA_WEBDAV_READ_ONLY: ${GAMJA_WEBDAV_READ_ONLY:-false}
       GAMJA_CONTROLLER: ${GAMJA_CONTROLLER:-https://gamja-controller:7443}
       GAMJA_JOIN_TOKEN: ${GAMJA_GW_WEBDAV_JOIN_TOKEN:-}

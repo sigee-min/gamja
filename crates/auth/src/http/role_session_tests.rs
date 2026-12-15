@@ -128,6 +128,31 @@ pub(super) fn basic_role_headers(role_alias: &str, jwt: &str) -> HeaderMap {
     headers
 }
 
+#[test]
+fn jwt_extraction_reserves_vault_request_headroom() {
+    let jwt = "a".repeat(transport::id_vault_rpc::MAX_REQUEST_BYTES - 1);
+    let mut headers = basic_role_headers("reader", &jwt);
+    assert!(extract_role_jwt_credentials(&headers).is_none());
+    headers.insert(
+        ::http::header::AUTHORIZATION,
+        format!("Bearer {jwt}").parse().unwrap(),
+    );
+    assert!(extract_role_jwt_credentials(&headers).is_none());
+
+    let request = AssumeRoleWithWebIdentityRequest {
+        token: jwt[..MAX_JWT_BYTES].into(),
+        role_arn: format!(
+            "arn:gamja:iam::root:role/{}",
+            "a".repeat(MAX_ROLE_ALIAS_BYTES)
+        ),
+        role_session_name: "gw-registry".into(),
+        duration_seconds: None,
+    };
+    assert!(
+        serde_json::to_vec(&request).unwrap().len() <= transport::id_vault_rpc::MAX_REQUEST_BYTES
+    );
+}
+
 #[tokio::test]
 async fn warm_cache_hits_share_immutable_arc_session_without_deep_cloning() {
     let (idp, resolver) = setup_resolver_fixture().await;

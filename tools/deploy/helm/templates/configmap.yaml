@@ -186,6 +186,9 @@ data:
 
   {{- if and .Values.daemon.enabled .Values.registry.enabled }}
   gw-registry.toml: |
+    {{- if .Values.idVault.enabled }}
+    id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
+    {{- end }}
     bind = {{ printf "0.0.0.0:%d" (int .Values.registry.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.registry.metricsPort) | quote }}
     public_origin = {{ .Values.registry.publicOrigin | quote }}
@@ -220,6 +223,9 @@ data:
 
   {{- if and .Values.daemon.enabled .Values.webdav.enabled }}
   gw-webdav.toml: |
+    {{- if .Values.idVault.enabled }}
+    id_vault_url = {{ printf "https://%s-id-vault:%d" $fullname (int .Values.idVault.port) | quote }}
+    {{- end }}
     bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.port) | quote }}
     metrics_bind = {{ printf "0.0.0.0:%d" (int .Values.webdav.metricsPort) | quote }}
     public_origin = {{ include "gamja.webdavPublicOrigin" . | quote }}
