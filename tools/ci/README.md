@@ -171,7 +171,7 @@ Run `python3 tools/ci/pipeline.py plan --nightly` to inspect scheduled assignmen
 | lint.py, execution.py and runner.py | Scoped lint commands, archived nextest execution, deploy and metrics phases |
 | components.py | Component queries for run.sh, deploy renderers, metrics and Helm tests |
 | deploy_compose.py, deploy_helm.py and deploy_release.py | Deployment checks reached through deploy.py, including release workflow validation |
-| measurements.py and metrics_report.py | Collection and comparison used by metrics.py |
+| measurements.py | Snapshot collection and baseline validation for metrics.py |
 
 ### Entrypoint audit
 

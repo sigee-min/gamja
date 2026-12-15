@@ -1,107 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
-from decimal import Decimal
-from decimal import InvalidOperation
 from components import REQUIRED_BINARIES
-from fractions import Fraction
 from pathlib import Path
 from typing import Any
-from typing import Union
-import argparse
 import json
-import math
 import os
 import tempfile
 
 
 SCHEMA_VERSION = 1
-STICKY_MARKER = "<!-- gamja-ci-metrics -->"
-NOT_MEASURED = "not measured (unchanged)"
-NO_BASELINE_NOTE = "No main baseline cached yet — this PR establishes/awaits the initial baseline."
 MIB = 1024 * 1024
-KIB = 1024
-
-DEFAULT_RSS_WARN_PCT = Decimal("5.0")
-DEFAULT_ALLOC_WARN_PCT = Decimal("10.0")
-DEFAULT_BINARY_WARN_PCT = Decimal("5.0")
-MAX_WARN_PCT = Decimal("10000")
-MAX_WARN_PCT_FRACTIONAL_DIGITS = 6
-
-ThresholdValue = Union[Decimal, int, float, str]
 
 
 class MetricsError(ValueError):
-    """Fail-closed validation or I/O error raised by metrics subcommands."""
-
-
-def _to_decimal(value: ThresholdValue, name: str) -> Decimal:
-    if isinstance(value, bool):
-        raise MetricsError(f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}")
-    if isinstance(value, Decimal):
-        dec = value
-    elif isinstance(value, (int, float)):
-        if not math.isfinite(value):
-            raise MetricsError(
-                f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}"
-            )
-        dec = Decimal(str(value))
-    elif isinstance(value, str):
-        try:
-            dec = Decimal(value.strip())
-        except InvalidOperation as exc:
-            raise MetricsError(
-                f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}"
-            ) from exc
-    else:
-        raise MetricsError(f"{name} must be a finite number in [0, {MAX_WARN_PCT}], got {value!r}")
-    if not dec.is_finite() or dec < Decimal(0) or dec > MAX_WARN_PCT:
-        raise MetricsError(f"{name} must be in [0, {MAX_WARN_PCT}], got {value!r}")
-    if dec == 0:
-        return Decimal("0")
-    if dec.adjusted() < -MAX_WARN_PCT_FRACTIONAL_DIGITS:
-        raise MetricsError(
-            f"{name} supports at most {MAX_WARN_PCT_FRACTIONAL_DIGITS} decimal places, got {value!r}"
-        )
-    norm = dec.normalize()
-    exp = norm.as_tuple().exponent
-    if not isinstance(exp, int) or exp < -MAX_WARN_PCT_FRACTIONAL_DIGITS:
-        raise MetricsError(
-            f"{name} supports at most {MAX_WARN_PCT_FRACTIONAL_DIGITS} decimal places, got {value!r}"
-        )
-    return norm
-
-
-def _parse_threshold_arg(raw: str) -> Decimal:
-    try:
-        return _to_decimal(raw, "threshold")
-    except MetricsError as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-
-
-@dataclass(frozen=True)
-class Thresholds:
-    rss_warn_pct: ThresholdValue = DEFAULT_RSS_WARN_PCT
-    alloc_warn_pct: ThresholdValue = DEFAULT_ALLOC_WARN_PCT
-    binary_warn_pct: ThresholdValue = DEFAULT_BINARY_WARN_PCT
-
-    def normalized(self) -> tuple[Decimal, Decimal, Decimal]:
-        return (
-            _to_decimal(self.rss_warn_pct, "--rss-warn-pct"),
-            _to_decimal(self.alloc_warn_pct, "--alloc-warn-pct"),
-            _to_decimal(self.binary_warn_pct, "--binary-warn-pct"),
-        )
-
-    def validate(self) -> None:
-        self.normalized()
-
-
-@dataclass(frozen=True)
-class DeltaResult:
-    diff: int | None
-    pct: float | None
-    regressed: bool
-    improved: bool
+    """Fail-closed validation or I/O error raised by metrics collection."""
 
 
 def _require_non_neg_int(value: Any, field: str) -> int:
@@ -411,23 +323,3 @@ def load_optional_baseline(baseline_path: Path | None) -> dict[str, Any] | None:
     if not isinstance(parsed, dict):
         raise MetricsError(f"baseline file {baseline_path} must contain a top-level JSON object")
     return validate_metrics_snapshot(parsed, str(baseline_path))
-
-
-def compute_delta(
-    current: int | None, baseline: int | None, warn_pct: ThresholdValue | None
-) -> DeltaResult:
-    """Compute signed delta, percentage delta, and exact-arithmetic regression/improvement flags."""
-    if current is None or baseline is None:
-        return DeltaResult(diff=None, pct=None, regressed=False, improved=False)
-    warn_dec = _to_decimal(warn_pct, "warn_pct") if warn_pct is not None else None
-    diff = current - baseline
-    if baseline == 0:
-        if current == 0:
-            return DeltaResult(diff=0, pct=0.0, regressed=False, improved=False)
-        regressed = warn_dec is not None
-        return DeltaResult(diff=diff, pct=math.inf, regressed=regressed, improved=False)
-    pct = (diff / baseline) * 100.0
-    # Exact unbounded rational comparison: (diff / baseline) * 100 > warn_dec
-    regressed = warn_dec is not None and Fraction(diff * 100, baseline) > Fraction(warn_dec)
-    improved = diff < 0
-    return DeltaResult(diff=diff, pct=pct, regressed=regressed, improved=improved)
