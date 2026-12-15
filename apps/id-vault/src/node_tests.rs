@@ -30,12 +30,12 @@ async fn route(method: Method, path: &str, role: PeerRole) -> (StatusCode, Bytes
         role,
         node_id: format!("{role}-0"),
     }));
-    let resp = route_node_request(
+    let resp = Box::pin(route_node_request(
         slot,
         Arc::new(AtomicBool::new(false)),
         req,
         IpAddr::V4(Ipv4Addr::LOCALHOST),
-    )
+    ))
     .await;
     let status = resp.status();
     (status, resp.into_body().collect().await.unwrap().to_bytes())
