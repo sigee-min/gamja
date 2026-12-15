@@ -1581,40 +1581,25 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     ctrl_srv.shutdown()
 }
 
-async fn start_delayed_mock_llm(
-    delay: Duration,
-    scripted: Vec<String>,
-) -> (
+async fn start_gated_mock_llm() -> (
     String,
-    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedReceiver<tokio::sync::oneshot::Sender<String>>,
     tokio::task::JoinHandle<()>,
 ) {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
-    let q = Arc::new(Mutex::new(VecDeque::from(scripted)));
     let (arrived_tx, arrived_rx) = tokio::sync::mpsc::unbounded_channel();
     let h = tokio::spawn(async move {
         while let Ok((stream, _)) = l.accept().await {
-            let (q, arrived_tx) = (Arc::clone(&q), arrived_tx.clone());
+            let arrived_tx = arrived_tx.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let (q, arrived_tx) = (Arc::clone(&q), arrived_tx.clone());
+                    let arrived_tx = arrived_tx.clone();
                     async move {
-                        let raw = String::from_utf8_lossy(
-                            &req.into_body().collect().await.unwrap().to_bytes(),
-                        )
-                        .into_owned();
-                        let _ = arrived_tx.send(());
-                        tokio::time::sleep(delay).await;
-                        let body = q.lock().unwrap().pop_front().unwrap_or_else(|| {
-                            if raw.contains("Operator question:") {
-                                llm_reply("Slow LLM RCA complete.")
-                            } else {
-                                llm_reply(
-                                    r#"{"decision":"approve","confidence_pct":98,"reasoning":"safe","risk_checks":["quorum_ok"]}"#,
-                                )
-                            }
-                        });
+                        req.into_body().collect().await.unwrap();
+                        let (release, response) = tokio::sync::oneshot::channel::<String>();
+                        arrived_tx.send(release).unwrap();
+                        let body = response.await.unwrap();
                         Ok::<_, Infallible>(
                             Response::builder()
                                 .status(200)
@@ -1638,22 +1623,9 @@ async fn start_delayed_mock_llm(
 async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -> Result<()> {
     use autopilot::{AlertEvent, ApprovalCardStatus};
     use gamja_autopilot::{AskRequest, SetModeRequest};
-    use std::time::Instant;
 
     let (ctrl_origin, _, _, ctrl_srv, st) = start_mock_controller(false);
-    let (llm_url, mut arrived_rx, llm_h) = start_delayed_mock_llm(
-        Duration::from_millis(500),
-        vec![
-            llm_reply("Slow LLM answer for ask concurrency test."),
-            llm_reply(
-                r#"{"decision":"approve","confidence_pct":99,"reasoning":"mode-switch race","risk_checks":["quorum_ok"]}"#,
-            ),
-            llm_reply(
-                r#"{"decision":"approve","confidence_pct":99,"reasoning":"human-override race","risk_checks":["quorum_ok"]}"#,
-            ),
-        ],
-    )
-    .await;
+    let (llm_url, mut arrived_rx, llm_h) = start_gated_mock_llm().await;
 
     let cfg = AutopilotConfig {
         provider: LlmProvider::OpenRouter,
@@ -1687,7 +1659,7 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     let c_approve = seeded.cards[0].card_id.clone();
     let c_reject = seeded.cards[1].card_id.clone();
 
-    // 1. Launch slow ask() (500ms LLM delay) and verify concurrent ops all finish in < 50ms.
+    // 1. Hold the ask response until all concurrent operations have completed.
     let ask_svc = Arc::clone(&svc);
     let ask_task = tokio::spawn(async move {
         ask_svc
@@ -1698,62 +1670,44 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
             })
             .await
     });
-    arrived_rx.recv().await.unwrap();
+    let release = arrived_rx.recv().await.unwrap();
 
-    let max_op = Duration::from_millis(50);
-
-    let t = Instant::now();
     let st_mid = svc.status().await?;
-    assert!(t.elapsed() < max_op, "status() took {:?}", t.elapsed());
     assert_eq!(st_mid.pending_count, 2);
 
-    let t = Instant::now();
     let rx_mid = svc.prescriptions().await?;
-    assert!(
-        t.elapsed() < max_op,
-        "prescriptions() took {:?}",
-        t.elapsed()
-    );
     assert_eq!(rx_mid.total, 2);
 
-    let t = Instant::now();
     let mode_reply = svc
         .set_mode(SetModeRequest {
             mode: "advisory".to_owned(),
         })
         .await?;
-    assert!(t.elapsed() < max_op, "set_mode() took {:?}", t.elapsed());
     assert_eq!(mode_reply.tier2_approval_mode, Tier2ApprovalMode::Advisory);
     assert_eq!(
         svc.status().await?.tier2_approval_mode,
         Tier2ApprovalMode::Advisory
     );
 
-    let t = Instant::now();
     svc.approve_card(&c_approve, "sre-alice").await?;
-    assert!(
-        t.elapsed() < max_op,
-        "approve_card() took {:?}",
-        t.elapsed()
-    );
 
-    let t = Instant::now();
     svc.reject_card(&c_reject, "sre-bob", "manual override")
         .await?;
-    assert!(t.elapsed() < max_op, "reject_card() took {:?}", t.elapsed());
 
     assert!(
         !ask_task.is_finished(),
         "concurrent operations should finish while ask() LLM call is still in-flight"
     );
+    release
+        .send(llm_reply("Slow LLM answer for ask concurrency test."))
+        .unwrap();
     assert!(matches!(
         ask_task.await.unwrap(),
         Err(model::Error::ResourceExhausted(_))
     ));
     assert!(svc.status().await?.chain_valid);
 
-    // 2. Launch slow ingest_alert() Tier-2 LLM review (500ms) and verify concurrent ops < 50ms
-    //    plus Phase 3 re-validation when mode switches to ManualOnly mid-flight.
+    // 2. Switch to ManualOnly during Tier-2 review and verify Phase 3 re-validation.
     st.reset_active();
     svc.set_mode(SetModeRequest {
         mode: "manual_only".to_owned(),
@@ -1779,61 +1733,32 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     let ingest_svc = Arc::clone(&svc);
     let alert_in_flight = degraded_alert("inflight-1", "az-a", "node-03");
     let ingest_task = tokio::spawn(async move { ingest_svc.ingest_alert(alert_in_flight).await });
-    arrived_rx.recv().await.unwrap();
+    let release = arrived_rx.recv().await.unwrap();
 
-    let t = Instant::now();
     let st_inflight = svc.status().await?;
-    assert!(
-        t.elapsed() < max_op,
-        "status() during ingest_alert took {:?}",
-        t.elapsed()
-    );
     assert_eq!(
         st_inflight.pending_count, 3,
         "Phase 1 should publish the new pending card before releasing engine lock"
     );
 
-    let t = Instant::now();
     let rx_inflight = svc.prescriptions().await?;
-    assert!(
-        t.elapsed() < max_op,
-        "prescriptions() during ingest_alert took {:?}",
-        t.elapsed()
-    );
     assert!(rx_inflight.total >= 5);
 
-    let t = Instant::now();
     svc.approve_card(&pre_pending[0], "sre-carol").await?;
-    assert!(
-        t.elapsed() < max_op,
-        "approve_card() during ingest_alert took {:?}",
-        t.elapsed()
-    );
 
-    let t = Instant::now();
     svc.reject_card(&pre_pending[1], "sre-dave", "dismissed")
         .await?;
-    assert!(
-        t.elapsed() < max_op,
-        "reject_card() during ingest_alert took {:?}",
-        t.elapsed()
-    );
 
-    let t = Instant::now();
     svc.set_mode(SetModeRequest {
         mode: "manual_only".to_owned(),
     })
     .await?;
-    assert!(
-        t.elapsed() < max_op,
-        "set_mode() during ingest_alert took {:?}",
-        t.elapsed()
-    );
 
     assert!(
         !ingest_task.is_finished(),
         "concurrent operations should finish while ingest_alert() LLM review is still in-flight"
     );
+    release.send(llm_reply(r#"{"decision":"approve","confidence_pct":99,"reasoning":"mode-switch race","risk_checks":["quorum_ok"]}"#)).unwrap();
     assert!(matches!(
         ingest_task.await.unwrap(),
         Err(model::Error::ResourceExhausted(_))
@@ -1851,7 +1776,7 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
     let ingest_svc2 = Arc::clone(&svc);
     let alert_race = degraded_alert("inflight-2", "az-a", "node-maint");
     let ingest_task2 = tokio::spawn(async move { ingest_svc2.ingest_alert(alert_race).await });
-    arrived_rx.recv().await.unwrap();
+    let release = arrived_rx.recv().await.unwrap();
 
     let race_card_id = svc
         .status()
@@ -1863,16 +1788,11 @@ async fn slow_llm_does_not_block_status_prescriptions_mode_or_card_decisions() -
         .unwrap()
         .card_id
         .clone();
-    let t = Instant::now();
     svc.reject_card(&race_card_id, "sre-eve", "human override in flight")
         .await?;
-    assert!(
-        t.elapsed() < max_op,
-        "reject_card() on in-flight card took {:?}",
-        t.elapsed()
-    );
     assert!(!ingest_task2.is_finished());
 
+    release.send(llm_reply(r#"{"decision":"approve","confidence_pct":99,"reasoning":"human-override race","risk_checks":["quorum_ok"]}"#)).unwrap();
     assert!(matches!(
         ingest_task2.await.unwrap(),
         Err(model::Error::ResourceExhausted(_))
