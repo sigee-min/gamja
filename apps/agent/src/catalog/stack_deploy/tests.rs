@@ -805,6 +805,166 @@ fn overlapping_journals_and_releases_share_one_transition() {
 }
 
 #[test]
+fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> model::Result<()> {
+    use crate::replicated_pair::K4ReplicatedAgentPair;
+    use contracts::{
+        stack_rpc::mutation::{
+            self as wire, DIRECTORY_CONTROL, DIRECTORY_READY, DIRECTORY_REVISION, EpochGuards,
+            WORKLOAD_CONTROL,
+        },
+        table::{
+            AttributeValue::S, PlatformTableClient, PutItemReq, ReturnValues, platform_specs::*,
+        },
+    };
+    use stack::publication::{Caller, Descriptor, Intent, Mutation, Scope};
+    let mut pair = K4ReplicatedAgentPair::start("operator-receipt", 85)?;
+    let router = pair.primary().table_router().unwrap();
+    let tables = PlatformTableClient::from_unified(router.clone());
+    tables.ensure_tables(&[
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        auth_sessions_spec(),
+        shield_quarantine_spec(),
+    ])?;
+    let directory = tables.ensure_table(&idp_directory_spec())?;
+    let issuer = tables.ensure_table(&idp_oidc_spec())?;
+    let clusters = tables.ensure_table(&kvstore_clusters_spec())?;
+    let t = target("operator");
+    let lease = acquire(&Service::new(router.clone()), &t, false);
+    let body = br#"{"cluster_id":"orders","tls_enabled":true}"#;
+    let context = wire::MutationContext {
+        target: t.clone(),
+        lease: lease.clone(),
+        kind: wire::Kind::KvCluster,
+        logical: "orders".into(),
+        name: "orders".into(),
+        action: wire::Action::Create,
+        expected_revision: None,
+        operation_id: "b".repeat(64),
+        dependencies: Default::default(),
+        payload: model::ChunkId::from_bytes(body).0,
+    };
+    let binding = canonical_json_digest(&("east", &t, &context.logical)).unwrap();
+    let (id, action) = kvstore::control::ClusterPublication {
+        table: router.as_ref(),
+        table_id: clusters,
+        context: &context,
+        scope: binding.as_str(),
+    }
+    .plan(body)?;
+    let recover = |table: &dyn TablePort| {
+        kvstore::control::ClusterPublication {
+            table,
+            table_id: clusters,
+            context: &context,
+            scope: binding.as_str(),
+        }
+        .recover(&id)
+    };
+    let descriptor = Descriptor {
+        intent: Intent {
+            target: t.clone(),
+            address: ResourceAddr::new(ResourceKind::KvCluster, "orders"),
+            name: "orders".into(),
+            mutation: Mutation::Create,
+            operation_id: Digest(context.operation_id.clone()),
+            digest: Digest(model::hex::encode(&context.intent_digest()?)),
+        },
+        region: "east".into(),
+        incarnation: PhysicalId(id.clone()),
+        owner_digest: context.payload,
+    };
+    let owner = publication::TableParticipant(Some(vec![action]));
+    let write = |table_id, pk: &str, sk: &str, attr: &str, value: &str| PutItemReq {
+        table_id,
+        item: [
+            ("pk".into(), S(pk.into())),
+            ("sk".into(), S(sk.into())),
+            (attr.into(), S(value.into())),
+        ]
+        .into(),
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    let payload = r#"{"id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","pending":false}"#;
+    router.put_item(&write(
+        issuer,
+        WORKLOAD_CONTROL,
+        WORKLOAD_CONTROL,
+        "payload",
+        payload,
+    ))?;
+    router.put_item(&write(
+        directory,
+        DIRECTORY_CONTROL,
+        DIRECTORY_READY,
+        "v",
+        "1",
+    ))?;
+    let revision = |ch: &str| {
+        write(
+            directory,
+            DIRECTORY_CONTROL,
+            DIRECTORY_REVISION,
+            "payload",
+            &ch.repeat(32),
+        )
+    };
+    let scope = |ch: &str| Scope {
+        principal: Caller::Gateway {
+            account: "acme",
+            arn: "arn:gamja:iam::acme:role/operator",
+            userid: "operator",
+        },
+        region: "east",
+        guards: EpochGuards::new(None, None, None, None, u64::MAX)
+            .unwrap()
+            .with_operator(payload.into(), ch.repeat(32))
+            .unwrap(),
+    };
+    router.put_item(&revision("a"))?;
+    let stale = scope("a");
+    router.put_item(&revision("b"))?;
+    drop(tables);
+    drop(router);
+    pair.restart(false)?;
+    {
+        let router = pair.primary().table_router().unwrap();
+        let svc = Publications::new(router.clone());
+        assert!(svc.publish(&stale, &lease, &descriptor, &owner).is_err());
+        assert!(recover(router.as_ref()).is_err());
+        let admitted = scope("b");
+        assert_eq!(svc.lookup(&admitted, &descriptor.intent).unwrap(), None);
+        assert_eq!(
+            svc.publish(&admitted, &lease, &descriptor, &owner).unwrap(),
+            descriptor.incarnation
+        );
+        assert_eq!(recover(router.as_ref())?, 1);
+        router.put_item(&revision("c"))?;
+    }
+    pair.restart(true)?;
+    {
+        let router = pair.primary().table_router().unwrap();
+        let svc = Publications::new(router.clone());
+        let revoked = scope("b");
+        assert!(svc.lookup(&revoked, &descriptor.intent).is_err());
+        assert!(svc.replay(&revoked, &lease, &descriptor.intent).is_err());
+        assert!(svc.publish(&revoked, &lease, &descriptor, &owner).is_err());
+        let fresh = scope("c");
+        assert_eq!(
+            svc.lookup(&fresh, &descriptor.intent).unwrap(),
+            Some(descriptor.incarnation.clone())
+        );
+        assert_eq!(
+            svc.publish(&fresh, &lease, &descriptor, &owner).unwrap(),
+            descriptor.incarnation
+        );
+        assert_eq!(recover(router.as_ref())?, 1);
+    }
+    pair.shutdown()
+}
+
+#[test]
 fn committed_journal_replies_survive_promotion() {
     use crate::replicated_pair::{K4ReplicatedAgentPair, assert_zero_residual_storage};
     let mut pair = K4ReplicatedAgentPair::start("journal-reply", 83).unwrap();

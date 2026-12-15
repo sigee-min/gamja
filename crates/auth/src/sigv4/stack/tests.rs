@@ -445,3 +445,390 @@ async fn external_directory_sessions_cannot_supply_stack_evidence() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn operator_predicates_reserve_only_their_own_capacity() -> Result<()> {
+    use contracts::stack_rpc::mutation::PUBLICATION_REGISTRY_ITEMS;
+    let tables = mem_tables();
+    let resolve = |spec| tables.ensure_table(&spec);
+    let local = || EpochGuards::new(None, None, None, None, 100);
+    let operator = || {
+        local()?.with_operator(
+            r#"{"id":"generation","pending":false}"#.into(),
+            "a".repeat(32),
+        )
+    };
+    assert!(!local()?.same_authority(&operator()?));
+    let id = tables.ensure_table(&auth_policies_spec())?;
+    for (guards, extra) in [(local()?, 0), (operator()?, 3)] {
+        let max = contracts::table::MAX_TRANSACT_WRITE_ITEMS
+            - PUBLICATION_REGISTRY_ITEMS
+            - EpochGuards::MAX_CHECKS
+            - extra;
+        let mut items = (0..=max)
+            .map(|n| Write::Put {
+                table_id: id,
+                item: [
+                    ("pk".into(), AttributeValue::S(format!("item-{n}"))),
+                    ("sk".into(), AttributeValue::S("test".into())),
+                ]
+                .into(),
+                condition: None,
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            guards.guard(items.clone(), 100, resolve),
+            Err(Error::ResourceExhausted(_))
+        ));
+        items.pop();
+        assert_eq!(
+            guards.guard(items, 100, resolve)?.0.len() + PUBLICATION_REGISTRY_ITEMS,
+            contracts::table::MAX_TRANSACT_WRITE_ITEMS
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_workload_session_is_revision_bound_on_cache_hits_and_reload() -> Result<()> {
+    for race in ["session", "directory", "role", "issuer", "primary"] {
+        operator_publication_race(race).await?;
+    }
+    Ok(())
+}
+
+async fn operator_publication_race(race: &str) -> Result<()> {
+    use crate::{authz::UpsertRoleInput, sts::VerifiedWebIdentityInput, test_support::MockOidcIdp};
+    use contracts::ops::{WorkloadOidcIssuerConfig, auth::OperatorBinding};
+    use contracts::table::{KeyScalar, TableKey};
+    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
+    let idp = MockOidcIdp::start().await;
+    let tables = mem_tables();
+    tables.ensure_tables(&[
+        auth_policies_spec(),
+        auth_resource_policies_spec(),
+        shield_quarantine_spec(),
+        idp_directory_spec(),
+    ])?;
+    let auth = Authority::new(tables.clone(), loopback_cfg()).await?;
+    let actor = ActorAuthority::root();
+    auth.authz_store().upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: None,
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    let role = "arn:gamja:iam::root:role/stack";
+    let role_input = || {
+        UpsertRoleInput{
+namespace:"root".into(),name:"stack".into(),description:None,
+trust_policy_json:r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
+attached_policies:vec![],inline_policy_json:Some(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:CreateBucket","Resource":"arn:aws:s3:::orders"}]}"#.into()),permission_boundary:None,max_session_secs:3600,allow_console_admin:false,enabled:true}
+    };
+    auth.authz_store().upsert_role(&actor, role_input())?;
+    let binding = OperatorBinding {
+        cluster_uid: "cluster-a".into(),
+        namespace: "tenant".into(),
+        service_account: "gamja-stack".into(),
+        audience: "sts".into(),
+        account: "root".into(),
+        role_arn: role.into(),
+    };
+    let mut config = WorkloadOidcIssuerConfig {
+        name: "cluster".into(),
+        issuer_url: idp.issuer.clone(),
+        audiences: vec!["sts".into()],
+        allowed_algorithms: vec!["EdDSA".into()],
+        enabled: true,
+        operator_bindings: vec![binding.clone()],
+        ..Default::default()
+    };
+    assert!(
+        auth.idp_oidc
+            .replace_all(std::slice::from_ref(&config), true)
+            .is_err()
+    );
+    let controller = || async {
+        let mut runtime = contracts::ops::ExternalAuthRuntimeConfig::default();
+        runtime.config.revision = 1;
+        Ok(runtime)
+    };
+    assert!(
+        auth.replace_workload_oidc_issuers(vec![config.clone()])
+            .await
+            .is_err()
+    );
+    config.operator_bindings.push(binding.clone());
+    assert!(
+        auth.replace_admin_issuers(vec![config.clone()], controller)
+            .await
+            .is_err()
+    );
+    config.operator_bindings.pop();
+    auth.replace_admin_issuers(vec![config.clone()], controller)
+        .await?;
+    let now = model::time::now_secs();
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+    header.kid = Some("k1".into());
+    let der = SigningKey::from_bytes(&[7; 32]).to_pkcs8_der().unwrap();
+    let jwt = |ns: &str| {
+        jsonwebtoken::encode(&header,&serde_json::json!({"iss":idp.issuer,"sub":format!("system:serviceaccount:{ns}:gamja-stack"),"aud":"sts","iat":now-1,"exp":now+600,"kubernetes.io":{"namespace":ns,"serviceaccount":{"name":"gamja-stack"}}}),&jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes())).unwrap()
+    };
+    assert!(
+        auth.verify_workload_for_issuance(&jwt("other"))
+            .await?
+            .2
+            .is_none()
+    );
+    if race == "issuer" {
+        let mut cfg = loopback_cfg();
+        cfg.providers.oidc = Some(idp.oidc_config());
+        let ambiguous = Authority::new(tables.clone(), cfg).await?;
+        assert!(
+            ambiguous
+                .verify_workload_for_issuance(&jwt("tenant"))
+                .await?
+                .2
+                .is_none()
+        );
+    }
+    let (identity, token_exp, proof) = auth.verify_workload_for_issuance(&jwt("tenant")).await?;
+    assert!(proof.is_some());
+    let input = || VerifiedWebIdentityInput {
+        identity: identity.clone(),
+        token_exp,
+        email_verified: None,
+        role_arn: role,
+        session_name: "operator",
+        duration_seconds: None,
+        session_policy_json: None,
+        tags: &[],
+        transitive_tag_keys: &[],
+        source_identity: None,
+    };
+    let ordinary = auth.issue_verified_web_identity(input()).await?.credentials;
+    assert!(
+        auth.signing_session(&ordinary.access_key_id)
+            .await?
+            .unwrap()
+            .operator_identity()
+            .is_err()
+    );
+    let issued = auth
+        .issue_verified_workload(input(), proof)
+        .await?
+        .credentials;
+    let access = &issued.access_key_id;
+    let revision = auth
+        .signing_session(access)
+        .await?
+        .unwrap()
+        .operator_identity()?
+        .1
+        .to_owned();
+    for cold in [false, true] {
+        if cold {
+            auth.sts_cache.invalidate_access(access);
+        }
+        assert_eq!(
+            auth.signing_session(access)
+                .await?
+                .unwrap()
+                .operator_identity()?
+                .1,
+            revision
+        );
+    }
+    let creds = Credentials {
+        access_key_id: access.clone(),
+        secret_access_key: issued.secret_access_key,
+        session_token: Some(issued.session_token.into()),
+        expires_at: Some(issued.expiration),
+    };
+    let c = context();
+    let mut req = http::Request::put("/orders")
+        .header("host", "s3.example.test")
+        .header(STACK_MUTATION, c.encode(b"")?)
+        .body(bytes::Bytes::new())
+        .unwrap();
+    let verifier = StackVerifier {
+        region: "us-east-1",
+        services: &["s3"],
+        max_clock_skew_secs: 300,
+        sync_deadline_ms: u64::MAX,
+    };
+    sign_request(
+        &mut req,
+        &creds,
+        verifier.region,
+        "s3",
+        model::time::now_secs(),
+    )?;
+    let request = SigV4Request {
+        method: "PUT",
+        path: "/orders",
+        query: "",
+        headers: req.headers(),
+        body: b"",
+    };
+    let check = AuthzRequest::new(c.permission()?, "arn:aws:s3:::orders");
+    let admit =
+        || auth.authorize_stack(request, &verifier, check.clone(), |_, _| async { Ok(None) });
+    let (checks, _) = admit()
+        .await?
+        .guards
+        .guard(vec![], u64::MAX, |spec| tables.ensure_table(&spec))?;
+    tables
+        .tables()
+        .transact_write(&TransactWriteReq::untokenized(checks))?;
+    let before = admit().await?;
+    let table_id = tables.ensure_table(&auth_sessions_spec())?;
+    let outcomes = ["effect", "receipt"];
+    let writes = outcomes.map(|key| Write::Put {
+        table_id,
+        item: [
+            ("pk".into(), AttributeValue::S("test".into())),
+            ("sk".into(), AttributeValue::S(key.into())),
+        ]
+        .into(),
+        condition: None,
+    });
+    let (actions, _) = before
+        .guards
+        .guard(writes.into(), u64::MAX, |spec| tables.ensure_table(&spec))?;
+    let pending = TransactWriteReq::untokenized(actions);
+    // Only the invalidation below separates admission from the decision.
+    match race {
+        "session" => auth.commit_sts_session_revocation(access).await?,
+        "directory" => {
+            let directory = tables.ensure_table(&idp_directory_spec())?;
+            let mut items = Vec::new();
+            crate::scim::append_scim_lookup_actions(
+                directory,
+                "new-user",
+                &[contracts::directory::lookup_name(&binding.subject())].into(),
+                &Default::default(),
+                &mut items,
+            )?;
+            tables.tables().transact_write(&TransactWriteReq {
+                items,
+                client_request_token: None,
+            })?;
+        }
+        "role" => {
+            let mut changed = role_input();
+            changed.enabled = false;
+            auth.authz_store().upsert_role(&actor, changed)?;
+        }
+        "primary" => {
+            use contracts::ops::{
+                ControllerExternalAuthUpsertReq, ExternalAuthRuntimeConfig, ExternalAuthSection,
+                auth::PrimaryDecision,
+            };
+            let (_, _, old_proof) = auth.verify_workload_for_issuance(&jwt("tenant")).await?;
+            let mut runtime: ExternalAuthRuntimeConfig = controller().await?;
+            let original = auth.idp_oidc.current()?.unwrap();
+            for enabled in [true, false] {
+                let mut change = ControllerExternalAuthUpsertReq {
+                    expected_revision: runtime.config.revision,
+                    change: ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
+                        enabled,
+                        issuer_url: if enabled {
+                            idp.issuer.clone()
+                        } else {
+                            String::new()
+                        },
+                        client_id: if enabled {
+                            "primary".into()
+                        } else {
+                            String::new()
+                        },
+                        ..Default::default()
+                    }),
+                    primary_decision: None,
+                    bootstrap_secrets: None,
+                };
+                let next = change.clone().merge(runtime.clone(), 1)?;
+                let intended = runtime.primary_change(&next)?.unwrap();
+                let t = auth
+                    .begin_primary_transition(runtime.config.revision, intended)
+                    .await?;
+                assert!(
+                    auth.replace_admin_issuers(vec![config.clone()], controller)
+                        .await
+                        .is_err()
+                );
+                assert!(admit().await.is_err());
+                let writer = Authority::new(tables.clone(), loopback_cfg()).await?;
+                writer.recover_workload_registry().await?;
+                assert_eq!(writer.pending_primary().await?, Some(t.clone()));
+                assert!(writer.finish_primary(&runtime).await.is_err());
+                change.primary_decision = Some(PrimaryDecision::Commit(t));
+                runtime = change.merge_at_writer(runtime, 1, true)?;
+                // Lose the reply and resolve from durable evidence on a fresh process.
+                let recovery = Authority::new(tables.clone(), loopback_cfg()).await?;
+                recovery.finish_primary(&runtime).await?;
+                assert!(writer.finish_primary(&runtime).await.is_err());
+                let ready = recovery.idp_oidc.current()?.unwrap();
+                assert_ne!(ready.id, original.id);
+                assert!(!ready.pending);
+                assert!(serde_json::to_string(&ready).unwrap().len() <= 128);
+                assert!(admit().await.is_err());
+                let (_, _, proof) = auth.verify_workload_for_issuance(&jwt("tenant")).await?;
+                if enabled {
+                    assert!(proof.is_none(), "lagging projection");
+                } else {
+                    assert!(proof.is_some());
+                    auth.issue_verified_workload(input(), proof).await?;
+                }
+            }
+            assert!(
+                auth.issue_verified_workload(input(), old_proof)
+                    .await
+                    .is_err()
+            );
+        }
+        "issuer" => {
+            let (_, _, stale) = auth.verify_workload_for_issuance(&jwt("tenant")).await?;
+            assert!(stale.is_some());
+            let snapshot = auth
+                .idp_oidc
+                .replace_fenced(
+                    &[config],
+                    false,
+                    Some((auth.idp_oidc.current()?, controller().await?)),
+                )?
+                .unwrap();
+            assert!(admit().await.is_err());
+            auth.idp_oidc
+                .acknowledge(snapshot.revision.as_ref().unwrap())?;
+            assert!(auth.issue_verified_workload(input(), stale).await.is_err());
+            assert!(admit().await.is_err());
+        }
+        _ => unreachable!(),
+    }
+    assert!(tables.tables().transact_write(&pending).is_err(), "{race}");
+    for key in outcomes {
+        assert!(
+            tables
+                .tables()
+                .get_item(&GetItemReq {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String("test".into()),
+                        sk: Some(KeyScalar::String(key.into()))
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                })?
+                .item
+                .is_none(),
+            "{race} committed {key}"
+        );
+    }
+    Ok(())
+}

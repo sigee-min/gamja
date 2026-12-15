@@ -2,6 +2,7 @@ use super::*;
 
 fn issuer(i: usize) -> WorkloadOidcIssuerConfig {
     WorkloadOidcIssuerConfig {
+        operator_bindings: vec![],
         name: format!("issuer-{i}"),
         issuer_url: format!("https://issuer-{i}.example.com"),
         audiences: vec!["sts.gamja.internal".into()],
@@ -32,6 +33,7 @@ fn settings_snapshot_requires_all_sections_and_a_revision() {
     let mut runtime = ExternalAuthRuntimeConfig::default();
     runtime.config.revision = u64::MAX;
     let request = ControllerExternalAuthUpsertReq {
+        primary_decision: None,
         expected_revision: u64::MAX,
         change: ExternalAuthSection::Scim(ScimExternalAuthUpsertReq { enabled: true }),
         bootstrap_secrets: None,
@@ -55,6 +57,7 @@ fn external_auth_rejects_ambiguous_incomplete_and_masked_writes() {
         );
     }
     let mut req = ControllerExternalAuthUpsertReq {
+        primary_decision: None,
         expected_revision: 0,
         change: ExternalAuthSection::Oidc(OidcExternalAuthUpsertReq {
             enabled: true,
@@ -78,6 +81,7 @@ fn external_auth_rejects_ambiguous_incomplete_and_masked_writes() {
     assert!(empty_runtime.is_uninitialized());
 
     let runtime = ExternalAuthRuntimeConfig {
+        primary_decision: None,
         config: cfg,
         oidc_client_secret: Some(SecretString::new("oidc-runtime-secret-9876")),
         scim_static_bearer_token: Some(SecretString::new("scim_runtime_token_5432")),
@@ -202,6 +206,7 @@ fn public_upsert_rejects_scim_token_and_bootstrap_while_controller_dto_validates
 
     // Internal Controller DTO accepts and validates bootstrap_secrets with redacted Debug.
     let with_bootstrap = ControllerExternalAuthUpsertReq {
+        primary_decision: None,
         expected_revision,
         change,
         bootstrap_secrets: Some(ExternalAuthBootstrapSecrets {

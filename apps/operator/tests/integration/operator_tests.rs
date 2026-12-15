@@ -802,6 +802,104 @@ async fn token_request_targets_gamja_stack_with_audience_and_maps_errors() {
 
 #[tokio::test]
 async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust() -> Result<()> {
+    use Enrollment::*;
+    for case in [
+        Primary,
+        Unbound,
+        OtherNamespace,
+        OtherRole,
+        ForeignAccount,
+        Allowed,
+    ] {
+        namespace_exchange(case).await?;
+    }
+    Ok(())
+}
+
+// Plan the canonical owner image privately, then publish the checked
+// projection to the shared table under the signed request's live predicates.
+fn publish_driver_bucket(
+    tables: &PlatformTableClient,
+    allow: auth::sigv4::stack::StackAllow,
+) -> Result<String> {
+    use contracts::{
+        containers::{Container, Kind, ownership::read_active_owner},
+        stack_rpc::bucket::Projection,
+        table::{
+            ConditionExpr, TransactWriteAction, TransactWriteReq,
+            platform_specs::auth_resource_policies_spec,
+        },
+    };
+    let bucket = Container {
+        kind: Kind::Bucket,
+        name: allow.context().name.clone(),
+        id: "orders".into(),
+        dataset: 7,
+        revision: 1,
+        slot: 0,
+        read_only: false,
+        creation_token: None,
+    };
+    let memory = Arc::new(MemTable::default());
+    let staging = PlatformTableClient::new(memory.clone(), memory);
+    let source = staging.ensure_table(&auth_resource_policies_spec())?;
+    let store = auth::authz::AuthzStore::new(staging.clone(), Default::default())?;
+    let id = bucket.bucket_instance_id();
+    let owner = store.record_bucket_owner(&bucket.name, allow.caller().namespace(), &id)?;
+    let mut image = None;
+    read_active_owner(source, &bucket.name, |req| {
+        let mut full = req.clone();
+        full.projection_expr = None;
+        let row = staging.tables().get_item(&full)?;
+        image = row.item.clone();
+        Ok(row)
+    })?;
+    let table_id = tables.ensure_table(&auth_resource_policies_spec())?;
+    let action = TransactWriteAction::Put {
+        table_id,
+        item: image.expect("owner image"),
+        condition: Some(ConditionExpr {
+            expression: "attribute_not_exists(pk)".into(),
+            expr_attr_names: Default::default(),
+            expr_attr_values: Default::default(),
+        }),
+    };
+    let projection = Projection::activation(
+        &bucket,
+        owner.creation_token.expect("token"),
+        action,
+        allow.guards(),
+    )?;
+    let (_, write) = projection.activate(&bucket, table_id, allow.guards())?;
+    let (actions, deadline) =
+        allow
+            .guards()
+            .guard(vec![write], allow.context().lease.expires_at_ms, |spec| {
+                tables.ensure_table(&spec)
+            })?;
+    assert!(now_ms() < deadline);
+    tables
+        .tables()
+        .transact_write(&TransactWriteReq::untokenized(actions))?;
+    Ok(id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enrollment {
+    Primary,
+    Unbound,
+    OtherNamespace,
+    OtherRole,
+    ForeignAccount,
+    Allowed,
+}
+
+async fn namespace_exchange(case: Enrollment) -> Result<()> {
+    let allowed = case == Enrollment::Allowed;
+    use contracts::{
+        ops::{WorkloadOidcIssuerConfig, auth::OperatorBinding},
+        table::platform_specs::*,
+    };
     // 1. Start a local Ed25519 OIDC discovery + JWKS endpoint representing Kubernetes' OIDC issuer.
     let signing_key = SigningKey::from_bytes(&[0x37u8; 32]);
     let verifying_key = signing_key.verifying_key();
@@ -867,8 +965,56 @@ async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust()
     auth_cfg.authz.security_max_staleness_secs = 3600;
     let mut oidc = OidcConfig::new(&issuer, "gamja-sts");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    auth_cfg.providers.oidc = Some(oidc);
-    let authority = Authority::new(platform_tables, auth_cfg).await?;
+    if case == Enrollment::Primary {
+        auth_cfg.providers.oidc = Some(oidc);
+    }
+    platform_tables.ensure_tables(&[
+        auth_resource_policies_spec(),
+        shield_quarantine_spec(),
+        idp_directory_spec(),
+    ])?;
+    let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
+    if case != Enrollment::Primary {
+        authority
+            .replace_admin_issuers(
+                vec![WorkloadOidcIssuerConfig {
+                    name: "cluster".into(),
+                    issuer_url: issuer.clone(),
+                    enabled: true,
+                    audiences: vec!["gamja-sts".into()],
+                    allowed_algorithms: vec!["EdDSA".into()],
+                    operator_bindings: if case == Enrollment::Unbound {
+                        vec![]
+                    } else {
+                        vec![OperatorBinding {
+                            cluster_uid: "cluster-a".into(),
+                            namespace: if case == Enrollment::OtherNamespace {
+                                "tenant-b"
+                            } else {
+                                "tenant-a"
+                            }
+                            .into(),
+                            service_account: OPERATOR_SERVICE_ACCOUNT.into(),
+                            audience: "gamja-sts".into(),
+                            account: "acme".into(),
+                            role_arn: if case == Enrollment::OtherRole {
+                                "arn:gamja:iam::acme:role/TenantBRole"
+                            } else {
+                                "arn:gamja:iam::acme:role/TenantARole"
+                            }
+                            .into(),
+                        }]
+                    },
+                    ..Default::default()
+                }],
+                || async {
+                    let mut runtime = contracts::ops::ExternalAuthRuntimeConfig::default();
+                    runtime.config.revision = u64::MAX;
+                    Ok(runtime)
+                },
+            )
+            .await?;
+    }
     let unseal = Arc::new(StaticAutoUnseal::from_bytes([0x22u8; 32]));
     let svc = IdVaultService::new(
         VaultStore::new(table_port, ids),
@@ -989,6 +1135,7 @@ async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust()
                 "iss": issuer_for_k8s,
                 "sub": format!("system:serviceaccount:{ns}:{OPERATOR_SERVICE_ACCOUNT}"),
                 "aud": aud,
+                "kubernetes.io": {"namespace": ns, "serviceaccount":{"name":OPERATOR_SERVICE_ACCOUNT}},
                 "iat": now,
                 "exp": now + 900,
             });
@@ -1024,6 +1171,134 @@ async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust()
         session.access_key_id
     );
     assert!(session.session_token.is_some());
+    use auth::sigv4::{SigV4Request, SigV4Signer, stack::StackVerifier};
+    use contracts::stack_rpc::{self, mutation::ServiceReply};
+    use stack::engine::*;
+    use transport::public_client::PublicClient;
+
+    struct Attempt(StackTarget);
+    #[async_trait::async_trait]
+    impl MutationFence for Attempt {
+        fn target(&self) -> &StackTarget {
+            &self.0
+        }
+        fn lease(&self) -> Lease {
+            Lease {
+                holder: "one".into(),
+                token: "attempt".into(),
+                expires_at_ms: u64::MAX,
+            }
+        }
+        async fn checkpoint(&self) -> std::result::Result<(), StateError> {
+            Ok(())
+        }
+    }
+    let account = if case == Enrollment::ForeignAccount {
+        "foreign"
+    } else {
+        "acme"
+    };
+    let fence = Arc::new(Attempt(StackTarget::new(account, "catalog", "branch/test")));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (stop, stopping) = watch::channel(false);
+    let (seen, mut decisions) = mpsc::unbounded_channel();
+    let owner = svc.clone();
+    let expected = fence.clone();
+    let server = tokio::spawn(serve_api_http(
+        listener,
+        None,
+        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
+        stopping,
+        move |req, _| {
+            let svc = owner.clone();
+            let tables = platform_tables.clone();
+            let expected = expected.clone();
+            let seen = seen.clone();
+            async move {
+                let (parts, body) = req.into_parts();
+                let bytes = body.collect().await.expect("driver body").to_bytes();
+                let result = svc
+                    .authority
+                    .authorize_stack(
+                        SigV4Request {
+                            method: parts.method.as_str(),
+                            path: parts.uri.path(),
+                            query: parts.uri.query().unwrap_or_default(),
+                            headers: &parts.headers,
+                            body: &bytes,
+                        },
+                        &StackVerifier {
+                            region: "us-east-1",
+                            services: &["s3"],
+                            max_clock_skew_secs: 300,
+                            sync_deadline_ms: u64::MAX,
+                        },
+                        auth::authz::AuthzRequest::new(
+                            contracts::iam_actions::s3::CREATE_BUCKET,
+                            "arn:aws:s3:::orders",
+                        ),
+                        |_, _| async { Ok(None) },
+                    )
+                    .await;
+                seen.send(result.is_ok()).expect("record admission");
+                let Ok(allow) = result else {
+                    return Response::builder()
+                        .status(StatusCode::FORBIDDEN)
+                        .body(Full::new(Bytes::new()))
+                        .expect("denial");
+                };
+                assert!(allow.guards().is_operator());
+                assert_eq!(&allow.context().target, expected.target());
+                assert_eq!(allow.context().lease, expected.lease());
+                assert_eq!(allow.context().operation_id, "ab".repeat(32));
+                let id = publish_driver_bucket(&tables, allow).expect("commit ownership");
+                Response::new(Full::new(Bytes::from(
+                    stack_rpc::encode(&ServiceReply::Published(id)).expect("receipt"),
+                )))
+            }
+        },
+    ));
+    let client = PublicClient::new(
+        &endpoint,
+        "us-east-1",
+        creds
+            .for_namespace("tenant-a", "arn:gamja:iam::acme:role/TenantARole")
+            .expect("provider"),
+        Arc::new(SigV4Signer),
+        HttpClient::new(HttpClientConfig::default())?,
+    )
+    .expect("edge client");
+    let drivers = stack_client::DriverSet::standard(Arc::new(client));
+    let node = ResourceNode::new(
+        ResourceAddr::new(ResourceKind::Bucket, "orders"),
+        "orders",
+        json!({"name":"orders"}),
+        vec![],
+        DeletionPolicy::Delete,
+        false,
+    )
+    .expect("bucket");
+    let published = drivers
+        .get(ResourceKind::Bucket)
+        .expect("standard driver")
+        .create(&node, &[], &Digest("ab".repeat(32)), fence.as_ref())
+        .await;
+    assert_eq!(decisions.try_recv(), Ok(allowed), "{case:?}");
+    let row = svc.authority.authz_store().get_bucket_owner("orders")?;
+    if allowed {
+        let owner = row.expect("owner must be durable");
+        assert_eq!(owner.owner_namespace, "acme");
+        assert_eq!(
+            owner.active_instance("orders")?.id(),
+            published.expect("signed create").0
+        );
+    } else {
+        assert!(published.is_err());
+        assert!(row.is_none());
+    }
+    let _ = stop.send(true);
+    server.await.expect("driver server").expect("shutdown");
 
     let denied = creds
         .credentials_for("tenant-a", "arn:gamja:iam::acme:role/TenantBRole")

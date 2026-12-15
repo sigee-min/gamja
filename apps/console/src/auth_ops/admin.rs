@@ -23,6 +23,7 @@ pub struct ConsoleAuthService {
 
 impl ConsoleAuthService {
     pub fn new(sync: Arc<ExternalAuthSync>, public_origin: String) -> Self {
+        sync.admin.get_or_init(|| ());
         Self {
             sync,
             public_origin,
@@ -60,7 +61,7 @@ impl ConsoleAuthService {
                 cfg.workload_oidc_issuers = self
                     .sync
                     .authority
-                    .replace_workload_oidc_issuers(issuers)
+                    .replace_admin_issuers(issuers, || self.sync.backend.get_runtime_config())
                     .await?;
                 self.apply_endpoints(&mut cfg);
                 return Ok(cfg);
@@ -70,7 +71,8 @@ impl ConsoleAuthService {
                 change,
             } => (expected_revision, change),
         };
-        let request = ControllerExternalAuthUpsertReq {
+        let mut request = ControllerExternalAuthUpsertReq {
+            primary_decision: None,
             expected_revision,
             change,
             bootstrap_secrets: Some(ExternalAuthBootstrapSecrets {
@@ -87,13 +89,24 @@ impl ConsoleAuthService {
             }),
         };
         // Validate the candidate before proposing it. Raft compares again at commit.
-        let current = self.sync.backend.get_runtime_config().await?;
+        let current = self.sync.recover_primary().await?;
         self.require_baseline(&current.config)?;
-        let candidate = request.clone().merge(current, model::time::now_ms())?;
+        let candidate = request
+            .clone()
+            .merge(current.clone(), model::time::now_ms())?;
         self.sync.state_from_runtime(&candidate).await?;
         // Issuers have their own revision. Read them before the settings CAS so a
         // pending replacement cannot report a conflict after settings have committed.
         let issuers = self.sync.authority.list_workload_oidc_issuers().await?;
+        if let Some(intended) = current.primary_change(&candidate)? {
+            let proof = self
+                .sync
+                .authority
+                .begin_primary_transition(expected_revision, intended)
+                .await?;
+            request.primary_decision = Some(contracts::ops::auth::PrimaryDecision::Commit(proof));
+        }
+        let proposed = request.primary_decision.clone();
         self.sync.backend.upsert_config(request).await?;
 
         // Re-read Controller's authoritative runtime snapshot and apply BOTH settings and
@@ -101,6 +114,9 @@ impl ConsoleAuthService {
         // a concurrent write from another Console between upsert and runtime read from leaving
         // this Console serving stale request settings while skipping subsequent syncs.
         let runtime = self.sync.backend.get_runtime_config().await?;
+        if proposed.is_some() && runtime.primary_decision == proposed {
+            self.sync.authority.finish_primary(&runtime).await?;
+        }
         let mut saved = runtime.masked();
         self.sync.apply_runtime_snapshot(runtime).await?;
         saved.workload_oidc_issuers = issuers;

@@ -211,7 +211,7 @@ impl DirectoryService {
             user.user_name.as_deref(),
             &user.email,
         );
-        let mut actions = Vec::with_capacity(1 + new_pks.len() + old_pks.len());
+        let mut actions = Vec::with_capacity(2 + new_pks.len() + old_pks.len());
         actions.push(user_put.into());
         auth::scim::append_scim_lookup_actions(
             tid,
@@ -219,7 +219,7 @@ impl DirectoryService {
             &new_pks,
             &old_pks,
             &mut actions,
-        );
+        )?;
         for action in verification {
             action.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
             actions.push(action.into());
@@ -534,6 +534,44 @@ mod tests;
 mod replay_tests {
     use super::*;
     use crate::{crypto::StaticAutoUnseal, tests::open_test_vault};
+
+    #[tokio::test]
+    async fn directory_generation_tracks_only_committed_user_changes() -> Result<()> {
+        use contracts::table::{GetItemReq, KeyScalar, TableKey};
+        let h = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([18; 32]))).await?;
+        h.svc.bootstrap_auto_unseal()?;
+        let dir = &h.svc.dir;
+        dir.ensure_lookup_index_ready()?;
+        let revision = || {
+            dir.store
+                .table
+                .get_item(&GetItemReq {
+                    table_id: dir.store.ids.idp_directory,
+                    key: TableKey {
+                        pk: KeyScalar::String("SCIM_LOOKUP#META".into()),
+                        sk: Some(KeyScalar::String("DIRECTORY_REVISION".into())),
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: Default::default(),
+                })?
+                .item
+                .ok_or(Error::NotFound)
+        };
+        let before = revision()?;
+        let input = serde_json::from_value(
+            serde_json::json!({"tenant":"root","user_id":"service","email":"service@example.org"}),
+        )
+        .map_err(Error::backend)?;
+        let user = dir.create_user(&input)?;
+        let created = revision()?;
+        assert_ne!(created, before);
+        assert!(dir.put_user_if_absent(&user).is_err());
+        assert_eq!(revision()?, created);
+        dir.set_user_status("root", "service", UserStatus::Suspended)?;
+        assert_ne!(revision()?, created);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn claim_replaces_present_marker_at_exact_expiry() -> Result<()> {

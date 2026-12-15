@@ -216,6 +216,15 @@ fn build_inline_sts_principal(access: &str, issued: &Issued) -> Result<Principal
     })
 }
 
+/// Opaque, single-use link to the actual verifying workload snapshot.
+/// Never serialized or constructed from an STS request parameter.
+pub struct WorkloadProof {
+    pub(crate) revision: String,
+    pub(crate) role: String,
+    pub(crate) identity: [u8; 32],
+    pub(crate) expires: u64,
+}
+
 impl Authority {
     /// Verify an external OIDC / K8s workload JWT against configured external OIDC providers
     /// and canonical `_gamja.idp.oidc` records.
@@ -304,8 +313,39 @@ impl Authority {
         &self,
         input: VerifiedWebIdentityInput<'_>,
     ) -> Result<assume::AssumedRoleCredentials> {
+        self.issue_verified_workload(input, None).await
+    }
+
+    pub async fn issue_verified_workload(
+        &self,
+        input: VerifiedWebIdentityInput<'_>,
+        proof: Option<WorkloadProof>,
+    ) -> Result<assume::AssumedRoleCredentials> {
         let _permit = self.enter()?;
         let validated = ValidatedAssumeRoleInput::from_web_identity(&input)?;
+        let operator_revision = if let Some(proof) = proof {
+            if proof.identity
+                != crate::digest(&serde_json::to_vec(&input.identity).map_err(Error::backend)?)
+                || proof.expires != input.token_exp
+            {
+                return Err(Error::Unauthorized);
+            }
+            if proof.role == validated.role_arn {
+                self.idp_oidc
+                    .current()?
+                    .filter(|r| {
+                        !r.pending
+                            && r.id == proof.revision
+                            && self.active_external_auth().matches_primary(&r.trust)
+                    })
+                    .ok_or(Error::Unauthorized)?;
+                Some(proof.revision)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let role = self.resolve_enabled_role(validated.role_arn)?;
         let credentials = self
             .issue_web_identity_for_role(
@@ -314,6 +354,7 @@ impl Authority {
                 input.identity,
                 input.token_exp,
                 input.email_verified,
+                operator_revision,
             )
             .await?;
         validated.into_assumed_role_credentials(credentials)
@@ -367,11 +408,13 @@ impl Authority {
         identity: crate::identity::Identity,
         token_exp: u64,
         email_verified: Option<bool>,
+        operator_revision: Option<String>,
     ) -> Result<TemporaryCredentials> {
         let (identity, _principal, expires) = self
             .evaluate_web_identity_for_role(&role, &validated, identity, token_exp, email_verified)
             .await?;
         self.persist_issued_credentials(Issued {
+            operator_revision,
             identity,
             role_arn: validated.role_arn.to_owned(),
             wire_role: None,
@@ -468,6 +511,7 @@ impl Authority {
             expires_at: Some(issued.expires),
             principal,
             payload: Arc::new(SigningSessionPayload {
+                operator_revision: issued.operator_revision,
                 inline_policy_json: issued.inline_policy_json,
                 session_policy_json: issued.session_policy_json,
                 identity: Some(issued.identity),
@@ -691,6 +735,7 @@ mod tests {
     fn seed_issued(auth: &Authority, idx: u8, sub: &str, expires: u64) -> String {
         let access = format!("ASIA{idx:016X}");
         let issued = Issued {
+            operator_revision: None,
             identity: Identity {
                 issuer: ISS.into(),
                 subject: sub.into(),
@@ -844,6 +889,7 @@ mod tests {
         // Role-backed session with a large session policy and large principal claims.
         let role_ak = "ASIA00000000000000AA".to_owned();
         let role_issued = Issued {
+            operator_revision: None,
             identity: Identity {
                 issuer: ISS.into(),
                 subject: "alice".into(),
@@ -914,6 +960,7 @@ mod tests {
         // Inline-policy session shares inline_policy_json pointer identity on warm hits.
         let inline_ak = "ASIA00000000000000BB".to_owned();
         let inline_issued = Issued {
+            operator_revision: None,
             identity: Identity {
                 issuer: ISS.into(),
                 subject: "bob".into(),

@@ -222,16 +222,13 @@ impl IdpDirectoryStore {
             },
             condition: Some(user_row_condition(Some(&raw))),
         })];
-        for lookup_pk in scim_lookup_pks(&existing) {
-            actions.push(Arc::new(TransactWriteAction::Delete {
-                table_id: tid,
-                key: TableKey {
-                    pk: KeyScalar::String(lookup_pk),
-                    sk: Some(KeyScalar::String(existing.user_id.clone())),
-                },
-                condition: None,
-            }));
-        }
+        append_scim_lookup_actions(
+            tid,
+            &existing.user_id,
+            &BTreeSet::new(),
+            &scim_lookup_pks(&existing),
+            &mut actions,
+        )?;
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,
@@ -285,7 +282,7 @@ impl IdpDirectoryStore {
             item,
             condition,
         }));
-        append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions);
+        append_scim_lookup_actions(tid, &row.user_id, &new_pks, &old_pks, &mut actions)?;
         self.tables.tables().transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,

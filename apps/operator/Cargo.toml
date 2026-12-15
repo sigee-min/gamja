@@ -34,6 +34,8 @@ toml = { workspace = true }
 transport = { path = "../../crates/transport" }
 
 [dev-dependencies]
+stack = { path = "../../crates/stack" }
+stack-client = { path = "../../crates/stack-client" }
 auth = { path = "../../crates/auth" }
 base64 = { workspace = true }
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }

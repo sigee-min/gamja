@@ -123,7 +123,11 @@ pub(super) fn apply_upsert_external_auth(
         .get_from(&tbl, OPS_EXTERNAL_AUTH_KEY)?
         .unwrap_or_default();
     drop(tbl);
-    let config = match current.merge(request, audit.timestamp_ms) {
+    let config = match current.merge(
+        request,
+        audit.timestamp_ms,
+        audit.actor_role == contracts::controller::PeerRole::Console,
+    ) {
         Ok(config) => config,
         Err(model::Error::Conflict(message)) => {
             return Ok(ApplyOutcome::rejected(RejectedKind::Conflict, message));

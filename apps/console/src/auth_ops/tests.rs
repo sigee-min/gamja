@@ -48,6 +48,7 @@ pub struct InMemoryAuthConfigBackend {
 impl InMemoryAuthConfigBackend {
     pub fn new(initial: ExternalAuthConfig) -> Self {
         Self::with_runtime(ExternalAuthRuntimeConfig {
+            primary_decision: None,
             config: initial,
             oidc_client_secret: None,
             scim_static_bearer_token: None,
@@ -82,7 +83,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         Box::pin(async move {
             let mut state = self.state.lock();
-            *state = req.merge(state.clone(), crate::shared::now_ms())?;
+            *state = req.merge_at_writer(state.clone(), crate::shared::now_ms(), true)?;
             Ok(state.masked())
         })
     }
@@ -129,6 +130,7 @@ fn scim(revision: u64, enabled: bool) -> ExternalAuthUpsertReq {
 async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate() -> Result<()> {
     let mut cfg = auth::Config::new("https://console.example.test")?;
     cfg.providers.seed_workload_oidc_issuers = vec![contracts::ops::WorkloadOidcIssuerConfig {
+        operator_bindings: vec![],
         name: "k8s-initial".into(),
         issuer_url: "https://k8s-init.example.test".into(),
         audiences: vec!["gamja-sts".into()],
@@ -266,6 +268,7 @@ async fn boot_sync_restores_oidc_saml_scim_and_secrets_after_console_restart() -
     svc1.upsert_config(scim(2, true)).await?;
     svc1.upsert_config(ExternalAuthUpsertReq::ReplaceIssuers(vec![
         contracts::ops::WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "k8s".into(),
             issuer_url: "https://k8s.example.test".into(),
             audiences: vec!["gamja-sts".into()],
@@ -401,6 +404,7 @@ async fn periodic_sync_loop_tracks_changes_preserves_state_on_outage_and_shuts_d
 
     // Remote replica enables SCIM and rotates token.
     backend.inner.set_runtime(ExternalAuthRuntimeConfig {
+        primary_decision: None,
         config: ExternalAuthConfig {
             scim: ScimExternalAuthConfig {
                 enabled: true,
@@ -445,6 +449,7 @@ async fn periodic_sync_loop_tracks_changes_preserves_state_on_outage_and_shuts_d
 
     // Controller recovers with rotated SCIM token: loop must converge.
     backend.inner.set_runtime(ExternalAuthRuntimeConfig {
+        primary_decision: None,
         config: ExternalAuthConfig {
             scim: ScimExternalAuthConfig {
                 enabled: true,
@@ -665,6 +670,7 @@ fn controller_baseline(
     token: &str,
 ) -> Result<ExternalAuthRuntimeConfig> {
     let mut runtime = ControllerExternalAuthUpsertReq {
+        primary_decision: None,
         expected_revision: 0,
         change: ExternalAuthSection::Oidc(oidc),
         bootstrap_secrets: Some(contracts::ops::ExternalAuthBootstrapSecrets {
@@ -1091,6 +1097,58 @@ impl AuthConfigBackend for ConcurrentWriteAfterUpsertBackend {
 }
 
 #[tokio::test]
+async fn primary_commit_with_lost_reply_recovers_once_on_admin_restart() -> Result<()> {
+    use contracts::ops::auth::PrimaryDecision;
+
+    let origin = "https://console.example.test";
+    let tables = test_tables();
+    let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
+    let writer = test_service(
+        Authority::new(tables.clone(), auth::Config::new(origin)?).await?,
+        Arc::new(ConcurrentWriteAfterUpsertBackend {
+            inner: backend.clone(),
+            inject_after_upsert: parking_lot::Mutex::new(Some(Box::pin(async {
+                Err(Error::OutcomeUnknown("lost settings reply".into()))
+            }))),
+        }),
+        origin.into(),
+        false,
+    );
+    let request = settings(
+        0,
+        ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
+            enabled: true,
+            preset: OidcPreset::Okta,
+            issuer_url: "https://primary.example.test".into(),
+            client_id: "console-app".into(),
+            client_secret: Some(SecretString::new("test-secret")),
+            ..Default::default()
+        }),
+    );
+    assert!(matches!(
+        writer.upsert_config(request).await,
+        Err(Error::OutcomeUnknown(_))
+    ));
+    let pending = writer.sync.authority.pending_primary().await?.unwrap();
+    let committed = backend.get_runtime_config().await?;
+    assert_eq!(
+        committed.primary_decision,
+        Some(PrimaryDecision::Commit(pending.clone()))
+    );
+    drop(writer);
+
+    let authority = Authority::new(tables, auth::Config::new(origin)?).await?;
+    assert_eq!(authority.pending_primary().await?, Some(pending));
+    let restarted = test_service(authority.clone(), backend.clone(), origin.into(), false);
+    assert!(restarted.sync.sync_from_backend().await?);
+    assert!(authority.pending_primary().await?.is_none());
+    assert!(!restarted.sync.sync_from_backend().await?);
+    assert_eq!(backend.get_runtime_config().await?, committed);
+    assert!(authority.finish_primary(&committed).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn post_save_concurrent_write_applies_authoritative_settings_and_credentials_together()
 -> Result<()> {
     let origin = "https://console.example.test".to_owned();
@@ -1100,32 +1158,8 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     cfg.providers.oidc = Some(oidc);
     cfg.providers.scim.enabled = true;
     cfg.providers.scim.static_bearer_token = Some(Zeroizing::new("initial-scim-token".into()));
-    let auth = Authority::new(test_tables(), cfg).await?;
-
-    let concurrent_snapshot = ExternalAuthRuntimeConfig {
-        config: ExternalAuthConfig {
-            oidc: contracts::ops::OidcExternalAuthConfig {
-                enabled: true,
-                preset: OidcPreset::Okta,
-                issuer_url: "https://idp-b.example.test".into(),
-                client_id: "client-b".into(),
-                client_secret_masked: Some("****9999".into()),
-                admin_claim: "groups".into(),
-                admin_value: "admins".into(),
-            },
-            saml: Default::default(),
-            scim: contracts::ops::ScimExternalAuthConfig {
-                enabled: false,
-                token_masked: Some("****9999".into()),
-                scim_endpoint: Some(format!("{origin}/scim/v2")),
-            },
-            revision: 3,
-            workload_oidc_issuers: Vec::new(),
-            updated_at_ms: 999_999,
-        },
-        oidc_client_secret: Some(SecretString::new("concurrent-oidc-secret-9999")),
-        scim_static_bearer_token: Some(SecretString::new("concurrent-scim-token-9999")),
-    };
+    let tables = test_tables();
+    let auth = Authority::new(tables.clone(), cfg).await?;
 
     let inner = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig {
         revision: 1,
@@ -1135,11 +1169,31 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
         },
         ..Default::default()
     }));
-    let next = concurrent_snapshot.clone();
+    let peer = test_service(
+        Authority::new(tables, auth::Config::new(&origin)?).await?,
+        inner.clone(),
+        origin.clone(),
+        false,
+    );
     let backend = Arc::new(ConcurrentWriteAfterUpsertBackend {
         inner: inner.clone(),
         inject_after_upsert: parking_lot::Mutex::new(Some(Box::pin(async move {
-            inner.set_runtime(next);
+            // A real peer resolves A's durable decision before changing trust.
+            peer.rotate_scim_token().await?;
+            let disabled = peer.upsert_config(scim(3, false)).await?;
+            peer.upsert_config(settings(
+                disabled.revision,
+                ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
+                    enabled: true,
+                    preset: OidcPreset::Okta,
+                    issuer_url: "https://idp-b.example.test".into(),
+                    client_id: "client-b".into(),
+                    client_secret: Some(SecretString::new("concurrent-oidc-secret-9999")),
+                    admin_claim: "groups".into(),
+                    admin_value: "admins".into(),
+                }),
+            ))
+            .await?;
             Ok(())
         }))),
     });
@@ -1167,7 +1221,19 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     assert!(!saved.scim.enabled);
     assert_eq!(saved.oidc.issuer_url, "https://idp-b.example.test");
     assert_eq!(saved.oidc.client_id, "client-b");
-    assert_eq!(saved.updated_at_ms, 999_999);
+    let concurrent_snapshot = backend.get_runtime_config().await?;
+    assert_eq!(saved.revision, 5);
+    assert_eq!(
+        saved.updated_at_ms,
+        concurrent_snapshot.config.updated_at_ms
+    );
+    let rotated = concurrent_snapshot
+        .scim_static_bearer_token
+        .as_ref()
+        .unwrap()
+        .expose_secret();
+    assert_ne!(rotated, "initial-scim-token");
+    assert!(auth.pending_primary().await?.is_none());
 
     let active = auth.active_external_auth();
     assert!(
@@ -1180,7 +1246,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
             .static_bearer_token
             .as_deref()
             .map(String::as_str),
-        Some("concurrent-scim-token-9999")
+        Some(rotated)
     );
     let active_oidc = active.oidc.as_ref().expect("OIDC should be active");
     assert_eq!(active_oidc.issuer, "https://idp-b.example.test");
@@ -1199,7 +1265,7 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     );
     assert_eq!(
         svc.sync.secrets.scim_token().as_deref().map(String::as_str),
-        Some("concurrent-scim-token-9999")
+        Some(rotated)
     );
 
     // `last_synced` matches `concurrent_snapshot`, so a follow-up sync is a clean no-op
@@ -1208,12 +1274,85 @@ async fn post_save_concurrent_write_applies_authoritative_settings_and_credentia
     assert!(!auth.active_external_auth().scim.enabled);
 
     // A subsequent Controller update (re-enabling SCIM) is still picked up on the next sync.
-    let mut later_snapshot = concurrent_snapshot;
-    later_snapshot.config.scim.enabled = true;
-    later_snapshot.config.updated_at_ms = 1_000_001;
-    backend.inner.set_runtime(later_snapshot);
+    assert_eq!(backend.get_runtime_config().await?, concurrent_snapshot);
+    backend
+        .inner
+        .upsert_config(ControllerExternalAuthUpsertReq {
+            expected_revision: saved.revision,
+            change: ExternalAuthSection::Scim(contracts::ops::ScimExternalAuthUpsertReq {
+                enabled: true,
+            }),
+            bootstrap_secrets: None,
+            primary_decision: None,
+        })
+        .await?;
     assert!(svc.sync.sync_from_backend().await?);
     assert!(auth.active_external_auth().scim.enabled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn first_enrollment_requires_a_stable_controller_primary_across_replacement() -> Result<()> {
+    let origin = "https://admin.example.test";
+    let backend = Arc::new(InMemoryAuthConfigBackend::new(ExternalAuthConfig::default()));
+    let tables = test_tables();
+    let first = Authority::new(tables.clone(), auth::Config::new(origin)?).await?;
+    let admin = test_service(first.clone(), backend.clone(), origin.into(), false);
+    let other = test_service(
+        Authority::new(tables, auth::Config::new(origin)?).await?,
+        backend.clone(),
+        origin.into(),
+        false,
+    );
+    let mut issuer = contracts::ops::WorkloadOidcIssuerConfig {
+        name: "cluster".into(),
+        issuer_url: "https://cluster.example.test".into(),
+        audiences: vec!["sts".into()],
+        enabled: true,
+        operator_bindings: vec![contracts::ops::auth::OperatorBinding {
+            cluster_uid: "cluster-1".into(),
+            namespace: "shop".into(),
+            service_account: "gamja-stack".into(),
+            audience: "sts".into(),
+            account: "acme".into(),
+            role_arn: "arn:gamja:iam::acme:role/Stack".into(),
+        }],
+        ..Default::default()
+    };
+    let enroll = |issuer| ExternalAuthUpsertReq::ReplaceIssuers(vec![issuer]);
+    assert!(admin.upsert_config(enroll(issuer.clone())).await.is_err());
+    other.upsert_config(scim(0, false)).await?;
+    let stale = first
+        .replace_admin_issuers(vec![issuer.clone()], || async {
+            let observed = backend.get_runtime_config().await?;
+            other
+                .upsert_config(settings(
+                    1,
+                    ExternalAuthSection::Oidc(contracts::ops::OidcExternalAuthUpsertReq {
+                        enabled: true,
+                        issuer_url: issuer.issuer_url.clone(),
+                        client_id: "admin".into(),
+                        client_secret: Some(SecretString::new("test-secret")),
+                        ..Default::default()
+                    }),
+                ))
+                .await?;
+            Ok(observed)
+        })
+        .await;
+    assert!(matches!(stale, Err(Error::Conflict(_))));
+    assert!(first.list_workload_oidc_issuers().await?.is_empty());
+    assert!(admin.upsert_config(enroll(issuer.clone())).await.is_err());
+    assert!(first.list_workload_oidc_issuers().await?.is_empty());
+    issuer.issuer_url = "https://second.example.test".into();
+    let saved = admin.upsert_config(enroll(issuer.clone())).await?;
+    assert_eq!(
+        saved.workload_oidc_issuers[0].operator_bindings,
+        issuer.operator_bindings
+    );
+    assert!(admin.sync.sync_from_backend().await?);
+    assert!(!admin.sync.sync_from_backend().await?);
+    assert_eq!(backend.get_config().await?.revision, 2);
     Ok(())
 }
 
@@ -1230,6 +1369,7 @@ async fn concurrent_consoles_preserve_issuer_and_reject_stale_settings() -> Resu
     ));
     let replacement =
         ExternalAuthUpsertReq::ReplaceIssuers(vec![contracts::ops::WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "juniper-west".into(),
             issuer_url: "https://juniper.example.test".into(),
             audiences: vec!["juniper-core".into()],

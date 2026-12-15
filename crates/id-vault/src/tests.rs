@@ -1628,6 +1628,7 @@ async fn scim_and_idp_directory_share_single_idp_directory_and_oidc_authority() 
     let saved_issuers = svc
         .authority
         .replace_workload_oidc_issuers(vec![contracts::ops::WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "k8s-prod".into(),
             issuer_url: "https://kubernetes.default.svc.cluster.local".into(),
             audiences: vec!["gamja-sts".into()],

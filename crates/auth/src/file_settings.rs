@@ -473,6 +473,7 @@ mod tests {
             session_ttl_seconds: 1800,
             credential_max_ttl_seconds: 900,
             workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
+                operator_bindings: vec![],
                 name: "gha".into(),
                 issuer_url: "https://token.actions.githubusercontent.com".into(),
                 audiences: vec!["sts.gamja.internal".into()],
@@ -517,6 +518,7 @@ mod tests {
         );
 
         let mk_wl = |i: usize, alg: Vec<String>| WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: format!("issuer-{i}"),
             issuer_url: format!("https://issuer-{i}.example.com"),
             audiences: vec!["sts.gamja.internal".into()],

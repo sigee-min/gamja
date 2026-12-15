@@ -232,11 +232,38 @@ use crate::{
     },
 };
 
+/// Both writer paths and the publication coordinator use these exact rows.
+pub const WORKLOAD_CONTROL: &str = "WORKLOAD_OIDC_REVISION";
+pub const DIRECTORY_CONTROL: &str = "SCIM_LOOKUP#META";
+pub const DIRECTORY_READY: &str = "INDEX_V1";
+pub const DIRECTORY_REVISION: &str = "DIRECTORY_REVISION";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct OperatorEpochs {
+    issuer_payload: String,
+    directory: String,
+}
+
+impl OperatorEpochs {
+    fn validate(&self) -> Result<()> {
+        if self.issuer_payload.is_empty()
+            || self.issuer_payload.len() > 128
+            || self.directory.len() != 32
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+}
+
 /// Captured before credential resolution. Never part of stable intent or decoded
 /// from a public request. The storage owner resolves every physical table.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EpochGuards {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator: Option<OperatorEpochs>,
     policy: Option<u64>,
     resource: Option<u64>,
     credentials: Option<u64>,
@@ -254,7 +281,8 @@ impl EpochGuards {
 
     /// A fresh publication deadline cannot authorize a lookup made under a different epoch.
     pub fn same_authority(&self, other: &Self) -> bool {
-        self.policy == other.policy
+        self.operator == other.operator
+            && self.policy == other.policy
             && self.resource == other.resource
             && self.credentials == other.credentials
             && self.quarantine == other.quarantine
@@ -299,12 +327,27 @@ impl EpochGuards {
             return Err(Error::Unauthorized);
         }
         Ok(Self {
+            operator: None,
             policy,
             resource,
             credentials,
             quarantine,
             deadline,
         })
+    }
+
+    pub fn with_operator(mut self, issuer_payload: String, directory: String) -> Result<Self> {
+        let epochs = OperatorEpochs {
+            issuer_payload,
+            directory,
+        };
+        epochs.validate()?;
+        self.operator = Some(epochs);
+        Ok(self)
+    }
+
+    pub fn is_operator(&self) -> bool {
+        self.operator.is_some()
     }
 
     /// Return the original plan with exactly one predicate per key. Never
@@ -392,6 +435,54 @@ impl EpochGuards {
             key: quarantine_revision_key(),
             condition,
         });
+        if let Some(operator) = &self.operator {
+            operator.validate()?;
+            let issuer = resolve(crate::table::platform_specs::idp_oidc_spec())?;
+            let directory = resolve(crate::table::platform_specs::idp_directory_spec())?;
+            if issuer == directory
+                || plan
+                    .iter()
+                    .any(|op| op.table_id() == issuer || op.table_id() == directory)
+            {
+                return Err(Error::Unauthorized);
+            }
+            for (table_id, pk, sk, attr, value) in [
+                (
+                    issuer,
+                    WORKLOAD_CONTROL,
+                    WORKLOAD_CONTROL,
+                    "payload",
+                    operator.issuer_payload.as_str(),
+                ),
+                (
+                    directory,
+                    DIRECTORY_CONTROL,
+                    DIRECTORY_REVISION,
+                    "payload",
+                    operator.directory.as_str(),
+                ),
+                (directory, DIRECTORY_CONTROL, DIRECTORY_READY, "v", "1"),
+            ] {
+                plan.push(Write::ConditionCheck {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String(pk.into()),
+                        sk: Some(KeyScalar::String(sk.into())),
+                    },
+                    condition: ConditionExpr {
+                        expression: "#val = :expected".into(),
+                        expr_attr_names: [("#val".into(), attr.into())].into(),
+                        expr_attr_values: [(":expected".into(), AttributeValue::S(value.into()))]
+                            .into(),
+                    },
+                });
+            }
+        }
+        if plan.len() + PUBLICATION_REGISTRY_ITEMS > crate::table::MAX_TRANSACT_WRITE_ITEMS {
+            return Err(Error::ResourceExhausted(
+                "stack publication exceeds transaction capacity".into(),
+            ));
+        }
         Ok((plan, lease_deadline.min(self.deadline)))
     }
 }

@@ -39,7 +39,7 @@ pub(in crate::catalog) struct Receipt {
 
 // All durable work belongs to Table. There is no separate resource vote,
 // projection or recovery index. An absent action is valid only on replay.
-struct TableParticipant(Option<Vec<Action>>);
+pub(super) struct TableParticipant(pub(super) Option<Vec<Action>>);
 
 impl PublicationParticipant for TableParticipant {
     fn actions(&self, _: &Descriptor) -> model::Result<Vec<Action>> {
@@ -185,6 +185,9 @@ impl Publications {
         if self.header(&db)?.etag != h.etag {
             return Err(storage("deployment changed during lookup"));
         }
+        if receipt.is_some() && scope.guards.is_operator() {
+            self.publish_under_header(scope, &db, &h, u64::MAX, None)?;
+        }
         Ok(receipt.map(|r| r.incarnation))
     }
 
@@ -204,6 +207,9 @@ impl Publications {
         current.check(lease, self.0.router.decision_clock.now_ms())?;
         if current.etag != h.etag {
             return Err(storage("deployment changed during replay"));
+        }
+        if receipt.is_some() && scope.guards.is_operator() {
+            self.publish_under_header(scope, &db, &current, lease.expires_at_ms, None)?;
         }
         Ok(receipt)
     }
@@ -241,7 +247,7 @@ impl Publications {
         bucket: &contracts::containers::Container,
         close: contracts::containers::ownership::PolicyClose,
     ) -> Result<()> {
-        use contracts::table::{TransactWriteReq, platform_specs::auth_resource_policies_spec};
+        use contracts::table::platform_specs::auth_resource_policies_spec;
         let db = self.db(scope, intent)?;
         let h = self.header(&db)?;
         h.check(lease, self.0.router.decision_clock.now_ms())?;
@@ -263,22 +269,41 @@ impl Publications {
             .as_ref()
             .ok_or_else(|| storage("missing lease"))?
             .expires_at_ms;
-        let (actions, deadline) = self.guarded(
+        self.publish_under_header(
             scope,
-            vec![
-                Action::ConditionCheck {
-                    table_id: db.id,
-                    key: db.key(&db.dep()),
-                    condition: db::condition("row_etag", Some(AttributeValue::S(h.etag))),
-                },
-                close.into_action(bucket).map_err(storage)?,
-            ],
+            &db,
+            &h,
             deadline,
-        )?;
+            Some(close.into_action(bucket).map_err(storage)?),
+        )
+    }
+
+    // Replaying a receipt has no new owner vote. Reserve the observed
+    // deployment and live authority together, just as for a policy close.
+    fn publish_under_header(
+        &self,
+        scope: &Scope<'_>,
+        db: &Db<'_>,
+        h: &Header,
+        deadline: u64,
+        close: Option<Action>,
+    ) -> Result<()> {
+        use contracts::table::TransactWriteReq;
+        let mut actions = vec![Action::ConditionCheck {
+            table_id: db.id,
+            key: db.key(&db.dep()),
+            condition: db::condition("row_etag", Some(AttributeValue::S(h.etag.clone()))),
+        }];
+        actions.extend(close);
+        // A signed lease may predate a renewal. Never extend authority beyond
+        // the expiry on the exact header participating in this decision.
+        let deadline = h
+            .lease
+            .as_ref()
+            .map_or(deadline, |l| deadline.min(l.expires_at_ms));
+        let (actions, deadline) = self.guarded(scope, actions, deadline)?;
         let mut req = TransactWriteReq::untokenized(actions);
         req.client_request_token = Some(token()?);
-        // The close is itself a single-use publication. Its table votes
-        // share the approval lane, with no external owner vote or receipt.
         Table2pcCoordinator::publish_before(
             &PlatformTx(&self.0.router),
             &req,
@@ -336,6 +361,9 @@ impl Publications {
             current.check(lease, self.0.router.decision_clock.now_ms())?;
             if current.deployment != h.deployment {
                 return Err(storage("deployment replaced").into());
+            }
+            if scope.guards.is_operator() {
+                self.publish_under_header(scope, &db, &current, deadline, None)?;
             }
             return Ok(r.incarnation);
         }

@@ -199,6 +199,7 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
     );
 
     let wl = WorkloadOidcIssuerConfig {
+        operator_bindings: vec![],
         name: "k8s-dev".into(),
         issuer_url: "http://127.0.0.1:9445".into(),
         audiences: vec!["sts.gamja.internal".into()],

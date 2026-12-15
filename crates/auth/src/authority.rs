@@ -493,13 +493,41 @@ impl Authority {
         &self,
         issuers: Vec<contracts::ops::WorkloadOidcIssuerConfig>,
     ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>> {
+        self.replace_admin_issuers(issuers, || async { Err(Error::Unauthorized) })
+            .await
+    }
+
+    /// Capture the registry preimage *before* asking Controller for the live
+    /// primary projection. A competing settings writer must replace this row
+    /// first, even if it changes the primary back before our write.
+    pub async fn replace_admin_issuers<F, R>(
+        &self,
+        issuers: Vec<contracts::ops::WorkloadOidcIssuerConfig>,
+        read_controller: F,
+    ) -> Result<Vec<contracts::ops::WorkloadOidcIssuerConfig>>
+    where
+        F: FnOnce() -> R,
+        R: std::future::Future<Output = Result<contracts::ops::ExternalAuthRuntimeConfig>>,
+    {
         let _permit = self.enter()?;
         let store = Arc::clone(&self.idp_oidc);
         self.recover_workload_registry().await?;
+        let enrollment = if issuers.iter().any(|i| !i.operator_bindings.is_empty()) {
+            let reader = Arc::clone(&store);
+            let before = self
+                .run_state_blocking("issuer enrollment preimage", move || reader.current())
+                .await?;
+            if before.as_ref().is_some_and(|r| r.pending) {
+                return Err(Error::Conflict("issuer transition pending".into()));
+            }
+            Some((before, read_controller().await?))
+        } else {
+            None
+        };
         let saved = self
             .run_state_blocking("idp oidc replace worker failed", move || {
                 store
-                    .replace_all(&issuers, false)?
+                    .replace_fenced(&issuers, false, enrollment)?
                     .ok_or_else(|| Error::corruption("missing OIDC commit"))
             })
             .await?;
@@ -884,6 +912,7 @@ mod tests {
 
     fn sample_workload_issuer() -> contracts::ops::WorkloadOidcIssuerConfig {
         contracts::ops::WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "k8s-prod".into(),
             issuer_url: "https://issuer.example.com".into(),
             audiences: vec!["sts.gamja.internal".into()],
@@ -896,6 +925,7 @@ mod tests {
     fn custom_issuers(count: usize) -> Vec<contracts::ops::WorkloadOidcIssuerConfig> {
         (0..count)
             .map(|n| contracts::ops::WorkloadOidcIssuerConfig {
+                operator_bindings: vec![],
                 name: format!("orchard-{n}"),
                 issuer_url: format!("https://orchard-{n}.example.org"),
                 ..sample_workload_issuer()

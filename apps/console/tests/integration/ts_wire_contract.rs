@@ -877,6 +877,7 @@ fn sample_auth_and_hooks() -> Result<(
             scim_endpoint: Some("https://console.example.com/scim/v2".to_owned()),
         },
         workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "k8s-prod".to_owned(),
             issuer_url: "https://oidc.eks.example.com/id/1234".to_owned(),
             audiences: vec!["sts.gamja.internal".to_owned()],

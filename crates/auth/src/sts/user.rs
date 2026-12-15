@@ -328,6 +328,7 @@ impl Authority {
 
         let credentials = self
             .persist_issued_credentials(Issued {
+                operator_revision: None,
                 identity,
                 role_arn: role_arn.clone(),
                 wire_role: None,

@@ -266,10 +266,18 @@ pub(super) fn handle_upsert_external_auth(
         &peer,
         req,
         |r| {
-            if r.bootstrap_secrets.is_some() && peer_role != PeerRole::Console {
+            if (r.bootstrap_secrets.is_some() || r.primary_decision.is_some())
+                && peer_role != PeerRole::Console
+            {
                 return Err(model::Error::Unauthorized);
             }
-            r.validate()
+            r.clone()
+                .merge_at_writer(
+                    consensus.store().external_auth_runtime_config(),
+                    0,
+                    peer_role == PeerRole::Console,
+                )
+                .map(|_| ())
         },
         |ctx, r| {
             let audit = ctx.audit(

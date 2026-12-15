@@ -91,6 +91,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     cfg.providers.oidc = Some(p);
     cfg.providers.seed_workload_oidc_issuers = vec![
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "k8s-prod".into(),
             issuer_url: k8s2.issuer.clone(),
             audiences: vec!["sts.gamja.internal".into()],
@@ -99,6 +100,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
             enabled: true,
         },
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "same-idp".into(),
             issuer_url: sso_idp.issuer.clone(),
             audiences: vec!["sts.gamja.internal".into()],
@@ -213,6 +215,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     .await;
     let liss = "https://kubernetes.default.svc.cluster.local";
     let wl = WorkloadOidcIssuerConfig {
+        operator_bindings: vec![],
         name: "k8s-ov".into(),
         issuer_url: liss.into(),
         audiences: vec!["sts.gamja.internal".into()],
@@ -221,6 +224,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         enabled: true,
     };
     let dis = WorkloadOidcIssuerConfig {
+        operator_bindings: vec![],
         name: "dis".into(),
         issuer_url: "https://dis.example.com".into(),
         audiences: vec!["sts.gamja.internal".into()],
@@ -344,6 +348,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         cfg.providers
             .seed_workload_oidc_issuers
             .push(WorkloadOidcIssuerConfig {
+                operator_bindings: vec![],
                 name: format!("w{i}"),
                 issuer_url: s.issuer.clone(),
                 audiences: vec!["sts.gamja.internal".into()],
@@ -386,6 +391,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     .await?;
     auth.replace_workload_oidc_issuers(vec![
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "w1".into(),
             issuer_url: srvs[1].issuer.clone(),
             audiences: vec!["sts.gamja.internal".into()],
@@ -394,6 +400,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
             enabled: true,
         },
         WorkloadOidcIssuerConfig {
+            operator_bindings: vec![],
             name: "hot".into(),
             issuer_url: hsrv.issuer.clone(),
             audiences: vec!["sts.hot".into()],
