@@ -158,6 +158,11 @@ pub(super) fn classify(
     for (addr, item) in record.inventory() {
         if !graph.nodes().contains_key(addr) {
             let (action, reason) = match item.deletion {
+                // A confirmed absence needs only an inventory removal. There
+                // is no live revision against which to issue a delete.
+                DeletionPolicy::Delete if matches!(observations.get(addr), Some(Live::Absent)) => {
+                    (ChangeAction::Orphan, ChangeReason::DriftedDeleted)
+                }
                 DeletionPolicy::Delete => (ChangeAction::Delete, ChangeReason::Pruned),
                 DeletionPolicy::Retain => (ChangeAction::Orphan, ChangeReason::Retained),
             };

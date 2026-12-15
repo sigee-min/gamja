@@ -65,15 +65,8 @@ pub async fn plan<S: StackStatePort + Clone + 'static>(
     if graph
         .nodes()
         .keys()
-        .chain(
-            record
-                .inventory()
-                .iter()
-                .filter(|(_, item)| {
-                    item.deletion == super::DeletionPolicy::Delete || !record.retiring().is_empty()
-                })
-                .map(|(addr, _)| addr),
-        )
+        .chain(record.inventory().keys())
+        .chain(record.retiring().keys().map(|(addr, _)| addr))
         .chain(record.pending().keys())
         .any(|addr| {
             drivers

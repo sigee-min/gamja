@@ -145,8 +145,7 @@ pub(super) async fn describe(
     let fence = review.fence.ok_or_else(invalid)?;
     let mut prepared = node.clone();
     let d = &mut prepared.desired;
-    let prune = d.get("adminSecret").is_none();
-    if !prune {
+    if d.get("adminSecret").is_some() {
         let cluster = d["cluster"].as_str().unwrap_or("default");
         if let Some(old) = review.record.and_then(|r| r.inventory().get(&node.addr))
             && old.context["cluster"] != cluster
@@ -224,9 +223,6 @@ pub(super) async fn describe(
     }
     review.prepared = Some(prepared);
     let Some(mut o) = live else {
-        if prune {
-            return Err(invalid());
-        }
         return Ok(Live::Absent);
     };
     if id.is_some_and(|id| id != &o.id) {

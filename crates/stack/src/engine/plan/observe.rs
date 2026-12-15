@@ -138,10 +138,7 @@ impl ObservedState {
             if let Some(item) = self.existing.get_mut(addr) {
                 match live {
                     Live::Present { bindings, .. } => item.bindings.clone_from(bindings),
-                    Live::Absent if item.deletion == DeletionPolicy::Retain => {
-                        item.bindings.clear()
-                    }
-                    Live::Absent => {}
+                    Live::Absent => item.bindings.clear(),
                 }
             }
         }

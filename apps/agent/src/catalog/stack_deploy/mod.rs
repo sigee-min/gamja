@@ -307,8 +307,8 @@ impl Db<'_> {
                 h.lease = Some(l.clone());
                 h.candidate = (intent == LeaseIntent::Apply).then_some(manager);
                 h.released = None;
+                h.destroy = destroy;
                 if intent == LeaseIntent::Apply {
-                    h.destroy = destroy;
                     h.last_journal = None;
                     h.activate();
                 }

@@ -3895,6 +3895,76 @@ async fn live_cycle_between_overlapping_delete_first_roots_fails_closed() {
 mod performance;
 
 #[tokio::test]
+async fn retained_database_observation_is_fenced_during_function_replacement() {
+    let mut f = RecoveryFixture::new();
+    let database = node(
+        ResourceKind::RdbDatabase,
+        "db",
+        json!({}),
+        vec![],
+        DeletionPolicy::Retain,
+    );
+    let function = |version| {
+        node(
+            ResourceKind::Function,
+            "fn",
+            json!({"immutable":version}),
+            vec![],
+            DeletionPolicy::Delete,
+        )
+    };
+    assert!(
+        f.apply(&graph_from(vec![database, function(1)]))
+            .await
+            .is_success()
+    );
+    // Only the removed database requires a signed read.
+    let mut db = FakeCluster::new();
+    db.observation_gate = Some(Default::default());
+    db.observation_gate.as_ref().unwrap().1.notify_one();
+    let mut drivers = f.cluster.registry(f.state.as_ref());
+    drivers.register(Arc::new(support::fake::FakeDriver::new(
+        Arc::new(db),
+        ResourceKind::RdbDatabase,
+        f.state.as_ref(),
+    )));
+    f.drivers = Arc::new(drivers);
+    let planned = f.plan(&graph_from(vec![function(2)])).await;
+    assert!(!planned.has_errors());
+    assert!(
+        planned
+            .changes
+            .iter()
+            .any(|c| c.action == ChangeAction::Replace)
+    );
+}
+
+#[tokio::test]
+async fn absent_database_role_and_cluster_prune_without_remote_deletes() {
+    let f = RecoveryFixture::new();
+    let nodes = [
+        ResourceKind::RdbDatabase,
+        ResourceKind::RdbRole,
+        ResourceKind::KvCluster,
+    ]
+    .into_iter()
+    .map(|kind| node(kind, "orders", json!({}), vec![], DeletionPolicy::Delete))
+    .collect();
+    assert!(f.apply(&graph_from(nodes)).await.is_success());
+    for item in f.record().await.inventory().values() {
+        assert!(f.cluster.delete_live(&item.id));
+    }
+    f.cluster.clear_events();
+    let empty = graph_from(vec![]);
+    f.apply_pinned(&empty).await;
+    assert!(f.cluster.events().is_empty());
+    let record = f.record().await;
+    assert!(record.inventory().is_empty());
+    assert!(record.pending().is_empty());
+    assert!(!f.plan(&empty).await.has_changes());
+}
+
+#[tokio::test]
 async fn cancelled_or_expired_observation_releases_without_applying() {
     let clock = Arc::new(ManualClock::new(1));
     let state = InMemoryStackState::with_clock(clock.clone());

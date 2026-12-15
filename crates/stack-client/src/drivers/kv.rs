@@ -85,8 +85,10 @@ pub(super) async fn review(
         d["publication"] = json!({"engine":d["engine"],"port":d["port"]});
     }
     let Some(mut live) = describe(data, node).await? else {
-        if prune
-            || !matches!(d["engine"].as_str(), Some("kvstore" | "redis" | "valkey"))
+        if prune {
+            return Ok(Live::Absent);
+        }
+        if !matches!(d["engine"].as_str(), Some("kvstore" | "redis" | "valkey"))
             || (!d["port"].is_null() && d["port"] != 6379)
         {
             return Err(DriverError::failed(

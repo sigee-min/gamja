@@ -946,7 +946,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
     };
     use contracts::stack_rpc::publication::{Publication, SigningSession};
     let session = SigningSession::verified("operator-key")?;
-    let public = |l: &Lease| -> model::Result<_> {
+    let public = |l: &Lease, destroy| -> model::Result<_> {
         let mut c = context.clone();
         c.lease = l.clone();
         c.lease.token = Publication {
@@ -956,12 +956,12 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             userid: "operator",
             region: "east",
             target: &t,
-            destroy: false,
+            destroy,
         }
         .issue(l, "sealed")?;
         Ok(c)
     };
-    let first = public(&lease)?;
+    let first = public(&lease, false)?;
     router.put_item(&revision("a"))?;
     let stale = scope("a");
     router.put_item(&revision("b"))?;
@@ -977,7 +977,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert_eq!(svc.lookup(&admitted, &descriptor.intent).unwrap(), None);
         let mut expired = lease.clone();
         expired.expires_at_ms = model::time::now_ms();
-        for invalid in [&context, &public(&expired)?] {
+        for invalid in [&context, &public(&expired, false)?] {
             assert!(
                 svc.admit(&admitted, session, invalid, &descriptor.intent)
                     .is_err()
@@ -1019,7 +1019,12 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             svc.admit(&admitted, session, &first, &descriptor.intent)
                 .is_err()
         );
-        let (lease, _) = svc.admit(&admitted, session, &public(&lease)?, &descriptor.intent)?;
+        let (lease, _) = svc.admit(
+            &admitted,
+            session,
+            &public(&lease, false)?,
+            &descriptor.intent,
+        )?;
         assert_eq!(
             svc.publish(&admitted, &lease, &descriptor, &owner).unwrap(),
             descriptor.incarnation
@@ -1036,7 +1041,7 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
         assert!(svc.replay(&revoked, &lease, &descriptor.intent).is_err());
         assert!(svc.publish(&revoked, &lease, &descriptor, &owner).is_err());
         let fresh = scope("c");
-        let active = public(&lease)?;
+        let active = public(&lease, false)?;
         for invalid in [&first, &context] {
             assert!(
                 svc.admit(&fresh, session, invalid, &descriptor.intent)
@@ -1067,6 +1072,31 @@ fn operator_fences_kv_publication_and_receipt_across_restart_and_promotion() -> 
             descriptor.incarnation
         );
         assert_eq!(recover(router.as_ref())?, 1);
+        let registry = Service::new(router.clone());
+        invoke(&registry, &t, Operation::ReleaseLease { lease }).unwrap();
+        let Response::Lease(reader) = invoke(
+            &registry,
+            &t,
+            Operation::AcquireLease {
+                intent: LeaseIntent::Observe,
+                holder: "reader".into(),
+                manager: "cli".into(),
+                takeover: false,
+                ttl_ms: 120000,
+                destroy: true,
+            },
+        )
+        .unwrap() else {
+            panic!("expected observation lease")
+        };
+        let mut read = public(&reader, true)?;
+        read.action = wire::Action::Recover;
+        svc.admit(&fresh, session, &read, &descriptor.intent)?;
+        read.lease = public(&reader, false)?.lease;
+        assert!(
+            svc.admit(&fresh, session, &read, &descriptor.intent)
+                .is_err()
+        );
     }
     pair.shutdown()
 }
