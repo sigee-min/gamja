@@ -811,7 +811,7 @@ async fn web_identity_against_in_process_id_vault_sts_enforces_namespace_trust()
         ForeignAccount,
         Allowed,
     ] {
-        namespace_exchange(case).await?;
+        Box::pin(namespace_exchange(case)).await?;
     }
     Ok(())
 }
@@ -887,6 +887,7 @@ fn publish_driver_bucket(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Enrollment {
     Publication,
+    Lifecycle,
     Primary,
     Unbound,
     OtherNamespace,
@@ -898,7 +899,43 @@ enum Enrollment {
 mod publication;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn public_lease_survives_retry_and_agent_restart() -> Result<()> {
-    namespace_exchange(Enrollment::Publication).await
+    Box::pin(namespace_exchange(Enrollment::Publication)).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gamjastack_lifecycle_and_secret_redaction() -> Result<()> {
+    // Capture the actual public-client and Agent logs without installing a
+    // process-global subscriber in other concurrently running tests.
+    const CHILD: &str = "GAMJA_STACK_CAPTURE_LOGS";
+    if std::env::var_os(CHILD).is_some() {
+        return Box::pin(namespace_exchange(Enrollment::Lifecycle)).await;
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "operator_tests::gamjastack_lifecycle_and_secret_redaction",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()?;
+    let log = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for marker in ["sentinel-first", "sentinel-second"] {
+        for needle in [
+            marker.to_owned(),
+            base64::engine::general_purpose::STANDARD.encode(marker),
+        ] {
+            assert!(
+                !log.contains(&needle) && !stdout.contains(&needle),
+                "secret leaked into logs"
+            );
+        }
+    }
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}{log}"
+    );
+    Ok(())
 }
 
 async fn namespace_exchange(case: Enrollment) -> Result<()> {
@@ -960,7 +997,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     ));
 
     // 2. Open an in-process IdVaultService trusting the mock K8s OIDC issuer.
-    let agent = (case == Enrollment::Publication)
+    let agent = matches!(case, Enrollment::Publication | Enrollment::Lifecycle)
         .then(publication::Agent::start)
         .transpose()?;
     let (ids, table_port, platform_tables) = if let Some(agent) = &agent {
@@ -1067,6 +1104,19 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
             boundary_policy_json: None,
         },
     )?;
+    let mut actions = vec!["s3:*"];
+    if agent.is_some() {
+        actions.extend(["stack:*", "sqs:*"]);
+    }
+    if case == Enrollment::Lifecycle {
+        actions.extend([
+            "secretsmanager:CreateSecret",
+            "secretsmanager:GetSecretValue",
+            "secretsmanager:PutSecretValue",
+            "secretsmanager:DescribeSecret",
+            "secretsmanager:DeleteSecret",
+        ]);
+    }
     svc.authority.authz_store().upsert_policy(
         &root,
         UpsertPolicyInput {
@@ -1077,7 +1127,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
                 "Version": "2012-10-17",
                 "Statement": [{
                     "Effect": "Allow",
-                    "Action": if agent.is_some() {vec!["s3:*","stack:*","sqs:*"]} else {vec!["s3:*"]},
+                    "Action": actions,
                     "Resource": "*"
                 }]
             })
@@ -1180,12 +1230,12 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     });
 
     // 5. Allowed namespace receives valid ASIA... session credentials; mismatched namespace is denied.
-    let creds = NamespaceCredentials::new(
+    let creds = Arc::new(NamespaceCredentials::new(
         kube_client.clone(),
         HttpClient::new(HttpClientConfig::default())?,
         sts_endpoint.clone(),
         "gamja-sts",
-    );
+    ));
 
     let session = creds
         .credentials_for("tenant-a", "arn:gamja:iam::acme:role/TenantARole")
@@ -1210,6 +1260,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
             &creds,
             &other,
             &sts_endpoint,
+            case == Enrollment::Lifecycle,
         ))
         .await?;
         let _ = sts_stop.send(true);
@@ -1724,7 +1775,7 @@ fn render_operator(
         .args([
             "template",
             "test",
-            "../../deploy/helm/charts/operator",
+            "../../tools/deploy/helm/charts/operator",
             "--namespace",
             namespace,
             "--kube-version",
@@ -1733,6 +1784,8 @@ fn render_operator(
             "config.gamjaEndpoint=https://sts.gamja.example.com",
             "--set",
             "serviceMonitor.enabled=true",
+            "--set",
+            "config.clusterUID=cluster-a",
         ])
         .args(extra)
         .output()?;
@@ -1940,4 +1993,147 @@ async fn rendered_operator_probes_and_scrape_reach_the_runtime()
     task.await??;
     api.abort();
     Ok(())
+}
+
+async fn assert_secret_ownership(client: &transport::public_client::PublicClient) {
+    use gamja_operator::secret_resolver::{Failure, Resolver, Version};
+    let a = Resolver {
+        client,
+        namespace: "tenant-a",
+        cluster_uid: "cluster-a",
+        uid: "cr-a",
+    };
+    let (mock_service, mut handle) = mock::pair::<Request<KubeBody>, Response<KubeBody>>();
+    let kube = Client::new(mock_service, "wrong-default");
+    let secret = json!({"secretKeyRef":{"name":"shop","key":"token"}});
+    let input: stack::spec::StackSpec = serde_json::from_value(json!({
+        "apiVersion":"stack.gamja.io/v1alpha1","name":"shop",
+        "outputs":{"exportSecrets":{"PRIMARY":secret,"SECONDARY":secret}}
+    }))
+    .expect("secret references");
+    let mut journal = std::collections::BTreeMap::new();
+    #[derive(Default)]
+    struct Records(Vec<String>);
+    #[async_trait::async_trait]
+    impl gamja_operator::secret_resolver::Checkpoint for Records {
+        async fn save(
+            &mut self,
+            state: &std::collections::BTreeMap<String, Option<Version>>,
+        ) -> std::result::Result<(), Failure> {
+            self.0
+                .push(serde_json::to_string(state).expect("serialize checkpoint"));
+            Ok(())
+        }
+    }
+    let mut checkpoints = Records::default();
+    for (value, rev) in [
+        ("secret-marker-one", 1),
+        ("secret-marker-one", 1),
+        ("secret-marker-two", 2),
+    ] {
+        let read = async {
+            let (req, send) = handle.next_request().await.expect("one secret read");
+            assert_eq!(req.uri().path(), "/api/v1/namespaces/tenant-a/secrets/shop");
+            send.send_response(json_response(
+                StatusCode::OK,
+                &json!({
+                    "apiVersion":"v1","kind":"Secret","metadata":{"name":"shop"},
+                    "data":{"token":base64::engine::general_purpose::STANDARD.encode(value)}
+                }),
+            ));
+        };
+        let resolve = a.resolve(
+            kube.clone(),
+            stack::spec::validate(&input).expect("valid stack"),
+            &mut journal,
+            &mut checkpoints,
+        );
+        let (_, result) = tokio::join!(read, resolve);
+        let output = result.expect("resolve references");
+        let refs = &output.as_spec().outputs.export_secrets;
+        assert_eq!(refs["PRIMARY"], refs["SECONDARY"]);
+        stack::spec::ResolvedStackSpec::try_from(output).expect("only ARN references");
+        assert_eq!(journal.len(), 1);
+        assert_eq!(
+            journal["k8s/tenant-a/shop/token"]
+                .as_ref()
+                .expect("checkpoint")
+                .revision,
+            rev
+        );
+    }
+    let checkpoints = checkpoints.0;
+    assert_eq!(checkpoints.len(), 3);
+    assert!(checkpoints[0].contains("null"));
+    assert!(!checkpoints.join("").contains("secret-marker"));
+    // An ordinary secret remains unmanaged even if its bytes are identical.
+    let unmanaged = "k8s/tenant-a/existing/token";
+    let req = Request::post("/")
+        .header("content-type", "application/x-amz-json-1.1")
+        .header("x-amz-target", "secretsmanager.CreateSecret")
+        .body(Bytes::from(
+            json!({"Name":unmanaged,"SecretString":"identical"}).to_string(),
+        ))
+        .expect("request");
+    client
+        .call(transport::public_client::ServiceId::SecretsManager, req)
+        .await
+        .expect("ordinary create");
+    assert_eq!(
+        a.sync(unmanaged, None, b"identical").await,
+        Err(Failure::Rejected)
+    );
+    let b = Resolver { uid: "cr-b", ..a };
+    let c = Resolver {
+        cluster_uid: "cluster-b",
+        ..a
+    };
+    for (name, other) in [
+        ("k8s/tenant-a/db/password", b),
+        ("k8s/tenant-a/db/token", c),
+    ] {
+        let (left, right) = tokio::join!(
+            a.sync(name, None, b"initial"),
+            other.sync(name, None, b"initial")
+        );
+        let (winner, loser, first) = match (left, right) {
+            (Ok(v), Err(_)) => (&a, &other, v),
+            (Err(_), Ok(v)) => (&other, &a, v),
+            (x, y) => panic!("expected one exclusive claim: {x:?} {y:?}"),
+        };
+        assert_eq!(first.1.revision, 1);
+        assert_eq!(
+            winner
+                .sync(name, None, b"initial")
+                .await
+                .expect("recover create"),
+            first
+        );
+        assert!(loser.sync(name, Some(&first.1), b"initial").await.is_err());
+        assert!(loser.remove(name, &first.1).await.is_err());
+        let next = winner
+            .sync(name, Some(&first.1), b"rotated")
+            .await
+            .expect("rotate");
+        assert_eq!(next.1.revision, 2);
+        assert_eq!(
+            winner
+                .sync(name, Some(&first.1), b"rotated")
+                .await
+                .expect("recover rotation"),
+            next
+        );
+        assert_eq!(winner.remove(name, &first.1).await, Err(Failure::Changed));
+        let stale = Version {
+            incarnation: "old".into(),
+            revision: 2,
+        };
+        assert_eq!(winner.remove(name, &stale).await, Err(Failure::Changed));
+        winner.remove(name, &next.1).await.expect("delete");
+        winner
+            .remove(name, &next.1)
+            .await
+            .expect("recover deletion");
+        assert!(winner.sync(name, Some(&next.1), b"rotated").await.is_err());
+    }
 }

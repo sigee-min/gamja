@@ -6,6 +6,14 @@ use contracts::table::{
     ConditionExpr, MAX_PLATFORM_ITEM_BYTES, TransactWriteAction, TransactWriteReq,
 };
 
+pub(super) fn unchanged(raw: String) -> ConditionExpr {
+    ConditionExpr {
+        expression: "payload = :previous".into(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(":previous".into(), AttributeValue::S(raw))]),
+    }
+}
+
 impl SecretsManager {
     pub(crate) fn create_secret(
         &self,
@@ -19,8 +27,29 @@ impl SecretsManager {
                 format!("secret '{}' already exists", meta.name).into(),
             ));
         }
+        if body.get("GamjaStackExpected").is_some() {
+            return Err(Error::Unauthorized);
+        }
+        if let Some(controller) = StackController::from_request(body, caller, &meta.name)? {
+            if body.get("ClientRequestToken").is_some()
+                || !(body.get("SecretString").is_some() || body.get("SecretBinary").is_some())
+            {
+                return Err(Error::Unauthorized);
+            }
+            let mut random = [0; 16];
+            getrandom::fill(&mut random).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+            meta.stack_binding = Some(StackBinding {
+                controller,
+                version: StackVersion {
+                    incarnation: model::hex::encode(&random),
+                    revision: 1,
+                },
+            });
+        }
         let version = self.create_authorized_secret(body, caller, &mut meta)?;
-        Ok(json!({"ARN": meta.arn, "Name": meta.name, "VersionId": version.map(|v| v.version_id)}))
+        Ok(meta.with_version(
+            json!({"ARN": meta.arn, "Name": meta.name, "VersionId": version.map(|v| v.version_id)}),
+        ))
     }
 
     pub(crate) fn write_vault_secret(
@@ -123,6 +152,19 @@ impl SecretsManager {
         branch: &str,
         id: &str,
     ) -> Result<(SecretMeta, String)> {
+        let result = self.resolve_mutation(tenant, branch, id)?;
+        if result.0.stack_binding.is_some() {
+            return Err(Error::Unauthorized);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn resolve_mutation(
+        &self,
+        tenant: &str,
+        branch: &str,
+        id: &str,
+    ) -> Result<(SecretMeta, String)> {
         self.load_for_write(tenant, branch, secret_name(id)?)?
             .ok_or(Error::NotFound)
     }
@@ -206,6 +248,7 @@ impl SecretsManager {
     ) -> SecretMeta {
         let now = now_ms();
         SecretMeta {
+            stack_binding: None,
             tenant: tenant.to_owned(),
             branch: branch.to_owned(),
             name: name.to_owned(),
@@ -250,14 +293,7 @@ impl SecretsManager {
             table_id,
             item: encode_json_item(&pk, SK_META, meta, |item| add_meta_index(meta, item))?,
             condition: Some(match previous {
-                Some(raw) => ConditionExpr {
-                    expression: "payload = :previous".into(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":previous".into(),
-                        AttributeValue::S(raw),
-                    )]),
-                },
+                Some(raw) => unchanged(raw),
                 None => absent(),
             }),
         }];
@@ -389,6 +425,109 @@ mod tests {
                 &[service],
             )
             .await
+    }
+
+    #[tokio::test]
+    async fn managed_secret_rejects_claims_by_unrelated_authorized_key() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x52; 32]))).await?;
+        vault.svc.bootstrap_auto_unseal()?;
+        let manager = &vault.svc.secrets;
+        let caller = kv_caller(&vault.svc).await?;
+        let path = "k8s/shop/db/password";
+        let owner = json!({"clusterUid":"cluster-a","namespace":"shop","uid":"stack-a"});
+        let body = json!({"Name":path,"SecretString":"initial","GamjaStackOwner":owner});
+        assert!(matches!(
+            manager.create_secret(&body, &caller, DEFAULT_BRANCH),
+            Err(Error::Unauthorized)
+        ));
+        let tenant = caller.principal.namespace();
+        assert!(manager.load_meta(tenant, DEFAULT_BRANCH, path)?.is_none());
+        let mut meta = manager.new_meta(tenant, &caller.account_id, DEFAULT_BRANCH, path);
+        meta.stack_binding = Some(StackBinding {
+            controller: StackController {
+                owner: serde_json::from_value(owner.clone()).unwrap(),
+                issuer: "https://cluster".into(),
+                role: "operator".into(),
+            },
+            version: StackVersion {
+                incarnation: "original".into(),
+                revision: 1,
+            },
+        });
+        manager.commit_secret_creation(&meta, None)?;
+        let request = json!({"SecretId":path,"ForceDeleteWithoutRecovery":true,"GamjaStackOwner":owner,"GamjaStackExpected":meta.stack_binding.as_ref().unwrap().version});
+        assert!(matches!(
+            manager.delete_secret(&request, &caller, DEFAULT_BRANCH),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            manager.write_vault_secret(path, "changed".into(), &caller, DEFAULT_BRANCH),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            manager.resolve_for_write(tenant, DEFAULT_BRANCH, path),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(
+            manager
+                .load_meta(tenant, DEFAULT_BRANCH, path)?
+                .unwrap()
+                .next_ver_num,
+            1
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_managed_delete_cannot_mark_a_recreated_secret() -> Result<()> {
+        let vault = open_test_vault(Arc::new(StaticAutoUnseal::from_bytes([0x53; 32]))).await?;
+        let manager = &vault.svc.secrets;
+        let name = "k8s/shop/db/password";
+        let mut meta = manager.new_meta("root", "000000000000", DEFAULT_BRANCH, name);
+        meta.stack_binding = Some(StackBinding {
+            controller: StackController {
+                owner: StackOwner {
+                    cluster_uid: "cluster-a".into(),
+                    namespace: "shop".into(),
+                    uid: "stack-a".into(),
+                },
+                issuer: "https://cluster".into(),
+                role: "operator".into(),
+            },
+            version: StackVersion {
+                incarnation: "original".into(),
+                revision: 1,
+            },
+        });
+        manager.commit_secret_creation(&meta, None)?;
+        let (mut deleting, previous) = manager
+            .load_for_write("root", DEFAULT_BRANCH, name)?
+            .unwrap();
+        deleting.deleted_at_ms = Some(1);
+        deleting.stack_binding.as_mut().unwrap().version.revision += 1;
+        // Simulate expiry and recreation with the same ARN, owner and revision
+        // after authorization but before the old metadata transaction commits.
+        manager.store.delete_item(
+            manager.store.ids.vault_secrets,
+            &secret_pk("root", DEFAULT_BRANCH, name),
+            SK_META,
+        )?;
+        meta.stack_binding.as_mut().unwrap().version.incarnation = "replacement".into();
+        manager.commit_secret_creation(&meta, None)?;
+        let err = manager
+            .commit_secret(&deleting, None, Some(previous))
+            .unwrap_err();
+        assert_eq!(
+            TableConflict::of(&err),
+            Some(TableConflict::Condition(ConditionCheck::TxPut))
+        );
+        let live = manager.load_meta("root", DEFAULT_BRANCH, name)?.unwrap();
+        assert!(live.deleted_at_ms.is_none());
+        assert_eq!(
+            live.stack_binding.unwrap().version.incarnation,
+            "replacement"
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,0 +1,35 @@
+---
+title: Manage a stack with Kubernetes
+description: Enroll a tenant namespace and order GamjaStack resources in Argo CD.
+---
+
+## Install and enroll
+
+Use Kubernetes 1.33 or later. Choose a public HTTPS data edge origin serving STS, the stack registry and the data services. Create the `gamja-stack` service account in the tenant namespace. Configure the Gamja role trust policy for that service account's namespace, subject and token audience.
+
+```sh
+helm upgrade --install storage tools/deploy/helm -n storage \
+  --set-string operator.config.clusterUID="$(kubectl get namespace kube-system -o jsonpath='{.metadata.uid}')" \
+  --set operator.enabled=true \
+  --set operator.config.gamjaEndpoint=https://edge.example.com \
+  --set 'operator.tenantNamespaces[0]=shop'
+```
+
+Register the workload issuer through the Admin Console with an explicit operator binding for this cluster UID, tenant namespace, service account, audience, account and exact role ARN. Grant that role only the stack, resource and Secrets Manager actions needed by this stack. A namespace RoleBinding alone does not authorize publication. Keep the stack name and role stable until deletion so cleanup can use the original tenant identity.
+
+Enrollment grants the operator permission to request tokens for `gamja-stack`, read Secrets and manage output ConfigMaps in that namespace. Only enroll namespaces where stack authors are trusted to reference those Secrets. Keep credentials out of manifests and Git.
+
+The chart installs the namespaced `GamjaStack` CRD by default and keeps it on uninstall. If a platform team already manages the CRD, set `operator.installCRDs=false`.
+
+## Order an Argo CD sync
+
+```sh
+gamja stack export --format k8s --k8s-namespace shop \
+  --role-arn arn:gamja:iam::acme:role/Stack > shop.yaml
+```
+
+Add `argocd.argoproj.io/sync-wave: "-1"` to the exported object's annotations. The CRD runs in wave **-10**. Applications consuming the output ConfigMap run in wave **0**. Merge the health customization in `tools/deploy/argocd/argocd-cm.yaml` into the existing Argo CD configuration. A generation mismatch keeps the stack progressing until the controller reports the new generation.
+
+The operator maintains the cleanup finalizer and writes status through the status subresource. It leaves the declared spec and labels alone, and the CRD applies no defaults. Argo CD can compare desired and live configuration without an `ignoreDifferences` rule.
+
+Set `stack.gamja.io/drift-policy: report` to report drift without automatically restoring live resources. Review resource deletion policies before enabling auto-prune. Deleting a stack removes resources marked `Delete` and releases those marked `Retain`. If cleanup fails, inspect the degraded condition and restore access before retrying. Removing the finalizer manually can leave managed resources behind.

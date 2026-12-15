@@ -1,0 +1,25 @@
+tests:
+  - healthStatus:
+      status: Progressing
+      message: Waiting for reconciliation
+    inputPath: testdata/stale.yaml
+  - healthStatus:
+      status: Degraded
+      message: AccessDenied
+    inputPath: testdata/denied.yaml
+  - healthStatus:
+      status: Healthy
+      message: Stack is ready
+    inputPath: testdata/ready.yaml
+  - healthStatus:
+      status: Progressing
+      message: Waiting for reconciliation
+    inputPath: testdata/applying.yaml
+  - healthStatus:
+      status: Degraded
+      message: ApplyFailed
+    inputPath: testdata/failed.yaml
+  - healthStatus:
+      status: Progressing
+      message: Waiting for reconciliation
+    inputPath: testdata/unknown.yaml

@@ -74,7 +74,7 @@ impl ResourceAddr {
 fn invalid(path: &str) -> EngineError {
     EngineError::Serialization(format!("invalid validated resource {path}"))
 }
-fn address(path: &str) -> Result<ResourceAddr, EngineError> {
+pub(crate) fn address(path: &str) -> Result<ResourceAddr, EngineError> {
     let parts = path.trim_start_matches('/').split('/').collect::<Vec<_>>();
     let (kind, name) = match parts.as_slice() {
         ["buckets", n] => (K::Bucket, *n),

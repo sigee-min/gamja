@@ -25,8 +25,133 @@ const DEFAULT_BRANCH: &str = "main";
 const DEFAULT_RECOVERY_WINDOW_DAYS: u64 = 30;
 const MS_PER_DAY: u64 = 86_400_000;
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StackOwner {
+    cluster_uid: String,
+    namespace: String,
+    uid: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StackVersion {
+    incarnation: String,
+    revision: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StackBinding {
+    controller: StackController,
+    version: StackVersion,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StackController {
+    owner: StackOwner,
+    issuer: String,
+    role: String,
+}
+
+impl StackController {
+    // UIDs are concurrency preconditions. Only a directly assumed, authenticated
+    // namespace service account can supply them, in addition to normal IAM.
+    fn from_request(body: &Value, caller: &VerifiedCaller, name: &str) -> Result<Option<Self>> {
+        let Some(raw) = body.get("GamjaStackOwner") else {
+            if body.get("GamjaStackExpected").is_some() {
+                return Err(Error::Unauthorized);
+            }
+            return Ok(None);
+        };
+        let owner: StackOwner =
+            serde_json::from_value(raw.clone()).map_err(|_| Error::Unauthorized)?;
+        let session = caller.signing_session.as_ref().ok_or(Error::Unauthorized)?;
+        let principal = session.authz_principal().ok_or(Error::Unauthorized)?;
+        let issuer = principal
+            .issuer()
+            .filter(|v| !v.is_empty())
+            .ok_or(Error::Unauthorized)?;
+        let role = session.role_arn();
+        let subject = format!("system:serviceaccount:{}:gamja-stack", owner.namespace);
+        let mut parts = name.split('/');
+        if session.chain_depth() != 0
+            || role.is_empty()
+            || principal.sub() != Some(&subject)
+            || parts.next() != Some("k8s")
+            || parts.next() != Some(owner.namespace.as_str())
+            || parts.next().is_none_or(str::is_empty)
+            || parts.next().is_none_or(str::is_empty)
+            || parts.next().is_some()
+            || [&owner.cluster_uid, &owner.namespace, &owner.uid]
+                .iter()
+                .any(|id| {
+                    id.is_empty()
+                        || id.len() > 253
+                        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(Some(Self {
+            owner,
+            issuer: issuer.to_owned(),
+            role: role.to_owned(),
+        }))
+    }
+}
+
+impl SecretMeta {
+    pub(crate) fn check_owner(&self, body: &Value, caller: &VerifiedCaller) -> Result<()> {
+        match (
+            &self.stack_binding,
+            StackController::from_request(body, caller, &self.name)?,
+        ) {
+            (None, None) => Ok(()),
+            (Some(live), Some(request))
+                if live.controller == request
+                    && body.get("SecretId").and_then(Value::as_str) == Some(&self.name) =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Unauthorized),
+        }
+    }
+
+    fn advance_owner(&mut self, body: &Value, caller: &VerifiedCaller) -> Result<()> {
+        self.check_owner(body, caller)?;
+        if let Some(binding) = &mut self.stack_binding {
+            let version: StackVersion = serde_json::from_value(
+                body.get("GamjaStackExpected")
+                    .ok_or(Error::Unauthorized)?
+                    .clone(),
+            )
+            .map_err(|_| Error::Unauthorized)?;
+            if version != binding.version || self.deleted_at_ms.is_some() {
+                return Err(Error::conflict("managed secret changed"));
+            }
+            binding.version.revision = binding
+                .version
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| Error::conflict("managed secret revision exhausted"))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_version(&self, mut response: Value) -> Value {
+        if let Some(binding) = &self.stack_binding {
+            response["GamjaStackExpected"] = json!(binding.version);
+        }
+        response
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SecretMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stack_binding: Option<StackBinding>,
     pub tenant: String,
     pub branch: String,
     pub name: String,
@@ -100,7 +225,7 @@ impl SecretsManager {
             "CreateSecret" => self.create_secret(body, caller, &branch),
             "PutSecretValue" => {
                 let id = req_str(body, "SecretId")?;
-                let meta = self.resolve_for_write(caller.principal.namespace(), &branch, id)?;
+                let meta = self.resolve_mutation(caller.principal.namespace(), &branch, id)?;
                 self.put_secret_value(body, caller, meta).map(|v| v.aws)
             }
             "GetSecretValue" => self
@@ -133,6 +258,12 @@ impl SecretsManager {
         }
         self.authz
             .authorize_caller(caller, sm_act::PUT_SECRET_VALUE, &meta.arn, &meta.tags)?;
+        meta.advance_owner(body, caller)?;
+        if meta.stack_binding.is_some()
+            && (body.get("VersionStages").is_some() || body.get("ClientRequestToken").is_some())
+        {
+            return Err(Error::Unauthorized);
+        }
         let stages = parse_string_list(body.get("VersionStages"))
             .unwrap_or_else(|| vec!["AWSCURRENT".to_owned()]);
         let ver = self.commit_value(&mut meta, body, previous, &stages)?;
@@ -144,12 +275,12 @@ impl SecretsManager {
             outcome: "ok",
         })?;
         Ok(VersionedSecret {
-            aws: json!({
+            aws: meta.with_version(json!({
                 "ARN": meta.arn,
                 "Name": meta.name,
                 "VersionId": ver.version_id,
                 "VersionStages": stages_for_version(&meta.version_stages, &ver.version_id),
-            }),
+            })),
             version_num: ver.version_num,
         })
     }
@@ -168,6 +299,10 @@ impl SecretsManager {
         }
         self.authz
             .authorize_caller(caller, sm_act::GET_SECRET_VALUE, &meta.arn, &meta.tags)?;
+        let managed_read = body.get("GamjaStackOwner").is_some();
+        if managed_read {
+            meta.check_owner(body, caller)?;
+        }
         let ver = self.select_version(&meta, body, as_of_ms)?;
         let plain = self.open_secret_version(&meta, &ver)?;
         let stages = stages_for_version(&meta.version_stages, &ver.version_id);
@@ -193,7 +328,11 @@ impl SecretsManager {
             out["SecretString"] = Value::String(s.to_owned());
         }
         Ok(VersionedSecret {
-            aws: out,
+            aws: if managed_read {
+                meta.with_version(out)
+            } else {
+                out
+            },
             version_num: ver.version_num,
         })
     }
@@ -249,21 +388,37 @@ impl SecretsManager {
     ) -> Result<Value> {
         let secret_id = req_str(body, "SecretId")?;
         let (mut meta, previous) =
-            self.resolve_for_write(caller.principal.namespace(), branch, secret_id)?;
+            self.resolve_mutation(caller.principal.namespace(), branch, secret_id)?;
         self.authz
             .authorize_caller(caller, sm_act::DELETE_SECRET, &meta.arn, &meta.tags)?;
         let force = body
             .get("ForceDeleteWithoutRecovery")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        meta.advance_owner(body, caller)?;
+        if force && meta.stack_binding.is_some() {
+            return Err(Error::Unauthorized);
+        }
         let now = now_ms();
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
         if force {
             let items = self
                 .store
                 .query_pk(self.store.ids.vault_secrets, &pk, None, true, 1024)?;
+            // Claim this exact unmanaged incarnation before removing its versions.
+            // New writes cannot reuse a surviving version key (conditional insert).
+            self.store
+                .delete_item_if_returning_old::<SecretMeta>(
+                    self.store.ids.vault_secrets,
+                    &pk,
+                    SK_META,
+                    create::unchanged(previous),
+                )?
+                .ok_or_else(|| Error::conflict("secret changed during deletion"))?;
             for item in items {
-                if let Some(AttributeValue::S(sk)) = item.get("sk") {
+                if let Some(AttributeValue::S(sk)) = item.get("sk")
+                    && sk.starts_with(SK_VER_PREFIX)
+                {
                     self.store
                         .delete_item(self.store.ids.vault_secrets, &pk, sk)?;
                 }

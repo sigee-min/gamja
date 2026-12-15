@@ -4,6 +4,7 @@
 mod canonical;
 pub mod engine;
 pub mod lower;
+pub mod outputs;
 pub mod package;
 pub mod publication;
 pub mod registry;

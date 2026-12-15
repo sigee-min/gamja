@@ -121,6 +121,10 @@ impl SecretsManager {
             target: &meta.arn,
             outcome: "ok",
         })?;
+        if body.get("GamjaStackOwner").is_some() {
+            meta.check_owner(body, caller)?;
+            return Ok(meta.with_version(meta_to_json(&meta)));
+        }
         Ok(meta_to_json(&meta))
     }
 
@@ -381,6 +385,7 @@ mod stage_tests {
     #[test]
     fn only_replacing_current_rotates_previous() {
         let mut meta = SecretMeta {
+            stack_binding: None,
             tenant: "tenant".into(),
             branch: "main".into(),
             name: "secret".into(),

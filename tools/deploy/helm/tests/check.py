@@ -483,9 +483,9 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     sts_host = "sts.gamja.example.com"
     endpoint = f"https://{sts_host}"
     run(["helm", "lint", "--strict", str(OPERATOR_CHART), *kube_133,
-         "--set", f"config.gamjaEndpoint={endpoint}"])
+         "--set", "config.clusterUID=cluster-a", "--set", f"config.gamjaEndpoint={endpoint}"])
     run(["helm", "lint", "--strict", str(HELM_CHART), *kube_133,
-         "--set", "operator.enabled=true", "--set", f"operator.config.gamjaEndpoint={endpoint}"])
+         "--set", "operator.enabled=true", "--set", "operator.config.clusterUID=cluster-a", "--set", f"operator.config.gamjaEndpoint={endpoint}"])
     op_values = {
         "idVault": {"enabled": True},
         "ingress": {
@@ -498,12 +498,16 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         },
         "operator": {
             "enabled": True,
-            "config": {"gamjaEndpoint": endpoint},
+            "config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint},
             "tenantNamespaces": ["team-a", "team-b"],
             "serviceMonitor": {"enabled": True},
         }
     }
     combined = render(op_values, extra=kube_133)
+    crd = one(combined, "CustomResourceDefinition", suffix="gamjastacks.stack.gamja.io")
+    assert crd["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
+    disabled = render(op_values, extra=(*kube_133, "--set", "operator.installCRDs=false"))
+    assert not any(d["metadata"]["name"] == "gamjastacks.stack.gamja.io" for d in all_of(disabled, "CustomResourceDefinition"))
     assert_no_clusterwide_secret_or_token_rbac(combined)
 
     dep = one(combined, "Deployment", suffix="-operator")
@@ -579,7 +583,7 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
         "http://[::1]:8443/",
         "http://[0:0:0:0:0:0:0:1]",
     ]:
-        render({"config": {"gamjaEndpoint": valid_origin}}, extra=kube_133, chart=OPERATOR_CHART)
+        render({"config": {"clusterUID": "cluster-a", "gamjaEndpoint": valid_origin}}, extra=kube_133, chart=OPERATOR_CHART)
 
     bad_origins = [
         "",
@@ -596,14 +600,14 @@ def check_operator_chart(bin_dir: Path, binaries: tuple[str, ...]) -> int:
     ]
     for origin in bad_origins:
         bad_endpoint = render(
-            {"operator": {"enabled": True, "config": {"gamjaEndpoint": origin}}},
+            {"operator": {"enabled": True, "config": {"clusterUID": "cluster-a", "gamjaEndpoint": origin}}},
             ok=False,
             extra=kube_133,
         )
         assert "gamjaEndpoint" in bad_endpoint, bad_endpoint
 
     bad_ns = render(
-        {"operator": {"enabled": True, "config": {"gamjaEndpoint": endpoint},
+        {"operator": {"enabled": True, "config": {"clusterUID": "cluster-a", "gamjaEndpoint": endpoint},
                       "tenantNamespaces": ["team-a", "team-a"]}},
         ok=False,
         extra=("--kube-version", "1.33.0"),
@@ -1167,7 +1171,7 @@ def check_app_version_image_tags():
 
         pkg_values = {
             "csi": {"enabled": True, **csi_base},
-            "operator": {"enabled": True, "config": {"gamjaEndpoint": "https://sts.gamja.example.com"}},
+            "operator": {"enabled": True, "config": {"clusterUID": "cluster-a", "gamjaEndpoint": "https://sts.gamja.example.com"}},
         }
         pkg_docs = render(
             pkg_values, extra=("--kube-version", "1.33.0"),

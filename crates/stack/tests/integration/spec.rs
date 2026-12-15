@@ -990,3 +990,43 @@ fn auto_index_preserves_omission_false_and_bucket_contract_limits() {
         );
     }
 }
+
+#[test]
+fn main_outputs_follow_lowered_names_and_reject_env_collisions() {
+    use stack::{lower::MainTarget, outputs::Outputs};
+    let target = MainTarget {
+        region: "us-east-1",
+        account: "acme",
+    };
+    let spec = decode(full());
+    let stack = validate(&spec).unwrap();
+    let graph = stack::lower::lower(&stack, &target).unwrap();
+    let env = Outputs::for_target(&stack, &graph, &target, "https://edge", target.region);
+    assert_eq!(env["GAMJA_ENDPOINT"], "https://edge");
+    assert_eq!(env["AWS_REGION"], target.region);
+    assert_eq!(env["GAMJA_STACK"], "shop");
+    assert_eq!(env["GAMJA_TARGET"], "main");
+    assert_eq!(env["GAMJA_QUEUE_WORK"], "some-queue.fifo");
+    assert_eq!(
+        env["GAMJA_QUEUE_WORK_ARN"],
+        "arn:gamja:sqs:us-east-1:acme:some-queue.fifo"
+    );
+    assert_eq!(env["AWS_ROLE_ARN"], "arn:gamja:iam::acme:role/worker");
+    assert_eq!(env["AWS_ROLE_ARN"], env["GAMJA_IAMROLE_WORKER_ARN"]);
+    assert!(env.contains_key("GAMJA_TRIGGER_ON_ORDER"));
+    assert!(env.contains_key("GAMJA_RDBROLE_DATABASE_USER"));
+    assert!(!env.contains_key("DB_PASSWORD"));
+    assert!(!env.values().any(|value| value == ARN));
+    for names in [["a-b", "a_b"], ["orders", "orders-arn"], ["one", "ONE"]] {
+        let mut input = value();
+        for name in names {
+            input["queues"][name] = json!({});
+        }
+        assert!(
+            errors(input)
+                .iter()
+                .any(|e| e.kind == SpecErrorKind::InvalidName
+                    && e.message.contains("duplicate output key"))
+        );
+    }
+}
