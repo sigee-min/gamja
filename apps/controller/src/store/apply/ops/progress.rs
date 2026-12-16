@@ -98,7 +98,7 @@ pub(super) fn complete(
     }
     let (result, mut delta) = if let Some(entry) = entry {
         if entry.hook_id != target.hook_id
-            || entry.incarnation.is_some_and(|i| i != target.incarnation)
+            || entry.incarnation != target.incarnation
             || entry.event != PinnedEvent::of(&record.event)?
         {
             return Err(

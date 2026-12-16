@@ -885,7 +885,7 @@ async fn replay_requires_original_registration_across_restart() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert_eq!(
         entry.incarnation,
-        Some(store.hook_registrations().1[0].incarnation)
+        store.hook_registrations().1[0].incarnation
     );
     drop(store);
     let store = open(&dir);
@@ -894,9 +894,8 @@ async fn replay_requires_original_registration_across_restart() {
     register(&store, id, &url);
     let mut legacy = serde_json::to_value(entry.as_ref()).unwrap();
     legacy.as_object_mut().unwrap().remove("incarnation");
-    let legacy = serde_json::from_value(legacy).unwrap();
+    assert!(serde_json::from_value::<HookDlqEntry>(legacy).is_err());
     let e = engine(&store);
-    assert!(e.replay_dlq_entry(&legacy).await.is_err());
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     e.replay_dlq_entry(&entry).await.unwrap();
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -981,10 +980,10 @@ fn pin_decodes_once_per_event_and_compact_failures_validate_exact_body() {
                 let ControllerCommand::CompleteHookTarget { target, .. } = &cmd else {
                     unreachable!()
                 };
-                let failure = |event| ControllerCommand::CompleteHookTarget {
+                let failure = |event, incarnation| ControllerCommand::CompleteHookTarget {
                     target: target.clone(),
                     entry: Some(Box::new(HookDlqEntry {
-                        incarnation: Some(reg.incarnation),
+                        incarnation,
                         entry_id: String::new(),
                         hook_id: reg.hook.id.clone(),
                         event: PinnedEvent::of(event).unwrap(),
@@ -994,14 +993,19 @@ fn pin_decodes_once_per_event_and_compact_failures_validate_exact_body() {
                         failed_at_ms: 1,
                     })),
                 };
-                let b = store
-                    .stage_leader_batch(AuthorityTerm(1), &failure(&wrong.event))
-                    .unwrap();
-                assert!(matches!(
-                    store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
-                    ApplyOutcome::Rejected { .. }
-                ));
-                cmd = failure(&rec.event);
+                for invalid in [
+                    failure(&wrong.event, reg.incarnation),
+                    failure(&rec.event, reg.incarnation + 1),
+                ] {
+                    let b = store
+                        .stage_leader_batch(AuthorityTerm(1), &invalid)
+                        .unwrap();
+                    assert!(matches!(
+                        store.apply_committed_up_to(b.last_order()).unwrap()[0].1,
+                        ApplyOutcome::Rejected { .. }
+                    ));
+                }
+                cmd = failure(&rec.event, reg.incarnation);
                 assert!(serde_json::to_vec(&cmd).unwrap().len() < 512);
                 expected.push(rec.event.clone());
             }
@@ -1037,7 +1041,7 @@ fn dlq_pressure_preserves_the_pin_and_paging_never_reads_event_data() {
     let mut event = rec.event.clone();
     event.data = serde_json::json!("x".repeat(64000));
     let failure = HookDlqEntry {
-        incarnation: Some(target.incarnation),
+        incarnation: target.incarnation,
         entry_id: "failure-000".into(),
         hook_id: target.hook_id.clone(),
         event,
@@ -1381,7 +1385,7 @@ fn hook_state_drains_after_leadership_transfer_and_restart_in_four_groups() {
             incarnation: 1,
         };
         let entry = HookDlqEntry {
-            incarnation: Some(1),
+            incarnation: 1,
             entry_id: String::new(),
             hook_id: target.hook_id.clone(),
             event: PinnedEvent::of(&event).unwrap(),
@@ -1449,7 +1453,7 @@ fn scoped_dead_letters_split_on_encoded_bytes_and_survive_cursor_deletion() {
     };
     for i in 0..13 {
         let entry = HookDlqEntry {
-            incarnation: Some(1),
+            incarnation: 1,
             entry_id: format!("failure-{i:02}"),
             hook_id: if i == 12 {
                 "tenant-b.alert"

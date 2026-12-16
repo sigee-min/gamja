@@ -85,7 +85,7 @@ impl HookDispatchReport {
             skipped_circuit_open: true,
             record: None,
             dlq_entry: Some(HookDlqEntry {
-                incarnation: Some(incarnation),
+                incarnation,
                 entry_id: format!("dlq-{id_suffix}"),
                 hook_id: hook_id.into(),
                 event: event.clone(),

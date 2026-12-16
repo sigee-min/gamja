@@ -259,7 +259,7 @@ impl EngineState {
             None
         } else {
             Some(HookDlqEntry {
-                incarnation: Some(incarnation),
+                incarnation,
                 entry_id: format!("dlq-{id_suffix}"),
                 hook_id: hook_id.to_owned(),
                 event: event.clone(),

@@ -366,15 +366,12 @@ impl HookEngine {
             .event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        let incarnation = entry.incarnation.ok_or_else(|| {
-            HookError::InvalidArgument("dead letter has no registration identity".into())
-        })?;
         let mut report = self
             .dispatch_to_hook(
                 &entry.hook_id,
                 &entry.event,
                 now_ms,
-                delivery::Mode::Replay(incarnation),
+                delivery::Mode::Replay(entry.incarnation),
                 &(),
             )
             .await?;

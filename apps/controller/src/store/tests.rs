@@ -780,29 +780,60 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
 }
 
 #[test]
+fn raft_meta_requires_all_persisted_cursors_and_revisions() {
+    let meta = RaftMeta::default();
+    let current = serde_json::to_value(&meta).unwrap();
+    assert_eq!(
+        serde_json::from_value::<RaftMeta>(current.clone()).unwrap(),
+        meta
+    );
+    for field in [
+        "next_table_id",
+        "next_partition_id",
+        "cluster_epoch",
+        "outbox_head_seq",
+        "outbox_dispatch_cursor",
+        "hook_dlq_head_seq",
+        "domain_revisions",
+        "shield_policy_revision",
+        "dedup_head_seq",
+    ] {
+        let mut malformed = current.clone();
+        malformed.as_object_mut().unwrap().remove(field).unwrap();
+        let bytes = serde_json::to_vec(&malformed).unwrap();
+        assert!(
+            serde_json::from_slice::<RaftMeta>(&bytes).is_err(),
+            "{field}"
+        );
+
+        let dir = tempdir().unwrap();
+        let open =
+            || ControllerStore::open(dir.path(), ReplicaGroupId([27; 16]), ReplicaId([3; 16]));
+        let store = open().unwrap();
+        let tx = store.db.begin_write().unwrap();
+        tx.open_table(super::RAFT_META_TABLE.def())
+            .unwrap()
+            .insert(super::META_KEY, bytes.as_slice())
+            .unwrap();
+        tx.commit().unwrap();
+        drop(store);
+        assert!(open().is_err(), "reopened without {field}");
+    }
+}
+
+#[test]
 fn shield_policy_revision_survives_reopen_and_delayed_reply() {
     use contracts::security_shield::ShieldPolicyUpdate;
     let dir = tempdir().unwrap();
     let open =
         || ControllerStore::open(dir.path(), ReplicaGroupId([27; 16]), ReplicaId([3; 16])).unwrap();
-    // Seed the pre-revision on-disk shape with a non-default policy.
     let original = ShieldPolicy {
         exempt_principals: vec!["svc:cinder-431".into()],
         ..Default::default()
     };
     {
-        let legacy = open();
-        let tx = legacy.db.begin_write().unwrap();
-        let mut metadata = serde_json::to_value(legacy.raft_meta()).unwrap();
-        metadata
-            .as_object_mut()
-            .unwrap()
-            .remove("shield_policy_revision");
-        let bytes = serde_json::to_vec(&metadata).unwrap();
-        tx.open_table(super::RAFT_META_TABLE.def())
-            .unwrap()
-            .insert(super::META_KEY, bytes.as_slice())
-            .unwrap();
+        let store = open();
+        let tx = store.db.begin_write().unwrap();
         super::SHIELD_POLICY_CODEC
             .put_into(
                 &mut tx.open_table(super::OPS_STATE).unwrap(),

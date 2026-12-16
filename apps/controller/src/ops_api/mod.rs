@@ -1,4 +1,4 @@
-//! HTTP/1.1 JSON-over-mTLS & SSE handlers for outbox events, hooks, DLQ, telemetry,
+//! HTTP/1.1 JSON-over-mTLS handlers for outbox events, hooks, DLQ, telemetry,
 //! doctor/preflight, quotas, ILM, backup schedules, topology planning, and upgrade gates.
 
 mod lifecycle;
@@ -46,19 +46,16 @@ pub(crate) async fn handle_request(
     consensus: &Arc<ConsensusEngine>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
-    let (route_path, query) = match req.path.split_once('?') {
-        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
-        None => (req.path.clone(), None),
-    };
+    let route_path = req
+        .path
+        .split_once('?')
+        .map_or(req.path.as_str(), |(path, _)| path)
+        .to_owned();
     let path = route_path.as_str();
     match path {
         "/v1/ctrl/events/outbox"
         | contracts::events::OUTBOX_INGEST_PATH
-        | "/v1/ctrl/events/replay"
-        | "/v1/events/stream"
-        | "/v1/ctrl/events/stream" => {
-            lifecycle::handle_events_routes(consensus, path, query.as_deref(), req).await
-        }
+        | "/v1/ctrl/events/replay" => lifecycle::handle_events_routes(consensus, path, req).await,
         "/v1/ctrl/hooks/list"
         | "/v1/ctrl/hooks/upsert"
         | "/v1/ctrl/hooks/delete"

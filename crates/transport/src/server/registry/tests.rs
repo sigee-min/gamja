@@ -192,9 +192,6 @@ fn router_rejects_invalid_reserved_and_duplicate_routes_atomically() {
         "/v1/agent/admin",
         "/v1/ctrl/enroll",
         "/v1/ctrl/heartbeat",
-        "/v1/owners",
-        "/v1/placements",
-        "/v1/authorize",
     ] {
         let route = ExtensionRoute::new(
             reserved,
@@ -205,6 +202,21 @@ fn router_rejects_invalid_reserved_and_duplicate_routes_atomically() {
             matches!(router.register(route), Err(Error::Conflict(_))),
             "expected Conflict for reserved path {reserved}"
         );
+    }
+
+    let mut released = MultiplexRouter::new();
+    for path in ["/v1/owners", "/v1/placements", "/v1/authorize"] {
+        for candidate in [path.to_owned(), format!("{path}?id=1")] {
+            assert!(!dispatch::is_controller_json_path(&candidate));
+            assert!(routes::lookup_by_path(&candidate).is_none());
+        }
+        released
+            .register(ExtensionRoute::new(
+                path,
+                ExtensionRbacPolicy::AnyAuthenticatedPeer,
+                noop.clone(),
+            ))
+            .unwrap();
     }
 
     // Empty extension is rejected.

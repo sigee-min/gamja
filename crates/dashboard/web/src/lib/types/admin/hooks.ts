@@ -57,7 +57,7 @@ export interface HookUpsertRequest {
 }
 
 export interface HookDlqEntry {
-  incarnation?: number;
+  incarnation: number;
   entry_id: string;
   hook_id: string;
   attempts: number;

@@ -95,6 +95,7 @@ const SAMPLE_HOOK: HookConfig = {
 };
 
 const SAMPLE_DLQ: HookDlqEntry = {
+  incarnation: 1,
   entry_id: 'dlq-1',
   hook_id: 'hook-1',
   attempts: 3,

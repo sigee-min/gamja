@@ -254,24 +254,15 @@ pub struct RaftMeta {
     pub revision: u64,
     pub audit_head_seq: u64,
     pub audit_head_hash: [u8; 32],
-    #[serde(default)]
     pub next_table_id: u64,
-    #[serde(default)]
     pub next_partition_id: u64,
-    #[serde(default = "default_cluster_epoch")]
     pub cluster_epoch: u64,
-    #[serde(default)]
     pub outbox_head_seq: u64,
-    #[serde(default)]
     pub outbox_dispatch_cursor: u64,
-    #[serde(default)]
     pub hook_dlq_head_seq: u64,
-    #[serde(default)]
     pub domain_revisions: ControlDomainRevisions,
-    /// Global revision at the last policy commit. Pre-revision policies start at zero.
-    #[serde(default)]
+    /// Global revision at the last policy commit.
     pub shield_policy_revision: u64,
-    #[serde(default)]
     pub dedup_head_seq: u64,
     /// First committed decision group and the revision that published it.
     /// Removal or loss of quorum must never elect a replacement.

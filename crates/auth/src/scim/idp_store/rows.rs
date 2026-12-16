@@ -23,46 +23,9 @@ use contracts::directory::UserRow;
 #[cfg(any(feature = "scim-admin", test))]
 use contracts::directory::{GroupMember, GroupRow};
 
-// Only SCIM historically defaulted absent tenant and status fields. Preserve
-// duplicate keys for the canonical decoder to reject, and never default nulls.
-fn scim_row<'de, D, T, const USER: bool>(deserializer: D) -> std::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    struct Fields<const USER: bool>;
-    impl<'de, const USER: bool> serde::de::Visitor<'de> for Fields<USER> {
-        type Value = Vec<(String, serde_json::Value)>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a directory row")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> std::result::Result<Self::Value, A::Error> {
-            let mut fields = Vec::new();
-            while let Some(field) = map.next_entry()? {
-                fields.push(field);
-            }
-            if !fields.iter().any(|(k, _)| k == "tenant") {
-                fields.push(("tenant".into(), SCIM_TENANT.into()));
-            }
-            if USER && !fields.iter().any(|(k, _)| k == "status") {
-                fields.push(("status".into(), "active".into()));
-            }
-            Ok(fields)
-        }
-    }
-    let fields = deserializer.deserialize_map(Fields::<USER>)?;
-    T::deserialize(
-        serde::de::value::MapDeserializer::<_, serde_json::Error>::new(fields.into_iter()),
-    )
-    .map_err(serde::de::Error::custom)
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct IdpUserRow(#[serde(deserialize_with = "scim_row::<_, _, true>")] UserRow<String>);
+pub(super) struct IdpUserRow(UserRow<String>);
 
 impl std::ops::Deref for IdpUserRow {
     type Target = UserRow<String>;
@@ -159,7 +122,7 @@ impl IdpUserRow {
 #[cfg(any(feature = "scim-admin", test))]
 #[derive(Serialize, Deserialize)]
 #[serde(transparent)]
-pub(super) struct IdpGroupRow(#[serde(deserialize_with = "scim_row::<_, _, false>")] GroupRow);
+pub(super) struct IdpGroupRow(GroupRow);
 
 #[cfg(any(feature = "scim-admin", test))]
 impl std::ops::Deref for IdpGroupRow {
@@ -589,4 +552,27 @@ fn live_lookup_observes_first_commit_between_marker_and_inventory() -> Result<()
     assert_eq!(matched.user_id, "one");
     assert!(!matched.active);
     Ok(())
+}
+
+#[test]
+fn directory_rows_require_explicit_unique_identity_fields() {
+    fn check<T: serde::de::DeserializeOwned + Serialize>(json: &str, fields: &[&str]) {
+        let row = serde_json::from_str::<T>(json).unwrap();
+        let current = serde_json::to_value(row).unwrap();
+        serde_json::from_value::<T>(current.clone()).unwrap();
+        for field in fields {
+            let mut value = current.clone();
+            value.as_object_mut().unwrap().remove(*field).unwrap();
+            assert!(serde_json::from_value::<T>(value.clone()).is_err());
+            value[*field] = serde_json::Value::Null;
+            assert!(serde_json::from_value::<T>(value).is_err());
+            let duplicate = format!(r#"{{"{field}":"duplicate",{}"#, &json[1..]);
+            assert!(serde_json::from_str::<T>(&duplicate).is_err());
+        }
+    }
+    check::<IdpUserRow>(
+        r#"{"tenant":"root","user_id":"u","status":"active"}"#,
+        &["tenant", "status"],
+    );
+    check::<IdpGroupRow>(r#"{"tenant":"root","group_name":"g"}"#, &["tenant"]);
 }
