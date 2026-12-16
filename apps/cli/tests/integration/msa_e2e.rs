@@ -355,6 +355,7 @@ fn hmac256(k: &[u8], m: &[u8]) -> Vec<u8> {
 #[derive(Clone)]
 pub(crate) struct EdgePeerClient {
     http: HttpClient,
+    tls: Arc<tokio_rustls::rustls::ClientConfig>,
 }
 
 impl EdgePeerClient {
@@ -387,13 +388,14 @@ impl EdgePeerClient {
         let material = pki::tls::ClusterPeerMaterial::from_pem(cert_pem, key_pem, ca_pem).unwrap();
         let mut tls = (*material.client_config().unwrap()).clone();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let tls = Arc::new(tls);
         let http = HttpClient::new(HttpClientConfig {
-            tls: TlsMode::Custom(Arc::new(tls)),
+            tls: TlsMode::Custom(Arc::clone(&tls)),
             https_only: true,
             ..base
         })
         .unwrap();
-        Self { http }
+        Self { http, tls }
     }
 
     /// `https://` origin of a cluster mTLS listener at `addr`.
@@ -1303,25 +1305,114 @@ fn msa_auto_join_token_mtls_bootstrap() {
         }
         assert_eq!(get(&con_o, "/console/api/user/endpoints", &cc).await.unwrap().status, 404, "gamja-console-admin must 404 the User Portal");
 
+        // Exercise the signed guide snapshot sequence on the enrolled cluster stack:
+        // S3 PUT triggers the real outbox dispatcher to `gamja-controller`, and signed
+        // `branch create runbook-snapshot --include s3:docs` must succeed with 1 S3 member,
+        // a positive base_timestamp_ms, and working main + historical as-of reads.
+        let (guide_ak, guide_sk) = create_sa(
+            &http,
+            &con_o,
+            &cc,
+            &ccs,
+            "enrolled-guide",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*"],"Resource":"*"},{"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:us-east-1:root:stack/runbook-snapshot"}]}"#,
+        )
+        .await;
+        let (branch_addr, branch_proxy) = spawn_edge_branch_proxy(Arc::clone(&edge.tls), a[14]).await;
+        let guide_path = "/docs/dr-runbook.pdf";
+        assert_eq!(s3(&edge, a[4], &guide_ak, &guide_sk, "PUT", "/docs", b"").await.0, 200);
+        assert_eq!(s3(&edge, a[4], &guide_ak, &guide_sk, "PUT", guide_path, b"runbook").await.0, 200);
+        let snap_out = {
+            let (ak, sk) = (guide_ak.clone(), guide_sk.clone());
+            tokio::task::spawn_blocking(move || {
+                run_bin_ok(
+                    SiblingBin::Cli,
+                    &[
+                        "--output",
+                        "json",
+                        "branch",
+                        "create",
+                        "runbook-snapshot",
+                        "--include",
+                        "s3:docs",
+                        "--addr",
+                        &format!("http://{branch_addr}"),
+                    ],
+                    &[
+                        ("AWS_ACCESS_KEY_ID", &ak),
+                        ("AWS_SECRET_ACCESS_KEY", &sk),
+                        ("AWS_REGION", "us-east-1"),
+                    ],
+                )
+                .stdout
+            })
+            .await
+            .unwrap()
+        };
+        let snapshot: contracts::branch_stack::StackRef = serde_json::from_slice(&snap_out).unwrap();
+        let [pinned] = snapshot.members.as_slice() else {
+            panic!("expected precisely one matching S3 member, got: {:?}", snapshot.members);
+        };
+        assert_eq!(pinned.service, contracts::branch_stack::MemberService::S3);
+        assert_eq!(pinned.resource, "docs");
+        assert!(pinned.base_timestamp_ms > 0);
+        // Legitimate duplicate create must still fail with HTTP 409 conflict.
+        let dup_out = {
+            let (ak, sk) = (guide_ak.clone(), guide_sk.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = std::process::Command::new(SiblingBin::Cli.path());
+                cmd.args([
+                    "--output",
+                    "json",
+                    "branch",
+                    "create",
+                    "runbook-snapshot",
+                    "--include",
+                    "s3:docs",
+                    "--addr",
+                    &format!("http://{branch_addr}"),
+                ])
+                .env("AWS_ACCESS_KEY_ID", &ak)
+                .env("AWS_SECRET_ACCESS_KEY", &sk)
+                .env("AWS_REGION", "us-east-1")
+                .output()
+                .unwrap()
+            })
+            .await
+            .unwrap()
+        };
+        assert!(!dup_out.status.success(), "duplicate runbook-snapshot must fail");
+        let dup_err = String::from_utf8_lossy(&dup_out.stderr);
+        assert!(dup_err.contains("conflict"), "duplicate runbook-snapshot must report conflict, got: {dup_err}");
+        let ts = pinned.base_timestamp_ms.to_string();
+        for historical in [false, true] {
+            let mut headers = vec![("x-gamja-branch", "main")];
+            if historical {
+                headers.push(("x-gamja-as-of", ts.as_str()));
+            }
+            let read = edge
+                .s3_with_headers(a[4], &guide_ak, &guide_sk, "GET", guide_path, &headers, b"")
+                .await;
+            assert_eq!(read.status, 200, "enrolled guide read {headers:?}: {read:?}");
+            assert_eq!(read.body.as_ref(), b"runbook");
+            if historical {
+                assert_eq!(
+                    read.headers.get("x-gamja-as-of").and_then(|v| v.to_str().ok()),
+                    Some(ts.as_str())
+                );
+            }
+        }
+        branch_proxy.abort();
+
         for mut p in [usrp, conp, davp, regp, nfsp, s3p, idvp, agent, ctrl] { p.terminate_and_wait(); }
     });
 }
 
-// Direct mode uses the same Edge peer as the other MSA requests. Tunnel
-// the signed host, path and payload unchanged and supply Edge transport metadata.
-async fn branch_lifecycle(
-    edge: &EdgePeerClient,
-    material: pki::tls::ClusterPeerMaterial,
+async fn spawn_edge_branch_proxy(
+    tls: Arc<tokio_rustls::rustls::ClientConfig>,
     user: SocketAddr,
-    s3_addr: SocketAddr,
-    table: SocketAddr,
-    db: impl contracts::rdb::RdbPort,
-    (ak, sk): (String, String),
-) {
-    use contracts::rdb::{RdbSessionContext, RdbValue};
-    let mut tls = (*material.client_config().unwrap()).clone();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls));
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let connector = tokio_rustls::TlsConnector::from(tls);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let proxy = tokio::spawn(async move {
@@ -1344,6 +1435,24 @@ async fn branch_lifecycle(
             });
         }
     });
+    (addr, proxy)
+}
+
+// Direct mode uses the same Edge peer as the other MSA requests. Tunnel
+// the signed host, path and payload unchanged and supply Edge transport metadata.
+async fn branch_lifecycle(
+    edge: &EdgePeerClient,
+    material: pki::tls::ClusterPeerMaterial,
+    user: SocketAddr,
+    s3_addr: SocketAddr,
+    table: SocketAddr,
+    db: impl contracts::rdb::RdbPort,
+    (ak, sk): (String, String),
+) {
+    use contracts::rdb::{RdbSessionContext, RdbValue};
+    let mut tls = (*material.client_config().unwrap()).clone();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let (addr, proxy) = spawn_edge_branch_proxy(Arc::new(tls), user).await;
     let cli = |args: &str| {
         let (ak, sk, args) = (ak.clone(), sk.clone(), args.to_owned());
         tokio::task::spawn_blocking(move || {

@@ -91,7 +91,7 @@ impl AgentProjectionRpc {
         {
             return Err(Error::conflict("unproven projection origin"));
         }
-        if tables.projection_placement(p.shard)? != p
+        if !tables.same_projection_placement(&p)?
             || tables
                 .branch_decision(BranchDecision::Read(row.branch.clone()))?
                 .as_ref()
@@ -202,7 +202,7 @@ impl AgentProjectionRpc {
             }
             claim = self.advance(&claim, Creating)?;
         }
-        if tables.projection_placement(placement.shard)? != placement
+        if !tables.same_projection_placement(&placement)?
             || ProjectionClaim::lookup(tables, id)?.as_ref() != Some(&claim)
         {
             return Err(Error::conflict("stale projection install"));
@@ -223,7 +223,7 @@ impl AgentProjectionRpc {
         {
             return Err(Error::conflict("origin changed during publication"));
         }
-        if tables.projection_placement(placement.shard)? != placement {
+        if !tables.same_projection_placement(&placement)? {
             return Err(Error::conflict("projection placement changed"));
         }
         self.advance(&claim, Live)?;
@@ -282,7 +282,7 @@ impl AgentProjectionRpc {
         }
         let projection = store.get_projection(id)?;
         if ProjectionClaim::lookup(tables, id)?.as_ref() != Some(&pin)
-            || tables.projection_placement(placement.shard)? != placement
+            || !tables.same_projection_placement(&placement)?
         {
             return Err(Error::conflict("projection changed"));
         }
@@ -319,7 +319,7 @@ impl AgentProjectionRpc {
             self.router.unpin_projection_at(&pin.id, placement.shard)?;
             store.release_reclaimed_projection(&pin.id)?;
         }
-        if tables.projection_placement(placement.shard)? != placement {
+        if !tables.same_projection_placement(&placement)? {
             return Err(Error::conflict("projection placement changed"));
         }
         self.advance(pin, BranchPhase::Vacant)?;
