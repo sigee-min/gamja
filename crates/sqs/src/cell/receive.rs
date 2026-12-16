@@ -7,7 +7,7 @@ use super::{
     codec::MoveClaim,
     enqueue_ready_in_shard,
     peek::{build_system_attributes, filter_requested_attrs, filter_requested_msg_attrs},
-    wheel::TimerKind,
+    wheel::{TimerKind, TimerSpec},
 };
 use crate::catalog::QueueRecord;
 use contracts::sqs::{
@@ -443,11 +443,14 @@ impl QueueRuntime {
                         idx.receipt_gen = prospective_gen;
                         let tid = self.wheel.lock().schedule(
                             vis_deadline,
-                            self.pk.clone(),
-                            cell_idx as u16,
-                            seq,
-                            prospective_gen,
-                            TimerKind::VisibilityExpire,
+                            TimerSpec {
+                                queue_pk: self.pk.clone(),
+                                queue_generation: self.generation,
+                                cell: cell_idx as u16,
+                                seq,
+                                receipt_gen: prospective_gen,
+                                kind: TimerKind::VisibilityExpire,
+                            },
                         );
                         idx.visibility_timer_id = Some(tid);
                         idx.visible_at_ms = vis_deadline;

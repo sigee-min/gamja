@@ -12,6 +12,7 @@ pub mod store;
 mod store_scan;
 mod tentative_pop;
 mod timers;
+pub(crate) use timers::TimerDispatchOutcome;
 pub mod wheel;
 
 use crate::{
@@ -37,7 +38,7 @@ use std::{
 use store::{CellDurableStore, dedup_key, transfer_key};
 use tentative_pop::TentativePopGuard;
 use tokio::sync::Notify;
-use wheel::{TimerKind, TimingWheel};
+use wheel::{TimerKind, TimerSpec, TimingWheel};
 
 pub const NUM_CELLS: usize = 16;
 /// Default maximum non-inflight resident message index entries kept in RAM per cell shard.
@@ -427,9 +428,7 @@ impl QueueRuntime {
 
             let _ = slab_guard.disarm_after_kv_commit();
 
-            let mut schedule_delay_timer = false;
-            let mut schedule_refill_at: Option<u64> = None;
-            let mut old_refill_timer: Option<u64> = None;
+            let mut wake_wheel = false;
             {
                 let mut shard = self.cells[cell_idx].lock();
                 if let (Some(floor), Some(g)) = (
@@ -445,14 +444,25 @@ impl QueueRuntime {
                 if shard.spill_cursor_seq.is_none()
                     && shard.non_inflight_count() < self.max_resident_per_cell
                 {
-                    let state = if delay_secs > 0 {
-                        schedule_delay_timer = true;
+                    let (state, visibility_timer_id) = if delay_secs > 0 {
+                        let tid = self.wheel.lock().schedule(
+                            visible_at_ms,
+                            TimerSpec {
+                                queue_pk: self.pk.clone(),
+                                queue_generation: self.generation,
+                                cell,
+                                seq,
+                                receipt_gen: initial_receipt_gen(),
+                                kind: TimerKind::DelayPromote,
+                            },
+                        );
+                        wake_wheel = true;
                         self.delayed_count.fetch_add(1, Ordering::Relaxed);
-                        MsgState::Delayed
+                        (MsgState::Delayed, Some(tid))
                     } else {
                         enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
                         self.ready_count.fetch_add(1, Ordering::Relaxed);
-                        MsgState::Ready
+                        (MsgState::Ready, None)
                     };
                     shard.msgs.insert(
                         seq,
@@ -460,7 +470,7 @@ impl QueueRuntime {
                             group_id,
                             state,
                             receipt_gen: initial_receipt_gen(),
-                            visibility_timer_id: None,
+                            visibility_timer_id,
                             visible_at_ms,
                             move_claim: MoveClaim::None,
                         },
@@ -474,8 +484,24 @@ impl QueueRuntime {
                             .is_none_or(|cur| visible_at_ms < cur);
                         if is_earlier {
                             shard.earliest_spilled_delay_ms = Some(visible_at_ms);
-                            old_refill_timer = shard.refill_timer_id.take();
-                            schedule_refill_at = Some(visible_at_ms);
+                            let old_refill = shard.refill_timer_id.take();
+                            let mut w = self.wheel.lock();
+                            if let Some(old) = old_refill {
+                                w.cancel(old);
+                            }
+                            let tid = w.schedule(
+                                visible_at_ms,
+                                TimerSpec {
+                                    queue_pk: self.pk.clone(),
+                                    queue_generation: self.generation,
+                                    cell,
+                                    seq: 0,
+                                    receipt_gen: 0,
+                                    kind: TimerKind::CellRefill,
+                                },
+                            );
+                            shard.refill_timer_id = Some(tid);
+                            wake_wheel = true;
                         }
                     } else {
                         self.ready_count.fetch_add(1, Ordering::Relaxed);
@@ -483,28 +509,7 @@ impl QueueRuntime {
                 }
             }
 
-            if schedule_delay_timer {
-                let tid = self.wheel.lock().schedule(
-                    visible_at_ms,
-                    self.pk.clone(),
-                    cell,
-                    seq,
-                    1,
-                    TimerKind::DelayPromote,
-                );
-                let mut shard = self.cells[cell_idx].lock();
-                if let Some(idx) = shard.msgs.get_mut(&seq) {
-                    idx.visibility_timer_id = Some(tid);
-                }
-                self.wheel_wake.notify_one();
-            } else if let Some(deadline) = schedule_refill_at {
-                let mut w = self.wheel.lock();
-                if let Some(old) = old_refill_timer {
-                    w.cancel(old);
-                }
-                let tid = w.schedule(deadline, self.pk.clone(), cell, 0, 0, TimerKind::CellRefill);
-                drop(w);
-                self.cells[cell_idx].lock().refill_timer_id = Some(tid);
+            if wake_wheel {
                 self.wheel_wake.notify_one();
             }
 

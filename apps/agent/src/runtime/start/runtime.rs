@@ -32,6 +32,7 @@ struct AgentMetricsSource {
     table: Arc<super::super::microstore_routing::MicroStoreTableRouter>,
     live_events_ring: Arc<LiveEventRing>,
     s3_events: Arc<crate::runtime::s3_events::S3EventDispatcherMetrics>,
+    sqs: Arc<sqs::SqsEngine>,
 }
 
 impl MetricsSource for AgentMetricsSource {
@@ -74,6 +75,7 @@ impl MetricsSource for AgentMetricsSource {
         );
         metrics.push_str(&pool::approval::Runtime::table_kv_projection_openmetrics());
         metrics.push_str(&self.s3_events.render_openmetrics());
+        metrics.push_str(&self.sqs.render_timer_openmetrics());
         Some(metrics)
     }
 }
@@ -193,6 +195,7 @@ pub(super) fn start_rpc_and_metrics(
             table: data.table_router.clone(),
             live_events_ring: Arc::clone(&data.live_events_ring),
             s3_events: Arc::clone(repl_shield.s3_event_dispatcher.metrics()),
+            sqs: Arc::clone(&data.sqs_engine),
         });
         let handle = start_metrics_server(metrics_bind, source)?;
         let bound = handle.address();
