@@ -50,6 +50,7 @@ impl MultiplexServices {
             .ok_or(model::Error::FeatureNotActive)?;
         match call {
             PublicationRequest::Publish(call) => encode(&owner.execute(call)?),
+            PublicationRequest::ObserveFunction(read) => encode(&owner.observe_function(*read)?),
             PublicationRequest::ObserveIam(read) => encode(&owner.observe_iam(*read)?),
         }
     }
@@ -271,6 +272,72 @@ impl From<MultiplexServicesBuilder> for MultiplexServices {
 mod tests {
     use super::*;
     use crate::server::ControllerHttpResponse;
+
+    #[test]
+    fn observations_require_the_exact_service_peer_and_route() -> Result<()> {
+        use contracts::stack_rpc::{
+            self, Lease, StackTarget,
+            mutation::{EpochGuards, Evaluated, Kind, PublicationRequest},
+            publication::SigningSession,
+        };
+        use pki::PeerRole::{Console, GatewayFunction};
+        fn evaluation<C>(context: C) -> Result<Evaluated<C>> {
+            Ok(Evaluated {
+                context,
+                session: SigningSession::verified("key")?,
+                account: "root".into(),
+                arn: "caller".into(),
+                userid: "caller".into(),
+                region: "east".into(),
+                guards: EpochGuards::new(None, None, None, None, u64::MAX)?,
+            })
+        }
+        let target = StackTarget::new("root", "shop", "main");
+        let lease = Lease {
+            token: "token".into(),
+            holder: "plan".into(),
+            expires_at_ms: u64::MAX,
+        };
+        let function: PublicationRequest = PublicationRequest::ObserveFunction(Box::new(
+            evaluation(stack_rpc::function::Observe {
+                target: target.clone(),
+                lease: lease.clone(),
+                name: "orders".into(),
+                logical: "orders".into(),
+            })?,
+        ));
+        let iam: PublicationRequest =
+            PublicationRequest::ObserveIam(Box::new(evaluation(stack_rpc::iam::Observe {
+                target,
+                lease,
+                name: "caller".into(),
+                kind: Kind::IamRole,
+            })?));
+        let services = MultiplexServices::default();
+        let path = crate::wire::table::PATH_PLATFORM_RPC;
+        for (request, allowed, other) in [
+            (function, GatewayFunction, Console),
+            (iam, Console, GatewayFunction),
+        ] {
+            let bytes = stack_rpc::encode(&request)?;
+            // Only the authorized route may reach the unconfigured owner.
+            assert!(matches!(
+                services.publication(Some(allowed), path, &bytes),
+                Err(model::Error::FeatureNotActive)
+            ));
+            for (role, route) in [
+                (None, path),
+                (Some(other), path),
+                (Some(allowed), crate::wire::table::PATH_OP),
+            ] {
+                assert!(matches!(
+                    services.publication(role, route, &bytes),
+                    Err(model::Error::Unauthorized)
+                ));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn multiplex_services_domain_planes_and_builder_invariants() {

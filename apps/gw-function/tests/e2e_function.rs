@@ -88,7 +88,7 @@ async fn signed_function_publication_checks_revision_and_cleans_up() {
         },
     };
     let mut fixture = Fixture::start(PassRole::Lambda).await;
-    let _server = fixture.connect_stack().await;
+    let (_server, owner) = fixture.connect_stack().await;
     let f = &fixture;
     bind_execution_role(f);
     let send = async |method: Method,
@@ -148,7 +148,120 @@ async fn signed_function_publication_checks_revision_and_cleans_up() {
     let ServiceReply::Published(id) = stack_rpc::decode(&created.body).unwrap() else {
         panic!("missing function ID")
     };
+    use contracts::stack_rpc::function::Observation;
+    use function::aws::types::FunctionConfiguration;
+    use std::sync::atomic::Ordering;
+    let read = gateway_kit::http::test_support::stack::function_plan(f.access_key()).unwrap();
+    let header = read.encode().unwrap();
+    let observe = async |path: &str, header: &str| {
+        let mut req = f.prepare(Method::GET, path, None);
+        req.headers.insert(STACK_MUTATION, header.parse().unwrap());
+        f.sign(&mut req, path);
+        f.send(req).await
+    };
+    let live = async || {
+        let response = observe(&path, &header).await;
+        assert_status(&response, OK);
+        stack_rpc::decode::<Option<Observation<FunctionConfiguration>>>(&response.body).unwrap()
+    };
     let first = revision().await;
+    let ordinary = f.request(Method::GET, &path, None, &[]).await;
+    let writes = owner.attempts.load(Ordering::SeqCst);
+    for _ in 0..2 {
+        let row = live().await.unwrap();
+        assert_eq!(row.instance_id, id);
+        assert_eq!(row.target, read.target);
+        assert_eq!(row.logical, read.logical);
+        assert_eq!(
+            serde_json::to_value(row.configuration).unwrap(),
+            json_body(&ordinary)["Configuration"]
+        );
+    }
+    assert_eq!(
+        ordinary.body,
+        f.request(Method::GET, &path, None, &[]).await.body
+    );
+    assert_eq!(owner.attempts.load(Ordering::SeqCst), writes);
+    let mut signed = f.prepare(Method::GET, &path, None);
+    signed
+        .headers
+        .insert(STACK_MUTATION, header.parse().unwrap());
+    f.sign(&mut signed, &path);
+    let verifier = gateway_kit::sigv4::GatewaySigV4Authorizer::new(
+        "us-east-1",
+        &["lambda"],
+        300,
+        Some(f.authority().clone()),
+    );
+    let raw = auth::sigv4::SigV4Request {
+        method: "GET",
+        path: &path,
+        query: "",
+        headers: &signed.headers,
+        body: &[],
+    };
+    let arn = contracts::authz::Arn::function("us-east-1", "root", "orders", None).to_gamja_arn();
+    let check =
+        || auth::authz::AuthzRequest::new(contracts::iam_actions::lambda::GET_FUNCTION, &arn);
+    assert!(verifier.authorize_function_read(raw, check()).await.is_ok());
+    let stale_verifier = verifier.with_sync_tracker(std::sync::Arc::new(
+        gateway_kit::SecuritySyncTracker::unsynced(1000),
+    ));
+    assert!(
+        stale_verifier
+            .authorize_function_read(raw, check())
+            .await
+            .is_err()
+    );
+    let mut mixed = f.prepare(Method::GET, &path, None);
+    mixed
+        .headers
+        .insert(STACK_MUTATION, header.parse().unwrap());
+    mixed
+        .headers
+        .insert(http::header::COOKIE, "session=other".parse().unwrap());
+    f.sign(&mut mixed, &path);
+    assert_status(&f.send(mixed).await, StatusCode::FORBIDDEN);
+    let mut wrong = read.clone();
+    wrong.logical = "foreign".into();
+    assert_status(
+        &observe(&path, &wrong.encode().unwrap()).await,
+        StatusCode::CONFLICT,
+    );
+    let mut stale = read.clone();
+    stale.lease.token = "stale".into();
+    assert_status(
+        &observe(&path, &stale.encode().unwrap()).await,
+        StatusCode::FORBIDDEN,
+    );
+    for (target, purpose) in [
+        (path.clone(), "bad"),
+        (format!("{FUNCTIONS}/other"), header.as_str()),
+        (format!("{path}?Qualifier=1"), &header),
+        (format!("{path}:alias"), &header),
+    ] {
+        let denied = observe(&target, purpose).await;
+        assert_status(&denied, StatusCode::FORBIDDEN);
+        assert!(!String::from_utf8_lossy(&denied.body).contains("Configuration"));
+    }
+    let key=f.create_scoped_key("write-only",json!({
+        "Version":"2012-10-17",
+        "Statement":[{"Effect":"Allow","Action":"lambda:UpdateFunctionConfiguration","Resource":"*"}]
+    })).await;
+    let mut req = f.prepare(Method::GET, &path, None);
+    req.headers.insert(
+        STACK_MUTATION,
+        gateway_kit::http::test_support::stack::function_plan(&key.access_key)
+            .unwrap()
+            .encode()
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    assert_status(
+        &f.send_with_key(&key, &path, req).await,
+        StatusCode::FORBIDDEN,
+    );
     for (op, rev, status) in [
         (2, "stale", StatusCode::PRECONDITION_FAILED),
         (3, &*first, OK),
@@ -166,6 +279,10 @@ async fn signed_function_publication_checks_revision_and_cleans_up() {
     }
     let second = revision().await;
     assert_ne!(first, second);
+    let updated = live().await.unwrap();
+    assert_eq!(updated.instance_id, id);
+    assert_eq!(updated.configuration.revision_id, second);
+    assert_eq!(updated.configuration.timeout, 4);
     let code=send(Method::PUT,&format!("{path}/code"),Some(json!({"ZipFile":zip(&[("index.js","exports.handler = () => false;")]),"RevisionId":second})),Action::Update(id.clone()),Some(&second),4).await;
     assert_status(&code, OK);
     let third = revision().await;
@@ -181,14 +298,54 @@ async fn signed_function_publication_checks_revision_and_cleans_up() {
     .await;
     assert_status(&stale, StatusCode::PRECONDITION_FAILED);
     assert_eq!(revision().await, third);
+    let replace = async {
+        assert_status(
+            &send(
+                Method::DELETE,
+                &path,
+                None,
+                Action::Delete(id.clone()),
+                Some(&third),
+                6,
+            )
+            .await,
+            OK,
+        );
+        assert!(live().await.is_none());
+        let created = send(Method::POST, FUNCTIONS, create(), Action::Create, None, 7).await;
+        assert_status(&created, OK);
+    };
+    let racing = async {
+        let mut rows = vec![];
+        for _ in 0..10 {
+            if let Some(row) = live().await {
+                rows.push(row);
+            }
+        }
+        rows
+    };
+    let ((), rows) = tokio::join!(replace, racing);
+    let next = live().await.unwrap();
+    assert_ne!(next.instance_id, id);
+    assert_eq!(next.configuration.timeout, 3);
+    for row in rows {
+        let (revision, timeout) = if row.instance_id == id {
+            (&third, 4)
+        } else {
+            assert_eq!(row.instance_id, next.instance_id);
+            (&next.configuration.revision_id, 3)
+        };
+        assert_eq!(&row.configuration.revision_id, revision);
+        assert_eq!(row.configuration.timeout, timeout);
+    }
     assert_status(
         &send(
             Method::DELETE,
             &path,
             None,
-            Action::Delete(id),
-            Some(&third),
-            6,
+            Action::Delete(next.instance_id),
+            Some(&next.configuration.revision_id),
+            8,
         )
         .await,
         OK,

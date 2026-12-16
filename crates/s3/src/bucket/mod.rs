@@ -18,6 +18,12 @@ pub(crate) async fn head(
     let mut reply = S3Response::new(HeadBucketOutput::default());
     if let Some(binding) = crate::authentication::instance(&req) {
         identify(&mut reply, binding, binding.revision)?;
+        if req.credentials.is_some() && binding.owner_generation != 0 {
+            reply.headers.insert(
+                contracts::headers::BUCKET_OWNER_GENERATION,
+                binding.owner_generation.into(),
+            );
+        }
     }
     Ok(reply)
 }

@@ -11,7 +11,6 @@ use crate::{
         KeyScalar, TableId, TableKey, TransactWriteAction as Write,
     },
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -30,34 +29,17 @@ impl Observe {
     pub const PREFIX: &'static str = "observe.";
 
     pub fn entity(&self) -> Result<Target> {
-        self.target.validate_target()?;
-        if self.lease.holder.trim().is_empty()
-            || self.lease.token.trim().is_empty()
-            || self.lease.expires_at_ms == 0
-        {
-            return Err(Error::Unauthorized);
-        }
+        super::validate_observation(&self.target, &self.lease)?;
         Target::entity(self.kind, &self.target.account, &self.name)
     }
 
     pub fn encode(&self) -> Result<String> {
         self.entity()?;
-        Ok(format!(
-            "{}{}",
-            Self::PREFIX,
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(self).map_err(Error::backend)?)
-        ))
+        super::encode_observation(Self::PREFIX, self)
     }
 
     pub fn decode(raw: &str) -> Result<Self> {
-        let bytes = URL_SAFE_NO_PAD
-            .decode(raw.strip_prefix(Self::PREFIX).ok_or(Error::Unauthorized)?)
-            .map_err(|_| Error::Unauthorized)?;
-        let read: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Unauthorized)?;
-        if read.encode()? != raw {
-            return Err(Error::Unauthorized);
-        }
-        Ok(read)
+        super::decode_observation(Self::PREFIX, raw, Self::encode)
     }
 }
 

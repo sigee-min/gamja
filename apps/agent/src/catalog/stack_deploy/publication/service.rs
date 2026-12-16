@@ -108,15 +108,16 @@ impl Publications {
     }
 }
 
-impl ServiceOwner for Owners {
-    fn observe_iam(
+impl Owners {
+    fn observe<C, T>(
         &self,
-        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,
-    ) -> Result<Option<contracts::stack_rpc::iam::Observation<Vec<u8>>>> {
-        use contracts::table::platform_specs::auth_policies_spec;
-        let c = e.context;
-        let entity = c.entity()?;
-        if e.account != c.target.account
+        e: contracts::stack_rpc::mutation::Evaluated<C>,
+        inputs: impl FnOnce(&C) -> (&super::StackTarget, &super::Lease),
+        spec: contracts::table::EnsurePlatformTableSpec,
+        read: impl FnOnce(&C, &super::Db<'_>, contracts::table::TableId) -> Result<T>,
+    ) -> Result<T> {
+        let (target, public) = inputs(&e.context);
+        if e.account != target.account
             || e.userid.is_empty()
             || contracts::authz::parse_arn(&e.arn)?.namespace != e.account
         {
@@ -136,21 +137,77 @@ impl ServiceOwner for Owners {
         let router = &svc.0.router;
         let clock = router.decision_clock.as_ref();
         scope.guards.check_deadline(clock)?;
-        let db = svc.target_db(&c.target).map_err(unknown)?;
+        let db = svc.target_db(target).map_err(unknown)?;
         let header = svc.header(&db).map_err(unknown)?;
-        let lease = svc.verify_lease(&scope, e.session, &c.target, &c.lease, &header)?;
-        let spec = auth_policies_spec();
+        let lease = svc.verify_lease(&scope, e.session, target, public, &header)?;
+
         let schema = router.get_table_schema_by_name(&TableName::parse(&spec.name)?)?;
         if !spec.matches_existing(&schema) {
             return Err(Error::Unauthorized);
         }
-        let row = entity.read(router.as_ref(), schema.id)?;
+
+        let row = read(&e.context, &db, schema.id)?;
         let current = svc.header(&db).map_err(unknown)?;
         current
             .check_snapshot(&lease, clock.now_ms())
             .map_err(|_| Error::Unauthorized)?;
         scope.guards.check_deadline(clock)?;
+
+        if current.revision != header.revision || current.deployment != header.deployment {
+            return Err(Error::conflict("stack changed during observation"));
+        }
         Ok(row)
+    }
+}
+
+impl ServiceOwner for Owners {
+    fn observe_iam(
+        &self,
+        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,
+    ) -> Result<Option<contracts::stack_rpc::iam::Observation<Vec<u8>>>> {
+        let entity = e.context.entity()?;
+        self.observe(
+            e,
+            |c| (&c.target, &c.lease),
+            contracts::table::platform_specs::auth_policies_spec(),
+            |_, _, id| entity.read(self.registry.0.router.as_ref(), id),
+        )
+    }
+
+    fn observe_function(
+        &self,
+        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::function::Observe>,
+    ) -> Result<Option<contracts::stack_rpc::function::LiveRow>> {
+        use stack::registry::{Key, Row};
+        e.context.validate()?;
+        self.observe(
+            e,
+            |c| (&c.target, &c.lease),
+            contracts::table::platform_specs::function_functions_spec(),
+            |c, db, id| {
+                let Some(row) = c.read(self.registry.0.router.as_ref(), id)? else {
+                    return Ok(None);
+                };
+                let address = ResourceAddr::new(ResourceKind::Function, &c.logical);
+                let key = Key::Inventory(address.clone()).sk(&c.target);
+                let conflict = || Error::conflict("Function ownership conflict");
+                let bytes = self
+                    .registry
+                    .settled(db, &key)
+                    .map_err(unknown)?
+                    .ok_or_else(conflict)?;
+                match super::unpack(&bytes).map_err(unknown)? {
+                    Row::Inventory(addr, item)
+                        if addr == address
+                            && item.id.0 == row.instance_id
+                            && item.physical.0 == c.name =>
+                    {
+                        Ok(Some(row))
+                    }
+                    _ => Err(conflict()),
+                }
+            },
+        )
     }
 
     fn execute(&self, request: ServiceCall) -> Result<ServiceReply> {

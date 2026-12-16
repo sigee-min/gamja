@@ -10,6 +10,37 @@ use model::binary::Magic;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 
+fn validate_observation(target: &StackTarget, lease: &Lease) -> model::Result<()> {
+    target.validate_target()?;
+    if lease.holder.trim().is_empty() || lease.token.trim().is_empty() || lease.expires_at_ms == 0 {
+        return Err(model::Error::Unauthorized);
+    }
+    Ok(())
+}
+
+fn encode_observation(prefix: &str, read: &impl Serialize) -> model::Result<String> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    let body = serde_json::to_vec(read).map_err(model::Error::backend)?;
+    Ok(format!("{prefix}{}", URL_SAFE_NO_PAD.encode(body)))
+}
+
+fn decode_observation<T: DeserializeOwned>(
+    prefix: &str,
+    raw: &str,
+    encode: fn(&T) -> model::Result<String>,
+) -> model::Result<T> {
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use model::Error::Unauthorized;
+    let bytes = URL_SAFE_NO_PAD
+        .decode(raw.strip_prefix(prefix).ok_or(Unauthorized)?)
+        .map_err(|_| Unauthorized)?;
+    let read = serde_json::from_slice(&bytes).map_err(|_| Unauthorized)?;
+    if encode(&read)? != raw {
+        return Err(Unauthorized);
+    }
+    Ok(read)
+}
+
 /// Dedicated mTLS route for calls authorized by ID Vault.
 pub const PATH_STACK_DELEGATED: &str = "/v1/stack/delegated";
 pub const PATH_STACK: &str = "/v1/stack/registry";
