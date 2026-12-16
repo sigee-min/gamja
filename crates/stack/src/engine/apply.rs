@@ -76,7 +76,23 @@ async fn apply_under_lease<S: StackStatePort + ?Sized>(
     // replay of its exact intent can settle it, even if the name is reused.
     let mut settled = Vec::new();
     for pending in original.pending().values() {
-        if let super::PendingOp::Delete { id } = &pending.op {
+        if pending.op == super::PendingOp::Create
+            && ctx
+                .drivers
+                .get(pending.addr.kind)?
+                .commit_create_before_observation()
+        {
+            if opts.expected_plan_digest.is_some() {
+                return Err(EngineError::ApplyRequired(pending.addr.clone()));
+            }
+            let names =
+                std::cell::LazyCell::new(|| super::state::binding_names(original.inventory()));
+            let entry =
+                super::resume::resolve_one(pending, &original, ctx.drivers, Some(&ctx), &names)
+                    .await?;
+            ctx.journal(entry.clone()).await?;
+            settled.push(entry);
+        } else if let super::PendingOp::Delete { id } = &pending.op {
             let driver = ctx.drivers.get(pending.addr.kind)?;
             if !driver.replay_pending_delete() {
                 continue;

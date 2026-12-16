@@ -57,7 +57,13 @@ pub(super) async fn describe(data: &Data, node: &ResourceNode) -> Result<Option<
     let fields = if policy {
         r.json().map_err(failed)?
     } else {
-        json!({"name":name})
+        let generation = header(headers::BUCKET_OWNER_GENERATION)?
+            .parse::<u64>()
+            .map_err(failed)?;
+        if generation == 0 {
+            return Err(invalid());
+        }
+        json!({"name":name,"ownerGeneration":generation})
     };
     Ok(Some(Observation {
         id,
