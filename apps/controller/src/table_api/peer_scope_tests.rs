@@ -119,6 +119,7 @@ async fn call(
                 role,
                 node_id: format!("{}-1", role.as_str()),
             }),
+            peer_cert: None,
             fingerprint: Some([9; 16]),
             remote_addr: None,
         },

@@ -59,8 +59,36 @@ impl ControllerCommand {
     }
 
     fn validate_pki(&self) -> std::result::Result<(), (RejectedKind, String)> {
-        let _ = self;
-        Ok(())
+        match self {
+            Self::RevokeCert(cmd) => {
+                if cmd.issuer_ca_sha256_pin == [0; 32] {
+                    return Err(invalid_domain_arg("issuer CA SHA-256 pin must be nonzero"));
+                }
+                if cmd.serial == 0 {
+                    return Err(invalid_domain_arg("certificate serial must be nonzero"));
+                }
+                if cmd.fingerprint == [0; 16] {
+                    return Err(invalid_domain_arg(
+                        "certificate fingerprint must be nonzero",
+                    ));
+                }
+                contracts::controller::validate_node_id(&cmd.node_id).map_err(map_invalid_arg)?;
+                Ok(())
+            }
+            Self::RenewCert {
+                source_cert: Some(src),
+                ..
+            } => {
+                if src.serial == 0 || src.fingerprint == [0; 16] {
+                    return Err(invalid_domain_arg(
+                        "renew source certificate serial and fingerprint must be nonzero",
+                    ));
+                }
+                contracts::controller::validate_node_id(&src.node_id).map_err(map_invalid_arg)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn validate_topology(&self) -> std::result::Result<(), (RejectedKind, String)> {

@@ -457,6 +457,7 @@ mod publication_owner_tests {
                 node_id: "node-1".into(),
                 fingerprint: [0x11; 16],
             },
+            cert_identity: None,
         })
     }
 

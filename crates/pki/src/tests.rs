@@ -299,3 +299,39 @@ fn gateway_roles_receive_server_auth_eku_and_sans_while_edge_is_client_only() ->
     );
     Ok(())
 }
+
+#[test]
+fn leaf_cert_identity_extracts_serial_issuer_dn_aki_and_principal() -> Result<()> {
+    let now = now_secs();
+    let (ca_a_mat, ca_a) = CaAuthority::generate("cluster-a", now)?;
+    let (ca_b_mat, ca_b) = CaAuthority::generate("cluster-b", now)?;
+    let ca_a_dn = cert_subject_dn_der(ca_a_mat.cert_pem.as_bytes())?;
+    let ca_b_dn = cert_subject_dn_der(ca_b_mat.cert_pem.as_bytes())?;
+    assert_ne!(ca_a_dn, ca_b_dn);
+
+    let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    // High-bit-set serial exercises DER positive-integer leading 0x00 padding.
+    let serial = (1u64 << 63) | 42;
+    let leaf_a = ca_a.sign_leaf(&LeafCertSpec {
+        serial,
+        role: PeerRole::CliAdmin,
+        node_id: "ops-1",
+        dns_names: &[],
+        ip_addrs: &[],
+        pubkey_sec1: &kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now,
+    })?;
+    let id_der = extract_leaf_cert_identity(&leaf_a.cert_der)?;
+    let id_pem = leaf_cert_identity(leaf_a.cert_pem.as_bytes())?;
+    assert_eq!(id_der, id_pem);
+    assert_eq!(id_der.serial, serial);
+    assert_eq!(id_der.issuer_dn_der, ca_a_dn);
+    assert_eq!(id_der.aki, Some(ca_a.ski()));
+    assert_eq!(id_der.principal.role, PeerRole::CliAdmin);
+    assert_eq!(id_der.principal.node_id, "ops-1");
+    assert_eq!(id_der.principal.fingerprint, leaf_a.fingerprint);
+    assert_ne!(id_der.issuer_dn_der, ca_b_dn);
+    assert_ne!(id_der.aki, Some(ca_b.ski()));
+    Ok(())
+}

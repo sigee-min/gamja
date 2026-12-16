@@ -1,6 +1,6 @@
 //! Controller-local audited administrative operations.
 
-use super::AdminOpMeta;
+use super::{AdminExecuteError, AdminOpMeta};
 use crate::{
     ca::JoinTokenRecord,
     consensus::{ConsensusEngine, ProposeError},
@@ -60,8 +60,10 @@ pub(super) fn handle_issue_join_token(
     consensus: &ConsensusEngine,
     meta: &AdminOpMeta,
     spec: JoinTokenSpec,
-) -> std::result::Result<AdminOpReply, ProposeError> {
+) -> std::result::Result<AdminOpReply, AdminExecuteError> {
     spec.validate()?;
+    crate::api_pki::authorize_join_token_issue(meta.actor_role, spec.role)
+        .map_err(AdminExecuteError::Forbidden)?;
     let ca = consensus
         .store()
         .get_ca_root()?
@@ -72,7 +74,8 @@ pub(super) fn handle_issue_join_token(
         if consensus.store().get_join_token(&det_id)?.is_some() {
             return Err(ProposeError::Other(Error::Conflict(
                 "join token already issued for request_id".into(),
-            )));
+            ))
+            .into());
         }
         token.token_id = det_id;
     }
@@ -99,7 +102,7 @@ pub(super) fn handle_issue_join_token(
         "ok",
         format!("issued join token for role={}", spec.role.as_str()),
     );
-    commit_audited_command(
+    Ok(commit_audited_command(
         consensus,
         meta,
         ControllerCommand::IssueJoinToken {
@@ -115,7 +118,7 @@ pub(super) fn handle_issue_join_token(
             };
             encode_payload(&issued)
         },
-    )
+    )?)
 }
 
 pub(super) fn handle_revoke_join_token(

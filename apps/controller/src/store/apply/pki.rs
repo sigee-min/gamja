@@ -1,13 +1,14 @@
 use super::{ApplyRejection, ApplyResult};
 use crate::store::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_RECORDS,
-    commands::{ApplyOutcome, ControllerCommand, RaftMeta},
+    commands::{ApplyOutcome, ControllerCommand, RaftMeta, RenewSourceCert, RevokeCertCmd},
     snapshot::{RegisteredAutopilotCert, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
     audit::{AuditInput, append_audit_entry},
     ca::{CaRootRecord, IssuedCertRecord, JoinTokenEnrollment, JoinTokenRecord},
 };
+use contracts::controller::{PeerRole, RevokeCertStatus};
 use model::Error;
 
 pub(super) fn apply_init_ca(
@@ -176,8 +177,38 @@ pub(super) fn apply_renew_cert(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cert_record: IssuedCertRecord,
+    source_cert: Option<RenewSourceCert>,
     audit: AuditInput,
 ) -> ApplyResult {
+    if let Some(src) = source_cert {
+        let cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+        match ISSUED_CERTS_TABLE.get_from(&cert_tbl, src.serial.to_be_bytes().as_slice())? {
+            Some(existing) => {
+                if existing.revoked {
+                    return Err(
+                        ApplyRejection::unauthorized("cannot renew revoked certificate").into(),
+                    );
+                }
+                if existing.fingerprint != src.fingerprint
+                    || existing.role != src.role
+                    || existing.node_id != src.node_id
+                {
+                    return Err(ApplyRejection::unauthorized(
+                        "renewing certificate identity does not match issuance record",
+                    )
+                    .into());
+                }
+            }
+            None => {
+                if src.role == PeerRole::Autopilot {
+                    return Err(ApplyRejection::unauthorized(
+                        "unregistered Autopilot peer certificate",
+                    )
+                    .into());
+                }
+            }
+        }
+    }
     record_issued_cert_in_tx(
         tx,
         meta,
@@ -186,6 +217,110 @@ pub(super) fn apply_renew_cert(
         None,
         "ca_state root missing during renew",
     )
+}
+
+pub(super) fn apply_revoke_cert(
+    tx: &kv::WriteTransaction<'_>,
+    meta: &mut RaftMeta,
+    cmd: RevokeCertCmd,
+) -> ApplyResult {
+    let ca_tbl = tx.open_table(CA_STATE_TABLE.def())?;
+    let ca = CA_STATE_TABLE
+        .get_from(&ca_tbl, CA_ROOT_KEY)?
+        .ok_or_else(|| {
+            ApplyRejection::resource_exhausted("controller Root CA is not initialized")
+        })?;
+    drop(ca_tbl);
+
+    if !model::crypto::ct_eq_32(&cmd.issuer_ca_sha256_pin, &ca.ca_sha256_pin) {
+        return Err(ApplyRejection::conflict("certificate issuer does not match active CA").into());
+    }
+
+    let mut cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+    let mut rec = ISSUED_CERTS_TABLE
+        .get_from(&cert_tbl, cmd.serial.to_be_bytes().as_slice())?
+        .ok_or_else(|| ApplyRejection::not_found("issued certificate not found"))?;
+
+    if rec.serial != cmd.serial
+        || rec.role != cmd.role
+        || rec.node_id != cmd.node_id
+        || rec.fingerprint != cmd.fingerprint
+    {
+        return Err(ApplyRejection::conflict(
+            "certificate identity does not match persisted issuance record",
+        )
+        .into());
+    }
+
+    if !rec.cert_pem.is_empty() {
+        let ca_dn = pki::cert_subject_dn_der(ca.root_cert_pem.as_bytes()).map_err(|_| {
+            ApplyRejection::conflict("active CA certificate cannot be parsed for issuer match")
+        })?;
+        let leaf_id = pki::leaf_cert_identity(rec.cert_pem.as_bytes()).map_err(|_| {
+            ApplyRejection::conflict("persisted certificate PEM cannot be parsed for issuer match")
+        })?;
+        if leaf_id.serial != rec.serial
+            || leaf_id.issuer_dn_der != ca_dn
+            || leaf_id.aki != Some(ca.ski)
+            || leaf_id.principal.fingerprint != rec.fingerprint
+            || leaf_id.principal.role != rec.role
+            || leaf_id.principal.node_id != rec.node_id
+        {
+            return Err(ApplyRejection::conflict(
+                "persisted certificate issuer or identity does not match active CA",
+            )
+            .into());
+        }
+    }
+
+    if rec.revoked {
+        let summary = rec.summary(ca.ca_sha256_pin);
+        return Ok((
+            ApplyOutcome::CertRevoked {
+                revision: meta.revision,
+                status: RevokeCertStatus::AlreadyRevoked,
+                cert: Box::new(summary),
+                audit: None,
+            },
+            SnapshotDelta::default(),
+        ));
+    }
+
+    rec.revoked = true;
+    ISSUED_CERTS_TABLE.put_into(&mut cert_tbl, rec.serial.to_be_bytes().as_slice(), &rec)?;
+    drop(cert_tbl);
+
+    let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
+    let entry = append_audit_entry(
+        &mut audit_tbl,
+        &mut meta.audit_head_seq,
+        &mut meta.audit_head_hash,
+        cmd.audit,
+    )?;
+    meta.revision = meta.revision.saturating_add(1);
+
+    let autopilot_certs = (rec.role == PeerRole::Autopilot)
+        .then(|| (rec.fingerprint, RegisteredAutopilotCert::from(&rec)))
+        .into_iter()
+        .collect();
+    let summary = rec.summary(ca.ca_sha256_pin);
+    let delta = SnapshotDelta {
+        topology: TopologySnapshotDelta {
+            autopilot_certs,
+            revoked_cert_fingerprints: vec![(rec.fingerprint, rec.serial)],
+            ..TopologySnapshotDelta::default()
+        },
+        ..SnapshotDelta::default()
+    };
+    Ok((
+        ApplyOutcome::CertRevoked {
+            revision: meta.revision,
+            status: RevokeCertStatus::Revoked,
+            cert: Box::new(summary),
+            audit: Some(Box::new(entry)),
+        },
+        delta,
+    ))
 }
 
 fn record_issued_cert_in_tx(
@@ -207,6 +342,12 @@ fn record_issued_cert_in_tx(
     drop(ca_tbl);
 
     let mut cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+    if cert_tbl
+        .get(cert_record.serial.to_be_bytes().as_slice())?
+        .is_some()
+    {
+        return Err(ApplyRejection::conflict("certificate serial already issued").into());
+    }
     ISSUED_CERTS_TABLE.put_into(
         &mut cert_tbl,
         cert_record.serial.to_be_bytes().as_slice(),
@@ -223,7 +364,7 @@ fn record_issued_cert_in_tx(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
-    let autopilot_certs = (cert_record.role == contracts::controller::PeerRole::Autopilot)
+    let autopilot_certs = (cert_record.role == PeerRole::Autopilot)
         .then(|| {
             (
                 cert_record.fingerprint,
@@ -232,12 +373,18 @@ fn record_issued_cert_in_tx(
         })
         .into_iter()
         .collect();
+    let revoked_cert_fingerprints = cert_record
+        .revoked
+        .then_some((cert_record.fingerprint, cert_record.serial))
+        .into_iter()
+        .collect();
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             ca_root: Some(ca),
             join_tokens: consumed_token.into_iter().collect(),
             issued_certs_count: Some(issued_certs_count),
             autopilot_certs,
+            revoked_cert_fingerprints,
             ..TopologySnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -270,9 +417,12 @@ pub(super) fn apply_pki_command(
             cert_record,
             audit,
         } => apply_enroll_cert(tx, meta, token_id, now_ms, *cert_record, *audit),
-        ControllerCommand::RenewCert { cert_record, audit } => {
-            apply_renew_cert(tx, meta, *cert_record, *audit)
-        }
+        ControllerCommand::RenewCert {
+            cert_record,
+            source_cert,
+            audit,
+        } => apply_renew_cert(tx, meta, *cert_record, source_cert.map(|src| *src), *audit),
+        ControllerCommand::RevokeCert(cmd) => apply_revoke_cert(tx, meta, *cmd),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-pki command").into()),
     }
 }

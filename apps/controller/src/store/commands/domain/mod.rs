@@ -7,7 +7,8 @@ pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
-    RecordPromotionAuditCmd, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
+    RecordPromotionAuditCmd, RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
+    RevokeCertCmd, RotateScimTokenCmd,
 };
 use crate::{
     audit::AuditInput,
@@ -204,11 +205,17 @@ pub enum ControllerCommand {
         cert_record: Box<IssuedCertRecord>,
         audit: Box<AuditInput>,
     },
-    /// Atomically advance `ca_state.next_serial`, record a renewed cert, and append an audit entry.
+    /// Atomically verify optional renewing source certificate eligibility against revocation,
+    /// advance `ca_state.next_serial`, record a renewed cert, and append an audit entry.
     RenewCert {
         cert_record: Box<IssuedCertRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_cert: Option<Box<RenewSourceCert>>,
         audit: Box<AuditInput>,
     },
+    /// Irreversibly revoke an issued peer certificate matching the active CA and persisted
+    /// issuance record, committing the state transition and audit entry atomically.
+    RevokeCert(Box<RevokeCertCmd>),
     /// Upsert an agent's heartbeat/topology record and bump discovery revision.
     UpsertAgent {
         record: Box<contracts::controller::AgentRecord>,

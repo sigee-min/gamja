@@ -225,6 +225,7 @@ fn replay_request(hook_id: Option<&str>) -> ControllerHttpRequest {
         body: serde_json::to_vec(&body).unwrap(),
         fingerprint: Some(peer.fingerprint),
         peer: Some(peer),
+        peer_cert: None,
         remote_addr: None,
     }
 }

@@ -19,7 +19,8 @@ use contracts::{
         AdminOpReply, AdminOpRequest, AggregatedLivenessReport, AuditListReply, AuditListRequest,
         ClusterSnapshot, DrainNodeReply, DrainNodeRequest, ErasurePolicyUpdate, ForceRecoverReply,
         ForceRecoverRequest, HeartbeatBatchReply, HeartbeatBatchRequest, HeartbeatReply,
-        HeartbeatRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord,
+        HeartbeatRequest, IssuedCertListReply, IssuedCertListRequest, IssuedJoinToken,
+        JoinTokenSpec, JoinTokenSummary, PlacementPolicyRecord, RevokeCertReply, RevokeCertRequest,
         RevokeJoinTokenRequest, WatchTopologyDeltaReply, WatchTopologyDeltaRequest, binary_codec,
         validate_node_id,
     },
@@ -149,6 +150,28 @@ impl ControllerClient {
         Ok(())
     }
 
+    pub fn list_issued_certs(
+        &self,
+        request: &IssuedCertListRequest,
+    ) -> Result<IssuedCertListReply> {
+        request.validate()?;
+        self.query_json("/v1/ctrl/certs/list", request, None)
+    }
+
+    pub fn revoke_cert(&self, request: &RevokeCertRequest) -> Result<RevokeCertReply> {
+        request.validate()?;
+        self.post_json("/v1/ctrl/certs/revoke", request, None)
+    }
+
+    pub fn revoke_cert_with_request_id(
+        &self,
+        request: &RevokeCertRequest,
+        request_id: &str,
+    ) -> Result<RevokeCertReply> {
+        request.validate()?;
+        self.post_json_with_request_id("/v1/ctrl/certs/revoke", request, request_id, None)
+    }
+
     pub fn list_audit(&self, request: &AuditListRequest) -> Result<AuditListReply> {
         request.validate()?;
         self.query_json("/v1/ctrl/audit", request, None)
@@ -159,6 +182,20 @@ impl ControllerClient {
         self.post_json(
             "/v1/ctrl/admin/execute",
             request,
+            Some(Duration::from_secs(30)),
+        )
+    }
+
+    pub fn admin_execute_with_request_id(
+        &self,
+        request: &AdminOpRequest,
+        request_id: &str,
+    ) -> Result<AdminOpReply> {
+        request.validate()?;
+        self.post_json_with_request_id(
+            "/v1/ctrl/admin/execute",
+            request,
+            request_id,
             Some(Duration::from_secs(30)),
         )
     }

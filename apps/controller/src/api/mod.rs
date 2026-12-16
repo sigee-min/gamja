@@ -6,7 +6,8 @@
 //! - `/v1/ctrl/watch-delta` (mTLS binary incremental topology long-poll up to 15s)
 //! - `/v1/ctrl/heartbeat` (mTLS `Agent|Controller` -> quorum commit)
 //! - `/v1/ctrl/cluster/snapshot` (mTLS -> `ClusterSnapshot`)
-//! - `/v1/ctrl/tokens/{issue,list,revoke}` (mTLS `Controller|Console|CliAdmin`)
+//! - `/v1/ctrl/tokens/{issue,list,revoke}` (mTLS `Controller|Console|CliAdmin`; `CliAdmin` token issuance requires `CliAdmin`)
+//! - `/v1/ctrl/certs/{list,revoke}` (mTLS `CliAdmin` ONLY)
 //! - `/v1/ctrl/audit` (mTLS `Controller|Console|CliAdmin`, read-only immutable)
 //! - `/v1/ctrl/admin/execute` (mTLS `Controller|Console|CliAdmin` -> audited admin proxy)
 //! - `/v1/ctrl/consensus/{vote,heartbeat}` (mTLS `Controller` ONLY)
@@ -25,24 +26,25 @@ pub(crate) use response::{
 };
 
 use crate::{
-    admin_proxy,
+    admin_proxy::{self, AdminExecuteError},
     api_pki::{
-        handle_enroll, handle_issue_token, handle_list_audit, handle_list_tokens, handle_renew,
-        handle_revoke_token,
+        handle_enroll, handle_issue_token, handle_list_audit, handle_list_certs,
+        handle_list_tokens, handle_renew, handle_revoke_cert, handle_revoke_token,
     },
-    consensus::ConsensusEngine,
+    consensus::{ConsensusEngine, ReadConsistency},
     enroll_k8s::{K8sEnrollConfig, handle_enroll_k8s},
     failover,
     planes::EphemeralControlPlane,
+    store::PeerCertCheck,
     svc::autopilot,
     tree,
 };
 use contracts::{
     controller::{
         AdminOpRequest, AuditListRequest, ConsensusHeartbeat, DrainNodeRequest, EnrollK8sRequest,
-        EnrollRequest, ForceRecoverRequest, JoinTokenSpec, MAX_FULL_RESYNC_RECORDS, NodeDescriptor,
-        PeerRole, PlacementPolicyRecord, ReadIndexRequest, RenewRequest, RevokeJoinTokenRequest,
-        VoteRequest, binary_codec,
+        EnrollRequest, ForceRecoverRequest, IssuedCertListRequest, JoinTokenSpec,
+        MAX_FULL_RESYNC_RECORDS, NodeDescriptor, PeerRole, PlacementPolicyRecord, ReadIndexRequest,
+        RenewRequest, RevokeCertRequest, RevokeJoinTokenRequest, VoteRequest, binary_codec,
     },
     replication::{QuorumReplica, ReplicaId, ReplicatedBatch},
 };
@@ -55,6 +57,8 @@ use transport::{
 };
 
 const ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
+/// Dedicated CliAdmin-only role set for peer certificate metadata lookup and revocation.
+const PKI_CERT_ADMIN_ROLES: &[PeerRole] = &[PeerRole::CliAdmin];
 const READ_AND_AGENT_ROLES: &[PeerRole] = &[
     PeerRole::Agent,
     PeerRole::Controller,
@@ -100,10 +104,162 @@ pub fn build_handler(consensus: Arc<ConsensusEngine>) -> Arc<ControllerHandler> 
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RevocationGate {
+    /// Unauthenticated enrollment routes (`/v1/ctrl/enroll`, `/v1/ctrl/enroll-k8s`).
+    Skip,
+    /// Raft consensus RPCs: verify against the local store only so Raft replication and
+    /// heartbeats are never blocked by linearizable read admission.
+    LocalOnly,
+    /// Leader-only write routes: verify local cert state and quorum-backed leadership with a
+    /// committed term barrier, without consuming a linearizable read permit so read load
+    /// cannot starve leader writes.
+    LeaderWrite,
+    /// Read routes (leader or follower): confirm linearizable Raft freshness before verifying
+    /// certificate revocation state against `ISSUED_CERTS_TABLE`.
+    LinearizableRead,
+}
+
+fn revocation_gate_for_path(raw_path: &str) -> RevocationGate {
+    let path = raw_path
+        .split_once('?')
+        .map_or(raw_path, |(prefix, _)| prefix);
+    match path {
+        "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s" => RevocationGate::Skip,
+        "/v1/ctrl/consensus/vote"
+        | "/v1/ctrl/consensus/heartbeat"
+        | "/v1/ctrl/consensus/read-index"
+        | "/v1/ctrl/consensus/replicate" => RevocationGate::LocalOnly,
+        "/v1/ctrl/renew"
+        | "/v1/ctrl/tokens/issue"
+        | "/v1/ctrl/tokens/revoke"
+        | "/v1/ctrl/certs/revoke"
+        | "/v1/ctrl/promotion-audit"
+        | "/v1/ctrl/drain"
+        | "/v1/ctrl/placement-policy"
+        | "/v1/ctrl/placement-policy/erasure"
+        | "/v1/ctrl/heartbeat"
+        | "/v1/ctrl/admin/force-recover"
+        | "/v1/ctrl/admin/execute"
+        | transport::control::TABLE_PUBLICATION_PATH
+        | "/v1/ctrl/tables/create"
+        | "/v1/ctrl/tables/update"
+        | "/v1/ctrl/tables/delete"
+        | "/v1/ctrl/tables/split"
+        | "/v1/ctrl/tables/compact"
+        | transport::ENSURE_PLATFORM_TABLE_PATH
+        | transport::ADOPT_PLATFORM_TABLES_PATH
+        | transport::CREATE_BOUND_RAG_PATH
+        | transport::DROP_BOUND_RAG_PATH
+        | transport::CREATE_GENERATION_TABLE_PATH
+        | transport::SWAP_TABLE_GENERATION_PATH
+        | transport::DROP_GENERATION_TABLE_PATH
+        | contracts::events::OUTBOX_INGEST_PATH
+        | "/v1/ctrl/hooks/upsert"
+        | "/v1/ctrl/hooks/delete"
+        | "/v1/ctrl/hooks/dlq/replay"
+        | "/v1/ctrl/hooks/test"
+        | "/v1/ctrl/ops/quotas/upsert"
+        | "/v1/ctrl/ops/ilm/upsert"
+        | "/v1/ctrl/ops/backups/schedule/upsert"
+        | "/v1/ctrl/ops/auth/upsert"
+        | "/v1/ctrl/ops/auth/scim/rotate"
+        | "/v1/ctrl/ops/shield/policy"
+        | "/v1/ctrl/ops/shield/worm/seal"
+        | "/v1/ctrl/ops/shield/worm/restore"
+        | "/v1/ctrl/ops/shield/worm/delete"
+        | "/v1/ctrl/ops/shield/quarantine"
+        | "/v1/ctrl/ops/shield/unquarantine" => RevocationGate::LeaderWrite,
+        _ => RevocationGate::LinearizableRead,
+    }
+}
+
+pub(crate) async fn enforce_peer_cert_revocation(
+    consensus: &Arc<ConsensusEngine>,
+    peer: Option<&pki::PeerPrincipal>,
+    peer_cert: Option<&pki::LeafCertIdentity>,
+    gate: RevocationGate,
+) -> std::result::Result<(), ControllerHttpResponse> {
+    if gate == RevocationGate::Skip {
+        return Ok(());
+    }
+    let Some(peer) = peer else {
+        return Ok(());
+    };
+    check_peer_cert_local(consensus, peer, peer_cert)?;
+    match gate {
+        RevocationGate::Skip | RevocationGate::LocalOnly => {}
+        RevocationGate::LeaderWrite => {
+            let term = consensus.require_leader().map_err(propose_error_response)?;
+            if consensus.barrier_committed_term() != Some(term.0) {
+                // Commit a term barrier through Raft group-commit so every revocation committed
+                // in prior terms is applied locally before admitting writes or dedup replies,
+                // without consuming a linearizable read permit.
+                let engine = Arc::clone(consensus);
+                let barrier = tokio::task::spawn_blocking(move || {
+                    engine.propose(crate::store::ControllerCommand::Noop)
+                })
+                .await
+                .map_err(|_| error_json(500, "leader barrier worker failed"))?;
+                if let Err(err) = barrier {
+                    return Err(propose_error_response(err));
+                }
+            }
+            check_peer_cert_local(consensus, peer, peer_cert)?;
+        }
+        RevocationGate::LinearizableRead => {
+            if let Err(err) = consensus
+                .require_read_async(ReadConsistency::Linearizable)
+                .await
+            {
+                return Err(propose_error_response(err));
+            }
+            check_peer_cert_local(consensus, peer, peer_cert)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_peer_cert_local(
+    consensus: &ConsensusEngine,
+    peer: &pki::PeerPrincipal,
+    peer_cert: Option<&pki::LeafCertIdentity>,
+) -> std::result::Result<(), ControllerHttpResponse> {
+    match consensus.store().check_peer_cert(peer, peer_cert) {
+        Ok(PeerCertCheck::Active) => Ok(()),
+        Ok(PeerCertCheck::Revoked) => {
+            Err(error_json(401, "peer certificate has been revoked").with_close_connection())
+        }
+        Ok(PeerCertCheck::IssuerMismatch) => Err(error_json(
+            401,
+            "peer certificate issuer does not match active CA",
+        )
+        .with_close_connection()),
+        Ok(PeerCertCheck::IdentityMismatch) => Err(error_json(
+            401,
+            "peer certificate identity does not match issuance record",
+        )
+        .with_close_connection()),
+        Err(err) => Err(error_response(err)),
+    }
+}
+
 async fn handle_request(
     state: Arc<ApiState>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
+    let gate = revocation_gate_for_path(&req.path);
+    if let Err(resp) = enforce_peer_cert_revocation(
+        &state.consensus,
+        req.peer.as_ref(),
+        req.peer_cert.as_ref(),
+        gate,
+    )
+    .await
+    {
+        return resp;
+    }
+
     match req.path.as_str() {
         "/v1/ctrl/consensus/vote"
         | "/v1/ctrl/consensus/heartbeat"
@@ -116,6 +272,8 @@ async fn handle_request(
         | "/v1/ctrl/tokens/issue"
         | "/v1/ctrl/tokens/list"
         | "/v1/ctrl/tokens/revoke"
+        | "/v1/ctrl/certs/list"
+        | "/v1/ctrl/certs/revoke"
         | "/v1/ctrl/audit" => handle_pki_and_audit_route(state, req).await,
 
         "/v1/ctrl/watch-delta" | "/v1/ctrl/cluster/snapshot" => {
@@ -256,12 +414,13 @@ async fn handle_pki_and_audit_route(
             let Some(peer) = req.peer else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             };
+            let peer_cert = req.peer_cert;
             let body: RenewRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
             run_blocking("renew worker failed", move || {
-                handle_renew(&state, peer, body)
+                handle_renew(&state, peer, peer_cert, body)
             })
             .await
         }
@@ -291,6 +450,26 @@ async fn handle_pki_and_audit_route(
             )
             .await
         }
+        "/v1/ctrl/certs/list" => {
+            dispatch_optional_with_roles(
+                req,
+                PKI_CERT_ADMIN_ROLES,
+                "cert list worker failed",
+                move |_, body: IssuedCertListRequest| handle_list_certs(&state, body),
+            )
+            .await
+        }
+        "/v1/ctrl/certs/revoke" => {
+            dispatch_with_roles_request_id(
+                req,
+                PKI_CERT_ADMIN_ROLES,
+                "cert revoke worker failed",
+                move |peer, body: RevokeCertRequest, rid| {
+                    handle_revoke_cert(&state, peer, body, rid)
+                },
+            )
+            .await
+        }
         "/v1/ctrl/audit" => {
             dispatch_optional_with_roles(
                 req,
@@ -310,13 +489,16 @@ async fn handle_discovery_route(
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
         "/v1/ctrl/watch-delta" => {
-            if req.peer.is_none() {
+            let Some(peer) = req.peer.clone() else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
-            }
+            };
+            let peer_cert = req.peer_cert.clone();
             match parse_binary_body(&req, binary_codec::decode_watch_topology_delta_request) {
                 Ok(body) => {
                     discovery::handle_watch_delta(
                         state,
+                        peer,
+                        peer_cert,
                         body,
                         req.content_type
                             .eq_ignore_ascii_case(contracts::controller::WATCH_BINARY_CONTENT_TYPE),
@@ -481,7 +663,8 @@ async fn handle_admin_execute_route(
             rid,
         ) {
             Ok(reply) => ok_json(&reply),
-            Err(err) => propose_error_response(err),
+            Err(AdminExecuteError::Forbidden(msg)) => error_json(403, msg),
+            Err(AdminExecuteError::Propose(err)) => propose_error_response(err),
         },
     )
     .await
@@ -576,6 +759,7 @@ mod tests {
             content_type: "application/json".into(),
             body: admin_body.clone(),
             peer: peer.clone(),
+            peer_cert: None,
             fingerprint: Some([7; 16]),
             remote_addr: None,
         })
@@ -586,6 +770,7 @@ mod tests {
             content_type: "application/json".into(),
             body: admin_body,
             peer: peer.clone(),
+            peer_cert: None,
             fingerprint: Some([7; 16]),
             remote_addr: None,
         })
@@ -607,6 +792,7 @@ mod tests {
             content_type: "application/json".into(),
             body: tok_body.clone(),
             peer: peer.clone(),
+            peer_cert: None,
             fingerprint: Some([7; 16]),
             remote_addr: None,
         })
@@ -623,6 +809,7 @@ mod tests {
             content_type: "application/json".into(),
             body: tok_body,
             peer,
+            peer_cert: None,
             fingerprint: Some([7; 16]),
             remote_addr: None,
         })
@@ -630,6 +817,343 @@ mod tests {
         assert_eq!(t2.status, 409);
         assert_eq!(eng.store().list_join_tokens().unwrap().len(), 1);
         assert_eq!(eng.store().list_audit(0, 32).unwrap().0.len(), 2);
+
+        eng.shutdown();
+    }
+
+    #[tokio::test]
+    async fn cli_admin_only_cert_ops_and_cli_admin_token_issuance_guards() {
+        let dir = tempdir().unwrap();
+        let (gid, rid) = (ReplicaGroupId([45; 16]), ReplicaId([1; 16]));
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        let cfg = ControllerConfig {
+            cluster_id: "api-rbac-cert-test".into(),
+            group_id: gid,
+            replica_id: rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+        let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
+        let now_s = pki::now_secs();
+        let (ca_mat, _) = pki::CaAuthority::generate("api-rbac-cert-test", now_s).unwrap();
+        let ca_root = CaRootRecord {
+            cluster_id: ca_mat.cluster_id.clone(),
+            root_cert_pem: ca_mat.cert_pem.clone(),
+            root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+            ski: ca_mat.ski,
+            ca_sha256_pin: ca_mat.sha256_pin,
+            next_serial: 2,
+        };
+        eng.propose(ControllerCommand::InitCa {
+            root: Box::new(ca_root.clone()),
+        })
+        .unwrap();
+
+        let kp = pki::generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let (_, target_rec) = crate::ca::sign_workload_leaf(
+            &ca_root,
+            &pki::LeafCertSpec {
+                serial: 2,
+                role: PeerRole::Agent,
+                node_id: "agent-target",
+                dns_names: &[],
+                ip_addrs: &[],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: pki::LEAF_CERT_TTL_SECS,
+                now_unix_secs: now_s,
+            },
+        )
+        .unwrap();
+        eng.propose(ControllerCommand::RenewCert {
+            cert_record: Box::new(target_rec.clone()),
+            source_cert: None,
+            audit: Box::new(crate::audit::AuditInput {
+                timestamp_ms: now_s * 1_000,
+                actor: "agent-target".into(),
+                actor_role: PeerRole::Agent,
+                action: "cert_enroll".into(),
+                target: "agent:agent-target".into(),
+                confirmation_digest: None,
+                outcome: "ok".into(),
+                detail: "serial=2".into(),
+            }),
+        })
+        .unwrap();
+
+        let handler = build_handler(Arc::clone(&eng));
+        let mk_peer = |role: PeerRole, node_id: &str, fp: u8| PeerPrincipal {
+            fingerprint: [fp; 16],
+            role,
+            node_id: node_id.into(),
+        };
+        let post = |peer: Option<PeerPrincipal>, path: &str, body: serde_json::Value| {
+            let h = Arc::clone(&handler);
+            let path = path.to_owned();
+            async move {
+                h(ControllerHttpRequest {
+                    path,
+                    content_type: "application/json".into(),
+                    body: serde_json::to_vec(&body).unwrap(),
+                    fingerprint: peer.as_ref().map(|p| p.fingerprint),
+                    peer,
+                    peer_cert: None,
+                    remote_addr: None,
+                })
+                .await
+            }
+        };
+
+        let revoke_payload = serde_json::json!({
+            "issuer_ca_sha256_pin": model::hex::encode(&ca_root.ca_sha256_pin),
+            "serial": target_rec.serial,
+            "role": "agent",
+            "node_id": target_rec.node_id,
+            "fingerprint": model::hex::encode(&target_rec.fingerprint),
+            "reason": "unauthorized test",
+        });
+
+        let audit_before = eng.store().raft_meta().audit_head_seq;
+
+        // Requirement A: every non-CliAdmin role (including Controller and Console) is denied
+        // /v1/ctrl/certs/list and /v1/ctrl/certs/revoke with 403 and zero state or audit change.
+        assert_eq!(
+            post(None, "/v1/ctrl/certs/list", serde_json::json!({}))
+                .await
+                .status,
+            401
+        );
+        assert_eq!(
+            post(None, "/v1/ctrl/certs/revoke", revoke_payload.clone())
+                .await
+                .status,
+            401
+        );
+        for (idx, role) in [
+            PeerRole::Controller,
+            PeerRole::Console,
+            PeerRole::Autopilot,
+            PeerRole::Agent,
+            PeerRole::GatewayS3,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = mk_peer(role, "non-cli-caller", 10 + idx as u8);
+            assert_eq!(
+                post(
+                    Some(p.clone()),
+                    "/v1/ctrl/certs/list",
+                    serde_json::json!({})
+                )
+                .await
+                .status,
+                403,
+                "role {role:?} must be denied /v1/ctrl/certs/list"
+            );
+            assert_eq!(
+                post(Some(p), "/v1/ctrl/certs/revoke", revoke_payload.clone())
+                    .await
+                    .status,
+                403,
+                "role {role:?} must be denied /v1/ctrl/certs/revoke"
+            );
+        }
+        assert!(
+            !eng.store()
+                .get_issued_cert(target_rec.serial)
+                .unwrap()
+                .unwrap()
+                .revoked
+        );
+        assert_eq!(eng.store().raft_meta().audit_head_seq, audit_before);
+
+        // Requirement B: CliAdmin succeeds issuing a CliAdmin token on BOTH paths (with request_id).
+        let cli_peer = mk_peer(PeerRole::CliAdmin, "ops-cli", 1);
+        let ctrl_peer = mk_peer(PeerRole::Controller, "ctrl-1", 2);
+        let console_peer = mk_peer(PeerRole::Console, "console-1", 3);
+
+        let cli_tok_body = serde_json::json!({
+            "role": "cli_admin",
+            "node_hint": "ops-2",
+            "ttl_secs": 300,
+            "max_uses": 1,
+            "request_id": "cli-direct-rid-1"
+        });
+        assert_eq!(
+            post(
+                Some(cli_peer.clone()),
+                "/v1/ctrl/tokens/issue",
+                cli_tok_body.clone()
+            )
+            .await
+            .status,
+            200
+        );
+
+        let cli_admin_exec_body = serde_json::json!({
+            "on_behalf_of": "bootstrap-admin",
+            "confirmation_digest": "0000000000000000000000000000000000000000000000000000000000000000",
+            "request_id": "cli-admin-exec-rid-1",
+            "op": {
+                "kind": "issue_join_token",
+                "role": "cli_admin",
+                "node_hint": "ops-3",
+                "ttl_secs": 300,
+                "max_uses": 1
+            }
+        });
+        assert_eq!(
+            post(
+                Some(cli_peer.clone()),
+                "/v1/ctrl/admin/execute",
+                cli_admin_exec_body.clone()
+            )
+            .await
+            .status,
+            200
+        );
+
+        let tokens_after_cli = eng.store().list_join_tokens().unwrap().len();
+        let audit_after_cli = eng.store().raft_meta().audit_head_seq;
+        assert_eq!(tokens_after_cli, 2);
+
+        // Controller and Console are denied CliAdmin tokens on BOTH paths — both with fresh
+        // request_id and when replaying CliAdmin's earlier request_id (and even with
+        // on_behalf_of="bootstrap-admin" in the body).
+        for denied_peer in [&ctrl_peer, &console_peer] {
+            for rid in ["fresh-denied-rid", "cli-direct-rid-1"] {
+                let body = serde_json::json!({
+                    "role": "cli_admin",
+                    "node_hint": "ops-2",
+                    "ttl_secs": 300,
+                    "max_uses": 1,
+                    "request_id": rid
+                });
+                assert_eq!(
+                    post(Some(denied_peer.clone()), "/v1/ctrl/tokens/issue", body)
+                        .await
+                        .status,
+                    403
+                );
+            }
+            for rid in ["fresh-admin-denied-rid", "cli-admin-exec-rid-1"] {
+                let mut body = cli_admin_exec_body.clone();
+                body["request_id"] = serde_json::json!(rid);
+                assert_eq!(
+                    post(Some(denied_peer.clone()), "/v1/ctrl/admin/execute", body)
+                        .await
+                        .status,
+                    403
+                );
+            }
+        }
+        assert_eq!(
+            eng.store().list_join_tokens().unwrap().len(),
+            tokens_after_cli
+        );
+        assert_eq!(eng.store().raft_meta().audit_head_seq, audit_after_cli);
+
+        // Controller and Console STILL issue non-CliAdmin tokens on BOTH paths.
+        for (i, caller) in [&ctrl_peer, &console_peer].into_iter().enumerate() {
+            assert_eq!(
+                post(
+                    Some(caller.clone()),
+                    "/v1/ctrl/tokens/issue",
+                    serde_json::json!({
+                        "role": "agent",
+                        "node_hint": format!("agent-ok-direct-{i}"),
+                        "ttl_secs": 300,
+                        "max_uses": 1
+                    }),
+                )
+                .await
+                .status,
+                200
+            );
+            assert_eq!(
+                post(
+                    Some(caller.clone()),
+                    "/v1/ctrl/admin/execute",
+                    serde_json::json!({
+                        "on_behalf_of": "operator",
+                        "confirmation_digest": "1111111111111111111111111111111111111111111111111111111111111111",
+                        "op": {
+                            "kind": "issue_join_token",
+                            "role": "gateway_s3",
+                            "node_hint": format!("gw-ok-exec-{i}"),
+                            "ttl_secs": 300,
+                            "max_uses": 1
+                        }
+                    }),
+                )
+                .await
+                .status,
+                200
+            );
+        }
+        assert_eq!(
+            eng.store().list_join_tokens().unwrap().len(),
+            tokens_after_cli + 4
+        );
+
+        // CliAdmin succeeds on /v1/ctrl/certs/list and /v1/ctrl/certs/revoke (including dedup replay).
+        let list_resp = post(
+            Some(cli_peer.clone()),
+            "/v1/ctrl/certs/list",
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(list_resp.status, 200);
+        let mut revoke_with_rid = revoke_payload.clone();
+        revoke_with_rid["request_id"] = serde_json::json!("cert-rev-dedup-1");
+        let rev1 = post(
+            Some(cli_peer.clone()),
+            "/v1/ctrl/certs/revoke",
+            revoke_with_rid.clone(),
+        )
+        .await;
+        assert_eq!(rev1.status, 200);
+        let rev1_parsed: contracts::controller::RevokeCertReply =
+            serde_json::from_slice(&rev1.body).unwrap();
+        assert_eq!(
+            rev1_parsed.status,
+            contracts::controller::RevokeCertStatus::Revoked
+        );
+        assert!(rev1_parsed.audit_seq.is_some());
+
+        // Exact request_id replay returns identical Revoked reply without a new audit entry.
+        let rev_replay = post(
+            Some(cli_peer.clone()),
+            "/v1/ctrl/certs/revoke",
+            revoke_with_rid,
+        )
+        .await;
+        assert_eq!(rev_replay.status, 200);
+        assert_eq!(rev_replay.body, rev1.body);
+
+        // Fresh request without request_id returns AlreadyRevoked.
+        let rev2 = post(Some(cli_peer), "/v1/ctrl/certs/revoke", revoke_payload).await;
+        assert_eq!(rev2.status, 200);
+        let rev2_parsed: contracts::controller::RevokeCertReply =
+            serde_json::from_slice(&rev2.body).unwrap();
+        assert_eq!(
+            rev2_parsed.status,
+            contracts::controller::RevokeCertStatus::AlreadyRevoked
+        );
+        assert!(rev2_parsed.audit_seq.is_none());
 
         eng.shutdown();
     }

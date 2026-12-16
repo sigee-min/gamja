@@ -115,8 +115,12 @@ fn load_topology_snapshot(
 
     let mut issued_certs_count = 0usize;
     let mut autopilot_certs = PersistentMap::new();
+    let mut revoked_cert_fingerprints = PersistentMap::new();
     for cert in ISSUED_CERTS_TABLE.scan_read(tx)? {
         issued_certs_count += 1;
+        if cert.revoked {
+            revoked_cert_fingerprints.insert(cert.fingerprint, cert.serial);
+        }
         if cert.role == contracts::controller::PeerRole::Autopilot {
             autopilot_certs.insert(
                 cert.fingerprint,
@@ -142,6 +146,7 @@ fn load_topology_snapshot(
         placement_policies,
         issued_certs_count,
         autopilot_certs,
+        revoked_cert_fingerprints,
         feature_gate: Arc::new(feature_gate),
         delta_ring: EphemeralDeltaRing::default(),
     };

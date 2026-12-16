@@ -1,7 +1,7 @@
 //! Embedded ECDSA P-256 CA state, issued certificate records, and join-token validation.
 
 use contracts::controller::{
-    EnrollRequest, JoinTokenSummary, PeerRole, RenewRequest, validate_node_id,
+    EnrollRequest, IssuedCertSummary, JoinTokenSummary, PeerRole, RenewRequest, validate_node_id,
 };
 use model::{Error, Result};
 use pki::{
@@ -53,6 +53,25 @@ pub struct IssuedCertRecord {
     pub pubkey_sha256: [u8; 32],
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cert_pem: String,
+}
+
+impl IssuedCertRecord {
+    /// Project public certificate metadata without raw PEM or any private material.
+    pub fn summary(&self, issuer_ca_sha256_pin: [u8; 32]) -> IssuedCertSummary {
+        IssuedCertSummary {
+            issuer_ca_sha256_pin,
+            serial: self.serial,
+            fingerprint: self.fingerprint,
+            role: self.role,
+            node_id: self.node_id.clone(),
+            dns_names: self.dns_names.clone(),
+            ip_addrs: self.ip_addrs.clone(),
+            issued_at_ms: self.issued_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            revoked: self.revoked,
+            pubkey_sha256: self.pubkey_sha256,
+        }
+    }
 }
 
 /// Persisted enrollment binding for idempotent `(token_id, pubkey_sec1)` retries.

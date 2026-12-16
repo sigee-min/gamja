@@ -2,7 +2,9 @@ use crate::audit::AuditInput;
 use contracts::{
     SecretString,
     agent::NodeState,
-    controller::{AuditEntry, ControlDomainRevisions},
+    controller::{
+        AuditEntry, ControlDomainRevisions, IssuedCertSummary, PeerRole, RevokeCertStatus,
+    },
     events::mask_secret,
     ops::{
         ControllerExternalAuthUpsertReq, ExternalAuthConfig, ExternalAuthRuntimeConfig,
@@ -18,6 +20,32 @@ use transport::control::GroupPromotionResult;
 
 const fn default_cluster_epoch() -> u64 {
     1
+}
+
+/// Boxed payload for [`super::ControllerCommand::RevokeCert`].
+///
+/// Requires an exact match against the active cluster CA (`issuer_ca_sha256_pin`)
+/// and the persisted issuance record (`serial`, `role`, `node_id`, `fingerprint`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeCertCmd {
+    pub issuer_ca_sha256_pin: [u8; 32],
+    pub serial: u64,
+    pub role: PeerRole,
+    pub node_id: String,
+    pub fingerprint: [u8; 16],
+    pub audit: AuditInput,
+}
+
+/// Authenticated source peer certificate serialized with `RenewCert` at commit time
+/// so renewal eligibility is checked atomically against concurrent revocation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenewSourceCert {
+    pub serial: u64,
+    pub fingerprint: [u8; 16],
+    pub role: PeerRole,
+    pub node_id: String,
 }
 
 /// Boxed payload for [`super::ControllerCommand::RestoreGroupQuorum`].
@@ -350,6 +378,14 @@ pub enum ApplyOutcome {
         audit: Box<AuditEntry>,
         policy: Box<contracts::controller::PlacementPolicyRecord>,
     },
+    /// Deterministic outcome of `RevokeCert`, committed atomically with any audit entry.
+    CertRevoked {
+        revision: u64,
+        status: RevokeCertStatus,
+        cert: Box<IssuedCertSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditEntry>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,7 +460,10 @@ impl ApplyOutcome {
         match self {
             Self::Rejected { kind, message } => Err(kind.into_error(message.clone())),
             Self::Batch(items) => items.iter().try_for_each(Self::ensure_success),
-            Self::Ok { .. } | Self::Placement { .. } | Self::HookUpserted { .. } => Ok(()),
+            Self::Ok { .. }
+            | Self::Placement { .. }
+            | Self::HookUpserted { .. }
+            | Self::CertRevoked { .. } => Ok(()),
         }
     }
 
@@ -436,7 +475,10 @@ impl ApplyOutcome {
             | Self::HookUpserted {
                 revision, audit, ..
             } => Ok((revision, Some(*audit))),
-            Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),
+            Self::Ok { revision, audit }
+            | Self::CertRevoked {
+                revision, audit, ..
+            } => Ok((revision, audit.map(|b| *b))),
             Self::Rejected { kind, message } => Err(kind.into_error(message)),
             Self::Batch(items) => {
                 let mut last_ok = (0u64, None);

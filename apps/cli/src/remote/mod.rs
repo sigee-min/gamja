@@ -22,8 +22,8 @@ use cluster_ops::{cmd_gc, cmd_node, cmd_repl};
 use contracts::{
     agent::AgentAdmin,
     controller::{
-        AdminOpKind, AdminOpRequest, AgentRecord, AuditListRequest, JoinTokenSpec, PeerRole,
-        validate_node_id,
+        AdminOpKind, AdminOpRequest, AgentRecord, AuditListRequest, IssuedCertListRequest,
+        JoinTokenSpec, PeerRole, RevokeCertRequest, validate_node_id,
     },
 };
 use model::{Error, Result, env};
@@ -322,6 +322,7 @@ pub fn run_command(
         RemoteCommand::Status => unreachable!("handled above"),
         RemoteCommand::Nodes => cmd_nodes(&conn, format),
         RemoteCommand::JoinToken => cmd_join_token(&conn, &rest, format),
+        RemoteCommand::Cert => cmd_cert(&conn, &rest, format),
         RemoteCommand::Audit => cmd_audit(&conn, &rest, format),
         RemoteCommand::Node => cmd_node(&conn, &rest, format),
         RemoteCommand::Repl => cmd_repl(&conn, &rest, format),
@@ -507,6 +508,133 @@ fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
     }
 }
 
+fn parse_cert_list_request(args: &[OsString]) -> Result<IssuedCertListRequest> {
+    let mut req = IssuedCertListRequest::default();
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--serial" => {
+                req.serial = Some(cursor.next_num("--serial requires a certificate serial")?)
+            }
+            "--role" => req.role = Some(parse_role(cursor.next_str("--role requires a role")?)?),
+            "--node-id" => {
+                let id = cursor.next_string("--node-id requires a value")?;
+                validate_node_id(&id)?;
+                req.node_id = Some(id);
+            }
+            "--revoked" => {
+                if req.revoked == Some(false) {
+                    return Err(Error::InvalidArgument(
+                        "cannot combine --revoked and --active".into(),
+                    ));
+                }
+                req.revoked = Some(true);
+            }
+            "--active" => {
+                if req.revoked == Some(true) {
+                    return Err(Error::InvalidArgument(
+                        "cannot combine --revoked and --active".into(),
+                    ));
+                }
+                req.revoked = Some(false);
+            }
+            "--after-serial" => {
+                req.after_serial = cursor.next_num("--after-serial requires a serial number")?;
+            }
+            "--limit" => req.limit = cursor.next_num("--limit requires a count")?,
+            _ => return Err(Error::InvalidArgument("unknown cert list flag".into())),
+        }
+    }
+    req.validate()?;
+    Ok(req)
+}
+
+fn parse_cert_revoke_args(args: &[OsString]) -> Result<(RevokeCertRequest, Option<String>)> {
+    let mut serial: Option<u64> = None;
+    let mut issuer_pin: Option<[u8; 32]> = None;
+    let mut role: Option<PeerRole> = None;
+    let mut node_id: Option<String> = None;
+    let mut fingerprint: Option<[u8; 16]> = None;
+    let mut reason: Option<String> = None;
+    let mut request_id: Option<String> = None;
+    let mut cursor = ArgCursor::new(args);
+    while let Some(flag) = cursor.next_flag()? {
+        match flag {
+            "--serial" => serial = Some(cursor.next_num("--serial requires a certificate serial")?),
+            "--issuer-pin" => {
+                let raw = cursor.next_str("--issuer-pin requires a 64-hex CA SHA-256 pin")?;
+                issuer_pin = Some(decode_hex::<32>(
+                    raw,
+                    "invalid 64-hex issuer CA SHA-256 pin",
+                )?);
+            }
+            "--role" => role = Some(parse_role(cursor.next_str("--role requires a role")?)?),
+            "--node-id" => {
+                let id = cursor.next_string("--node-id requires a value")?;
+                validate_node_id(&id)?;
+                node_id = Some(id);
+            }
+            "--fingerprint" => {
+                let raw =
+                    cursor.next_str("--fingerprint requires a 32-hex certificate fingerprint")?;
+                fingerprint = Some(decode_hex::<16>(
+                    raw,
+                    "invalid 32-hex certificate fingerprint",
+                )?);
+            }
+            "--reason" => reason = Some(cursor.next_string("--reason requires text")?),
+            "--request-id" => {
+                let rid = cursor.next_string("--request-id requires a value")?;
+                contracts::controller::validate_request_id(&rid)?;
+                request_id = Some(rid);
+            }
+            _ => return Err(Error::InvalidArgument("unknown cert revoke flag".into())),
+        }
+    }
+    let req = RevokeCertRequest {
+        issuer_ca_sha256_pin: issuer_pin.ok_or(Error::InvalidArgument(
+            "cert revoke requires --issuer-pin <64hex>".into(),
+        ))?,
+        serial: serial.ok_or(Error::InvalidArgument(
+            "cert revoke requires --serial <n>".into(),
+        ))?,
+        role: role.ok_or(Error::InvalidArgument(
+            "cert revoke requires --role <role>".into(),
+        ))?,
+        node_id: node_id.ok_or(Error::InvalidArgument(
+            "cert revoke requires --node-id <id>".into(),
+        ))?,
+        fingerprint: fingerprint.ok_or(Error::InvalidArgument(
+            "cert revoke requires --fingerprint <32hex>".into(),
+        ))?,
+        reason,
+    };
+    req.validate()?;
+    Ok((req, request_id))
+}
+
+fn cmd_cert(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
+    let ctrl = conn.connect_controller()?;
+    match args {
+        [sub, rest @ ..] if sub == "list" => {
+            let req = parse_cert_list_request(rest)?;
+            let reply = ctrl.list_issued_certs(&req)?;
+            print_output(format, &reply)
+        }
+        [sub, rest @ ..] if sub == "revoke" => {
+            let (req, request_id) = parse_cert_revoke_args(rest)?;
+            let reply = match request_id.as_deref() {
+                Some(rid) => ctrl.revoke_cert_with_request_id(&req, rid)?,
+                None => ctrl.revoke_cert(&req)?,
+            };
+            print_output(format, &reply)
+        }
+        _ => Err(Error::InvalidArgument(
+            "usage: gamja cert <list [--serial n] [--role role] [--node-id id] [--revoked|--active] [--after-serial n] [--limit n] | revoke --serial n --issuer-pin 64hex --role role --node-id id --fingerprint 32hex [--reason text] [--request-id id]>".into(),
+        )),
+    }
+}
+
 fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let ctrl = conn.connect_controller()?;
     let mut after_seq: u64 = 0;
@@ -636,6 +764,70 @@ mod tests {
         assert!(
             parse_join_token_issue_spec(&OsString::from("s3"), &os(&["--bogus", "1"])).is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_cert_list_and_revoke_cli_flags() -> Result<()> {
+        let list = parse_cert_list_request(&os(&[
+            "--serial",
+            "7",
+            "--role",
+            "gw-s3",
+            "--node-id",
+            "gw-s3-1",
+            "--revoked",
+            "--limit",
+            "16",
+        ]))?;
+        assert_eq!(list.serial, Some(7));
+        assert_eq!(list.role, Some(PeerRole::GatewayS3));
+        assert_eq!(list.node_id.as_deref(), Some("gw-s3-1"));
+        assert_eq!(list.revoked, Some(true));
+        assert_eq!(list.limit, 16);
+        assert!(parse_cert_list_request(&os(&["--revoked", "--active"])).is_err());
+
+        let pin_hex = "aa".repeat(32);
+        let fp_hex = "bb".repeat(16);
+        let (revoke, rid) = parse_cert_revoke_args(&os(&[
+            "--serial",
+            "9",
+            "--issuer-pin",
+            &pin_hex,
+            "--role",
+            "agent",
+            "--node-id",
+            "agent-01",
+            "--fingerprint",
+            &fp_hex,
+            "--reason",
+            "host retired",
+            "--request-id",
+            "rev-req-9",
+        ]))?;
+        assert_eq!(revoke.serial, 9);
+        assert_eq!(revoke.issuer_ca_sha256_pin, [0xaa; 32]);
+        assert_eq!(revoke.role, PeerRole::Agent);
+        assert_eq!(revoke.node_id, "agent-01");
+        assert_eq!(revoke.fingerprint, [0xbb; 16]);
+        assert_eq!(revoke.reason.as_deref(), Some("host retired"));
+        assert_eq!(rid.as_deref(), Some("rev-req-9"));
+
+        // Missing any required target identifier fails closed.
+        assert!(
+            parse_cert_revoke_args(&os(&[
+                "--serial",
+                "9",
+                "--issuer-pin",
+                &pin_hex,
+                "--role",
+                "agent",
+                "--node-id",
+                "agent-01",
+            ]))
+            .is_err()
+        );
+        assert!(parse_cert_revoke_args(&os(&["--unknown", "1"])).is_err());
         Ok(())
     }
 

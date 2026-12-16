@@ -81,6 +81,7 @@ pub(in crate::store) struct TopologySnapshot {
     pub(in crate::store) placement_policies: PersistentMap<Arc<str>, Arc<PlacementPolicyRecord>>,
     pub(in crate::store) issued_certs_count: usize,
     pub(in crate::store) autopilot_certs: PersistentMap<[u8; 16], Arc<RegisteredAutopilotCert>>,
+    pub(in crate::store) revoked_cert_fingerprints: PersistentMap<[u8; 16], u64>,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
     pub(in crate::store) delta_ring: EphemeralDeltaRing,
 }
@@ -101,6 +102,7 @@ impl Default for TopologySnapshot {
             placement_policies: PersistentMap::new(),
             issued_certs_count: 0,
             autopilot_certs: PersistentMap::new(),
+            revoked_cert_fingerprints: PersistentMap::new(),
             feature_gate: Arc::new(default_cluster_feature_gate()),
             delta_ring: EphemeralDeltaRing::default(),
         }
@@ -120,6 +122,7 @@ pub(in crate::store) struct TopologySnapshotDelta {
     pub(in crate::store) upsert_policies: Vec<PlacementPolicyRecord>,
     pub(in crate::store) issued_certs_count: Option<usize>,
     pub(in crate::store) autopilot_certs: Vec<([u8; 16], RegisteredAutopilotCert)>,
+    pub(in crate::store) revoked_cert_fingerprints: Vec<([u8; 16], u64)>,
     pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
 }
 
@@ -139,6 +142,8 @@ impl TopologySnapshotDelta {
             self.issued_certs_count = Some(cnt);
         }
         self.autopilot_certs.extend(other.autopilot_certs);
+        self.revoked_cert_fingerprints
+            .extend(other.revoked_cert_fingerprints);
         if let Some(gate) = other.feature_gate {
             self.feature_gate = Some(gate);
         }
@@ -188,6 +193,9 @@ impl TopologySnapshot {
         }
         for (fingerprint, cert) in delta.autopilot_certs {
             self.autopilot_certs.insert(fingerprint, Arc::new(cert));
+        }
+        for (fingerprint, serial) in delta.revoked_cert_fingerprints {
+            self.revoked_cert_fingerprints.insert(fingerprint, serial);
         }
         apply_arc_map_delta(
             &mut self.placement_policies,

@@ -71,11 +71,21 @@ impl<'a> AdminOpContext<'a> {
 /// Most replies are prepared up front. Merged records must come from apply.
 pub(crate) trait GuardedReply {
     fn respond(&self, committed: &ApplyOutcome) -> ControllerHttpResponse;
+
+    fn cache_json(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 impl<T: Serialize> GuardedReply for T {
     fn respond(&self, _: &ApplyOutcome) -> ControllerHttpResponse {
         ok_json(self)
+    }
+
+    fn cache_json(&self) -> Result<Option<String>> {
+        serde_json::to_string(self)
+            .map(Some)
+            .map_err(Error::backend)
     }
 }
 
@@ -154,7 +164,7 @@ pub(crate) fn run_guarded_op_dedup<Req, Resp>(
 ) -> ControllerHttpResponse
 where
     Req: Serialize,
-    Resp: Serialize,
+    Resp: GuardedReply,
 {
     if let Err(err) = validate(&mut input.req) {
         return error_response(err);
@@ -189,9 +199,9 @@ where
     let command = match (input.request_id, dedup_digest) {
         (Some(rid), Some(digest)) => {
             let reply_json = if mutation.cache_reply {
-                match serde_json::to_string(&mutation.reply) {
-                    Ok(json) => Some(json),
-                    Err(err) => return error_response(Error::backend(err)),
+                match mutation.reply.cache_json() {
+                    Ok(json) => json,
+                    Err(err) => return error_response(err),
                 }
             } else {
                 None
@@ -225,6 +235,20 @@ pub(crate) fn lookup_dedup_http_response(
     }
     if let Err(err) = cached.outcome.ensure_success() {
         return Some(error_response(err));
+    }
+    if let ApplyOutcome::CertRevoked {
+        status,
+        cert,
+        audit,
+        ..
+    } = cached.outcome
+    {
+        return Some(ok_json(&contracts::controller::RevokeCertReply {
+            status,
+            cert: *cert,
+            audit_seq: audit.as_ref().map(|entry| entry.seq),
+            audit_hash: audit.as_ref().map(|entry| entry.entry_hash),
+        }));
     }
     Some(match cached.reply_json {
         Some(json) => ControllerHttpResponse::json(200, json.into_bytes()),

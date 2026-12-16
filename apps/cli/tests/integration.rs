@@ -1026,3 +1026,184 @@ fn branch_cli_signs_stack_lifecycle_without_an_admin_peer() {
     }
     server.join().unwrap();
 }
+
+#[test]
+fn cli_cert_list_and_revoke_commands_round_trip_over_controller_mtls() {
+    use contracts::controller::{
+        IssuedCertListReply, IssuedCertListRequest, IssuedCertSummary, RevokeCertReply,
+        RevokeCertRequest, RevokeCertStatus,
+    };
+    use transport::{
+        ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, start_controller_tls,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut pki = TestPki::new("cli-cert-cmd-test");
+    let ca_pin = pki::cert_pem_sha256_pin(&pki.ca_pem).unwrap();
+    let (srv_cert, srv_key) = pki.issue(PeerRole::Controller, "ctrl-1");
+    let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "ops-cli-1");
+    let pki_dir = dir.path().join("cli-pki");
+    write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
+
+    let revoked = Arc::new(Mutex::new(false));
+    let seen_revoke = Arc::new(Mutex::new(None::<(RevokeCertRequest, Option<String>)>));
+    let rev_flag = Arc::clone(&revoked);
+    let seen_flag = Arc::clone(&seen_revoke);
+    let fp = [0x42u8; 16];
+    let pk_hash = [0x99u8; 32];
+
+    let handler: Arc<ControllerHandler> = Arc::new(move |req: ControllerHttpRequest| {
+        let rev_flag = Arc::clone(&rev_flag);
+        let seen_flag = Arc::clone(&seen_flag);
+        Box::pin(async move {
+            let peer = req.peer.expect("mTLS peer required");
+            assert_eq!(peer.role, PeerRole::CliAdmin);
+            match req.path.as_str() {
+                "/v1/ctrl/certs/list" => {
+                    let parsed: IssuedCertListRequest =
+                        serde_json::from_slice(&req.body).unwrap_or_default();
+                    assert_eq!(parsed.node_id.as_deref(), Some("agent-disp-1"));
+                    let reply = IssuedCertListReply {
+                        issuer_ca_sha256_pin: ca_pin,
+                        certs: vec![IssuedCertSummary {
+                            issuer_ca_sha256_pin: ca_pin,
+                            serial: 7,
+                            fingerprint: fp,
+                            role: PeerRole::Agent,
+                            node_id: "agent-disp-1".into(),
+                            dns_names: vec!["localhost".into()],
+                            ip_addrs: vec!["127.0.0.1".into()],
+                            issued_at_ms: 1_700_000_000_000,
+                            expires_at_ms: 1_702_592_000_000,
+                            revoked: *rev_flag.lock(),
+                            pubkey_sha256: pk_hash,
+                        }],
+                        has_more: false,
+                    };
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                }
+                "/v1/ctrl/certs/revoke" => {
+                    let mut val: Value = serde_json::from_slice(&req.body).unwrap();
+                    let rid = val
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("request_id")
+                        .and_then(|v| v.as_str().map(str::to_owned));
+                    let parsed: RevokeCertRequest = serde_json::from_value(val).unwrap();
+                    *seen_flag.lock() = Some((parsed.clone(), rid));
+                    let mut guard = rev_flag.lock();
+                    let (status, audit_seq, audit_hash) = if *guard {
+                        (RevokeCertStatus::AlreadyRevoked, None, None)
+                    } else {
+                        *guard = true;
+                        (RevokeCertStatus::Revoked, Some(12), Some([0xab; 32]))
+                    };
+                    let reply = RevokeCertReply {
+                        status,
+                        cert: IssuedCertSummary {
+                            issuer_ca_sha256_pin: parsed.issuer_ca_sha256_pin,
+                            serial: parsed.serial,
+                            fingerprint: parsed.fingerprint,
+                            role: parsed.role,
+                            node_id: parsed.node_id,
+                            dns_names: vec!["localhost".into()],
+                            ip_addrs: vec!["127.0.0.1".into()],
+                            issued_at_ms: 1_700_000_000_000,
+                            expires_at_ms: 1_702_592_000_000,
+                            revoked: true,
+                            pubkey_sha256: pk_hash,
+                        },
+                        audit_seq,
+                        audit_hash,
+                    };
+                    ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
+                }
+                other => panic!("unexpected path {other}"),
+            }
+        })
+    });
+
+    let srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        &srv_cert,
+        &srv_key,
+        &pki.ca_pem,
+    )
+    .unwrap();
+    let ctrl_url = format!("https://{}", srv.address());
+
+    let run_cli = |args: &[&str]| -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_gamja"))
+            .args(args)
+            .env("GAMJA_CONTROLLER", &ctrl_url)
+            .env("GAMJA_PKI_DIR", &pki_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "gamja {args:?} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let listed = run_cli(&["cert", "list", "--node-id", "agent-disp-1"]);
+    let issuer_pin = listed["issuer_ca_sha256_pin"].as_str().unwrap().to_owned();
+    let cert_fp = listed["certs"][0]["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(listed["certs"][0]["serial"], 7);
+    assert_eq!(listed["certs"][0]["revoked"], false);
+
+    let first = run_cli(&[
+        "cert",
+        "revoke",
+        "--serial",
+        "7",
+        "--issuer-pin",
+        &issuer_pin,
+        "--role",
+        "agent",
+        "--node-id",
+        "agent-disp-1",
+        "--fingerprint",
+        &cert_fp,
+        "--reason",
+        "retired disposable cert",
+        "--request-id",
+        "cli-rev-req-7",
+    ]);
+    assert_eq!(first["status"], "revoked");
+    assert_eq!(first["cert"]["revoked"], true);
+    assert_eq!(first["audit_seq"], 12);
+
+    let (seen_req, seen_rid) = seen_revoke.lock().clone().unwrap();
+    assert_eq!(seen_req.serial, 7);
+    assert_eq!(seen_req.issuer_ca_sha256_pin, ca_pin);
+    assert_eq!(seen_req.fingerprint, fp);
+    assert_eq!(seen_req.reason.as_deref(), Some("retired disposable cert"));
+    assert_eq!(seen_rid.as_deref(), Some("cli-rev-req-7"));
+
+    let second = run_cli(&[
+        "cert",
+        "revoke",
+        "--serial",
+        "7",
+        "--issuer-pin",
+        &issuer_pin,
+        "--role",
+        "agent",
+        "--node-id",
+        "agent-disp-1",
+        "--fingerprint",
+        &cert_fp,
+    ]);
+    assert_eq!(second["status"], "already_revoked");
+
+    let listed_after = run_cli(&["cert", "list", "--node-id", "agent-disp-1"]);
+    assert_eq!(listed_after["certs"][0]["revoked"], true);
+
+    srv.shutdown().unwrap();
+}

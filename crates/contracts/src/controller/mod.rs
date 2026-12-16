@@ -40,8 +40,10 @@ pub use delta_wire::{
 };
 pub use drain::{DrainNodeReply, DrainNodeRequest};
 pub use pki::{
-    EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
-    RenewReply, RenewRequest, RevokeJoinTokenRequest,
+    EnrollK8sRequest, EnrollReply, EnrollRequest, IssuedCertListReply, IssuedCertListRequest,
+    IssuedCertSummary, IssuedJoinToken, JoinTokenSpec, JoinTokenSummary,
+    MAX_ISSUED_CERT_LIST_LIMIT, MAX_REVOKE_REASON_BYTES, RenewReply, RenewRequest, RevokeCertReply,
+    RevokeCertRequest, RevokeCertStatus, RevokeJoinTokenRequest,
 };
 pub use topology::{
     AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot,

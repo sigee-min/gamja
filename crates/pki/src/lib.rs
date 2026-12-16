@@ -42,7 +42,8 @@ pub use tls::{
 };
 pub use token::{JoinToken, hash_join_secret, verify_join_secret};
 pub use x509::{
-    cert_expiry_secs, cert_not_after_unix_secs, extract_peer_principal, parse_spiffe_uri,
+    LeafCertIdentity, cert_expiry_secs, cert_not_after_unix_secs, cert_subject_dn_der,
+    extract_leaf_cert_identity, extract_peer_principal, leaf_cert_identity, parse_spiffe_uri,
     peer_principal, peer_principal_from_chain,
 };
 

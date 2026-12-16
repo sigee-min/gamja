@@ -2,7 +2,7 @@ use super::super::{PeerConnection, ServerState, dispatch::serve_http_connection}
 use crate::{http_server::wait_for_shutdown_signal, rpc::tcp_mux};
 use arc_swap::ArcSwap;
 use model::Result;
-use pki::extract_peer_principal;
+use pki::extract_leaf_cert_identity;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
 
@@ -50,10 +50,11 @@ pub(super) async fn accept_tls_connection(
         .peer_certificates()
         .and_then(|chain| chain.first())
     {
-        Some(cert) => match extract_peer_principal(cert.as_ref()) {
-            Ok(principal) => Some(PeerConnection {
-                fingerprint: principal.fingerprint,
-                principal,
+        Some(cert) => match extract_leaf_cert_identity(cert.as_ref()) {
+            Ok(identity) => Some(PeerConnection {
+                fingerprint: identity.principal.fingerprint,
+                principal: identity.principal.clone(),
+                cert_identity: Some(identity),
             }),
             Err(_) if !allow_unauthenticated_client => None,
             Err(_) => {
