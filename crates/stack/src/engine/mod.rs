@@ -23,7 +23,7 @@ pub use graph::ResourceGraph;
 pub use plan::{drift, plan};
 pub use state::{
     DeploymentRecord, InventoryItem, JournalEntry, Lease, LeaseIntent, Pending, PendingOp,
-    Retirement, StackStatePort, StackTarget,
+    Retirement, StackBranchBinding, StackStatePort, StackTarget,
 };
 pub use types::{
     AppliedChange, ApplyOptions, ApplyReport, Change, ChangeAction, ChangeReason,

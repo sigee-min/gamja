@@ -375,6 +375,12 @@ impl Db<'_> {
                         return Err(StateError::NotEmpty);
                     }
                 }
+                if self
+                    .get(&stack::registry::Key::StackBranch.sk(self.t))?
+                    .is_some()
+                {
+                    return Err(StateError::NotEmpty);
+                }
                 actions = self.drop_spec(&h);
                 remove = true;
             }
@@ -459,10 +465,15 @@ impl Db<'_> {
         let prefix = self.prefix(kinds[idx]);
         let (items, next) = self.page(&prefix, cursor.as_deref().filter(|s| *s != prefix), 24)?;
         let next = next.or_else(|| kinds.get(idx + 1).map(|k| self.prefix(k)));
-        let rows = items
+        let mut rows = items
             .iter()
             .map(|i| unpack::<Row>(payload(i)?))
-            .collect::<Result<_>>()?;
+            .collect::<Result<Vec<_>>>()?;
+        if cursor.is_none()
+            && let Some(bytes) = self.get(&stack::registry::Key::StackBranch.sk(self.t))?
+        {
+            rows.push(unpack::<Row>(&bytes)?);
+        }
         if self.header()?.map(|v| v.revision).unwrap_or_default() != h.revision {
             return Err(storage("deployment changed during read"));
         }

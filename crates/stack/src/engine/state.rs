@@ -144,6 +144,38 @@ pub struct Retirement {
     pub old: InventoryItem,
 }
 
+/// Durable ownership binding between a branch deployment record and its CoW stack branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum StackBranchBinding {
+    /// Write-ahead create intent persisted before calling `StackBranchPort::create`.
+    PendingCreate {
+        name: String,
+        members_digest: Digest,
+    },
+    /// Confirmed ownership of the stack branch identified by its server-minted `stack_id`.
+    Owned { name: String, stack_id: String },
+}
+
+impl StackBranchBinding {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::PendingCreate { name, .. } | Self::Owned { name, .. } => name,
+        }
+    }
+
+    pub fn stack_id(&self) -> Option<&str> {
+        match self {
+            Self::PendingCreate { .. } => None,
+            Self::Owned { stack_id, .. } => Some(stack_id),
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self, Self::PendingCreate { .. })
+    }
+}
+
 /// Write-ahead journal mutation applied atomically to a [`DeploymentRecord`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "entry", rename_all = "camelCase")]
@@ -175,6 +207,18 @@ pub enum JournalEntry {
         addr: ResourceAddr,
         id: PhysicalId,
     },
+    /// Persist a write-ahead create intent before calling `StackBranchPort::create`.
+    StackBranchPendingCreate {
+        name: String,
+        members_digest: Digest,
+    },
+    /// Record the server-minted `stack_id` once created or crash-recovered.
+    StackBranchOwned {
+        name: String,
+        stack_id: String,
+    },
+    /// Clear the stack-branch binding after the stack branch has been deleted or aborted.
+    StackBranchCleared,
 }
 
 /// Persisted deployment record for one [`StackTarget`].
@@ -184,6 +228,8 @@ pub struct DeploymentRecord {
     pub generation: u64,
     pub spec_digest: Digest,
     pub applied_digest: Digest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stack_branch: Option<StackBranchBinding>,
     #[serde(serialize_with = "inventory_serde::serialize")]
     inventory: BTreeMap<ResourceAddr, InventoryItem>,
     #[serde(serialize_with = "serialize_rows")]
@@ -207,6 +253,8 @@ struct RecordWire {
     generation: u64,
     spec_digest: Digest,
     applied_digest: Digest,
+    #[serde(default)]
+    stack_branch: Option<StackBranchBinding>,
     #[serde(deserialize_with = "inventory_serde::deserialize")]
     inventory: BTreeMap<ResourceAddr, InventoryItem>,
     pending: Vec<Pending>,
@@ -221,6 +269,7 @@ impl TryFrom<RecordWire> for DeploymentRecord {
             generation: wire.generation,
             spec_digest: wire.spec_digest,
             applied_digest: wire.applied_digest,
+            stack_branch: wire.stack_branch,
             inventory: wire.inventory,
             ..Self::default()
         };
@@ -272,15 +321,30 @@ impl DeploymentRecord {
         pending: Vec<Pending>,
         retiring: Vec<Retirement>,
     ) -> Result<Self, StateError> {
+        Self::from_rows_with_branch(inventory, pending, retiring, None)
+    }
+
+    /// Rebuild a checked deployment record including an optional stack-branch ownership binding.
+    pub fn from_rows_with_branch(
+        inventory: BTreeMap<ResourceAddr, InventoryItem>,
+        pending: Vec<Pending>,
+        retiring: Vec<Retirement>,
+        stack_branch: Option<StackBranchBinding>,
+    ) -> Result<Self, StateError> {
         RecordWire {
             generation: 0,
             spec_digest: Digest::default(),
             applied_digest: Digest::default(),
+            stack_branch,
             inventory,
             pending,
             retiring,
         }
         .try_into()
+    }
+
+    pub fn stack_branch(&self) -> Option<&StackBranchBinding> {
+        self.stack_branch.as_ref()
     }
 
     pub fn inventory(&self) -> &BTreeMap<ResourceAddr, InventoryItem> {
@@ -391,6 +455,46 @@ impl DeploymentRecord {
                 if self.retiring.remove(&(addr.clone(), id.clone())).is_some() {
                     self.owners.remove(&(addr.kind, id));
                 }
+            }
+            JournalEntry::StackBranchPendingCreate {
+                name,
+                members_digest,
+            } => {
+                if name.is_empty() || members_digest.as_str().is_empty() {
+                    return Err(StateError::Storage(
+                        "empty stack branch name or members digest".into(),
+                    ));
+                }
+                if matches!(self.stack_branch, Some(StackBranchBinding::Owned { .. })) {
+                    return Err(StateError::Storage(
+                        "cannot record create intent while stack branch is already owned".into(),
+                    ));
+                }
+                self.stack_branch = Some(StackBranchBinding::PendingCreate {
+                    name,
+                    members_digest,
+                });
+            }
+            JournalEntry::StackBranchOwned { name, stack_id } => {
+                if name.is_empty() || stack_id.is_empty() {
+                    return Err(StateError::Storage(
+                        "empty stack branch name or stack_id".into(),
+                    ));
+                }
+                if let Some(StackBranchBinding::Owned {
+                    name: existing_name,
+                    stack_id: existing_id,
+                }) = &self.stack_branch
+                    && (existing_name != &name || existing_id != &stack_id)
+                {
+                    return Err(StateError::Storage(
+                        "cannot overwrite existing stack branch ownership".into(),
+                    ));
+                }
+                self.stack_branch = Some(StackBranchBinding::Owned { name, stack_id });
+            }
+            JournalEntry::StackBranchCleared => {
+                self.stack_branch = None;
             }
         }
         Ok(())

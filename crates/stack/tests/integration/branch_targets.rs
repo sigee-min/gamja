@@ -12,19 +12,21 @@ use parking_lot::Mutex;
 use serde_json::json;
 use stack::{
     deploy::{
-        BranchDeployClient, DeployError, deploy_branch, destroy_branch, drift_branch, plan_branch,
+        BranchDeployClient, DeployError, StackBranchOwnershipError, deploy_branch, destroy_branch,
+        drift_branch, plan_branch,
     },
     engine::{
-        self, ApplyOptions, ApplyReport, DeletionPolicy, DeploymentRecord, DriverRegistry,
-        EngineError, JournalEntry, PhysicalId, PhysicalName, Plan, PlanError, PlanOptions,
-        ResourceAddr, ResourceGraph, ResourceKind, StackStatePort, StackTarget, StateError,
+        self, ApplyOptions, ApplyReport, DEFAULT_LEASE_TTL, DeletionPolicy, DeploymentRecord,
+        DriverRegistry, EngineError, JournalEntry, Lease, LeaseIntent, PhysicalId, PhysicalName,
+        Plan, PlanError, PlanOptions, ResourceAddr, ResourceGraph, ResourceKind,
+        StackBranchBinding, StackStatePort, StackTarget, StateError,
     },
     lower::{MainTarget, TargetResolver, lower},
     outputs::Outputs,
     spec::{SpecErrorKind, ValidatedStack, parse_toml, validate, validate_for_branch},
     target::{
         BranchName, BranchTarget, ResolverOptions, SUPPORTED_BRANCH_MEMBER_KINDS, Target,
-        branch_physical_name, collect_branch_members, stack_branch_name,
+        branch_physical_name, collect_branch_members, parse_stack_branch_name, stack_branch_name,
     },
     test_support::{fake::FakeCluster, memory_state::InMemoryStackState},
 };
@@ -121,8 +123,8 @@ fn main_record_for(stack: &ValidatedStack) -> DeploymentRecord {
     record
 }
 
-fn fake_stack_ref(name: &str, members: &[MemberSpec]) -> StackRef {
-    let stack_id = "01JBRANCHTEST0000000000001".to_owned();
+fn fake_stack_ref_with_id(name: &str, stack_id: &str, members: &[MemberSpec]) -> StackRef {
+    let stack_id = stack_id.to_owned();
     let members = members
         .iter()
         .enumerate()
@@ -154,6 +156,10 @@ fn fake_stack_ref(name: &str, members: &[MemberSpec]) -> StackRef {
     }
 }
 
+fn fake_stack_ref(name: &str, members: &[MemberSpec]) -> StackRef {
+    fake_stack_ref_with_id(name, "01JBRANCHTEST0000000000001", members)
+}
+
 #[test]
 fn branch_name_and_target_parsing() {
     for valid in ["a", "pr-1", "feat-123", "12345678901234567890"] {
@@ -175,16 +181,106 @@ fn branch_name_and_target_parsing() {
         "pr_1",
         "pr.1",
         "pr/1",
+        "-pr",
+        "pr-",
+        "-",
+        "--",
+        "x--y",
+        "a--b-c",
         "123456789012345678901", // 21 chars
     ] {
         assert!(BranchName::parse(bad).is_err(), "expected error for {bad}");
     }
-    for bad_target in ["", "pr-1", "branches/pr-1", "branch/", "branch/main"] {
+    for bad_target in [
+        "",
+        "pr-1",
+        "branches/pr-1",
+        "branch/",
+        "branch/main",
+        "branch/x--y",
+        "branch/-pr",
+        "branch/pr-",
+    ] {
         assert!(
             Target::parse(bad_target).is_err(),
             "expected error for {bad_target}"
         );
     }
+
+    // Unambiguous stack-branch name parsing, including the colliding pair:
+    // stack "app" + branch "x--y" is rejected, while stack "app--x" + branch "y" parses uniquely.
+    assert!(BranchName::parse("x--y").is_err());
+    let y = BranchName::parse("y").unwrap();
+    let canonical = stack_branch_name("app--x", &y);
+    assert_eq!(canonical, "app--x--y");
+    assert_eq!(
+        parse_stack_branch_name(&canonical).unwrap(),
+        ("app--x", y.clone())
+    );
+    assert_eq!(
+        parse_stack_branch_name("app---y").unwrap(),
+        ("app-", y.clone())
+    );
+    for bad_sb in [
+        "",
+        "pr-1",
+        "--pr-1",
+        "shop--",
+        "shop--main",
+        "shop---",
+        "shop--a--",
+    ] {
+        assert!(
+            parse_stack_branch_name(bad_sb).is_err(),
+            "expected parse_stack_branch_name error for {bad_sb}"
+        );
+    }
+
+    // BranchTarget::resolve rejects names without the expected stack prefix or from another stack.
+    let app_spec = validated(
+        r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "app"
+account = "acme"
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+"#,
+    );
+    let app_main = main_record_for(&app_spec);
+    let app_x_spec = validated(
+        r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "app--x"
+account = "acme"
+[tables.orders]
+partitionKey = { name = "pk", type = "S" }
+"#,
+    );
+    let app_x_main = main_record_for(&app_x_spec);
+    let colliding_ref = fake_stack_ref(
+        "app--x--y",
+        &[MemberSpec::new(MemberService::Table, "orders")],
+    );
+    assert!(
+        BranchTarget::resolve(&app_spec, &app_main, &colliding_ref).is_err(),
+        "stack 'app' must reject stack branch 'app--x--y'"
+    );
+    let resolved_app_x = BranchTarget::resolve(&app_x_spec, &app_x_main, &colliding_ref).unwrap();
+    assert_eq!(resolved_app_x.target(), Target::Branch(y));
+
+    let unprefixed_ref = fake_stack_ref("pr-1", &[MemberSpec::new(MemberService::Table, "orders")]);
+    assert!(
+        BranchTarget::resolve(&app_spec, &app_main, &unprefixed_ref).is_err(),
+        "BranchTarget::resolve must not accept a stack branch name without '<stack>--' prefix"
+    );
+    let other_stack_ref = fake_stack_ref(
+        "other--pr-1",
+        &[MemberSpec::new(MemberService::Table, "orders")],
+    );
+    assert!(
+        BranchTarget::resolve(&app_spec, &app_main, &other_stack_ref).is_err(),
+        "BranchTarget::resolve must reject a stack branch belonging to another stack"
+    );
 }
 
 #[test]
@@ -626,7 +722,12 @@ source = { sqs = { queue = "jobs" } }
 
 #[derive(Clone, Default)]
 struct Faults {
+    fail_before_create_stack_branch: Arc<Mutex<bool>>,
+    race_foreign_before_create: Arc<Mutex<Option<String>>>,
+    fail_journal_stack_branch_owned: Arc<Mutex<bool>>,
+    fail_apply_before_start: Arc<Mutex<bool>>,
     fail_delete_stack_branch: Arc<Mutex<bool>>,
+    fail_journal_stack_branch_cleared: Arc<Mutex<bool>>,
     fail_delete_deployment: Arc<Mutex<bool>>,
     fail_delete_id_once: Arc<Mutex<Option<PhysicalId>>>,
 }
@@ -639,6 +740,7 @@ struct InMemoryDeployClient {
     branches: Arc<Mutex<BTreeMap<String, StackRef>>>,
     calls: Arc<AtomicUsize>,
     branch_creates: Arc<AtomicUsize>,
+    next_branch_id: Arc<AtomicUsize>,
     faults: Faults,
 }
 
@@ -654,6 +756,7 @@ impl InMemoryDeployClient {
             branches: Arc::default(),
             calls: Arc::default(),
             branch_creates: Arc::default(),
+            next_branch_id: Arc::new(AtomicUsize::new(1)),
             faults: Faults::default(),
         }
     }
@@ -706,6 +809,55 @@ impl BranchDeployClient for InMemoryDeployClient {
         self.state.load(target).await
     }
 
+    async fn acquire_deployment_lease(
+        &self,
+        target: &StackTarget,
+        manager: &str,
+        _destroy: bool,
+    ) -> Result<Lease, StateError> {
+        self.calls.fetch_add(1, SeqCst);
+        self.state
+            .acquire_lease(target, manager, LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+            .await
+    }
+
+    async fn release_deployment_lease(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+    ) -> Result<(), StateError> {
+        self.calls.fetch_add(1, SeqCst);
+        self.state.release_lease(target, lease).await
+    }
+
+    async fn journal_deployment(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+        entry: JournalEntry,
+    ) -> Result<(), StateError> {
+        self.calls.fetch_add(1, SeqCst);
+        if matches!(entry, JournalEntry::StackBranchOwned { .. }) {
+            let mut fail = self.faults.fail_journal_stack_branch_owned.lock();
+            if *fail {
+                *fail = false;
+                return Err(StateError::Storage(
+                    "simulated crash before recording stack_id".into(),
+                ));
+            }
+        }
+        if matches!(entry, JournalEntry::StackBranchCleared) {
+            let mut fail = self.faults.fail_journal_stack_branch_cleared.lock();
+            if *fail {
+                *fail = false;
+                return Err(StateError::Storage(
+                    "simulated crash before clearing stack branch binding".into(),
+                ));
+            }
+        }
+        self.state.journal(target, lease, entry).await
+    }
+
     async fn get_stack_branch(&self, name: &str) -> Result<Option<StackRef>, StackBranchError> {
         self.calls.fetch_add(1, SeqCst);
         Ok(self.branches.lock().get(name).cloned())
@@ -713,12 +865,28 @@ impl BranchDeployClient for InMemoryDeployClient {
 
     async fn create_stack_branch(&self, req: CreateStackReq) -> Result<StackRef, StackBranchError> {
         self.calls.fetch_add(1, SeqCst);
+        {
+            let mut fail = self.faults.fail_before_create_stack_branch.lock();
+            if *fail {
+                *fail = false;
+                return Err(StackBranchError::Internal(
+                    "simulated crash after writing create intent before create_stack_branch".into(),
+                ));
+            }
+        }
+        if let Some(foreign_id) = self.faults.race_foreign_before_create.lock().take() {
+            let foreign = fake_stack_ref_with_id(&req.name, &foreign_id, &req.members);
+            self.branches.lock().insert(req.name.clone(), foreign);
+            return Err(StackBranchError::StackExists(req.name));
+        }
         self.branch_creates.fetch_add(1, SeqCst);
         let mut map = self.branches.lock();
         if map.contains_key(&req.name) {
             return Err(StackBranchError::StackExists(req.name));
         }
-        let created = fake_stack_ref(&req.name, &req.members);
+        let seq = self.next_branch_id.fetch_add(1, SeqCst);
+        let stack_id = format!("01JBRANCHTEST{seq:013}");
+        let created = fake_stack_ref_with_id(&req.name, &stack_id, &req.members);
         map.insert(req.name, created.clone());
         Ok(created)
     }
@@ -767,6 +935,15 @@ impl BranchDeployClient for InMemoryDeployClient {
         destroy: bool,
     ) -> Result<ApplyReport, EngineError> {
         self.calls.fetch_add(1, SeqCst);
+        if !destroy {
+            let mut fail = self.faults.fail_apply_before_start.lock();
+            if *fail {
+                *fail = false;
+                return Err(EngineError::State(StateError::Storage(
+                    "simulated crash after recording stack_id before apply".into(),
+                )));
+            }
+        }
         if destroy && let Some(id) = self.faults.fail_delete_id_once.lock().take() {
             self.cluster.fail_next_delete(id);
         }
@@ -796,6 +973,7 @@ impl BranchDeployClient for InMemoryDeployClient {
         if !record.inventory().is_empty()
             || !record.pending().is_empty()
             || !record.retiring().is_empty()
+            || record.stack_branch().is_some()
         {
             return Err(StateError::NotEmpty);
         }
@@ -1004,4 +1182,409 @@ partitionKey = {{ name = "pk", type = "S" }}
         }
     );
     assert_eq!(client.live_ids(ResourceKind::Bucket), main_bucket_ids);
+}
+
+#[tokio::test]
+async fn stack_branch_ownership_rejection_colliding_pair_and_crash_recovery() {
+    let client = InMemoryDeployClient::new();
+    let opts = ResolverOptions::default();
+
+    // 1. Colliding pair: stack `app--x` + branch `y` owns `app--x--y`, while stack `app`
+    //    cannot parse branch `x--y` and cannot destroy `app--x--y`.
+    let app_x_spec = validated(
+        r#"
+apiVersion = "stack.gamja.io/v1alpha1"
+name = "app--x"
+account = "acme"
+[tables.app-orders]
+partitionKey = { name = "pk", type = "S" }
+[functions.app-worker]
+runtime = "js"
+handler = "index.handler"
+code = { bucket = "code", key = "worker.zip" }
+"#,
+    );
+    client.deploy_main(&app_x_spec).await;
+    assert!(BranchName::parse("x--y").is_err());
+    let branch_y = BranchName::parse("y").unwrap();
+    let deployed_y = deploy_branch(&client, &app_x_spec, &branch_y, "cli", &opts)
+        .await
+        .unwrap();
+    let owned_y_id = deployed_y.stack_branch.as_ref().unwrap().stack_id.clone();
+    assert_eq!(deployed_y.stack_branch.as_ref().unwrap().name, "app--x--y");
+    let rec_y = client
+        .state
+        .load(&StackTarget::new(
+            ACCOUNT,
+            "app--x",
+            branch_y.registry_target(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        rec_y.stack_branch(),
+        Some(&StackBranchBinding::Owned {
+            name: "app--x--y".into(),
+            stack_id: owned_y_id.clone(),
+        })
+    );
+    destroy_branch(&client, ACCOUNT, "app--x", &branch_y, "cli")
+        .await
+        .unwrap();
+    assert!(!client.branches.lock().contains_key("app--x--y"));
+
+    // 2. Pre-existing branch belonging to another deployment (even with matching members) is
+    //    rejected by deploy_branch, plan_branch, and destroy_branch with typed errors.
+    let shop_spec = validated(fixture_spec());
+    client.deploy_main(&shop_spec).await;
+    let branch = BranchName::parse("pr-1").unwrap();
+    let members = collect_branch_members(
+        &shop_spec,
+        &client
+            .state
+            .load(&StackTarget::new(ACCOUNT, "shop", "main"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let foreign_id = "01JFOREIGNBRANCH0000000001";
+    client.branches.lock().insert(
+        "shop--pr-1".into(),
+        fake_stack_ref_with_id("shop--pr-1", foreign_id, &members),
+    );
+
+    let err = plan_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingDeploymentRecord {
+                live_stack_id: foreign_id.into(),
+            },
+        }
+    );
+
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingDeploymentRecord {
+                live_stack_id: foreign_id.into(),
+            },
+        }
+    );
+    // Foreign branch untouched and no deployment record created.
+    assert_eq!(
+        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        foreign_id
+    );
+    let rec_absent = client
+        .state
+        .load(&StackTarget::new(ACCOUNT, "shop", branch.registry_target()))
+        .await
+        .unwrap();
+    assert_eq!(rec_absent.generation, 0);
+    assert!(rec_absent.stack_branch().is_none());
+
+    // destroy_branch refuses when a live stack branch exists without a deployment record.
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingDeploymentRecord {
+                live_stack_id: foreign_id.into(),
+            },
+        }
+    );
+    assert_eq!(
+        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        foreign_id
+    );
+
+    // 3. Remove foreign branch, test concurrent StackExists race during deploy_branch:
+    //    must clear PendingCreate intent and refuse to adopt the foreign branch on retry too.
+    client.branches.lock().remove("shop--pr-1");
+    let raced_foreign_id = "01JRACEDFOREIGN00000000002";
+    *client.faults.race_foreign_before_create.lock() = Some(raced_foreign_id.into());
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingRecordedStackId {
+                live_stack_id: raced_foreign_id.into(),
+            },
+        }
+    );
+    // Retry must STILL refuse (intent was cleared on StackExists).
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingDeploymentRecord {
+                live_stack_id: raced_foreign_id.into(),
+            },
+        }
+    );
+    client.branches.lock().remove("shop--pr-1");
+
+    // 4. Crash safety at EVERY deploy step:
+    //    (a) Crash after writing PendingCreate, before create_stack_branch.
+    let creates_before = client.branch_creates.load(SeqCst);
+    *client.faults.fail_before_create_stack_branch.lock() = true;
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::Branch(_)));
+    let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
+    assert!(matches!(
+        client.state.load(&branch_target).await.unwrap().stack_branch(),
+        Some(StackBranchBinding::PendingCreate { name, .. }) if name == "shop--pr-1"
+    ));
+    assert!(!client.branches.lock().contains_key("shop--pr-1"));
+
+    //    (b) Re-run deploy_branch, now crashing AFTER create_stack_branch succeeds and BEFORE
+    //        recording StackBranchOwned (stack_id).
+    *client.faults.fail_journal_stack_branch_owned.lock() = true;
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::State(_)));
+    assert_eq!(client.branch_creates.load(SeqCst), creates_before + 1);
+    let created_id = client
+        .branches
+        .lock()
+        .get("shop--pr-1")
+        .unwrap()
+        .stack_id
+        .clone();
+    // Still PendingCreate (no recorded stack_id yet): destroy_branch MUST refuse!
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::UnconfirmedCreateIntent {
+                live_stack_id: created_id.clone(),
+            },
+        }
+    );
+    assert!(client.branches.lock().contains_key("shop--pr-1"));
+
+    //    (c) Re-run deploy_branch: recovers PendingCreate by adopting our created_id (without
+    //        calling create_stack_branch again), then crashes AFTER recording Owned and BEFORE
+    //        apply_target starts.
+    *client.faults.fail_apply_before_start.lock() = true;
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::Engine(_)));
+    assert_eq!(
+        client.branch_creates.load(SeqCst),
+        creates_before + 1,
+        "crash recovery must not create a second stack branch"
+    );
+    assert_eq!(
+        client
+            .state
+            .load(&branch_target)
+            .await
+            .unwrap()
+            .stack_branch(),
+        Some(&StackBranchBinding::Owned {
+            name: "shop--pr-1".into(),
+            stack_id: created_id.clone(),
+        })
+    );
+
+    //    (d) Final deploy_branch re-run completes apply_target with zero extra branch creates.
+    let deployed = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap();
+    assert_eq!(client.branch_creates.load(SeqCst), creates_before + 1);
+    assert_eq!(deployed.stack_branch.as_ref().unwrap().stack_id, created_id);
+    let branch_fn_ids_before = client.live_ids(ResourceKind::Function);
+    assert!(branch_fn_ids_before.len() >= 2); // main + branch ingest
+
+    // 5. destroy_branch & deploy_branch refuse when live stack_id differs from recorded stack_id,
+    //    BEFORE deleting any branch-local resource.
+    let different_id = "01JDIFFERENTOWNER000000003";
+    client.branches.lock().insert(
+        "shop--pr-1".into(),
+        fake_stack_ref_with_id("shop--pr-1", different_id, &members),
+    );
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::StackIdMismatch {
+                recorded_stack_id: created_id.clone(),
+                live_stack_id: different_id.into(),
+            },
+        }
+    );
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::StackIdMismatch {
+                recorded_stack_id: created_id.clone(),
+                live_stack_id: different_id.into(),
+            },
+        }
+    );
+    // ZERO branch resources were deleted and the foreign stack branch is untouched.
+    assert_eq!(
+        client.live_ids(ResourceKind::Function),
+        branch_fn_ids_before
+    );
+    assert_eq!(
+        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        different_id
+    );
+
+    // 6. destroy_branch & deploy_branch refuse when deployment record exists with NO recorded id,
+    //    BEFORE deleting any branch-local resource.
+    let lease = client
+        .state
+        .acquire_lease(&branch_target, "cli", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    client
+        .state
+        .journal(&branch_target, &lease, JournalEntry::StackBranchCleared)
+        .await
+        .unwrap();
+    client
+        .state
+        .release_lease(&branch_target, &lease)
+        .await
+        .unwrap();
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingRecordedStackId {
+                live_stack_id: different_id.into(),
+            },
+        }
+    );
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingRecordedStackId {
+                live_stack_id: different_id.into(),
+            },
+        }
+    );
+    assert_eq!(
+        client.live_ids(ResourceKind::Function),
+        branch_fn_ids_before
+    );
+    assert_eq!(
+        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        different_id
+    );
+
+    // 7. Restore matching stack_id on both record and live branch; verify crash recovery on
+    //    StackBranchCleared and delete_deployment, followed by a complete no-op second destroy.
+    client.branches.lock().insert(
+        "shop--pr-1".into(),
+        fake_stack_ref_with_id("shop--pr-1", &created_id, &members),
+    );
+    let lease = client
+        .state
+        .acquire_lease(&branch_target, "cli", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    client
+        .state
+        .journal(
+            &branch_target,
+            &lease,
+            JournalEntry::StackBranchOwned {
+                name: "shop--pr-1".into(),
+                stack_id: created_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .state
+        .release_lease(&branch_target, &lease)
+        .await
+        .unwrap();
+
+    *client.faults.fail_journal_stack_branch_cleared.lock() = true;
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::State(_)));
+    assert!(!client.branches.lock().contains_key("shop--pr-1"));
+    assert!(
+        client
+            .state
+            .load(&branch_target)
+            .await
+            .unwrap()
+            .stack_branch()
+            .is_some()
+    );
+
+    *client.faults.fail_delete_deployment.lock() = true;
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::State(_)));
+    assert!(
+        client
+            .state
+            .load(&branch_target)
+            .await
+            .unwrap()
+            .stack_branch()
+            .is_none()
+    );
+
+    let finished = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap();
+    assert!(finished.apply.is_none());
+    assert!(!finished.stack_branch_deleted);
+    assert!(finished.deployment_deleted);
+
+    let noop = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap();
+    assert!(noop.apply.is_none());
+    assert!(!noop.stack_branch_deleted);
+    assert!(!noop.deployment_deleted);
 }

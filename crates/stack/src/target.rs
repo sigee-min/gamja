@@ -13,7 +13,7 @@ use contracts::branch_stack::{MemberService, MemberSpec, StackRef};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
-/// Maximum length of a branch target name (`[a-z0-9-]{1,20}`).
+/// Maximum length of a branch target name (`[a-z0-9-]{1,20}`, no leading/trailing `-`, no `--`).
 pub const MAX_BRANCH_NAME_LEN: usize = 20;
 
 /// Error returned when parsing a [`BranchName`] or [`Target`].
@@ -28,7 +28,8 @@ impl fmt::Display for TargetError {
 
 impl std::error::Error for TargetError {}
 
-/// Validated branch target name matching `[a-z0-9-]{1,20}` (excluding `"main"`).
+/// Validated branch target name matching `[a-z0-9-]{1,20}` with no leading/trailing `-`,
+/// no `--`, and excluding `"main"`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct BranchName(String);
@@ -37,11 +38,19 @@ impl BranchName {
     pub fn parse(raw: &str) -> Result<Self, TargetError> {
         if raw.is_empty() || raw.len() > MAX_BRANCH_NAME_LEN {
             return Err(TargetError(format!(
-                "branch name must be 1..={MAX_BRANCH_NAME_LEN} characters matching [a-z0-9-]"
+                "branch name must be 1..={MAX_BRANCH_NAME_LEN} characters matching [a-z0-9-] with no leading/trailing '-' or '--'"
             )));
         }
         if raw == "main" {
             return Err(TargetError("branch name cannot be 'main'".into()));
+        }
+        if raw.starts_with('-') || raw.ends_with('-') {
+            return Err(TargetError(
+                "branch name cannot start or end with '-'".into(),
+            ));
+        }
+        if raw.contains("--") {
+            return Err(TargetError("branch name cannot contain '--'".into()));
         }
         if !raw
             .bytes()
@@ -121,6 +130,25 @@ impl fmt::Display for Target {
 /// Canonical stack-branch name stored in `StackBranchPort` for a `(stack, branch)` pair.
 pub fn stack_branch_name(stack: &str, branch: &BranchName) -> String {
     format!("{stack}--{branch}")
+}
+
+/// Parses a canonical stack-branch name (`{stack}--{branch}`) back into `(stack, branch)`.
+///
+/// Because [`BranchName`] rejects `--` and leading/trailing `-`, splitting on the final `--`
+/// has a single unambiguous answer even when `stack` itself contains `-` or `--`.
+pub fn parse_stack_branch_name(raw: &str) -> Result<(&str, BranchName), TargetError> {
+    let Some((stack, raw_branch)) = raw.rsplit_once("--") else {
+        return Err(TargetError(format!(
+            "invalid stack branch name '{raw}': expected '<stack>--<branch>'"
+        )));
+    };
+    if contracts::validation::validate_segment_id(stack).is_err() {
+        return Err(TargetError(format!(
+            "invalid stack name '{stack}' in stack branch name '{raw}'"
+        )));
+    }
+    let branch = BranchName::parse(raw_branch)?;
+    Ok((stack, branch))
 }
 
 /// Canonical branch-local physical name for a resource not backed by a CoW stack-branch member.
@@ -353,9 +381,15 @@ impl BranchTarget {
         main: &DeploymentRecord,
         branch: &StackRef,
     ) -> Result<Self, TargetError> {
-        let prefix = format!("{}--", stack.as_spec().name);
-        let raw_name = branch.name.strip_prefix(&prefix).unwrap_or(&branch.name);
-        let branch_name = BranchName::parse(raw_name)?;
+        let (parsed_stack, branch_name) = parse_stack_branch_name(&branch.name)?;
+        if parsed_stack != stack.as_spec().name {
+            return Err(TargetError(format!(
+                "stack branch '{}' belongs to stack '{}', expected '{}'",
+                branch.name,
+                parsed_stack,
+                stack.as_spec().name
+            )));
+        }
         Ok(Self::resolve_with_options(
             stack,
             main,

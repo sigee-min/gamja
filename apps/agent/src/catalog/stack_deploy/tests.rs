@@ -1541,3 +1541,128 @@ fn header_round_trips_and_rejects_omitted_or_null_required_fields() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delete() {
+    use stack::engine::{Digest, StackBranchBinding};
+
+    let f = K4Fixture::open_new(1000);
+    let (server, pool, _) = serve(&f);
+    let state = stack_client::StackRegistryClient::new(pool, gzip(32));
+    let target_a = StackTarget::new("acme", "shop", "branch/pr-1");
+    let target_b = StackTarget::new("acme", "other", "branch/pr-1");
+    let members_digest = Digest("members-digest-1".into());
+
+    let lease_a = state
+        .acquire_lease(&target_a, "cli", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
+    state
+        .journal(
+            &target_a,
+            &lease_a,
+            JournalEntry::StackBranchPendingCreate {
+                name: "shop--pr-1".into(),
+                members_digest: members_digest.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // Unconfirmed create intent counts as a blocker and prevents commit.
+    let loaded = state.load(&target_a).await.unwrap();
+    assert_eq!(
+        loaded.stack_branch(),
+        Some(&StackBranchBinding::PendingCreate {
+            name: "shop--pr-1".into(),
+            members_digest,
+        })
+    );
+    assert!(matches!(
+        state
+            .commit(&target_a, &lease_a, 1, &"digest".into())
+            .await
+            .unwrap_err(),
+        StateError::PendingNotEmpty(1)
+    ));
+
+    // Confirming ownership clears the blocker, persists stack_id, and claims global exclusivity.
+    let stack_id = "01JSTACKBRANCH000000000001".to_owned();
+    state
+        .journal(
+            &target_a,
+            &lease_a,
+            JournalEntry::StackBranchOwned {
+                name: "shop--pr-1".into(),
+                stack_id: stack_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    state
+        .commit(&target_a, &lease_a, 1, &"digest".into())
+        .await
+        .unwrap();
+    state.release_lease(&target_a, &lease_a).await.unwrap();
+    assert_eq!(
+        state.load(&target_a).await.unwrap().stack_branch(),
+        Some(&StackBranchBinding::Owned {
+            name: "shop--pr-1".into(),
+            stack_id: stack_id.clone(),
+        })
+    );
+
+    // Another deployment cannot claim the same stack_id.
+    let lease_b = state
+        .acquire_lease(&target_b, "cli", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
+    let err = state
+        .journal(
+            &target_b,
+            &lease_b,
+            JournalEntry::StackBranchOwned {
+                name: "other--pr-1".into(),
+                stack_id: stack_id.clone(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        StateError::OwnedByOther {
+            stack: "shop".into(),
+            target: "branch/pr-1".into(),
+        }
+    );
+    state.release_lease(&target_b, &lease_b).await.unwrap();
+
+    // DeleteDeployment refuses while stack_branch binding is still present.
+    assert_eq!(
+        state.delete(&target_a).await.unwrap_err(),
+        StateError::NotEmpty
+    );
+
+    // Clearing the binding releases exclusivity and permits DeleteDeployment.
+    let lease_a2 = state
+        .acquire_lease(&target_a, "cli", LeaseIntent::Apply, TTL)
+        .await
+        .unwrap();
+    state
+        .journal(&target_a, &lease_a2, JournalEntry::StackBranchCleared)
+        .await
+        .unwrap();
+    state.release_lease(&target_a, &lease_a2).await.unwrap();
+    state.delete(&target_a).await.unwrap();
+    assert!(
+        state
+            .load(&target_a)
+            .await
+            .unwrap()
+            .stack_branch()
+            .is_none()
+    );
+
+    drop(state);
+    server.shutdown().unwrap();
+}

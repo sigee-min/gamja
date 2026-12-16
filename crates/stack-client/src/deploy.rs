@@ -8,8 +8,9 @@ use http::StatusCode;
 use stack::{
     deploy::BranchDeployClient,
     engine::{
-        self, ApplyOptions, ApplyReport, DeploymentRecord, DriverRegistry, EngineError, Plan,
-        PlanOptions, ResourceGraph, StackTarget, StateError,
+        self, ApplyOptions, ApplyReport, DeploymentRecord, DriverRegistry, EngineError,
+        JournalEntry, Lease, LeaseIntent, Plan, PlanOptions, ResourceGraph, StackStatePort,
+        StackTarget, StateError,
     },
     spec::{self, ValidatedStack},
 };
@@ -144,6 +145,43 @@ impl BranchDeployClient for StackDeployClient {
             .get(target)
             .await?;
         Ok(record)
+    }
+
+    async fn acquire_deployment_lease(
+        &self,
+        target: &StackTarget,
+        manager: &str,
+        destroy: bool,
+    ) -> Result<Lease, StateError> {
+        self.registry_client(Vec::new(), manager, destroy)
+            .acquire_lease(
+                target,
+                &self.apply_options.holder,
+                LeaseIntent::Apply,
+                self.apply_options.lease_ttl,
+            )
+            .await
+    }
+
+    async fn release_deployment_lease(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+    ) -> Result<(), StateError> {
+        StackRegistryClient::public(self.registry.clone(), Vec::new())
+            .release_lease(target, lease)
+            .await
+    }
+
+    async fn journal_deployment(
+        &self,
+        target: &StackTarget,
+        lease: &Lease,
+        entry: JournalEntry,
+    ) -> Result<(), StateError> {
+        StackRegistryClient::public(self.registry.clone(), Vec::new())
+            .journal(target, lease, entry)
+            .await
     }
 
     async fn get_stack_branch(&self, name: &str) -> Result<Option<StackRef>, StackBranchError> {
