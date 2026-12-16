@@ -361,13 +361,13 @@ fn platform_table_id_catalog_allocates_adopts_and_fails_closed() -> Result<()> {
 
     // Concurrent platform ensures (distinct and repeated names) racing user creates in the same
     // cluster: one unique id per platform name, and user and platform ids are disjoint.
-    let workers = (0..4)
+    let workers = (0..16)
         .map(|w| {
             let agent = agent.clone();
             std::thread::spawn(move || -> Result<Vec<(String, TableId)>> {
                 (0..3)
                     .map(|i| {
-                        let name = format!("_gamja.sqs.race{}", (w + i) % 5);
+                        let name = format!("_gamja.sqs.race{}", (w + i) % 17);
                         Ok((name.clone(), ensure(&agent, &name, "pk")?.table_id))
                     })
                     .collect()
