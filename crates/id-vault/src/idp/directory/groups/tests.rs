@@ -18,7 +18,6 @@ async fn group_create_preserves_populated_group_and_membership() -> Result<()> {
         principal_tags: BTreeMap::from([("team".into(), "ops".into())]),
         created_at_ms: 100,
         updated_at_ms: 200,
-        extra: BTreeMap::new(),
         scim_members: vec![],
         group_id: Some("g-42".into()),
         external_id: Some("external-42".into()),
@@ -113,23 +112,26 @@ async fn scim_rows_require_status_and_keep_private_fields_and_members_across_wri
     dir.ensure_lookup_index_ready()?;
     let group = "GROUP#root#ops";
     let user = "USER#root#alice";
-    dir.store.put_json_if_absent(
-        table,
-        group,
-        SK_META,
-        &json!({
-            "tenant":"root", "group_name":"ops", "principal_tags":{"team":"green"},
-            "created_at_ms":1, "updated_at_ms":1,
-            "future_private":"opaque", "scim_members":[{"value":"alice","display":null}]
-        }),
-        |_| {},
-    )?;
+    let group_payload = json!({
+        "tenant":"root", "group_name":"ops", "principal_tags":{"team":"green"},
+        "created_at_ms":1, "updated_at_ms":1,
+        "scim_members":[{"value":"alice","display":null}]
+    });
+    let mut bad_group = group_payload.clone();
+    bad_group["future_private"] = json!("opaque");
+    assert!(serde_json::from_value::<GroupRecord>(bad_group).is_err());
+    dir.store
+        .put_json_if_absent(table, group, SK_META, &group_payload, |_| {})?;
     let mut alice = json!({
         "user_id":"alice", "tenant":"root", "password_hash":"sensitive",
         "email_verified_at_ms":1, "passkeys":[], "principal_tags":{}, "transitive_tag_keys":[],
         "created_at_ms":1, "updated_at_ms":1, "revocation_gen":0,
-        "future_private":"opaque", "email":"old@example.test", "email_verified":true
+        "email":"old@example.test", "email_verified":true
     });
+    let mut bad_user = alice.clone();
+    bad_user["status"] = json!("active");
+    bad_user["future_private"] = json!("opaque");
+    assert!(serde_json::from_value::<UserRecord>(bad_user).is_err());
     dir.store
         .put_json_if_absent(table, user, SK_META, &alice, |_| {})?;
     let mut actions = Vec::new();
@@ -178,12 +180,7 @@ async fn scim_rows_require_status_and_keep_private_fields_and_members_across_wri
         assert_eq!(response.status(), http::StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let view: Value = serde_json::from_slice(&body).unwrap();
-        for field in [
-            "membership_id",
-            "principal_tags",
-            "password_hash",
-            "future_private",
-        ] {
+        for field in ["membership_id", "principal_tags", "password_hash"] {
             assert!(view.get(field).is_none());
         }
         view
@@ -248,14 +245,12 @@ async fn scim_rows_require_status_and_keep_private_fields_and_members_across_wri
     );
     let edited: GroupRecord = decode_payload(&item)?;
     assert_eq!(edited.membership_id, bound.membership_id);
-    assert_eq!(edited.extra["future_private"], "opaque");
     assert_eq!(edited.principal_tags, bound.principal_tags);
 
     scim("Users/alice", "active", json!(false)).await;
     let row = dir.get_user("root", "alice")?.unwrap();
     assert_eq!(row.revocation_gen, 1);
     assert_eq!(row.status, UserStatus::Suspended);
-    assert_eq!(row.extra["future_private"], "opaque");
     assert!(row.password_hash.as_deref() == Some("sensitive"));
     assert!(row.membership_id.is_some());
     Ok(())

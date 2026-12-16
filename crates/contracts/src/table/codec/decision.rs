@@ -129,6 +129,7 @@ impl DecisionEvidence {
 }
 
 const PARTICIPANT_BYTES: usize = 8 + 8 + 16;
+const BRANCH_RESERVATION_VERSION: u8 = 3;
 
 impl Writer<'_> {
     pub(super) fn write_id(&mut self, id: &DecisionId) -> Result<()> {
@@ -168,18 +169,17 @@ impl Writer<'_> {
     }
     fn write_branch(&mut self, record: &BranchReservation) -> Result<()> {
         record.validate()?;
-        self.u8(if record.fork.is_some() { 2 } else { 1 });
+        self.u8(BRANCH_RESERVATION_VERSION);
         self.str(&record.branch)?;
         self.u64(record.revision);
         self.u64(record.incarnation);
         self.buf.extend_from_slice(&record.operation);
         self.write_placement(record.placement, record.phase)?;
-        if let Some(fork) = &record.fork {
-            self.u64(fork.created_ms);
-            self.u64(fork.schema);
-            self.write_directory(&fork.directory)?;
-        }
-        Ok(())
+        self.opt(record.fork.as_deref(), |w, fork| {
+            w.u64(fork.created_ms);
+            w.u64(fork.schema);
+            w.write_directory(&fork.directory)
+        })
     }
 
     fn write_cursor(&mut self, cursor: &DecisionCursor) -> Result<()> {
@@ -193,15 +193,16 @@ impl Writer<'_> {
         Ok(())
     }
     fn write_reservation(&mut self, r: &Reservation) -> Result<()> {
+        if r.attempt == 0 {
+            return Err(Error::InvalidArgument("invalid decision attempt".into()));
+        }
         self.write_id(&r.id)?;
         self.buf.extend_from_slice(&r.digest);
-        // Zero was never a valid attempt. An older decoder rejects the
-        // extension instead of silently dropping the bound.
-        if let Some(before) = r.commit_before_ms {
-            self.u64(0);
-            self.u64(before);
-        }
         self.u64(r.attempt);
+        self.opt(r.commit_before_ms.as_ref(), |w, before| {
+            w.u64(*before);
+            Ok(())
+        })?;
         self.vec(&r.participants, Self::write_participant)?;
         self.vec(&r.groups, |w, g| {
             w.buf.extend_from_slice(&g.0);
@@ -424,8 +425,7 @@ impl Reader<'_> {
         Ok(row)
     }
     fn read_branch(&mut self) -> Result<BranchReservation> {
-        let version = self.u8()?;
-        if !matches!(version, 1 | 2) {
+        if self.u8()? != BRANCH_RESERVATION_VERSION {
             return Err(Error::corruption("invalid branch reservation version"));
         }
         let record = BranchReservation {
@@ -435,15 +435,13 @@ impl Reader<'_> {
             operation: self.take()?,
             placement: self.read_placement()?,
             phase: self.read_phase()?,
-            fork: if version == 2 {
-                Some(Box::new(TableForkBinding {
-                    created_ms: self.u64()?,
-                    schema: self.u64()?,
-                    directory: self.read_directory()?,
+            fork: self.opt(|r| {
+                Ok(Box::new(TableForkBinding {
+                    created_ms: r.u64()?,
+                    schema: r.u64()?,
+                    directory: r.read_directory()?,
                 }))
-            } else {
-                None
-            },
+            })?,
         };
         record
             .validate()
@@ -475,11 +473,10 @@ impl Reader<'_> {
         let id = self.read_id()?;
         let digest = self.take()?;
         let attempt = self.u64()?;
-        let (commit_before_ms, attempt) = if attempt == 0 {
-            (Some(self.u64()?), self.u64()?)
-        } else {
-            (None, attempt)
-        };
+        if attempt == 0 {
+            return Err(Error::corruption("invalid decision reservation attempt"));
+        }
+        let commit_before_ms = self.opt(|r| r.u64())?;
         Ok(Reservation {
             id,
             digest,

@@ -165,7 +165,6 @@ impl DirectoryService {
             scim_groups: Vec::new(),
             scim_roles: Vec::new(),
             revocation_gen: 0,
-            extra: BTreeMap::new(),
         };
         self.put_user_if_absent(&user)?;
         Ok(user)

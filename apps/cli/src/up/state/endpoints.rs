@@ -41,7 +41,7 @@ pub fn derive_endpoints(env_file: &EnvFile, admin_password_file: &Path) -> Stack
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "admin.localhost".to_owned());
     let admin_port = env_file
-        .get("GAMJA_EDGE_CONTROL_HTTPS_PORT")
+        .get(model::env::EDGE_CONTROL_HTTPS_PORT)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "8445".to_owned());
     let admin_origin = env_file

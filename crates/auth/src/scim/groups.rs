@@ -1,7 +1,9 @@
 use super::{
     SCIM_SCHEMA_GROUP, SCIM_SCHEMA_PATCH,
     http::{ScimError, scim_empty, scim_json, validate_scim_id, validate_scim_text},
-    types::{ScimGroupInput, ScimGroupMember, ScimGroupRecord, ScimPatchRequest},
+    types::{
+        ScimGroupInput, ScimGroupMember, ScimGroupMemberInput, ScimGroupRecord, ScimPatchRequest,
+    },
 };
 use crate::Authority;
 use bytes::Bytes;
@@ -52,7 +54,7 @@ impl Authority {
             id,
             external_id: input.external_id,
             display_name: input.display_name,
-            members: input.members,
+            members: input.members.into_iter().map(Into::into).collect(),
             updated_at: crate::now()?,
         };
         let max_groups = self.with_external_auth(|ext| ext.scim.max_groups);
@@ -91,7 +93,7 @@ impl Authority {
             id: id.to_owned(),
             external_id: input.external_id,
             display_name: input.display_name,
-            members: input.members,
+            members: input.members.into_iter().map(Into::into).collect(),
             updated_at: crate::now()?,
         };
         let store = Arc::clone(&self.idp_directory);
@@ -174,17 +176,19 @@ fn apply_scim_group_patch(record: &mut ScimGroupRecord, patch: ScimPatchRequest)
             };
             match kind.as_str() {
                 "replace" => {
-                    let parsed: Vec<ScimGroupMember> = serde_json::from_value(members_val.clone())
-                        .map_err(|_| Error::InvalidArgument("invalid SCIM members".into()))?;
+                    let parsed: Vec<ScimGroupMemberInput> =
+                        serde_json::from_value(members_val.clone())
+                            .map_err(|_| Error::InvalidArgument("invalid SCIM members".into()))?;
                     if parsed.len() > 256 {
                         return Err(Error::InvalidArgument("too many group members".into()));
                     }
-                    record.members = parsed;
+                    record.members = parsed.into_iter().map(Into::into).collect();
                 }
                 "add" => {
-                    let parsed: Vec<ScimGroupMember> = serde_json::from_value(members_val.clone())
-                        .map_err(|_| Error::InvalidArgument("invalid SCIM members".into()))?;
-                    for m in parsed {
+                    let parsed: Vec<ScimGroupMemberInput> =
+                        serde_json::from_value(members_val.clone())
+                            .map_err(|_| Error::InvalidArgument("invalid SCIM members".into()))?;
+                    for m in parsed.into_iter().map(ScimGroupMember::from) {
                         if !record.members.iter().any(|e| e.value == m.value)
                             && record.members.len() < 256
                         {

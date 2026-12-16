@@ -40,9 +40,8 @@ mod tests {
         let audit = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","confirmation_digest":null,"outcome":"ok","detail":"d"}"#;
         let samples = [
             (CommandDomain::Control, "noop", r#"{"cmd":"noop"}"#.to_owned()),
-            (CommandDomain::Control, "batch", r#"{"cmd":"batch","commands":[{"cmd":"noop"},{"cmd":"gc_expired_state","now_ms":999}]}"#.into()),
+            (CommandDomain::Control, "batch", r#"{"cmd":"batch","commands":[{"cmd":"noop"},{"cmd":"pin_hook_batch","first":999}]}"#.into()),
             (CommandDomain::Pki, "init_ca", r#"{"cmd":"init_ca","root":{"cluster_id":"c1","root_cert_pem":"pem","root_key_pkcs8_der":[1,2,3],"ski":[4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4],"ca_sha256_pin":[5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5,5],"next_serial":1}}"#.into()),
-            (CommandDomain::Pki, "gc_expired_state", r#"{"cmd":"gc_expired_state","now_ms":5000}"#.into()),
             (CommandDomain::Topology, "set_agents_state", format!(r#"{{"cmd":"set_agents_state","updates":[["01010101010101010101010101010101","maintenance"]],"audit":{audit}}}"#)),
             (CommandDomain::Topology, "upsert_placement_policy", format!(r#"{{"cmd":"upsert_placement_policy","policy":{{"policy_id":"default","erasure_policy":"auto","tier1_replicas":null,"failure_domain":null,"required_zone":null,"preferred_media_class":null,"single_node_disk_ec":false,"updated_at_ms":0}},"audit":{audit}}}"#)),
             (CommandDomain::Tables, "create_table", format!(r#"{{"cmd":"create_table","schema":{{"id":42,"name":"docs","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}},"directory":{{"table_id":42,"epoch":1,"partitions":[{{"id":1,"table_id":42,"start_key":[],"end_key":null,"group_id":"09090909090909090909090909090909","epoch":1}}]}},"replica_groups":[],"audit":{audit}}}"#)),
@@ -83,9 +82,13 @@ mod tests {
         );
         assert!(
             serde_json::from_str::<ControllerCommand>(
-                r#"{"cmd":"gc_expired_state","now_ms":1,"unexpected":true}"#
+                r#"{"cmd":"pin_hook_batch","first":1,"unexpected":true}"#
             )
             .is_err()
+        );
+        assert!(
+            serde_json::from_str::<ControllerCommand>(r#"{"cmd":"gc_expired_state","now_ms":1}"#)
+                .is_err()
         );
 
         let bad_sh = ControllerCommand::UnquarantinePrincipal {
@@ -130,7 +133,7 @@ mod tests {
             r#"{"cmd":"noop"}"#.into(),
             r#"{"cmd":"deduplicated","request_id":"req-1","command":{"cmd":"noop"}}"#.into(),
             r#"{"cmd":"batch","commands":[]}"#.into(),
-            // Pki (6)
+            // Pki (5)
             format!(
                 r#"{{"cmd":"init_ca","root":{{"cluster_id":"c1","root_cert_pem":"pem","root_key_pkcs8_der":[1,2,3],"ski":{arr20},"ca_sha256_pin":{arr32},"next_serial":1}}}}"#
             ),
@@ -142,7 +145,6 @@ mod tests {
                 r#"{{"cmd":"enroll_cert","token_id":{arr16},"now_ms":1,"cert_record":{cert},"audit":{audit}}}"#
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
-            r#"{"cmd":"gc_expired_state","now_ms":1000}"#.into(),
             // Topology (11)
             format!(r#"{{"cmd":"upsert_agent","record":{agent}}}"#),
             format!(r#"{{"cmd":"clear_agent_fence","record":{agent}}}"#),
@@ -242,7 +244,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 58);
+        assert_eq!(ControllerCommand::METADATA.len(), 57);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

@@ -558,10 +558,18 @@ async fn malformed_sts_identity_fails_closed_without_writeback() {
     let key = crate::sts::key(access).unwrap();
     let original = auth.records.load(&key).unwrap().unwrap();
     drop(auth);
-    let scim_user = serde_json::from_value(serde_json::json!({
-        "id": "alice", "user_name": "alice", "active": false, "updated_at": 1
-    }))
-    .unwrap();
+    let scim_user = crate::scim::ScimUserRecord {
+        id: "alice".into(),
+        external_id: None,
+        user_name: "alice".into(),
+        display_name: None,
+        email: None,
+        active: false,
+        groups: Vec::new(),
+        roles: Vec::new(),
+        revocation_gen: 0,
+        updated_at: 1,
+    };
     for field in [
         "wire_role",
         "principal_id",

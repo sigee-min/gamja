@@ -198,7 +198,7 @@ impl HeartbeatRequest {
 /// Domain-scoped monotonic revision counters advertised in [`HeartbeatReply`] so agents
 /// and control-plane workers only re-sync domains whose state actually changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct ControlDomainRevisions {
     pub topology: u64,
     pub limits: u64,

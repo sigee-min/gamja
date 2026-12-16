@@ -88,7 +88,6 @@ impl IdpUserRow {
                 scim_groups: user.groups.clone(),
                 scim_roles: user.roles.clone(),
                 revocation_gen: u64::from(!user.active),
-                extra: BTreeMap::new(),
             },
         };
         row.directory_email()
@@ -163,7 +162,6 @@ impl IdpGroupRow {
                 scim_members: members,
                 created_at_ms: updated_at_ms,
                 updated_at_ms,
-                extra: BTreeMap::new(),
             },
         })
     }
@@ -425,10 +423,7 @@ fn directory_generation_covers_initialization_failed_writes_and_recreation() -> 
     );
     ensure_scim_lookup_index_ready(table.as_ref(), tid)?;
     let ready = revision()?.ok_or(Error::NotFound)?;
-    let user: ScimUserRecord =
-        serde_json::from_str(r#"{"id":"one","user_name":"operator","active":true,"updated_at":1}"#)
-            .map_err(Error::backend)?;
-    let row = IdpUserRow::from_scim(&user, None)?;
+    let row = user_fixture("one", "operator");
     table.fail_next_transact.store(true, Ordering::Release);
     assert!(store.put_user_row(&row, None).is_err());
     assert!(store.get_user("one")?.is_none());
@@ -461,12 +456,9 @@ fn concurrent_first_writers_publish_one_index_and_both_users() -> Result<()> {
     std::thread::scope(|scope| -> Result<()> {
         let write = |id: &str| -> Result<()> {
             let store = IdpDirectoryStore::new(client.clone());
-            let user: ScimUserRecord = serde_json::from_value(serde_json::json!({
-                "id":id, "user_name":id, "active":true, "updated_at":1
-            }))
-            .map_err(Error::backend)?;
+            let row = user_fixture(id, id);
             start.wait();
-            store.put_user_row(&IdpUserRow::from_scim(&user, None)?, None)
+            store.put_user_row(&row, None)
         };
         let first = scope.spawn(move || write("first"));
         write("second")?;
@@ -537,9 +529,18 @@ fn live_lookup_observes_first_commit_between_marker_and_inventory() -> Result<()
     client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
     let reader = IdpDirectoryStore::new(client.clone());
     let writer = IdpDirectoryStore::new(client);
-    let user: ScimUserRecord =
-        serde_json::from_str(r#"{"id":"one","user_name":"alice","active":false,"updated_at":1}"#)
-            .map_err(Error::backend)?;
+    let user = ScimUserRecord {
+        id: "one".into(),
+        external_id: None,
+        user_name: "alice".into(),
+        display_name: None,
+        email: None,
+        active: false,
+        groups: vec![],
+        roles: vec![],
+        revocation_gen: 0,
+        updated_at: 1,
+    };
     let row = IdpUserRow::from_scim(&user, None)?;
     *table.after_get.lock() = Some(Box::new(move || {
         writer.put_user_row(&row, None).unwrap();
@@ -617,6 +618,9 @@ fn directory_rows_require_explicit_unique_identity_fields() {
         &["email_verified_at_ms"],
     );
     check_duplicates(&user, &["tenant", "status"]);
+    let mut unknown_user = serde_json::to_value(&user).unwrap();
+    unknown_user["future_private"] = serde_json::json!("opaque");
+    assert!(serde_json::from_value::<IdpUserRow>(unknown_user).is_err());
     let group = group_fixture("g", "readers");
     assert_required_keys(
         &group,
@@ -624,4 +628,7 @@ fn directory_rows_require_explicit_unique_identity_fields() {
         &[],
     );
     check_duplicates(&group, &["tenant"]);
+    let mut unknown_group = serde_json::to_value(&group).unwrap();
+    unknown_group["future_private"] = serde_json::json!("opaque");
+    assert!(serde_json::from_value::<IdpGroupRow>(unknown_group).is_err());
 }

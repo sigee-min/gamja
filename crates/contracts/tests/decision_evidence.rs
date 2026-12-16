@@ -224,3 +224,191 @@ fn competing_acknowledgments_retry_from_durable_winner() -> Result<()> {
     assert_eq!(reopened.record().encode()?, reopened.into_parts().1);
     Ok(())
 }
+
+#[test]
+fn decision_codec_handles_fork_and_deadline_combinations_and_rejects_obsolete_or_invalid_controls()
+-> Result<()> {
+    use contracts::{
+        replication::{AuthorityTerm, ReplicaGroupId},
+        table::{PartitionDirectorySnapshot, PartitionRange},
+    };
+
+    let authority = DecisionAuthority {
+        group: ReplicaGroupId([7; 16]),
+        term: AuthorityTerm(3),
+    };
+    let placement = BranchPlacement {
+        participant: authority,
+        shard: 1,
+        epoch: 2,
+        revision: 4,
+    };
+    let fork_binding = TableForkBinding {
+        created_ms: 1_700_000_000_000,
+        schema: 9,
+        directory: PartitionDirectorySnapshot {
+            table_id: TableId(5),
+            epoch: 2,
+            partitions: vec![
+                PartitionRange {
+                    id: PartitionId(1),
+                    table_id: TableId(5),
+                    start_key: Vec::new(),
+                    end_key: Some(vec![0x80]),
+                    group_id: ReplicaGroupId([7; 16]),
+                    epoch: 2,
+                },
+                PartitionRange {
+                    id: PartitionId(2),
+                    table_id: TableId(5),
+                    start_key: vec![0x80],
+                    end_key: None,
+                    group_id: ReplicaGroupId([8; 16]),
+                    epoch: 2,
+                },
+            ],
+        },
+    };
+    let plain_branch = BranchReservation {
+        branch: "feature-a".into(),
+        revision: 1,
+        incarnation: 1,
+        operation: [3; 16],
+        placement,
+        fork: None,
+        phase: BranchPhase::Creating,
+    };
+    let forked_branch = BranchReservation {
+        fork: Some(Box::new(fork_binding)),
+        ..plain_branch.clone()
+    };
+
+    for branch in [&plain_branch, &forked_branch] {
+        let encoded = branch.encode()?;
+        assert_eq!(BranchReservation::decode(&encoded)?, *branch);
+        // Header is 6-byte magic + 1-byte FrameKind::Decision + 1-byte version (=3).
+        let version_idx = TABLE_WIRE_MAGIC.len() + 1;
+        assert_eq!(encoded[version_idx], 3);
+        for bad_version in [0u8, 1, 2, 4, 255] {
+            let mut mutated = encoded.clone();
+            mutated[version_idx] = bad_version;
+            assert!(matches!(
+                BranchReservation::decode(&mutated),
+                Err(Error::Corruption(_))
+            ));
+        }
+        // Round-trip through DecisionRequest / DecisionReply as well.
+        let mut live = branch.clone();
+        live.revision = 2;
+        live.phase = BranchPhase::Live;
+        let req = TableRpcRequest::Decision(DecisionRequest::Branch {
+            authority: Some(authority),
+            request: Box::new(BranchDecision::CompareExchange {
+                expected: Some(Box::new(branch.clone())),
+                next: live,
+            }),
+        });
+        assert_eq!(decode_rpc_request(&encode_rpc_request(&req)?)?, req);
+        let reply = TableRpcResponse::Decision(DecisionReply::Branch(Some(branch.clone())));
+        assert_eq!(decode_rpc_response(&encode_rpc_response(&reply)?)?, reply);
+    }
+
+    // Invalid option control byte on BranchReservation.fork (last byte of plain_branch is 0x00).
+    let plain_encoded = plain_branch.encode()?;
+    assert_eq!(*plain_encoded.last().unwrap(), 0);
+    for bad_opt in [2u8, 0xff] {
+        let mut mutated = plain_encoded.clone();
+        *mutated.last_mut().unwrap() = bad_opt;
+        assert!(matches!(
+            BranchReservation::decode(&mutated),
+            Err(Error::Corruption(_))
+        ));
+    }
+    // Obsolete v1 wire encoding (version=1, no trailing opt byte) is rejected.
+    let mut obsolete_v1 = plain_encoded[..plain_encoded.len() - 1].to_vec();
+    obsolete_v1[TABLE_WIRE_MAGIC.len() + 1] = 1;
+    assert!(matches!(
+        BranchReservation::decode(&obsolete_v1),
+        Err(Error::Corruption(_))
+    ));
+    // Obsolete v2 wire encoding (version=2, inline fork without opt byte) is rejected.
+    let forked_encoded = forked_branch.encode()?;
+    let fork_opt_idx = plain_encoded.len() - 1;
+    assert_eq!(forked_encoded[fork_opt_idx], 1);
+    let mut obsolete_v2 = forked_encoded.clone();
+    obsolete_v2[TABLE_WIRE_MAGIC.len() + 1] = 2;
+    obsolete_v2.remove(fork_opt_idx);
+    assert!(matches!(
+        BranchReservation::decode(&obsolete_v2),
+        Err(Error::Corruption(_))
+    ));
+
+    // All commit_before_ms combinations + zero-attempt / obsolete / invalid wire controls.
+    let attempt_offset = TABLE_WIRE_MAGIC.len() + 1 + DecisionId::ENCODED_LEN + 32;
+    let opt_offset = attempt_offset + 8;
+    for deadline in [
+        None,
+        Some(0u64),
+        Some(1),
+        Some(1_700_000_000_000),
+        Some(u64::MAX),
+    ] {
+        let mut rec = decided(2);
+        rec.reservation.commit_before_ms = deadline;
+        let encoded = rec.encode()?;
+        assert_eq!(DecisionRecord::decode(&encoded)?, rec);
+        let evidence = DecisionEvidence::decode(encoded.clone())?;
+        assert_eq!(evidence.record(), &rec);
+
+        let req = TableRpcRequest::Decision(DecisionRequest::Reserve(rec.reservation.clone()));
+        assert_eq!(decode_rpc_request(&encode_rpc_request(&req)?)?, req);
+
+        // Zero attempt must fail on encode and decode.
+        let mut zero_attempt = rec.clone();
+        zero_attempt.reservation.attempt = 0;
+        assert!(zero_attempt.encode().is_err());
+        let mut zero_attempt_wire = encoded.clone();
+        zero_attempt_wire[attempt_offset..attempt_offset + 8].copy_from_slice(&0u64.to_be_bytes());
+        assert!(matches!(
+            DecisionRecord::decode(&zero_attempt_wire),
+            Err(Error::Corruption(_))
+        ));
+
+        // Invalid opt control byte for commit_before_ms must fail.
+        for bad_opt in [2u8, 0xff] {
+            let mut bad_wire = encoded.clone();
+            bad_wire[opt_offset] = bad_opt;
+            assert!(matches!(
+                DecisionRecord::decode(&bad_wire),
+                Err(Error::Corruption(_))
+            ));
+        }
+    }
+
+    // Obsolete encoding without commit_before_ms (missing opt byte after attempt) is rejected.
+    let no_deadline_wire = decided(2).encode()?;
+    assert_eq!(no_deadline_wire[opt_offset], 0);
+    let mut obsolete_no_deadline = no_deadline_wire.clone();
+    obsolete_no_deadline.remove(opt_offset);
+    assert!(matches!(
+        DecisionRecord::decode(&obsolete_no_deadline),
+        Err(Error::Corruption(_))
+    ));
+
+    // Obsolete zero-attempt deadline marker (u64(0) || u64(before) || u64(attempt)) is rejected.
+    let mut with_deadline = decided(2);
+    with_deadline.reservation.commit_before_ms = Some(99_999);
+    let current_wire = with_deadline.encode()?;
+    let mut obsolete_zero_marker = Vec::with_capacity(current_wire.len() + 7);
+    obsolete_zero_marker.extend_from_slice(&current_wire[..attempt_offset]);
+    obsolete_zero_marker.extend_from_slice(&0u64.to_be_bytes());
+    obsolete_zero_marker.extend_from_slice(&99_999u64.to_be_bytes());
+    obsolete_zero_marker.extend_from_slice(&1u64.to_be_bytes());
+    obsolete_zero_marker.extend_from_slice(&current_wire[opt_offset + 1 + 8..]);
+    assert!(matches!(
+        DecisionRecord::decode(&obsolete_zero_marker),
+        Err(Error::Corruption(_))
+    ));
+
+    Ok(())
+}

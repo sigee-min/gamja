@@ -4366,3 +4366,93 @@ fn compose_defines_distinct_join_token_keys_for_all_enrollable_workloads() {
         }
     }
 }
+
+#[test]
+fn stack_state_requires_collections_survives_empty_and_fails_before_purge_when_malformed() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let empty_state = StackState {
+        owner_id: "0123456789abcdef0123456789abcdef".into(),
+        profile: StackProfile::Default,
+        with: Vec::new(),
+        compose_dir: repo_docker_dir(),
+        project: "gamja-empty-test".into(),
+        owned_files: BTreeSet::new(),
+        pending_direct_tls_files: BTreeSet::new(),
+        node_ids: BTreeMap::new(),
+        pending_owner_override_sha256: None,
+        staging: None,
+    };
+    contracts::test_support::assert_required_keys(
+        &empty_state,
+        &[
+            "owner_id",
+            "profile",
+            "with",
+            "compose_dir",
+            "project",
+            "owned_files",
+        ],
+        &[],
+    );
+    empty_state.save(&state_dir).unwrap();
+    let raw = model::fs::read_text(&state_dir.join(state::STATE_FILE_NAME), 64 * 1024).unwrap();
+    let parsed_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(parsed_json.get("pending_direct_tls_files").is_none());
+    assert_eq!(
+        StackState::load(&state_dir).unwrap(),
+        Some(empty_state.clone())
+    );
+
+    let env_path = state_dir.join(state::ENV_FILE_NAME);
+    model::fs::atomic_write(&env_path, b"GAMJA_PUBLIC_HOST=localhost\n", None).unwrap();
+    let runner = FakeComposeRunner::new();
+    for missing in ["with", "owned_files"] {
+        let mut malformed = serde_json::to_value(&empty_state).unwrap();
+        malformed.as_object_mut().unwrap().remove(missing);
+        model::fs::atomic_write(
+            &state_dir.join(state::STATE_FILE_NAME),
+            serde_json::to_string_pretty(&malformed).unwrap().as_bytes(),
+            None,
+        )
+        .unwrap();
+        assert!(StackState::load(&state_dir).is_err(), "missing {missing}");
+        let err = execute_down(
+            &runner,
+            &DownArgs {
+                state_dir: Some(state_dir.clone()),
+                compose_dir: None,
+                project: None,
+                profile: None,
+                volumes: true,
+                purge: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+        assert!(
+            env_path.is_file(),
+            "purge must not run when {missing} is missing"
+        );
+        assert!(state_dir.join(state::STATE_FILE_NAME).is_file());
+        assert!(runner.state.lock().down_calls.is_empty());
+    }
+
+    let default_endpoints = state::derive_endpoints(
+        &EnvFile::default(),
+        &state_dir.join("secrets/admin-password"),
+    );
+    assert_eq!(
+        default_endpoints.admin_console_url,
+        "https://admin.localhost:8445/console/"
+    );
+    let mut override_env = EnvFile::default();
+    override_env.set(model::env::EDGE_CONTROL_HTTPS_PORT, "18445");
+    let custom_endpoints =
+        state::derive_endpoints(&override_env, &state_dir.join("secrets/admin-password"));
+    assert_eq!(
+        custom_endpoints.admin_console_url,
+        "https://admin.localhost:18445/console/"
+    );
+}

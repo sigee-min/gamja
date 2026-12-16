@@ -45,7 +45,7 @@ fn source_identity_keys_preserve_golden_digests() {
     ] {
         assert_eq!(
             idx_key("policy", "docs", object_key),
-            [AUTO_RAG_IDX_PREFIX, b"policy/", digest.as_bytes()].concat()
+            [AUTO_RAG_IDX_PREFIX, b"policy/g0/", digest.as_bytes()].concat()
         );
         assert_eq!(
             object_partition_key("docs", object_key),
@@ -86,7 +86,7 @@ fn oversized_partition_keys_share_metadata_digest_at_byte_boundary() {
         );
         assert_eq!(
             idx_key("policy", "docs", &key),
-            [AUTO_RAG_IDX_PREFIX, b"policy/", digest.as_bytes()].concat()
+            [AUTO_RAG_IDX_PREFIX, b"policy/g0/", digest.as_bytes()].concat()
         );
     }
 }
