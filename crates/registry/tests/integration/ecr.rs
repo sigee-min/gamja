@@ -1,9 +1,14 @@
 use crate::support::{
     DATASET, IMAGE, Running, list_upload_keys, load_upload_val, path, pool, save_upload_val,
 };
-use contracts::table::{
-    AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, KeyCondition,
-    KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, ReturnValues, TableKey,
+use contracts::{
+    table::{
+        AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps, GetItemReq, GetItemResp,
+        KeyCondition, KeyScalar, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq,
+        ReturnValues, TableId, TableKey, TablePort,
+        platform_specs::{registry_manifests_spec, registry_tags_spec},
+    },
+    test_support::{MemObjects, MemTable},
 };
 use registry::ecr::{
     AuthorizationData, ECR_CONTENT_TYPE, ECR_TARGET_PREFIX, EcrError, EcrHook, EcrRequestContext,
@@ -1195,6 +1200,453 @@ async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
         "upload",
         &format!("!legacy-{:04}", other_count - 1)
     ));
+
+    srv.stop().await;
+}
+
+#[derive(Default)]
+struct FaultTables {
+    inner: MemTable,
+    fail_get_table: parking_lot::Mutex<Option<TableId>>,
+}
+
+impl contracts::test_support::TestTablePort for FaultTables {
+    fn delegate(&self) -> Option<&dyn TablePort> {
+        Some(&self.inner)
+    }
+
+    fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
+        if *self.fail_get_table.lock() == Some(req.table_id) {
+            return Err(model::Error::backend_message(
+                "injected-secret-table-read-failure",
+            ));
+        }
+        self.inner.get_item(req)
+    }
+}
+contracts::test_support::impl_table_port!(FaultTables);
+contracts::delegate_table_metadata!(FaultTables, inner);
+
+async fn seed_fault_repo() -> (Running, Arc<FaultTables>, String, Vec<u8>) {
+    let tables = Arc::new(FaultTables::default());
+    let client = PlatformTableClient::from_unified(Arc::clone(&tables));
+    let srv = Running::with_stores(Arc::new(MemObjects::new()), client, |_| {}).await;
+    let (status, _, _) = ecr_call(
+        &srv,
+        "CreateRepository",
+        json!({"repositoryName": "fault/app"}),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let cfg = b"{\"os\":\"linux\"}";
+    let layer = b"fault-layer";
+    let cfg_d = srv.blob("fault/app", cfg).await;
+    let layer_d = srv.blob("fault/app", layer).await;
+    let manifest = manifest_json(&cfg_d, cfg.len(), &layer_d, layer.len());
+    let digest = sha(&manifest);
+    assert_eq!(
+        srv.put_manifest("fault/app", "v1", &manifest).await.status,
+        201
+    );
+    (srv, tables, digest, manifest)
+}
+
+fn assert_server_exception(
+    case: &str,
+    status: u16,
+    ct: &str,
+    body: &Value,
+    forbidden_substring: &str,
+) {
+    assert_eq!(status, 500, "{case}: body={body}");
+    assert_eq!(ct, ECR_CONTENT_TYPE, "{case}");
+    assert_eq!(body["__type"], "ServerException", "{case}: body={body}");
+    let message = body["message"].as_str().unwrap_or("");
+    assert!(
+        !message.contains(forbidden_substring),
+        "{case}: leaked raw detail in message={message}"
+    );
+}
+
+#[tokio::test]
+async fn ecr_image_lookups_propagate_injected_storage_errors() {
+    let (srv, tables, digest, manifest) = seed_fault_repo().await;
+    let tags_tid = srv.tables.ensure_table(&registry_tags_spec()).unwrap();
+    let manifests_tid = srv.tables.ensure_table(&registry_manifests_spec()).unwrap();
+
+    let tag_id = json!({"imageTag": "v1"});
+    let digest_id = json!({"imageDigest": digest});
+    let combined_id = json!({"imageTag": "v1", "imageDigest": digest});
+
+    struct FaultCase<'a> {
+        name: &'a str,
+        table_id: TableId,
+        ids: &'a [(&'a str, &'a Value)],
+    }
+
+    let fault_cases = [
+        FaultCase {
+            name: "tag-read",
+            table_id: tags_tid,
+            ids: &[("tag", &tag_id), ("combined", &combined_id)],
+        },
+        FaultCase {
+            name: "manifest-read",
+            table_id: manifests_tid,
+            ids: &[
+                ("tag", &tag_id),
+                ("digest", &digest_id),
+                ("combined", &combined_id),
+            ],
+        },
+    ];
+    let ops = [
+        ("DescribeImages", "reader"),
+        ("BatchGetImage", "reader"),
+        ("BatchDeleteImage", "writer"),
+    ];
+
+    for fault in &fault_cases {
+        for (action, actor) in ops {
+            for &(id_kind, id) in fault.ids {
+                let case = format!("{}/{action}/{id_kind}", fault.name);
+                *tables.fail_get_table.lock() = Some(fault.table_id);
+                let (status, ct, body) = ecr_call(
+                    &srv,
+                    action,
+                    json!({"repositoryName": "fault/app", "imageIds": [id]}),
+                    Some(actor),
+                )
+                .await;
+                *tables.fail_get_table.lock() = None;
+                assert_server_exception(
+                    &case,
+                    status,
+                    &ct,
+                    &body,
+                    "injected-secret-table-read-failure",
+                );
+                if action == "BatchDeleteImage" {
+                    let by_tag = srv.get("/v2/fault/app/manifests/v1").await;
+                    assert_eq!(by_tag.status, 200, "{case}: tag must remain intact");
+                    assert_eq!(by_tag.body, manifest, "{case}: manifest bytes changed");
+                    let by_digest = srv.get(&format!("/v2/fault/app/manifests/{digest}")).await;
+                    assert_eq!(by_digest.status, 200, "{case}: manifest must remain intact");
+                }
+            }
+        }
+    }
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ecr_image_lookups_propagate_malformed_stored_records() {
+    let (srv, _tables, digest, manifest) = seed_fault_repo().await;
+    let tags_tid = srv.tables.ensure_table(&registry_tags_spec()).unwrap();
+    let manifests_tid = srv.tables.ensure_table(&registry_manifests_spec()).unwrap();
+
+    let tag_key = TableKey {
+        pk: KeyScalar::String("fault/app".into()),
+        sk: Some(KeyScalar::String("v1!v1".into())),
+    };
+    let manifest_key = TableKey {
+        pk: KeyScalar::String("fault/app".into()),
+        sk: Some(KeyScalar::String(format!(
+            "m/{}",
+            digest.strip_prefix("sha256:").unwrap()
+        ))),
+    };
+
+    let get_row = |tid: TableId, key: &TableKey| {
+        srv.tables
+            .tables()
+            .get_item(&GetItemReq {
+                table_id: tid,
+                key: key.clone(),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .unwrap()
+            .item
+    };
+    let put_row = |tid: TableId, item: BTreeMap<String, AttributeValue>| {
+        srv.tables
+            .tables()
+            .put_item(&PutItemReq {
+                table_id: tid,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+    };
+
+    let tag_id = json!({"imageTag": "v1"});
+    let digest_id = json!({"imageDigest": digest});
+    let combined_id = json!({"imageTag": "v1", "imageDigest": digest});
+
+    struct CorruptCase<'a> {
+        name: &'a str,
+        table_id: TableId,
+        key: &'a TableKey,
+        bad_bytes: &'a [u8],
+        secret_marker: &'a str,
+        ids: &'a [(&'a str, &'a Value)],
+    }
+
+    let corrupt_cases = [
+        CorruptCase {
+            name: "malformed-tag",
+            table_id: tags_tid,
+            key: &tag_key,
+            bad_bytes: b"{corrupt-tag-payload",
+            secret_marker: "corrupt-tag-payload",
+            ids: &[("tag", &tag_id), ("combined", &combined_id)],
+        },
+        CorruptCase {
+            name: "malformed-manifest",
+            table_id: manifests_tid,
+            key: &manifest_key,
+            bad_bytes: b"{corrupt-manifest-payload",
+            secret_marker: "corrupt-manifest-payload",
+            ids: &[
+                ("tag", &tag_id),
+                ("digest", &digest_id),
+                ("combined", &combined_id),
+            ],
+        },
+    ];
+    let ops = [
+        ("DescribeImages", "reader"),
+        ("BatchGetImage", "reader"),
+        ("BatchDeleteImage", "writer"),
+    ];
+
+    for corrupt in &corrupt_cases {
+        let saved = get_row(corrupt.table_id, corrupt.key).expect("seeded row must exist");
+        let mut corrupted = saved.clone();
+        let bad_rev = model::ChunkId::from_bytes(corrupt.bad_bytes);
+        corrupted.insert("val".into(), AttributeValue::B(corrupt.bad_bytes.to_vec()));
+        corrupted.insert("rev".into(), AttributeValue::B(bad_rev.0.to_vec()));
+        put_row(corrupt.table_id, corrupted);
+
+        for (action, actor) in ops {
+            for &(id_kind, id) in corrupt.ids {
+                let case = format!("{}/{action}/{id_kind}", corrupt.name);
+                let (status, ct, body) = ecr_call(
+                    &srv,
+                    action,
+                    json!({"repositoryName": "fault/app", "imageIds": [id]}),
+                    Some(actor),
+                )
+                .await;
+                assert_server_exception(&case, status, &ct, &body, corrupt.secret_marker);
+                if action == "BatchDeleteImage" {
+                    assert!(
+                        get_row(tags_tid, &tag_key).is_some(),
+                        "{case}: tag row must remain intact"
+                    );
+                    assert!(
+                        get_row(manifests_tid, &manifest_key).is_some(),
+                        "{case}: manifest row must remain intact"
+                    );
+                }
+            }
+        }
+
+        put_row(corrupt.table_id, saved);
+        let by_tag = srv.get("/v2/fault/app/manifests/v1").await;
+        assert_eq!(
+            by_tag.status, 200,
+            "{}: restored tag must resolve",
+            corrupt.name
+        );
+        assert_eq!(by_tag.body, manifest);
+        let by_digest = srv.get(&format!("/v2/fault/app/manifests/{digest}")).await;
+        assert_eq!(
+            by_digest.status, 200,
+            "{}: restored manifest must resolve",
+            corrupt.name
+        );
+    }
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn ecr_image_lookups_preserve_genuine_absence_validation_and_filtering() {
+    let tables = PlatformTableClient::from_unified(Arc::new(MemTable::new()));
+    let srv = Running::with_stores(Arc::new(MemObjects::new()), tables, |_| {}).await;
+
+    let (status, _, _) = ecr_call(
+        &srv,
+        "CreateRepository",
+        json!({"repositoryName": "compat/app"}),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let cfg = b"{\"os\":\"linux\"}";
+    let l1 = b"compat-layer-1";
+    let l2 = b"compat-layer-2";
+    let cfg_d = srv.blob("compat/app", cfg).await;
+    let l1_d = srv.blob("compat/app", l1).await;
+    let l2_d = srv.blob("compat/app", l2).await;
+    let m1 = manifest_json(&cfg_d, cfg.len(), &l1_d, l1.len());
+    let m2 = manifest_json(&cfg_d, cfg.len(), &l2_d, l2.len());
+    let m1_d = sha(&m1);
+    let m2_d = sha(&m2);
+    assert_eq!(srv.put_manifest("compat/app", "v1", &m1).await.status, 201);
+    assert_eq!(srv.put_manifest("compat/app", "v2", &m2).await.status, 201);
+
+    let missing_d = format!("sha256:{}", "e".repeat(64));
+
+    // Repository-not-found preserved across all three operations.
+    for (action, actor) in [
+        ("DescribeImages", "reader"),
+        ("BatchGetImage", "reader"),
+        ("BatchDeleteImage", "writer"),
+    ] {
+        let (status, _, body) = ecr_call(
+            &srv,
+            action,
+            json!({"repositoryName": "compat/missing", "imageIds": [{"imageTag": "v1"}]}),
+            Some(actor),
+        )
+        .await;
+        assert_eq!(status, 400, "{action}");
+        assert_eq!(body["__type"], "RepositoryNotFoundException", "{action}");
+    }
+
+    // Explicit-ID DescribeImages: genuine misses & mismatches -> ImageNotFoundException;
+    // malformed identifiers -> InvalidParameterException.
+    for (id, expected) in [
+        (json!({"imageTag": "missing"}), "ImageNotFoundException"),
+        (json!({"imageDigest": missing_d}), "ImageNotFoundException"),
+        (
+            json!({"imageTag": "v1", "imageDigest": m2_d}),
+            "ImageNotFoundException",
+        ),
+        (json!({"imageTag": "bad/tag"}), "InvalidParameterException"),
+        (
+            json!({"imageDigest": "bad-digest"}),
+            "InvalidParameterException",
+        ),
+        (json!({}), "InvalidParameterException"),
+    ] {
+        let (status, _, body) = ecr_call(
+            &srv,
+            "DescribeImages",
+            json!({"repositoryName": "compat/app", "imageIds": [id]}),
+            Some("reader"),
+        )
+        .await;
+        assert_eq!(status, 400, "{id}: body={body}");
+        assert_eq!(body["__type"], expected, "{id}: body={body}");
+    }
+
+    // BatchGetImage: mixed success/missing/mismatch/malformed batch + media filtering.
+    let (status, _, get_resp) = ecr_call(
+        &srv,
+        "BatchGetImage",
+        json!({
+            "repositoryName": "compat/app",
+            "imageIds": [
+                {"imageTag": "v1", "imageDigest": m1_d},
+                {"imageTag": "missing"},
+                {"imageDigest": missing_d},
+                {"imageTag": "v1", "imageDigest": m2_d},
+                {"imageTag": "bad/tag"},
+                {"imageDigest": "bad-digest"},
+                {}
+            ]
+        }),
+        Some("reader"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(get_resp["images"].as_array().unwrap().len(), 1);
+    assert_eq!(get_resp["images"][0]["imageId"]["imageDigest"], m1_d);
+    let get_codes: Vec<&str> = get_resp["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["failureCode"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        get_codes,
+        vec![
+            "ImageNotFound",
+            "ImageNotFound",
+            "ImageNotFound",
+            "InvalidImageTag",
+            "InvalidImageDigest",
+            "MissingDigestAndTag",
+        ]
+    );
+
+    let (status, _, filtered) = ecr_call(
+        &srv,
+        "BatchGetImage",
+        json!({
+            "repositoryName": "compat/app",
+            "imageIds": [{"imageTag": "v1"}],
+            "acceptedMediaTypes": ["application/vnd.docker.distribution.manifest.v2+json"]
+        }),
+        Some("reader"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(filtered["images"].as_array().unwrap().is_empty());
+    assert_eq!(filtered["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["failures"][0]["failureCode"], "ImageNotFound");
+
+    // BatchDeleteImage: mixed success/missing/mismatch/malformed batch.
+    let (status, _, del_resp) = ecr_call(
+        &srv,
+        "BatchDeleteImage",
+        json!({
+            "repositoryName": "compat/app",
+            "imageIds": [
+                {"imageTag": "v2", "imageDigest": m2_d},
+                {"imageTag": "v1", "imageDigest": m2_d},
+                {"imageTag": "missing"},
+                {"imageDigest": missing_d},
+                {"imageTag": "bad/tag"},
+                {"imageDigest": "bad-digest"},
+                {}
+            ]
+        }),
+        Some("writer"),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(del_resp["imageIds"].as_array().unwrap().len(), 1);
+    assert_eq!(del_resp["imageIds"][0]["imageTag"], "v2");
+    assert_eq!(del_resp["imageIds"][0]["imageDigest"], m2_d);
+    let del_codes: Vec<&str> = del_resp["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["failureCode"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        del_codes,
+        vec![
+            "ImageNotFound",
+            "ImageNotFound",
+            "ImageNotFound",
+            "InvalidImageTag",
+            "InvalidImageDigest",
+            "MissingDigestAndTag",
+        ]
+    );
+    assert_eq!(srv.get("/v2/compat/app/manifests/v1").await.status, 200);
+    assert_eq!(srv.get("/v2/compat/app/manifests/v2").await.status, 404);
 
     srv.stop().await;
 }

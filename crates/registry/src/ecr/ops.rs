@@ -1,6 +1,6 @@
 use super::{
     EcrRequestContext,
-    errors::{EcrError, map_repo_err},
+    errors::{EcrError, EcrErrorCode, map_repo_err},
     types::*,
 };
 use crate::{
@@ -179,8 +179,7 @@ fn resolve_requested_id(
             "imageId must specify imageDigest or imageTag",
         )),
         (Some(digest), Some(tag)) => {
-            let rec = manifest::resolve(state, repo, tag)
-                .map_err(|_| EcrError::image_not_found(format!("image '{tag}' not found")))?;
+            let rec = manifest::resolve(state, repo, tag)?;
             if rec.digest != digest {
                 return Err(EcrError::image_not_found(format!(
                     "image '{tag}' does not match digest '{digest}'"
@@ -188,10 +187,20 @@ fn resolve_requested_id(
             }
             Ok(rec)
         }
-        (None, Some(tag)) => manifest::resolve(state, repo, tag)
-            .map_err(|_| EcrError::image_not_found(format!("image '{tag}' not found"))),
-        (Some(digest), None) => manifest::by_digest(state, repo, digest)
-            .map_err(|_| EcrError::image_not_found(format!("image '{digest}' not found"))),
+        (None, Some(tag)) => Ok(manifest::resolve(state, repo, tag)?),
+        (Some(digest), None) => Ok(manifest::by_digest(state, repo, digest)?),
+    }
+}
+
+fn resolve_batch_id(
+    state: &State,
+    repo: &str,
+    id: &ImageIdentifier,
+) -> Result<Option<Record>, EcrError> {
+    match resolve_requested_id(state, repo, id) {
+        Ok(rec) => Ok(Some(rec)),
+        Err(err) if err.code == EcrErrorCode::ImageNotFoundException => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -238,7 +247,7 @@ pub(crate) fn batch_get_image(
             failures.push(failure);
             continue;
         }
-        let Ok(rec) = resolve_requested_id(state, &req.repository_name, &id) else {
+        let Some(rec) = resolve_batch_id(state, &req.repository_name, &id)? else {
             failures.push(image_failure(
                 id,
                 "ImageNotFound",
@@ -288,7 +297,7 @@ pub(crate) fn batch_delete_image(
             continue;
         }
         if let Some(tag) = id.image_tag.as_deref() {
-            let Ok(rec) = resolve_requested_id(state, &req.repository_name, &id) else {
+            let Some(rec) = resolve_batch_id(state, &req.repository_name, &id)? else {
                 failures.push(image_failure(
                     id,
                     "ImageNotFound",
