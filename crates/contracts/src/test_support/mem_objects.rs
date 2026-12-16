@@ -1,7 +1,7 @@
 //! Thread-safe in-memory [`ObjectService`] and [`ObjectPublication`] fake for tests.
 #![allow(clippy::disallowed_types)]
 
-use crate::{ObjectPublication, ObjectService, branch::BRANCH_ENVELOPE_PREFIX};
+use crate::{ObjectCloning, ObjectPublication, ObjectService, branch::BRANCH_ENVELOPE_PREFIX};
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
     PublicationRequest, Result,
@@ -30,7 +30,7 @@ enum BranchEntry {
 struct State {
     main: BTreeMap<(u64, String), StoredObject>,
     branch: BTreeMap<(u64, String, String), BranchEntry>,
-    publications: BTreeMap<(u64, [u8; 32]), ObjectInfo>,
+    publications: BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>,
     next_generation: u64,
 }
 
@@ -48,6 +48,7 @@ pub struct MemObjects {
     modified_unix_seconds: Option<u64>,
     branch_envelopes: bool,
     strict_delete: bool,
+    cloning: bool,
 }
 
 impl Default for MemObjects {
@@ -64,6 +65,7 @@ impl MemObjects {
             modified_unix_seconds: Some(DEFAULT_MTIME_UNIX_SECS),
             branch_envelopes: false,
             strict_delete: false,
+            cloning: false,
         }
     }
 
@@ -89,6 +91,12 @@ impl MemObjects {
         self
     }
 
+    /// Expose [`ObjectCloning`] (`clone_object` and `compose_objects`) bound to `export_id`.
+    pub fn with_cloning(mut self, enabled: bool) -> Self {
+        self.cloning = enabled;
+        self
+    }
+
     /// Convenience helper to seed or overwrite an object directly from a byte slice.
     pub fn put_bytes(
         &self,
@@ -98,6 +106,32 @@ impl MemObjects {
     ) -> Result<ObjectInfo> {
         self.put_object_bytes(dataset, key, data.as_ref(), ObjectCondition::Any, &[])
             .map(model::PutOutcome::into_info)
+    }
+
+    /// Seed or overwrite an object with an explicit `modified_unix_seconds` timestamp.
+    pub fn put_bytes_with_mtime(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        data: impl AsRef<[u8]>,
+        modified_unix_seconds: Option<u64>,
+    ) -> Result<ObjectInfo> {
+        let mut info = self.put_bytes(dataset, key, data)?;
+        info.modified_unix_seconds = modified_unix_seconds;
+        let mut state = self.lock();
+        if let Some((scope, inner)) = self.parse_envelope(key) {
+            if let Some(BranchEntry::Live(stored)) =
+                state.branch.get_mut(&(dataset.0, scope, inner.to_owned()))
+            {
+                stored.info.modified_unix_seconds = modified_unix_seconds;
+            }
+        } else {
+            let main_key = self.normalize_main_key(key).to_owned();
+            if let Some(stored) = state.main.get_mut(&(dataset.0, main_key)) {
+                stored.info.modified_unix_seconds = modified_unix_seconds;
+            }
+        }
+        Ok(info)
     }
 
     /// Convenience helper to read raw payload bytes of a stored object.
@@ -272,6 +306,10 @@ fn paginate_objects(iter: impl Iterator<Item = ObjectInfo>, limit: usize) -> Obj
 }
 
 impl ObjectService for MemObjects {
+    fn cloning(&self) -> Option<&dyn ObjectCloning> {
+        self.cloning.then_some(self as &dyn ObjectCloning)
+    }
+
     fn publication(&self) -> Option<&dyn ObjectPublication> {
         Some(self)
     }
@@ -479,13 +517,80 @@ impl ObjectService for MemObjects {
     }
 }
 
+impl ObjectCloning for MemObjects {
+    fn domain_id(&self) -> [u8; 16] {
+        self.export_id
+    }
+
+    fn max_bytes(&self) -> u64 {
+        u64::MAX
+    }
+
+    fn clone_object(
+        &self,
+        domain: [u8; 16],
+        source: &ObjectInfo,
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if domain != self.export_id {
+            return Err(Error::InvalidArgument("unknown cloning domain".into()));
+        }
+        let data = self
+            .get_bytes(source.dataset_id, &source.key)
+            .ok_or(Error::NotFound)?;
+        self.put_object_bytes(source.dataset_id, target, &data, condition, metadata)
+            .map(model::PutOutcome::into_info)
+    }
+
+    fn compose_objects(
+        &self,
+        domain: [u8; 16],
+        sources: &[ObjectInfo],
+        target: &str,
+        condition: ObjectCondition,
+        metadata: &[u8],
+    ) -> Result<ObjectInfo> {
+        if domain != self.export_id {
+            return Err(Error::InvalidArgument("unknown cloning domain".into()));
+        }
+        let first = sources
+            .first()
+            .ok_or_else(|| Error::InvalidArgument("compose requires at least one source".into()))?;
+        let mut combined = Vec::new();
+        {
+            let state = self.lock();
+            for source in sources {
+                if source.dataset_id != first.dataset_id {
+                    return Err(Error::InvalidArgument(
+                        "compose sources must share one dataset".into(),
+                    ));
+                }
+                let stored = self
+                    .resolve_stored(&state, source.dataset_id, &source.key)
+                    .ok_or(Error::NotFound)?;
+                combined.extend_from_slice(&stored.data);
+            }
+        }
+        self.put_object_bytes(first.dataset_id, target, &combined, condition, metadata)
+            .map(model::PutOutcome::into_info)
+    }
+}
+
 impl ObjectPublication for MemObjects {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         let state = self.lock();
-        Ok(state
+        let Some((sig, info)) = state
             .publications
             .get(&(request.dataset_id.0, request.request_id.0))
-            .cloned())
+        else {
+            return Ok(None);
+        };
+        if *sig != request.signature {
+            return Err(Error::Conflict("publication signature mismatch".into()));
+        }
+        Ok(Some(info.clone()))
     }
 
     fn put_object_once(
@@ -505,7 +610,7 @@ impl ObjectPublication for MemObjects {
         )?;
         self.lock().publications.insert(
             (request.dataset_id.0, request.request_id.0),
-            info.info().clone(),
+            (request.signature, info.info().clone()),
         );
         Ok(info)
     }

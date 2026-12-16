@@ -6,7 +6,7 @@ mod edge;
 #[path = "forwarded.rs"]
 mod forwarded;
 
-use super::{MemObjects, mount_tables, seed_credential_authority, test_mtls};
+use super::{mount_tables, registry_objects, seed_credential_authority, test_mtls};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use auth::{
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
@@ -62,7 +62,7 @@ impl Harness {
     }
 
     async fn start_with(adjust: impl FnOnce(&mut RegistryGatewayConfig)) -> Result<Self> {
-        let objs = Arc::new(MemObjects::default());
+        let objs = registry_objects();
         let mem = Arc::new(MemTable::new());
         let platform = PlatformTableClient::from_unified(Arc::clone(&mem));
         let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;

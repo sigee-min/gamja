@@ -23,6 +23,8 @@ pub use recording_sqs::RecordingSqs;
 mod mem_files;
 #[cfg(feature = "object")]
 mod mem_objects;
+#[cfg(feature = "files")]
+mod mem_projection;
 #[cfg(feature = "table")]
 mod mem_table;
 #[cfg(feature = "table")]
@@ -39,6 +41,8 @@ mod watch_delta;
 pub use mem_files::MemFiles;
 #[cfg(feature = "object")]
 pub use mem_objects::MemObjects;
+#[cfg(feature = "files")]
+pub use mem_projection::MemProjection;
 #[cfg(feature = "table")]
 pub use mem_table::MemTable;
 pub use prop::{

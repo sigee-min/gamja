@@ -114,6 +114,56 @@ fn mem_objects_crud_conditions_pagination_and_publication() -> Result<()> {
         store.lookup_publication(&req)?.unwrap().version,
         first.version
     );
+    let mismatched = PublicationRequest {
+        signature: ChunkId::from_bytes(b"sig-other"),
+        ..req.clone()
+    };
+    assert!(matches!(
+        store.lookup_publication(&mismatched),
+        Err(Error::Conflict(_))
+    ));
+    assert!(matches!(
+        store.put_object_once(&mismatched, &mut &b"other"[..]),
+        Err(Error::Conflict(_))
+    ));
+    // Stale CAS leaves stored bytes unchanged; distinct dataset namespaces remain isolated.
+    assert_eq!(
+        store.get_bytes(ds, "a.txt").as_deref(),
+        Some(b"hello world".as_slice())
+    );
+    let other_ds = DatasetId(11);
+    assert!(matches!(
+        store.head_object(other_ds, "a.txt"),
+        Err(Error::NotFound)
+    ));
+    assert!(
+        store
+            .list_objects(other_ds, "", None, 10)?
+            .objects
+            .is_empty()
+    );
+
+    // Opt-in cloning and composition stay isolated per dataset and export domain.
+    let cloning_store = MemObjects::new().with_export_id([7; 16]).with_cloning(true);
+    let p1 = cloning_store.put_bytes(ds, "p1", b"alpha-")?;
+    let p2 = cloning_store.put_bytes(ds, "p2", b"beta")?;
+    let cloner = cloning_store.cloning().expect("cloning enabled");
+    assert_eq!(cloner.domain_id(), [7; 16]);
+    let cloned = cloner.clone_object([7; 16], &p1, "copy", ObjectCondition::Missing, b"cm")?;
+    assert_eq!(
+        cloning_store.get_bytes(ds, &cloned.key).as_deref(),
+        Some(b"alpha-".as_slice())
+    );
+    let composed =
+        cloner.compose_objects([7; 16], &[p1, p2], "joined", ObjectCondition::Missing, &[])?;
+    assert_eq!(
+        cloning_store.get_bytes(ds, &composed.key).as_deref(),
+        Some(b"alpha-beta".as_slice())
+    );
+    assert!(matches!(
+        cloner.clone_object([8; 16], &composed, "bad-domain", ObjectCondition::Any, &[]),
+        Err(Error::InvalidArgument(_))
+    ));
 
     // Default delete is idempotent; strict_delete returns NotFound.
     store.delete_object(ds, "never-existed", ObjectCondition::Any)?;

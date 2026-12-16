@@ -229,186 +229,20 @@ impl ProjectionExportsState {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use contracts::{
-        BranchId,
-        unified_view::{
-            CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
-            ProjectedInodeKind, ProjectionActor, ProjectionMode, ProjectionRbacScope,
-            ProjectionRef, ProjectionSource,
-        },
-    };
-    use model::Error;
-    use std::{io::Write, sync::Barrier};
-
-    macro_rules! stubs {
-        ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
-            $(fn $n(&self, $(_: $a),*) -> $r { $e })*
-        };
-    }
-
-    pub(crate) struct StubProjectionPort {
-        pub owner: &'static str,
-        pub file: Option<ProjectedInode>,
-    }
-    impl StubProjectionPort {
-        pub fn with_doc(owner: &'static str) -> Self {
-            Self {
-                owner,
-                file: Some(ProjectedInode {
-                    inode: 2,
-                    parent_inode: 1,
-                    name: "doc.txt".into(),
-                    full_path: "/doc.txt".into(),
-                    kind: ProjectedInodeKind::File,
-                    size_bytes: 5,
-                    mode: 0o644,
-                    mtime_secs: 1,
-                    spans: vec![],
-                }),
-            }
-        }
-    }
-    impl ProjectionPort for StubProjectionPort {
-        fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
-            Ok(ProjectionRef {
-                projection_id: id.clone(),
-                export_path: format!("/proj/{}", id.as_str()),
-                source: ProjectionSource::S3Bucket {
-                    bucket: "b".into(),
-                    prefix: "".into(),
-                },
-                mode: ProjectionMode::CowBranchOverlay {
-                    branch_id: BranchId::parse("dev").unwrap(),
-                },
-                rbac: ProjectionRbacScope {
-                    owner_principal: self.owner.into(),
-                    allowed_principals: vec![],
-                    allow_read_roles: vec![],
-                    allow_write_roles: vec![],
-                    read_only_for_non_owners: true,
-                },
-                file_count: u64::from(self.file.is_some()),
-                dir_count: 1,
-                total_bytes: self.file.as_ref().map_or(0, |f| f.size_bytes),
-                copied_bytes: 0,
-                created_at_ms: 0,
-            })
-        }
-        fn getattr(
-            &self,
-            _: &ProjectionId,
-            inode: u64,
-            _: &str,
-            _: &[String],
-        ) -> model::Result<ProjectedInode> {
-            if inode == ROOT_INODE {
-                return Ok(ProjectedInode {
-                    inode: ROOT_INODE,
-                    parent_inode: ROOT_INODE,
-                    name: "/".into(),
-                    full_path: "/".into(),
-                    kind: ProjectedInodeKind::Directory,
-                    size_bytes: 0,
-                    mode: 0o755,
-                    mtime_secs: 1,
-                    spans: vec![],
-                });
-            }
-            self.file
-                .clone()
-                .filter(|f| f.inode == inode)
-                .ok_or(Error::NotFound)
-        }
-        fn lookup(
-            &self,
-            _: &ProjectionId,
-            parent: u64,
-            name: &str,
-            _: &str,
-            _: &[String],
-        ) -> model::Result<ProjectedInode> {
-            (parent == 1)
-                .then(|| self.file.clone().filter(|f| f.name == name))
-                .flatten()
-                .ok_or(Error::NotFound)
-        }
-        fn readdir(
-            &self,
-            _: &ProjectionId,
-            _: u64,
-            _: &str,
-            _: &[String],
-        ) -> model::Result<Vec<ProjectedInode>> {
-            Ok(self.file.clone().into_iter().collect())
-        }
-        fn readdir_page(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            after: Option<&str>,
-            lim: usize,
-            p: &str,
-            roles: &[String],
-        ) -> model::Result<ProjectedDirPage> {
-            let entries = self
-                .file
-                .clone()
-                .into_iter()
-                .filter(|f| after.is_none_or(|c| f.name.as_str() > c))
-                .take(lim)
-                .collect();
-            Ok(ProjectedDirPage {
-                directory: self.getattr(id, dir, p, roles)?,
-                entries,
-                eof: true,
-            })
-        }
-        fn read_range(
-            &self,
-            _: &ProjectionId,
-            _: u64,
-            _: u64,
-            _: u64,
-            _: ProjectionActor<'_>,
-            out: &mut dyn Write,
-        ) -> model::Result<u64> {
-            out.write_all(b"hello")?;
-            Ok(5)
-        }
-        fn write_overlay(
-            &self,
-            _: &ProjectionId,
-            _: u64,
-            _: u64,
-            d: &[u8],
-            _: ProjectionActor<'_>,
-        ) -> model::Result<u64> {
-            Ok(d.len() as u64)
-        }
-        stubs! {
-            fn create_projection(&CreateProjectionReq) -> model::Result<ProjectionRef> = Err(Error::InvalidArgument("unused".into()));
-            fn list_projections() -> model::Result<Vec<ProjectionRef>> = Ok(vec![]);
-            fn delete_projection(&DeleteProjectionReq) -> model::Result<()> = Ok(());
-            fn create_overlay_file(&ProjectionId, u64, &str, u32, &str, &[String]) -> model::Result<ProjectedInode> = Err(Error::Unauthorized);
-            fn mkdir_overlay(&ProjectionId, u64, &str, u32, &str, &[String]) -> model::Result<ProjectedInode> = Err(Error::Unauthorized);
-            fn unlink_overlay(&ProjectionId, u64, &str, &str, &[String]) -> model::Result<()> = Err(Error::Unauthorized);
-            fn rename_overlay(&ProjectionId, u64, &str, u64, &str, ProjectionActor<'_>) -> model::Result<()> = Err(Error::Unauthorized);
-        }
-    }
+    use contracts::test_support::MemProjection;
+    use std::sync::Barrier;
 
     #[test]
     fn concurrent_slot_lookups_and_cold_mount_assign_single_shard() {
-        let port = Arc::new(StubProjectionPort {
-            owner: "alice",
-            file: None,
-        });
+        let port = Arc::new(MemProjection::new());
+        let id = port.seed_cow("dataset-a", "alice", None).unwrap();
+        let cold = port.seed_cow("dataset-cold", "alice", None).unwrap();
         let state = ProjectionExportsState::new(
             ProjectionMountContext::new(port, "alice", vec![]),
             false,
             Arc::new(QuarantineSet::default()),
             Arc::new(SecuritySyncTracker::default()),
         );
-        let id = ProjectionId::parse("dataset-a").unwrap();
         let (shard, _) = state.export_for_id(&id).unwrap();
         let _held = state.slots.load();
         let b1 = Barrier::new(8);
@@ -434,7 +268,6 @@ pub(crate) mod tests {
             Err(NfsError(STALE))
         ));
 
-        let cold = ProjectionId::parse("dataset-cold").unwrap();
         let b2 = Barrier::new(8);
         let shards: Vec<_> = std::thread::scope(|s| {
             let hs: Vec<_> = (0..8)
@@ -453,160 +286,39 @@ pub(crate) mod tests {
         assert_eq!(state.slots.load().by_id.len(), 2);
     }
 
-    struct ListedProjectionPort {
-        inner: StubProjectionPort,
-        ids: Vec<ProjectionId>,
-    }
-
-    impl ProjectionPort for ListedProjectionPort {
-        fn create_projection(&self, req: &CreateProjectionReq) -> model::Result<ProjectionRef> {
-            self.inner.create_projection(req)
-        }
-        fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
-            self.inner.get_projection(id)
-        }
-        fn list_projections(&self) -> model::Result<Vec<ProjectionRef>> {
-            self.ids
-                .iter()
-                .map(|id| self.inner.get_projection(id))
-                .collect()
-        }
-        fn delete_projection(&self, req: &DeleteProjectionReq) -> model::Result<()> {
-            self.inner.delete_projection(req)
-        }
-        fn getattr(
-            &self,
-            id: &ProjectionId,
-            inode: u64,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            self.inner.getattr(id, inode, p, r)
-        }
-        fn lookup(
-            &self,
-            id: &ProjectionId,
-            parent: u64,
-            name: &str,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            self.inner.lookup(id, parent, name, p, r)
-        }
-        fn readdir(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<Vec<ProjectedInode>> {
-            self.inner.readdir(id, dir, p, r)
-        }
-        fn readdir_page(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            after: Option<&str>,
-            lim: usize,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<ProjectedDirPage> {
-            self.inner.readdir_page(id, dir, after, lim, p, r)
-        }
-        fn read_range(
-            &self,
-            id: &ProjectionId,
-            inode: u64,
-            off: u64,
-            len: u64,
-            actor: ProjectionActor<'_>,
-            out: &mut dyn Write,
-        ) -> model::Result<u64> {
-            self.inner.read_range(id, inode, off, len, actor, out)
-        }
-        fn create_overlay_file(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            name: &str,
-            mode: u32,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            self.inner.create_overlay_file(id, dir, name, mode, p, r)
-        }
-        fn mkdir_overlay(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            name: &str,
-            mode: u32,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<ProjectedInode> {
-            self.inner.mkdir_overlay(id, dir, name, mode, p, r)
-        }
-        fn unlink_overlay(
-            &self,
-            id: &ProjectionId,
-            dir: u64,
-            name: &str,
-            p: &str,
-            r: &[String],
-        ) -> model::Result<()> {
-            self.inner.unlink_overlay(id, dir, name, p, r)
-        }
-        fn rename_overlay(
-            &self,
-            id: &ProjectionId,
-            sd: u64,
-            sn: &str,
-            td: u64,
-            tn: &str,
-            actor: ProjectionActor<'_>,
-        ) -> model::Result<()> {
-            self.inner.rename_overlay(id, sd, sn, td, tn, actor)
-        }
-        fn write_overlay(
-            &self,
-            id: &ProjectionId,
-            inode: u64,
-            off: u64,
-            d: &[u8],
-            actor: ProjectionActor<'_>,
-        ) -> model::Result<u64> {
-            self.inner.write_overlay(id, inode, off, d, actor)
-        }
-    }
-
     #[test]
     fn projection_shard_ids_survive_restarts_replicas_and_collisions() {
+        let seeded = |order: [&str; 3]| {
+            let port = Arc::new(MemProjection::new());
+            for name in order {
+                port.seed_cow(name, "alice", Some(b"hello")).unwrap();
+            }
+            port
+        };
         let id_a = ProjectionId::parse("alpha-proj").unwrap();
         let id_b = ProjectionId::parse("beta-proj").unwrap();
         let id_c = ProjectionId::parse("gamma-proj").unwrap();
 
-        let port1 = Arc::new(ListedProjectionPort {
-            inner: StubProjectionPort::with_doc("alice"),
-            ids: vec![id_c.clone(), id_a.clone(), id_b.clone()],
-        });
         let replica_a = ProjectionExportsState::new(
-            ProjectionMountContext::new(port1, "alice", vec![]),
+            ProjectionMountContext::new(
+                seeded(["gamma-proj", "alpha-proj", "beta-proj"]),
+                "alice",
+                vec![],
+            ),
             false,
             Arc::new(QuarantineSet::default()),
             Arc::new(SecuritySyncTracker::default()),
         );
-        // Replica A accesses in order C -> A -> B.
         let shard_c1 = replica_a.export_for_id(&id_c).unwrap().0;
         let shard_a1 = replica_a.export_for_id(&id_a).unwrap().0;
         let shard_b1 = replica_a.export_for_id(&id_b).unwrap().0;
 
-        // Replica B (or fresh restart) accesses in reverse order B -> A -> C.
-        let port2 = Arc::new(ListedProjectionPort {
-            inner: StubProjectionPort::with_doc("alice"),
-            ids: vec![id_a.clone(), id_b.clone(), id_c.clone()],
-        });
         let replica_b = ProjectionExportsState::new(
-            ProjectionMountContext::new(port2, "alice", vec![]),
+            ProjectionMountContext::new(
+                seeded(["alpha-proj", "beta-proj", "gamma-proj"]),
+                "alice",
+                vec![],
+            ),
             false,
             Arc::new(QuarantineSet::default()),
             Arc::new(SecuritySyncTracker::default()),
@@ -615,14 +327,12 @@ pub(crate) mod tests {
         assert_eq!(replica_b.export_for_id(&id_a).unwrap().0, shard_a1);
         assert_eq!(replica_b.export_for_id(&id_c).unwrap().0, shard_c1);
 
-        // Fresh restart immediately serving a cached NFS filehandle by ShardId (no prior LOOKUP/READDIR)
-        // must hydrate cleanly instead of failing with ESTALE.
-        let port3 = Arc::new(ListedProjectionPort {
-            inner: StubProjectionPort::with_doc("alice"),
-            ids: vec![id_b.clone(), id_a.clone(), id_c.clone()],
-        });
         let restarted = ProjectionExportsState::new(
-            ProjectionMountContext::new(port3, "alice", vec![]),
+            ProjectionMountContext::new(
+                seeded(["beta-proj", "alpha-proj", "gamma-proj"]),
+                "alice",
+                vec![],
+            ),
             false,
             Arc::new(QuarantineSet::default()),
             Arc::new(SecuritySyncTracker::default()),
@@ -640,7 +350,6 @@ pub(crate) mod tests {
             ROOT_INODE
         );
 
-        // Collision probing resolves deterministically without overwriting existing owners.
         let dummy_export = restarted.build_export(&id_a).unwrap();
         let mut by_shard = BTreeMap::new();
         let base_b = ShardId(deterministic_base_shard(&id_b));

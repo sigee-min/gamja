@@ -123,7 +123,7 @@ async fn put_bucket_notification_validates_function_permission_over_http() {
     let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
     let sqs = Arc::new(RecordingSqs::default());
     let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
         cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
@@ -174,7 +174,7 @@ async fn all_five_commit_hooks_invoke_function_with_v21_json_and_preserve_sqs() 
         .allowed_pairs
         .lock()
         .insert(internal_pair(fn_arn, "test-bucket"));
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
         cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
@@ -298,7 +298,7 @@ async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
         .allowed_pairs
         .lock()
         .insert(internal_pair(fn_arn, "test-bucket"));
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.notification_store = Some(Arc::new(MemNotifStore::default()));
         cfg.security.notification_sink = Some(Arc::clone(&sqs) as Arc<dyn SqsEventDispatcher>);
@@ -496,7 +496,7 @@ async fn delete_and_recreate_bucket_invalidates_stale_function_subscription_pres
         .lock()
         .insert(internal_pair(fn_arn, "test-bucket"));
     let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.bucket_directory =
             Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
@@ -559,7 +559,7 @@ async fn unverified_bucket_ownership_rejects_validation_and_skips_write_notifica
         .lock()
         .insert(internal_pair(fn_arn, "test-bucket"));
     let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.bucket_directory =
             Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
@@ -808,7 +808,7 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
             .unwrap();
     }
 
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, Path::new("."), |cfg| {
         cfg.security.bucket_directory =
             Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;

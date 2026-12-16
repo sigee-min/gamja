@@ -34,7 +34,7 @@ use contracts::{
         AttributeValue, BatchGetReq, BatchGetResp, GetItemReq, GetItemResp, PlatformTableClient,
         QueryReq, QueryResp, TablePort, TransactWriteAction, TransactWriteReq,
     },
-    test_support::MemTable,
+    test_support::{MemObjects, MemTable},
 };
 use http_body_util::{BodyExt, Full};
 use md5::{Digest, Md5};
@@ -50,37 +50,18 @@ struct PutGate {
     calls: AtomicU64,
 }
 
-type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
-type PublicationMap = BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>;
-
+/// Thin fault/observation wrapper over `contracts::test_support::MemObjects` retaining only
+/// `put_gate`, `buffered_puts`, and committed `puts` counters.
 #[derive(Default)]
-struct MemoryStore {
-    objects: Mutex<ObjectMap>,
-    history: Mutex<BTreeMap<(u64, u128), Vec<u8>>>,
-    publications: Mutex<PublicationMap>,
-    next: AtomicU64,
+struct ObservedObjects {
+    inner: MemObjects,
+    puts: AtomicU64,
     buffered_puts: AtomicU64,
     put_gate: Mutex<Option<Arc<PutGate>>>,
 }
 
-impl ObjectService for MemoryStore {
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
-    fn head_object(&self, ds: DatasetId, k: &str) -> Result<ObjectInfo> {
-        let g = self.objects.lock().unwrap();
-        g.get(&(ds.0, k.into()))
-            .map(|(o, _)| o.clone())
-            .ok_or(Error::NotFound)
-    }
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        meta: &[u8],
-    ) -> Result<model::PutOutcome> {
+impl ObservedObjects {
+    fn wait_put_gate(&self) {
         if let Some(g) = self.put_gate.lock().unwrap().clone() {
             g.calls.fetch_add(1, Ordering::Relaxed);
             g.started.store(true, Ordering::Release);
@@ -89,118 +70,47 @@ impl ObjectService for MemoryStore {
                 rel = g.changed.wait(rel).unwrap();
             }
         }
-        let mut bytes = Vec::new();
-        r.read_to_end(&mut bytes)?;
-        let mut objs = self.objects.lock().unwrap();
-        let prev = objs.get(&(ds.0, k.into())).map(|(o, _)| o);
-        if !matches_cond(c, prev) {
-            return Err(Error::Conflict("version".into()));
-        }
-        let generation = prev.map_or(0, |o| o.generation) + 1;
-        let op = OperationId(self.next.fetch_add(1, Ordering::Relaxed) as u128 + 1);
-        let receipt = PreparedReceipt {
-            dataset_id: ds,
-            operation_id: op,
-            content_hash: ChunkId::from_bytes(&bytes),
-            logical_bytes: bytes.len() as u64,
-        };
-        let co = CommittedObject {
-            dataset_id: ds,
-            key: k.into(),
-            generation,
-            receipt,
-        };
-        let mut obj = ObjectInfo::from_blob(co, meta.to_vec())?;
-        obj.modified_unix_seconds = Some(now_secs());
-        self.history
-            .lock()
-            .unwrap()
-            .insert((ds.0, op.0), bytes.clone());
-        objs.insert((ds.0, k.into()), (obj.clone(), bytes));
-        Ok(model::PutOutcome::Committed {
-            stored_bytes: obj.size,
-            info: obj,
-        })
     }
+}
+
+impl ObjectService for ObservedObjects {
+    contracts::delegate_object_service!(self => always_self; publication);
+    contracts::delegate_object_service!(self => self.inner;
+        cloning, head_object, get_range, delete_object, list_objects, rename_object);
+
+    fn put_object(
+        &self,
+        ds: DatasetId,
+        k: &str,
+        r: &mut dyn Read,
+        c: ObjectCondition,
+        meta: &[u8],
+    ) -> Result<model::PutOutcome> {
+        self.wait_put_gate();
+        let out = self.inner.put_object(ds, k, r, c, meta)?;
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+
     fn put_object_bytes(
         &self,
         ds: DatasetId,
         k: &str,
-        mut b: &[u8],
+        b: &[u8],
         c: ObjectCondition,
         m: &[u8],
     ) -> Result<model::PutOutcome> {
         self.buffered_puts.fetch_add(1, Ordering::Relaxed);
-        self.put_object(ds, k, &mut b, c, m)
-    }
-    fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let ObjectReference::Blob(r) = &o.reference else {
-            return Err(Error::InvalidArgument("ref".into()));
-        };
-        let hist = self.history.lock().unwrap();
-        let data = hist
-            .get(&(o.dataset_id.0, r.operation_id.0))
-            .ok_or(Error::NotFound)?;
-        let end = off
-            .checked_add(len)
-            .ok_or(Error::InvalidArgument("range".into()))?;
-        let sl = data
-            .get(off as usize..end as usize)
-            .ok_or(Error::InvalidArgument("range".into()))?;
-        out.write_all(sl)?;
-        Ok(())
-    }
-    fn delete_object(&self, ds: DatasetId, k: &str, c: ObjectCondition) -> Result<()> {
-        let mut objs = self.objects.lock().unwrap();
-        if !matches_cond(c, objs.get(&(ds.0, k.into())).map(|(o, _)| o)) {
-            return Err(Error::Conflict("version".into()));
-        }
-        objs.remove(&(ds.0, k.into()));
-        Ok(())
-    }
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        p: &str,
-        a: Option<&str>,
-        l: usize,
-    ) -> Result<ObjectPage> {
-        let objs = self.objects.lock().unwrap();
-        let mut found: Vec<_> = objs
-            .iter()
-            .filter(|((id, k), _)| {
-                *id == ds.0 && k.starts_with(p) && a.is_none_or(|x| k.as_str() > x)
-            })
-            .map(|(_, (o, _))| o.clone())
-            .take(l + 1)
-            .collect();
-        let more = found.len() > l;
-        found.truncate(l);
-        let next_cursor = more.then(|| found.last().map(|o| o.key.clone())).flatten();
-        Ok(ObjectPage {
-            objects: found,
-            next_cursor,
-        })
-    }
-    fn rename_object(&self, ds: DatasetId, s: &str, d: &str) -> Result<()> {
-        let mut objs = self.objects.lock().unwrap();
-        let (mut o, b) = objs.remove(&(ds.0, s.into())).ok_or(Error::NotFound)?;
-        o.key = d.into();
-        objs.insert((ds.0, d.into()), (o, b));
-        Ok(())
+        self.wait_put_gate();
+        let out = self.inner.put_object_bytes(ds, k, b, c, m)?;
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
     }
 }
 
-impl ObjectPublication for MemoryStore {
+impl ObjectPublication for ObservedObjects {
     fn lookup_publication(&self, req: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let pubs = self.publications.lock().unwrap();
-        let Some((sig, info)) = pubs.get(&(req.dataset_id.0, req.request_id.0)) else {
-            return Ok(None);
-        };
-        if *sig != req.signature {
-            return Err(Error::Conflict("publication signature mismatch".into()));
-        }
-        Ok(Some(info.clone()))
+        self.inner.lookup_publication(req)
     }
 
     fn put_object_once(
@@ -208,21 +118,13 @@ impl ObjectPublication for MemoryStore {
         req: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<model::PutOutcome> {
-        if let Some(info) = self.lookup_publication(req)? {
+        if let Some(info) = self.inner.lookup_publication(req)? {
             return Ok(model::PutOutcome::Replayed { info });
         }
-        let info = self.put_object(
-            req.dataset_id,
-            &req.key,
-            input,
-            req.condition,
-            &req.application_metadata,
-        )?;
-        self.publications.lock().unwrap().insert(
-            (req.dataset_id.0, req.request_id.0),
-            (req.signature, info.info().clone()),
-        );
-        Ok(info)
+        self.wait_put_gate();
+        let out = self.inner.put_object_once(req, input)?;
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
     }
 }
 
@@ -289,21 +191,10 @@ contracts::delegate_table_metadata!(CountingTable, inner);
 fn memory_persistent_state() -> PersistentState {
     PersistentState {
         tables: mem_tables(),
-        parts: Arc::new(MemoryStore::default()),
+        parts: Arc::new(MemObjects::new()),
     }
 }
 
-fn now_secs() -> u64 {
-    model::time::now_secs()
-}
-
-fn matches_cond(c: ObjectCondition, prev: Option<&ObjectInfo>) -> bool {
-    match c {
-        ObjectCondition::Any => true,
-        ObjectCondition::Missing => prev.is_none(),
-        ObjectCondition::Version(v) => prev.is_some_and(|o| o.version == v),
-    }
-}
 use s3::test_support::http::*;
 async fn wait_for(dur: Duration, mut pred: impl FnMut() -> bool) {
     let dl = tokio::time::Instant::now() + dur;
@@ -316,7 +207,7 @@ async fn wait_for(dur: Duration, mut pred: impl FnMut() -> bool) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let authz_tables = mem_tables();
     let authz_store =
         Arc::new(auth::authz::AuthzStore::new(authz_tables.clone(), Default::default()).unwrap());

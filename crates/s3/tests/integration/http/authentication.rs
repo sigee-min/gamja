@@ -43,7 +43,7 @@ async fn temp_creds_presign_actions_dynamic_buckets() {
     let tmp = tempfile::tempdir().unwrap();
     let prov = Arc::new(Provider::default());
     let srv = start(
-        Arc::new(MemoryStore::default()),
+        Arc::new(MemObjects::new()),
         tmp.path(),
         prov.clone(),
         memory_persistent_state(),
@@ -180,7 +180,7 @@ async fn temp_creds_presign_actions_dynamic_buckets() {
 
     // Dynamic bucket authorization (create / 409 non-empty / delete) + multipart key renewal.
     use contracts::containers::{Container, Create, Directory, Kind};
-    struct Buckets(Mutex<Vec<Container>>, Arc<MemoryStore>, AtomicU64);
+    struct Buckets(Mutex<Vec<Container>>, Arc<MemObjects>, AtomicU64);
     impl Directory for Buckets {
         fn containers(&self, _: Kind) -> Result<Vec<Container>> {
             Ok(self.0.lock().unwrap().clone())
@@ -225,7 +225,7 @@ async fn temp_creds_presign_actions_dynamic_buckets() {
             Ok(())
         }
     }
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let prov = Arc::new(Provider::default());
     let mut cfg = Config::new(
         memory_persistent_state(),

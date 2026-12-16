@@ -107,47 +107,57 @@ fn put_req(tid: TableId, pk: &str, sk: &str, val: &str, rv: ReturnValues) -> Put
     }
 }
 
-struct MockTable {
+/// Thin transport-boundary wrapper over `contracts::test_support::MemTable`, preserving real
+/// item storage, update/condition evaluation and 2PC while exposing transport fault/spy controls
+/// and wire-level vector/CDC/split stubs.
+struct TableRpcBoundary {
+    inner: contracts::test_support::MemTable,
     schema: TableSchema,
-    items: Mutex<BTreeMap<(String, String), Item>>,
     dir: PartitionDirectorySnapshot,
     moved: Mutex<Option<Vec<u8>>>,
     deadlines: Mutex<Vec<u64>>,
     calls: AtomicUsize,
 }
-impl MockTable {
-    fn new(tid: TableId, gid: ReplicaGroupId, pid: PartitionId) -> Self {
-        let p = PartitionRange {
-            id: pid,
+
+impl TableRpcBoundary {
+    fn with_schema(schema: TableSchema, gid: ReplicaGroupId, pid: PartitionId) -> Self {
+        let tid = schema.id;
+        let inner = contracts::test_support::MemTable::new();
+        inner.create_table(&schema).unwrap();
+        let dir = PartitionDirectorySnapshot {
             table_id: tid,
-            start_key: vec![],
-            end_key: None,
-            group_id: gid,
             epoch: 1,
+            partitions: vec![PartitionRange {
+                id: pid,
+                table_id: tid,
+                start_key: vec![],
+                end_key: None,
+                group_id: gid,
+                epoch: 1,
+            }],
         };
         Self {
-            schema: {
-                let mut schema = schema(tid, "orders");
-                schema.incarnation = 42;
-                schema.schema_version = 2;
-                schema.stream_specification = Some(StreamSpecification {
-                    enabled: true,
-                    view_type: Some(StreamViewType::NewImage),
-                    label_ms: 1000,
-                });
-                schema
-            },
-            items: Mutex::default(),
-            dir: PartitionDirectorySnapshot {
-                table_id: tid,
-                epoch: 1,
-                partitions: vec![p],
-            },
+            inner,
+            schema,
+            dir,
             moved: Mutex::default(),
             deadlines: Mutex::default(),
             calls: AtomicUsize::new(0),
         }
     }
+
+    fn new(tid: TableId, gid: ReplicaGroupId, pid: PartitionId) -> Self {
+        let mut s = schema(tid, "orders");
+        s.incarnation = 42;
+        s.schema_version = 2;
+        s.stream_specification = Some(StreamSpecification {
+            enabled: true,
+            view_type: Some(StreamViewType::NewImage),
+            label_ms: 1000,
+        });
+        Self::with_schema(s, gid, pid)
+    }
+
     fn check(&self, pk: &KeyScalar) -> Result<()> {
         if let Some(th) = self.moved.lock().unwrap().as_ref()
             && pk.encode_order_key()?.as_slice() >= th.as_slice()
@@ -159,119 +169,38 @@ impl MockTable {
         }
         Ok(())
     }
-    fn ks(k: &TableKey) -> Result<(String, String)> {
-        match (&k.pk, &k.sk) {
-            (KeyScalar::String(p), Some(KeyScalar::String(s))) => Ok((p.clone(), s.clone())),
-            _ => Err(Error::InvalidArgument("ks".into())),
-        }
-    }
 }
-impl TablePort for MockTable {
+
+impl contracts::test_support::TestTablePort for TableRpcBoundary {
+    fn delegate(&self) -> Option<&dyn TablePort> {
+        Some(&self.inner)
+    }
     fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let k = TableKey::from_item(&r.item, &self.schema.key_schema)?;
         self.check(&k.pk)?;
-        let old = self
-            .items
-            .lock()
-            .unwrap()
-            .insert(Self::ks(&k)?, r.item.clone());
-        Ok(PutItemResp {
-            attributes: match r.return_values {
-                ReturnValues::AllOld => old,
-                ReturnValues::AllNew => Some(r.item.clone()),
-                _ => None,
-            },
-        })
+        self.inner.put_item(r)
     }
     fn get_item(&self, r: &GetItemReq) -> Result<GetItemResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.check(&r.key.pk)?;
-        Ok(GetItemResp {
-            item: self.items.lock().unwrap().get(&Self::ks(&r.key)?).cloned(),
-        })
-    }
-    fn update_item(&self, r: &UpdateItemReq) -> Result<UpdateItemResp> {
-        let (pk, sk) = Self::ks(&r.key)?;
-        let mut m = self.items.lock().unwrap();
-        let e = m
-            .entry((pk.clone(), sk.clone()))
-            .or_insert_with(|| item(&pk, &sk, "updated"));
-        e.insert("val".into(), AttributeValue::S("updated".into()));
-        Ok(UpdateItemResp {
-            attributes: Some(e.clone()),
-        })
-    }
-    fn delete_item(&self, r: &DeleteItemReq) -> Result<DeleteItemResp> {
-        Ok(DeleteItemResp {
-            attributes: self.items.lock().unwrap().remove(&Self::ks(&r.key)?),
-        })
-    }
-    fn query(&self, r: &QueryReq) -> Result<QueryResp> {
-        let items: Vec<_> = self
-            .items
-            .lock()
-            .unwrap()
-            .values()
-            .take(r.limit)
-            .cloned()
-            .collect();
-        let n = items.len();
-        Ok(QueryResp {
-            items,
-            last_evaluated_key: None,
-            scanned_count: n,
-        })
+        self.inner.get_item(r)
     }
     fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        let m = self.items.lock().unwrap();
-        let tables = r
-            .tables
-            .iter()
-            .map(|t| BatchGetTableItems {
-                table_id: t.table_id,
-                items: t
-                    .keys
-                    .iter()
-                    .filter_map(|k| Self::ks(k).ok().and_then(|ks| m.get(&ks).cloned()))
-                    .collect(),
-                unprocessed_keys: vec![],
-            })
-            .collect();
-        Ok(BatchGetResp { tables })
-    }
-    fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-        Ok(BatchWriteResp {
-            unprocessed: vec![],
-        })
-    }
-    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-        Ok(TransactWriteResp {
-            committed_at_ms: 12345,
-        })
-    }
-    fn transact_write_before(&self, _: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        self.deadlines.lock().unwrap().push(before_ms);
-        Ok(())
-    }
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        Ok(PrepareTransactResp { prepared: true })
-    }
-    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-        Ok(())
-    }
-    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-        Ok(())
-    }
-    fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        Ok(TableMetricsSnapshot {
-            table_id,
-            ..Default::default()
-        })
+        self.inner.batch_get(r)
     }
 }
-impl VectorSearchPort for MockTable {
+
+impl TablePort for TableRpcBoundary {
+    contracts::test_support::impl_table_port!();
+    fn transact_write_before(&self, r: &TransactWriteReq, before_ms: u64) -> Result<()> {
+        self.deadlines.lock().unwrap().push(before_ms);
+        self.inner.transact_write(r).map(|_| ())
+    }
+}
+
+impl VectorSearchPort for TableRpcBoundary {
     fn vector_query(&self, r: &VectorQueryReq) -> Result<VectorQueryResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(VectorQueryResp {
@@ -320,25 +249,12 @@ impl VectorSearchPort for MockTable {
         })
     }
 }
-impl TableScanPort for MockTable {
+impl TableScanPort for TableRpcBoundary {
     fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
-        let items: Vec<_> = self
-            .items
-            .lock()
-            .unwrap()
-            .values()
-            .take(r.limit)
-            .cloned()
-            .collect();
-        let n = items.len();
-        Ok(ScanResp {
-            items,
-            last_evaluated_key: None,
-            scanned_count: n,
-        })
+        self.inner.scan(r)
     }
 }
-impl StreamConsumerPort for MockTable {
+impl StreamConsumerPort for TableRpcBoundary {
     fn poll_cdc(&self, r: &PollCdcReq) -> Result<PollCdcResp> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         Ok(PollCdcResp {
@@ -363,19 +279,15 @@ impl StreamConsumerPort for MockTable {
         })
     }
 }
-impl PartitionDirectoryPort for MockTable {
+impl PartitionDirectoryPort for TableRpcBoundary {
     fn is_platform_managed_table(&self, tid: TableId) -> Option<bool> {
-        (tid == self.schema.id).then(|| self.schema.is_platform_managed())
+        self.inner.is_platform_managed_table(tid)
     }
     fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
-        (tid == self.schema.id)
-            .then(|| self.schema.clone())
-            .ok_or(Error::NotFound)
+        self.inner.get_table_schema(tid)
     }
     fn get_table_schema_by_name(&self, n: &TableName) -> Result<TableSchema> {
-        (n.as_str() == self.schema.name)
-            .then(|| self.schema.clone())
-            .ok_or(Error::NotFound)
+        self.inner.get_table_schema_by_name(n)
     }
     fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
         (self.dir.table_id == tid)
@@ -386,7 +298,7 @@ impl PartitionDirectoryPort for MockTable {
         self.get_directory(tid)?.locate(pk).cloned()
     }
 }
-impl TableDdlPort for MockTable {
+impl TableDdlPort for TableRpcBoundary {
     fn create_table(&self, _: &TableSpec) -> Result<TableSchema> {
         Ok(self.schema.clone())
     }
@@ -400,14 +312,14 @@ impl TableDdlPort for MockTable {
     }
     fn list_tables(&self) -> Result<Vec<TableSchema>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
-        Ok(vec![self.schema.clone()])
+        Ok(self.inner.list_tables())
     }
     fn delete_table(&self, _: TableId) -> Result<()> {
         unreachable!()
     }
 }
 
-impl TableSplitPort for MockTable {
+impl TableSplitPort for TableRpcBoundary {
     fn find_median_split_key(
         &self,
         _: TableId,
@@ -469,7 +381,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     let s3_c = certs.issue(PeerRole::GatewayS3, "s3gw1")?;
     let (be, hits, deny) = (
-        Arc::new(MockTable::new(
+        Arc::new(TableRpcBoundary::new(
             TableId(1),
             ReplicaGroupId([1; 16]),
             PartitionId(1),
@@ -538,7 +450,53 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         })?
         .attributes
         .unwrap()["val"],
-        AttributeValue::S("updated".into())
+        AttributeValue::S("u".into())
+    );
+    // Real CAS enforcement over binary table RPC: stale condition fails with no mutation,
+    // matching condition commits once, and a second attempt with the old expectation fails.
+    let stale_cas = PutItemReq {
+        table_id: tid,
+        item: item("pk-1", "sk-1", "stale-write"),
+        condition: Some(ConditionExpr {
+            expression: "val = :expected".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":expected".into(),
+                AttributeValue::S("hello".into()),
+            )]),
+        }),
+        return_values: ReturnValues::None,
+    };
+    assert!(matches!(gw.put_item(&stale_cas), Err(Error::Conflict(_))));
+    assert_eq!(
+        gw.get_item(&get_req(tid, "pk-1", "sk-1", true))?
+            .item
+            .unwrap()["val"],
+        AttributeValue::S("u".into())
+    );
+    let matching_cas = PutItemReq {
+        table_id: tid,
+        item: item("pk-1", "sk-1", "cas-committed"),
+        condition: Some(ConditionExpr {
+            expression: "val = :expected".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":expected".into(), AttributeValue::S("u".into()))]),
+        }),
+        return_values: ReturnValues::AllOld,
+    };
+    assert_eq!(
+        gw.put_item(&matching_cas)?.attributes.unwrap()["val"],
+        AttributeValue::S("u".into())
+    );
+    assert!(matches!(
+        gw.put_item(&matching_cas),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        gw.get_item(&get_req(tid, "pk-1", "sk-1", true))?
+            .item
+            .unwrap()["val"],
+        AttributeValue::S("cas-committed".into())
     );
     assert_eq!(
         gw.query(&QueryReq {
@@ -601,7 +559,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         gw.batch_write(&BatchWriteReq {
             tables: vec![BatchWriteTableOps {
                 table_id: tid,
-                ops: vec![BatchWriteOp::Delete(tkey("pk-1", "sk-1"))]
+                ops: vec![BatchWriteOp::Put(item("pk-2", "sk-2", "batch-put"))]
             }]
         })?
         .unprocessed
@@ -609,16 +567,16 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     let del_act = std::sync::Arc::new(TransactWriteAction::Delete {
         table_id: tid,
-        key: tkey("pk-1", "sk-1"),
+        key: tkey("pk-2", "sk-2"),
         condition: None,
     });
-    assert_eq!(
+    assert!(
         gw.transact_write(&TransactWriteReq {
             client_request_token: Some("t1".into()),
             items: vec![del_act.clone()]
         })?
-        .committed_at_ms,
-        12345
+        .committed_at_ms
+            > 0
     );
     let deadline = 4_000_000_000_123;
     gw.transact_write_before(
@@ -715,15 +673,15 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     }
     assert_eq!(gw.get_table_schema(tid)?, be.schema);
     let totals = srv.rpc_metrics().table_snapshot();
-    assert_eq!(totals.read_ops_total, 8);
-    assert_eq!(totals.write_ops_total, 8);
+    assert_eq!(totals.read_ops_total, 10);
+    assert_eq!(totals.write_ops_total, 11);
     assert_eq!(totals.vector_queries_total, 3);
     assert!(matches!(
         gw.get_table_schema(TableId(2)),
         Err(Error::NotFound)
     ));
     let failed = srv.rpc_metrics().table_snapshot();
-    assert_eq!((failed.read_ops_total, failed.read_errors_total), (9, 1));
+    assert_eq!((failed.read_ops_total, failed.read_errors_total), (11, 1));
 
     let fingerprint = be.schema.incarnation_fingerprint();
     let get = get_req(tid, "pk-1", "sk-1", true);
@@ -897,12 +855,17 @@ fn platform_writes_require_platform_transport_and_missing_ddl_counts_once() -> R
     let controller = certs.issue(PeerRole::Controller, "c1")?;
     let gateway = certs.issue(PeerRole::GatewayTable, "gw1")?;
     let tid = TableId(1);
-    let mut backend = MockTable::new(tid, ReplicaGroupId([1; 16]), PartitionId(1));
-    backend.schema.name = platform_specs::AUTH_DENIALS_TABLE.into();
-    backend.schema.ownership = TableOwnership::PlatformManaged {
+    let mut plat_schema = schema(tid, platform_specs::AUTH_DENIALS_TABLE);
+    plat_schema.incarnation = 42;
+    plat_schema.schema_version = 2;
+    plat_schema.ownership = TableOwnership::PlatformManaged {
         service: PlatformService::Auth,
     };
-    let backend = Arc::new(backend);
+    let backend = Arc::new(TableRpcBoundary::with_schema(
+        plat_schema,
+        ReplicaGroupId([1; 16]),
+        PartitionId(1),
+    ));
     let srv = server.serve(
         ServerConfig::mtls(mtls_addr()),
         MultiplexServices::default().with_table(
@@ -925,7 +888,7 @@ fn platform_writes_require_platform_transport_and_missing_ddl_counts_once() -> R
         Err(Error::OutcomeUnknown(_))
     ));
     assert_eq!(backend.calls.load(Ordering::Relaxed), 0);
-    assert!(backend.items.lock().unwrap().is_empty());
+    assert_eq!(backend.inner.row_write_count(tid), 0);
     assert_eq!(platform.put_item(&put)?.attributes, Some(put.item));
     assert_eq!(backend.calls.load(Ordering::Relaxed), 1);
     assert!(matches!(user.list_tables(), Err(Error::InvalidArgument(_))));
@@ -955,10 +918,10 @@ fn pooled_table_client_partition_moved_1_hop_retry_and_controller_table_rpcs() -
         TableId(7),
     );
     let (b1, b2) = (
-        Arc::new(MockTable::new(tid, g1, PartitionId(1))),
-        Arc::new(MockTable::new(tid, g2, PartitionId(2))),
+        Arc::new(TableRpcBoundary::new(tid, g1, PartitionId(1))),
+        Arc::new(TableRpcBoundary::new(tid, g2, PartitionId(2))),
     );
-    let svcs = |b: Arc<MockTable>| {
+    let svcs = |b: Arc<TableRpcBoundary>| {
         MultiplexServices::default().with_table(
             TableServices::from_ports(b.clone(), b.clone(), b.clone())
                 .with_scan(b.clone())

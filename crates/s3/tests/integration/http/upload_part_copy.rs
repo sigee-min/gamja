@@ -37,7 +37,7 @@ impl s3::CredentialProvider for SourceGetDenyProvider {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, dir.path(), |cfg| {
         cfg.security.bucket_directory =
             StaticDirectory::new([("test-bucket", DatasetId(1)), ("src-bucket", DatasetId(2))]);
@@ -176,7 +176,7 @@ async fn http_upload_part_copy_multi_slice_complete_and_byte_for_byte_verify() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_upload_part_copy_preconditions_ranges_unsupported_and_iam() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store, dir.path(), |cfg| {
         // Exercise the in-memory PutBuffer staging path as well.
         cfg.admission.memory_reserve = Some(Arc::new(|_| Ok(Box::new(()))));
@@ -341,7 +341,7 @@ async fn http_upload_part_copy_preconditions_ranges_unsupported_and_iam() {
         StaticDirectory::new([("test-bucket", DatasetId(1))]),
     );
     cfg.security.credential_provider = Some(Arc::new(SourceGetDenyProvider));
-    let srv = Running::serve_config(Arc::new(MemoryStore::default()), cfg).await;
+    let srv = Running::serve_config(Arc::new(MemObjects::new()), cfg).await;
 
     assert_eq!(
         srv.put("/test-bucket/public/ok.txt", b"allowed-bytes")

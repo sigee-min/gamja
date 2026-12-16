@@ -40,7 +40,7 @@ fn no_spools(path: &Path) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start(store.clone(), dir.path()).await;
 
     let id = srv.init_mpu("multipart", &[]).await;
@@ -51,7 +51,7 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
         assert!(st == 400 && resp.contains("<Code>EntityTooLarge</Code>"));
         no_spools(dir.path());
     }
-    assert!(store.objects.lock().unwrap().is_empty());
+    assert!(store.is_empty());
 
     assert_eq!(srv.put("/test-bucket/existing", b"original").await, 200);
     for (k, h, v) in [
@@ -83,7 +83,7 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
     }
     for native in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(MemoryStore::default());
+        let store = Arc::new(ObservedObjects::default());
         let used = Arc::new(AtomicU64::new(0));
         let u = used.clone();
         let res = Arc::new(move |bytes| {
@@ -128,7 +128,7 @@ async fn content_encoding_copy_aws_chunked() {
     let gz = gzip_payload();
 
     let dir = tempfile::tempdir().unwrap();
-    let srv = Running::start(Arc::new(MemoryStore::default()), dir.path()).await;
+    let srv = Running::start(Arc::new(MemObjects::new()), dir.path()).await;
     let gh = [("content-encoding", "gzip")];
     assert_eq!(srv.st("PUT", "/test-bucket/gzip", &gz, &gh).await, 200);
     assert_enc(&srv, "gzip", Some("gzip"), &gz).await;
@@ -205,7 +205,7 @@ async fn content_encoding_copy_aws_chunked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak() {
     let dir = tempfile::tempdir().unwrap();
-    let srv = Running::start_cfg(Arc::new(MemoryStore::default()), dir.path(), |c| {
+    let srv = Running::start_cfg(Arc::new(MemObjects::new()), dir.path(), |c| {
         c.limits.request_timeout = Duration::from_millis(250);
     })
     .await;
@@ -264,7 +264,7 @@ async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak()
     srv.stop().await;
 
     let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(MemoryStore::default());
+    let store = Arc::new(MemObjects::new());
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
         c.limits.request_timeout = Duration::from_millis(100);
     })
@@ -281,7 +281,7 @@ async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak()
         sock.take(4096).read_to_end(&mut Vec::new()),
     )
     .await;
-    assert!(store.objects.lock().unwrap().is_empty());
+    assert!(store.is_empty());
     srv.gateway.quiesce(Duration::from_secs(1)).await.unwrap();
     srv.stop().await;
 

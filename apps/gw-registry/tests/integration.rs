@@ -2,7 +2,7 @@
 #![allow(clippy::disallowed_types)]
 use auth::sigv4::sha256_hex;
 use contracts::{
-    ObjectCloning, ObjectService,
+    ObjectService,
     table::{
         PartitionDirectoryPort, PlatformTableClient, PlatformTableEnsurePort, ScanReq, TablePort,
         TableScanPort,
@@ -12,13 +12,13 @@ use contracts::{
 };
 use gamja_gw_registry::{RegistryGatewayConfig, RegistryGatewayNode, config::BootstrapSettings};
 use http::HeaderMap;
-use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
+use model::{Error, Result};
 use registry::{Action, Authorizer};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 #[path = "integration/ecr.rs"]
@@ -101,166 +101,12 @@ fn test_mtls() -> Result<TestMtls> {
     })
 }
 
-type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
-
-#[derive(Default)]
-struct MemObjects(Mutex<ObjectMap>);
-
-impl ObjectCloning for MemObjects {
-    fn domain_id(&self) -> [u8; 16] {
-        [2; 16]
-    }
-    fn max_bytes(&self) -> u64 {
-        u64::MAX
-    }
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        if domain != [2; 16] {
-            return Err(Error::InvalidArgument("unknown cloning domain".into()));
-        }
-        let data = self
-            .0
-            .lock()
-            .unwrap()
-            .get(&(source.dataset_id.0, source.key.clone()))
-            .map(|(_, bytes)| bytes.clone())
-            .ok_or(Error::NotFound)?;
-        self.put_object_bytes(source.dataset_id, target, &data, condition, metadata)
-            .map(model::PutOutcome::into_info)
-    }
-    fn compose_objects(
-        &self,
-        domain: [u8; 16],
-        sources: &[ObjectInfo],
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        if domain != [2; 16] {
-            return Err(Error::InvalidArgument("unknown cloning domain".into()));
-        }
-        let first = sources
-            .first()
-            .ok_or_else(|| Error::InvalidArgument("compose requires at least one source".into()))?;
-        let mut combined = Vec::new();
-        {
-            let map = self.0.lock().unwrap();
-            for source in sources {
-                if source.dataset_id != first.dataset_id {
-                    return Err(Error::InvalidArgument(
-                        "compose sources must share one dataset".into(),
-                    ));
-                }
-                let (_, bytes) = map
-                    .get(&(source.dataset_id.0, source.key.clone()))
-                    .ok_or(Error::NotFound)?;
-                combined.extend_from_slice(bytes);
-            }
-        }
-        self.put_object_bytes(first.dataset_id, target, &combined, condition, metadata)
-            .map(model::PutOutcome::into_info)
-    }
-}
-
-impl ObjectService for MemObjects {
-    fn cloning(&self) -> Option<&dyn ObjectCloning> {
-        Some(self)
-    }
-    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let g = self.0.lock().unwrap();
-        g.get(&(ds.0, key.into()))
-            .map(|(i, _)| i.clone())
-            .ok_or(Error::NotFound)
-    }
-    fn put_object(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        r: &mut dyn Read,
-        c: ObjectCondition,
-        m: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let mut buf = Vec::new();
-        r.read_to_end(&mut buf)?;
-        self.put_object_bytes(ds, k, &buf, c, m)
-    }
-    fn put_object_bytes(
-        &self,
-        ds: DatasetId,
-        k: &str,
-        b: &[u8],
-        _: ObjectCondition,
-        m: &[u8],
-    ) -> Result<model::PutOutcome> {
-        let mut map = self.0.lock().unwrap();
-        let g = map.len() as u64 + 1;
-        let f = model::FileReference {
-            export_id: [2; 16],
-            inode: g,
-            generation: g,
-            change: g,
-        };
-        let info = ObjectInfo::from_file(
-            ds,
-            k.into(),
-            f,
-            b.len() as u64,
-            Some(model::ChunkId::from_bytes(b)),
-            m.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        map.insert((ds.0, k.into()), (info.clone(), b.to_vec()));
-        Ok(model::PutOutcome::Committed {
-            stored_bytes: info.size,
-            info,
-        })
-    }
-    fn get_range(&self, obj: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
-        let map = self.0.lock().unwrap();
-        let (_, data) = map
-            .get(&(obj.dataset_id.0, obj.key.clone()))
-            .ok_or(Error::NotFound)?;
-        out.write_all(&data[off as usize..(off + len) as usize])?;
-        Ok(())
-    }
-    fn delete_object(&self, ds: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
-        self.0.lock().unwrap().remove(&(ds.0, key.into()));
-        Ok(())
-    }
-    fn list_objects(
-        &self,
-        ds: DatasetId,
-        pfx: &str,
-        after: Option<&str>,
-        lim: usize,
-    ) -> Result<ObjectPage> {
-        let map = self.0.lock().unwrap();
-        let objects = map
-            .iter()
-            .filter(|((d, k), _)| {
-                *d == ds.0 && k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a)
-            })
-            .take(lim)
-            .map(|(_, (i, _))| i.clone())
-            .collect();
-        Ok(ObjectPage {
-            objects,
-            next_cursor: None,
-        })
-    }
-    fn rename_object(&self, ds: DatasetId, src: &str, dst: &str) -> Result<()> {
-        let mut map = self.0.lock().unwrap();
-        let (mut info, data) = map.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
-        info.key = dst.into();
-        map.insert((ds.0, dst.into()), (info, data));
-        Ok(())
-    }
+fn registry_objects() -> Arc<contracts::test_support::MemObjects> {
+    Arc::new(
+        contracts::test_support::MemObjects::new()
+            .with_export_id([2; 16])
+            .with_cloning(true),
+    )
 }
 
 fn mount_tables(mem: &Arc<MemTable>) -> TableServices {
@@ -302,7 +148,7 @@ impl Authorizer for AllowAll {
 
 #[tokio::test]
 async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pull() -> Result<()> {
-    let objs = Arc::new(MemObjects::default());
+    let objs = registry_objects();
     let mem_tables = Arc::new(MemTable::new());
     let services = MultiplexServices::default()
         .with_objects(ObjectServices::scoped().with_scope("protocol:registry", objs.clone()))
@@ -437,21 +283,21 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         )
     };
     assert_eq!(
-        objs.0
-            .lock()
-            .unwrap()
-            .keys()
-            .filter(|(_, k)| k.starts_with("cdc/chunks/"))
-            .count(),
+        objs.list_objects(model::DatasetId::SYSTEM, "cdc/chunks/", None, 1000)?
+            .objects
+            .len(),
         0
     );
     assert!(
-        objs.0
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|(ds, key)| *ds == model::DatasetId::SYSTEM.0
-                && key.starts_with(&repo_key("models/safetensors")))
+        !objs
+            .list_objects(
+                model::DatasetId::SYSTEM,
+                &repo_key("models/safetensors"),
+                None,
+                16,
+            )?
+            .objects
+            .is_empty()
     );
     let u2 = format!("{base}/models/safetensors-v2/blobs/uploads/?digest={d}");
     assert_eq!(
@@ -463,12 +309,15 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
         201
     );
     assert!(
-        objs.0
-            .lock()
-            .unwrap()
-            .keys()
-            .any(|(ds, key)| *ds == model::DatasetId::SYSTEM.0
-                && key.starts_with(&repo_key("models/safetensors-v2")))
+        !objs
+            .list_objects(
+                model::DatasetId::SYSTEM,
+                &repo_key("models/safetensors-v2"),
+                None,
+                16,
+            )?
+            .objects
+            .is_empty()
     );
 
     let url = format!("{base_b}/models/safetensors/blobs/{d}");
@@ -564,7 +413,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         .await;
     let issuer = idp.issuer.clone();
 
-    let objs = Arc::new(MemObjects::default());
+    let objs = registry_objects();
     let mem_tables = Arc::new(MemTable::new());
     let platform = PlatformTableClient::from_unified(Arc::clone(&mem_tables));
     let quarantine_tid = platform.ensure_table(&shield_quarantine_spec())?;

@@ -7,12 +7,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) struct TestBlob(PathBuf);
+pub struct TestBlob(PathBuf);
 impl TestBlob {
-    pub(crate) fn new(root: &Path) -> Self {
+    pub fn new(root: &Path) -> Self {
         Self::create(root.join("blobs"))
     }
-    pub(crate) fn create(dir: impl AsRef<Path>) -> Self {
+    pub fn create(dir: impl AsRef<Path>) -> Self {
         let p = dir.as_ref().to_path_buf();
         fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -22,9 +22,24 @@ impl TestBlob {
     }
     fn put(&self, p: &Path, b: &[u8]) -> Result<()> {
         let tmp = p.with_extension("tmp");
-        fs::write(&tmp, b)?;
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(b)?;
+        f.sync_all()?;
         fs::rename(tmp, p)?;
         Ok(())
+    }
+    #[allow(dead_code, clippy::disallowed_methods)]
+    pub fn corrupt_first_slice(&self) {
+        let p = fs::read_dir(&self.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                p.extension().is_some_and(|e| e == "bin") && fs::metadata(p).unwrap().len() > 33
+            })
+            .expect("stored blob");
+        let mut b = fs::read(&p).unwrap();
+        *b.last_mut().unwrap() ^= 1;
+        fs::write(p, b).unwrap();
     }
 }
 #[allow(clippy::disallowed_methods)]
