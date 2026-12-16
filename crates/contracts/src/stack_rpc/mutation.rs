@@ -595,10 +595,18 @@ pub enum LiveBinding {
 #[derive(Serialize, Deserialize)]
 pub enum PublicationRequest<P = ServiceCall> {
     Publish(P),
+    ObserveFunction(Box<Evaluated<super::function::Observe>>),
     ObserveIam(Box<Evaluated<super::iam::Observe>>),
 }
 
 pub trait ServiceOwner: Send + Sync {
+    fn observe_function(
+        &self,
+        _read: Evaluated<super::function::Observe>,
+    ) -> Result<Option<super::function::LiveRow>> {
+        Err(Error::Unauthorized)
+    }
+
     fn observe_iam(
         &self,
         _read: Evaluated<super::iam::Observe>,

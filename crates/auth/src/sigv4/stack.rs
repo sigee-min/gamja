@@ -7,6 +7,7 @@ use contracts::{
     headers::{STACK_MUTATION, amz},
     shield::{parse_quarantine_revision, quarantine_revision_key},
     stack_rpc::{
+        function::Observe as FunctionRead,
         iam::Observe,
         mutation::{Action, EpochGuards, Kind, MutationContext},
     },
@@ -146,6 +147,21 @@ pub struct StackVerifier<'a> {
 enum Purpose<'a> {
     Publication(&'a MutationContext),
     Observe(&'a Observe),
+    Function(&'a FunctionRead),
+}
+
+fn verify_read_route(request: SigV4Request<'_>, path: &str) -> Result<()> {
+    if request.method != "GET"
+        || !request.body.is_empty()
+        || !request.query.is_empty()
+        || request.path != path
+        || request.headers.contains_key(http::header::COOKIE)
+        || request.headers.contains_key("x-csrf-token")
+        || request.headers.contains_key(amz::TARGET)
+    {
+        return Err(Error::Unauthorized);
+    }
+    Ok(())
 }
 
 impl Authority {
@@ -168,6 +184,25 @@ impl Authority {
         .await
     }
 
+    pub async fn authorize_function_read(
+        &self,
+        request: SigV4Request<'_>,
+        verifier: &StackVerifier<'_>,
+        check: AuthzRequest<'_>,
+    ) -> Result<StackAllow<FunctionRead>> {
+        let context = FunctionRead::decode(signed_header(request)?)?;
+        verify_read_route(request, &format!("/2015-03-31/functions/{}", context.name))?;
+        self.verify_bound(
+            request,
+            verifier,
+            check,
+            |_, _| async { Ok(None) },
+            context,
+            |c| Purpose::Function(c),
+        )
+        .await
+    }
+
     pub(crate) async fn authorize_iam_read(
         &self,
         request: SigV4Request<'_>,
@@ -176,16 +211,10 @@ impl Authority {
     ) -> Result<StackAllow<Observe>> {
         let context = Observe::decode(signed_header(request)?)?;
         let collection = iam_collection(context.kind)?;
-        if request.method != "GET"
-            || !request.body.is_empty()
-            || !request.query.is_empty()
-            || request.path != format!("{collection}/{}/{}", context.target.account, context.name)
-            || request.headers.contains_key(http::header::COOKIE)
-            || request.headers.contains_key("x-csrf-token")
-            || request.headers.contains_key(amz::TARGET)
-        {
-            return Err(Error::Unauthorized);
-        }
+        verify_read_route(
+            request,
+            &format!("{collection}/{}/{}", context.target.account, context.name),
+        )?;
         self.verify_bound(
             request,
             verifier,
@@ -218,6 +247,14 @@ impl Authority {
                 c.service().sigv4_name(),
                 c.permission()?,
                 Some(c),
+            ),
+            Purpose::Function(c) => (
+                Kind::Function,
+                &c.target.account,
+                &c.name,
+                "lambda",
+                contracts::iam_actions::lambda::GET_FUNCTION,
+                None,
             ),
             Purpose::Observe(c) => (
                 c.kind,

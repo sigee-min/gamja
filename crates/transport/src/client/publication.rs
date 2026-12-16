@@ -13,15 +13,15 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
     request: &PublicationRequest<P>,
 ) -> (PeerRole, &'static str) {
     let iam = (PeerRole::Console, wire::table::PATH_PLATFORM_RPC);
+    let function = (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC);
     let c = match request {
+        PublicationRequest::ObserveFunction(_) => return function,
         PublicationRequest::ObserveIam(_) => return iam,
         PublicationRequest::Publish(call) => &call.borrow().evaluation.context,
     };
     match c.kind {
         Kind::IamPolicy | Kind::IamRole => iam,
-        Kind::Function | Kind::FunctionCode => {
-            (PeerRole::GatewayFunction, wire::table::PATH_PLATFORM_RPC)
-        }
+        Kind::Function | Kind::FunctionCode => function,
         Kind::KvCluster => (PeerRole::GatewayKvstore, wire::table::PATH_PLATFORM_RPC),
         Kind::RdbDatabase | Kind::RdbRole => (PeerRole::GatewayRdb, wire::table::PATH_PLATFORM_RPC),
         Kind::Table => (PeerRole::GatewayTable, wire::table::PATH_OP),
@@ -41,6 +41,19 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
 }
 
 impl AgentPool {
+    pub async fn observe_stack_function(
+        &self,
+        read: Evaluated<stack_rpc::function::Observe>,
+    ) -> Result<Option<stack_rpc::function::LiveRow>> {
+        let request = PublicationRequest::<ServiceCall>::ObserveFunction(Box::new(read));
+        let (_, path) = destination(&request);
+        let reply = self
+            .primary_connection()?
+            .raw_binary_async(path, stack_rpc::encode(&request)?, wire::MAX_MESSAGE)
+            .await?;
+        stack_rpc::decode(&reply)
+    }
+
     pub async fn observe_stack_iam(
         &self,
         read: Evaluated<Observe>,

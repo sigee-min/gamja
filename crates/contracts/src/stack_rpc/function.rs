@@ -12,6 +12,79 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// A live read binds the stack address without any mutation inputs.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observe {
+    pub target: super::StackTarget,
+    pub lease: super::Lease,
+    pub logical: String,
+    pub name: String,
+}
+
+impl Observe {
+    pub const PREFIX: &'static str = "observe-function.";
+
+    pub fn validate(&self) -> Result<()> {
+        super::validate_observation(&self.target, &self.lease)?;
+        crate::authz::validate_namespace(&self.target.account)?;
+        crate::validation::validate_segment_id(&self.logical)?;
+        crate::validation::validate_segment_id(&self.name)
+    }
+
+    pub fn encode(&self) -> Result<String> {
+        self.validate()?;
+        super::encode_observation(Self::PREFIX, self)
+    }
+
+    pub fn decode(raw: &str) -> Result<Self> {
+        super::decode_observation(Self::PREFIX, raw, Self::encode)
+    }
+    pub fn read(
+        &self,
+        table: &dyn crate::table::TablePort,
+        table_id: TableId,
+    ) -> Result<Option<LiveRow>> {
+        let Some(item) = table
+            .get_item(&crate::table::GetItemReq {
+                table_id,
+                key: key(&self.target.account, &self.name),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: Default::default(),
+            })?
+            .item
+        else {
+            return Ok(None);
+        };
+        let attr = |key: &str| match item.get(key) {
+            Some(S(value)) if !value.is_empty() => Ok(value.clone()),
+            _ => Err(Error::conflict("inconsistent Function record")),
+        };
+        Ok(Some(LiveRow {
+            instance_id: attr("instance_id")?,
+            revision_id: attr("revision_id")?,
+            payload: attr(FUNCTION_ROW_PAYLOAD_ATTR)?,
+        }))
+    }
+}
+
+/// Private agent reply. Only a verified inventory match may release a row.
+#[derive(Serialize, Deserialize)]
+pub struct LiveRow {
+    pub instance_id: String,
+    pub revision_id: String,
+    pub payload: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Observation<T> {
+    pub target: super::StackTarget,
+    pub logical: String,
+    pub instance_id: String,
+    pub configuration: T,
+}
+
 /// The signed body binds the exact bucket/key. This dependency pins the
 /// plaintext ZIP independently of object metadata and survives receipt replay.
 pub const CODE_SHA256: &str = "CodeSha256";

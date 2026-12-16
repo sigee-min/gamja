@@ -2,6 +2,7 @@ use super::*;
 use auth::authz::{ActorAuthority, Authorizer, AuthzStore, DenialEmitter, store::PolicyCondition};
 use contracts::containers::ownership::PolicyPlan;
 use contracts::containers::{BucketInstance, BucketLifecycle, Container, Create, Directory, Kind};
+use contracts::headers::{BUCKET_OWNER_GENERATION, RESOURCE_INCARNATION, RESOURCE_REVISION};
 
 #[derive(Default)]
 struct Catalog {
@@ -150,11 +151,13 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
         if index == 2 {
             assert!(counted.reads.swap(0, Ordering::SeqCst) > 0);
         }
+        let response = request(reader.address, "HEAD", bucket, vec![], &[], secret).await;
+        assert_eq!(response.status, 200);
+        assert_eq!(response.hdr(RESOURCE_INCARNATION), old.id());
+        assert_eq!(response.hdr(RESOURCE_REVISION), old.revision.to_string());
         assert_eq!(
-            request(reader.address, "HEAD", bucket, vec![], &[], secret)
-                .await
-                .status,
-            200
+            response.headers.get(BUCKET_OWNER_GENERATION),
+            secret.map(|_| old.owner_generation.into()).as_ref()
         );
     }
     assert_eq!(dir.reads.load(Ordering::SeqCst) - before, 8);
@@ -223,6 +226,15 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     assert_eq!(writer.put(bucket, b"").await, 200);
     let new = dir.bucket_instance("test-bucket")?;
     assert_ne!(old, new);
+    let replaced = writer.req("HEAD", bucket).await;
+    assert_eq!(replaced.status, 200);
+    // Owner generations can repeat after deletion. The binding includes the incarnation.
+    assert_ne!(replaced.hdr(RESOURCE_INCARNATION), old.id());
+    assert_eq!(replaced.hdr(RESOURCE_INCARNATION), new.id());
+    assert_eq!(
+        replaced.hdr(BUCKET_OWNER_GENERATION),
+        new.owner_generation.to_string()
+    );
     gate.resume.notify_one();
     assert_eq!(delayed_delete.await.unwrap(), 409);
     assert_eq!(dir.bucket_instance("test-bucket")?, new);
@@ -250,12 +262,15 @@ async fn recreation_before_epoch_sync_fences_hits_fills_and_delayed_writes() -> 
     );
     for secret in [Some(SECRET), None] {
         for path in [bucket, "/missing-bucket"] {
-            assert_eq!(
-                request(reader.address, "HEAD", path, vec![], &[], secret)
-                    .await
-                    .status,
-                403
-            );
+            let response = request(reader.address, "HEAD", path, vec![], &[], secret).await;
+            assert_eq!(response.status, 403);
+            for header in [
+                RESOURCE_INCARNATION,
+                RESOURCE_REVISION,
+                BUCKET_OWNER_GENERATION,
+            ] {
+                assert!(!response.headers.contains_key(header));
+            }
         }
     }
     // A cache miss for the retired generation must fail closed even if the
@@ -324,6 +339,77 @@ fn parent(dir: &Catalog, store: &AuthzStore) -> Result<Container> {
         mode: None,
         creation_token: owner.creation_token,
     })
+}
+
+#[tokio::test]
+async fn signed_head_omits_unverified_generation() -> Result<()> {
+    let dir = Arc::new(Catalog::default());
+    let server = Running::start_cfg(Arc::new(MemoryStore::default()), Path::new("."), |cfg| {
+        cfg.security.bucket_directory = dir.clone();
+        cfg.security.credential_provider = Some(Arc::new(Writer));
+    })
+    .await;
+    for token in [
+        None,
+        Some("test-bucket:0:1".into()),
+        Some("other:2:1".into()),
+    ] {
+        *dir.current.lock().unwrap() = Some(Container {
+            kind: Kind::Bucket,
+            name: "test-bucket".into(),
+            id: "test-bucket".into(),
+            dataset: 8,
+            revision: 3,
+            creation_token: token,
+            read_only: false,
+            slot: 0,
+        });
+        let response = server.req("HEAD", "/test-bucket").await;
+        assert_eq!(response.status, 200);
+        assert!(!response.headers.contains_key(BUCKET_OWNER_GENERATION));
+    }
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn signed_head_of_adopted_bucket_uses_owner_generation() -> Result<()> {
+    let tables = mem_tables();
+    let auth = gateway_auth(&tables);
+    let store = auth.store();
+    let dir = Arc::new(Catalog::default());
+    let owner = store.record_bucket_owner("test-bucket", "root", "81:43")?;
+    let instance = owner.active_instance("test-bucket")?;
+    assert_ne!(instance.owner_generation, instance.revision);
+    assert_ne!(instance.owner_generation, instance.dataset.0);
+    *dir.current.lock().unwrap() = Some(Container {
+        kind: Kind::Bucket,
+        name: owner.bucket.clone(),
+        id: owner.bucket.clone(),
+        dataset: instance.dataset.0,
+        revision: instance.revision,
+        creation_token: owner.creation_token,
+        read_only: false,
+        slot: 0,
+    });
+    store.write_bucket_policy(
+        &ActorAuthority::root(),
+        &owner.bucket,
+        instance,
+        None,
+        Some(OLD.into()),
+    )?;
+    let reader = policy_reader(dir, &tables, &auth, Arc::new(Gate::default())).await;
+    let response = reader.req("HEAD", "/test-bucket").await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.hdr(RESOURCE_INCARNATION), "81:43");
+    assert_eq!(response.hdr(RESOURCE_REVISION), "43");
+    assert_eq!(
+        response.hdr(BUCKET_OWNER_GENERATION),
+        instance.owner_generation.to_string()
+    );
+    reader.stop().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -241,6 +241,35 @@ where
         Ok(self.configuration(ns, &name, None, record.into()))
     }
 
+    /// Project only the authorized parent row. No tag or code lookup by name.
+    pub fn observe_stack(
+        &self,
+        read: &contracts::stack_rpc::function::Observe,
+        row: contracts::stack_rpc::function::LiveRow,
+    ) -> FunctionResult<contracts::stack_rpc::function::Observation<FunctionConfiguration>> {
+        let conflict =
+            || FunctionError::ResourceConflict("inconsistent Function observation".into());
+        let record: FunctionRecord = serde_json::from_str(&row.payload).map_err(|_| conflict())?;
+        if record.namespace != read.target.account
+            || record.name != read.name
+            || record.instance_id != row.instance_id
+            || record.revision_id != row.revision_id
+        {
+            return Err(conflict());
+        }
+        Ok(contracts::stack_rpc::function::Observation {
+            target: read.target.clone(),
+            logical: read.logical.clone(),
+            instance_id: row.instance_id,
+            configuration: self.configuration(
+                &read.target.account,
+                &read.name,
+                None,
+                record.into(),
+            ),
+        })
+    }
+
     pub(crate) async fn get_function(
         &self,
         ns: &str,

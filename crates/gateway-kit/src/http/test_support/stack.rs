@@ -178,7 +178,57 @@ impl Boundary {
     }
 }
 
+pub fn function_plan(access: &str) -> Result<contracts::stack_rpc::function::Observe> {
+    use contracts::stack_rpc::publication::{Publication, SigningSession};
+    let mut c = context(Kind::Function, Action::Create, &[]);
+    c.lease.token = "42".repeat(32);
+    c.lease.holder = "planner".into();
+    c.lease.token = Publication {
+        session: SigningSession::verified(access)?,
+        account: "root",
+        arn: &format!("arn:gamja:iam::root:static/{access}"),
+        userid: access,
+        region: "us-east-1",
+        target: &c.target,
+        destroy: false,
+    }
+    .issue(&c.lease, "sealed")?;
+    Ok(contracts::stack_rpc::function::Observe {
+        target: c.target,
+        lease: c.lease,
+        logical: c.logical,
+        name: c.name,
+    })
+}
+
 impl ServiceOwner for Boundary {
+    fn observe_function(
+        &self,
+        e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::function::Observe>,
+    ) -> Result<Option<contracts::stack_rpc::function::LiveRow>> {
+        let c = e.context;
+        contracts::stack_rpc::publication::Publication {
+            session: e.session,
+            account: &e.account,
+            arn: &e.arn,
+            userid: &e.userid,
+            region: &e.region,
+            target: &c.target,
+            destroy: false,
+        }
+        .verify(&c.lease, &"42".repeat(32))?;
+        let row = c.read(
+            self.tables.tables().as_ref(),
+            self.tables
+                .resolve_readonly(&function_functions_spec().name)?
+                .ok_or(Error::Unauthorized)?,
+        )?;
+        if row.is_some() && c.logical != "orders" {
+            return Err(Error::conflict("Function ownership conflict"));
+        }
+        Ok(row)
+    }
+
     fn observe_iam(
         &self,
         e: contracts::stack_rpc::mutation::Evaluated<contracts::stack_rpc::iam::Observe>,

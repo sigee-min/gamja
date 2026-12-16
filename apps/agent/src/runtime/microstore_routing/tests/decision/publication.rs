@@ -1302,70 +1302,146 @@ fn publish_iam_create(t: &MicroStoreTableRouter, kind: wire::Kind) -> Result<(Le
     Ok((lease, owner))
 }
 
-fn observe_iam_plan(t: &MicroStoreTableRouter, kind: wire::Kind, owner: &str) -> Result<()> {
-    use contracts::{
-        stack_rpc::{LeaseIntent, iam::Observe, publication::Publication},
-        table::ScanReq,
+fn plan_snapshot(t: &MicroStoreTableRouter, table: &str) -> Result<(Vec<Item>, Vec<Item>)> {
+    use contracts::table::ScanReq;
+    let scan = |name: &str| -> Result<_> {
+        let page = t.scan(&ScanReq {
+            table_id: t.get_table_schema_by_name(&TableName::parse(name)?)?.id,
+            index_name: None,
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+            consistent_read: true,
+            segment: 0,
+            total_segments: 1,
+            limit: 100,
+            exclusive_start_key: None,
+        })?;
+        assert!(page.last_evaluated_key.is_none());
+        Ok(page.items)
     };
-    use wire::ServiceOwner;
-    let lease = acquire_for(t, "planner", LeaseIntent::Observe);
-    let svc = crate::catalog::stack_deploy::Owners {
+    Ok((scan(platform_specs::STACK_REGISTRY_TABLE)?, scan(table)?))
+}
+
+fn plan_owners(t: &MicroStoreTableRouter) -> Result<crate::catalog::stack_deploy::Owners> {
+    Ok(crate::catalog::stack_deploy::Owners {
         catalog: bucket::catalog(t)?,
         queues: queue::engine(t),
         rdb: rdb_engine(t),
         before_drop_step: None,
         registry: StackPublicationService::new(Arc::new(t.clone())),
-    };
-    let read = || -> Result<_> {
-        let e = evaluation(&lease, kind);
-        let mut public = lease.clone();
-        public.token = Publication {
-            session: e.session,
-            account: &e.account,
-            arn: &e.arn,
-            userid: &e.userid,
-            region: &e.region,
-            target: &e.context.target,
-            destroy: false,
-        }
-        .issue(&lease, "fixture-ciphertext")?;
-        Ok(wire::Evaluated {
-            session: e.session,
-            account: e.account,
-            arn: e.arn,
-            userid: e.userid,
-            region: e.region,
-            guards: wire::EpochGuards::new(Some(1), None, None, None, u64::MAX)?,
-            context: Observe {
-                target: e.context.target,
-                kind,
-                name: e.context.name,
-                lease: public,
+    })
+}
+fn plan_read<C>(
+    lease: &Lease,
+    kind: wire::Kind,
+    context: impl FnOnce(wire::MutationContext) -> C,
+) -> Result<wire::Evaluated<C>> {
+    use contracts::stack_rpc::publication::Publication;
+    let mut e = evaluation(lease, kind);
+
+    e.context.lease.token = Publication {
+        session: e.session,
+        account: &e.account,
+        arn: &e.arn,
+        userid: &e.userid,
+        region: &e.region,
+        target: &e.context.target,
+        destroy: false,
+    }
+    .issue(lease, "fixture-ciphertext")?;
+    Ok(wire::Evaluated {
+        session: e.session,
+        account: e.account,
+        arn: e.arn,
+        userid: e.userid,
+        region: e.region,
+        guards: wire::EpochGuards::new(Some(1), None, None, None, u64::MAX)?,
+
+        context: context(e.context),
+    })
+}
+
+#[test]
+fn function_plan_observes_only_live_inventory_under_a_bound_lease() -> Result<()> {
+    use contracts::stack_rpc::{LeaseIntent, function::Observe};
+    use stack::engine::{DeletionPolicy, JournalEntry};
+    use wire::ServiceOwner;
+    let dir = TempDir::new()?;
+    let node = Node::open(dir.path())?;
+    let t = &node.tables(Arc::new(EmbeddedTableIdCatalog));
+    let writer = publish_function_create(t)?;
+    let intent = descriptor().intent;
+    Service::new(Arc::new(t.clone()))
+        .handle(Request {
+            target: intent.target,
+            op: Operation::Journal {
+                lease: writer.clone(),
+                entries: vec![JournalEntry::Committed {
+                    addr: ResourceAddr::new(ResourceKind::Function, "orders"),
+                    physical: intent.name,
+                    id: PhysicalId("original".into()),
+                    digest: intent.digest,
+                    context: serde_json::Value::Null,
+                    adopted: false,
+                    deletion: DeletionPolicy::Retain,
+                    deps: vec![],
+                    bindings: vec![],
+                }],
             },
         })
+        .unwrap();
+    assert!(release(t, &writer));
+    let lease = acquire_for(t, "planner", LeaseIntent::Observe);
+    let svc = plan_owners(t)?;
+    let read = || {
+        plan_read(&lease, wire::Kind::Function, |c| Observe {
+            target: c.target,
+            logical: c.logical,
+            name: c.name,
+            lease: c.lease,
+        })
     };
-    let snapshot = || -> Result<_> {
-        let scan = |name: &str| -> Result<_> {
-            let page = t.scan(&ScanReq {
-                table_id: t.get_table_schema_by_name(&TableName::parse(name)?)?.id,
-                index_name: None,
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: Default::default(),
-                consistent_read: true,
-                segment: 0,
-                total_segments: 1,
-                limit: 100,
-                exclusive_start_key: None,
-            })?;
-            assert!(page.last_evaluated_key.is_none());
-            Ok(page.items)
-        };
-        Ok((
-            scan(platform_specs::STACK_REGISTRY_TABLE)?,
-            scan(&platform_specs::auth_policies_spec().name)?,
-        ))
+    let snapshot = || plan_snapshot(t, &platform_specs::function_functions_spec().name);
+    let before = snapshot()?;
+    for _ in 0..2 {
+        let row = svc.observe_function(read()?)?.unwrap();
+        assert_eq!(row.instance_id, "original");
+        assert_eq!(row.revision_id, "revision");
+    }
+    let mut other = read()?;
+    other.context.logical = "other".into();
+    assert!(matches!(
+        svc.observe_function(other),
+        Err(Error::Conflict(_))
+    ));
+    let mut missing = read()?;
+    missing.context.name = "absent".into();
+    assert!(svc.observe_function(missing)?.is_none());
+    let mut stale = read()?;
+    stale.session = contracts::stack_rpc::publication::SigningSession::verified("other")?;
+    assert!(svc.observe_function(stale).is_err());
+    assert!(forward(t, function_call(&lease), wire::Effect::InspectReceipt).is_err());
+    assert_eq!(snapshot()?, before);
+    assert!(release(t, &lease));
+    assert!(svc.observe_function(read()?).is_err());
+    Ok(())
+}
+
+fn observe_iam_plan(t: &MicroStoreTableRouter, kind: wire::Kind, owner: &str) -> Result<()> {
+    use contracts::stack_rpc::{LeaseIntent, iam::Observe};
+    use wire::ServiceOwner;
+    let lease = acquire_for(t, "planner", LeaseIntent::Observe);
+    let svc = plan_owners(t)?;
+    let read = || {
+        plan_read(&lease, kind, |c| Observe {
+            target: c.target,
+            kind,
+            name: c.name,
+            lease: c.lease,
+        })
     };
+    let snapshot = || plan_snapshot(t, &platform_specs::auth_policies_spec().name);
     let before = snapshot()?;
     let live = svc.observe_iam(read()?)?.unwrap();
     assert_eq!(live.incarnation.as_deref(), Some(owner));

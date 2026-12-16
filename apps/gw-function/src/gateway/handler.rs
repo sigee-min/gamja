@@ -38,6 +38,11 @@ use tokio::{
 pub(crate) const BODY_PERMIT_BYTES: usize = 64 * 1024;
 const MIN_BODY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 
+enum StackAccess {
+    Publish(auth::sigv4::stack::StackAllow),
+    Observe(auth::sigv4::stack::StackAllow<contracts::stack_rpc::function::Observe>),
+}
+
 pub struct FunctionGatewayApp {
     service: Arc<GatewayService>,
     verifier: GatewaySigV4Authorizer,
@@ -239,6 +244,9 @@ impl FunctionGatewayApp {
     ) -> LambdaHttpResponse {
         let req = matched.request();
         if self.verifier.has_service_invocation_headers(&req.headers) {
+            if req.headers.contains_key(contracts::headers::STACK_MUTATION) {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            }
             return self
                 .dispatch_service_invocation(preauth, matched, req_id, transport)
                 .await;
@@ -294,20 +302,41 @@ impl FunctionGatewayApp {
             let mut check = auth::authz::AuthzRequest::new(route.action, &route.resource_arn);
             check.source_ip = transport.source_ip;
             check.secure_transport = transport.secure_transport;
-            let allow = match self
-                .verifier
-                .authorize_stack(request, check, |_, _| async { Ok(None) })
-                .await
-            {
-                Ok(allow)
-                    if session.session.authz_principal().is_some_and(|p| {
-                        p.arn() == allow.caller().arn() && p.userid() == allow.caller().userid()
-                    }) =>
+            let allow = if raw
+                .headers
+                .get(contracts::headers::STACK_MUTATION)
+                .is_some_and(|v| {
+                    v.as_bytes()
+                        .starts_with(contracts::stack_rpc::function::Observe::PREFIX.as_bytes())
+                }) {
+                if !matches!(classified.route(),LambdaRoute::GetFunction(t) if t.qualifier.is_none())
                 {
-                    allow
+                    return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
                 }
-                _ => return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN),
+                self.verifier
+                    .authorize_function_read(request, check)
+                    .await
+                    .map(StackAccess::Observe)
+            } else {
+                self.verifier
+                    .authorize_stack(request, check, |_, _| async { Ok(None) })
+                    .await
+                    .map(StackAccess::Publish)
             };
+            let Ok(allow) = allow else {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            };
+            let caller = match &allow {
+                StackAccess::Publish(a) => a.caller(),
+                StackAccess::Observe(a) => a.caller(),
+            };
+            if !session
+                .session
+                .authz_principal()
+                .is_some_and(|p| p.arn() == caller.arn() && p.userid() == caller.userid())
+            {
+                return LambdaHttpResponse::empty(http::StatusCode::FORBIDDEN);
+            }
             Some(allow)
         } else {
             None
@@ -366,7 +395,7 @@ impl FunctionGatewayApp {
 
     async fn stack_function(
         &self,
-        allow: auth::sigv4::stack::StackAllow,
+        allow: StackAccess,
         request: function::aws::router::ClassifiedLambdaRequest,
         fetcher: Option<&dyn function::ports::S3CodeFetcher>,
     ) -> function::FunctionResult<Bytes> {
@@ -374,6 +403,20 @@ impl FunctionGatewayApp {
             self,
             function::CodeBinding,
             mutation::{Action, Effect, ServiceCall, ServiceReply},
+        };
+        let allow = match allow {
+            StackAccess::Publish(a) => a,
+            StackAccess::Observe(a) => {
+                let read = a.context().clone();
+                let pool = self.verifier.stack_pool.as_ref().ok_or_else(|| {
+                    FunctionError::Service("stack observation unavailable".into())
+                })?;
+                let row = pool.observe_stack_function(a.into_evaluation()).await?;
+                let result = row
+                    .map(|r| self.service.observe_stack(&read, r))
+                    .transpose()?;
+                return Ok(Bytes::from(stack_rpc::encode(&result)?));
+            }
         };
         let digest = match allow.context().function_code()? {
             CodeBinding::Inspect => {

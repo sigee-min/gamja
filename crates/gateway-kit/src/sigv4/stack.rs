@@ -45,6 +45,26 @@ impl GatewaySigV4Authorizer {
     where
         F: Future<Output = model::Result<Option<contracts::containers::BucketInstance>>>,
     {
+        self.authority
+            .as_ref()
+            .ok_or(model::Error::Unauthorized)?
+            .authorize_stack(request, &self.stack_verifier()?, check, resolve)
+            .await
+    }
+
+    pub async fn authorize_function_read(
+        &self,
+        request: SigV4Request<'_>,
+        check: AuthzRequest<'_>,
+    ) -> model::Result<StackAllow<contracts::stack_rpc::function::Observe>> {
+        self.authority
+            .as_ref()
+            .ok_or(model::Error::Unauthorized)?
+            .authorize_function_read(request, &self.stack_verifier()?, check)
+            .await
+    }
+
+    fn stack_verifier(&self) -> model::Result<StackVerifier<'_>> {
         self.check_sync_freshness()
             .map_err(|_| model::Error::Unauthorized)?;
         let sync_deadline_ms = self.sync_tracker.as_ref().map_or(u64::MAX, |tracker| {
@@ -53,16 +73,11 @@ impl GatewaySigV4Authorizer {
                 .saturating_add(tracker.max_staleness_ms())
                 .saturating_add(1)
         });
-        let verifier = StackVerifier {
+        Ok(StackVerifier {
             region: &self.region,
             services: self.allowed_services,
             max_clock_skew_secs: self.max_clock_skew_secs,
             sync_deadline_ms,
-        };
-        self.authority
-            .as_ref()
-            .ok_or(model::Error::Unauthorized)?
-            .authorize_stack(request, &verifier, check, resolve)
-            .await
+        })
     }
 }
