@@ -1026,11 +1026,10 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     let setup = agent
         .as_ref()
         .map(|a| PlatformTableClient::from_unified(a.node.table_router().expect("router")));
-    setup.as_ref().unwrap_or(&platform_tables).ensure_tables(&[
-        auth_resource_policies_spec(),
-        shield_quarantine_spec(),
-        idp_directory_spec(),
-    ])?;
+    let tables = setup.as_ref().unwrap_or(&platform_tables);
+    tables.ensure_tables(&[auth_resource_policies_spec(), shield_quarantine_spec()])?;
+    let directory = tables.ensure_table(&idp_directory_spec())?;
+    auth::scim::ensure_scim_lookup_index_ready(tables.tables().as_ref(), directory)?;
     drop(setup);
     let authority = Authority::new(platform_tables.clone(), auth_cfg).await?;
     if case != Enrollment::Primary {
