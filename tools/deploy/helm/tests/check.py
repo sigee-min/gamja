@@ -1712,6 +1712,7 @@ def main():
     check_observability_assets()
     check_app_version_image_tags()
     check_agent_gateway_sqs_rdb_parity()
+    check_gateway_templates()
     csi_rejections = check_csi_chart(bin_dir, binaries)
     operator_rejections = check_operator_chart(bin_dir, binaries)
     total_rejections = ctrl_rejections + len(invalid) + 10 + csi_rejections + operator_rejections
@@ -1719,6 +1720,101 @@ def main():
         f"Helm tools/deploy/controller, tools/deploy/helm (MSA), charts/csi & charts/operator passed lint, render, selected real binary "
         f"check-config, and {total_rejections} rejection cases; no cluster mutation."
     )
+
+
+def check_gateway_templates():
+    """Verify _gateway.tpl renders all 9 gateway Deployment/Service pairs with exact overrides."""
+    disabled = render({
+        k: {"enabled": False}
+        for k in ("s3", "nfs", "registry", "webdav", "table", "sqs", "function", "rdb", "kvstore")
+    })
+    assert not [d for d in disabled if d["kind"] in ("Deployment", "Service") and "-gw-" in d["metadata"]["name"]]
+
+    values = {
+        "networkPolicy": {"enabled": True},
+        "probes": {
+            "startup": {"periodSeconds": 3, "timeoutSeconds": 2, "failureThreshold": 20},
+            "readiness": {"periodSeconds": 4, "timeoutSeconds": 2, "failureThreshold": 4},
+            "liveness": {"periodSeconds": 15, "timeoutSeconds": 3, "failureThreshold": 5},
+        },
+        "s3": {
+            "enabled": True, "replicaCount": 3, "port": 9001, "metricsPort": 9101,
+            "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}},
+        },
+        "nfs": {
+            "enabled": True, "allowedPeers": ["10.0.0.0/24"], "replicaCount": 1, "port": 2049, "metricsPort": 9102,
+            "serviceType": "LoadBalancer", "externalTrafficPolicy": "Local",
+            "serviceAnnotations": {"service.beta.kubernetes.io/aws-load-balancer-internal": "true"},
+            "resources": {"requests": {"cpu": "300m", "memory": "384Mi"}},
+        },
+        "registry": {
+            "enabled": True, "replicaCount": 2, "port": 5001, "metricsPort": 9103,
+            "autoscaling": {"enabled": True, "minReplicas": 2, "maxReplicas": 5},
+        },
+        "webdav": {"enabled": True, "replicaCount": 2, "port": 8082, "metricsPort": 9104},
+        "table": {"enabled": True, "replicaCount": 2, "port": 8001, "metricsPort": 9105},
+        "sqs": {"enabled": True, "replicaCount": 2, "port": 8086, "metricsPort": 9106},
+        "function": {"enabled": True, "replicaCount": 2, "port": 8089, "metricsPort": 9107},
+        "rdb": {"enabled": True, "pgwireTlsSecretName": "tcp-tls", "replicaCount": 2, "port": 5433, "dataApiPort": 8096, "metricsPort": 9108},
+        "kvstore": {"enabled": True, "tlsSecretName": "tcp-tls", "replicaCount": 2, "port": 6380, "apiPort": 8098, "metricsPort": 9109},
+    }
+    docs = render(values)
+    expected_ports = {
+        "gw-s3": [("s3", 9001), ("metrics", 9101)],
+        "gw-nfs": [("nfs", 2049), ("metrics", 9102)],
+        "gw-registry": [("registry", 5001), ("metrics", 9103)],
+        "gw-webdav": [("webdav", 8082), ("metrics", 9104)],
+        "gw-table": [("table", 8001), ("metrics", 9105)],
+        "gw-sqs": [("sqs", 8086), ("metrics", 9106)],
+        "gw-function": [("function", 8089), ("metrics", 9107)],
+        "gw-rdb": [("pgwire", 5433), ("data-api", 8096), ("metrics", 9108)],
+        "gw-kvstore": [("resp", 6380), ("api", 8098), ("metrics", 9109)],
+    }
+    for comp, ports in expected_ports.items():
+        dep = one(docs, "Deployment", suffix=f"-{comp}")["spec"]
+        svc = one(docs, "Service", suffix=f"-{comp}")
+        selector = dep["selector"]["matchLabels"]
+        assert selector["app.kubernetes.io/component"] == comp
+        assert svc["spec"]["selector"] == selector
+        assert selector.items() <= dep["template"]["metadata"]["labels"].items()
+        pod_spec = dep["template"]["spec"]
+        assert pod_spec["securityContext"]["runAsNonRoot"] is True
+        assert pod_spec["securityContext"]["runAsUser"] == 10001
+        assert pod_spec["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+        c = pod_spec["containers"][0]
+        assert c["command"] == [f"/usr/local/bin/gamja-{comp}"]
+        assert c["args"] == ["serve", f"/etc/gamja/{comp}.toml"]
+        assert [(p["name"], p["containerPort"]) for p in c["ports"]] == ports
+        assert [(p["name"], p["port"]) for p in svc["spec"]["ports"]] == ports
+        assert c["startupProbe"]["periodSeconds"] == 3 and c["startupProbe"]["failureThreshold"] == 20
+        assert c["readinessProbe"]["periodSeconds"] == 4 and c["readinessProbe"]["failureThreshold"] == 4
+        assert c["livenessProbe"]["periodSeconds"] == 15 and c["livenessProbe"]["failureThreshold"] == 5
+        assert c["securityContext"]["allowPrivilegeEscalation"] is False
+        assert c["securityContext"]["readOnlyRootFilesystem"] is True
+        assert c["securityContext"]["capabilities"]["drop"] == ["ALL"]
+        env_names = {e["name"] for e in c["env"]}
+        if comp == "gw-nfs":
+            assert "GAMJA_CERT_DNS" not in env_names
+            assert dep["strategy"] == {"type": "Recreate"}
+            assert svc["spec"]["type"] == "LoadBalancer"
+            assert svc["spec"]["externalTrafficPolicy"] == "Local"
+            assert svc["metadata"]["annotations"] == {"service.beta.kubernetes.io/aws-load-balancer-internal": "true"}
+            assert c["resources"]["requests"] == {"cpu": "300m", "memory": "384Mi"}
+        else:
+            assert "GAMJA_CERT_DNS" in env_names
+            assert "strategy" not in dep
+            assert svc["spec"]["type"] == "ClusterIP"
+        if comp == "gw-s3":
+            assert dep["replicas"] == 3
+            assert c["resources"]["requests"]["cpu"] == "250m"
+            assert c["resources"]["requests"]["memory"] == "256Mi"
+            assert c["resources"]["limits"]["cpu"] == "1"
+            assert c["resources"]["limits"]["memory"] == "1Gi"
+        if comp == "gw-registry":
+            assert "replicas" not in dep
+
+    nfs_scaled = render({"nfs": {"enabled": True, "allowedPeers": ["10.0.0.0/24"], "replicaCount": 2}})
+    assert "strategy" not in one(nfs_scaled, "Deployment", suffix="-gw-nfs")["spec"]
 
 
 if __name__ == "__main__":

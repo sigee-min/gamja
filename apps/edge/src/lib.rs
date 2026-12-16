@@ -31,7 +31,7 @@ use tokio::sync::{Notify, Semaphore};
 
 use crate::config::{DownstreamTlsMode, EdgeConfig};
 use crate::listener::{BoundProxyService, bind_serving_listener};
-use crate::probes::{EdgeMetrics, start_probe_server};
+use crate::probes::EdgeMetrics;
 use crate::proxy::EdgeProxy;
 use crate::router::EdgeRole;
 use crate::tcp_config::TcpProtocol;
@@ -84,7 +84,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             );
             Ok(())
         }
-        CliCommand::Probe { url } => run_probe(&url),
+        CliCommand::Probe { url } => transport::probe_loopback(&url),
         CliCommand::ControlPaths => {
             print!("{}", router::render_control_paths());
             Ok(())
@@ -175,53 +175,6 @@ fn parse_role_strict(raw: &str) -> Result<EdgeRole> {
             )
             .into(),
         )
-    })
-}
-
-fn run_probe(url: &str) -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| Error::backend_message(format!("probe runtime: {e}")))?;
-    rt.block_on(async {
-        let uri: http::Uri = url.parse().map_err(|e| {
-            Error::InvalidArgument(format!("invalid probe URL `{url}`: {e}").into())
-        })?;
-        let host = uri
-            .host()
-            .ok_or_else(|| Error::InvalidArgument("probe URL missing host".into()))?;
-        let port = uri.port_u16().unwrap_or(80);
-        let stream = tokio::net::TcpStream::connect((host, port))
-            .await
-            .map_err(|e| Error::backend_message(format!("probe connect {host}:{port}: {e}")))?;
-        let io = hyper_util::rt::TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|e| Error::backend_message(format!("probe handshake: {e}")))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let path = uri
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
-        let req = http::Request::builder()
-            .method(http::Method::GET)
-            .uri(path)
-            .header(http::header::HOST, host)
-            .body(http_body_util::Empty::<bytes::Bytes>::new())
-            .map_err(|e| Error::backend_message(format!("probe request: {e}")))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| Error::backend_message(format!("probe send: {e}")))?;
-        if resp.status().is_success() {
-            Ok(())
-        } else {
-            Err(Error::backend_message(format!(
-                "probe `{url}` returned HTTP {}",
-                resp.status()
-            )))
-        }
     })
 }
 
@@ -485,15 +438,9 @@ pub fn serve_with_shutdown_on_bound(
     let metrics = EdgeMetrics::new(false, upstream_tls.clone());
     let (server, bound_addr) = build_bound_proxy_server(&cfg, upstream_tls, Arc::clone(&metrics))?;
 
-    let probe_rt = if let Some(metrics_bind) = cfg.metrics_bind {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|e| Error::backend_message(format!("probe runtime: {e}")))?;
-        let m = Arc::clone(&metrics);
-        let handle = rt.block_on(start_probe_server(metrics_bind, m))?;
-        let probe_addr = handle.addr();
+    let probe_handle = if let Some(metrics_bind) = cfg.metrics_bind {
+        let handle = transport::start_metrics_server(metrics_bind, metrics.clone())?;
+        let probe_addr = handle.address();
         model::log::info(
             "gamja-edge",
             "probe server listening",
@@ -502,7 +449,7 @@ pub fn serve_with_shutdown_on_bound(
                 model::log::Field::str("role", cfg.role.as_str()),
             ],
         );
-        Some((rt, handle))
+        Some(handle)
     } else {
         None
     };
@@ -517,10 +464,7 @@ pub fn serve_with_shutdown_on_bound(
         ],
     );
 
-    on_bound(
-        bound_addr,
-        probe_rt.as_ref().map(|(_, handle)| handle.addr()),
-    );
+    on_bound(bound_addr, probe_handle.as_ref().map(|h| h.address()));
     server.run(RunArgs {
         shutdown_signal: Box::new(GracefulShutdownWatch {
             metrics: Arc::clone(&metrics),
@@ -529,10 +473,9 @@ pub fn serve_with_shutdown_on_bound(
     });
 
     metrics.set_ready(false);
-    if let Some((rt, handle)) = probe_rt {
-        rt.block_on(handle.shutdown());
-    }
-    Ok(())
+    let mut failure = None;
+    gateway_kit::lifecycle::shutdown_all(None, probe_handle, &mut failure);
+    failure.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]

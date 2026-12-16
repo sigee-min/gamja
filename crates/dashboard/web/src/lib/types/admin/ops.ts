@@ -36,10 +36,23 @@ export interface DoctorReport {
   checks: DoctorCheckItem[];
 }
 
+export interface ZeroKnobLimits {
+  effective_ram_bytes: number;
+  page_cache_bytes: number;
+  write_buffer_bytes: number;
+  metadata_cache_bytes: number;
+  worker_threads: number;
+  io_queues: number;
+  max_concurrent_rebalance: number;
+  scrub_iops_limit: number;
+  max_open_files: number;
+}
+
 export interface PreflightReport {
   generated_at_ms: number;
   ready: boolean;
   checks: DoctorCheckItem[];
+  limits?: ZeroKnobLimits | null;
 }
 
 export type ConsoleAdminOp =

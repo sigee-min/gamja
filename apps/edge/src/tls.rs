@@ -24,7 +24,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::ParsedCertificate;
 use rustls::sign::CertifiedKey;
 
-const MAX_PEM_BYTES: usize = 256 * 1024;
+use gateway_kit::http::MAX_TLS_PEM_BYTES as MAX_PEM_BYTES;
 
 static RING_PROVIDER_INIT: Once = Once::new();
 
@@ -112,20 +112,7 @@ fn build_downstream_rustls_server_config_with_alpn(
 ) -> Result<Arc<ServerConfig>> {
     let cert_pem = model::fs::read_bounded(cert_path, MAX_PEM_BYTES)?;
     let key_pem = model::fs::read_bounded(key_path, MAX_PEM_BYTES)?;
-    let certs = pki::tls::parse_cert_chain(&cert_pem)?;
-    let key = PrivateKeyDer::from_pem_slice(&key_pem).map_err(|e| {
-        Error::InvalidArgument(format!("invalid server private key PEM: {e}").into())
-    })?;
-    let mut cfg = ServerConfig::builder_with_provider(pki::tls::ring_crypto_provider())
-        .with_safe_default_protocol_versions()
-        .map_err(|e| Error::backend_message(format!("rustls server protocol versions: {e}")))?
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| {
-            Error::InvalidArgument(format!("invalid downstream TLS certificate/key: {e}").into())
-        })?;
-    cfg.alpn_protocols = alpn_protocols;
-    Ok(Arc::new(cfg))
+    pki::tls::server_tls_config(&cert_pem, &key_pem, alpn_protocols)
 }
 
 /// Resolve downstream TLS `(cert_path, key_path)`, auto-generating and persisting a

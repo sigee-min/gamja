@@ -3,6 +3,7 @@ import type { TableClusterTelemetry, TableOverviewView } from '../tables';
 import type { OverviewTelemetryBands } from './telemetry';
 
 export interface ControllerPeerStatus {
+  replica_id: string;
   node_id: string;
   addr: string;
   is_leader: boolean;

@@ -32,7 +32,8 @@ pub use client::{
 };
 #[cfg(feature = "http-mtls")]
 pub use cluster_tls::{
-    ClusterTlsReloader, ClusterTlsSlot, VerifiedPeer, serve_api_http, verified_peer,
+    ClusterTlsReloader, ClusterTlsSlot, ListenerTlsAcceptor, MAX_TLS_PEM_BYTES, VerifiedPeer,
+    serve_api_http, verified_edge_peer, verified_peer,
 };
 pub use deadline::{DeadlineBody, DeadlineLease, GENERATED_ERROR_WRITE_BUDGET, PermitLease};
 pub use h2::{Http2Tuning, build_http1_builder, build_http2_builder, normalize_h2_authority_host};

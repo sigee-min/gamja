@@ -9,12 +9,11 @@ mod session;
 pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
 pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
-use crate::{
-    auth::KvAuthVerifier,
-    executor::PlaneExecutors,
-    tls::{RespTlsAcceptor, verified_edge_peer},
+use crate::{auth::KvAuthVerifier, executor::PlaneExecutors};
+use gateway_kit::{
+    http::{ListenerTlsAcceptor, verified_edge_peer},
+    plane::PlaneIsolation,
 };
-use gateway_kit::plane::PlaneIsolation;
 use kvstore::{KvEngine, PubSubBroker};
 use model::{Error, Result};
 use std::{
@@ -78,7 +77,7 @@ impl RespServerLimits {
 
 /// Configuration for the RESP listener and its connections.
 pub struct RespServerConfig {
-    pub tls: RespTlsAcceptor,
+    pub tls: ListenerTlsAcceptor,
     pub limits: RespServerLimits,
 }
 
@@ -87,7 +86,7 @@ pub struct RespServer {
     pub(crate) engine: Arc<KvEngine>,
     pub(crate) pubsub: Arc<PubSubBroker>,
     pub(crate) auth: Arc<KvAuthVerifier>,
-    pub(crate) tls: RespTlsAcceptor,
+    pub(crate) tls: ListenerTlsAcceptor,
     pub(crate) limits: RespServerLimits,
     pub(crate) plane: Arc<PlaneIsolation>,
     pub(crate) executors: Arc<PlaneExecutors>,

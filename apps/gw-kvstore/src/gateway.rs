@@ -8,12 +8,12 @@ use crate::{
     resp_server::{
         PreAuthMemoryBudget, RespServer, RespServerConfig, RespServerLimits, serve_resp,
     },
-    tls::resolve_tls_acceptor,
 };
 use contracts::table::platform_specs::kvstore_platform_table_specs;
 use gateway_kit::{
     ExtraMetricsProvider, GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async,
-    drain_async_gateway, remaining_drain, security::open_readonly_gateway_authority_with_tables,
+    drain_async_gateway, http::ListenerTlsAcceptor, remaining_drain,
+    security::open_readonly_gateway_authority_with_tables,
 };
 use kvstore::pubsub::PubSubOrigin;
 use kvstore::{KvEngine, KvstoreControlStore, PubSubBroker, PubSubConfig};
@@ -78,7 +78,15 @@ impl KvGatewayNode {
             bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
-        let tls_acceptor = resolve_tls_acceptor(&config.tls, cluster_tls.clone())?;
+        let tls_acceptor = match config.tls.mode {
+            KvTlsMode::EdgeMtls => ListenerTlsAcceptor::edge_mtls(cluster_tls.clone(), "kvstore")?,
+            KvTlsMode::ServerTls => ListenerTlsAcceptor::server_tls_from_files(
+                config.tls.cert_path.as_deref(),
+                config.tls.key_path.as_deref(),
+                "kvstore",
+            )?,
+            KvTlsMode::Direct => ListenerTlsAcceptor::PlaintextLoopback,
+        };
 
         let platform_tables = pool.platform_tables();
         let table_ids = tokio::task::spawn_blocking({

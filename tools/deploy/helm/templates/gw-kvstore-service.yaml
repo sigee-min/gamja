@@ -1,27 +1,3 @@
 {{- if and .Values.daemon.enabled .Values.kvstore.enabled }}
-{{- $fullname := include "gamja.fullname" . }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-gw-kvstore
-  labels:
-    {{- include "gamja.componentLabels" (list . "gw-kvstore") | nindent 4 }}
-    gamja.io/metrics: "true"
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "gamja.componentSelector" (list . "gw-kvstore") | nindent 6 }}
-  ports:
-    - name: resp
-      port: {{ int .Values.kvstore.port }}
-      targetPort: resp
-      protocol: TCP
-    - name: api
-      port: {{ int .Values.kvstore.apiPort }}
-      targetPort: api
-      protocol: TCP
-    - name: metrics
-      port: {{ int .Values.kvstore.metricsPort }}
-      targetPort: metrics
-      protocol: TCP
+{{ include "gamja.gatewayService" (dict "root" . "component" "gw-kvstore" "values" .Values.kvstore "ports" (list (dict "name" "resp" "port" (int .Values.kvstore.port)) (dict "name" "api" "port" (int .Values.kvstore.apiPort)))) }}
 {{- end }}

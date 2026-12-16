@@ -1,23 +1,13 @@
 #![forbid(unsafe_code)]
-//! `:9090` health probe and Prometheus metrics server (`/livez`, `/readyz`, `/metrics`).
+//! `:9090` health probe and Prometheus metrics source (`/livez`, `/readyz`, `/metrics`)
+//! served by the bounded `transport::metrics` HTTP server.
 
-use std::convert::Infallible;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use bytes::Bytes;
+use contracts::agent::NodeState;
 use gateway_kit::http::ClusterTlsSlot;
-use http::{Method, Request, Response, StatusCode, header};
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use hyper_util::server::conn::auto::Builder as HttpBuilder;
-use model::{Error, Result};
-use tokio::net::TcpListener;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use transport::{MetricsSnapshot, MetricsSource};
 
 /// Shared lock-free counters exposed on `/metrics` and readiness state for `/readyz`.
 #[derive(Default)]
@@ -138,136 +128,190 @@ impl EdgeMetrics {
     }
 }
 
-/// Running `:9090` probe/metrics server handle.
-pub struct ProbeServerHandle {
-    addr: SocketAddr,
-    shutdown: watch::Sender<bool>,
-    join: JoinHandle<()>,
-}
-
-impl ProbeServerHandle {
-    pub fn addr(&self) -> SocketAddr {
-        self.addr
-    }
-
-    pub async fn shutdown(self) {
-        let _ = self.shutdown.send(true);
-        let _ = self.join.await;
-    }
-}
-
-/// Start the `:9090` `/livez`, `/readyz`, `/metrics` HTTP server on the current Tokio runtime.
-pub async fn start_probe_server(
-    bind: SocketAddr,
-    metrics: Arc<EdgeMetrics>,
-) -> Result<ProbeServerHandle> {
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::backend_message(format!("bind probe server {bind}: {e}")))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| Error::backend_message(format!("probe local_addr: {e}")))?;
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-
-    let join = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                change = shutdown_rx.changed() => {
-                    if change.is_err() || *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-                (stream, _peer) = streaming::net::accept_resilient(&listener) => {
-                    let m = Arc::clone(&metrics);
-                    tokio::spawn(async move {
-                        let io = TokioIo::new(stream);
-                        let svc = service_fn(move |req: Request<Incoming>| {
-                            let m = Arc::clone(&m);
-                            async move { Ok::<_, Infallible>(handle_probe_request(&req, &m)) }
-                        });
-                        let _ = HttpBuilder::new(hyper_util::rt::TokioExecutor::new())
-                            .serve_connection(io, svc)
-                            .await;
-                    });
-                }
-            }
-        }
-    });
-
-    Ok(ProbeServerHandle {
-        addr,
-        shutdown: shutdown_tx,
-        join,
-    })
-}
-
-fn handle_probe_request(req: &Request<Incoming>, metrics: &EdgeMetrics) -> Response<Full<Bytes>> {
-    if req.method() != Method::GET && req.method() != Method::HEAD {
-        return text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
-    }
-    match req.uri().path() {
-        "/livez" => text_response(StatusCode::OK, "ok\n"),
-        "/readyz" => {
-            if metrics.is_ready() {
-                text_response(StatusCode::OK, "ready\n")
+impl MetricsSource for EdgeMetrics {
+    fn snapshot(&self) -> MetricsSnapshot {
+        let ready = self.is_ready();
+        MetricsSnapshot {
+            ready,
+            fenced: false,
+            node_state: if ready {
+                NodeState::Active
             } else {
-                text_response(StatusCode::SERVICE_UNAVAILABLE, "draining\n")
-            }
+                NodeState::Draining
+            },
+            telemetry: None,
+            rpc: None,
+            table: None,
         }
-        "/metrics" => {
-            let body = metrics.render_prometheus();
-            Response::builder()
-                .status(StatusCode::OK)
-                .header(
-                    header::CONTENT_TYPE,
-                    "text/plain; version=0.0.4; charset=utf-8",
-                )
-                .body(Full::new(Bytes::from(body)))
-                .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
-        }
-        _ => text_response(StatusCode::NOT_FOUND, "not found\n"),
     }
-}
 
-fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
-        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+    fn extra_openmetrics(&self) -> Option<String> {
+        Some(self.render_prometheus())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use transport::{probe_loopback, start_metrics_server};
+
+    async fn http_request(addr: SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(req.as_bytes()).await.expect("write");
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.expect("read");
+        String::from_utf8(buf).expect("utf8")
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn drop_releases_probe_listener_and_shutdown_joins() {
+    async fn readiness_transitions_liveness_metrics_and_methods() {
+        let metrics = EdgeMetrics::new(false, None);
+        metrics.register_pending_listener();
+        let handle = start_metrics_server(([127, 0, 0, 1], 0).into(), metrics.clone())
+            .expect("start metrics server");
+        let addr = handle.address();
+
+        // Starts not ready while /livez stays healthy.
+        assert!(
+            http_request(addr, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+        assert!(
+            http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+        );
+        assert!(probe_loopback(&format!("http://{addr}/livez")).is_ok());
+        assert!(probe_loopback(&format!("http://{addr}/readyz")).is_err());
+
+        // Proxy ready alone is insufficient while a TCP listener is still pending.
+        metrics.set_ready(true);
+        assert!(
+            http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+        );
+
+        // Completing pending listener flips /readyz to 200.
+        metrics.mark_pending_listener_ready();
+        assert!(
+            http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+        assert!(probe_loopback(&format!("http://{addr}/readyz")).is_ok());
+
+        // Counters and gauges appear live on /metrics.
+        metrics.inc_requests();
+        metrics.inc_denied();
+        metrics.inc_rate_limited();
+        metrics.inc_upstream_errors();
+        metrics.inc_tcp_connections();
+        metrics.inc_tcp_rejected();
+        metrics.inc_upstream_mtls_handshakes();
+        let body = http_request(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+        assert!(body.starts_with("HTTP/1.1 200 OK\r\n"));
+        for needle in [
+            "gamja_node_ready 1\n",
+            "gamja_edge_ready 1\n",
+            "gamja_edge_requests_total 1\n",
+            "gamja_edge_denied_total 1\n",
+            "gamja_edge_rate_limited_total 1\n",
+            "gamja_edge_upstream_errors_total 1\n",
+            "gamja_edge_tcp_connections_total 1\n",
+            "gamja_edge_tcp_rejected_total 1\n",
+            "gamja_edge_upstream_cert_generation 0\n",
+            "gamja_edge_upstream_mtls_handshakes_total 1\n",
+        ] {
+            assert!(body.contains(needle), "missing {needle} in:\n{body}");
+        }
+
+        // Method and unknown-path guards.
+        assert!(
+            http_request(addr, "HEAD /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+        assert!(
+            http_request(addr, "POST /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 405 Method Not Allowed\r\n")
+        );
+        assert!(
+            http_request(addr, "GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 404 Not Found\r\n")
+        );
+
+        // Drain flips /readyz back to 503 while /livez remains 200.
+        metrics.set_ready(false);
+        assert!(
+            http_request(addr, "GET /readyz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+        );
+        assert!(
+            http_request(addr, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 200 OK\r\n")
+        );
+
+        let mut failure = None;
+        gateway_kit::lifecycle::shutdown_all(None, Some(handle), &mut failure);
+        assert!(failure.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrency_bound_caps_active_probe_connections_and_shutdown_releases_listener() {
         let metrics = EdgeMetrics::new(true, None);
-        let handle = start_probe_server(([127, 0, 0, 1], 0).into(), Arc::clone(&metrics))
+        let handle = start_metrics_server(([127, 0, 0, 1], 0).into(), metrics.clone())
+            .expect("start metrics server");
+        let addr = handle.address();
+
+        // Occupy all 16 bounded connection slots with silent connections.
+        let mut held = Vec::with_capacity(16);
+        for _ in 0..16 {
+            held.push(TcpStream::connect(addr).await.expect("connect slot"));
+        }
+        // Wait briefly so the server accept loop admits all 16 connections into its JoinSet.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A 17th connection must wait while the 16-connection cap is saturated.
+        let waiter = tokio::spawn(async move {
+            http_request(addr, "GET /livez HTTP/1.1\r\nHost: localhost\r\n\r\n").await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !waiter.is_finished(),
+            "17th connection must be queued while MAX_CONNECTIONS (16) slots are busy"
+        );
+
+        // Releasing one slot unblocks the queued 17th probe immediately.
+        held.pop();
+        let resp = tokio::time::timeout(Duration::from_secs(2), waiter)
             .await
-            .expect("start");
-        let addr = handle.addr();
+            .expect("queued probe completes once a slot frees")
+            .expect("join");
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Dropping the handle releases the listener even with silent connections open.
         drop(handle);
-        let rebound = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match TcpListener::bind(addr).await {
-                    Ok(listener) => break listener,
-                    Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                        tokio::time::sleep(Duration::from_millis(10)).await
-                    }
-                    Err(e) => panic!("rebind: {e}"),
-                }
-            }
-        })
-        .await
-        .expect("listener still bound after handle drop");
-        drop(rebound);
-        let handle = start_probe_server(addr, metrics).await.expect("restart");
-        tokio::time::timeout(Duration::from_secs(2), handle.shutdown())
+        drop(held);
+        let rebound = TcpListener::bind(addr)
             .await
-            .expect("shutdown");
+            .expect("drop must release probe listener");
+        drop(rebound);
+
+        // Explicit gateway-kit lifecycle shutdown also releases the listener before returning.
+        let handle = start_metrics_server(addr, metrics).expect("restart");
+        let mut failure = None;
+        gateway_kit::lifecycle::shutdown_all(None, Some(handle), &mut failure);
+        assert!(failure.is_none());
         TcpListener::bind(addr)
             .await
             .expect("shutdown must release listener before returning");

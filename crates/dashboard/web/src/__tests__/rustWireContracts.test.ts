@@ -15,8 +15,11 @@ import type {
   BranchScopeKind,
   BranchStatus,
   CandidateState,
+  ClusterFeatureVector,
   ClusterSnapshot,
   ClusterTelemetrySummary,
+  ControllerPeerStatus,
+  DecisionPrescription,
   DoctorCheckItem,
   DoctorReport,
   ErasureStatus,
@@ -37,15 +40,20 @@ import type {
   ProjectionRef,
   ProjectionSource,
   RestoreWormReply,
+  ReviewVerdict,
   RollupWindow,
   ShieldStatusReply,
   Snapshot,
   StorageSpaceKind,
   TableClusterTelemetry,
   TableOverviewView,
+  Tier2AiReview,
+  Tier2EvidenceDossier,
   UnquarantineReply,
   UserCatalogResponse,
+  ZeroKnobLimits,
 } from '@/lib/types';
+import autopilotWireContracts from './rust_autopilot_wire_contracts.json';
 import wireContracts from './rust_wire_contracts.json';
 
 /**
@@ -70,6 +78,13 @@ type JsonWireShape<T> = T extends string
           : T extends object
             ? { [K in keyof T]: JsonWireShape<T[K]> }
             : T;
+
+type AssertExactWireKeys<Actual, Expected> =
+  [Exclude<keyof Actual, keyof Expected>] extends [never]
+    ? [Exclude<keyof Expected, keyof Actual>] extends [never]
+      ? true
+      : { missingFromRust: Exclude<keyof Expected, keyof Actual> }
+    : { missingFromTs: Exclude<keyof Actual, keyof Expected> };
 
 function assertEnumMember<T extends string>(value: string, allowed: readonly T[]): T {
   expect(allowed).toContain(value);
@@ -128,6 +143,42 @@ const hookDlqEntry = wireContracts.hook_dlq_entry satisfies JsonWireShape<HookDl
 const outboxEventRecord =
   wireContracts.outbox_event_record satisfies JsonWireShape<OutboxEventRecord>;
 const snapshot = wireContracts.snapshot satisfies JsonWireShape<Snapshot>;
+const clusterFeatureVectorPopulated =
+  autopilotWireContracts.cluster_feature_vector_populated satisfies JsonWireShape<ClusterFeatureVector>;
+const clusterFeatureVectorDefault =
+  autopilotWireContracts.cluster_feature_vector_default satisfies JsonWireShape<ClusterFeatureVector>;
+const tier2AiReviewApproved =
+  autopilotWireContracts.tier2_ai_review_approved satisfies JsonWireShape<Tier2AiReview>;
+const tier2AiReviewFallback =
+  autopilotWireContracts.tier2_ai_review_fallback satisfies JsonWireShape<Tier2AiReview>;
+const tier2EvidenceDossier =
+  autopilotWireContracts.tier2_evidence_dossier satisfies JsonWireShape<Tier2EvidenceDossier>;
+const decisionPrescription =
+  autopilotWireContracts.decision_prescription satisfies JsonWireShape<DecisionPrescription>;
+
+// Bidirectional key-set proofs: neither missing Rust-emitted fields nor phantom TS fields compile.
+const _exactFeatureVectorKeys: AssertExactWireKeys<
+  typeof clusterFeatureVectorPopulated,
+  ClusterFeatureVector
+> = true;
+const _exactTier2AiReviewKeys: AssertExactWireKeys<typeof tier2AiReviewFallback, Tier2AiReview> =
+  true;
+const _exactPreflightKeys: AssertExactWireKeys<typeof preflightReport, PreflightReport> = true;
+const _exactZeroKnobLimitsKeys: AssertExactWireKeys<
+  NonNullable<typeof preflightReport.limits>,
+  ZeroKnobLimits
+> = true;
+const _exactControllerPeerKeys: AssertExactWireKeys<
+  (typeof clusterView.controllers)[number],
+  ControllerPeerStatus
+> = true;
+void [
+  _exactFeatureVectorKeys,
+  _exactTier2AiReviewKeys,
+  _exactPreflightKeys,
+  _exactZeroKnobLimitsKeys,
+  _exactControllerPeerKeys,
+];
 
 // The catalog handler (apps/console/src/console_http/catalog.rs) emits inline JSON rather than
 // a serde DTO. Mirror its inventory responses here, including the no-catalog envelope.
@@ -186,6 +237,7 @@ const CANDIDATE_STATES: readonly CandidateState[] = [
   'unverified_image',
   'unavailable',
 ];
+const REVIEW_VERDICTS: readonly ReviewVerdict[] = ['approve', 'reject', 'escalate_to_human'];
 const STORAGE_SPACE_KINDS: readonly StorageSpaceKind[] = ['bucket', 'share', 'registry'];
 
 describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
@@ -213,6 +265,7 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
     expect(clusterView.mode).toBe('cluster');
     expect(clusterView.cluster_id).toBe('prod-seoul-01');
     expect(clusterView.controllers).toHaveLength(1);
+    expect(clusterView.controllers[0]?.replica_id).toBe('01010101010101010101010101010101');
     expect(clusterView.replica_groups).toHaveLength(1);
     assertEnumMember(clusterView.replica_groups[0].members[0].node_state, NODE_STATES);
     expect(clusterView.join_tokens).toHaveLength(1);
@@ -367,6 +420,17 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
     expect(doctorReport.passed).toBe(1);
     expect(doctorReport.warned).toBe(1);
     expect(preflightReport.ready).toBe(true);
+    expect(preflightReport.limits).toEqual({
+      effective_ram_bytes: 17_179_869_184,
+      page_cache_bytes: 6_442_450_944,
+      write_buffer_bytes: 2_147_483_648,
+      metadata_cache_bytes: 1_073_741_824,
+      worker_threads: 8,
+      io_queues: 4,
+      max_concurrent_rebalance: 2,
+      scrub_iops_limit: 1_000,
+      max_open_files: 65_536,
+    });
 
     expect(erasureSummaryReply.policy).toBe('auto');
     expect(erasureSummaryReply.resolution.tier2_scheme).toEqual({
@@ -393,5 +457,39 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
     }
     expect(assertEnumMember(snapshot.storage_usage[0].kind, STORAGE_SPACE_KINDS)).toBe('bucket');
     expect(snapshot.storage_usage_summary?.bucket_count).toBe(1);
+  });
+
+  it('verifies Autopilot ClusterFeatureVector and Tier2AiReview exact Rust wire parity', () => {
+    expectTypeOf<Tier2AiReview>().not.toHaveProperty('reviewed_at_ms');
+    expectTypeOf<ControllerPeerStatus>().toHaveProperty('replica_id');
+    expectTypeOf<PreflightReport>().toHaveProperty('limits');
+
+    assertEnumMember(clusterFeatureVectorPopulated.severity, HOOK_SEVERITIES);
+    assertEnumMember(clusterFeatureVectorDefault.severity, HOOK_SEVERITIES);
+    expect(clusterFeatureVectorPopulated.principal_id).toBe('user:compromised');
+    expect(clusterFeatureVectorPopulated.bucket).toBe('finance');
+    expect(clusterFeatureVectorPopulated.observed_ratio_pct).toBe(99);
+    expect(clusterFeatureVectorPopulated.pre_infection_generation).toBe(42);
+    expect(clusterFeatureVectorPopulated.burst_ops).toBe(32);
+    expect(clusterFeatureVectorPopulated.burst_bytes).toBe(1_048_576);
+    expect(clusterFeatureVectorPopulated.overwrite_ops).toBe(12);
+    expect(clusterFeatureVectorPopulated.delete_ops).toBe(3);
+    expect(clusterFeatureVectorPopulated.extension_mutated_ops).toBe(12);
+    expect(clusterFeatureVectorPopulated.ransom_note_detected).toBe(true);
+    expect(clusterFeatureVectorPopulated.definite_ransomware_signal).toBe(true);
+    expect('principal_id' in clusterFeatureVectorDefault).toBe(false);
+    expect('bucket' in clusterFeatureVectorDefault).toBe(false);
+    expect(clusterFeatureVectorDefault.definite_ransomware_signal).toBe(false);
+
+    assertEnumMember(tier2AiReviewApproved.decision, REVIEW_VERDICTS);
+    assertEnumMember(tier2AiReviewFallback.decision, REVIEW_VERDICTS);
+    expect('fallback_reason' in tier2AiReviewApproved).toBe(false);
+    expect(tier2AiReviewFallback.fallback_reason).toBe('llm_unconfigured');
+    expect('reviewed_at_ms' in tier2AiReviewApproved).toBe(false);
+    expect('reviewed_at_ms' in tier2AiReviewFallback).toBe(false);
+
+    expect(tier2EvidenceDossier.target_metrics.features).toEqual(clusterFeatureVectorPopulated);
+    expect(decisionPrescription.features).toEqual(clusterFeatureVectorPopulated);
+    expect(decisionPrescription.ai_review).toEqual(tier2AiReviewFallback);
   });
 });

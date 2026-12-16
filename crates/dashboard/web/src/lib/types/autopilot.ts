@@ -10,6 +10,7 @@ export type PrescriptionStatus =
   | 'executed'
   | 'rolled_back'
   | 'pending_approval'
+  | 'in_flight'
   | 'approved'
   | 'rejected'
   | 'suppressed_by_maintenance'
@@ -34,10 +35,21 @@ export interface ClusterFeatureVector {
   sub_quorum_groups: number;
   scrub_lag_pct: number;
   subject: string;
-  severity: string;
+  severity: HookSeverity;
   kind: string;
   group_id?: string | null;
   standby_replica_id?: string | null;
+  principal_id?: string | null;
+  bucket?: string | null;
+  observed_ratio_pct: number;
+  pre_infection_generation: number;
+  burst_ops: number;
+  burst_bytes: number;
+  overwrite_ops: number;
+  delete_ops: number;
+  extension_mutated_ops: number;
+  ransom_note_detected: boolean;
+  definite_ransomware_signal: boolean;
 }
 
 export type Tier2ApprovalMode = 'auto_approve' | 'advisory' | 'manual_only';
@@ -106,7 +118,6 @@ export interface Tier2AiReview {
   model: string;
   actor: string;
   evidence_hash: string;
-  reviewed_at_ms?: number;
   fallback_reason?: string | null;
 }
 
