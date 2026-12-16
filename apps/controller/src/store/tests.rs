@@ -2980,6 +2980,28 @@ fn cert_revocation_identity_mismatch_unknown_replay_persistence_audit_and_autopi
         !store.is_registered_autopilot_peer(&ap_peer, now_ms),
         "revoked Autopilot cert must be denied immediately in-memory without restart"
     );
+    // Direct check_peer_cert verification against ISSUED_CERTS_TABLE (sole revocation authority).
+    let agent_id = pki::leaf_cert_identity(agent_rec.cert_pem.as_bytes()).unwrap();
+    let indep_id = pki::leaf_cert_identity(indep_rec.cert_pem.as_bytes()).unwrap();
+    assert_eq!(
+        store.check_peer_cert(&agent_id).unwrap(),
+        crate::store::PeerCertCheck::Revoked
+    );
+    assert_eq!(
+        store.check_peer_cert(&indep_id).unwrap(),
+        crate::store::PeerCertCheck::Active
+    );
+    let mut forged_indep = indep_id.clone();
+    forged_indep.principal.node_id = "wrong-node".into();
+    assert_eq!(
+        store.check_peer_cert(&forged_indep).unwrap(),
+        crate::store::PeerCertCheck::IdentityMismatch
+    );
+    let foreign_id = pki::test_support::peer_identity(None, PeerRole::Agent, "foreign").unwrap();
+    assert_eq!(
+        store.check_peer_cert(&foreign_id).unwrap(),
+        crate::store::PeerCertCheck::IssuerMismatch
+    );
     // Independent cert remains active.
     assert!(
         !store

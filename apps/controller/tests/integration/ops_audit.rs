@@ -1,6 +1,6 @@
 use super::common::{
     ApiCaller, EnrolledMockAgent, MockAgentAdmin, build_single_node_cluster, de, enroll_peer,
-    free_port, mk_admin, peer, replica_id, sample_agent_status, sample_heartbeat,
+    free_port, mk_admin, replica_id, sample_agent_status, sample_heartbeat,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState},
@@ -75,11 +75,8 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
     let (hook_url, srv) = rt.block_on(spawn_toggle_webhook(code.clone()));
 
     let node = ControllerNode::start(cfg.clone())?;
-    let (admin, ap, api) = (
-        mk_admin(seeds.clone(), &init)?,
-        peer(PeerRole::CliAdmin, "bootstrap-admin"),
-        ApiCaller::new(&node),
-    );
+    let (admin, api) = (mk_admin(seeds.clone(), &init)?, ApiCaller::new(&node));
+    let ap = api.peer(PeerRole::CliAdmin, "bootstrap-admin");
 
     // 1. Hooks CRUD + secret masking + 500 -> DLQ -> 200 -> replay + Quotas/ILM/Schedules + Outbox.
     let hreq = de(&format!(
@@ -134,7 +131,7 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
             assert_eq!(api.call(&ap, &candidate, vec![]).status, 404, "{candidate}");
         }
     }
-    let agent = peer(PeerRole::Agent, "agent");
+    let agent = api.peer(PeerRole::Agent, "agent");
     for path in ["/v1/ctrl/events/outbox", "/v1/ctrl/events/replay"] {
         assert_eq!(api.call(&agent, path, vec![]).status, 403, "{path}");
     }
@@ -476,7 +473,7 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
         PeerRole::CsiController,
     ] {
         let resp = api.call(
-            &peer(forbidden_role, "peer-x"),
+            &api.peer(forbidden_role, "peer-x"),
             "/v1/ctrl/ops/auth/runtime",
             vec![],
         );
@@ -496,8 +493,6 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
             content_type: "application/json".into(),
             body: vec![],
             peer: None,
-            peer_cert: None,
-            fingerprint: None,
             remote_addr: None,
         }));
     assert_eq!(no_peer_resp.status, 401);
@@ -614,7 +609,7 @@ fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
         },
     )?;
     let outside_resp = api.call_binary(
-        &peer(PeerRole::Agent, "rogue-agent"),
+        &api.peer(PeerRole::Agent, "rogue-agent"),
         "/v1/ctrl/liveness-delta",
         outside_body,
     );
@@ -656,7 +651,7 @@ fn control_plane_identity_hardening_a7_a29_a84() -> Result<()> {
     ));
     // Controller peer cannot bypass node_id ownership on /v1/ctrl/heartbeat.
     let ctrl_spoof = api.post_heartbeat(
-        &peer(PeerRole::Controller, "ctrl-1"),
+        &api.peer(PeerRole::Controller, "ctrl-1"),
         &sample_heartbeat(forged_st.clone()),
     );
     assert_eq!(ctrl_spoof.status, 403);
@@ -766,11 +761,8 @@ fn a33_controller_hook_upsert_preserves_existing_hmac_secret_when_omitted_empty_
     });
 
     let node = ControllerNode::start(cfg)?;
-    let (admin, ap, api) = (
-        mk_admin(seeds, &init)?,
-        peer(PeerRole::CliAdmin, "bootstrap-admin"),
-        ApiCaller::new(&node),
-    );
+    let (admin, api) = (mk_admin(seeds, &init)?, ApiCaller::new(&node));
+    let ap = api.peer(PeerRole::CliAdmin, "bootstrap-admin");
 
     // 1. Create hook with HMAC secret.
     let create_req: contracts::events::HookUpsertRequest = de(&format!(
@@ -878,7 +870,7 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
     admin.upsert_hook_with_loopback(&hook_req, true)?;
 
     // 2. GatewayS3 peer ingests an `object.created` CloudEvent via `/v1/ctrl/events/ingest`.
-    let s3_peer = peer(PeerRole::GatewayS3, "gw-s3-1");
+    let s3_peer = api.peer(PeerRole::GatewayS3, "gw-s3-1");
     let obj_evt = CloudEvent::new(
         "s3-evt-1700000000000-000001",
         "gamja/gw-s3",
@@ -908,7 +900,7 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
         auto_quarantine_principal: true,
         ..ShieldPolicy::default()
     };
-    let ap = peer(PeerRole::CliAdmin, "bootstrap-admin");
+    let ap = api.peer(PeerRole::CliAdmin, "bootstrap-admin");
     assert_eq!(
         api.post_json(
             &ap,
@@ -922,7 +914,7 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
         200
     );
 
-    let agent_peer = peer(PeerRole::Agent, "agent-1");
+    let agent_peer = api.peer(PeerRole::Agent, "agent-1");
     let shield_payload = contracts::security_shield::RansomwareAlertPayload {
         principal_id: "static:AKIAEVIL000000000001".to_owned(),
         bucket: "finance".to_owned(),
@@ -969,8 +961,8 @@ fn autopilot_latest_outbox_seq_contract_and_boundaries() -> Result<()> {
         security_shield::{QuarantineTarget, ShieldPolicy, ShieldPolicyUpdate, WormLockTarget},
     };
     use pki::{
-        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs,
-        peer_principal,
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop,
+        leaf_cert_identity, now_secs,
     };
     use std::net::IpAddr;
     use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
@@ -985,7 +977,7 @@ fn autopilot_latest_outbox_seq_contract_and_boundaries() -> Result<()> {
     let (ap_enr, _, ap_cli) = enroll_peer(&admin, &seeds, PeerRole::Autopilot, "autopilot-1")?;
     let (_, _, agent_cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "agent-1")?;
     let (_, _, gw_s3_cli) = enroll_peer(&admin, &seeds, PeerRole::GatewayS3, "gw-s3-1")?;
-    let ap_principal = peer_principal(ap_enr.cert_pem.as_bytes())?;
+    let ap_principal = leaf_cert_identity(ap_enr.cert_pem.as_bytes())?;
     let api = ApiCaller::new(&node);
     let exact_req = r#"{"since_seq":0,"limit":1,"newest":true}"#;
 
@@ -1224,8 +1216,6 @@ fn autopilot_latest_outbox_seq_contract_and_boundaries() -> Result<()> {
             content_type: "application/json".into(),
             body: exact_req.as_bytes().to_vec(),
             peer: None,
-            peer_cert: None,
-            fingerprint: None,
             remote_addr: None,
         }));
     assert_eq!(no_peer_resp.status, 401);

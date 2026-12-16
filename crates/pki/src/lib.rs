@@ -15,6 +15,8 @@
 
 mod ca;
 pub mod jwks;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod tls;
 mod token;
 mod x509;

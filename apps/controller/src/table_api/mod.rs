@@ -112,7 +112,7 @@ pub(crate) async fn handle_request(
             .await
         }
         "/v1/ctrl/tables/list" => {
-            let peer_role = match require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
+            let peer_role = match require_roles(req.peer_principal(), TABLE_READ_ROLES) {
                 Ok(peer) => peer.role,
                 Err(resp) => return resp,
             };
@@ -255,7 +255,7 @@ where
     Req: DeserializeOwned + Send + 'static,
     F: FnOnce(&ConsensusEngine, PeerRole, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer_role = match require_roles(req.peer.as_ref(), roles) {
+    let peer_role = match require_roles(req.peer_principal(), roles) {
         Ok(peer) => peer.role,
         Err(resp) => return resp,
     };
@@ -269,7 +269,7 @@ where
 
 async fn dispatch_write<Req, F>(
     consensus: &Arc<ConsensusEngine>,
-    mut req: ControllerHttpRequest,
+    req: ControllerHttpRequest,
     roles: &[PeerRole],
     worker_label: &'static str,
     handler: F,
@@ -278,11 +278,9 @@ where
     Req: DeserializeOwned + Send + 'static,
     F: FnOnce(&ConsensusEngine, PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
-        return resp;
-    }
-    let Some(peer) = req.peer.take() else {
-        return error_json(401, "mTLS SPIFFE peer certificate required");
+    let peer = match require_roles(req.peer_principal(), roles) {
+        Ok(peer) => peer.clone(),
+        Err(resp) => return resp,
     };
     let body: Req = match parse_json_body(&req.body) {
         Ok(v) => v,

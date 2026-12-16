@@ -1,6 +1,6 @@
 use super::common::{
-    ApiCaller, build_single_node_cluster, enroll_peer, mk_admin, peer, replica_id,
-    sample_agent_status, sample_heartbeat, watch_req,
+    ApiCaller, build_single_node_cluster, enroll_peer, mk_admin, replica_id, sample_agent_status,
+    sample_heartbeat, watch_req,
 };
 use contracts::{
     agent::NodeState,
@@ -95,7 +95,7 @@ fn binary_heartbeat_single_batch_and_missing_descriptor_recovery() -> Result<()>
         );
         child_st.pool_id = "pool-batch".into();
         child_st.rack = format!("rack-{}", i % 4);
-        let p = peer(PeerRole::Agent, &child_st.node_id);
+        let p = api.peer(PeerRole::Agent, &child_st.node_id);
         let resp = api.post_heartbeat(&p, &sample_heartbeat(child_st));
         assert_eq!(resp.status, 200);
     }
@@ -241,7 +241,7 @@ fn binary_watch_delta_snapshot_hash_noop_size_and_overflow() -> Result<()> {
         snapshot_cursor: None,
     })?;
     let raw_resp = api.call_binary(
-        &peer(PeerRole::Agent, "watch-n1"),
+        &api.peer(PeerRole::Agent, "watch-n1"),
         "/v1/ctrl/watch-delta",
         raw_req,
     );
@@ -326,7 +326,7 @@ fn binary_watch_delta_snapshot_hash_noop_size_and_overflow() -> Result<()> {
         );
         child_st.pool_id = "pool-batch".into();
         let resp = api.post_heartbeat(
-            &peer(PeerRole::Agent, &child_st.node_id),
+            &api.peer(PeerRole::Agent, &child_st.node_id),
             &sample_heartbeat(child_st),
         );
         assert_eq!(resp.status, 200);
@@ -394,7 +394,7 @@ fn hot_path_routes_reject_json_fail_closed_while_json_routes_work() -> Result<()
 
     // Defense-in-depth: direct handler invocation with application/json also fails closed (415).
     let api = ApiCaller::new(&node);
-    let agent_peer = peer(PeerRole::Agent, "reject-agent");
+    let agent_peer = api.peer(PeerRole::Agent, "reject-agent");
     for path in [
         "/v1/ctrl/heartbeat",
         "/v1/ctrl/watch-delta",
@@ -599,7 +599,10 @@ fn same_group_batch_registers_both_followers_and_enforces_collective_gray_failur
             NodeState::Active,
         );
         st.pool_id = "pool-a".into();
-        let resp = api.post_heartbeat(&peer(PeerRole::Agent, &st.node_id), &sample_heartbeat(st));
+        let resp = api.post_heartbeat(
+            &api.peer(PeerRole::Agent, &st.node_id),
+            &sample_heartbeat(st),
+        );
         assert_eq!(resp.status, 200);
     }
 
@@ -753,7 +756,7 @@ fn oversized_covered_delta_falls_back_to_paged_resync_and_client_assembles_all_p
         snapshot_cursor: None,
     })?;
     let raw_resp = api.call_binary(
-        &peer(PeerRole::Agent, "watch-paged-1"),
+        &api.peer(PeerRole::Agent, "watch-paged-1"),
         "/v1/ctrl/watch-delta",
         raw_req,
     );

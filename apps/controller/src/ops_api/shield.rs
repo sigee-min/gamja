@@ -202,24 +202,18 @@ mod tests {
     use super::*;
     use contracts::controller::PeerRole;
 
-    fn req_with_peer(peer: Option<PeerPrincipal>) -> ControllerHttpRequest {
+    fn req_with_peer(peer: Option<pki::LeafCertIdentity>) -> ControllerHttpRequest {
         ControllerHttpRequest {
             path: "/v1/ctrl/ops/shield/status".into(),
             content_type: "application/json".into(),
             body: Vec::new(),
-            fingerprint: peer.as_ref().map(|p| p.fingerprint),
             peer,
-            peer_cert: None,
             remote_addr: None,
         }
     }
 
-    fn peer(role: PeerRole) -> PeerPrincipal {
-        PeerPrincipal {
-            role,
-            node_id: "node-1".into(),
-            fingerprint: [1; 16],
-        }
+    fn peer(role: PeerRole) -> pki::LeafCertIdentity {
+        pki::test_support::peer_identity(None, role, "node-1").unwrap()
     }
 
     #[test]

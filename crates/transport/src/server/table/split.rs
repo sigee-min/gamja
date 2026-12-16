@@ -15,7 +15,7 @@ pub(in crate::server) async fn split(
     let controller = request
         .peer
         .as_ref()
-        .is_some_and(|p| p.principal.role == contracts::controller::PeerRole::Controller);
+        .is_some_and(|p| p.principal().role == contracts::controller::PeerRole::Controller);
     let max_bytes =
         (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
     let (prepared, bytes) = match work::prepare_message_bounded(

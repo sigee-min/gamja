@@ -1,6 +1,5 @@
 use super::common::{
-    ApiCaller, EnrolledMockAgent, MockAgentAdmin, build_single_node_cluster, mk_admin, peer,
-    replica_id,
+    ApiCaller, EnrolledMockAgent, MockAgentAdmin, build_single_node_cluster, mk_admin, replica_id,
 };
 use contracts::{
     controller::PeerRole,
@@ -73,14 +72,14 @@ fn shield_lifecycle_reopen_rbac_and_purged_ops_routes_404() -> Result<()> {
     let (cfg, init) = build_single_node_cluster(dir.path(), "catalog-ops-cluster")?;
     let seeds = vec![cfg.advertise_addr.clone()];
     let mut node = ControllerNode::start(cfg.clone())?;
-    let (agent, admin) = (
-        peer(PeerRole::Agent, "agent-1"),
-        peer(PeerRole::Console, "console-1"),
-    );
 
     // 0. Purged zombie /v1/ctrl/ops/{branches,projections,autorag}/* routes return 404,
     //    and Shield WORM seal fails closed (503) with ZERO online storage agents.
     let api1 = ApiCaller::new(&node);
+    let (agent, admin) = (
+        api1.peer(PeerRole::Agent, "agent-1"),
+        api1.peer(PeerRole::Console, "console-1"),
+    );
     api1.run_cases(
         &admin,
         r#"

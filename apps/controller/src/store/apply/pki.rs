@@ -307,7 +307,6 @@ pub(super) fn apply_revoke_cert(
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             autopilot_certs,
-            revoked_cert_fingerprints: vec![(rec.fingerprint, rec.serial)],
             ..TopologySnapshotDelta::default()
         },
         ..SnapshotDelta::default()
@@ -373,18 +372,12 @@ fn record_issued_cert_in_tx(
         })
         .into_iter()
         .collect();
-    let revoked_cert_fingerprints = cert_record
-        .revoked
-        .then_some((cert_record.fingerprint, cert_record.serial))
-        .into_iter()
-        .collect();
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             ca_root: Some(ca),
             join_tokens: consumed_token.into_iter().collect(),
             issued_certs_count: Some(issued_certs_count),
             autopilot_certs,
-            revoked_cert_fingerprints,
             ..TopologySnapshotDelta::default()
         },
         ..SnapshotDelta::default()

@@ -81,8 +81,7 @@ async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wai
 
 pub(super) async fn handle_watch_delta(
     state: Arc<ApiState>,
-    peer: pki::PeerPrincipal,
-    peer_cert: Option<pki::LeafCertIdentity>,
+    peer: pki::LeafCertIdentity,
     req: WatchTopologyDeltaRequest,
     include_features: bool,
 ) -> ControllerHttpResponse {
@@ -102,7 +101,6 @@ pub(super) async fn handle_watch_delta(
     if let Err(resp) = super::enforce_peer_cert_revocation(
         &state.consensus,
         Some(&peer),
-        peer_cert.as_ref(),
         super::RevocationGate::LinearizableRead,
     )
     .await

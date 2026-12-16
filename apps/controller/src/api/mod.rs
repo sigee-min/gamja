@@ -176,8 +176,7 @@ fn revocation_gate_for_path(raw_path: &str) -> RevocationGate {
 
 pub(crate) async fn enforce_peer_cert_revocation(
     consensus: &Arc<ConsensusEngine>,
-    peer: Option<&pki::PeerPrincipal>,
-    peer_cert: Option<&pki::LeafCertIdentity>,
+    peer: Option<&pki::LeafCertIdentity>,
     gate: RevocationGate,
 ) -> std::result::Result<(), ControllerHttpResponse> {
     if gate == RevocationGate::Skip {
@@ -186,7 +185,7 @@ pub(crate) async fn enforce_peer_cert_revocation(
     let Some(peer) = peer else {
         return Ok(());
     };
-    check_peer_cert_local(consensus, peer, peer_cert)?;
+    check_peer_cert_local(consensus, peer)?;
     match gate {
         RevocationGate::Skip | RevocationGate::LocalOnly => {}
         RevocationGate::LeaderWrite => {
@@ -205,7 +204,7 @@ pub(crate) async fn enforce_peer_cert_revocation(
                     return Err(propose_error_response(err));
                 }
             }
-            check_peer_cert_local(consensus, peer, peer_cert)?;
+            check_peer_cert_local(consensus, peer)?;
         }
         RevocationGate::LinearizableRead => {
             if let Err(err) = consensus
@@ -214,7 +213,7 @@ pub(crate) async fn enforce_peer_cert_revocation(
             {
                 return Err(propose_error_response(err));
             }
-            check_peer_cert_local(consensus, peer, peer_cert)?;
+            check_peer_cert_local(consensus, peer)?;
         }
     }
     Ok(())
@@ -222,10 +221,9 @@ pub(crate) async fn enforce_peer_cert_revocation(
 
 fn check_peer_cert_local(
     consensus: &ConsensusEngine,
-    peer: &pki::PeerPrincipal,
-    peer_cert: Option<&pki::LeafCertIdentity>,
+    peer: &pki::LeafCertIdentity,
 ) -> std::result::Result<(), ControllerHttpResponse> {
-    match consensus.store().check_peer_cert(peer, peer_cert) {
+    match consensus.store().check_peer_cert(peer) {
         Ok(PeerCertCheck::Active) => Ok(()),
         Ok(PeerCertCheck::Revoked) => {
             Err(error_json(401, "peer certificate has been revoked").with_close_connection())
@@ -249,13 +247,7 @@ async fn handle_request(
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     let gate = revocation_gate_for_path(&req.path);
-    if let Err(resp) = enforce_peer_cert_revocation(
-        &state.consensus,
-        req.peer.as_ref(),
-        req.peer_cert.as_ref(),
-        gate,
-    )
-    .await
+    if let Err(resp) = enforce_peer_cert_revocation(&state.consensus, req.peer.as_ref(), gate).await
     {
         return resp;
     }
@@ -317,7 +309,7 @@ async fn dispatch_roles_only<F>(
 where
     F: FnOnce() -> ControllerHttpResponse + Send + 'static,
 {
-    if let Err(resp) = require_roles(req.peer.as_ref(), allowed_roles) {
+    if let Err(resp) = require_roles(req.peer_principal(), allowed_roles) {
         return resp;
     }
     run_blocking(worker_label, handler).await
@@ -357,7 +349,7 @@ async fn handle_consensus_route(
             .await
         }
         "/v1/ctrl/consensus/read-index" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), &[PeerRole::Controller]) {
+            if let Err(resp) = require_roles(req.peer_principal(), &[PeerRole::Controller]) {
                 return resp;
             }
             let body: ReadIndexRequest = match transport::http_json::parse_json_body(&req.body) {
@@ -414,13 +406,12 @@ async fn handle_pki_and_audit_route(
             let Some(peer) = req.peer else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             };
-            let peer_cert = req.peer_cert;
             let body: RenewRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
             run_blocking("renew worker failed", move || {
-                handle_renew(&state, peer, peer_cert, body)
+                handle_renew(&state, peer, body)
             })
             .await
         }
@@ -492,13 +483,11 @@ async fn handle_discovery_route(
             let Some(peer) = req.peer.clone() else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             };
-            let peer_cert = req.peer_cert.clone();
             match parse_binary_body(&req, binary_codec::decode_watch_topology_delta_request) {
                 Ok(body) => {
                     discovery::handle_watch_delta(
                         state,
                         peer,
-                        peer_cert,
                         body,
                         req.content_type
                             .eq_ignore_ascii_case(contracts::controller::WATCH_BINARY_CONTENT_TYPE),
@@ -689,7 +678,7 @@ mod tests {
         controller::{IssuedJoinToken, derive_join_token_id},
         replication::{ReplicaGroupId, ReplicaId},
     };
-    use pki::PeerPrincipal;
+    use pki::LeafCertIdentity;
     use std::net::{Ipv4Addr, SocketAddr};
     use tempfile::tempdir;
     use zeroize::Zeroizing;
@@ -720,24 +709,24 @@ mod tests {
             allow_loopback_hooks: false,
         };
         let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
+        let (ca_mat, ca_auth) =
+            pki::CaAuthority::generate("api-dedup-test", pki::now_secs()).unwrap();
         eng.propose(ControllerCommand::InitCa {
             root: Box::new(CaRootRecord {
-                cluster_id: "api-dedup-test".into(),
-                root_cert_pem: "pem".into(),
-                root_key_pkcs8_der: vec![1, 2, 3],
-                ski: [4; 20],
-                ca_sha256_pin: [5; 32],
+                cluster_id: ca_mat.cluster_id,
+                root_cert_pem: ca_mat.cert_pem,
+                root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+                ski: ca_mat.ski,
+                ca_sha256_pin: ca_mat.sha256_pin,
                 next_serial: 1,
             }),
         })
         .unwrap();
 
         let handler = build_handler(Arc::clone(&eng));
-        let peer = Some(PeerPrincipal {
-            fingerprint: [7; 16],
-            role: PeerRole::CliAdmin,
-            node_id: "cli-1".into(),
-        });
+        let peer = Some(
+            pki::test_support::peer_identity(Some(&ca_auth), PeerRole::CliAdmin, "cli-1").unwrap(),
+        );
 
         let mut admin_val = serde_json::to_value(&AdminOpRequest {
             on_behalf_of: "cli-1".into(),
@@ -759,8 +748,6 @@ mod tests {
             content_type: "application/json".into(),
             body: admin_body.clone(),
             peer: peer.clone(),
-            peer_cert: None,
-            fingerprint: Some([7; 16]),
             remote_addr: None,
         })
         .await;
@@ -770,8 +757,6 @@ mod tests {
             content_type: "application/json".into(),
             body: admin_body,
             peer: peer.clone(),
-            peer_cert: None,
-            fingerprint: Some([7; 16]),
             remote_addr: None,
         })
         .await;
@@ -792,8 +777,6 @@ mod tests {
             content_type: "application/json".into(),
             body: tok_body.clone(),
             peer: peer.clone(),
-            peer_cert: None,
-            fingerprint: Some([7; 16]),
             remote_addr: None,
         })
         .await;
@@ -809,8 +792,6 @@ mod tests {
             content_type: "application/json".into(),
             body: tok_body,
             peer,
-            peer_cert: None,
-            fingerprint: Some([7; 16]),
             remote_addr: None,
         })
         .await;
@@ -848,7 +829,7 @@ mod tests {
         };
         let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
         let now_s = pki::now_secs();
-        let (ca_mat, _) = pki::CaAuthority::generate("api-rbac-cert-test", now_s).unwrap();
+        let (ca_mat, ca_auth) = pki::CaAuthority::generate("api-rbac-cert-test", now_s).unwrap();
         let ca_root = CaRootRecord {
             cluster_id: ca_mat.cluster_id.clone(),
             root_cert_pem: ca_mat.cert_pem.clone(),
@@ -894,12 +875,10 @@ mod tests {
         .unwrap();
 
         let handler = build_handler(Arc::clone(&eng));
-        let mk_peer = |role: PeerRole, node_id: &str, fp: u8| PeerPrincipal {
-            fingerprint: [fp; 16],
-            role,
-            node_id: node_id.into(),
+        let mk_peer = |role: PeerRole, node_id: &str| {
+            pki::test_support::peer_identity(Some(&ca_auth), role, node_id).unwrap()
         };
-        let post = |peer: Option<PeerPrincipal>, path: &str, body: serde_json::Value| {
+        let post = |peer: Option<LeafCertIdentity>, path: &str, body: serde_json::Value| {
             let h = Arc::clone(&handler);
             let path = path.to_owned();
             async move {
@@ -907,9 +886,7 @@ mod tests {
                     path,
                     content_type: "application/json".into(),
                     body: serde_json::to_vec(&body).unwrap(),
-                    fingerprint: peer.as_ref().map(|p| p.fingerprint),
                     peer,
-                    peer_cert: None,
                     remote_addr: None,
                 })
                 .await
@@ -941,17 +918,14 @@ mod tests {
                 .status,
             401
         );
-        for (idx, role) in [
+        for role in [
             PeerRole::Controller,
             PeerRole::Console,
             PeerRole::Autopilot,
             PeerRole::Agent,
             PeerRole::GatewayS3,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let p = mk_peer(role, "non-cli-caller", 10 + idx as u8);
+        ] {
+            let p = mk_peer(role, "non-cli-caller");
             assert_eq!(
                 post(
                     Some(p.clone()),
@@ -981,9 +955,9 @@ mod tests {
         assert_eq!(eng.store().raft_meta().audit_head_seq, audit_before);
 
         // Requirement B: CliAdmin succeeds issuing a CliAdmin token on BOTH paths (with request_id).
-        let cli_peer = mk_peer(PeerRole::CliAdmin, "ops-cli", 1);
-        let ctrl_peer = mk_peer(PeerRole::Controller, "ctrl-1", 2);
-        let console_peer = mk_peer(PeerRole::Console, "console-1", 3);
+        let cli_peer = mk_peer(PeerRole::CliAdmin, "ops-cli");
+        let ctrl_peer = mk_peer(PeerRole::Controller, "ctrl-1");
+        let console_peer = mk_peer(PeerRole::Console, "console-1");
 
         let cli_tok_body = serde_json::json!({
             "role": "cli_admin",

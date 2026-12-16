@@ -185,10 +185,15 @@ pub struct ControllerHttpRequest {
     pub path: String,
     pub content_type: String,
     pub body: Vec<u8>,
-    pub peer: Option<PeerPrincipal>,
-    pub peer_cert: Option<LeafCertIdentity>,
-    pub fingerprint: Option<[u8; 16]>,
+    pub peer: Option<LeafCertIdentity>,
     pub remote_addr: Option<SocketAddr>,
+}
+
+impl ControllerHttpRequest {
+    /// Authenticated SPIFFE peer principal, when the request arrived over mTLS.
+    pub fn peer_principal(&self) -> Option<&PeerPrincipal> {
+        self.peer.as_ref().map(|peer| &peer.principal)
+    }
 }
 
 /// HTTP/1.1 JSON-or-binary-over-mTLS response returned by a mounted `gamja-controller` API handler.
@@ -265,9 +270,17 @@ pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 
 #[derive(Clone)]
 pub(crate) struct PeerConnection {
-    pub(crate) fingerprint: [u8; 16],
-    pub(crate) principal: PeerPrincipal,
-    pub(crate) cert_identity: Option<LeafCertIdentity>,
+    pub(crate) identity: LeafCertIdentity,
+}
+
+impl PeerConnection {
+    pub(crate) fn principal(&self) -> &PeerPrincipal {
+        &self.identity.principal
+    }
+
+    pub(crate) fn fingerprint(&self) -> [u8; 16] {
+        self.identity.principal.fingerprint
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 use super::common::{
     ApiCaller, EnrolledMockAgent, MockAgentAdmin, audit_verified, build_single_node_cluster,
-    group_id, mk_admin, peer, replica_id, topology, watch_req,
+    group_id, mk_admin, replica_id, topology, watch_req,
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromoteTermRequest},
@@ -248,7 +248,8 @@ fn controller_subquorum_fail_closed_blocks_promotion_and_force_recover_breaks_gl
         (PeerRole::Agent, "/v1/ctrl/admin/force-recover", 403),
     ] {
         assert_eq!(
-            api.post_json(&peer(role, "caller"), path, &request).status,
+            api.post_json(&api.peer(role, "caller"), path, &request)
+                .status,
             status
         );
         assert!(ag[2].mock.promote_requests().is_empty());

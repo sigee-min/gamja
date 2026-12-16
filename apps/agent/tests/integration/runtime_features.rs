@@ -1197,7 +1197,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                 ),
                 "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
                 "/v1/ctrl/tables/create" => {
-                    if req.peer.as_ref().map(|peer| peer.role) != Some(PeerRole::CliAdmin) {
+                    if req.peer_principal().map(|peer| peer.role) != Some(PeerRole::CliAdmin) {
                         return ControllerHttpResponse::json(
                             403,
                             br#"{"error":"forbidden"}"#.to_vec(),
@@ -1260,7 +1260,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                 ),
                 OUTBOX_INGEST_PATH => {
                     assert_eq!(
-                        req.peer.as_ref().map(|peer| peer.role),
+                        req.peer_principal().map(|peer| peer.role),
                         Some(PeerRole::Agent)
                     );
                     let event: CloudEvent = serde_json::from_slice(&req.body).unwrap();

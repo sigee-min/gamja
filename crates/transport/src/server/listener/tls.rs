@@ -51,11 +51,7 @@ pub(super) async fn accept_tls_connection(
         .and_then(|chain| chain.first())
     {
         Some(cert) => match extract_leaf_cert_identity(cert.as_ref()) {
-            Ok(identity) => Some(PeerConnection {
-                fingerprint: identity.principal.fingerprint,
-                principal: identity.principal.clone(),
-                cert_identity: Some(identity),
-            }),
+            Ok(identity) => Some(PeerConnection { identity }),
             Err(_) if !allow_unauthenticated_client => None,
             Err(_) => {
                 // Missing, malformed, or ambiguous SPIFFE SAN -> drop fail closed.

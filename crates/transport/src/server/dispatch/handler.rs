@@ -46,7 +46,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         .await;
     }
 
-    let principal = request.peer().map(|p| &p.principal);
+    let principal = request.peer().map(|p| p.principal());
     if let Some(route) = routes::lookup_by_path(request.path()) {
         let authorized = match rbac::authorize_resolved_route(
             route,
@@ -242,7 +242,7 @@ async fn dispatch_replication(
         )
         .await;
     }
-    let principal = request.peer().map(|p| &p.principal);
+    let principal = request.peer().map(|p| p.principal());
     if state.services.control.controller_api.is_some()
         && state.config.enforces_role_rbac()
         && principal.is_none_or(|p| p.role != pki::PeerRole::Controller)

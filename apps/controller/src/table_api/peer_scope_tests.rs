@@ -15,7 +15,6 @@ use contracts::{
         TableOwnership, TableSchema,
     },
 };
-use pki::PeerPrincipal;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -114,13 +113,10 @@ async fn call(
             path: path.into(),
             content_type: "application/json".into(),
             body: serde_json::to_vec(&body).unwrap(),
-            peer: Some(PeerPrincipal {
-                fingerprint: [9; 16],
-                role,
-                node_id: format!("{}-1", role.as_str()),
-            }),
-            peer_cert: None,
-            fingerprint: Some([9; 16]),
+            peer: Some(
+                pki::test_support::peer_identity(None, role, &format!("{}-1", role.as_str()))
+                    .unwrap(),
+            ),
             remote_addr: None,
         },
     )

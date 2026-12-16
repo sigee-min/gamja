@@ -77,7 +77,7 @@ pub(super) fn publication_owner(
     };
     if !request
         .peer()
-        .is_some_and(|peer| peer.principal.role == pki::PeerRole::GatewayS3)
+        .is_some_and(|peer| peer.principal().role == pki::PeerRole::GatewayS3)
     {
         return Err(Error::Unauthorized);
     }
@@ -446,18 +446,12 @@ mod publication_owner_tests {
     use crate::server::{PeerConnection, dispatch::RpcRequest, limits::InboundBody};
     use contracts::s3_events::S3EventOwner;
     use hyper::HeaderMap;
-    use pki::{PeerPrincipal, PeerRole};
+    use pki::PeerRole;
     use std::sync::Arc;
 
     fn peer(role: PeerRole) -> Arc<PeerConnection> {
         Arc::new(PeerConnection {
-            fingerprint: [0x11; 16],
-            principal: PeerPrincipal {
-                role,
-                node_id: "node-1".into(),
-                fingerprint: [0x11; 16],
-            },
-            cert_identity: None,
+            identity: pki::test_support::peer_identity(None, role, "node-1").unwrap(),
         })
     }
 
