@@ -63,7 +63,11 @@ pub(super) fn remove_binding(name: &str) -> KvMutation {
 }
 
 fn binding(d: &Descriptor) -> Result<Vec<u8>> {
-    encode(&(&d.intent.target.account, &d.region, &d.incarnation))
+    encode_binding(&d.intent, &d.region, d.incarnation.as_str())
+}
+
+fn encode_binding(intent: &Intent, region: &str, id: &str) -> Result<Vec<u8>> {
+    encode(&(&intent.target.account, region, id))
 }
 
 fn changed() -> Error {
@@ -432,6 +436,12 @@ impl Buckets<'_> {
             {
                 return Err(changed());
             }
+            if worker.is_some() && cat.records.load(&binding_key(&c.name))?.is_none() {
+                self.index
+                    .as_ref()
+                    .ok_or_else(changed)?
+                    .verify_adoption(&p.descriptor, c)?;
+            }
             if operation != Reservation::Policy {
                 cat.check_empty(c)?;
             }
@@ -495,6 +505,20 @@ impl Buckets<'_> {
         {
             return Err(changed());
         }
+        let mut changes = vec![remove(pending_key(name))];
+        if worker.is_some() && outcome == Outcome::Commit {
+            let key = binding_key(name);
+            let expected = binding(d)?;
+            match cat.records.load(&key)? {
+                None => changes.push(KvMutation {
+                    key,
+                    condition: KvCondition::Missing,
+                    value: Some(expected),
+                }),
+                Some(raw) if raw != expected => return Err(changed()),
+                Some(_) => {}
+            }
+        }
         if let Some(worker) = worker {
             self.index
                 .as_ref()
@@ -502,7 +526,6 @@ impl Buckets<'_> {
                 .settle(worker, p, outcome)?;
         }
         let ds = DatasetId(c.dataset);
-        let mut changes = vec![remove(pending_key(name))];
         let activate = match publication {
             Publication::Discard => {
                 changes.push(remove(key));

@@ -38,7 +38,7 @@ impl From<super::PublicationFailure> for Error {
                 Error::conflict("function publication rejected")
             }
             // Same public denial as the authorization deadline recheck.
-            super::PublicationFailure::Expired => Error::Unauthorized,
+            super::PublicationFailure::Denied => Error::Unauthorized,
             super::PublicationFailure::Unconfirmed(error) => unknown(error),
         }
     }

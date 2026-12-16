@@ -17,7 +17,7 @@ pub(super) struct Owner {
 type Claim = (String, Option<Owner>);
 
 impl Db<'_> {
-    fn owner(&self, addr: ResourceAddr, compact_id: Option<&PhysicalId>) -> Owner {
+    pub(super) fn owner(&self, addr: ResourceAddr, compact_id: Option<&PhysicalId>) -> Owner {
         Owner {
             stack: self.t.stack.clone(),
             target: self.t.target.clone(),

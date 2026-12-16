@@ -253,7 +253,19 @@ impl PublicationParticipant for Pause<'_> {
         hidden(self.catalog, p)?;
         assert_eq!(pins, self.tables.router.pinned_route_count());
         if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
-            assert!(visible_owner(self.tables)?.is_some());
+            assert!(
+                visible_owner(self.tables)?.is_some()
+                    || crate::catalog::bucket::owner_source(&Arc::new(self.tables.clone()))
+                        .verified_owner(
+                            "orders",
+                            match self.catalog.bucket_lifecycle("orders")? {
+                                contracts::containers::BucketLifecycle::Reserved(c) =>
+                                    c.bucket_instance(),
+                                _ => unreachable!(),
+                            }
+                        )?
+                        .is_some()
+            );
         } else {
             assert!(visible_owner(self.tables).is_err());
         }
@@ -750,11 +762,159 @@ fn auto_index_receipt_replay_after_restart() -> Result<()> {
 
 use crate::catalog::bucket::{CUT, Cut};
 
+fn adopted_parent(t: &MicroStoreTableRouter, cat: &Catalog, lease: &Lease) -> Result<PhysicalId> {
+    use stack::engine::{DeletionPolicy, JournalEntry};
+    let token = contracts::containers::bucket_creation_token("orders", 7, 2);
+    let bucket = cat.create(Create {
+        creation_token: Some(token.clone()),
+        ..ordinary()
+    })?;
+    let id = PhysicalId(bucket.bucket_instance_id());
+    let row = serde_json::json!({
+        "bucket":"orders", "owner_namespace":"acme", "bucket_id":id.0,
+        "creation_token":token, "generation":7, "state":"active", "created_at":1,
+    });
+    t.put_item(&PutItemReq {
+        table_id: owner_table(crate::catalog::bucket::owner_source(&Arc::new(t.clone())))?,
+        item: [
+            ("pk".into(), AttributeValue::S("other".into())),
+            (
+                "sk".into(),
+                AttributeValue::S(contracts::containers::ownership::bucket_owner_s3_key(
+                    "orders",
+                )),
+            ),
+            (
+                "val".into(),
+                AttributeValue::B(serde_json::to_vec(&row).unwrap()),
+            ),
+        ]
+        .into(),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    let i = intent();
+    Service::new(Arc::new(t.clone()))
+        .handle(Request {
+            target: i.target,
+            op: Operation::Journal {
+                lease: lease.clone(),
+                entries: vec![JournalEntry::Committed {
+                    addr: i.address,
+                    physical: i.name,
+                    id: id.clone(),
+                    digest: i.digest,
+                    context: serde_json::Value::Null,
+                    adopted: true,
+                    deletion: DeletionPolicy::Retain,
+                    deps: vec![],
+                    bindings: vec![],
+                }],
+            },
+        })
+        .unwrap();
+    Ok(id)
+}
+
+fn index_create(
+    cat: &Catalog,
+    lease: &Lease,
+    req: &contracts::auto_rag::PutBucketAutoIndexReq,
+) -> Result<(wire::Evaluated, Intent)> {
+    let mut e = evaluation(lease, wire::Kind::AutoIndex);
+    let c = &mut e.context;
+    c.operation_id = "61".repeat(32);
+    let instance = cat.bucket_instance("orders")?;
+    c.dependencies.insert("bucket".into(), instance.id());
+    c.dependencies.insert(
+        "bucketGeneration".into(),
+        instance.owner_generation.to_string(),
+    );
+    c.payload = model::ChunkId::from_bytes(&serde_json::to_vec(req).unwrap()).0;
+    let i = Intent {
+        address: ResourceAddr::new(ResourceKind::AutoIndex, "orders"),
+        operation_id: stack::engine::Digest(c.operation_id.clone()),
+        digest: stack::engine::Digest(model::hex::encode(&c.intent_digest()?)),
+        ..intent()
+    };
+    Ok((e, i))
+}
+
+#[test]
+fn auto_index_adoption_cannot_cross_replacement_or_orphaning() -> Result<()> {
+    for replace in [false, true] {
+        let dir = TempDir::new()?;
+        let node = Node::open(dir.path())?;
+        let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
+        let cat = catalog(&t)?;
+        let lease = acquire(&t, "first");
+        let id = adopted_parent(&t, &cat, &lease)?;
+        let principal = principal();
+        let scope = scope(&principal);
+        let svc = StackPublicationService::new(Arc::new(t.clone()));
+        let req = serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
+        let (e, i) = index_create(&cat, &lease, &req)?;
+        let planned = svc
+            .bucket_owner(&cat)
+            .index_plan(&scope, &i, &e.context, Some(&req))?;
+        if replace {
+            cat.delete(
+                Kind::Bucket,
+                "orders",
+                cat.bucket_instance("orders")?.revision,
+            )?;
+            cat.retire_all_until_done(64)?;
+            let next = cat.create(Create {
+                creation_token: Some(contracts::containers::bucket_creation_token("orders", 8, 3)),
+                ..ordinary()
+            })?;
+            assert_ne!(next.bucket_instance_id(), id.0);
+        } else {
+            Service::new(Arc::new(t.clone()))
+                .handle(Request {
+                    target: i.target.clone(),
+                    op: Operation::Journal {
+                        lease: lease.clone(),
+                        entries: vec![stack::engine::JournalEntry::Removed {
+                            addr: intent().address,
+                        }],
+                    },
+                })
+                .unwrap();
+        }
+        assert!(
+            svc.publish(&scope, &lease, planned.descriptor()?, &planned)
+                .is_err()
+        );
+        assert!(planned.pending(None, 1)?.entries.is_empty());
+        assert_eq!(
+            t.metadata_authority_engine()?
+                .auto_rag()
+                .get_bucket_auto_index("orders")?
+                .revision,
+            0
+        );
+        assert!(!has_binding(&t)?);
+    }
+    Ok(())
+}
+
+fn has_binding(t: &MicroStoreTableRouter) -> Result<bool> {
+    let snap = t.router.primary_shard().read_snapshot().snapshot()?;
+    let key = [
+        contracts::storage::CATALOG_PROTOCOL_KV_PREFIX,
+        b"bucket-binding/orders",
+    ]
+    .concat();
+    Ok(snap.get_with(&key, |_| Ok(()))?.is_some())
+}
+
 fn interrupt_index(
     t: &MicroStoreTableRouter,
     commit: bool,
     cut: Option<Cut>,
-) -> Result<Preparation> {
+    adopted: bool,
+) -> Result<(Preparation, Lease)> {
     let principal = principal();
     let scope = scope(&principal);
     let req: contracts::auto_rag::PutBucketAutoIndexReq =
@@ -762,25 +922,18 @@ fn interrupt_index(
     let cat = catalog(t)?;
     let lease = acquire(t, "first");
     let tables = Arc::new(t.clone());
-    let id = cat
-        .publish_bucket(tables.clone(), &scope, &lease, &intent(), &Fixture)
-        .unwrap();
+    if adopted {
+        adopted_parent(t, &cat, &lease)?;
+    } else {
+        cat.publish_bucket(tables.clone(), &scope, &lease, &intent(), &Fixture)
+            .unwrap();
+    }
     let svc = StackPublicationService::new(tables);
-    let mut c = evaluation(&lease, wire::Kind::AutoIndex).context;
-    c.operation_id = "61".repeat(32);
-    c.dependencies.insert("bucket".into(), id.0);
-    c.dependencies.insert("bucketGeneration".into(), "1".into());
-    c.payload = model::ChunkId::from_bytes(&serde_json::to_vec(&req).unwrap()).0;
-    let i = Intent {
-        address: ResourceAddr::new(ResourceKind::AutoIndex, "orders"),
-        operation_id: stack::engine::Digest(c.operation_id.clone()),
-        digest: stack::engine::Digest(model::hex::encode(&c.intent_digest()?)),
-        ..intent()
-    };
+    let (e, i) = index_create(&cat, &lease, &req)?;
     let pause = Pause {
         owner: svc
             .bucket_owner(&cat)
-            .index_plan(&scope, &i, &c, Some(&req))?,
+            .index_plan(&scope, &i, &e.context, Some(&req))?,
         catalog: &cat,
         tables: t,
         fault: Fault::Crash(commit),
@@ -811,7 +964,7 @@ fn interrupt_index(
             .with_index_owner(false, |w| w.get_bucket_job("orders"))?
             .is_none()
     );
-    Ok(pause.pending(None, 1)?.entries.remove(0))
+    Ok((pause.pending(None, 1)?.entries.remove(0), lease))
 }
 
 fn interrupt_projection(t: &MicroStoreTableRouter, p: &Preparation, point: Cut) -> Result<()> {
@@ -852,7 +1005,7 @@ fn interrupt_projection(t: &MicroStoreTableRouter, p: &Preparation, point: Cut) 
 fn auto_index_promotion_completes_interrupted_projection() -> Result<()> {
     with_promotion(
         |t| {
-            let p = interrupt_index(t, true, None)?;
+            let (p, _) = interrupt_index(t, true, None, false)?;
             interrupt_projection(t, &p, Cut::Projected)?;
             Ok(p)
         },
@@ -940,7 +1093,7 @@ fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Res
         runtime
             .auto_rag()
             .attach_object_reader(Arc::new(Source(cat.clone())));
-        let p = interrupt_index(&t, true, None)?;
+        let (p, _) = interrupt_index(&t, true, None, false)?;
         interrupt_projection(&t, &p, Cut::Projected)?;
         cat.create(Create {
             name: "invoices".into(),
@@ -1006,7 +1159,7 @@ fn auto_index_startup_refresh_isolates_projected_bucket_before_recovery() -> Res
 
 #[test]
 fn auto_index_restart_before_or_after_decision() -> Result<()> {
-    for (commit, cut) in [
+    for (commit, cut, adopted) in [
         (false, None),
         (true, None),
         (false, Some(Cut::Parent)),
@@ -1015,16 +1168,19 @@ fn auto_index_restart_before_or_after_decision() -> Result<()> {
         (true, Some(Cut::Projected)),
         (true, Some(Cut::Released)),
         (true, Some(Cut::Settled)),
-    ] {
+    ]
+    .into_iter()
+    .flat_map(|(commit, cut)| [false, true].map(|adopted| (commit, cut, adopted)))
+    {
         let dir = TempDir::new()?;
         let principal = principal();
         let scope = scope(&principal);
         let req: contracts::auto_rag::PutBucketAutoIndexReq =
             serde_json::from_str(r#"{"bucket":"orders","enabled":true}"#).unwrap();
-        let p = {
+        let (p, lease) = {
             let node = Node::open(dir.path())?;
             let t = node.tables(Arc::new(EmbeddedTableIdCatalog));
-            interrupt_index(&t, commit, cut)?
+            interrupt_index(&t, commit, cut, adopted)?
         };
         if let Some(point) = cut.filter(|_| commit) {
             let node = Node::open(dir.path())?;
@@ -1054,6 +1210,25 @@ fn auto_index_restart_before_or_after_decision() -> Result<()> {
             svc.lookup(&scope, &p.descriptor.intent).unwrap().is_some(),
             commit
         );
+        if adopted {
+            let d = &p.descriptor;
+            assert_eq!(has_binding(&t)?, commit);
+            if commit {
+                let (e, i) = index_create(&cat, &lease, &req)?;
+                let wrong = Scope {
+                    region: "west",
+                    ..super::scope(&principal)
+                };
+                assert!(matches!(
+                    svc.bucket_owner(&cat)
+                        .index_plan(&wrong, &i, &e.context, Some(&req)),
+                    Err(Error::Unauthorized)
+                ));
+                assert!(
+                    matches!(forward(&t,e,wire::Effect::AutoIndex(Box::new(req.clone())))?,wire::ServiceReply::Published(id) if id==d.incarnation.0)
+                );
+            }
+        }
         let runtime = t.metadata_authority_engine()?;
         let rag = runtime.auto_rag();
         assert_eq!(
