@@ -322,6 +322,8 @@ impl QueueRuntime {
             if let Some(tid) = idx.visibility_timer_id {
                 self.wheel.lock().cancel(tid);
             }
+            self.receive_attempts
+                .invalidate_message(cell_idx as u16, seq);
             was_claim
         };
         if was_claim {
@@ -375,6 +377,7 @@ impl QueueRuntime {
                 wheel.cancel(tid);
             }
             drop(wheel);
+            self.receive_attempts.invalidate_message(cell, seq);
             self.wheel_wake.notify_one();
             return Ok(());
         }
@@ -399,6 +402,7 @@ impl QueueRuntime {
         if let Some(tid) = old_timer {
             self.wheel.lock().cancel(tid);
         }
+        self.receive_attempts.invalidate_message(cell, seq);
         drop(shard);
         self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);

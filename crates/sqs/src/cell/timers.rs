@@ -185,6 +185,8 @@ impl QueueRuntime {
             idx.visibility_timer_id = None;
             idx.receipt_gen = idx.receipt_gen.saturating_add(1);
             let dlq_gen = idx.receipt_gen;
+            self.receive_attempts
+                .invalidate_message(entry.cell, entry.seq);
             return Ok(TimerDispatchOutcome::Applied(Some(Box::new(
                 ExpiredDlqCandidate {
                     cell: entry.cell,
@@ -227,6 +229,8 @@ impl QueueRuntime {
         } else {
             enqueue_ready_in_shard(&mut shard, queue.fifo, entry.seq, group_clone.as_deref());
         }
+        self.receive_attempts
+            .invalidate_message(entry.cell, entry.seq);
         drop(shard);
         self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);

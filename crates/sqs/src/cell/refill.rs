@@ -81,9 +81,11 @@ impl QueueRuntime {
             wheel_wake,
             clock,
             max_resident_per_cell,
+            super::DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn recover(
         queue: &QueueRecord,
         durable: CellDurableStore,
@@ -92,6 +94,7 @@ impl QueueRuntime {
         wheel_wake: Arc<Notify>,
         clock: Arc<dyn Clock>,
         max_resident_per_cell: usize,
+        max_receive_attempts: usize,
     ) -> SqsResult<Self> {
         let cap = max_resident_per_cell.max(1);
         let qhash = live.qhash;
@@ -157,11 +160,15 @@ impl QueueRuntime {
                 if queue.fifo
                     && let Some(ref g) = msg.group_id
                 {
+                    let is_new = !shard.fifo_groups.contains_key(g);
                     shard
                         .fifo_groups
                         .entry(g.clone())
                         .or_default()
                         .inflight_count += 1;
+                    if is_new {
+                        shard.fifo_group_order.push_back(g.clone());
+                    }
                 }
                 if msg.move_claim != MoveClaim::None {
                     move_claim_cnt += 1;
@@ -286,6 +293,8 @@ impl QueueRuntime {
             next_seq: AtomicU64::new(max_seq.max(max_fifo_seq).saturating_add(1)),
             writer_id: super::fifo_order::new_writer_id(&queue.pk, now),
             fifo_publish: super::fifo_order::FifoPublishStripes::new(),
+            attempt_gates: super::attempt::AttemptGates::new(),
+            receive_attempts: super::attempt::ReceiveAttemptTable::new(max_receive_attempts),
             msg_ops: super::msg_gate::MsgOpStripes::new(),
             rr_cell: AtomicUsize::new(0),
             ready_count: AtomicUsize::new(ready_cnt),

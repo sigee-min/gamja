@@ -981,3 +981,62 @@ async fn stack_create_reauthorizes_at_each_attempt() -> model::Result<()> {
     )
     .await
 }
+
+#[test]
+fn wire_parsers_decode_and_reject_non_string_receive_request_attempt_id() {
+    let ok_json = crate::wire_json::decode_json_request(
+        "ReceiveMessage",
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":"att-1"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ok_json,
+        SqsRpcRequest::ReceiveMessage(ref r)
+            if r.receive_request_attempt_id.as_deref() == Some("att-1")
+    ));
+
+    let null_json = crate::wire_json::decode_json_request(
+        "ReceiveMessage",
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":null}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        null_json,
+        SqsRpcRequest::ReceiveMessage(ref r) if r.receive_request_attempt_id.is_none()
+    ));
+
+    let empty_json = crate::wire_json::decode_json_request(
+        "ReceiveMessage",
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":""}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        empty_json,
+        SqsRpcRequest::ReceiveMessage(ref r) if r.receive_request_attempt_id.as_deref() == Some("")
+    ));
+
+    for bad in [
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":123}"#
+            .as_slice(),
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":true}"#,
+        br#"{"QueueUrl":"https://sqs.local/000000000000/q.fifo","ReceiveRequestAttemptId":[]}"#,
+    ] {
+        let err = crate::wire_json::decode_json_request("ReceiveMessage", bad).unwrap_err();
+        assert_eq!(
+            err.code,
+            contracts::sqs::SqsErrorCode::InvalidParameterValue
+        );
+    }
+
+    let (_, ok_xml) = crate::wire_xml::decode_query_request(
+        "/000000000000/q.fifo",
+        "",
+        b"Action=ReceiveMessage&Version=2012-11-05&ReceiveRequestAttemptId=att-xml",
+    )
+    .unwrap();
+    assert!(matches!(
+        ok_xml,
+        SqsRpcRequest::ReceiveMessage(ref r)
+            if r.receive_request_attempt_id.as_deref() == Some("att-xml")
+    ));
+}

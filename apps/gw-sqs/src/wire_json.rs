@@ -32,6 +32,14 @@ fn opt_str(obj: &Map<String, Value>, key: &str) -> Option<String> {
     obj.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn opt_str_strict(obj: &Map<String, Value>, key: &str) -> SqsResult<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(SqsError::invalid_param(format!("{key} must be a string"))),
+    }
+}
+
 fn opt_u32(obj: &Map<String, Value>, key: &str) -> SqsResult<Option<u32>> {
     let Some(v) = obj.get(key) else {
         return Ok(None);
@@ -214,7 +222,7 @@ pub fn decode_json_request(op: &str, body: &[u8]) -> SqsResult<SqsRpcRequest> {
                 max_number_of_messages: opt_u32(obj, "MaxNumberOfMessages")?,
                 visibility_timeout: opt_u32(obj, "VisibilityTimeout")?,
                 wait_time_seconds: opt_u32(obj, "WaitTimeSeconds")?,
-                receive_request_attempt_id: opt_str(obj, "ReceiveRequestAttemptId"),
+                receive_request_attempt_id: opt_str_strict(obj, "ReceiveRequestAttemptId")?,
             }))
         }
         "DeleteMessage" => Ok(SqsRpcRequest::DeleteMessage(DeleteMessageReq {
