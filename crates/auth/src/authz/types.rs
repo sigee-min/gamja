@@ -204,14 +204,12 @@ pub struct RoleRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     pub trust_policy_json: String,
-    #[serde(default)]
     pub attached_policies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_policy_json: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_boundary: Option<String>,
     pub max_session_secs: u64,
-    #[serde(default)]
     pub allow_console_admin: bool,
     pub enabled: bool,
     pub created_at: u64,
@@ -552,4 +550,27 @@ pub(crate) fn extract_s3_bucket_from_resource(resource: &str) -> Option<String> 
     let s3 = contracts::authz::parse_s3_arn(resource).ok()?;
     contracts::validation::validate_bucket_name(&s3.bucket).ok()?;
     Some(s3.bucket)
+}
+
+#[test]
+fn role_requires_persisted_keys() {
+    let role = RoleRecord {
+        namespace: "root".into(),
+        name: "reader".into(),
+        description: None,
+        trust_policy_json: String::new(),
+        attached_policies: vec![],
+        inline_policy_json: None,
+        permission_boundary: None,
+        max_session_secs: 1800,
+        allow_console_admin: false,
+        enabled: true,
+        created_at: 1,
+        updated_at: 1,
+    };
+    contracts::test_support::assert_required_keys(
+        &role,
+        &["attached_policies", "allow_console_admin"],
+        &[],
+    );
 }

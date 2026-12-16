@@ -16,7 +16,6 @@ pub(crate) const LOCAL_IDP_ISSUERS_KEY: &str = "auth/local_idp_issuers";
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalIdpIssuerRegistry {
-    #[serde(default)]
     issuers: BTreeSet<String>,
 }
 
@@ -147,4 +146,13 @@ impl Authority {
         }
         Ok(())
     }
+}
+
+#[test]
+fn registry_requires_issuers() {
+    contracts::test_support::assert_required_keys(
+        &LocalIdpIssuerRegistry::default(),
+        &["issuers"],
+        &[],
+    );
 }

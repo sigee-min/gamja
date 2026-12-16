@@ -519,8 +519,7 @@ components:
                 endpoint_url: {type: string, format: uri}
                 model: {type: string}
                 credentials:
-                  description: Required on creation. Previously keyless providers may return null.
-                  type: [object, 'null']
+                  type: object
                   required: [secret_arn, role_arn]
                   properties:
                     secret_arn: {type: string}

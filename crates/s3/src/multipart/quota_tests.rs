@@ -1189,3 +1189,36 @@ fn reconcile_during_local_commit_before_handoff_does_not_double_count() {
     assert!(reconcile_durable_quota(&gw.state));
     assert_eq!(gw.state.quota.durable(), initial_durable + commit_bytes);
 }
+
+#[test]
+fn multipart_requires_persisted_keys() {
+    use contracts::test_support::assert_required_keys;
+    let upload = sample_upload("upload", Phase::Open, None);
+    assert_required_keys(&upload, &[], &["web"]);
+    assert_required_keys(&upload.session, &[], &["checksum_algorithm"]);
+    assert_required_keys(&sample_part(1, "data", 4).part, &["checksums"], &[]);
+    let charge = ChargeReservation {
+        id: "upload".into(),
+        slots: 1,
+        bytes: 4,
+        touched: 1,
+        owner: "owner".into(),
+        lease_expires_ms: 2,
+        refunded: Default::default(),
+    };
+    assert_required_keys(&charge, &["owner", "lease_expires_ms"], &[]);
+    let metadata = web::Metadata {
+        completion: None,
+        failure: None,
+        source: contracts::uploads::Source {
+            name: "file".into(),
+            size: 4,
+            modified: 1,
+            fingerprint: "abcd".into(),
+            content_type: "text/plain".into(),
+        },
+        part_bytes: 4,
+        expected: None,
+    };
+    assert_required_keys(&metadata, &[], &["completion", "failure"]);
+}

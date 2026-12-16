@@ -24,7 +24,6 @@ pub(crate) struct Record {
     pub subject: Option<String>,
     pub artifact_type: Option<String>,
     pub annotations: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
     pub pushed_at_secs: u64,
 }
 

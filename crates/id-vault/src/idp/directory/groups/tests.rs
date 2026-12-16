@@ -119,12 +119,15 @@ async fn scim_rows_require_status_and_keep_private_fields_and_members_across_wri
         SK_META,
         &json!({
             "tenant":"root", "group_name":"ops", "principal_tags":{"team":"green"},
+            "created_at_ms":1, "updated_at_ms":1,
             "future_private":"opaque", "scim_members":[{"value":"alice"}]
         }),
         |_| {},
     )?;
     let mut alice = json!({
         "user_id":"alice", "tenant":"root", "password_hash":"sensitive",
+        "email_verified_at_ms":1, "passkeys":[], "principal_tags":{}, "transitive_tag_keys":[],
+        "created_at_ms":1, "updated_at_ms":1, "revocation_gen":0,
         "future_private":"opaque", "email":"old@example.test", "email_verified":true
     });
     dir.store

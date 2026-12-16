@@ -197,17 +197,16 @@ pub(crate) struct Issued {
     pub(super) session_name: String,
     pub(super) expires: u64,
     pub(crate) revoked: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) inline_policy_json: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) session_policy_json: Option<String>,
-    #[serde(default)]
     pub(super) chain_depth: u8,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) revocation_epoch: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) user_revocation_gen: Option<u64>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) email_verified: Option<bool>,
 }
 
@@ -404,4 +403,30 @@ impl Authority {
             quarantine: Arc::clone(&self.quarantine),
         }
     }
+}
+
+#[test]
+fn issued_requires_persisted_keys() {
+    let issued = Issued::new(
+        Identity {
+            issuer: "https://issuer.example.test".into(),
+            subject: "alice".into(),
+            ..Default::default()
+        },
+        "arn:gamja:iam::root:role/data-writer",
+        "session",
+        4_000_000_000,
+    )
+    .unwrap();
+    contracts::test_support::assert_required_keys(
+        &issued,
+        &["chain_depth"],
+        &[
+            "inline_policy_json",
+            "session_policy_json",
+            "revocation_epoch",
+            "user_revocation_gen",
+            "email_verified",
+        ],
+    );
 }

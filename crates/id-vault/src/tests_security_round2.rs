@@ -1494,6 +1494,11 @@ mod round2_tests {
             "session_name": "carol-crashed-inflight",
             "expires": now_secs() + 900,
             "revoked": false,
+            "inline_policy_json": null,
+            "session_policy_json": null,
+            "chain_depth": 0,
+            "revocation_epoch": null,
+            "email_verified": null,
             "user_revocation_gen": 1
         }))
         .expect("stale json");
@@ -1973,7 +1978,13 @@ mod round2_tests {
                 "wire_role": { "partition": "aws", "account": "123456789012" },
                 "session_name": "legacy-bob",
                 "expires": now_secs() + 900,
-                "revoked": false
+                "revoked": false,
+                "inline_policy_json": null,
+                "session_policy_json": null,
+                "chain_depth": 0,
+                "revocation_epoch": null,
+                "email_verified": null,
+                "user_revocation_gen": null
             });
             assert_eq!(row["identity"].get("tenant").is_some(), tenant.is_some());
             let payload = serde_json::to_vec(&row).expect("legacy json");

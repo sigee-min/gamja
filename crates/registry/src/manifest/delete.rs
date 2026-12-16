@@ -78,7 +78,6 @@ pub(crate) struct Orphan {
     pub(crate) repo: String,
     pub(crate) digest: String,
     pub(crate) key: String,
-    #[serde(default)]
     pub(crate) claimed: bool,
 }
 

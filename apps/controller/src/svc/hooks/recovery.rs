@@ -1007,6 +1007,19 @@ fn pin_decodes_once_per_event_and_compact_failures_validate_exact_body() {
                 }
                 cmd = failure(&rec.event, reg.incarnation);
                 assert!(serde_json::to_vec(&cmd).unwrap().len() < 512);
+                let mut wire = serde_json::to_value(&cmd).unwrap();
+                assert_eq!(
+                    serde_json::from_value::<ControllerCommand>(wire.clone()).unwrap(),
+                    cmd
+                );
+                for invalid in [
+                    serde_json::to_value(&rec.event).unwrap(),
+                    serde_json::json!(vec![0; 31]),
+                    serde_json::json!(vec![0; 33]),
+                ] {
+                    wire["entry"]["event"] = invalid;
+                    assert!(serde_json::from_value::<ControllerCommand>(wire.clone()).is_err());
+                }
                 expected.push(rec.event.clone());
             }
             commands.push(cmd);

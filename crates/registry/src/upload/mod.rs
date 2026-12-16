@@ -74,7 +74,7 @@ pub(crate) struct Upload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation: Option<String>,
     pub cleanup: u32,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub sha256_state: Option<Sha256Checkpoint>,
 }
 #[derive(Serialize, Deserialize, Clone, Debug, Eq, PartialEq)]

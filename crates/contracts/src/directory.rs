@@ -144,11 +144,9 @@ pub struct UserRow<S = UserStatus> {
     pub membership_id: Option<[u8; 16]>,
     pub tenant: String,
     pub user_id: String,
-    #[serde(default)]
     pub email: String,
-    #[serde(default)]
     pub email_verified: bool,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub email_verified_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_email: Option<String>,
@@ -158,16 +156,11 @@ pub struct UserRow<S = UserStatus> {
     pub password_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_sealed_b64: Option<String>,
-    #[serde(default)]
     pub passkeys: Vec<PasskeyCredential>,
-    #[serde(default)]
     pub principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
     pub transitive_tag_keys: Vec<String>,
     pub status: S,
-    #[serde(default)]
     pub created_at_ms: u64,
-    #[serde(default)]
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
@@ -179,7 +172,6 @@ pub struct UserRow<S = UserStatus> {
     pub scim_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scim_roles: Vec<String>,
-    #[serde(default)]
     pub revocation_gen: u64,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -191,15 +183,12 @@ pub struct GroupRow {
     pub membership_id: Option<[u8; 16]>,
     pub tenant: String,
     pub group_name: String,
-    #[serde(default)]
     pub principal_tags: BTreeMap<String, String>,
-    #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
-    #[serde(default)]
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scim_members: Vec<GroupMember>,

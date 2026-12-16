@@ -19,9 +19,9 @@ pub struct Target {
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Metadata {
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub completion: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub failure: Option<String>,
     pub source: Source,
     pub part_bytes: u64,

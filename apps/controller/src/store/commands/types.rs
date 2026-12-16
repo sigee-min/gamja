@@ -110,7 +110,6 @@ pub struct StoredGenerationTable {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredScimAuthConfig {
-    #[serde(default)]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash: Option<String>,
@@ -144,15 +143,10 @@ impl fmt::Debug for StoredScimAuthConfig {
 pub struct StoredExternalAuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_decision: Option<contracts::ops::auth::PrimaryDecision>,
-    #[serde(default)]
     pub oidc: OidcExternalAuthUpsertReq,
-    #[serde(default)]
     pub saml: SamlExternalAuthConfig,
-    #[serde(default)]
     pub scim: StoredScimAuthConfig,
-    #[serde(default)]
     pub revision: u64,
-    #[serde(default)]
     pub updated_at_ms: u64,
 }
 
@@ -452,4 +446,15 @@ impl ApplyOutcome {
             }
         }
     }
+}
+
+#[test]
+fn stored_auth_requires_persisted_keys() {
+    let config = StoredExternalAuthConfig::default();
+    contracts::test_support::assert_required_keys(&config.scim, &["enabled"], &[]);
+    contracts::test_support::assert_required_keys(
+        &config,
+        &["oidc", "saml", "scim", "revision", "updated_at_ms"],
+        &[],
+    );
 }

@@ -20,10 +20,6 @@ pub const MAX_STATIC_KEY_NAME_BYTES: usize = 64;
 const MAX_STATIC_KEY_RAW_NAME_BYTES: usize = 128;
 pub const MAX_STATIC_KEY_DESCRIPTION_BYTES: usize = 512;
 
-fn default_root_namespace() -> String {
-    "root".to_owned()
-}
-
 /// Stored static IAM access key record (`auth/v1/static/AKIA...`).
 ///
 /// The plaintext secret access key is never persisted; it is derived on demand from
@@ -33,23 +29,19 @@ fn default_root_namespace() -> String {
 pub struct StaticKeyRecord {
     pub access_key: String,
     pub name: String,
-    #[serde(default)]
     pub description: String,
-    #[serde(default = "default_root_namespace")]
     pub namespace: String,
     pub owner_subject: String,
     pub owner_identity: Identity,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub role_arn: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub policy_json: Option<String>,
     pub secret_salt: [u8; 16],
     pub created_at: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub expires_at: Option<u64>,
-    #[serde(default)]
     pub disabled: bool,
-    #[serde(default)]
     pub revoked: bool,
 }
 
@@ -262,3 +254,30 @@ pub(crate) fn compile_policy_json(json: &str) -> Result<CompiledPolicy> {
 mod listing_tests;
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn static_key_requires_persisted_keys() {
+    let record = StaticKeyRecord {
+        access_key: "AKIA0000000000000001".into(),
+        name: "reader".into(),
+        description: String::new(),
+        namespace: "root".into(),
+        owner_subject: "alice".into(),
+        owner_identity: Identity {
+            subject: "alice".into(),
+            ..Default::default()
+        },
+        role_arn: None,
+        policy_json: None,
+        secret_salt: [1; 16],
+        created_at: 1,
+        expires_at: None,
+        disabled: false,
+        revoked: false,
+    };
+    contracts::test_support::assert_required_keys(
+        &record,
+        &["description", "namespace", "disabled", "revoked"],
+        &["role_arn", "policy_json", "expires_at"],
+    );
+}

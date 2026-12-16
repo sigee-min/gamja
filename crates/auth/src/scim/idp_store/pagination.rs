@@ -116,9 +116,9 @@ fn seed(store: &IdpDirectoryStore, kind: &str, tenant: &str, size: usize) {
         let id = format!("r{i:04}");
         let name = format!("indigo-{i:04}");
         let mut payload = if kind == KIND_USER {
-            json!({"user_id": id, "user_name": name, "status": "active"})
+            json!(rows::user_fixture(&id, &name))
         } else {
-            let mut group = json!({"group_id": id, "group_name": name});
+            let mut group = json!(rows::group_fixture(&id, &name));
             if i == 512 || tenant != SCIM_TENANT {
                 group["scim_members"] = json!([{"value":"r4096"},{"value":"indigo-4096"}]);
             }
