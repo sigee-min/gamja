@@ -8,6 +8,10 @@ struct RetireFixture {
 
 impl RetireFixture {
     fn reopen(dir: &std::path::Path) -> Result<Self> {
+        Self::open(dir, false)
+    }
+
+    fn open(dir: &std::path::Path, expanded: bool) -> Result<Self> {
         let image = dir.join("catalog.img");
         let limits = volume::Limits::default();
         if !image.exists() {
@@ -22,23 +26,28 @@ impl RetireFixture {
             volume::block_container::MIN_CONTAINER_CAPACITY,
             None,
         )?);
+        let disk = |name: &str, count| pool::DiskSpec {
+            disk_id: name.into(),
+            control_path: dir.join(name),
+            devices: Vec::new(),
+            media_class: placement::MediaClass::Nvme,
+            shards_override: Some(count),
+        };
+        let mut disks = vec![disk("retire-data", 4)];
+        if expanded {
+            disks.push(disk("new", 1));
+        }
         let router = Arc::new(pool::MicroStoreRouter::open_with_fabric(
             pool::MicroStoreConfig {
                 limits,
                 ..Default::default()
             },
-            vec![pool::DiskSpec {
-                disk_id: "retire-data".into(),
-                control_path: dir.join("data"),
-                devices: Vec::new(),
-                media_class: placement::MediaClass::Nvme,
-                shards_override: Some(4),
-            }],
+            disks,
             32 << 20,
             Some(Arc::clone(&slab)),
         )?);
         let shards = router.shards();
-        assert_eq!(shards.len(), 4);
+        assert_eq!(shards.len(), if expanded { 5 } else { 4 });
         let owners: Vec<_> = std::iter::once((owner.as_ref(), 1))
             .chain(shards.iter().map(|shard| (shard.owner.as_ref(), 1)))
             .collect();
@@ -112,6 +121,17 @@ fn retire_history_reopens_after_each_stage_and_drains_racing_pin() -> Result<()>
     drop(fixture);
     fixture = RetireFixture::reopen(dir.path())?;
     {
+        let record = fixture.catalog.records.load(&operation)?.unwrap();
+        assert_eq!(
+            decode::<RetiredRecord>(&record)?.phase,
+            RetirePhase::FenceHistory
+        );
+        let mut invalid: serde_json::Value = decode(&record)?;
+        invalid["history_fenced"] = true.into();
+        assert!(matches!(
+            decode::<RetiredRecord>(&encode(&invalid)?),
+            Err(Error::Corruption(_))
+        ));
         let shard = fixture.catalog.microstore_router.primary_shard();
         let branch = shard.branch_store();
         let generation = shard.read_snapshot().generation()?;
@@ -134,20 +154,66 @@ fn retire_history_reopens_after_each_stage_and_drains_racing_pin() -> Result<()>
     }
 
     let mut phases = Vec::new();
+    let fence = pins::retire_fence_key(dataset, RetireKind::Bucket);
+    let mut expanded = false;
     for _ in 0..24 {
         drop(fixture);
-        fixture = RetireFixture::reopen(dir.path())?;
+        fixture = RetireFixture::open(dir.path(), expanded)?;
         let Some(bytes) = fixture.catalog.records.load(&operation)? else {
             break;
         };
-        phases.push(decode::<RetiredRecord>(&bytes)?.phase);
+        let phase = decode::<RetiredRecord>(&bytes)?.phase;
+        phases.push(phase);
+        if phase == RetirePhase::DrainPayload && !expanded {
+            drop(fixture);
+            expanded = true;
+            fixture = RetireFixture::open(dir.path(), true)?;
+            let shards = fixture.catalog.microstore_router.shards();
+            let new = shards.last().unwrap();
+            assert!(new.snapshot()?.get(&fence)?.is_none());
+            let branch = new.branch_store();
+            let generation = branch.record_timestamp(42)?;
+            branch.pin_history(dataset, generation, retention, &pin_id)?;
+            branch.pin_history(other, generation, retention, &pin_id)?;
+            anchors.push(generation);
+            let before = fixture.slab.cas_index().live_bytes();
+            assert!(before > 0);
+            assert!(fixture.catalog.retire_step_once()?);
+            let saved = fixture.catalog.records.load(&operation)?.unwrap();
+            assert_eq!(
+                decode::<RetiredRecord>(&saved)?.phase,
+                RetirePhase::DropHistoryPins
+            );
+            assert!(
+                new.snapshot()?
+                    .get(&pins::key(generation, dataset, retention, &pin_id))?
+                    .is_some()
+            );
+            assert_eq!(fixture.slab.cas_index().live_bytes(), before);
+            continue;
+        }
+        for shard in &*fixture.catalog.microstore_router.shards() {
+            if !matches!(
+                phase,
+                RetirePhase::DropHistoryPins | RetirePhase::ReleaseRoute
+            ) {
+                assert!(shard.snapshot()?.get(&fence)?.is_some());
+                let rows = shard.snapshot()?.scan_prefix(pins::PREFIX, None, 16)?;
+                assert_eq!(rows.entries.len(), 1);
+                let (key, value) = &rows.entries[0];
+                assert_eq!(pins::decode(key, value)?.dataset, other);
+            }
+        }
         assert!(fixture.catalog.retire_step_once()?);
     }
     assert!(fixture.catalog.records.load(&operation)?.is_none());
     for phase in [
         RetirePhase::DropHistoryPins,
+        RetirePhase::DrainPayload,
         RetirePhase::PurgeMetadata,
+        RetirePhase::PurgeFilesystem,
         RetirePhase::PurgeBlobs,
+        RetirePhase::Finalize,
         RetirePhase::ReleaseRoute,
     ] {
         assert!(phases.contains(&phase), "missing persisted phase {phase:?}");
@@ -308,7 +374,14 @@ fn worm_held_retirement_defers_without_head_of_line_blocking_unrelated_retiremen
         .expect("WORM-held retirement record must stay pending");
     let held_rec: RetiredRecord = decode(&held_raw)?;
     assert_eq!(held_rec.phase, RetirePhase::PurgeBlobs);
-    assert!(held_rec.history_fenced);
+    for shard in &*fixture.catalog.microstore_router.shards() {
+        assert!(
+            shard
+                .snapshot()?
+                .get(&pins::retire_fence_key(held_ds, held_rec.kind))?
+                .is_some()
+        );
+    }
     let held_branch = fixture
         .catalog
         .microstore_router

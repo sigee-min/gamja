@@ -1715,7 +1715,7 @@ fn platform_managed_schema_item_bounds_and_codecs() {
     assert!(bad_user.validate().is_err());
 
     let mut wrong_service = platform_schema.clone();
-    wrong_service.name = "_gamja.s3.buckets".into();
+    wrong_service.name = platform_specs::S3_NOTIFICATIONS_TABLE.into();
     assert!(wrong_service.validate().is_err());
 
     let mut empty_suffix = platform_schema.clone();

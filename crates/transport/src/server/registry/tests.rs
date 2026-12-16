@@ -188,6 +188,7 @@ fn router_rejects_invalid_reserved_and_duplicate_routes_atomically() {
     for reserved in [
         "/v1/objects",
         "/v1/control",
+        "/v1/repl/shard/replicate",
         "/v1/table/op",
         "/v1/agent/admin",
         "/v1/ctrl/enroll",

@@ -68,7 +68,7 @@ pub mod opcode {
     pub const QUORUM_FETCH: u8 = 0x12;
     pub const AGENT_STATUS: u8 = 0x13;
     pub const AGENT_ADMIN: u8 = 0x14;
-    pub const CONTROL: u8 = 0x15;
+    // 0x15 is retired.
     pub const QUORUM_VOTE: u8 = 0x16;
     pub const PLATFORM_TABLE_OP: u8 = 0x17;
     pub const PLATFORM_TABLE_ENSURE: u8 = 0x18;
@@ -180,6 +180,9 @@ impl FrameHeader {
         let qos = QosTier::try_from(flags_qos)?;
         let flags = flags_qos & !QOS_MASK;
         let opcode = raw[5];
+        if opcode == 0x15 {
+            return Err(Error::Corruption("retired GJRPC01 opcode".into()));
+        }
         let stream_id = u32::from_be_bytes([raw[6], raw[7], raw[8], raw[9]]);
         let payload_len = u32::from_be_bytes([raw[10], raw[11], raw[12], raw[13]]);
         let credit_window = u16::from_be_bytes([raw[14], raw[15]]);

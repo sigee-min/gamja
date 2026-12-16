@@ -12,7 +12,7 @@ use contracts::{
     table::{
         EnsurePlatformTablesRequest, PartitionDirectoryPort, TableId, TableName,
         platform_specs::{
-            auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec, s3_buckets_spec,
+            auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec, s3_multipart_spec,
         },
     },
 };
@@ -162,7 +162,7 @@ async fn id_vault_activation_converges_after_agent_local_platform_tables_exist()
             auth_policies_spec(),
             auth_resource_policies_spec(),
             auth_sessions_spec(),
-            s3_buckets_spec(),
+            s3_multipart_spec(),
         ],
     })?;
     let pre_ids: BTreeSet<TableId> = pre.tables.iter().map(|t| t.table_id).collect();

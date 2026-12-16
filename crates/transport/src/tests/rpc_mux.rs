@@ -45,12 +45,10 @@ fn tcp_mux_mtls_streaming_integrity_with_udp_occupied() -> Result<()> {
     cfg.request_timeout = Duration::from_secs(5);
     let srv = start_multiplex_tls(
         cfg,
-        MultiplexServices::default()
-            .with_objects(ObjectServices::single(
-                pool.offline_user_objects(),
-                NonZeroU64::new(1).unwrap(),
-            ))
-            .with_control(Arc::new(|_| Ok(()))),
+        MultiplexServices::default().with_objects(ObjectServices::single(
+            pool.offline_user_objects(),
+            NonZeroU64::new(1).unwrap(),
+        )),
         &p.srv_cert,
         &p.srv_key,
         &p.ca_pem,
@@ -62,10 +60,14 @@ fn tcp_mux_mtls_streaming_integrity_with_udp_occupied() -> Result<()> {
         CONTENT_TYPE,
         HeaderValue::from_static("application/x-gamja-rpc"),
     );
-
-    let mut penc = wire::Encoder::request(1);
-    penc.metadata(&serde_json::to_vec(&crate::control::Request::Probe).unwrap())?;
-    let probe = penc.finish()?;
+    h.insert(
+        contracts::headers::OWNER_EPOCH,
+        HeaderValue::from_static("1"),
+    );
+    h.insert(
+        contracts::headers::OBJECT_SCOPE,
+        HeaderValue::from_static("user"),
+    );
     let client = |tls| {
         RpcClient::with_lanes(
             addr,
@@ -77,10 +79,10 @@ fn tcp_mux_mtls_streaming_integrity_with_udp_occupied() -> Result<()> {
     };
     let send = |rpc: &RpcClient| {
         rpc.send(
-            crate::control::PATH,
+            wire::OBJECT_ACTIVATION_PATH,
             &h,
-            RpcRequestBody::Bytes(&probe),
-            Some(probe.len() as u64),
+            RpcRequestBody::Bytes(&[]),
+            Some(0),
         )
     };
     let mut anonymous = tls.clone();
@@ -267,7 +269,7 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
                         );
                     }
                 }
-                "/v1/control" => send_f(
+                "/v1/agent/admin" => send_f(
                     &mut w,
                     QosTier::P0,
                     FLAG_RESPONSE | FLAG_FIN,
@@ -297,8 +299,13 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
         HeaderValue::from_static("application/x-gamja-rpc"),
     );
     assert_eq!(
-        rpc.send("/v1/control", &hdrs, RpcRequestBody::Bytes(b""), Some(0))?
-            .status,
+        rpc.send(
+            "/v1/agent/admin",
+            &hdrs,
+            RpcRequestBody::Bytes(b""),
+            Some(0)
+        )?
+        .status,
         200
     );
     let held: Vec<_> = (0..4)
@@ -356,7 +363,15 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
     .encode()?;
     for id in 1..=(MAX_CONCURRENT_STREAMS as u32) {
         s.write_all(
-            &FrameHeader::new(QosTier::P1, 0, opcode::CONTROL, id, ch.len() as u32, 1024)?.encode(),
+            &FrameHeader::new(
+                QosTier::P1,
+                0,
+                opcode::CUSTOM_PATH,
+                id,
+                ch.len() as u32,
+                1024,
+            )?
+            .encode(),
         )?;
         s.write_all(&ch)?;
     }
@@ -365,7 +380,7 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
         &FrameHeader::new(
             QosTier::P1,
             FLAG_FIN,
-            opcode::CONTROL,
+            opcode::CUSTOM_PATH,
             excess,
             ch.len() as u32,
             1024,
@@ -400,7 +415,7 @@ fn qos_preemption_slow_consumer_isolation_and_stream_caps() -> Result<()> {
         let fh = FrameHeader::new(
             QosTier::P1,
             0,
-            opcode::CONTROL,
+            opcode::CUSTOM_PATH,
             excess + 1 + off,
             ch.len() as u32,
             1024,

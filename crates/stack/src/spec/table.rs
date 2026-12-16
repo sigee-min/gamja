@@ -80,7 +80,6 @@ wire_enum!(PlatformService {
     Nfs,
     Registry,
     Webdav,
-    Autorag,
     Rag,
     Shield,
     Autopilot,
@@ -417,6 +416,8 @@ mod tests {
             let decoded = serde_json::from_value::<PlatformService>(name).unwrap();
             assert_eq!(contract::PlatformService::from(decoded), service);
         }
-        assert!(serde_json::from_str::<PlatformService>(r#""unknown""#).is_err());
+        for name in [r#""unknown""#, r#""autorag""#] {
+            assert!(serde_json::from_str::<PlatformService>(name).is_err());
+        }
     }
 }

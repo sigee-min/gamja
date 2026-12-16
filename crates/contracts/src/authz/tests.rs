@@ -1006,7 +1006,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "id-vault",
         "peer:PlatformTableRead",
         "s3",
-        "_gamja.s3.buckets"
+        "_gamja.s3.multipart"
     ));
 
     assert!(check_peer(
@@ -1080,7 +1080,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         "shield",
         "_gamja.shield.quarantine"
     ));
-    assert!(check_peer(
+    assert!(!check_peer(
         "gateway-s3",
         "peer:PlatformTableWrite",
         "autorag",
@@ -2258,6 +2258,34 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
     })
     .unwrap();
     eval_both(&set, &RequestContext::new(&peer, action, resource, 100)).is_allow()
+}
+
+#[test]
+fn retired_peer_resources_are_not_granted() {
+    for spec in builtin::PEER_POLICIES {
+        for path in ["/v1/control", "/v1/repl/shard/replicate"] {
+            assert!(
+                !builtin_peer_allows(
+                    spec.role,
+                    "peer:RpcInvoke",
+                    &format!("arn:gamja:rpc:::{path}")
+                ),
+                "{} can invoke {path}",
+                spec.role
+            );
+        }
+    }
+    for role in ["console", "gateway-s3"] {
+        for table in ["outbox", "policies", "dlq"] {
+            for action in ["peer:PlatformTableRead", "peer:PlatformTableWrite"] {
+                assert!(!builtin_peer_allows(
+                    role,
+                    action,
+                    &format!("arn:gamja:platform-table:::service/autorag/_gamja.autorag.{table}")
+                ));
+            }
+        }
+    }
 }
 
 #[test]

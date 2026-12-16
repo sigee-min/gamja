@@ -454,14 +454,16 @@ mod tests {
     }
 
     #[test]
-    fn legacy_state_route_is_rejected_for_all_roles() {
+    fn retired_routes_are_rejected_for_all_roles() {
         for role in ALL_ROLES {
             let p = principal(role);
-            let res = authorize_route("/v1/state", &HeaderMap::new(), true, Some(&p), false);
-            assert!(
-                matches!(res, Err(Error::InvalidArgument(_))),
-                "legacy /v1/state route must be rejected for role={role:?}, got {res:?}"
-            );
+            for path in ["/v1/state", "/v1/control", "/v1/repl/shard/replicate"] {
+                let res = authorize_route(path, &HeaderMap::new(), true, Some(&p), false);
+                assert!(
+                    matches!(res, Err(Error::InvalidArgument(_))),
+                    "{path} must be rejected for role={role:?}, got {res:?}"
+                );
+            }
         }
     }
 
@@ -546,23 +548,21 @@ mod tests {
         out.join(",")
     }
 
-    /// Golden snapshot of every role's platform-table effective set. The only intended delta
-    /// against the pre-#717 policy is `Console => shield/_gamja.shield.quarantine:r` (architect
-    /// least-privilege grant so the console runs the canonical shield quarantine sync).
+    /// Golden snapshot of every role's effective access to current platform services.
     #[test]
     fn platform_table_effective_sets_match_golden_snapshot() {
         let golden: [(PeerRole, &str); 17] = [
             (
                 PeerRole::Agent,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,branch/_gamja.branch.probe:rw,stack/_gamja.stack.probe:rw,rag/_gamja.rag.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,branch/_gamja.branch.probe:rw,stack/_gamja.stack.probe:rw,rag/_gamja.rag.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Controller,
-                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,autorag/_gamja.autorag.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,branch/_gamja.branch.probe:rw,stack/_gamja.stack.probe:rw,rag/_gamja.rag.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
+                "idp/_gamja.idp.probe:rw,vault/_gamja.vault.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,nfs/_gamja.nfs.probe:rw,registry/_gamja.registry.probe:rw,webdav/_gamja.webdav.probe:rw,shield/_gamja.shield.probe:rw,autopilot/_gamja.autopilot.probe:rw,sqs/_gamja.sqs.probe:rw,rdb/_gamja.rdb.probe:rw,csi/_gamja.csi.probe:rw,console/_gamja.console.probe:rw,function/_gamja.function.probe:rw,kvstore/_gamja.kvstore.probe:rw,table/_gamja.table.probe:rw,branch/_gamja.branch.probe:rw,stack/_gamja.stack.probe:rw,rag/_gamja.rag.probe:rw,system/_gamja.system.probe:rw,shield/_gamja.shield.quarantine:rw,shield/_gamja.shield.events:rw",
             ),
             (
                 PeerRole::Console,
-                "idp/_gamja.idp.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,registry/_gamja.registry.probe:r,autorag/_gamja.autorag.probe:rw,console/_gamja.console.probe:rw,shield/_gamja.shield.quarantine:r",
+                "idp/_gamja.idp.probe:rw,auth/_gamja.auth.probe:rw,s3/_gamja.s3.probe:rw,registry/_gamja.registry.probe:r,console/_gamja.console.probe:rw,shield/_gamja.shield.quarantine:r",
             ),
             (
                 PeerRole::IdVault,

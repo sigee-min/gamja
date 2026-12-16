@@ -62,7 +62,7 @@ use contracts::{
     },
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
-        TableKey, platform_specs::s3_buckets_spec,
+        TableKey, platform_specs::s3_multipart_spec,
     },
 };
 use gamja_agent::{AgentConfig, AgentNode};
@@ -317,12 +317,12 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
     assert_eq!(got, b"gamja-agent-payload");
 
     let pt = PlatformTableClient::from_unified(std::sync::Arc::new(pki.platform_table(rpc)?));
-    let tid = pt.ensure_table(&s3_buckets_spec())?;
+    let tid = pt.ensure_table(&s3_multipart_spec())?;
     pt.tables().put_item(&PutItemReq {
         table_id: tid,
         item: BTreeMap::from([
-            ("bucket".into(), AttributeValue::S("identity-test".into())),
-            ("record_key".into(), AttributeValue::S("k1".into())),
+            ("pk".into(), AttributeValue::S("identity-test".into())),
+            ("sk".into(), AttributeValue::S("k1".into())),
             ("val".into(), AttributeValue::B(b"v1".to_vec())),
         ]),
         condition: None,

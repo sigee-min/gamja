@@ -13,7 +13,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
     table::{
         AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, PutItemReq, ReturnValues,
-        TableKey, platform_specs::s3_buckets_spec,
+        TableKey, platform_specs::s3_multipart_spec,
     },
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
@@ -141,13 +141,13 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
         .unwrap()
         .into_info();
     let pt1 = PlatformTableClient::from_unified(Arc::new(pki.platform_table(addr).unwrap()));
-    let tid1 = pt1.ensure_table(&s3_buckets_spec()).unwrap();
+    let tid1 = pt1.ensure_table(&s3_multipart_spec()).unwrap();
     pt1.tables()
         .put_item(&PutItemReq {
             table_id: tid1,
             item: BTreeMap::from([
-                ("bucket".into(), AttributeValue::S("approval-test".into())),
-                ("record_key".into(), AttributeValue::S("marker".into())),
+                ("pk".into(), AttributeValue::S("approval-test".into())),
+                ("sk".into(), AttributeValue::S("marker".into())),
                 ("val".into(), AttributeValue::B(b"v1".to_vec())),
             ]),
             condition: None,
@@ -193,7 +193,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     objs2.get_range(&hd, 0, hd.size, &mut got_o).unwrap();
     assert!(hd.size == oinfo.size && got_o == obj_d);
     let pt2 = PlatformTableClient::from_unified(Arc::new(pki.platform_table(addr).unwrap()));
-    let tid2 = pt2.ensure_table(&s3_buckets_spec()).unwrap();
+    let tid2 = pt2.ensure_table(&s3_multipart_spec()).unwrap();
     let got_item = pt2
         .tables()
         .get_item(&GetItemReq {

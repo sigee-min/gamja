@@ -83,7 +83,6 @@ impl Catalog {
             dataset: dataset.0,
             container_key: None,
             phase: RetirePhase::FenceHistory,
-            history_fenced: false,
             owner_shard: None,
             history_shard: None,
         };
@@ -235,15 +234,6 @@ impl Catalog {
                 "dataset retirement record identity mismatch",
             ));
         }
-        if !retired.history_fenced
-            && !matches!(
-                retired.phase,
-                RetirePhase::FenceHistory | RetirePhase::DropHistoryPins
-            )
-        {
-            // Older pending records did not establish the dataset history fence.
-            retired.phase = RetirePhase::FenceHistory;
-        }
         let owner = self.owning_owner(ds)?;
         owner.runtime().require_writable()?;
         let pool = owner.pool();
@@ -267,7 +257,6 @@ impl Catalog {
                     && shard.snapshot()?.get(&fence)?.is_none()
                 {
                     retired.phase = RetirePhase::DropHistoryPins;
-                    retired.history_fenced = false;
                     self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?)])?;
                     return Ok(RecordStep::Advanced(None));
                 }
@@ -319,7 +308,6 @@ impl Catalog {
                         legacy_scope.as_ref(),
                     )?;
                 }
-                retired.history_fenced = true;
                 retired.history_shard = None;
                 retired.phase = RetirePhase::DrainPayload;
                 self.commit_retire(vec![put_kv(key.to_owned(), encode(&retired)?), cursor_kv()])?;
