@@ -161,6 +161,17 @@ impl RdbPort for StubRdbPort {
                 .format()
         };
         Box::pin(async move {
+            if role == "missing" {
+                return Err(RdbError::new(
+                    contracts::rdb::RdbErrorCode::InvalidPassword,
+                    "role \"missing\" does not exist",
+                ));
+            }
+            if role == "internal_err" {
+                return Err(RdbError::internal(
+                    "internal-rdb-role-lookup-backend-detail",
+                ));
+            }
             Ok(RdbRoleAuthInfo {
                 role_name: if role == "mismatch" { "other" } else { role }.into(),
                 can_login: role != "disabled",

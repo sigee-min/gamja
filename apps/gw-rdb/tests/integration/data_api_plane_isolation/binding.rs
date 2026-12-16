@@ -44,6 +44,7 @@ async fn require_login_and_exact_cluster_before_execution() {
         );
         for case in [
             "unresolved",
+            "missing",
             "absent",
             "malformed",
             "wrong",
@@ -57,6 +58,24 @@ async fn require_login_and_exact_cluster_before_execution() {
             let bytes = resp.into_body().collect().await.unwrap().to_bytes();
             assert!(!String::from_utf8_lossy(&bytes).contains("fixture-password"));
         }
+        let mut req = body.clone();
+        req["secretArn"] = json!(format!("{SECRET_ARN}-internal_err"));
+        let resp = send(&configured, path, &req).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal_err on {path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-amzn-errortype")
+                .and_then(|v| v.to_str().ok()),
+            Some("InternalServerErrorException")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("internal-rdb-role-lookup-backend-detail"));
+        assert!(!text.contains("fixture-password"));
     }
     assert!(backend.calls.lock().is_empty());
     let begin = send(&configured, "/BeginTransaction", &body).await;
