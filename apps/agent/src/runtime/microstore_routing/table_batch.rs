@@ -8,7 +8,7 @@
 use super::table::MicroStoreTableRouter;
 use crate::lifecycle::ReplicationCluster;
 use crate::table_runtime::TableRuntime;
-use contracts::replication::{AuthorityTerm, ReplicaGroupId};
+use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole};
 use contracts::table::decision::*;
 use contracts::table::*;
 use model::{Error, Result};
@@ -695,18 +695,7 @@ impl MicroStoreTableRouter {
             .find(|s| s.store_id() == store_id)
             .cloned()
             .ok_or_else(|| Error::conflict("unmounted branch store"))?;
-        let cover = self
-            .config
-            .enrolled
-            .then(|| self.branch_cover())
-            .transpose()?;
-        let placement = match &cover {
-            Some(map) => map.placement(
-                self.decision_authority()?.ok_or(Error::FeatureNotActive)?,
-                owner.shard_id,
-            ),
-            None => self.direct_branch_placement(owner.shard_id)?,
-        };
+        let (placement, cover) = self.branch_placement(owner.shard_id)?;
         let store = owner.branch_store();
         // Decode every local copy before acquiring a durable hold. Repeat
         // inventory under the hold to fence concurrent installations.
@@ -849,18 +838,7 @@ impl BranchWriterPort for MicroStoreTableRouter {
         store_id: [u8; 16],
     ) -> Result<BranchReservation> {
         let shard = install.placement.shard;
-        let cover = self
-            .config
-            .enrolled
-            .then(|| self.branch_cover())
-            .transpose()?;
-        let placement = match &cover {
-            Some(map) => map.placement(
-                self.decision_authority()?.ok_or(Error::FeatureNotActive)?,
-                shard,
-            ),
-            None => self.direct_branch_placement(shard)?,
-        };
+        let (placement, cover) = self.branch_placement(shard)?;
         if install.phase != BranchPhase::Creating
             || placement.participant.group != install.placement.participant.group
             || placement.participant.term < install.placement.participant.term
@@ -919,20 +897,24 @@ impl BranchWriterPort for MicroStoreTableRouter {
 pub(crate) struct BranchCover {
     epoch: u64,
     revision: u64,
-    groups: BTreeMap<ReplicaGroupId, (contracts::replication::ReplicaId, AuthorityTerm)>,
+    local: DecisionAuthority,
+    participants: BTreeMap<ReplicaGroupId, (ReplicaId, AuthorityTerm)>,
 }
 
 impl BranchCover {
-    fn from_map(map: &contracts::controller::ClusterMapEpoch) -> Result<Self> {
+    fn from_map(
+        map: &contracts::controller::ClusterMapEpoch,
+        replica: ReplicaId,
+        local: DecisionAuthority,
+    ) -> Result<Self> {
         map.validate()?;
         let unavailable = || Error::conflict("incomplete branch topology");
-        if map.epoch == 0
-            || map.revision == 0
-            || map.replica_groups.is_empty()
-            || !map.unavailable_replicas.is_empty()
-        {
+        if map.epoch == 0 || map.revision == 0 || !map.unavailable_replicas.is_empty() {
             return Err(unavailable());
         }
+        local.group.validate()?;
+        local.term.validate()?;
+        let mut participants = BTreeMap::new();
         let mut registered = BTreeSet::new();
         for agent in &map.agents {
             if agent.node_state != contracts::agent::NodeState::Active
@@ -941,26 +923,46 @@ impl BranchCover {
                 return Err(unavailable());
             }
         }
-        let mut groups = BTreeMap::new();
         let mut members = BTreeSet::new();
+        // Standalone registration has no controller group. Inventory still probes
+        // the actual local authority and rechecks the cover after both passes.
+        if let [agent] = map.agents.as_slice()
+            && agent.role == ReplicaRole::Standalone
+            && agent.replica_id == replica
+            && map.replica_groups.is_empty()
+            && map.decision_group.is_none()
+            && agent.last_status.as_ref().is_none_or(|status| {
+                status.replica_id == replica
+                    && status.node_id == agent.node_id
+                    && status.last_term == local.term
+                    && !status.activity.draining
+                    && status.role == ReplicaRole::Standalone
+                    && status.group_id.is_none()
+                    && status.node_state == agent.node_state
+                    && status.replication.is_none()
+            })
+        {
+            participants.insert(local.group, (replica, local.term));
+            members.insert(replica);
+        }
         for group in &map.replica_groups {
             if group.sub_quorum_fail_closed
-                || !group.members.contains(&group.leader_replica)
-                || groups
+                || group.members.iter().any(|id| !members.insert(*id))
+                || participants
                     .insert(group.group_id, (group.leader_replica, group.term))
                     .is_some()
             {
                 return Err(unavailable());
             }
-            members.extend(group.members.iter().copied());
         }
-        if members != registered {
+        if members != registered || participants.get(&local.group) != Some(&(replica, local.term)) {
             return Err(unavailable());
         }
         Ok(Self {
             epoch: map.epoch,
             revision: map.revision,
-            groups,
+            local,
+            participants,
         })
     }
 
@@ -971,7 +973,7 @@ impl BranchCover {
         op: branch_rpc::TableForkOp,
     ) -> Result<branch_rpc::TableForkRequest> {
         let term = self
-            .groups
+            .participants
             .get(&group)
             .ok_or_else(|| Error::conflict("original fork owner unavailable"))?
             .1;
@@ -984,9 +986,9 @@ impl BranchCover {
         })
     }
 
-    fn placement(&self, participant: DecisionAuthority, shard: u32) -> BranchPlacement {
+    fn placement(&self, shard: u32) -> BranchPlacement {
         BranchPlacement {
-            participant,
+            participant: self.local,
             shard,
             epoch: self.epoch,
             revision: self.revision,
@@ -1012,19 +1014,20 @@ impl MicroStoreTableRouter {
             .full_snapshot
             .ok_or_else(|| Error::conflict("missing branch topology"))?;
         if reply.next_snapshot_cursor.is_some()
-            || reply.delta.is_some()
+            || reply.delta.is_some_and(|delta| {
+                !delta.requires_full_resync
+                    || !delta.is_empty()
+                    || delta.from_revision != 0
+                    || (delta.epoch, delta.to_revision) != (map.epoch, map.revision)
+            })
             || (reply.epoch, reply.revision) != (map.epoch, map.revision)
         {
             return Err(Error::conflict("partial branch topology"));
         }
-        let cover = BranchCover::from_map(&map)?;
         let local = self
             .decision_authority()?
             .ok_or_else(|| Error::conflict("missing branch primary"))?;
-        if cover.groups.get(&local.group) != Some(&(*replica, local.term)) {
-            return Err(Error::conflict("stale branch primary"));
-        }
-        Ok(cover)
+        BranchCover::from_map(&map, *replica, local)
     }
 
     pub(crate) fn check_fork_target(&self, req: &branch_rpc::TableForkRequest) -> Result<()> {
@@ -1045,7 +1048,7 @@ impl MicroStoreTableRouter {
         }
         let cover = self.branch_cover()?;
         if (cover.epoch, cover.revision) != (req.epoch, req.revision)
-            || self.decision_authority()? != Some(req.target)
+            || cover.local != req.target
             || self
                 .branch_decision(BranchDecision::Read(req.hold.branch.clone()))?
                 .as_ref()
@@ -1056,15 +1059,17 @@ impl MicroStoreTableRouter {
         Ok(())
     }
 
-    pub(crate) fn projection_placement(&self, shard: u32) -> Result<BranchPlacement> {
+    fn branch_placement(&self, shard: u32) -> Result<(BranchPlacement, Option<BranchCover>)> {
         if self.config.enrolled {
-            Ok(self.branch_cover()?.placement(
-                self.decision_authority()?.ok_or(Error::FeatureNotActive)?,
-                shard,
-            ))
+            let cover = self.branch_cover()?;
+            Ok((cover.placement(shard), Some(cover)))
         } else {
-            self.direct_branch_placement(shard)
+            Ok((self.direct_branch_placement(shard)?, None))
         }
+    }
+
+    pub(crate) fn projection_placement(&self, shard: u32) -> Result<BranchPlacement> {
+        Ok(self.branch_placement(shard)?.0)
     }
 
     pub(crate) fn verify_origin_slot(&self, row: &BranchReservation) -> Result<()> {
@@ -1103,10 +1108,9 @@ impl MicroStoreTableRouter {
 
     fn local_projection_slot(&self, pin: &ProjectionClaim) -> Result<Option<u32>> {
         let key = pool::microstore::projection_route_key(pin.id.as_bytes());
-        let local = self.projection_placement(pin.placement.shard)?;
         if self.router.is_key_pinned(&key)
             && (self.router.shard_for_key_healthy(&key)?.shard_id != pin.placement.shard
-                || local.participant.group != pin.placement.participant.group)
+                || self.config.group_id != pin.placement.participant.group)
         {
             return Err(Error::conflict("conflicting projection pin"));
         }
@@ -1127,7 +1131,7 @@ impl MicroStoreTableRouter {
     }
 
     pub(crate) fn projection_slot_occupied(&self, pin: &ProjectionClaim) -> Result<bool> {
-        let here = self.projection_placement(pin.placement.shard)?;
+        let (here, cover) = self.branch_placement(pin.placement.shard)?;
         if here.participant.group != pin.placement.participant.group
             || here.participant.term < pin.placement.participant.term
             || here.epoch < pin.placement.epoch
@@ -1136,8 +1140,7 @@ impl MicroStoreTableRouter {
             return Err(Error::conflict("projection placement changed"));
         }
         let hold = InventoryHold::Projection(pin.clone());
-        let occupied = if self.config.enrolled {
-            let cover = self.branch_cover()?;
+        let occupied = if let Some(cover) = cover {
             !self.discover_mounts(&hold, &cover)?.is_empty()
         } else {
             if !self.current_hold(&hold)? {
@@ -1158,7 +1161,7 @@ impl MicroStoreTableRouter {
         let validate = || -> Result<()> {
             let cover = self.branch_cover()?;
             if (cover.epoch, cover.revision) != (epoch, revision)
-                || self.decision_authority()? != Some(authority)
+                || cover.local != authority
                 || !self.current_hold(hold)?
             {
                 return Err(Error::conflict("stale branch inventory request"));
@@ -1243,7 +1246,7 @@ impl MicroStoreTableRouter {
         // Re-read every participant, including the source and destination of
         // any range transfer. No majority, preferred owner or ready subset.
         for pass in 0..2 {
-            for (&group, &(_, term)) in &cover.groups {
+            for (&group, &(_, term)) in &cover.participants {
                 let authority = DecisionAuthority { group, term };
                 let probe = DecisionRequest::Branch {
                     authority: Some(authority),

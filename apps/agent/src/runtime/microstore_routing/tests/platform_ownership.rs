@@ -224,56 +224,62 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
     let published_state = state_view.clone();
     let decision_view = decisions.clone();
     let published = view.clone();
-    let topology = Arc::new(parking_lot::RwLock::new(vec![
-        left.record(),
-        right.record(),
-    ]));
+    use contracts::{agent::NodeState, controller::*, replication::ReplicaRole};
+    let replica_groups = vec![left.record(), right.record()];
+    let agents = replica_groups
+        .iter()
+        .flat_map(|g| {
+            g.members.iter().map(move |&replica_id| AgentRecord {
+                replica_id,
+                pool_id: "test".into(),
+                node_id: format!("node-{}", replica_id.0[0]),
+                rack: String::new(),
+                rpc_addr: "127.0.0.1:7444".into(),
+                metrics_addr: None,
+                role: if replica_id == g.leader_replica {
+                    ReplicaRole::Primary
+                } else {
+                    ReplicaRole::Follower
+                },
+                node_state: NodeState::Active,
+                last_heartbeat_ms: 1,
+                last_status: None,
+                zone: None,
+                media_class: None,
+                tier_role: None,
+                labels: Default::default(),
+                primary_affinity: None,
+            })
+        })
+        .collect();
+    let topology = Arc::new(parking_lot::RwLock::new(ClusterMapEpoch {
+        revision: 7,
+        epoch: 1,
+        min_term: 1,
+        decision_group: None,
+        agents,
+        replica_groups,
+        unavailable_replicas: vec![],
+    }));
     let roster = topology.clone();
     let handler: Arc<ControllerHandler> = Arc::new(move |req| {
         if req.path == "/v1/ctrl/watch-delta" {
-            use contracts::{agent::NodeState, controller::*, replication::ReplicaRole};
-            let replica_groups = roster.read().clone();
-            let agents = replica_groups
-                .iter()
-                .flat_map(|g| {
-                    g.members.iter().map(move |&replica_id| AgentRecord {
-                        replica_id,
-                        pool_id: "test".into(),
-                        node_id: format!("node-{}", replica_id.0[0]),
-                        rack: String::new(),
-                        rpc_addr: "127.0.0.1:7444".into(),
-                        metrics_addr: None,
-                        role: if replica_id == g.leader_replica {
-                            ReplicaRole::Primary
-                        } else {
-                            ReplicaRole::Follower
-                        },
-                        node_state: NodeState::Active,
-                        last_heartbeat_ms: 1,
-                        last_status: None,
-                        zone: None,
-                        media_class: None,
-                        tier_role: None,
-                        labels: Default::default(),
-                        primary_affinity: None,
-                    })
-                })
-                .collect();
             let reply = WatchTopologyDeltaReply {
                 revision: 7,
                 epoch: 1,
                 leader_id: ReplicaId([1; 16]),
                 leader_addr: "https://127.0.0.1:7443".into(),
-                delta: None,
-                full_snapshot: Some(ClusterMapEpoch {
-                    revision: 7,
-                    epoch: 1,
-                    min_term: 1,
-                    decision_group: None,
-                    agents,
-                    replica_groups,
-                    unavailable_replicas: vec![],
-                }),
+                delta: Some(
+                    TopologyDelta {
+                        to_revision: 7,
+                        epoch: 1,
+                        requires_full_resync: true,
+                        ..Default::default()
+                    }
+                    .with_computed_hash()
+                    .unwrap(),
+                ),
+                full_snapshot: Some(roster.read().clone()),
                 active_features: None,
                 next_snapshot_cursor: None,
             };
@@ -584,13 +590,34 @@ fn exercise_groups(only_b: bool, guarded: bool) -> Result<()> {
         assert_eq!(b.branch_decision(claim)?, Some(hold.clone()));
         assert_eq!(a.branch_decision(lookup.clone())?, Some(hold.clone()));
         projection_race(&a, &b)?;
+        let clustered = topology.read().clone();
+        {
+            let mut map = topology.write();
+            map.replica_groups.clear();
+            map.agents
+                .retain(|agent| agent.replica_id == left.leader.replica_id());
+        }
+        assert!(a.branch_cover().is_err());
+        topology.write().agents[0].role = ReplicaRole::Standalone;
+        assert!(b.branch_cover().is_err());
+        topology
+            .write()
+            .unavailable_replicas
+            .push(left.leader.replica_id());
+        assert!(a.branch_cover().is_err());
+        topology.write().unavailable_replicas.clear();
+        topology.write().agents.push(clustered.agents[1].clone());
+        assert!(a.branch_cover().is_err());
+        topology.write().agents.pop();
+        standalone_projection(&left.primary, &a)?;
+        *topology.write() = clustered;
         let cover = b.branch_cover()?;
         assert!(b.discover_branch(&hold, &cover)?.is_empty());
         let stale = hold.successor(BranchPhase::Creating)?;
         assert!(b.discover_branch(&stale, &cover).is_err());
-        topology.write()[0].term = AuthorityTerm(2);
+        topology.write().replica_groups[0].term = AuthorityTerm(2);
         assert!(b.discover_branch(&hold, &cover).is_err());
-        topology.write()[0] = left.record();
+        topology.write().replica_groups[0] = left.record();
         let bound = |term| DecisionRequest::Branch {
             authority: Some(DecisionAuthority {
                 group: left.quorum.group(),
@@ -1500,5 +1527,68 @@ fn projection_race(a: &MicroStoreTableRouter, other: &Arc<MicroStoreTableRouter>
         Err(Error::Conflict(_))
     ));
     assert_eq!(ProjectionClaim::lookup(a, &id)?, Some(new));
+    Ok(())
+}
+
+fn standalone_projection(fx: &MultiDiskFixture, tables: &Arc<MicroStoreTableRouter>) -> Result<()> {
+    use contracts::{
+        containers::{Create, Directory, Kind, UploadActivity},
+        projection_rpc::ProjectionRpcReq,
+        unified_view::*,
+    };
+    use transport::ProjectionRpcHandler;
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+    let cfg = toml::from_str("devices = []").unwrap();
+    let catalog = crate::catalog::Catalog::open(
+        fx.owner.clone(),
+        fx.router.clone(),
+        &cfg,
+        None,
+        Arc::new(NoUploads),
+    )?;
+    catalog.create(Create {
+        kind: Kind::Bucket,
+        name: "datasets".into(),
+        read_only: false,
+        uid: None,
+        gid: None,
+        mode: None,
+        creation_token: None,
+    })?;
+    let rpc =
+        crate::runtime::AgentProjectionRpc::routed(fx.router.clone(), catalog, tables.clone());
+    let id = ProjectionId::parse("train-s3")?;
+    let owner = rpc.shard_for_projection(&id)?;
+    let req = CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: id.clone(),
+        export_path: "/proj/train-s3".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "datasets".into(),
+            prefix: "train/".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "root".into(),
+            allowed_principals: vec![],
+            allow_read_roles: vec![],
+            allow_write_roles: vec![],
+            read_only_for_non_owners: true,
+        },
+        entries: vec![ProjectedSourceObject {
+            logical_path: "sample".into(),
+            size_bytes: 0,
+            chunks: vec![],
+        }],
+    });
+    rpc.handle(ProjectionRpcReq::Create(Box::new(req)))?;
+    let pin = ProjectionClaim::lookup(tables.as_ref(), &id)?.unwrap();
+    assert_eq!(pin.phase, BranchPhase::Live);
+    assert_eq!(pin.placement, tables.projection_placement(owner.shard_id)?);
+    assert!(owner.projection_store().has_catalog_entry(&id)?);
     Ok(())
 }

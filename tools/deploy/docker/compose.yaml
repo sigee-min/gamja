@@ -87,6 +87,7 @@ services:
 
   gamja-agent:
     <<: *io-uring-security
+    pids_limit: ${GAMJA_AGENT_PIDS_LIMIT:-256}
     image: ${GAMJA_AGENT_IMAGE:-gamja-agent:local}
     build:
       context: ../../..

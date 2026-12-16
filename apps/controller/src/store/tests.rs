@@ -2497,3 +2497,35 @@ fn table_publication_keeps_catalog_fenced_across_leader_loss_and_restart() {
     }
     assert_parity(&restarted);
 }
+
+#[test]
+fn registered_standalone_snapshot_has_one_active_owner_and_no_group() {
+    let dir = tempdir().unwrap();
+    let replica = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), ReplicaGroupId([9; 16]), replica).unwrap();
+    apply(
+        &store,
+        &Cmd::UpsertAgent {
+            record: Box::new(de(&agent_json(1, "standalone", None))),
+        },
+    );
+    let (revision, epoch, delta, snapshot, _) = store.watch_topology_delta(0, None, |a| a.to_vec());
+    let map = snapshot.unwrap();
+    let marker = delta.unwrap();
+    assert!(marker.requires_full_resync && marker.is_empty());
+    assert_eq!((marker.to_revision, marker.epoch), (revision, epoch));
+    assert_eq!((map.revision, map.epoch), (revision, epoch));
+    assert!(revision > 0 && epoch > 0);
+    assert!(map.replica_groups.is_empty() && map.unavailable_replicas.is_empty());
+    assert_eq!(map.decision_group, None);
+    assert_eq!(map.agents.len(), 1);
+    assert_eq!(map.agents[0].replica_id, replica);
+    assert_eq!(
+        map.agents[0].role,
+        contracts::replication::ReplicaRole::Standalone
+    );
+    assert_eq!(
+        map.agents[0].node_state,
+        contracts::agent::NodeState::Active
+    );
+}

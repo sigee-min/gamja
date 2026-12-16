@@ -209,8 +209,7 @@ impl AgentQuotaRuntime {
     }
 
     /// Publish a cache replacement and the exact same change to every dataset-derived
-    /// enforcement scope, under the admission/sync gate. Existing reservations remain
-    /// in the scope ledgers, including those belonging to concurrently committed writes.
+    /// enforcement scope under the admission/sync gate.
     fn publish_usage(
         &self,
         dataset: DatasetId,
@@ -245,11 +244,21 @@ impl AgentQuotaRuntime {
         reservation: QuotaReservation,
     ) {
         let _refresh = self.dataset_refresh_locks[(dataset.0 as usize) & 15].lock();
+        let estimated =
+            || contracts::ops::apply_signed_usage_delta(self.tracked_dataset_bytes(dataset), delta);
         match self.read_durable_dataset_bytes(dataset) {
             Ok(committed) => {
                 let _usage = self.usage_gate.read();
-                self.publish_usage(dataset, committed, scopes, delta, reservation);
-                self.stale_datasets.lock().remove(&dataset);
+                // The durable read can already include peers waiting on this stripe.
+                // Their holds still count toward admission until they settle.
+                let pending = scopes
+                    .iter()
+                    .any(|scope| self.enforcer.has_other_reservations(scope, &reservation));
+                let bytes = if pending { estimated() } else { committed };
+                self.publish_usage(dataset, bytes, scopes, delta, reservation);
+                if !pending {
+                    self.stale_datasets.lock().remove(&dataset);
+                }
             }
             Err(err) => {
                 // An approximate value must become visible only behind an exclusive gate.
@@ -264,11 +273,7 @@ impl AgentQuotaRuntime {
                         model::log::Field::display("error", &err),
                     ],
                 );
-                let bytes = contracts::ops::apply_signed_usage_delta(
-                    self.tracked_dataset_bytes(dataset),
-                    delta,
-                );
-                self.publish_usage(dataset, bytes, scopes, delta, reservation);
+                self.publish_usage(dataset, estimated(), scopes, delta, reservation);
             }
         }
     }

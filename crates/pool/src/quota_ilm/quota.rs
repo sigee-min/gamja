@@ -291,6 +291,18 @@ impl QuotaEnforcer {
         ))
     }
 
+    /// Compare against the actual ledger held by this reservation. A removed
+    /// and re-created rule has a new ledger, even when its scope is unchanged.
+    pub fn has_other_reservations(
+        &self,
+        scope: &QuotaScope,
+        reservation: &QuotaReservation,
+    ) -> bool {
+        self.scopes.read().get(scope).is_some_and(|entry| {
+            entry.ledger.lock().reserved_bytes > reservation.held_on(&entry.ledger)
+        })
+    }
+
     /// Return the bytes currently held by outstanding [`QuotaReservation`]s against `scope`.
     pub fn reserved_bytes(&self, scope: &QuotaScope) -> u64 {
         self.scopes
