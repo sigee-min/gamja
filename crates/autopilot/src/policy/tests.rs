@@ -499,3 +499,742 @@ async fn a102_maintenance_guard_consistent_across_proposal_gate_and_card_approva
     );
     assert!(suppressed.blocked_cards.is_empty());
 }
+
+#[tokio::test]
+async fn policy_gate_argument_validation_table_and_no_dispatch_on_invalid_input() {
+    use crate::{
+        config::AutopilotConfig,
+        engine::AutopilotEngine,
+        playbooks::{BoxFuture, ClusterBackend, ExecutionContext},
+    };
+    use contracts::security_shield::MAX_WORM_RETAIN_SECS;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    // Valid cases across Tier-0, Tier-1, and Tier-2, including explicit zero generations,
+    // explicit `"cluster"` target, aliases, and omitted/empty optional descriptions.
+    let valid_cases: Vec<(&str, &str, serde_json::Value, PolicyDecision)> = vec![
+        (
+            "GetClusterHealth/empty",
+            "get_cluster_health",
+            json!({}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::GetClusterHealth),
+        ),
+        (
+            "GetNodeMetrics/omitted-optional",
+            "get_node_metrics",
+            json!({}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::GetNodeMetrics { node_id: None }),
+        ),
+        (
+            "GetNodeMetrics/explicit-node",
+            "get_node_metrics",
+            json!({"node_id": "node-1"}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::GetNodeMetrics {
+                node_id: Some("node-1".to_owned()),
+            }),
+        ),
+        (
+            "GetScrubStatus/alias",
+            "get_scrub_status",
+            json!({"pool_or_node": "pool-a"}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::GetScrubStatus {
+                target: Some("pool-a".to_owned()),
+            }),
+        ),
+        (
+            "ExplainPlacement/valid",
+            "explain_placement",
+            json!({"key_or_group": "pg-7"}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::ExplainPlacement {
+                key_or_group: "pg-7".to_owned(),
+            }),
+        ),
+        (
+            "ListLogMetadata/valid-bounds",
+            "list_log_metadata",
+            json!({"node_id": "node-2", "limit": 100}),
+            PolicyDecision::ExecuteTier0(Tier0Tool::ListLogMetadata {
+                node_id: Some("node-2".to_owned()),
+                limit: Some(100),
+            }),
+        ),
+        (
+            "AdjustScrubIops/valid",
+            "AdjustScrubIops",
+            json!({"node_id": "node-1", "iops_limit": 100}),
+            PolicyDecision::ExecuteTier1(Tier1Action::AdjustScrubIops {
+                node_id: "node-1".to_owned(),
+                iops_limit: 100,
+            }),
+        ),
+        (
+            "SetRebalanceThrottle/alias",
+            "SetRebalanceThrottle",
+            json!({"cluster_or_zone": "zone-a", "mbps": 1000}),
+            PolicyDecision::ExecuteTier1(Tier1Action::SetRebalanceThrottle {
+                target: "zone-a".to_owned(),
+                mbps: 1000,
+            }),
+        ),
+        (
+            "PromoteHealthyStandby/valid",
+            "PromoteHealthyStandby",
+            json!({"group_id": "rg-1", "standby_replica_id": "rep-2"}),
+            PolicyDecision::ExecuteTier1(Tier1Action::PromoteHealthyStandby {
+                group_id: "rg-1".to_owned(),
+                standby_replica_id: "rep-2".to_owned(),
+            }),
+        ),
+        (
+            "AcknowledgeResolvedAlert/omitted-reason",
+            "AcknowledgeResolvedAlert",
+            json!({"incident_id": "inc-1"}),
+            PolicyDecision::ExecuteTier1(Tier1Action::AcknowledgeResolvedAlert {
+                incident_id: "inc-1".to_owned(),
+                reason: String::new(),
+            }),
+        ),
+        (
+            "SealWormSnapshot/explicit-zero-generation-and-default-reason",
+            "SealWormSnapshot",
+            json!({
+                "scope": "bucket-a",
+                "snapshot_id": "snap-0",
+                "base_generation": 0,
+                "principal_id": "user-1"
+            }),
+            PolicyDecision::ExecuteTier1(Tier1Action::SealWormSnapshot {
+                scope: "bucket-a".to_owned(),
+                snapshot_id: "snap-0".to_owned(),
+                base_generation: 0,
+                retain_secs: DEFAULT_WORM_RETAIN_SECS,
+                principal_id: "user-1".to_owned(),
+                reason: "ransomware suspected".to_owned(),
+            }),
+        ),
+        (
+            "QuarantinePrincipal/omitted-optional-lock-and-reason",
+            "QuarantinePrincipal",
+            json!({"principal_id": "user-1", "incident_id": "inc-9"}),
+            PolicyDecision::ExecuteTier1(Tier1Action::QuarantinePrincipal {
+                principal_id: "user-1".to_owned(),
+                incident_id: "inc-9".to_owned(),
+                worm_lock_id: None,
+                reason: "ransomware suspected".to_owned(),
+            }),
+        ),
+        (
+            "DecommissionNode/valid-default-reason",
+            "DecommissionNode",
+            json!({"node_id": "node-9"}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::DecommissionNode {
+                    node_id: "node-9".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::DecommissionNode {
+                    node_id: "node-9".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::DecommissionNode {
+                    node_id: "node-9".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "ForceFailover/valid",
+            "ForceFailover",
+            json!({"group_id": "rg-1", "target_replica_id": "rep-3"}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::ForceFailover {
+                    group_id: "rg-1".to_owned(),
+                    target_replica_id: "rep-3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::ForceFailover {
+                    group_id: "rg-1".to_owned(),
+                    target_replica_id: "rep-3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::ForceFailover {
+                    group_id: "rg-1".to_owned(),
+                    target_replica_id: "rep-3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "DeleteBucketOrVolume/bucket-alias",
+            "DeleteBucketOrVolume",
+            json!({"bucket": "old-bucket", "reason": ""}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::DeleteBucketOrVolume {
+                    target: "old-bucket".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::DeleteBucketOrVolume {
+                    target: "old-bucket".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::DeleteBucketOrVolume {
+                    target: "old-bucket".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "ChangeErasurePolicy/explicit-cluster-target",
+            "ChangeErasurePolicy",
+            json!({"target": "cluster", "policy": "rs(4,2)"}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::ChangeErasurePolicy {
+                    target: "cluster".to_owned(),
+                    policy: "rs(4,2)".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::ChangeErasurePolicy {
+                    target: "cluster".to_owned(),
+                    policy: "rs(4,2)".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::ChangeErasurePolicy {
+                    target: "cluster".to_owned(),
+                    policy: "rs(4,2)".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "DrainRack/valid",
+            "DrainRack",
+            json!({"rack_id": "rack-2"}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::DrainRack {
+                    rack_id: "rack-2".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::DrainRack {
+                    rack_id: "rack-2".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::DrainRack {
+                    rack_id: "rack-2".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "UpgradeCommit/valid",
+            "UpgradeCommit",
+            json!({"target_version": "1.2.3"}),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::UpgradeCommit {
+                    target_version: "1.2.3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::UpgradeCommit {
+                    target_version: "1.2.3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::UpgradeCommit {
+                    target_version: "1.2.3".to_owned(),
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+        (
+            "RestoreWormSnapshot/explicit-zero-generation",
+            "RestoreWormSnapshot",
+            json!({
+                "lock_id": "lock-0",
+                "target_scope": "bucket-a",
+                "target_generation": 0
+            }),
+            PolicyDecision::RequiresHumanApproval {
+                blast_radius: Tier2Action::RestoreWormSnapshot {
+                    lock_id: "lock-0".to_owned(),
+                    target_scope: "bucket-a".to_owned(),
+                    target_generation: 0,
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .blast_radius(),
+                rollback_hint: Tier2Action::RestoreWormSnapshot {
+                    lock_id: "lock-0".to_owned(),
+                    target_scope: "bucket-a".to_owned(),
+                    target_generation: 0,
+                    reason: "proposed by autopilot".to_owned(),
+                }
+                .rollback_hint(),
+                action: Tier2Action::RestoreWormSnapshot {
+                    lock_id: "lock-0".to_owned(),
+                    target_scope: "bucket-a".to_owned(),
+                    target_generation: 0,
+                    reason: "proposed by autopilot".to_owned(),
+                },
+            },
+        ),
+    ];
+
+    for (label, name, args, expected) in valid_cases {
+        assert_eq!(
+            PolicyGate::evaluate(name, &args, false),
+            expected,
+            "valid case '{label}' failed"
+        );
+    }
+
+    // Invalid table covering absent, blank, wrong-type, and out-of-range arguments per action.
+    let invalid_cases: Vec<(&str, &str, serde_json::Value)> = vec![
+        // Tier-0
+        (
+            "GetClusterHealth/non-object",
+            "get_cluster_health",
+            json!(null),
+        ),
+        (
+            "GetNodeMetrics/blank",
+            "get_node_metrics",
+            json!({"node_id": "   "}),
+        ),
+        (
+            "GetNodeMetrics/wrong-type",
+            "get_node_metrics",
+            json!({"node_id": 42}),
+        ),
+        (
+            "GetScrubStatus/blank",
+            "get_scrub_status",
+            json!({"target": ""}),
+        ),
+        (
+            "GetScrubStatus/wrong-type",
+            "get_scrub_status",
+            json!({"pool_or_node": true}),
+        ),
+        ("ExplainPlacement/absent", "explain_placement", json!({})),
+        (
+            "ExplainPlacement/blank",
+            "explain_placement",
+            json!({"key_or_group": " \t "}),
+        ),
+        (
+            "ExplainPlacement/wrong-type",
+            "explain_placement",
+            json!({"key_or_group": 7}),
+        ),
+        (
+            "ListLogMetadata/blank-node",
+            "list_log_metadata",
+            json!({"node_id": ""}),
+        ),
+        (
+            "ListLogMetadata/wrong-type-limit",
+            "list_log_metadata",
+            json!({"limit": "10"}),
+        ),
+        (
+            "ListLogMetadata/negative-limit",
+            "list_log_metadata",
+            json!({"limit": -1}),
+        ),
+        (
+            "ListLogMetadata/out-of-range-low",
+            "list_log_metadata",
+            json!({"limit": 0}),
+        ),
+        (
+            "ListLogMetadata/out-of-range-high",
+            "list_log_metadata",
+            json!({"limit": 101}),
+        ),
+        // Tier-1
+        (
+            "AdjustScrubIops/absent-node",
+            "AdjustScrubIops",
+            json!({"iops_limit": 500}),
+        ),
+        (
+            "AdjustScrubIops/blank-node",
+            "AdjustScrubIops",
+            json!({"node_id": "  ", "iops_limit": 500}),
+        ),
+        (
+            "AdjustScrubIops/absent-limit",
+            "AdjustScrubIops",
+            json!({"node_id": "n1"}),
+        ),
+        (
+            "AdjustScrubIops/wrong-type-limit",
+            "AdjustScrubIops",
+            json!({"node_id": "n1", "iops_limit": "500"}),
+        ),
+        (
+            "AdjustScrubIops/out-of-range-low",
+            "AdjustScrubIops",
+            json!({"node_id": "n1", "iops_limit": 99}),
+        ),
+        (
+            "AdjustScrubIops/out-of-range-high",
+            "AdjustScrubIops",
+            json!({"node_id": "n1", "iops_limit": 50_001}),
+        ),
+        (
+            "AdjustScrubIops/out-of-range-u64",
+            "AdjustScrubIops",
+            json!({"node_id": "n1", "iops_limit": u64::MAX}),
+        ),
+        (
+            "SetRebalanceThrottle/absent-target",
+            "SetRebalanceThrottle",
+            json!({"mbps": 100}),
+        ),
+        (
+            "SetRebalanceThrottle/blank-target",
+            "SetRebalanceThrottle",
+            json!({"target": "", "cluster_or_zone": "zone-a", "mbps": 100}),
+        ),
+        (
+            "SetRebalanceThrottle/wrong-type-mbps",
+            "SetRebalanceThrottle",
+            json!({"target": "zone-a", "mbps": 12.5}),
+        ),
+        (
+            "SetRebalanceThrottle/out-of-range-low",
+            "SetRebalanceThrottle",
+            json!({"target": "zone-a", "mbps": 9}),
+        ),
+        (
+            "SetRebalanceThrottle/out-of-range-high",
+            "SetRebalanceThrottle",
+            json!({"target": "zone-a", "mbps": 1001}),
+        ),
+        (
+            "PromoteHealthyStandby/absent-group",
+            "PromoteHealthyStandby",
+            json!({"standby_replica_id": "r2"}),
+        ),
+        (
+            "PromoteHealthyStandby/blank-standby",
+            "PromoteHealthyStandby",
+            json!({"group_id": "g1", "standby_replica_id": "   "}),
+        ),
+        (
+            "PromoteHealthyStandby/wrong-type",
+            "PromoteHealthyStandby",
+            json!({"group_id": 1, "standby_replica_id": "r2"}),
+        ),
+        (
+            "AcknowledgeResolvedAlert/absent-incident",
+            "AcknowledgeResolvedAlert",
+            json!({"reason": "ok"}),
+        ),
+        (
+            "AcknowledgeResolvedAlert/blank-incident",
+            "AcknowledgeResolvedAlert",
+            json!({"incident_id": ""}),
+        ),
+        (
+            "AcknowledgeResolvedAlert/wrong-type-reason",
+            "AcknowledgeResolvedAlert",
+            json!({"incident_id": "inc-1", "reason": 123}),
+        ),
+        (
+            "SealWormSnapshot/absent-base-generation",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/null-base-generation",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": null, "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/wrong-type-base-generation",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": "5", "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/negative-base-generation",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": -1, "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/blank-scope",
+            "SealWormSnapshot",
+            json!({"scope": " ", "snapshot_id": "s", "base_generation": 1, "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/absent-snapshot",
+            "SealWormSnapshot",
+            json!({"scope": "b", "base_generation": 1, "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/blank-principal",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": 1, "principal_id": ""}),
+        ),
+        (
+            "SealWormSnapshot/wrong-type-retain",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": 1, "retain_secs": "60", "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/out-of-range-retain-zero",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": 1, "retain_secs": 0, "principal_id": "u"}),
+        ),
+        (
+            "SealWormSnapshot/out-of-range-retain-high",
+            "SealWormSnapshot",
+            json!({"scope": "b", "snapshot_id": "s", "base_generation": 1, "retain_secs": MAX_WORM_RETAIN_SECS + 1, "principal_id": "u"}),
+        ),
+        (
+            "QuarantinePrincipal/absent-principal",
+            "QuarantinePrincipal",
+            json!({"incident_id": "inc-1"}),
+        ),
+        (
+            "QuarantinePrincipal/blank-incident",
+            "QuarantinePrincipal",
+            json!({"principal_id": "u1", "incident_id": " "}),
+        ),
+        (
+            "QuarantinePrincipal/blank-worm-lock",
+            "QuarantinePrincipal",
+            json!({"principal_id": "u1", "incident_id": "inc-1", "worm_lock_id": ""}),
+        ),
+        (
+            "QuarantinePrincipal/wrong-type-worm-lock",
+            "QuarantinePrincipal",
+            json!({"principal_id": "u1", "incident_id": "inc-1", "worm_lock_id": 9}),
+        ),
+        // Tier-2 (no fabricated "unspecified", "cluster", or 0 targets)
+        ("DecommissionNode/absent", "DecommissionNode", json!({})),
+        (
+            "DecommissionNode/blank",
+            "DecommissionNode",
+            json!({"node_id": "   "}),
+        ),
+        (
+            "DecommissionNode/wrong-type",
+            "DecommissionNode",
+            json!({"node_id": 123}),
+        ),
+        (
+            "ForceFailover/absent-group",
+            "ForceFailover",
+            json!({"target_replica_id": "r2"}),
+        ),
+        (
+            "ForceFailover/absent-target",
+            "ForceFailover",
+            json!({"group_id": "g1"}),
+        ),
+        (
+            "ForceFailover/blank-target",
+            "ForceFailover",
+            json!({"group_id": "g1", "target_replica_id": ""}),
+        ),
+        (
+            "ForceFailover/wrong-type",
+            "ForceFailover",
+            json!({"group_id": true, "target_replica_id": "r2"}),
+        ),
+        (
+            "DeleteBucketOrVolume/absent",
+            "DeleteBucketOrVolume",
+            json!({}),
+        ),
+        (
+            "DeleteBucketOrVolume/blank-target",
+            "DeleteBucketOrVolume",
+            json!({"target": "  ", "bucket": "b1"}),
+        ),
+        (
+            "DeleteBucketOrVolume/wrong-type",
+            "DeleteBucketOrVolume",
+            json!({"volume": 42}),
+        ),
+        (
+            "ChangeErasurePolicy/absent-target",
+            "ChangeErasurePolicy",
+            json!({"policy": "rs(4,2)"}),
+        ),
+        (
+            "ChangeErasurePolicy/blank-target",
+            "ChangeErasurePolicy",
+            json!({"target": "", "policy": "rs(4,2)"}),
+        ),
+        (
+            "ChangeErasurePolicy/absent-policy",
+            "ChangeErasurePolicy",
+            json!({"target": "bucket-a"}),
+        ),
+        (
+            "ChangeErasurePolicy/blank-policy",
+            "ChangeErasurePolicy",
+            json!({"target": "bucket-a", "policy": " "}),
+        ),
+        (
+            "ChangeErasurePolicy/wrong-type",
+            "ChangeErasurePolicy",
+            json!({"target": ["a"], "policy": "rs(4,2)"}),
+        ),
+        ("DrainRack/absent", "DrainRack", json!({})),
+        ("DrainRack/blank", "DrainRack", json!({"rack_id": "\n\t"})),
+        (
+            "DrainRack/wrong-type",
+            "DrainRack",
+            json!({"rack_id": false}),
+        ),
+        ("UpgradeCommit/absent", "UpgradeCommit", json!({})),
+        (
+            "UpgradeCommit/blank",
+            "UpgradeCommit",
+            json!({"target_version": ""}),
+        ),
+        (
+            "UpgradeCommit/wrong-type",
+            "UpgradeCommit",
+            json!({"target_version": 200}),
+        ),
+        (
+            "RestoreWormSnapshot/absent-lock",
+            "RestoreWormSnapshot",
+            json!({"target_scope": "b", "target_generation": 1}),
+        ),
+        (
+            "RestoreWormSnapshot/absent-scope",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_generation": 1}),
+        ),
+        (
+            "RestoreWormSnapshot/absent-generation",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_scope": "b"}),
+        ),
+        (
+            "RestoreWormSnapshot/null-generation",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_scope": "b", "target_generation": null}),
+        ),
+        (
+            "RestoreWormSnapshot/negative-generation",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_scope": "b", "target_generation": -5}),
+        ),
+        (
+            "RestoreWormSnapshot/wrong-type-generation",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_scope": "b", "target_generation": "1"}),
+        ),
+        (
+            "RestoreWormSnapshot/blank-lock",
+            "RestoreWormSnapshot",
+            json!({"lock_id": " ", "target_scope": "b", "target_generation": 1}),
+        ),
+        (
+            "RestoreWormSnapshot/blank-scope",
+            "RestoreWormSnapshot",
+            json!({"lock_id": "l", "target_scope": "", "target_generation": 1}),
+        ),
+    ];
+
+    #[derive(Default)]
+    struct DispatchCounter {
+        dispatches: AtomicUsize,
+    }
+    impl ClusterBackend for DispatchCounter {
+        fn execute_tier0<'a>(
+            &'a self,
+            _: &'a Tier0Tool,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn execute_tier1<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn execute_tier2_approved<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn seal_worm_snapshot<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn quarantine_principal<'a>(
+            &'a self,
+            _: &'a Tier1Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+        fn restore_worm_snapshot<'a>(
+            &'a self,
+            _: &'a Tier2Action,
+            _: &'a ExecutionContext,
+        ) -> BoxFuture<'a, Result<serde_json::Value, String>> {
+            self.dispatches.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let backend = Arc::new(DispatchCounter::default());
+    let mut engine = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
+
+    for (label, name, args) in invalid_cases {
+        for maintenance in [false, true] {
+            let decision = PolicyGate::evaluate(name, &args, maintenance);
+            assert!(
+                matches!(decision, PolicyDecision::DeniedBounds { .. }),
+                "invalid case '{label}' (maintenance={maintenance}) expected DeniedBounds, got {decision:?}"
+            );
+        }
+        let payload = engine.dispatch_tool_call_for_test(name, &args).await;
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(
+            parsed["error"], "denied_bounds",
+            "invalid case '{label}' should return denied_bounds error payload, got {payload}"
+        );
+    }
+    assert_eq!(
+        backend.dispatches.load(Ordering::SeqCst),
+        0,
+        "invalid inputs must never dispatch to backend"
+    );
+    assert!(
+        engine.approval_cards().is_empty(),
+        "invalid inputs must never publish approval cards"
+    );
+}

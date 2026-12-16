@@ -6,6 +6,7 @@
 use super::{
     batch::with_between_windows_hook,
     block_transport::BlockTransport,
+    cas::CasIndex,
     format::SlabDescribePayload,
     store::{SlabConfig, SlabFabric},
     stripe_commit::with_before_wal_commit_hook,
@@ -14,7 +15,7 @@ use super::{
 };
 use contracts::{
     replication::ReplicaId,
-    slab::{Codec, ContentId, SlabId, SlabPort},
+    slab::{Codec, ContentId, ExtentPtr, SlabId, SlabPort},
 };
 use model::{Error, ErrorKind, Result, cdc::GearTable};
 use placement::replication::ReplicaTarget;
@@ -56,27 +57,21 @@ fn make_distinct_chunks(tag: u8, count: usize, len: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// Fill `wal` with dummy `OP_PIN` frames until remaining free space is `< target_free_bytes`,
-/// leaving enough room for a small baseline `force_checkpoint` while guaranteeing a larger real
-/// stripe write batch fails deterministically with `ErrorKind::ResourceExhausted`.
-fn fill_wal_leaving_slack(wal: &MetaWal, target_free_bytes: u64) -> Result<()> {
-    let big_pins: Vec<(ContentId, u64)> = (0..512u32)
-        .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-        .collect();
-    let small_pins: Vec<(ContentId, u64)> = (0..32u32)
-        .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-        .collect();
+/// Fill `wal` with replay-valid `(OP_PIN, OP_RELEASE)` frames targeting `live_ptr` until remaining
+/// free space is `< target_free_bytes`, leaving enough room for a small baseline `force_checkpoint`
+/// while guaranteeing a larger real stripe write batch fails deterministically with
+/// `ErrorKind::ResourceExhausted`.
+fn fill_wal_leaving_slack(
+    wal: &MetaWal,
+    cas: &CasIndex,
+    live_ptr: ExtentPtr,
+    target_free_bytes: u64,
+) -> Result<()> {
     while wal.used_bytes().saturating_add(32 * 1024) < wal.capacity_bytes() {
-        wal.apply_committed_stripes(
-            || Ok(((), Vec::new(), Vec::new(), big_pins.clone())),
-            |()| Ok(()),
-        )?;
+        wal.append_pin_release_padding(cas, live_ptr, 256)?;
     }
     while wal.used_bytes().saturating_add(target_free_bytes) < wal.capacity_bytes() {
-        match wal.apply_committed_stripes(
-            || Ok(((), Vec::new(), Vec::new(), small_pins.clone())),
-            |()| Ok(()),
-        ) {
+        match wal.append_pin_release_padding(cas, live_ptr, 16) {
             Ok(()) => {}
             Err(err) if err.kind() == ErrorKind::ResourceExhausted => break,
             Err(err) => return Err(err),
@@ -87,7 +82,10 @@ fn fill_wal_leaving_slack(wal: &MetaWal, target_free_bytes: u64) -> Result<()> {
 
 /// Leave only `24 KiB` of `MetaWal` slack right before publication, i.e. after the pre-I/O
 /// `OP_RESERVE_SLAB` allocation fence, so the publication append itself is what fails.
-fn exhaust_wal_before_publish(fabric: &Arc<SlabFabric>) -> impl FnMut() + 'static {
+fn exhaust_wal_before_publish(
+    fabric: &Arc<SlabFabric>,
+    live_ptr: ExtentPtr,
+) -> impl FnMut() + 'static {
     let fabric = Arc::clone(fabric);
     move || {
         let wal = fabric.wal.as_ref().expect("MetaWal attached");
@@ -98,7 +96,7 @@ fn exhaust_wal_before_publish(fabric: &Arc<SlabFabric>) -> impl FnMut() + 'stati
             None,
         )
         .expect("pre-publication checkpoint");
-        fill_wal_leaving_slack(wal, 24 * 1024).expect("fill MetaWal ring");
+        fill_wal_leaving_slack(wal, &fabric.cas, live_ptr, 24 * 1024).expect("fill MetaWal ring");
     }
 }
 
@@ -231,10 +229,11 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
-            fabric.put_batch(&normal_refs)
-        })
-        .expect_err("normal write must fail on full MetaWal");
+        let err =
+            with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric, baseline_ptr), || {
+                fabric.put_batch(&normal_refs)
+            })
+            .expect_err("normal write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         let live_after_normal = fabric.directory.snapshot_all_stripes();
         assert_eq!(live_after_normal.len(), 1);
@@ -251,10 +250,11 @@ fn real_write_path_wal_append_failure_hides_normal_and_remapped_stripes_across_c
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
-            fabric.put_batch(&remapped_refs)
-        })
-        .expect_err("remapped write must fail on full MetaWal");
+        let err =
+            with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric, baseline_ptr), || {
+                fabric.put_batch(&remapped_refs)
+            })
+            .expect_err("remapped write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         let live_after_remap = fabric.directory.snapshot_all_stripes();
         assert_eq!(live_after_remap.len(), 1);
@@ -355,10 +355,11 @@ fn real_write_path_wal_append_failure_hides_degraded_stripe_across_checkpoint_an
             .iter()
             .map(|c| (c.as_slice(), GearTable::DEFAULT.sketch(c)))
             .collect();
-        let err = with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric), || {
-            fabric.put_batch(&degraded_refs)
-        })
-        .expect_err("degraded write must fail on full MetaWal");
+        let err =
+            with_before_wal_commit_hook(exhaust_wal_before_publish(&fabric, baseline_ptr), || {
+                fabric.put_batch(&degraded_refs)
+            })
+            .expect_err("degraded write must fail on full MetaWal");
         assert_eq!(err.kind(), ErrorKind::ResourceExhausted);
         assert!(
             fabric.unhealthy_replicas.read().contains(&t1.replica),
