@@ -19,8 +19,8 @@ pub(in crate::store) use ops::OpsSnapshotDelta;
 pub use persistent_map::PersistentMap;
 use security::SecuritySnapshot;
 pub(in crate::store) use security::SecuritySnapshotDelta;
-pub(in crate::store) use topology::TopologySnapshotDelta;
 use topology::{EphemeralDeltaRing, TopologySnapshot};
+pub(in crate::store) use topology::{RegisteredAutopilotCert, TopologySnapshotDelta};
 
 use super::{commands::RaftMeta, replication::log_last_cursor};
 use contracts::ops::ClusterFeatureGate;

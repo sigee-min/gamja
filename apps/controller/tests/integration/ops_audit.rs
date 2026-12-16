@@ -959,3 +959,404 @@ fn data_plane_storage_event_fires_registered_webhook_and_shield_alert_auto_quara
     srv.abort();
     node.shutdown()
 }
+
+#[test]
+fn autopilot_latest_outbox_seq_contract_and_boundaries() -> Result<()> {
+    use contracts::{
+        controller::{ErasurePolicyUpdate, JoinTokenSpec, PlacementPolicyRecord},
+        replication::ErasurePolicy,
+        security_shield::{QuarantineTarget, ShieldPolicy, ShieldPolicyUpdate, WormLockTarget},
+    };
+    use pki::{
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs,
+        peer_principal,
+    };
+    use std::net::IpAddr;
+    use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
+
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "autopilot-outbox-seq-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg.clone())?;
+
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (_, _, console_cli) = enroll_peer(&admin, &seeds, PeerRole::Console, "console-1")?;
+    let (ap_enr, _, ap_cli) = enroll_peer(&admin, &seeds, PeerRole::Autopilot, "autopilot-1")?;
+    let (_, _, agent_cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "agent-1")?;
+    let (_, _, gw_s3_cli) = enroll_peer(&admin, &seeds, PeerRole::GatewayS3, "gw-s3-1")?;
+    let ap_principal = peer_principal(ap_enr.cert_pem.as_bytes())?;
+    let api = ApiCaller::new(&node);
+    let exact_req = r#"{"since_seq":0,"limit":1,"newest":true}"#;
+
+    // 1. Empty outbox: registered Autopilot peer reads 0 repeatedly and receives only raw bytes `0`.
+    assert_eq!(ap_cli.latest_outbox_seq()?, 0);
+    assert_eq!(ap_cli.latest_outbox_seq()?, 0);
+    let raw_empty = api.post(&ap_principal, "/v1/ctrl/events/outbox", exact_req);
+    assert_eq!(raw_empty.status, 200);
+    assert_eq!(raw_empty.body, b"0");
+
+    // 2. Populated & advancing outbox: only the numeric sequence is serialized; never event metadata.
+    let emit = |idx: u64| -> Result<u64> {
+        let evt = CloudEvent::new(
+            format!("secret-evt-{idx}"),
+            "gamja-controller/ctrl-1",
+            "io.gamja.disk.io_slow",
+            1_700_000_000_000 + idx,
+            format!("secret-subject-{idx}"),
+            EventSeverity::Critical,
+            json!({"secret_payload": format!("classified-{idx}")}),
+        );
+        Ok(admin.ingest_outbox_event(&evt)?.seq)
+    };
+    let seq1 = emit(1)?;
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq1);
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq1);
+    let raw1 = api.post(&ap_principal, "/v1/ctrl/events/outbox", exact_req);
+    assert_eq!(raw1.status, 200);
+    assert_eq!(raw1.body, seq1.to_string().into_bytes());
+    let raw1_text = String::from_utf8(raw1.body).unwrap();
+    assert!(!raw1_text.contains("secret-evt-1"));
+    assert!(!raw1_text.contains("secret-subject-1"));
+    assert!(!raw1_text.contains("classified-1"));
+
+    let seq2 = emit(2)?;
+    let seq3 = emit(3)?;
+    assert!(seq3 > seq2 && seq2 > seq1);
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq3);
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq3);
+    let raw3 = api.post(&ap_principal, "/v1/ctrl/events/outbox", exact_req);
+    assert_eq!(raw3.status, 200);
+    assert_eq!(raw3.body, seq3.to_string().into_bytes());
+
+    // 3. Renewed Autopilot certificate remains registered and authorized for the narrow read.
+    let (renewed, renewed_kp) = ap_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()])?;
+    let renewed_cli = ControllerClient::connect_mtls(
+        seeds.clone(),
+        renewed.ca_cert_pem.as_bytes(),
+        renewed.cert_pem.as_bytes(),
+        renewed_kp.key_pem.as_bytes(),
+    )?;
+    assert_eq!(renewed_cli.latest_outbox_seq()?, seq3);
+
+    // 4. Denied broader outbox reads and After polling for the registered Autopilot peer.
+    assert!(matches!(
+        ap_cli.list_outbox_events(0, 128),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.list_outbox_events(0, 1),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.list_outbox_events(seq1, 1),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.list_newest_outbox_events(2),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.list_newest_outbox_events(16),
+        Err(Error::Unauthorized)
+    ));
+    for forbidden_body in [
+        "",
+        "{}",
+        r#"{"since_seq":0,"limit":1,"newest":false}"#,
+        r#"{"since_seq":1,"limit":1,"newest":true}"#,
+        r#"{"since_seq":0,"limit":2,"newest":true}"#,
+        r#"{"since_seq":0,"limit":0,"newest":true}"#,
+        r#"{"since_seq":0,"limit":5000,"newest":true}"#,
+    ] {
+        let resp = api.post(&ap_principal, "/v1/ctrl/events/outbox", forbidden_body);
+        assert_eq!(
+            resp.status, 403,
+            "expected 403 for Autopilot outbox body {forbidden_body:?}"
+        );
+    }
+    assert!(matches!(
+        ap_cli.replay_outbox(&OutboxReplayRequest {
+            from_seq: 1,
+            to_seq: None,
+            hook_id: None,
+            limit: 16,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.ingest_outbox_event(&CloudEvent::new(
+            "ap-denied",
+            "autopilot-1",
+            "io.gamja.test",
+            1_700_000_000_099,
+            "node-1",
+            EventSeverity::Info,
+            json!({}),
+        )),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        api.call(&ap_principal, "/v1/ctrl/events", vec![]).status,
+        403
+    );
+
+    // 5. All excluded operations stay denied for registered Autopilot mTLS peer.
+    assert!(matches!(
+        ap_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.get_erasure_status(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.preflight_report(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.get_placement_policy(None),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.upsert_placement_policy(&PlacementPolicyRecord {
+            policy_id: PlacementPolicyRecord::DEFAULT_ID.into(),
+            ..PlacementPolicyRecord::default()
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.update_erasure_policy(&ErasurePolicyUpdate {
+            policy_id: PlacementPolicyRecord::DEFAULT_ID.into(),
+            erasure_policy: ErasurePolicy::Auto,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(ap_cli.shield_status(), Err(Error::Unauthorized)));
+    assert!(matches!(
+        ap_cli.shield_update_policy(&ShieldPolicyUpdate {
+            policy: ShieldPolicy::default(),
+            expected_policy_revision: 0,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.shield_seal_worm(&SealWormRequest {
+            lock_id: Some("lock-1".into()),
+            target: WormLockTarget {
+                scope: "bucket:finance".into(),
+                snapshot_id: "snap-1".into(),
+                branch_id: Some("recovery/gen-1".into()),
+                base_generation: 1,
+                principal_id: "user:mallory".into(),
+                reason: "test".into(),
+            },
+            retain_secs: 60,
+            sealed_at_ms: None,
+            retain_until_ms: None,
+            sealed_by: Some("autopilot-1".into()),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.shield_quarantine(&QuarantineRequest {
+            target: QuarantineTarget {
+                principal_id: "AKIA1".into(),
+                reason: "test".into(),
+                worm_lock_id: None,
+            },
+            incident_id: Some("inc-1".into()),
+            quarantined_by: Some("autopilot-1".into()),
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.shield_restore_worm(&RestoreWormRequest {
+            lock_id: "lock-1".into(),
+            target_scope: None,
+            target_generation: None,
+            reason: None,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        exec_j(
+            &ap_cli,
+            r#"{"on_behalf_of":"autopilot-1","confirmation_digest":"c1","op":{"kind":"adjust_scrub_iops","target_node_id":"node-1","iops_limit":500}}"#
+        ),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.issue_join_token(&JoinTokenSpec {
+            role: PeerRole::Agent,
+            node_hint: Some("x".into()),
+            ttl_secs: 60,
+            max_uses: 1,
+        }),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.list_join_tokens(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_cli.revoke_join_token([1u8; 16]),
+        Err(Error::Unauthorized)
+    ));
+
+    // 6. Unregistered / unauthenticated / foreign-CA / other-role peers stay denied.
+    assert!(matches!(
+        agent_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        gw_s3_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+
+    let no_peer_resp = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on((gamja_controller::api::build_handler(
+            node.consensus().clone(),
+        ))(transport::ControllerHttpRequest {
+            path: "/v1/ctrl/events/outbox".into(),
+            content_type: "application/json".into(),
+            body: exact_req.as_bytes().to_vec(),
+            peer: None,
+            fingerprint: None,
+            remote_addr: None,
+        }));
+    assert_eq!(no_peer_resp.status, 401);
+
+    // Cluster-CA-signed Autopilot leaf that was NEVER enrolled in ControllerStore -> 403.
+    let ca_auth = node.store().get_ca_root()?.unwrap().authority()?;
+    let unreg_kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let unreg_leaf = ca_auth.sign_leaf(&LeafCertSpec {
+        serial: 9_999,
+        role: PeerRole::Autopilot,
+        node_id: "unregistered-autopilot",
+        dns_names: &["localhost".into()],
+        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        pubkey_sec1: &unreg_kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    })?;
+    let unreg_cli = ControllerClient::connect_mtls(
+        seeds.clone(),
+        init.ca_cert_pem.as_bytes(),
+        unreg_leaf.cert_pem.as_bytes(),
+        unreg_kp.key_pem.as_bytes(),
+    )?;
+    assert!(matches!(
+        unreg_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+
+    // Foreign-CA-signed Autopilot cert -> rejected at mTLS handshake.
+    let (_, foreign_ca) = CaAuthority::generate("foreign-cluster", now_secs())?;
+    let foreign_kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+    let foreign_leaf = foreign_ca.sign_leaf(&LeafCertSpec {
+        serial: 2,
+        role: PeerRole::Autopilot,
+        node_id: "foreign-autopilot",
+        dns_names: &["localhost".into()],
+        ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        pubkey_sec1: &foreign_kp.pubkey_sec1,
+        ttl_secs: LEAF_CERT_TTL_SECS,
+        now_unix_secs: now_secs(),
+    })?;
+    let foreign_cli = ControllerClient::connect_mtls(
+        seeds.clone(),
+        init.ca_cert_pem.as_bytes(),
+        foreign_leaf.cert_pem.as_bytes(),
+        foreign_kp.key_pem.as_bytes(),
+    )?;
+    assert!(foreign_cli.latest_outbox_seq().is_err());
+
+    // 7. Existing authorized admin clients preserve full OutboxEventRecord responses.
+    for authorized in [&admin, &console_cli] {
+        let newest = authorized.list_newest_outbox_events(1)?;
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].seq, seq3);
+        assert_eq!(newest[0].event.id, "secret-evt-3");
+        let all = authorized.list_outbox_events(0, 64)?;
+        assert!(all.len() >= 3);
+        assert_eq!(all.last().unwrap().seq, seq3);
+    }
+
+    // 8. Controller restart cold-loads registered Autopilot certs from ISSUED_CERTS_TABLE.
+    drop(api);
+    node.shutdown()?;
+    let restarted = ControllerNode::start(cfg)?;
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq3);
+    assert_eq!(renewed_cli.latest_outbox_seq()?, seq3);
+    assert!(matches!(
+        unreg_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+    restarted.shutdown()
+}
+
+#[test]
+fn autopilot_latest_outbox_seq_linearizable_across_controller_failover() -> Result<()> {
+    use super::common::{build_three_node_cluster, start_three_nodes, wait_for_leader};
+    use std::time::Duration;
+    use transport::ControllerClient;
+
+    let dir = tempfile::tempdir()?;
+    let (cfgs, listeners, init) = build_three_node_cluster(dir.path(), "ap-outbox-ha")?;
+    let (mut nodes, leader_idx, seeds, follower_first_seeds) = start_three_nodes(&cfgs, listeners)?;
+
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (ap_enr, ap_kp, _) = enroll_peer(&admin, &seeds, PeerRole::Autopilot, "autopilot-ha")?;
+    // Connect follower-first to prove linearizable read redirects to leader.
+    let ap_cli = ControllerClient::connect_mtls(
+        follower_first_seeds,
+        ap_enr.ca_cert_pem.as_bytes(),
+        ap_enr.cert_pem.as_bytes(),
+        ap_kp.key_pem.as_bytes(),
+    )?;
+
+    assert_eq!(ap_cli.latest_outbox_seq()?, 0);
+    let seq1 = admin
+        .ingest_outbox_event(&CloudEvent::new(
+            "ha-evt-1",
+            "ctrl",
+            "io.gamja.test",
+            1_700_000_001_000,
+            "node-1",
+            EventSeverity::Info,
+            json!({}),
+        ))?
+        .seq;
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq1);
+
+    // Step down / shut down the current leader and wait for a new leader.
+    nodes[leader_idx].take().unwrap().shutdown()?;
+    let new_leader = wait_for_leader(&nodes, Duration::from_secs(10)).expect("new leader");
+    assert_ne!(new_leader, leader_idx);
+
+    // Advance outbox on the new leader and confirm registered Autopilot reads linearly.
+    let seq2 = admin
+        .ingest_outbox_event(&CloudEvent::new(
+            "ha-evt-2",
+            "ctrl",
+            "io.gamja.test",
+            1_700_000_002_000,
+            "node-2",
+            EventSeverity::Warning,
+            json!({}),
+        ))?
+        .seq;
+    assert!(seq2 > seq1);
+    assert_eq!(ap_cli.latest_outbox_seq()?, seq2);
+    assert!(matches!(
+        ap_cli.list_outbox_events(0, 128),
+        Err(Error::Unauthorized)
+    ));
+
+    for node in nodes.into_iter().flatten() {
+        node.shutdown()?;
+    }
+    Ok(())
+}

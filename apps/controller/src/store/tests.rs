@@ -2566,3 +2566,98 @@ fn registered_standalone_snapshot_has_one_active_owner_and_no_group() {
         contracts::agent::NodeState::Active
     );
 }
+
+#[test]
+fn registered_autopilot_peer_checks_fingerprint_role_node_revocation_expiry_and_reload_parity() {
+    use crate::ca::{CaRootRecord, IssuedCertRecord};
+    use contracts::controller::PeerRole;
+    use pki::PeerPrincipal;
+
+    let dir = tempdir().unwrap();
+    let store =
+        ControllerStore::open(dir.path(), ReplicaGroupId([7; 16]), ReplicaId([1; 16])).unwrap();
+    assert_eq!(store.latest_outbox_seq(), 0);
+    apply(
+        &store,
+        &Cmd::InitCa {
+            root: Box::new(CaRootRecord {
+                cluster_id: "ap-cert-test".into(),
+                root_cert_pem: "pem".into(),
+                root_key_pkcs8_der: vec![1, 2, 3],
+                ski: [4; 20],
+                ca_sha256_pin: [5; 32],
+                next_serial: 2,
+            }),
+        },
+    );
+
+    let active_fp = [0x11; 16];
+    let revoked_fp = [0x22; 16];
+    let agent_fp = [0x33; 16];
+    let mk_cert =
+        |serial, fingerprint, role, node_id: &str, expires_at_ms, revoked| IssuedCertRecord {
+            serial,
+            fingerprint,
+            role,
+            node_id: node_id.into(),
+            dns_names: vec![],
+            ip_addrs: vec![],
+            issued_at_ms: 1_000,
+            expires_at_ms,
+            revoked,
+            pubkey_sha256: [serial as u8; 32],
+            cert_pem: String::new(),
+        };
+    for cert in [
+        mk_cert(2, active_fp, PeerRole::Autopilot, "ap-1", 5_000, false),
+        mk_cert(3, revoked_fp, PeerRole::Autopilot, "ap-rev", 5_000, true),
+        mk_cert(4, agent_fp, PeerRole::Agent, "agent-1", 5_000, false),
+    ] {
+        apply(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(cert),
+                audit: Box::new(crate::audit::AuditInput {
+                    timestamp_ms: 1_000,
+                    actor: "pki".into(),
+                    actor_role: PeerRole::Controller,
+                    action: "cert_renew".into(),
+                    target: "pki".into(),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: String::new(),
+                }),
+            },
+        );
+    }
+
+    let peer = |fingerprint, role, node_id: &str| PeerPrincipal {
+        fingerprint,
+        role,
+        node_id: node_id.into(),
+    };
+    assert!(
+        store.is_registered_autopilot_peer(&peer(active_fp, PeerRole::Autopilot, "ap-1"), 4_999)
+    );
+    // Expired, wrong node_id, wrong role, revoked, or non-autopilot cert all fail closed.
+    assert!(
+        !store.is_registered_autopilot_peer(&peer(active_fp, PeerRole::Autopilot, "ap-1"), 5_000)
+    );
+    assert!(
+        !store.is_registered_autopilot_peer(&peer(active_fp, PeerRole::Autopilot, "other"), 4_999)
+    );
+    assert!(!store.is_registered_autopilot_peer(&peer(active_fp, PeerRole::Agent, "ap-1"), 4_999));
+    assert!(
+        !store
+            .is_registered_autopilot_peer(&peer(revoked_fp, PeerRole::Autopilot, "ap-rev"), 4_999)
+    );
+    assert!(
+        !store.is_registered_autopilot_peer(&peer(agent_fp, PeerRole::Autopilot, "agent-1"), 4_999)
+    );
+    assert!(
+        !store.is_registered_autopilot_peer(&peer([0x99; 16], PeerRole::Autopilot, "ap-1"), 4_999)
+    );
+
+    // Incremental snapshot matches cold-loaded snapshot from disk.
+    assert_parity(&store);
+}

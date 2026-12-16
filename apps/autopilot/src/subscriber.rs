@@ -1,4 +1,10 @@
 //! Background Event Bus outbox subscriber feeding anomaly CloudEvents into Plane 1 DecisionEngine.
+//!
+//! Registered `PeerRole::Autopilot` peers are authorized on `/v1/ctrl/events/outbox`
+//! strictly for repeated linearizable reads of the latest numeric outbox sequence
+//! (`newest=true, since_seq=0, limit=1`) used to initialize the durable cursor in
+//! `_gamja.autopilot.state`. Ongoing event subscription (`After` polling) remains
+//! unauthorized on real controllers.
 
 use crate::service::{AutopilotService, alert_from_cloud_event};
 use autopilot::{
@@ -14,9 +20,21 @@ use transport::ControllerClient;
 
 const OUTBOX_BATCH_LIMIT: usize = 128;
 
-enum OutboxQuery {
-    Newest,
-    After(u64),
+trait OutboxSource: Clone + Send + Sync + 'static {
+    fn latest_seq(&self) -> model::Result<u64>;
+    fn list_after(&self, since: u64) -> model::Result<Vec<OutboxEventRecord>>;
+}
+
+impl OutboxSource for ControllerClient {
+    fn latest_seq(&self) -> model::Result<u64> {
+        self.latest_outbox_seq()
+    }
+
+    /// Poll records strictly after `since`. Ongoing event subscription remains
+    /// unauthorized for `PeerRole::Autopilot` peers on real controllers.
+    fn list_after(&self, since: u64) -> model::Result<Vec<OutboxEventRecord>> {
+        self.list_outbox_events(since, OUTBOX_BATCH_LIMIT)
+    }
 }
 
 /// Lower bound on the nominal outbox poll interval before `±20%` jitter is applied.
@@ -94,12 +112,8 @@ impl EventSubscriberHandle {
         state_store: Arc<PlatformTableAutopilotStore>,
     ) -> Self {
         let (stop, mut stopping) = watch::channel(false);
-        let fetch_batch = move |query| match query {
-            OutboxQuery::Newest => ctrl.list_newest_outbox_events(1),
-            OutboxQuery::After(since) => ctrl.list_outbox_events(since, OUTBOX_BATCH_LIMIT),
-        };
         let mut state = SubscriberState::default();
-        refresh_leadership(&mut state, &service, &state_store, fetch_batch.clone()).await;
+        refresh_leadership(&mut state, &service, &state_store, ctrl.clone()).await;
 
         let mut schedule = model::JitterSchedule::new_default(poll_base_interval(poll_interval));
         let task = tokio::spawn(async move {
@@ -107,7 +121,7 @@ impl EventSubscriberHandle {
                 if *stopping.borrow() {
                     break;
                 }
-                poll_subscriber_once(&mut state, &service, &state_store, fetch_batch.clone()).await;
+                poll_subscriber_once(&mut state, &service, &state_store, ctrl.clone()).await;
 
                 tokio::select! {
                     _ = stopping.changed() => break,
@@ -157,18 +171,15 @@ pub(crate) async fn wait_for_policy(
 }
 
 #[cfg(test)]
-async fn initialize_subscriber_state<F>(
+async fn initialize_subscriber_state<S: OutboxSource>(
     state_store: &Arc<PlatformTableAutopilotStore>,
-    fetch_batch: F,
-) -> SubscriberState
-where
-    F: FnOnce(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
-{
+    source: S,
+) -> SubscriberState {
     let mut state = SubscriberState::default();
     let s = Arc::clone(state_store);
     let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
     if matches!(outcome, Ok(Ok(LeaseAcquireOutcome::Leader { .. }))) {
-        let _ = sync_cursor_for_leader(&mut state, state_store, fetch_batch).await;
+        let _ = sync_cursor_for_leader(&mut state, state_store, move || source.latest_seq()).await;
     }
     state
 }
@@ -181,10 +192,10 @@ where
 async fn sync_cursor_for_leader<F>(
     state: &mut SubscriberState,
     state_store: &Arc<PlatformTableAutopilotStore>,
-    fetch_batch: F,
+    fetch_latest_seq: F,
 ) -> bool
 where
-    F: FnOnce(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + 'static,
+    F: FnOnce() -> model::Result<u64> + Send + 'static,
 {
     let s = Arc::clone(state_store);
     let cursor_res = tokio::task::spawn_blocking(move || s.load_outbox_cursor()).await;
@@ -209,11 +220,7 @@ where
             let tail = match state.pending_initial_cursor {
                 Some(cutoff) => cutoff,
                 None => {
-                    let tail_res = tokio::task::spawn_blocking(move || {
-                        fetch_batch(OutboxQuery::Newest)
-                            .map(|events| events.first().map_or(0, |event| event.seq))
-                    })
-                    .await;
+                    let tail_res = tokio::task::spawn_blocking(fetch_latest_seq).await;
                     let Ok(Ok(tail)) = tail_res else {
                         state.was_leader = false;
                         return false;
@@ -243,15 +250,12 @@ where
     }
 }
 
-async fn refresh_leadership<F>(
+async fn refresh_leadership<S: OutboxSource>(
     state: &mut SubscriberState,
     service: &AutopilotService,
     state_store: &Arc<PlatformTableAutopilotStore>,
-    fetch_batch: F,
-) -> bool
-where
-    F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
-{
+    source: S,
+) -> bool {
     let s = Arc::clone(state_store);
     let outcome = tokio::task::spawn_blocking(move || s.try_become_leader(now_ms())).await;
     match outcome {
@@ -263,7 +267,7 @@ where
                 let Ok(mut engine) = service.reload_state_snapshot().await else {
                     return false;
                 };
-                if !sync_cursor_for_leader(state, state_store, fetch_batch).await {
+                if !sync_cursor_for_leader(state, state_store, move || source.latest_seq()).await {
                     engine.suspend_writes();
                     return false;
                 }
@@ -281,22 +285,19 @@ where
     }
 }
 
-async fn poll_subscriber_once<F>(
+async fn poll_subscriber_once<S: OutboxSource>(
     state: &mut SubscriberState,
     service: &AutopilotService,
     state_store: &Arc<PlatformTableAutopilotStore>,
-    fetch_batch: F,
-) where
-    F: Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static,
-{
-    let can_poll = refresh_leadership(state, service, state_store, fetch_batch.clone()).await;
+    source: S,
+) {
+    let can_poll = refresh_leadership(state, service, state_store, source.clone()).await;
     if !can_poll {
         return;
     }
 
     let since = state.last_seq;
-    let batch_res =
-        tokio::task::spawn_blocking(move || fetch_batch(OutboxQuery::After(since))).await;
+    let batch_res = tokio::task::spawn_blocking(move || source.list_after(since)).await;
     if let Ok(Ok(records)) = batch_res {
         let ok = process_outbox_batch(&records, &mut state.last_seq, service, state_store).await;
         if !ok {

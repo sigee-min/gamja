@@ -292,18 +292,51 @@ pub(super) fn mk_ransomware_record(seq: u64) -> OutboxEventRecord {
     }
 }
 
-pub(super) fn fetch_from_vec(
-    outbox: Arc<Vec<OutboxEventRecord>>,
-) -> impl Fn(OutboxQuery) -> model::Result<Vec<OutboxEventRecord>> + Send + Sync + Clone + 'static {
-    move |query| {
-        let OutboxQuery::After(since) = query else {
-            return Ok(outbox.last().cloned().into_iter().collect());
-        };
-        Ok(outbox
+#[derive(Clone)]
+pub(super) struct VecOutbox(Arc<Vec<OutboxEventRecord>>);
+
+impl OutboxSource for VecOutbox {
+    fn latest_seq(&self) -> model::Result<u64> {
+        Ok(self.0.last().map_or(0, |r| r.seq))
+    }
+
+    fn list_after(&self, since: u64) -> model::Result<Vec<OutboxEventRecord>> {
+        Ok(self
+            .0
             .iter()
             .filter(|r| r.seq > since)
             .take(OUTBOX_BATCH_LIMIT)
             .cloned()
             .collect())
+    }
+}
+
+pub(super) fn fetch_from_vec(outbox: Arc<Vec<OutboxEventRecord>>) -> VecOutbox {
+    VecOutbox(outbox)
+}
+
+#[derive(Clone)]
+pub(super) struct FnOutbox<L, A> {
+    latest: L,
+    after: A,
+}
+
+impl<L, A> FnOutbox<L, A> {
+    pub(super) fn new(latest: L, after: A) -> Self {
+        Self { latest, after }
+    }
+}
+
+impl<L, A> OutboxSource for FnOutbox<L, A>
+where
+    L: Fn() -> model::Result<u64> + Clone + Send + Sync + 'static,
+    A: Fn(u64) -> model::Result<Vec<OutboxEventRecord>> + Clone + Send + Sync + 'static,
+{
+    fn latest_seq(&self) -> model::Result<u64> {
+        (self.latest)()
+    }
+
+    fn list_after(&self, since: u64) -> model::Result<Vec<OutboxEventRecord>> {
+        (self.after)(since)
     }
 }

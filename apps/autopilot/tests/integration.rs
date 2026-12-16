@@ -721,17 +721,25 @@ fn start_mock_controller(
                     raw_ok(format!(r#"{{"cluster_id":"prod-kr","revision":12,"term":2,"committed_order":200,"applied_order":200,"leader_id":"{}","leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":{},"replica_groups":{},"ca_sha256_pin":"{}","active_join_tokens":1,"issued_certs_count":3,"audit_head_seq":{},"audit_head_hash":"{}","captured_at_ms":{now_ms}}}"#, rep(1).to_hex(), to_j(&agents), to_j(&g.groups), hex32([0xaa; 32]), g.audit.last().map_or(0, |e| e.seq), hex32(g.audit.last().map_or([0; 32], |e| e.entry_hash))))
                 }
                 "/v1/ctrl/events/outbox" => {
-                    let req: OutboxListRequest = serde_json::from_slice(&req.body).unwrap();
-                    if req.newest && st.reject_newest_outbox.load(Ordering::Acquire) {
+                    let parsed: OutboxListRequest = serde_json::from_slice(&req.body).unwrap();
+                    if parsed.newest && st.reject_newest_outbox.load(Ordering::Acquire) {
                         return Chr::json(400, transport::http_json::encode_status_error_body(400, "unknown field newest"));
                     }
-                    let eligible = g.outbox.iter().filter(|r| r.seq > req.since_seq);
-                    let events: Vec<_> = if req.newest {
-                        let mut tail: Vec<_> = eligible.rev().take(req.limit).collect();
+                    if req.peer.as_ref().is_some_and(|p| p.role == PeerRole::Autopilot)
+                        && parsed.newest
+                        && parsed.since_seq == 0
+                        && parsed.limit == 1
+                    {
+                        let latest = g.outbox.iter().map(|r| r.seq).max().unwrap_or(0);
+                        return ok(&latest);
+                    }
+                    let eligible = g.outbox.iter().filter(|r| r.seq > parsed.since_seq);
+                    let events: Vec<_> = if parsed.newest {
+                        let mut tail: Vec<_> = eligible.rev().take(parsed.limit).collect();
                         tail.reverse();
                         tail
                     } else {
-                        eligible.take(req.limit).collect()
+                        eligible.take(parsed.limit).collect()
                     };
                     ok(&events)
                 }

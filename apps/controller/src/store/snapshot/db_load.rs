@@ -113,8 +113,17 @@ fn load_topology_snapshot(
     let replica_groups =
         REPLICA_GROUPS_TABLE.load_persistent_map(tx, |rec: &ReplicaGroupRecord| rec.group_id)?;
 
-    let certs_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
-    let issued_certs_count = certs_tbl.len()? as usize;
+    let mut issued_certs_count = 0usize;
+    let mut autopilot_certs = PersistentMap::new();
+    for cert in ISSUED_CERTS_TABLE.scan_read(tx)? {
+        issued_certs_count += 1;
+        if cert.role == contracts::controller::PeerRole::Autopilot {
+            autopilot_certs.insert(
+                cert.fingerprint,
+                Arc::new(super::RegisteredAutopilotCert::from(&cert)),
+            );
+        }
+    }
 
     let placement_policies = PLACEMENT_POLICIES_TABLE
         .load_arc_map(tx, |p: &PlacementPolicyRecord| p.policy_id.as_str())?;
@@ -132,6 +141,7 @@ fn load_topology_snapshot(
         replica_groups,
         placement_policies,
         issued_certs_count,
+        autopilot_certs,
         feature_gate: Arc::new(feature_gate),
         delta_ring: EphemeralDeltaRing::default(),
     };

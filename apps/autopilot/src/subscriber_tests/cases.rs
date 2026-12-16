@@ -1,6 +1,7 @@
 use super::super::*;
 use super::{
-    FaultInjectingBackend, FaultInjectingPlatformTable, fetch_from_vec, mk_ransomware_record,
+    FaultInjectingBackend, FaultInjectingPlatformTable, FnOutbox, fetch_from_vec,
+    mk_ransomware_record,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -68,14 +69,19 @@ async fn tail_init_skips_historical_anomalies_and_ingests_only_new_events() {
     let mut outbox: Vec<_> = (1..=8193)
         .map(|n| mk_anomaly(n * 7, "historical"))
         .collect();
-    let newest = outbox.last().unwrap().clone();
+    let newest_seq = outbox.last().unwrap().seq;
     let called = Arc::new(AtomicBool::new(false));
     let seen = called.clone();
-    let mut state = initialize_subscriber_state(&store, move |query| {
-        assert!(matches!(query, OutboxQuery::Newest));
-        assert!(!seen.swap(true, Ordering::Relaxed));
-        Ok(vec![newest])
-    })
+    let mut state = initialize_subscriber_state(
+        &store,
+        FnOutbox::new(
+            move || {
+                assert!(!seen.swap(true, Ordering::Relaxed));
+                Ok(newest_seq)
+            },
+            |_| panic!("startup cursor init must not poll After"),
+        ),
+    )
     .await;
     assert!(called.load(Ordering::Relaxed));
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(8193 * 7));
@@ -106,16 +112,26 @@ async fn failed_newest_lookup_retries_and_empty_history_saves_zero() {
     let table = FaultInjectingPlatformTable::new();
     let store =
         Arc::new(PlatformTableAutopilotStore::open(table.client(), "empty", 15_000).unwrap());
-    let mut state = initialize_subscriber_state(&store, |_| {
-        Err(model::Error::backend_message("lookup failed"))
-    })
+    let mut state = initialize_subscriber_state(
+        &store,
+        FnOutbox::new(
+            || Err(model::Error::backend_message("lookup failed")),
+            |_| panic!("failed startup must not poll After"),
+        ),
+    )
     .await;
     assert!(!state.initialized_cursor);
     assert_eq!(store.load_outbox_cursor().unwrap(), None);
-    assert!(sync_cursor_for_leader(&mut state, &store, |_| Ok(vec![])).await);
+    assert!(sync_cursor_for_leader(&mut state, &store, || Ok(0)).await);
     assert_eq!(store.load_outbox_cursor().unwrap(), Some(0));
-    let resumed =
-        initialize_subscriber_state(&store, |_| panic!("saved cursor must skip lookup")).await;
+    let resumed = initialize_subscriber_state(
+        &store,
+        FnOutbox::new(
+            || panic!("saved cursor must skip lookup"),
+            |_| panic!("startup must not poll After"),
+        ),
+    )
+    .await;
     assert!(resumed.initialized_cursor);
     assert_eq!(resumed.last_seq, 0);
 }

@@ -2,7 +2,7 @@ use super::{ApplyRejection, ApplyResult};
 use crate::store::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_RECORDS,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    snapshot::{SnapshotDelta, TopologySnapshotDelta},
+    snapshot::{RegisteredAutopilotCert, SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
     audit::{AuditInput, append_audit_entry},
@@ -223,11 +223,21 @@ fn record_issued_cert_in_tx(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    let autopilot_certs = (cert_record.role == contracts::controller::PeerRole::Autopilot)
+        .then(|| {
+            (
+                cert_record.fingerprint,
+                RegisteredAutopilotCert::from(&cert_record),
+            )
+        })
+        .into_iter()
+        .collect();
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             ca_root: Some(ca),
             join_tokens: consumed_token.into_iter().collect(),
             issued_certs_count: Some(issued_certs_count),
+            autopilot_certs,
             ..TopologySnapshotDelta::default()
         },
         ..SnapshotDelta::default()

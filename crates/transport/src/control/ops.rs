@@ -170,6 +170,22 @@ impl ControllerClient {
         })
     }
 
+    /// Read only the latest committed outbox sequence number (`0` when empty).
+    ///
+    /// Uses the exact `newest=true, since_seq=0, limit=1` query authorized on
+    /// `/v1/ctrl/events/outbox` for registered `PeerRole::Autopilot` peers.
+    /// Ongoing event subscription (`list_outbox_events` / `After` polling) and
+    /// broader outbox reads remain unauthorized for Autopilot peers.
+    pub fn latest_outbox_seq(&self) -> Result<u64> {
+        let req = OutboxListRequest {
+            since_seq: 0,
+            limit: 1,
+            newest: true,
+        };
+        req.validate()?;
+        self.query_json("/v1/ctrl/events/outbox", &req, None)
+    }
+
     fn query_outbox(&self, req: OutboxListRequest) -> Result<Vec<OutboxEventRecord>> {
         req.validate()?;
         self.query_json("/v1/ctrl/events/outbox", &req, None)
@@ -403,5 +419,81 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    #[test]
+    fn latest_outbox_seq_sends_exact_request_and_never_coerces_errors_to_zero() -> Result<()> {
+        use crate::{
+            ControllerHandler, ControllerHttpResponse, MultiplexServices, ServerConfig, http_json,
+            start_controller_tls, tests::mtls_pair,
+        };
+        use parking_lot::Mutex;
+        use pki::PeerRole;
+        use std::{
+            collections::VecDeque,
+            net::{Ipv4Addr, SocketAddr},
+            sync::Arc,
+        };
+
+        let replies = Arc::new(Mutex::new(VecDeque::from([
+            ControllerHttpResponse::json(200, b"0".to_vec()),
+            ControllerHttpResponse::json(200, b"42".to_vec()),
+            ControllerHttpResponse::json(403, http_json::encode_status_error_body(403, "denied")),
+            ControllerHttpResponse::json(
+                503,
+                http_json::encode_status_error_body(503, "unavailable"),
+            ),
+            ControllerHttpResponse::json(200, b"[]".to_vec()),
+            ControllerHttpResponse::json(200, b"null".to_vec()),
+            ControllerHttpResponse::json(200, br#"{"seq":7}"#.to_vec()),
+        ])));
+        let seen = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let (r_h, s_h) = (Arc::clone(&replies), Arc::clone(&seen));
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            assert_eq!(req.path, "/v1/ctrl/events/outbox");
+            s_h.lock()
+                .push(serde_json::from_slice(&req.body).expect("valid JSON request"));
+            let resp = r_h.lock().pop_front().expect("queued response");
+            Box::pin(async move { resp })
+        });
+        let tls = mtls_pair("outbox-seq", PeerRole::Controller, PeerRole::Autopilot)?;
+        let srv = start_controller_tls(
+            ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            MultiplexServices::default().with_controller_api(handler),
+            &tls.srv_cert,
+            &tls.srv_key,
+            &tls.ca_pem,
+        )?;
+        let client = ControllerClient::connect_mtls(
+            vec![format!("https://{}", srv.address())],
+            &tls.ca_pem,
+            &tls.cli_cert,
+            &tls.cli_key,
+        )?;
+
+        assert_eq!(client.latest_outbox_seq()?, 0);
+        assert_eq!(client.latest_outbox_seq()?, 42);
+        assert!(matches!(
+            client.latest_outbox_seq(),
+            Err(Error::Unauthorized)
+        ));
+        assert!(client.latest_outbox_seq().is_err());
+        assert!(matches!(
+            client.latest_outbox_seq(),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            client.latest_outbox_seq(),
+            Err(Error::Corruption(_))
+        ));
+        assert!(matches!(
+            client.latest_outbox_seq(),
+            Err(Error::Corruption(_))
+        ));
+
+        let expected = serde_json::json!({"since_seq": 0, "limit": 1, "newest": true});
+        assert_eq!(seen.lock().len(), 7);
+        assert!(seen.lock().iter().all(|req| req == &expected));
+        srv.shutdown()
     }
 }

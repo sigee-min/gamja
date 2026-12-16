@@ -13,6 +13,7 @@ mod subscriber;
 pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
 pub use service::{AskRequest, AutopilotService, SetModeRequest};
+pub use subscriber::EventSubscriberHandle;
 
 use autopilot::PlatformTableAutopilotStore;
 use gateway_kit::{CliSpec, GatewayRuntime, http::ClusterTlsReloader};
@@ -27,7 +28,6 @@ use std::{
     },
     time::Duration,
 };
-use subscriber::EventSubscriberHandle;
 use transport::{BootstrapHandle, MetricsServerHandle, bootstrap};
 
 static REPLICA_INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
