@@ -35,7 +35,7 @@ use dispatcher::PeerRpcDispatcher;
 use exec::{ConsensusExecutor, DEFAULT_MAX_LINEARIZABLE_READS};
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::Result;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{FairMutex, Mutex, MutexGuard};
 use peers::{PeerRpcTransport, TlsPeerTransport};
 use pki::now_ms;
 use read::PendingReads;
@@ -64,6 +64,9 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
+    // Concurrent creates read the same catalog watermark before group commit.
+    // Queue them through proposal completion, releasing before schema sync.
+    pub(crate) table_id_allocation: FairMutex<()>,
     heartbeat_round: Mutex<()>,
     pending_reads: PendingReads,
     pub(in crate::consensus) executor: ConsensusExecutor,
@@ -225,6 +228,7 @@ impl ConsensusEngine {
             }),
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
+            table_id_allocation: FairMutex::new(()),
             heartbeat_round: Mutex::new(()),
             pending_reads: PendingReads::default(),
             executor,

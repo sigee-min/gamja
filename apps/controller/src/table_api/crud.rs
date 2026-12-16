@@ -50,13 +50,16 @@ pub(super) fn create_and_sync_table(
         spec.incarnation = contracts::table::allocate_table_incarnation();
     }
     for _ in 0..MAX_ALLOCATION_ATTEMPTS {
+        let allocation = consensus.table_id_allocation.lock();
         let table_id = consensus
             .store()
             .allocate_user_table_id()
             .map_err(error_response)?;
         let schema = spec.clone().into_schema(table_id);
         schema.validate().map_err(error_response)?;
-        match propose_create_table(consensus, peer, &schema, initial_partitions)? {
+        let result = propose_create_table(consensus, peer, &schema, initial_partitions)?;
+        drop(allocation);
+        match result {
             Ok(directory) => {
                 sync_schema_to_partition_primaries(consensus, &directory, &schema)
                     .map_err(error_response)?;

@@ -145,6 +145,7 @@ fn create_generation(
         None
     };
     for _ in 0..MAX_ALLOCATION_ATTEMPTS {
+        let allocation = consensus.table_id_allocation.lock();
         let table_id = match consensus.store().allocate_user_table_id() {
             Ok(id) => id,
             Err(err) => return error_response(err),
@@ -209,6 +210,7 @@ fn create_generation(
             Ok(outcome) => outcome,
             Err(err) => return propose_error_response(err),
         };
+        drop(allocation);
         match committed.into_result() {
             Ok(_) => {
                 if let Some(id) = &policy_id {

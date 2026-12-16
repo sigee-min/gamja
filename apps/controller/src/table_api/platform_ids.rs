@@ -110,6 +110,7 @@ fn ensure_one(
     spec.validate().map_err(error_response)?;
     let store = consensus.store();
     for _ in 0..MAX_ALLOCATION_ATTEMPTS {
+        let _allocation = consensus.table_id_allocation.lock();
         if let Some(existing) = store.get_platform_table_id(&spec.name) {
             let wanted = PlatformTableIdRecord::from_spec(spec, existing.table_id())
                 .map_err(error_response)?;
