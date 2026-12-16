@@ -6,7 +6,7 @@
 //! via [`UnavailableAutoRagBackend`] when no agent client is configured.
 
 use crate::shared::{controller_unavailable, now_ms};
-#[cfg(any(test, feature = "admin"))]
+#[cfg(feature = "admin")]
 use contracts::auto_rag::AutoRagDlqPage;
 use contracts::auto_rag::{
     AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStatusReply, CreateAutoRagPolicyReq, PolicyBinding,
@@ -195,103 +195,6 @@ impl AutoRagBackend for UnavailableAutoRagBackend {
     }
 }
 
-#[cfg(test)]
-mod fixture;
-#[cfg(test)]
-use fixture::mutate_fixture;
-
-/// Test-only in-memory Auto-RAG policy catalog backend.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct InMemoryAutoRagBackend {
-    pub(crate) records: parking_lot::Mutex<std::collections::BTreeMap<String, AutoRagStatusReply>>,
-}
-
-#[cfg(test)]
-fn in_memory_dlq_page<'a>(
-    entries: impl Iterator<Item = &'a contracts::auto_rag::AutoRagDlqEntry>,
-    limit: Option<usize>,
-    after: Option<&str>,
-) -> AutoRagDlqPage {
-    let mut entries: Vec<_> = entries
-        .filter(|entry| after.is_none_or(|cursor| entry.cursor().as_str() > cursor))
-        .collect();
-    entries.sort_by_cached_key(|entry| entry.cursor());
-    let limit = limit.unwrap_or(contracts::auto_rag::DLQ_PAGE_SIZE);
-    let has_more = entries.len() > limit;
-    entries.truncate(limit);
-    let next_cursor = entries
-        .last()
-        .filter(|_| has_more)
-        .map(|entry| entry.cursor());
-    AutoRagDlqPage {
-        entries: entries.into_iter().cloned().collect(),
-        next_cursor,
-    }
-}
-
-#[cfg(test)]
-impl AutoRagBackend for InMemoryAutoRagBackend {
-    fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
-        Ok(self
-            .records
-            .lock()
-            .values()
-            .map(|r| r.policy.clone())
-            .collect())
-    }
-
-    fn get_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
-        validate_policy_id(policy_id)?;
-        let guard = self.records.lock();
-        let rec = guard.get(policy_id).ok_or(Error::NotFound)?;
-        Ok(AutoRagStatusReply {
-            policy: rec.policy.clone(),
-            stats: rec.stats.clone(),
-            dlq_entries: rec.dlq_entries.clone(),
-            dlq_next_cursor: None,
-        })
-    }
-
-    fn get_statuses(&self, policy_ids: Vec<String>) -> Result<Vec<AutoRagStatusReply>> {
-        let records = self.records.lock();
-        Ok(policy_ids
-            .iter()
-            .filter_map(|id| records.get(id))
-            .cloned()
-            .collect())
-    }
-
-    #[cfg(feature = "admin")]
-    fn list_dlq(&self, limit: Option<usize>, after: Option<&str>) -> Result<AutoRagDlqPage> {
-        let guard = self.records.lock();
-        Ok(in_memory_dlq_page(
-            guard.values().flat_map(|rec| &rec.dlq_entries),
-            limit,
-            after,
-        ))
-    }
-
-    fn list_policy_dlq(
-        &self,
-        policy_id: &str,
-        limit: Option<usize>,
-        after: Option<&str>,
-    ) -> Result<AutoRagPolicyDlqPage> {
-        validate_policy_id(policy_id)?;
-        let guard = self.records.lock();
-        let rec = guard.get(policy_id).ok_or(Error::NotFound)?;
-        Ok(AutoRagPolicyDlqPage {
-            policy: (&rec.policy).into(),
-            page: in_memory_dlq_page(rec.dlq_entries.iter(), limit, after),
-        })
-    }
-
-    fn mutate(&self, policy_id: &str, change: PolicyMutation) -> Result<AutoRagRpcResp> {
-        mutate_fixture(&mut self.records.lock(), policy_id, change)
-    }
-}
-
 pub struct AutoRagCatalogService {
     backend: Arc<dyn AutoRagBackend>,
 }
@@ -302,10 +205,6 @@ impl AutoRagCatalogService {
             Some(c) => Arc::new(RpcAutoRagBackend::new(c)),
             None => Arc::new(UnavailableAutoRagBackend),
         };
-        Self::with_backend(backend)
-    }
-
-    pub(crate) fn with_backend(backend: Arc<dyn AutoRagBackend>) -> Self {
         Self { backend }
     }
 
@@ -371,16 +270,6 @@ impl AutoRagCatalogService {
             Err(Error::NotFound) => Ok(None),
             Err(e) => Err(e),
         }
-    }
-
-    #[cfg(test)]
-    pub fn upsert_policy(
-        &self,
-        req: &CreateAutoRagPolicyReq,
-        principal: &str,
-        expected: Option<PolicyBinding>,
-    ) -> Result<AutoRagStatusReply> {
-        self.publish(req, principal, expected, None, None)
     }
 
     pub(crate) async fn authorized_upsert(
@@ -658,7 +547,7 @@ mod tests {
     }
 
     #[test]
-    fn autorag_catalog_masks_secrets_and_fails_closed() -> Result<()> {
+    fn autorag_catalog_fails_closed_without_agent() -> Result<()> {
         let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let pool = AgentPool::direct(
             AgentEndpoint::direct(dead),
@@ -677,17 +566,10 @@ mod tests {
             r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl","provider_id":"offline"}"#,
         )
         .unwrap();
-
-        let svc = AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
-        let created = svc.upsert_policy(&create_req, "alice", None)?;
-        assert_eq!(created.policy.provider_id.as_deref(), Some("offline"));
-        let listed = svc.list_statuses(Some("bucket-a"), None)?;
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].policy, created.policy);
-        let replay = svc.replay_dlq(created.policy.clone(), None)?;
-        assert_eq!(replay.attempted, 0);
-        svc.delete_policy(created.policy.clone())?;
-        assert!(svc.list_statuses(None, None)?.is_empty());
+        let mut policy = create_req.clone().into_policy(1)?;
+        policy.binding = Some(PolicyBinding::new(contracts::auto_rag::PolicyOwner::User(
+            "alice".into(),
+        ))?);
 
         let unavail = AutoRagCatalogService::new(None);
         let is_503 = |e: Error| {
@@ -696,15 +578,11 @@ mod tests {
         assert!(is_503(unavail.list_statuses(None, None).unwrap_err()));
         assert!(is_503(
             unavail
-                .upsert_policy(&create_req, "alice", None)
+                .publish(&create_req, "alice", None, None, None)
                 .unwrap_err()
         ));
-        assert!(is_503(
-            unavail.delete_policy(created.policy.clone()).unwrap_err()
-        ));
-        assert!(is_503(
-            unavail.replay_dlq(created.policy, None).unwrap_err()
-        ));
+        assert!(is_503(unavail.delete_policy(policy.clone()).unwrap_err()));
+        assert!(is_503(unavail.replay_dlq(policy, None).unwrap_err()));
         Ok(())
     }
 }

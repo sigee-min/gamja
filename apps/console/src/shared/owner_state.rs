@@ -260,58 +260,6 @@ impl OwnerStateBackend for UnavailableOwnerStateBackend {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-struct InMemoryOwnerState {
-    table_owners: BTreeMap<String, String>,
-
-    volume_meta: BTreeMap<String, VolumeOwnerMeta>,
-}
-
-/// Test-only in-memory User Space metadata backend.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct InMemoryOwnerStateBackend {
-    state: parking_lot::Mutex<InMemoryOwnerState>,
-}
-
-#[cfg(test)]
-impl OwnerStateBackend for InMemoryOwnerStateBackend {
-    #[cfg(test)]
-    fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        Ok(self.state.lock().table_owners.clone())
-    }
-
-    fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
-        self.state
-            .lock()
-            .table_owners
-            .insert(table.to_owned(), owner.to_owned());
-        Ok(())
-    }
-
-    fn remove_table_owner(&self, table: &str) -> Result<()> {
-        self.state.lock().table_owners.remove(table);
-        Ok(())
-    }
-
-    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
-        Ok(self.state.lock().volume_meta.clone())
-    }
-
-    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
-        Ok(self.state.lock().volume_meta.get(volume_id).cloned())
-    }
-
-    fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
-        self.state
-            .lock()
-            .volume_meta
-            .insert(volume_id.to_owned(), meta.clone());
-        Ok(())
-    }
-}
-
-#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use contracts::{table::QueryResp, test_support::MemTable};

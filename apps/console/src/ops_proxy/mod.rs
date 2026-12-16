@@ -47,14 +47,6 @@ impl OpsProxyService {
             Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl)),
             None => Arc::new(UnavailableOpsBackend),
         };
-        Self::with_backend(provider, hooks, backend)
-    }
-
-    pub fn with_backend(
-        provider: Arc<ClusterProvider>,
-        hooks: Arc<HooksClient>,
-        backend: Arc<dyn OpsBackend>,
-    ) -> Self {
         Self {
             provider,
             hooks,

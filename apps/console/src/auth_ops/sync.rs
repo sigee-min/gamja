@@ -54,14 +54,6 @@ impl ExternalAuthSync {
             Some(ctrl) => Arc::new(ControllerAuthConfigBackend::new(ctrl)),
             None => Arc::new(UnavailableAuthConfigBackend),
         };
-        Self::with_backend(authority, backend, allow_insecure_loopback)
-    }
-
-    pub fn with_backend(
-        authority: Arc<Authority>,
-        backend: Arc<dyn AuthConfigBackend>,
-        allow_insecure_loopback: bool,
-    ) -> Self {
         let active = authority.active_external_auth();
         let oidc_secret = active.oidc.as_ref().and_then(|o| o.client_secret.clone());
         let scim_token = active.scim.static_bearer_token.clone();
