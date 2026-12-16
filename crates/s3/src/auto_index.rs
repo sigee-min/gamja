@@ -272,7 +272,12 @@ async fn authorize_request(
     };
 
     let signed = if input.headers.contains_key(header::AUTHORIZATION) {
-        let region = extract_sigv4_region(input.headers).unwrap_or("us-east-1");
+        let region = input
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| contracts::sigv4::parse_authorization_header(raw).ok())
+            .map_or("us-east-1", |auth| auth.scope.region);
         let verifier = SigV4Verifier::new(region, &["s3"], 900);
         let validated = verifier
             .parse_and_validate(SigV4Request {
@@ -391,16 +396,6 @@ async fn authorize_request(
             other => map_model_error(other),
         })
     })
-}
-
-pub(crate) fn extract_sigv4_region(headers: &HeaderMap) -> Option<&str> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
-    let cred_part = raw.split("Credential=").nth(1)?.split(',').next()?.trim();
-    let mut parts = cred_part.split('/');
-    let _ak = parts.next()?;
-    let _date = parts.next()?;
-    let region = parts.next()?;
-    (!region.is_empty()).then_some(region)
 }
 
 fn extract_session_token(
@@ -683,9 +678,9 @@ mod tests {
         }
     }
 
-    fn sigv4_signature(secret: &str, date: &str, string_to_sign: &str) -> String {
+    fn sigv4_signature(secret: &str, date: &str, region: &str, string_to_sign: &str) -> String {
         let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date.as_bytes());
-        let k_region = hmac_sha256(&k_date, b"us-east-1");
+        let k_region = hmac_sha256(&k_date, region.as_bytes());
         let k_service = hmac_sha256(&k_region, b"s3");
         let k_signing = hmac_sha256(&k_service, b"aws4_request");
         model::hex::encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()))
@@ -698,7 +693,16 @@ mod tests {
         body: &[u8],
         access_key: Option<&str>,
     ) -> (StatusCode, Vec<u8>) {
-        send_request(addr, method, path_and_query, body, access_key, false).await
+        send_request(
+            addr,
+            method,
+            path_and_query,
+            body,
+            access_key,
+            "us-east-1",
+            false,
+        )
+        .await
     }
 
     async fn send_request(
@@ -707,6 +711,7 @@ mod tests {
         path_and_query: &str,
         body: &[u8],
         access_key: Option<&str>,
+        region: &str,
         stack: bool,
     ) -> (StatusCode, Vec<u8>) {
         let host = format!("127.0.0.1:{}", addr.port());
@@ -752,10 +757,10 @@ mod tests {
                 .map(|(k, v)| format!("{k}:{}\n", v.trim()))
                 .collect();
             let canon = format!("{method}\n{path}\n{qstr}\n{canon_h}\n{signed}\n{payload_hash}");
-            let scope = format!("{date}/us-east-1/s3/aws4_request");
+            let scope = format!("{date}/{region}/s3/aws4_request");
             let ch = model::hex::encode(&Sha256::digest(canon.as_bytes()));
             let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{ch}");
-            let sig = sigv4_signature("test-secret-key", &date, &sts);
+            let sig = sigv4_signature("test-secret-key", &date, region, &sts);
             hdrs.insert(
                 "authorization".to_owned(),
                 format!(
@@ -844,6 +849,7 @@ mod tests {
                 "/docs?gamja-auto-index",
                 body,
                 Some("admin-key"),
+                "us-east-1",
                 true,
             )
             .await;
@@ -965,6 +971,62 @@ mod tests {
         assert_eq!(st, StatusCode::CONFLICT);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["code"], "AutoIndexIdConflict");
+
+        // 6. Non-default valid SigV4 region succeeds; malformed scopes fail closed with 400.
+        let (st, _) = send_request(
+            addr,
+            Method::GET,
+            "/docs?gamja-auto-index",
+            b"",
+            Some("reader-only"),
+            "eu-west-1",
+            false,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let calls_before_malformed = port.calls.lock().len();
+        let host = format!("127.0.0.1:{}", addr.port());
+        let (amz_date, date) = format_amz_date(model::time::now_secs());
+        let empty_hash = model::hex::encode(&Sha256::digest(b""));
+        let sig_hex = "00".repeat(32);
+        for bad_auth in [
+            format!(
+                "AWS4-HMAC-SHA256 Credential=reader-only/{date}/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+            ),
+            format!(
+                "AWS4-HMAC-SHA256 Credential=reader-only/{date}//s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+            ),
+            format!(
+                "AWS4-HMAC-SHA256 Credential=reader-only/{date}/eu-west-1/s3/aws4_request/extra, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+            ),
+            format!(
+                "AWS4-HMAC-SHA256 Credential=reader-only/{date}/eu-west-1/s3/wrong, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig_hex}"
+            ),
+            format!("AWS4-HMAC-SHA256 Credential=reader-only/{date}/eu-west-1/s3/aws4_request"),
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{host}/docs?gamja-auto-index"))
+                .header(header::HOST, &host)
+                .header(contracts::headers::amz::CONTENT_SHA256, &empty_hash)
+                .header(contracts::headers::amz::DATE, &amz_date)
+                .header(header::AUTHORIZATION, bad_auth.as_str())
+                .body(http_body_util::Full::new(Bytes::new()))
+                .unwrap();
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "for {bad_auth}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["code"], "AuthorizationHeaderMalformed", "for {bad_auth}");
+        }
+        assert_eq!(port.calls.lock().len(), calls_before_malformed);
 
         let _ = stop_tx.send(());
         let _ = server.await;

@@ -5,15 +5,8 @@ use super::codec::{
 };
 use contracts::rdb::{RdbError, RdbResult};
 use gateway_kit::http::BodyByteBudget;
-use std::{
-    future::Future,
-    ops::Deref,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+pub use gateway_kit::{PreAuthLease, PreAuthMemoryBudget};
+use std::{future::Future, ops::Deref, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     time::{Instant, timeout_at},
@@ -112,86 +105,6 @@ impl PgWireLimits {
     pub fn with_frame_memory_budget(mut self, budget: Arc<BodyByteBudget>) -> Self {
         self.frame_memory_budget = budget;
         self
-    }
-}
-
-/// Lock-free aggregate memory budget for in-flight unauthenticated pgwire buffers.
-#[derive(Debug)]
-pub struct PreAuthMemoryBudget {
-    limit: usize,
-    used: AtomicUsize,
-}
-
-impl PreAuthMemoryBudget {
-    pub const fn new(limit: usize) -> Self {
-        Self {
-            limit,
-            used: AtomicUsize::new(0),
-        }
-    }
-
-    pub const fn limit(&self) -> usize {
-        self.limit
-    }
-
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
-    }
-
-    pub fn lease(self: &Arc<Self>) -> PreAuthLease {
-        PreAuthLease {
-            budget: Arc::clone(self),
-            reserved: 0,
-        }
-    }
-}
-
-/// Owned RAII reservation against a [`PreAuthMemoryBudget`]; releases all remaining
-/// reserved bytes on drop.
-#[derive(Debug)]
-pub struct PreAuthLease {
-    budget: Arc<PreAuthMemoryBudget>,
-    reserved: usize,
-}
-
-impl PreAuthLease {
-    pub fn reserved(&self) -> usize {
-        self.reserved
-    }
-
-    pub fn try_reserve(&mut self, bytes: usize) -> bool {
-        if bytes == 0 {
-            return true;
-        }
-        let updated = self
-            .budget
-            .used
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                cur.checked_add(bytes)
-                    .filter(|&next| next <= self.budget.limit)
-            });
-        if updated.is_ok() {
-            self.reserved += bytes;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn release(&mut self, bytes: usize) {
-        let to_release = bytes.min(self.reserved);
-        if to_release > 0 {
-            self.reserved -= to_release;
-            self.budget.used.fetch_sub(to_release, Ordering::AcqRel);
-        }
-    }
-}
-
-impl Drop for PreAuthLease {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.budget.used.fetch_sub(self.reserved, Ordering::AcqRel);
-        }
     }
 }
 

@@ -1,6 +1,7 @@
 use super::{
     SIGV4_ALGORITHM, SigV4Error, SigV4ErrorKind, SigV4Request, UNSIGNED_PAYLOAD, crypto::sha256_hex,
 };
+use contracts::sigv4::{SigV4ParseError, parse_authorization_header};
 use http::HeaderMap;
 use model::{
     crypto::ct_eq_32,
@@ -20,60 +21,15 @@ pub(super) struct ParsedAuth<'a> {
 }
 
 pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Error> {
-    let rest = raw
-        .strip_prefix(SIGV4_ALGORITHM)
-        .filter(|s| s.starts_with(char::is_whitespace))
-        .map(str::trim_start)
-        .ok_or_else(|| {
-            SigV4Error::new(
-                SigV4ErrorKind::MalformedAuthorization,
-                "Authorization must use AWS4-HMAC-SHA256",
-            )
-        })?;
-    let (mut cred, mut signed, mut sig) = (None, None, None);
-    for part in rest.split(',').map(str::trim) {
-        if let Some(v) = part.strip_prefix("Credential=") {
-            if cred.is_some() {
-                return Err(SigV4Error::new(
-                    SigV4ErrorKind::MalformedAuthorization,
-                    "duplicate Credential in SigV4 Authorization header",
-                ));
-            }
-            cred = Some(v);
-        } else if let Some(v) = part.strip_prefix("SignedHeaders=") {
-            if signed.is_some() {
-                return Err(SigV4Error::new(
-                    SigV4ErrorKind::MalformedAuthorization,
-                    "duplicate SignedHeaders in SigV4 Authorization header",
-                ));
-            }
-            signed = Some(v);
-        } else if let Some(v) = part.strip_prefix("Signature=") {
-            if sig.is_some() {
-                return Err(SigV4Error::new(
-                    SigV4ErrorKind::MalformedAuthorization,
-                    "duplicate Signature in SigV4 Authorization header",
-                ));
-            }
-            sig = Some(v);
-        }
-    }
-    let (Some(cred), Some(signed), Some(sig)) = (cred, signed, sig) else {
-        return Err(SigV4Error::new(
-            SigV4ErrorKind::MalformedAuthorization,
-            "malformed SigV4 Authorization header",
-        ));
-    };
+    let parsed = parse_authorization_header(raw).map_err(|err| {
+        let kind = match err {
+            SigV4ParseError::InvalidScope => SigV4ErrorKind::InvalidScope,
+            _ => SigV4ErrorKind::MalformedAuthorization,
+        };
+        SigV4Error::new(kind, err.message())
+    })?;
 
-    let parts: Vec<&str> = cred.split('/').collect();
-    if parts.len() != 5 || parts[4] != "aws4_request" || parts[0].is_empty() {
-        return Err(SigV4Error::new(
-            SigV4ErrorKind::InvalidScope,
-            "invalid SigV4 Credential scope",
-        ));
-    }
-
-    let signed_headers: Vec<&str> = signed.split(';').collect();
+    let signed_headers: Vec<&str> = parsed.signed_headers.split(';').collect();
     if signed_headers.is_empty()
         || signed_headers.iter().any(|h| h.is_empty())
         || !signed_headers
@@ -86,18 +42,19 @@ pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Erro
         ));
     }
 
-    let signature = decode_array_exact::<32>(sig, "invalid SigV4 hex signature").map_err(|_| {
-        SigV4Error::new(
-            SigV4ErrorKind::MalformedAuthorization,
-            "invalid SigV4 hex signature",
-        )
-    })?;
+    let signature = decode_array_exact::<32>(parsed.signature, "invalid SigV4 hex signature")
+        .map_err(|_| {
+            SigV4Error::new(
+                SigV4ErrorKind::MalformedAuthorization,
+                "invalid SigV4 hex signature",
+            )
+        })?;
 
     Ok(ParsedAuth {
-        access_key: parts[0],
-        date: parts[1],
-        region: parts[2],
-        service: parts[3],
+        access_key: parsed.scope.access_key,
+        date: parsed.scope.date,
+        region: parsed.scope.region,
+        service: parsed.scope.service,
         signed_headers,
         signature,
     })

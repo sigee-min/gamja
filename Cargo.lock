@@ -6990,6 +6990,7 @@ dependencies = [
  "contracts",
  "model",
  "parking_lot 0.13.0",
+ "vector",
 ]
 
 [[package]]

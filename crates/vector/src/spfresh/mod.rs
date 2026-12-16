@@ -18,10 +18,9 @@ pub mod search;
 
 pub use batch::{BatchQuery, search_spfresh_batch, search_spfresh_batch_with_rerank};
 pub use cascade::CascadeStats;
-pub use lire::{
-    InMemoryPostingStorage, LireOutcome, PostingStorage, VectorDelete, VectorUpsert,
-    apply_mutations,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use lire::InMemoryPostingStorage;
+pub use lire::{LireOutcome, PostingStorage, VectorDelete, VectorUpsert, apply_mutations};
 pub use list::{PostingList, PostingListAppendScratch};
 pub use loader::PostingListLoader;
 pub use microbatch::{MicroBatchConfig, MicroBatchFusion, MicroBatchStats};

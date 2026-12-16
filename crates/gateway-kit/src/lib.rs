@@ -10,6 +10,7 @@ pub mod defaults;
 pub mod http;
 pub mod lifecycle;
 pub mod plane;
+pub mod preauth;
 pub mod runtime;
 pub mod security;
 #[cfg(feature = "sigv4")]
@@ -109,6 +110,7 @@ pub use plane::{
     AdmissionPlane, PlaneClass, PlaneCounterSnapshot, PlaneIsolation, PlaneMetricsSnapshot,
     PlanePermit, PlaneRejection, PreAuthPermit, RejectionReason,
 };
+pub use preauth::{PreAuthLease, PreAuthMemoryBudget};
 pub use runtime::{
     AsyncGateway, GatewayRuntime, SyncGateway, default_io_worker_threads, listener_exit_future,
     log_gateway_ready, run_async, run_async_gateway, run_sync_gateway, serve_async_gateway,

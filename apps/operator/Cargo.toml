@@ -49,7 +49,7 @@ mlua = { workspace = true }
 jsonschema = { workspace = true }
 contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
-id-vault = { path = "../../crates/id-vault" }
+id-vault = { path = "../../crates/id-vault", features = ["test-support"] }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 tokio = { workspace = true, features = ["test-util"] }
 serde_yaml_ng.workspace = true

@@ -34,6 +34,6 @@ metadata:
   {{- end }}
 data:
   {{ $dash.file }}: |
-    {{- $.Files.Get (printf "dashboards/%s" $dash.file) | nindent 4 }}
+    {{- $.Files.Get (printf "dashboards/%s" $dash.file) | required (printf "missing dashboards/%s" $dash.file) | nindent 4 }}
 {{- end }}
 {{- end }}

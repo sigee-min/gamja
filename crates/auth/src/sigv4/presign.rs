@@ -400,14 +400,14 @@ pub(super) fn parse_and_validate_presigned_at(
             "missing X-Amz-Credential",
         )
     })?;
-    let parts: Vec<&str> = cred_raw.split('/').collect();
-    if parts.len() != 5 || parts[4] != "aws4_request" || parts[0].is_empty() {
-        return Err(SigV4Error::new(
+    let scope = contracts::sigv4::parse_credential_scope(&cred_raw).map_err(|_| {
+        SigV4Error::new(
             SigV4ErrorKind::InvalidScope,
             "invalid presigned SigV4 credential scope",
-        ));
-    }
-    let (access_key, short_date, region, service) = (parts[0], parts[1], parts[2], parts[3]);
+        )
+    })?;
+    let (access_key, short_date, region, service) =
+        (scope.access_key, scope.date, scope.region, scope.service);
     if region != expected_region || !allowed_services.iter().any(|s| s == service) {
         return Err(SigV4Error::new(
             SigV4ErrorKind::InvalidScope,

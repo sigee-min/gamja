@@ -16,9 +16,11 @@ pub mod webauthn;
 
 pub use directory::DirectoryService;
 pub use jwks::{AwsTagsClaim, OidcClaims};
+#[cfg(any(test, feature = "test-support"))]
+pub use mail::InMemoryMailSender;
 pub use mail::{
-    EmailSettings, EmailTransportMode, HttpWebhookMailSender, InMemoryMailSender, MailMessage,
-    MailSender, SmtpTlsSender,
+    EmailSettings, EmailTransportMode, HttpWebhookMailSender, MailMessage, MailSender,
+    SmtpTlsSender,
 };
 pub use oauth::{IssueAuthCodeReq, OidcIdp};
 pub use types::{

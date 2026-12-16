@@ -27,7 +27,7 @@ replication = { path = "../../crates/replication" }
 s3 = { path = "../../crates/s3" }
 sqs = { path = "../../crates/sqs", features = ["test-support"] }
 table = { path = "../../crates/table" }
-vector = { path = "../../crates/vector" }
+vector = { path = "../../crates/vector", features = ["test-support"] }
 volume = { path = "../../crates/volume", features = ["bench-fixtures"] }
 blake3.workspace = true
 bytes.workspace = true
