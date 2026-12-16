@@ -14,6 +14,7 @@ pub(crate) use wire::extract_etag;
 use crate::{Gateway, authentication::authorize};
 use async_trait::async_trait;
 use contracts::events::{TraceCloudEvent, TraceEventData, TraceEventType};
+use contracts::notification::Document;
 use model::Result;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use std::{future::Future, pin::Pin};
@@ -28,10 +29,7 @@ pub type NotificationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Se
 
 /// Port for reading and persisting per-bucket notification rules (`_gamja.s3.notifications`).
 pub trait NotificationConfigStore: Send + Sync {
-    fn get_bucket_notification<'a>(
-        &'a self,
-        bucket: &'a str,
-    ) -> NotificationFuture<'a, Option<BucketNotificationConfig>>;
+    fn get_bucket_notification<'a>(&'a self, bucket: &'a str) -> NotificationFuture<'a, Document>;
 
     fn put_bucket_notification<'a>(
         &'a self,
@@ -63,19 +61,38 @@ pub trait FunctionEventDispatcher: Send + Sync {
     ) -> std::result::Result<(), String>;
 }
 
+/// Both PUT routes use the existing signed Function DryRun with the live owner.
+pub async fn validate_destinations(
+    dispatcher: Option<&dyn FunctionEventDispatcher>,
+    bucket: &str,
+    owner: &str,
+    cfg: &BucketNotificationConfig,
+) -> Result<()> {
+    let arn = contracts::authz::Arn::s3_bucket(bucket).to_gamja_arn();
+    let invalid = || model::Error::invalid_input("notification", "destination validation failed");
+    for rule in &cfg.function_configurations {
+        dispatcher
+            .ok_or_else(invalid)?
+            .validate_s3_trigger(&rule.function_arn, &arn, owner)
+            .await
+            .map_err(|_| invalid())?;
+    }
+    Ok(())
+}
+
 pub(crate) async fn get_bucket_notification_configuration(
     gateway: &Gateway,
     req: S3Request<GetBucketNotificationConfigurationInput>,
 ) -> S3Result<S3Response<GetBucketNotificationConfigurationOutput>> {
     authorize(&gateway.state, &req, &req.input.bucket, false)?;
-    let mut cfg = match &gateway.state.config.security.notification_store {
+    let document = match &gateway.state.config.security.notification_store {
         Some(store) => store
             .get_bucket_notification(&req.input.bucket)
             .await
-            .map_err(crate::object::storage_error)?
-            .unwrap_or_default(),
-        None => BucketNotificationConfig::default(),
+            .map_err(crate::object::storage_error)?,
+        None => Document::default(),
     };
+    let mut cfg = document.config;
     if !cfg.function_configurations.is_empty() {
         let current_gen = resolve_verified_bucket(gateway, &req.input.bucket)
             .await
@@ -84,7 +101,12 @@ pub(crate) async fn get_bucket_notification_configuration(
         cfg.function_configurations
             .retain(|r| r.bucket_generation.is_some() && r.bucket_generation == current_gen);
     }
-    Ok(S3Response::new(wire::to_s3s_output(&cfg)?))
+    let mut reply = S3Response::new(wire::to_s3s_output(&cfg)?);
+    reply.headers.insert(
+        contracts::headers::RESOURCE_REVISION,
+        document.revision.into(),
+    );
+    Ok(reply)
 }
 
 pub(crate) async fn put_bucket_notification_configuration(
@@ -101,12 +123,6 @@ pub(crate) async fn put_bucket_notification_configuration(
     // Destination ARNs are canonicalized (or rejected) by `wire::from_s3s_input`.
     let mut cfg = wire::from_s3s_input(&req.input.notification_configuration)?;
     if !cfg.function_configurations.is_empty() {
-        let Some(dispatcher) = &gateway.state.config.security.function_dispatcher else {
-            return Err(s3s::S3Error::with_message(
-                s3s::S3ErrorCode::InvalidArgument,
-                "Unable to validate the following destination configurations",
-            ));
-        };
         let verified = match resolve_verified_bucket(gateway, &req.input.bucket).await {
             Ok(v) => v,
             Err(reason) => {
@@ -124,18 +140,20 @@ pub(crate) async fn put_bucket_notification_configuration(
                 ));
             }
         };
-        let bucket_arn = contracts::authz::Arn::s3_bucket(&req.input.bucket).to_gamja_arn();
+        validate_destinations(
+            gateway.state.config.security.function_dispatcher.as_deref(),
+            &req.input.bucket,
+            &verified.owner_namespace,
+            &cfg,
+        )
+        .await
+        .map_err(|_| {
+            s3s::S3Error::with_message(
+                s3s::S3ErrorCode::InvalidArgument,
+                "Unable to validate the following destination configurations",
+            )
+        })?;
         for rule in &mut cfg.function_configurations {
-            if dispatcher
-                .validate_s3_trigger(&rule.function_arn, &bucket_arn, &verified.owner_namespace)
-                .await
-                .is_err()
-            {
-                return Err(s3s::S3Error::with_message(
-                    s3s::S3ErrorCode::InvalidArgument,
-                    "Unable to validate the following destination configurations",
-                ));
-            }
             rule.bucket_generation = Some(verified.bucket_generation.clone());
         }
     }
@@ -203,7 +221,7 @@ pub(crate) async fn emit_object_event(
     let Some(sink) = &gateway.state.config.security.notification_sink else {
         return;
     };
-    let Ok(Some(cfg)) = store.get_bucket_notification(bucket).await else {
+    let Ok(Document { config: cfg, .. }) = store.get_bucket_notification(bucket).await else {
         return;
     };
     for rule in cfg.queue_configurations {

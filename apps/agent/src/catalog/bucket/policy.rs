@@ -260,7 +260,7 @@ impl<'a> Buckets<'a> {
         };
         Ok(Self {
             catalog,
-            index: None,
+            services: None,
             plan: Some(Plan {
                 descriptor,
                 record,

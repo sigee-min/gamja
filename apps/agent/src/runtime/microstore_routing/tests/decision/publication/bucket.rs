@@ -215,7 +215,7 @@ fn hidden(cat: &Catalog, p: &Preparation) -> Result<()> {
     assert!(cat.create(ordinary()).is_err());
     if matches!(
         p.descriptor.intent.address.kind,
-        ResourceKind::BucketPolicy | ResourceKind::AutoIndex
+        ResourceKind::BucketPolicy | ResourceKind::Trigger | ResourceKind::AutoIndex
     ) && !cat.is_follower()
     {
         let contracts::containers::BucketLifecycle::Reserved(parent) =
@@ -252,7 +252,10 @@ impl PublicationParticipant for Pause<'_> {
         self.owner.prepare(p)?;
         hidden(self.catalog, p)?;
         assert_eq!(pins, self.tables.router.pinned_route_count());
-        if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
+        if matches!(
+            p.descriptor.intent.address.kind,
+            ResourceKind::AutoIndex | ResourceKind::Trigger
+        ) {
             assert!(
                 visible_owner(self.tables)?.is_some()
                     || crate::catalog::bucket::owner_source(&Arc::new(self.tables.clone()))
@@ -1428,3 +1431,5 @@ fn auto_index_delete_cannot_cross_a_concurrent_ordinary_replacement() -> Result<
     assert_eq!(t.get_table_schema_by_name(&name)?, successor);
     Ok(())
 }
+
+mod notification;

@@ -29,6 +29,7 @@ impl s3::bucket::StackPort for StackS3 {
         request: SigV4Request<'_>,
         check: AuthzRequest<'_>,
         resolve: s3::bucket::ResolveBucket,
+        dispatcher: Option<&dyn s3::notification::FunctionEventDispatcher>,
     ) -> Result<ServiceReply> {
         let allow = self
             .verifier
@@ -53,8 +54,35 @@ impl s3::bucket::StackPort for StackS3 {
         let recover = context.action == Action::Recover;
         let effect = if recover {
             Effect::Recover
-        } else if context.kind == Kind::AutoIndex {
-            let effect = if matches!(context.action, Action::Delete(_)) {
+        } else if matches!(context.kind, Kind::AutoIndex | Kind::Trigger) {
+            let effect = if context.kind == Kind::Trigger {
+                let cfg: s3::notification::BucketNotificationConfig =
+                    serde_json::from_slice(request.body)
+                        .map_err(|_| Error::invalid_input("notification", "invalid document"))?;
+                if serde_json::to_vec(&cfg).map_err(Error::backend)? != request.body {
+                    return Err(Error::Unauthorized);
+                }
+                let auth = self.authority.authorizer().clone();
+                let bucket = context.name.clone();
+                let owner =
+                    tokio::task::spawn_blocking(move || auth.store().get_bucket_owner(&bucket))
+                        .await
+                        .map_err(Error::backend)??
+                        .ok_or(Error::Unauthorized)?;
+                if Some(owner.active_instance(&context.name)?) != instance
+                    || owner.owner_namespace != principal.namespace()
+                {
+                    return Err(Error::Unauthorized);
+                }
+                s3::notification::validate_destinations(
+                    dispatcher,
+                    &context.name,
+                    &owner.owner_namespace,
+                    &cfg,
+                )
+                .await?;
+                Effect::Notification(Box::new(cfg))
+            } else if matches!(context.action, Action::Delete(_)) {
                 Effect::Delete
             } else {
                 let input: contracts::auto_rag::PutBucketAutoIndexReq =

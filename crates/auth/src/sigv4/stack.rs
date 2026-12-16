@@ -88,7 +88,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     let collection = match context.kind {
         Kind::IamRole | Kind::IamPolicy => iam_collection(context.kind)?,
         Kind::Function | Kind::FunctionCode => "/2015-03-31/functions",
-        Kind::AutoIndex => "",
+        Kind::Trigger | Kind::AutoIndex => "",
         Kind::KvCluster => "/v1/kvstore/clusters",
         Kind::RdbRole | Kind::RdbDatabase => "/Execute",
         Kind::Table | Kind::Queue | Kind::Bucket | Kind::BucketPolicy => return Ok(context),
@@ -101,7 +101,7 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     let (method, path) = match &context.action {
         _ if rdb => ("POST", collection.to_owned()),
         Action::Update(_) if context.kind == Kind::KvCluster => ("PATCH", item),
-        Action::Create if context.kind == Kind::AutoIndex => ("PUT", item),
+        Action::Create if matches!(context.kind, Kind::Trigger | Kind::AutoIndex) => ("PUT", item),
         Action::Create => ("POST", collection.to_owned()),
         Action::Update(_) => (
             "PUT",
@@ -117,7 +117,9 @@ fn signed_context(request: SigV4Request<'_>) -> Result<MutationContext> {
     if request.method != method
         || request.path != path
         || request.query
-            != if context.kind == Kind::AutoIndex {
+            != if context.kind == Kind::Trigger {
+                "notification"
+            } else if context.kind == Kind::AutoIndex {
                 "gamja-auto-index"
             } else {
                 ""
@@ -345,7 +347,9 @@ impl Authority {
             Some(self.stack_workload_epochs(&session).await?)
         };
         let arn = match kind {
-            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => Arn::s3_bucket(name),
+            Kind::Bucket | Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {
+                Arn::s3_bucket(name)
+            }
             Kind::Function | Kind::FunctionCode => {
                 Arn::function(region, caller.namespace(), name, None)
             }
@@ -371,7 +375,7 @@ impl Authority {
         // returned proof must use this same admitted observation.
         check.bucket_instance = resolve(caller, &access).await?;
         match kind {
-            Kind::BucketPolicy | Kind::AutoIndex => {
+            Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {
                 publication
                     .ok_or(Error::Unauthorized)?
                     .check_bucket_binding(check.bucket_instance.ok_or(Error::Unauthorized)?)?;

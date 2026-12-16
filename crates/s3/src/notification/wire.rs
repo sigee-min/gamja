@@ -74,13 +74,7 @@ fn corrupt_stored_destination() -> s3s::S3Error {
     )
 }
 
-/// Canonical (`arn:gamja:function:`) form of a function notification target accepted in either
-/// partition by `parse_arn`; malformed, non-function, or ESM ARNs fail closed.
-fn canonical_function_target(raw: &str) -> Option<String> {
-    let parsed = parse_arn(raw).ok()?;
-    (parsed.canonical_service() == "function" && parsed.resource.starts_with("function:"))
-        .then(|| parsed.to_gamja_arn())
-}
+use contracts::notification::canonical_function_target;
 
 /// AWS wire (`arn:aws:lambda:`) rendering of a stored function target in either partition.
 fn wire_function_target(stored: &str) -> S3Result<String> {

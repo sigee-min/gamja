@@ -93,6 +93,8 @@ pub mod stream_admission;
 pub mod upload;
 #[cfg(feature = "control")]
 pub use shield::types as security_shield;
+#[cfg(feature = "table")]
+pub mod notification;
 pub mod slab;
 #[cfg(feature = "sqs")]
 pub mod sqs;

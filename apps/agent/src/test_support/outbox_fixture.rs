@@ -76,6 +76,7 @@ pub fn put_notification_json(
     let table_id = platform.ensure_table(&s3_notifications_spec())?;
     let mut item = BTreeMap::new();
     item.insert("pk".into(), AttributeValue::S(bucket.to_owned()));
+    item.insert("revision".into(), AttributeValue::N("1".into()));
     item.insert("config_json".into(), AttributeValue::S(json));
     platform.tables().put_item(&PutItemReq {
         table_id,
