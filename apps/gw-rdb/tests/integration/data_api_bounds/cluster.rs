@@ -4,6 +4,11 @@
 
 use super::NoopRdbPort;
 use bytes::Bytes;
+use contracts::rdb::{
+    RdbBatchExecuteResp, RdbBeginTxResp, RdbCopyOutResp, RdbError, RdbErrorCode, RdbFuture,
+    RdbIsolationLevel, RdbPort, RdbQueryResult, RdbResultCap, RdbRoleAuthInfo, RdbSessionContext,
+    RdbTxId, RdbValue,
+};
 use gamja_gw_rdb::{
     auth::RdsDataVerifier,
     data_api::{
@@ -29,6 +34,81 @@ use tokio::{net::TcpListener, sync::watch};
 use zeroize::Zeroizing;
 
 const SECRET_JSON: &str = r#"{"SecretString":"{\"username\":\"app\",\"password\":\"pw\"}"}"#;
+
+/// RDB test port modeling an empty role catalog while rejecting unexpected query calls.
+struct EmptyRoleCatalogRdbPort;
+
+impl RdbPort for EmptyRoleCatalogRdbPort {
+    fn execute_statement_capped<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        params: &'a [RdbValue],
+        result_cap: Option<RdbResultCap>,
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        NoopRdbPort.execute_statement_capped(session, sql, params, result_cap)
+    }
+
+    fn batch_execute<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        param_sets: &'a [Vec<RdbValue>],
+    ) -> RdbFuture<'a, RdbBatchExecuteResp> {
+        NoopRdbPort.batch_execute(session, sql, param_sets)
+    }
+
+    fn begin_tx<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        isolation: RdbIsolationLevel,
+        read_only: bool,
+    ) -> RdbFuture<'a, RdbBeginTxResp> {
+        NoopRdbPort.begin_tx(session, isolation, read_only)
+    }
+
+    fn commit_tx<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        NoopRdbPort.commit_tx(session, tx_id)
+    }
+
+    fn rollback_tx<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        tx_id: RdbTxId,
+    ) -> RdbFuture<'a, ()> {
+        NoopRdbPort.rollback_tx(session, tx_id)
+    }
+
+    fn copy_in<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+        payload: &'a [u8],
+    ) -> RdbFuture<'a, RdbQueryResult> {
+        NoopRdbPort.copy_in(session, sql, payload)
+    }
+
+    fn copy_out<'a>(
+        &'a self,
+        session: &'a RdbSessionContext,
+        sql: &'a str,
+    ) -> RdbFuture<'a, RdbCopyOutResp> {
+        NoopRdbPort.copy_out(session, sql)
+    }
+
+    fn get_role_auth_info<'a>(
+        &'a self,
+        _cluster: &'a str,
+        role_name: &'a str,
+    ) -> RdbFuture<'a, RdbRoleAuthInfo> {
+        let msg = format!("role \"{role_name}\" does not exist");
+        Box::pin(async move { Err(RdbError::new(RdbErrorCode::InvalidPassword, msg)) })
+    }
+}
 
 /// Mock id-vault on the real id-vault listener allowlist; records each verified peer role.
 async fn mock_id_vault(
@@ -79,7 +159,7 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
         .unwrap(),
     );
     let app = RdsDataApiApp::new(
-        Arc::new(NoopRdbPort),
+        Arc::new(EmptyRoleCatalogRdbPort),
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         Some(resolver),
         DataApiOptions {
@@ -119,7 +199,7 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
         body: &body,
     };
     // Verified = SigV4 + IAM passed, the secret resolved from id-vault over mTLS, and the request
-    // reached the backend role lookup (`NoopRdbPort` knows no database roles).
+    // reached the backend role lookup (`EmptyRoleCatalogRdbPort` knows no database roles).
     assert_cluster_api_contract(
         &pki,
         addr,
