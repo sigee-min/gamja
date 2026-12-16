@@ -1104,3 +1104,624 @@ fn member_retention_index_is_exact_across_backfill_restart_and_expiry() -> Resul
     assert!(!is_branch_worm_locked(&worm.snapshot()?, id.as_str())?);
     Ok(())
 }
+
+#[test]
+fn failed_worm_seal_cleans_up_only_on_confirmed_absence_and_recovers_safely() -> Result<()> {
+    struct HookDurability<FC, FA> {
+        on_cond: Mutex<Option<FC>>,
+        on_after: Mutex<Option<FA>>,
+    }
+
+    impl<FC, FA> KvDurabilityPort for HookDurability<FC, FA>
+    where
+        FC: FnOnce() -> Result<KvCommitStatus> + Send,
+        FA: FnOnce() -> Result<()> + Send,
+    {
+        fn before_write(&self, _scope_id: u64) -> Result<()> {
+            Ok(())
+        }
+
+        fn commit_kv_ops(&self, _scope_id: u64, _encoded_ops: &[u8]) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn commit_conditional_kv_ops(
+            &self,
+            _scope_id: u64,
+            _encoded_ops: &[u8],
+        ) -> Result<KvCommitStatus> {
+            if let Some(hook) = self.on_cond.lock().take() {
+                return hook();
+            }
+            Ok(KvCommitStatus::Unbridged)
+        }
+
+        fn after_commit(&self, _scope_id: u64, _generation: u64) -> Result<()> {
+            if let Some(hook) = self.on_after.lock().take() {
+                return hook();
+            }
+            Ok(())
+        }
+    }
+
+    let exhaust_store_memory = |store: &Store| -> Vec<volume::budget::MemoryLease> {
+        let mut pressure = Vec::new();
+        for chunk in [1 << 20, 64 << 10, 4 << 10] {
+            while let Ok(lease) = store.reserve_memory(chunk) {
+                pressure.push(lease);
+            }
+        }
+        pressure
+    };
+
+    let dir = tempfile::tempdir()?;
+    // Small `max_write_operations` forces multi-batch staging for 32 inline objects (`32 + 3 > 30`).
+    let limits = Limits {
+        max_write_operations: 32,
+        ..Limits::default()
+    };
+    let pool = Arc::new(Pool::create_image(
+        dir.path().join("worm-seal-failure.img"),
+        64 << 20,
+        limits,
+    )?);
+    let store = pool.raw_store();
+    let blob = pool.blob();
+    let slab = blob.slab();
+    let fabric = blob.fabric().expect("pool must have embedded SlabFabric");
+
+    let make_req = |lock_id: &str, seed: u8, count: usize| {
+        let mut req = sample_seal_req(lock_id, 1, 10_000);
+        req.pinned_receipts = vec![PreparedReceipt {
+            dataset_id: DatasetId(7),
+            operation_id: OperationId(u128::from(seed) + 1),
+            content_hash: ChunkId([seed; 32]),
+            logical_bytes: 4096,
+        }];
+        req.objects = (0..count)
+            .map(|i| {
+                let mut payload = vec![seed.wrapping_add(i as u8); 4096];
+                let tag = format!("{lock_id}:{i:02}");
+                payload[..tag.len()].copy_from_slice(tag.as_bytes());
+                WormObjectInput::inline(
+                    1,
+                    format!("obj/{lock_id}/{i:02}"),
+                    1,
+                    payload,
+                    format!("meta-{i}").into_bytes(),
+                )
+            })
+            .collect();
+        req
+    };
+
+    // 1. Confirmed absent lock reread: multi-batch seal fails before commit -> staging + extents cleaned up.
+    let baseline_bytes = fabric.cas_index().live_bytes();
+    let req_absent = make_req("worm-fail-absent", 10, 32);
+    let worm_absent = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
+        .with_durability(Arc::new(HookDurability {
+            on_cond: Mutex::new(Some(|| {
+                Err(Error::outcome_unknown("injected seal transport failure"))
+            })),
+            on_after: Mutex::new(None::<fn() -> Result<()>>),
+        }));
+    let err = worm_absent
+        .seal_worm_snapshot(&req_absent)
+        .expect_err("injected seal failure must remain observable");
+    assert!(matches!(err, Error::OutcomeUnknown(_)));
+    assert!(store.get(&worm_lock_key("worm-fail-absent"))?.is_none());
+    assert!(
+        store
+            .scan_prefix(&worm_obj_prefix("worm-fail-absent"), None, 8)?
+            .entries
+            .is_empty(),
+        "confirmed absence must clean up unsealed worm_obj/ staging"
+    );
+    assert!(
+        store
+            .scan_prefix(&worm_rcpt_prefix("worm-fail-absent"), None, 8)?
+            .entries
+            .is_empty(),
+        "confirmed absence must clean up unsealed worm_rcpt/ staging"
+    );
+    assert_eq!(
+        fabric.cas_index().live_bytes(),
+        baseline_bytes,
+        "confirmed absence must release staged slab extents"
+    );
+    // Safe retry after recovery seals cleanly and restores 100%.
+    let sealed_absent = pool.worm_lock_store().seal_worm_snapshot(&req_absent)?;
+    assert_eq!(sealed_absent.lock_id, "worm-fail-absent");
+    assert_eq!(
+        pool.worm_lock_store()
+            .restore_from_worm_lock("worm-fail-absent")?
+            .verified_objects,
+        32
+    );
+
+    // 2a. Present lock reread (self-committed before `after_commit` failure):
+    //     both multi-batch AND fast-path must preserve staging + extents and keep error observable.
+    struct PostConditionalFail {
+        armed: AtomicBool,
+        message: &'static str,
+    }
+    impl KvDurabilityPort for PostConditionalFail {
+        fn before_write(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
+            Ok(false)
+        }
+        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
+            self.armed.store(true, Ordering::SeqCst);
+            Ok(KvCommitStatus::Unbridged)
+        }
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                return Err(Error::outcome_unknown(self.message));
+            }
+            Ok(())
+        }
+    }
+    for (lock_id, seed, count) in [
+        ("worm-fail-present-multi", 30, 32),
+        ("worm-fail-present-fast", 50, 1),
+    ] {
+        let req = make_req(lock_id, seed, count);
+        let bytes_before = fabric.cas_index().live_bytes();
+
+        let worm_present = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
+            .with_durability(Arc::new(PostConditionalFail {
+                armed: AtomicBool::new(false),
+                message: "post-commit ack lost",
+            }));
+        let err = worm_present
+            .seal_worm_snapshot(&req)
+            .expect_err("post-commit failure must remain observable");
+        assert!(matches!(err, Error::OutcomeUnknown(_)));
+        assert!(store.get(&worm_lock_key(lock_id))?.is_some());
+        assert_eq!(
+            store
+                .scan_prefix(&worm_obj_prefix(lock_id), None, 64)?
+                .entries
+                .len(),
+            count
+        );
+        assert_eq!(
+            store
+                .scan_prefix(&worm_rcpt_prefix(lock_id), None, 8)?
+                .entries
+                .len(),
+            1
+        );
+        assert!(
+            fabric.cas_index().live_bytes() > bytes_before,
+            "{lock_id}: staged extents must remain live when lock is present"
+        );
+        let restored = pool.worm_lock_store().restore_from_worm_lock(lock_id)?;
+        assert_eq!(restored.verified_objects, count);
+        // Retry after recovery replays idempotently without disturbing stored data.
+        let replayed = pool.worm_lock_store().seal_worm_snapshot(&req)?;
+        assert_eq!(replayed.lock_id, lock_id);
+        assert_eq!(
+            pool.worm_lock_store()
+                .restore_from_worm_lock(lock_id)?
+                .verified_objects,
+            count
+        );
+    }
+
+    // 2b. Present lock reread (competing writer seals `lock_id` while our seal errors):
+    //     winner's lock, staged records, and slab extents must remain completely intact.
+    let lock_id_winner = "worm-fail-competing-winner";
+    let loser_req = make_req(lock_id_winner, 70, 32);
+    let mut winner_req = make_req(lock_id_winner, 90, 2);
+    winner_req.sealed_at_ms = 12_000;
+    let pool_for_winner = Arc::clone(&pool);
+    let winner_req_clone = winner_req.clone();
+    let worm_loser = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab))
+        .with_durability(Arc::new(HookDurability {
+            on_cond: Mutex::new(Some(move || {
+                // Simulate a competing writer committing on another node/store path while our
+                // commit path encounters an uncertain transport error.
+                let winner_rec = build_and_validate_lock_record(&winner_req_clone)?;
+                let snap = pool_for_winner.raw_store().snapshot()?;
+                let sorted = sort_and_validate_objects(&winner_req_clone.objects)?;
+                let mut w_staging = Vec::new();
+                let mut w_rcpts = winner_req_clone.pinned_receipts.clone();
+                let mut w_extents = Vec::new();
+                let (obj_cnt, total_bytes, manifest_hash) = encode_worm_objects(
+                    &snap,
+                    lock_id_winner,
+                    pool_for_winner.blob().slab().as_ref(),
+                    &sorted,
+                    &mut w_staging,
+                    &mut w_rcpts,
+                    &mut w_extents,
+                )?;
+                drop(snap);
+                for rcpt in &w_rcpts {
+                    w_staging.push((
+                        worm_rcpt_key(lock_id_winner, rcpt),
+                        encode_receipt(rcpt).to_vec(),
+                    ));
+                }
+                let mut w_seal = Vec::new();
+                append_manifest_and_pin_writes(
+                    &winner_rec,
+                    obj_cnt,
+                    total_bytes,
+                    manifest_hash,
+                    &mut w_seal,
+                )?;
+                w_seal.push((
+                    worm_lock_key(lock_id_winner),
+                    encode_worm_lock(&winner_rec)?,
+                ));
+                // Replace staged objects with winner's objects and seal atomically.
+                for pfx in [
+                    worm_rcpt_prefix(lock_id_winner),
+                    worm_obj_prefix(lock_id_winner),
+                ] {
+                    commit::delete_prefix_batches(
+                        &pool_for_winner.raw_store(),
+                        &contracts::storage::NoopKvDurabilityPort,
+                        &pfx,
+                    )?;
+                }
+                commit::write_kv_batches(
+                    &pool_for_winner.raw_store(),
+                    &contracts::storage::NoopKvDurabilityPort,
+                    &w_staging,
+                )?;
+                commit::write_kv_batches(
+                    &pool_for_winner.raw_store(),
+                    &contracts::storage::NoopKvDurabilityPort,
+                    &w_seal,
+                )?;
+                Err(Error::outcome_unknown("competing write + transport error"))
+            })),
+            on_after: Mutex::new(None::<fn() -> Result<()>>),
+        }));
+    let err = worm_loser
+        .seal_worm_snapshot(&loser_req)
+        .expect_err("loser seal error must remain observable");
+    assert!(matches!(err, Error::OutcomeUnknown(_)));
+    let restored_winner = pool
+        .worm_lock_store()
+        .restore_from_worm_lock(lock_id_winner)?;
+    assert_eq!(restored_winner.verified_objects, 2);
+    assert!(
+        store
+            .get(&worm_rcpt_key(
+                lock_id_winner,
+                &winner_req.pinned_receipts[0]
+            ))?
+            .is_some(),
+        "winner's pinned receipt must remain intact"
+    );
+    assert_eq!(
+        restored_winner.objects[0].payload,
+        winner_req.objects[0]
+            .inline_payload
+            .as_ref()
+            .unwrap()
+            .as_slice()
+    );
+    // Retry with winner's request replays idempotently; loser's earlier deadline fails with Conflict.
+    assert_eq!(
+        pool.worm_lock_store()
+            .seal_worm_snapshot(&winner_req)?
+            .sealed_at_ms,
+        12_000
+    );
+    assert!(matches!(
+        pool.worm_lock_store().seal_worm_snapshot(&loser_req),
+        Err(Error::Conflict(_))
+    ));
+
+    // 3a. Failed lock reread (uncertain state) when seal DID commit:
+    //     store memory exhaustion makes `store.get(&lock_key)` return `Err(ResourceExhausted)`.
+    //     Unfixed `.ok().flatten().is_none()` treated this as absent and released live slab extents!
+    let lock_id_uncertain_committed = "worm-fail-reread-committed";
+    let req_uc = make_req(lock_id_uncertain_committed, 110, 32);
+    let held_pressure: Arc<Mutex<Vec<volume::budget::MemoryLease>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let pressure_hook = Arc::clone(&held_pressure);
+    let store_for_pressure = Arc::clone(&store);
+    struct ExhaustAfterConditional {
+        armed: AtomicBool,
+        store: Arc<Store>,
+        pressure: Arc<Mutex<Vec<volume::budget::MemoryLease>>>,
+    }
+    impl KvDurabilityPort for ExhaustAfterConditional {
+        fn before_write(&self, _: u64) -> Result<()> {
+            Ok(())
+        }
+        fn commit_kv_ops(&self, _: u64, _: &[u8]) -> Result<bool> {
+            Ok(false)
+        }
+        fn commit_conditional_kv_ops(&self, _: u64, _: &[u8]) -> Result<KvCommitStatus> {
+            self.armed.store(true, Ordering::SeqCst);
+            Ok(KvCommitStatus::Unbridged)
+        }
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let mut guard = self.pressure.lock();
+                for chunk in [1 << 20, 64 << 10, 4 << 10] {
+                    while let Ok(lease) = self.store.reserve_memory(chunk) {
+                        guard.push(lease);
+                    }
+                }
+                return Err(Error::outcome_unknown("seal ack lost + store busy"));
+            }
+            Ok(())
+        }
+    }
+    let worm_uc = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab)).with_durability(
+        Arc::new(ExhaustAfterConditional {
+            armed: AtomicBool::new(false),
+            store: store_for_pressure,
+            pressure: pressure_hook,
+        }),
+    );
+    let err = worm_uc
+        .seal_worm_snapshot(&req_uc)
+        .expect_err("uncertain seal error must remain observable");
+    assert!(matches!(err, Error::OutcomeUnknown(_)));
+    // Confirm the lock reread would indeed have failed while pressure is held.
+    assert!(matches!(
+        store.get(&worm_lock_key(lock_id_uncertain_committed)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    // Recover store availability.
+    held_pressure.lock().clear();
+    // Committed lock, staged objects, and slab extents MUST all survive intact!
+    assert!(
+        store
+            .get(&worm_lock_key(lock_id_uncertain_committed))?
+            .is_some()
+    );
+    assert_eq!(
+        store
+            .scan_prefix(&worm_obj_prefix(lock_id_uncertain_committed), None, 64)?
+            .entries
+            .len(),
+        32
+    );
+    assert_eq!(
+        store
+            .scan_prefix(&worm_rcpt_prefix(lock_id_uncertain_committed), None, 8)?
+            .entries
+            .len(),
+        1
+    );
+    let restored_uc = pool
+        .worm_lock_store()
+        .restore_from_worm_lock(lock_id_uncertain_committed)?;
+    assert_eq!(restored_uc.verified_objects, 32);
+    assert_eq!(
+        restored_uc.objects[0].payload,
+        req_uc.objects[0]
+            .inline_payload
+            .as_ref()
+            .unwrap()
+            .as_slice()
+    );
+    // Safe idempotent retry after recovery.
+    assert_eq!(
+        pool.worm_lock_store().seal_worm_snapshot(&req_uc)?.lock_id,
+        lock_id_uncertain_committed
+    );
+
+    // 3b. Failed lock reread (uncertain state) when seal did NOT commit:
+    //     staging and extents must be preserved during uncertainty, and retry after recovery
+    //     must cleanly purge unsealed leftovers and seal successfully.
+    let lock_id_uncertain_uncommitted = "worm-fail-reread-uncommitted";
+    let req_uu = make_req(lock_id_uncertain_uncommitted, 130, 32);
+    let bytes_before_uu = fabric.cas_index().live_bytes();
+    let pressure_uu: Arc<Mutex<Vec<volume::budget::MemoryLease>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let pressure_uu_hook = Arc::clone(&pressure_uu);
+    let store_for_uu = Arc::clone(&store);
+    let worm_uu = WormLockStore::with_slab(Arc::clone(&store), Arc::clone(slab)).with_durability(
+        Arc::new(HookDurability {
+            on_cond: Mutex::new(Some(move || {
+                *pressure_uu_hook.lock() = exhaust_store_memory(&store_for_uu);
+                Err(Error::outcome_unknown("seal failed + store busy"))
+            })),
+            on_after: Mutex::new(None::<fn() -> Result<()>>),
+        }),
+    );
+    let err = worm_uu
+        .seal_worm_snapshot(&req_uu)
+        .expect_err("uncertain uncommitted seal error must remain observable");
+    assert!(matches!(err, Error::OutcomeUnknown(_)));
+    assert!(matches!(
+        store.get(&worm_lock_key(lock_id_uncertain_uncommitted)),
+        Err(Error::ResourceExhausted(_))
+    ));
+    // Recover store availability and inspect preserved staging & extents BEFORE retry.
+    pressure_uu.lock().clear();
+    assert!(
+        store
+            .get(&worm_lock_key(lock_id_uncertain_uncommitted))?
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .scan_prefix(&worm_obj_prefix(lock_id_uncertain_uncommitted), None, 64)?
+            .entries
+            .len(),
+        32,
+        "uncertain lock reread must preserve staged worm_obj/ records"
+    );
+    assert_eq!(
+        store
+            .scan_prefix(&worm_rcpt_prefix(lock_id_uncertain_uncommitted), None, 8)?
+            .entries
+            .len(),
+        1,
+        "uncertain lock reread must preserve staged worm_rcpt/ records"
+    );
+    assert!(
+        fabric.cas_index().live_bytes() > bytes_before_uu,
+        "uncertain lock reread must preserve staged slab extents"
+    );
+    // Safe retry after recovery cleans up unsealed leftovers and seals cleanly.
+    let sealed_uu = pool.worm_lock_store().seal_worm_snapshot(&req_uu)?;
+    assert_eq!(sealed_uu.lock_id, lock_id_uncertain_uncommitted);
+    let restored_uu = pool
+        .worm_lock_store()
+        .restore_from_worm_lock(lock_id_uncertain_uncommitted)?;
+    assert_eq!(restored_uu.verified_objects, 32);
+    assert_eq!(
+        restored_uu.objects[0].payload,
+        req_uu.objects[0]
+            .inline_payload
+            .as_ref()
+            .unwrap()
+            .as_slice()
+    );
+    Ok(())
+}
+
+#[test]
+fn malformed_worm_object_entry_aborts_expiry_before_mutation_and_valid_expiry_reclaims()
+-> Result<()> {
+    use crate::branch::BranchStore;
+    use contracts::branch::{BranchId, BranchScope, CreateBranchReq};
+
+    let dir = tempfile::tempdir()?;
+    let pool = Arc::new(Pool::create_image(
+        dir.path().join("worm-expire-corrupt.img"),
+        64 << 20,
+        Limits::default(),
+    )?);
+    let store = pool.raw_store();
+    let blob = pool.blob();
+    let fabric = blob.fabric().expect("pool must have embedded SlabFabric");
+    let branches = BranchStore::new(Arc::clone(&store));
+    let worm = pool.worm_lock_store();
+
+    let branch_id = BranchId::parse("worm-exp-br")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: branch_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("ns".into()),
+        as_of: None,
+        owner: None,
+    })?;
+
+    let pinned_rcpt = PreparedReceipt {
+        dataset_id: DatasetId(3),
+        operation_id: OperationId(303),
+        content_hash: ChunkId([0x66; 32]),
+        logical_bytes: 2048,
+    };
+    let lock_id = "worm-expire-corrupt-1";
+    let base_gen = worm.capture_baseline_snapshot()?;
+    let mut req = sample_seal_req(lock_id, base_gen, 10_000);
+    req.target.branch_id = Some(branch_id.to_string());
+    req.pinned_receipts = vec![pinned_rcpt.clone()];
+    req.objects = vec![
+        WormObjectInput::inline(1, "a/first.bin", 1, vec![0xA1u8; 32 * 1024], b"m1".to_vec()),
+        WormObjectInput::inline(
+            1,
+            "b/second.bin",
+            1,
+            vec![0xB2u8; 32 * 1024],
+            b"m2".to_vec(),
+        ),
+    ];
+    let record = worm.seal_worm_snapshot(&req)?;
+
+    let obj0_key = worm_obj_key(lock_id, 0);
+    let obj1_key = worm_obj_key(lock_id, 1);
+    let obj0_raw = store.get(&obj0_key)?.expect("obj0 must exist").to_vec();
+    let obj1_raw = store.get(&obj1_key)?.expect("obj1 must exist").to_vec();
+    let entry0 = decode_worm_object_entry(&obj0_raw)?;
+    let entry1 = decode_worm_object_entry(&obj1_raw)?;
+    let tracked_extents: Vec<ExtentPtr> = entry0
+        .extents
+        .iter()
+        .chain(&entry1.extents)
+        .copied()
+        .collect();
+    assert!(tracked_extents.len() >= 2);
+    let live_bytes_sealed = fabric.cas_index().live_bytes();
+    assert!(live_bytes_sealed > 0);
+    let refcounts_before: Vec<_> = tracked_extents
+        .iter()
+        .map(|p| fabric.cas_index().inspect_entry(p.content_id))
+        .collect();
+    assert!(refcounts_before.iter().all(Option::is_some));
+
+    // Corrupt obj1 in storage so expiry's extent collection encounters an undecodable entry.
+    store.transaction(|tx| tx.put(&obj1_key, b"corrupt-worm-object-entry"))?;
+
+    let err = worm
+        .delete_or_expire_worm_lock(lock_id, record.retain_until_ms)
+        .expect_err("malformed WORM object entry must abort expired-lock deletion");
+    assert!(matches!(err, Error::Corruption(_)));
+
+    // Verify ZERO changes to lock metadata, manifest header, pin, branch lock edge, receipts,
+    // object entries, or slab extent ownership.
+    assert_eq!(worm.get_worm_lock(lock_id)?, record);
+    assert!(store.get(&worm_snap_key(lock_id))?.is_some());
+    assert!(store.get(&worm_pin_key(base_gen, lock_id))?.is_some());
+    assert!(is_branch_worm_locked(
+        &store.snapshot()?,
+        branch_id.as_str()
+    )?);
+    assert!(store.get(&worm_rcpt_key(lock_id, &pinned_rcpt))?.is_some());
+    assert_eq!(store.get(&obj0_key)?.unwrap().as_ref(), obj0_raw.as_slice());
+    assert_eq!(
+        store.get(&obj1_key)?.unwrap().as_ref(),
+        b"corrupt-worm-object-entry"
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), live_bytes_sealed);
+    for (ptr, expected) in tracked_extents.iter().zip(&refcounts_before) {
+        assert_eq!(fabric.cas_index().inspect_entry(ptr.content_id), *expected);
+    }
+
+    // Restore valid obj1: retention rule still rejects early expiry, and normal expiry reclaims all state.
+    store.transaction(|tx| tx.put(&obj1_key, &obj1_raw))?;
+    assert!(matches!(
+        worm.delete_or_expire_worm_lock(lock_id, record.retain_until_ms - 1),
+        Err(Error::Unauthorized)
+    ));
+    let expired = worm.delete_or_expire_worm_lock(lock_id, record.retain_until_ms)?;
+    assert_eq!(expired, record);
+
+    assert!(matches!(worm.get_worm_lock(lock_id), Err(Error::NotFound)));
+    assert!(store.get(&worm_snap_key(lock_id))?.is_none());
+    assert!(store.get(&worm_pin_key(base_gen, lock_id))?.is_none());
+    assert!(!is_branch_worm_locked(
+        &store.snapshot()?,
+        branch_id.as_str()
+    )?);
+    assert!(
+        store
+            .scan_prefix(&worm_rcpt_prefix(lock_id), None, 8)?
+            .entries
+            .is_empty()
+    );
+    assert!(
+        store
+            .scan_prefix(&worm_obj_prefix(lock_id), None, 8)?
+            .entries
+            .is_empty()
+    );
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
+    for ptr in &tracked_extents {
+        assert!(fabric.cas_index().inspect_entry(ptr.content_id).is_none());
+    }
+
+    // Verify physical slab compaction reclaims the released space on the real storage engine.
+    let _ = fabric.seal_active_slab()?;
+    let compact = fabric.compact()?;
+    assert!(compact.compacted_slabs >= 1);
+    assert!(compact.reclaimed_bytes > 0);
+    Ok(())
+}

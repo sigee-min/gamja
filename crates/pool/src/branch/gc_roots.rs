@@ -108,9 +108,6 @@ fn visit_overlay_receipts(
     emit: &mut dyn FnMut(RootReference) -> Result<()>,
 ) -> Result<()> {
     scan_prefix_paged(source, prefix).visit(|key, value| {
-        let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)? else {
-            return Ok(());
-        };
         let user_key = match prefix {
             keys::OVERLAY => keys::decode_branch_overlay_key(key)?.1.to_vec(),
             keys::HIST => {
@@ -122,6 +119,9 @@ fn visit_overlay_receipts(
             }
             keys::OHIST => keys::decode_branch_ohist_key(key)?.1,
             _ => return Err(Error::Corruption("invalid branch receipt keyspace".into())),
+        };
+        let OverlayHistoryEntry::Live(payload) = keys::decode_overlay_history_value(value)? else {
+            return Ok(());
         };
         match super::keys::receipt_domain(&user_key)? {
             super::keys::ReceiptDomain::Inode => {
