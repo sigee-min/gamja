@@ -55,11 +55,116 @@ pub struct LiveRdbStack {
     pub id_vault_key_pem: Vec<u8>,
     gw_tls_dir: PathBuf,
     id_vault_url: Option<String>,
+    vault: Option<FixtureVault>,
     pg_iam_ak: String,
     pg_iam_sk: String,
 }
 
+struct FixtureVault {
+    stop: tokio::sync::watch::Sender<bool>,
+    task: tokio::task::JoinHandle<model::Result<()>>,
+}
+
 impl LiveRdbStack {
+    pub async fn data_api(shards: usize, arn: &'static str) -> Self {
+        Self::data_api_with_tuning(shards, arn, None, None).await
+    }
+
+    pub async fn data_api_with_tuning(
+        shards: usize,
+        arn: &'static str,
+        memory: Option<usize>,
+        gc: Option<u64>,
+    ) -> Self {
+        let stack = Self::with_secrets(
+            shards,
+            memory,
+            gc,
+            vec![(arn, "postgres", "fixture-password")],
+        )
+        .await;
+        let mut admin = stack.connect_postgres_iam("postgres").await;
+        let result = admin
+            .simple_query("ALTER ROLE postgres PASSWORD 'fixture-password'")
+            .await;
+        assert!(result.error_sqlstate.is_none(), "{result:?}");
+        stack
+    }
+
+    pub async fn with_secrets(
+        shards: usize,
+        memory: Option<usize>,
+        gc: Option<u64>,
+        secrets: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> Self {
+        let secrets = Arc::new(secrets);
+        // Mock id-vault Secrets Manager (`X-Amz-Target: secretsmanager.GetSecretValue`) on the
+        // cluster mTLS listener gw-rdb dials as `PeerRole::GatewayRdb`.
+        let sm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sm_port = sm_listener.local_addr().unwrap().port();
+        let mut stack = Self::start_with_shards_and_tuning(
+            Some(format!("https://localhost:{sm_port}")),
+            shards,
+            memory,
+            gc,
+        )
+        .await;
+        let sm_slot = gateway_kit::http::ClusterTlsReloader::new()
+            .install_material(
+                &stack.id_vault_cert_pem,
+                &stack.id_vault_key_pem,
+                &stack.ca_pem,
+            )
+            .unwrap();
+        let handler = move |req: http::Request<hyper::body::Incoming>, _| {
+            let secrets = secrets.clone();
+            async move {
+                use http_body_util::BodyExt;
+                use serde_json::json;
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let parsed: JsonValue = serde_json::from_slice(&body).unwrap();
+                let (status, resp_body) = if let Some((arn, username, password)) = secrets
+                    .iter()
+                    .find(|(arn, _, _)| parsed["SecretId"] == *arn)
+                {
+                    let inner = json!({ "username": username, "password": password }).to_string();
+                    (
+                        http::StatusCode::OK,
+                        json!({"ARN":arn,"SecretString":inner}).to_string(),
+                    )
+                } else {
+                    (
+                        http::StatusCode::NOT_FOUND,
+                        json!({"message": "secret not found"}).to_string(),
+                    )
+                };
+                let mut resp =
+                    http::Response::new(http_body_util::Full::new(bytes::Bytes::from(resp_body)));
+                *resp.status_mut() = status;
+                resp
+            }
+        };
+        let (sm_stop, sm_stopping) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(gateway_kit::http::serve_api_http(
+            sm_listener,
+            Some(sm_slot),
+            gateway_kit::http::HttpServerConfig::api(
+                8,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(200),
+            )
+            .with_allowed_roles([gateway_kit::http::PeerRole::GatewayRdb]),
+            sm_stopping,
+            handler,
+        ));
+
+        stack.vault = Some(FixtureVault {
+            stop: sm_stop,
+            task,
+        });
+        stack
+    }
+
     pub async fn start() -> Self {
         Self::start_with_id_vault(None).await
     }
@@ -217,6 +322,7 @@ impl LiveRdbStack {
             id_vault_key_pem: ik,
             gw_tls_dir,
             id_vault_url,
+            vault: None,
             pg_iam_ak,
             pg_iam_sk,
         };
@@ -347,6 +453,10 @@ impl LiveRdbStack {
             .await
             .unwrap();
         self.gw.shutdown().await.unwrap();
+        if let Some(vault) = self.vault {
+            vault.stop.send(true).unwrap();
+            vault.task.await.unwrap().unwrap();
+        }
         drop(self.console_pool);
         drop(self.id_pool);
         drop(self.sqs_pool);

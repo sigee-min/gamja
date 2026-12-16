@@ -1,6 +1,6 @@
 //! Stateless HMAC-SHA256-authenticated RDS Data API `transactionId` token codec.
 //!
-//! Encodes `(tx_id, cluster, database, schema, user, node_hint)` into a self-contained,
+//! Encodes `(tx_id, resource_arn, database, schema, user, caller_principal, caller_namespace)` into a self-contained,
 //! tamper-proof `tx-<base64url(payload)>.<hex(hmac_sha256)>` token authenticated with a
 //! cluster-shared key derived from `auth::Authority::derive_domain_key`, allowing any
 //! stateless `gamja-gw-rdb` replica to execute, batch, commit, or roll back any transaction
@@ -19,9 +19,10 @@ use model::{
 pub const TX_TOKEN_DOMAIN: &[u8] = b"gamja-gw-rdb:data-api:tx-token:v1";
 
 const TOKEN_PREFIX: &str = "tx-";
-const TOKEN_VERSION: u8 = 2;
+const TOKEN_VERSION: u8 = 3;
 const MAX_TOKEN_CHARS: usize = 2048;
 const MAX_FIELD_BYTES: usize = 256;
+const MAX_ARN_BYTES: usize = "arn:gamja:rdb:::cluster:".len() + 64 + 63 + 128;
 
 /// Verified IAM caller identity bound to a stateless RDS Data API transaction token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,11 +35,10 @@ pub struct TxCallerIdentity<'a> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatelessTxToken {
     pub tx_id: RdbTxId,
-    pub cluster: String,
+    pub resource_arn: String,
     pub database: String,
     pub schema: String,
     pub user: String,
-    pub node_hint: String,
     pub caller_principal: String,
     pub caller_namespace: String,
 }
@@ -53,9 +53,9 @@ fn write_str(w: &mut BinaryWriter, s: &str) -> std::result::Result<(), DataApiEr
     .map_err(|_| DataApiError::bad_request("transaction token metadata field exceeds limit"))
 }
 
-fn read_str(r: &mut BinaryReader<'_>) -> std::result::Result<String, DataApiError> {
+fn read_str(r: &mut BinaryReader<'_>, limit: usize) -> std::result::Result<String, DataApiError> {
     let bytes = r
-        .read_bytes_u16(MAX_FIELD_BYTES, "rdb_tx_token_field", Endian::Big)
+        .read_bytes_u16(limit, "rdb_tx_token_field", Endian::Big)
         .map_err(|_| DataApiError::bad_request("malformed stateless transactionId payload"))?;
     String::from_utf8(bytes.to_vec())
         .map_err(|_| DataApiError::bad_request("invalid UTF-8 in transactionId payload"))
@@ -66,19 +66,27 @@ pub fn encode_tx_token(
     key: &[u8; 32],
     token: &StatelessTxToken,
 ) -> std::result::Result<String, DataApiError> {
-    if token.caller_principal.is_empty() || token.caller_namespace.is_empty() {
+    if token.user.is_empty()
+        || token.caller_principal.is_empty()
+        || token.caller_namespace.is_empty()
+    {
         return Err(DataApiError::access_denied(
-            "transaction token requires verified IAM caller principal and namespace",
+            "transaction token requires a database role and verified IAM caller",
         ));
     }
     let mut w = BinaryWriter::with_capacity(128);
     w.write_u8(TOKEN_VERSION);
     w.write_u64_be(token.tx_id.get());
-    write_str(&mut w, &token.cluster)?;
+    w.write_bytes_u16(
+        token.resource_arn.as_bytes(),
+        MAX_ARN_BYTES,
+        "rdb_tx_resource",
+        Endian::Big,
+    )
+    .map_err(|_| DataApiError::bad_request("transaction resource ARN exceeds limit"))?;
     write_str(&mut w, &token.database)?;
     write_str(&mut w, &token.schema)?;
     write_str(&mut w, &token.user)?;
-    write_str(&mut w, &token.node_hint)?;
     write_str(&mut w, &token.caller_principal)?;
     write_str(&mut w, &token.caller_namespace)?;
     let payload = w.into_bytes();
@@ -90,12 +98,12 @@ pub fn encode_tx_token(
     ))
 }
 
-/// Verify HMAC-SHA256 in constant time, decode `raw`, and assert it targets `expected_cluster`
+/// Verify HMAC-SHA256 in constant time, decode `raw`, and assert it targets `expected_resource_arn`
 /// and belongs to `expected_caller` (failing closed with `403 AccessDeniedException` on mismatch).
 pub fn decode_tx_token(
     key: &[u8; 32],
     raw: &str,
-    expected_cluster: &str,
+    expected_resource_arn: &str,
     expected_caller: TxCallerIdentity<'_>,
 ) -> std::result::Result<StatelessTxToken, DataApiError> {
     if raw.len() > MAX_TOKEN_CHARS {
@@ -138,22 +146,22 @@ pub fn decode_tx_token(
         r.read_u64_be()
             .map_err(|_| DataApiError::bad_request("truncated transactionId tx_id"))?,
     );
-    let cluster = read_str(&mut r)?;
-    let database = read_str(&mut r)?;
-    let schema = read_str(&mut r)?;
-    let user = read_str(&mut r)?;
-    let node_hint = read_str(&mut r)?;
-    let caller_principal = read_str(&mut r)?;
-    let caller_namespace = read_str(&mut r)?;
+    let resource_arn = read_str(&mut r, MAX_ARN_BYTES)?;
+    let database = read_str(&mut r, MAX_FIELD_BYTES)?;
+    let schema = read_str(&mut r, MAX_FIELD_BYTES)?;
+    let user = read_str(&mut r, MAX_FIELD_BYTES)?;
+    let caller_principal = read_str(&mut r, MAX_FIELD_BYTES)?;
+    let caller_namespace = read_str(&mut r, MAX_FIELD_BYTES)?;
     r.finish()
         .map_err(|_| DataApiError::bad_request("trailing bytes in transactionId payload"))?;
 
-    if cluster != expected_cluster {
+    if resource_arn != expected_resource_arn {
         return Err(DataApiError::bad_request(
             "transactionId does not belong to target cluster",
         ));
     }
-    if caller_principal.is_empty()
+    if user.is_empty()
+        || caller_principal.is_empty()
         || caller_namespace.is_empty()
         || !ct_eq(
             caller_principal.as_bytes(),
@@ -170,11 +178,10 @@ pub fn decode_tx_token(
     }
     Ok(StatelessTxToken {
         tx_id,
-        cluster,
+        resource_arn,
         database,
         schema,
         user,
-        node_hint,
         caller_principal,
         caller_namespace,
     })
@@ -192,31 +199,37 @@ mod tests {
             principal: "arn:aws:iam::tenant-a:user/alice",
             namespace: "tenant-a",
         };
+        let arn = "arn:gamja:rdb:us-east-1:tenant-a:cluster:default";
         let sample = StatelessTxToken {
             tx_id: RdbTxId(99),
-            cluster: "default".into(),
+            resource_arn: arn.into(),
             database: "appdb".into(),
             schema: "analytics".into(),
             user: "svc_user".into(),
-            node_hint: "agent-01".into(),
             caller_principal: owner.principal.into(),
             caller_namespace: owner.namespace.into(),
         };
         let encoded = encode_tx_token(&key, &sample).expect("encode");
         assert!(encoded.starts_with("tx-"));
 
-        let decoded = decode_tx_token(&key, &encoded, "default", owner).expect("decode");
+        let decoded = decode_tx_token(&key, &encoded, arn, owner).expect("decode");
         assert_eq!(decoded, sample);
 
         // Wrong cluster must fail closed.
-        assert!(decode_tx_token(&key, &encoded, "other-cluster", owner).is_err());
+        for other in [
+            arn.replace("default", "other-cluster"),
+            arn.replace("us-east-1", "us-east-2"),
+            arn.replace("tenant-a", "tenant-b"),
+        ] {
+            assert!(decode_tx_token(&key, &encoded, &other, owner).is_err());
+        }
 
         // Different principal in same namespace must fail closed with 403 AccessDeniedException.
         let other_user = TxCallerIdentity {
             principal: "arn:aws:iam::tenant-a:user/bob",
             namespace: "tenant-a",
         };
-        let err = decode_tx_token(&key, &encoded, "default", other_user).unwrap_err();
+        let err = decode_tx_token(&key, &encoded, arn, other_user).unwrap_err();
         assert_eq!(err.kind, DataApiErrorKind::AccessDeniedException);
 
         // Same principal in different namespace must fail closed with 403 AccessDeniedException.
@@ -224,20 +237,20 @@ mod tests {
             principal: owner.principal,
             namespace: "tenant-b",
         };
-        let err = decode_tx_token(&key, &encoded, "default", other_ns).unwrap_err();
+        let err = decode_tx_token(&key, &encoded, arn, other_ns).unwrap_err();
         assert_eq!(err.kind, DataApiErrorKind::AccessDeniedException);
 
         // Wrong HMAC key must fail closed.
-        assert!(decode_tx_token(&[0x99u8; 32], &encoded, "default", owner).is_err());
+        assert!(decode_tx_token(&[0x99u8; 32], &encoded, arn, owner).is_err());
 
         // Tampered signature must fail closed.
         let mut bad_sig = encoded.clone();
         let last = bad_sig.pop().unwrap();
         bad_sig.push(if last == 'a' { 'b' } else { 'a' });
-        assert!(decode_tx_token(&key, &bad_sig, "default", owner).is_err());
+        assert!(decode_tx_token(&key, &bad_sig, arn, owner).is_err());
 
         // Plain unsigned "tx-99" must fail closed.
-        assert!(decode_tx_token(&key, "tx-99", "default", owner).is_err());
+        assert!(decode_tx_token(&key, "tx-99", arn, owner).is_err());
 
         // Legacy v1 token without IAM binding must fail closed.
         let mut w = BinaryWriter::with_capacity(96);
@@ -255,6 +268,6 @@ mod tests {
             URL_SAFE_NO_PAD.encode(&v1_payload),
             hex_encode(&v1_mac)
         );
-        assert!(decode_tx_token(&key, &v1_raw, "default", owner).is_err());
+        assert!(decode_tx_token(&key, &v1_raw, arn, owner).is_err());
     }
 }

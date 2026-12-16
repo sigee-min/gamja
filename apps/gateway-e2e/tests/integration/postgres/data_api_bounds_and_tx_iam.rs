@@ -46,7 +46,11 @@ use zeroize::Zeroizing;
 use contracts::test_support::NoopRdbPort;
 #[tokio::test]
 async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::data_api(
+        1,
+        "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres",
+    )
+    .await;
 
     let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
     let (alice_ak, alice_sk) = mint_akia_key(&stack.authority(), "rdb-tx-alice", policy).await;
@@ -64,7 +68,11 @@ async fn data_api_rejects_cross_caller_tx_token_with_403_access_denied() {
 
 #[tokio::test]
 async fn data_api_rejects_cross_sts_session_tx_token_sharing_credential_principal() {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::data_api(
+        1,
+        "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres",
+    )
+    .await;
     let authority = stack.authority();
 
     let role_name = "rdb-tx-shared-sts-role";
@@ -316,11 +324,12 @@ async fn data_api_checks_tx_token_ownership_before_secret_resolution() {
         &tx_key,
         &StatelessTxToken {
             tx_id: RdbTxId(42),
-            cluster: "default".into(),
+            resource_arn: contracts::authz::parse_arn(resource_arn)
+                .unwrap()
+                .to_gamja_arn(),
             database: "postgres".into(),
             schema: "public".into(),
             user: "postgres".into(),
-            node_hint: String::new(),
             caller_principal: alice_uid,
             caller_namespace: alice_ns,
         },
@@ -335,7 +344,7 @@ async fn data_api_checks_tx_token_ownership_before_secret_resolution() {
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         Some(resolver.clone()),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new(tx_key),
             plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 64 * 1024,
@@ -574,13 +583,40 @@ impl RdbPort for BoundedSlotRdbPort {
         _cluster: &'a str,
         _role_name: &'a str,
     ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        Box::pin(async { Err(RdbError::internal("unexpected get_role_auth_info")) })
+        Box::pin(async {
+            Ok(RdbRoleAuthInfo {
+                role_name: "app".into(),
+                can_login: true,
+                is_superuser: false,
+                has_rds_iam: false,
+                scram_verifier: Some(contracts::rdb::hash_scram_sha256("pw").unwrap()),
+            })
+        })
     }
 }
 
 async fn read_json_body(resp: http::Response<Full<Bytes>>) -> serde_json::Value {
     let bytes = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+struct StubSecretResolver;
+
+impl SecretResolver for StubSecretResolver {
+    fn resolve_db_secret<'a>(
+        &'a self,
+        _secret_arn: &'a str,
+        _creds: &'a SecretLookupCreds,
+    ) -> Pin<
+        Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
+    > {
+        Box::pin(async {
+            Ok(ResolvedDbSecret {
+                username: "app".into(),
+                password: Zeroizing::new("pw".into()),
+            })
+        })
+    }
 }
 
 fn bounded_slot_app(
@@ -590,9 +626,9 @@ fn bounded_slot_app(
     RdsDataApiApp::new(
         backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
-        None,
+        Some(Arc::new(StubSecretResolver)),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x66u8; 32]),
             plane: PlaneIsolation::new(PlaneIsolationLimits::default_for_max_active(8)).unwrap(),
             max_body_bytes: 64 * 1024,
@@ -970,7 +1006,11 @@ async fn data_api_deferred_owner_rollback_releases_slot_after_request_cancellati
 #[tokio::test]
 async fn live_gw_rdb_denied_rollback_aborts_owner_tx_preserves_other_principal_and_allows_normal_rollback()
  {
-    let stack = LiveRdbStack::start().await;
+    let stack = LiveRdbStack::data_api(
+        1,
+        "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db",
+    )
+    .await;
     let authority = stack.authority();
     let resource_arn = "arn:aws:rds:us-east-1:000000000000:cluster:default";
     let secret_arn = "arn:aws:secretsmanager:us-east-1:000000000000:secret:app-db";
@@ -1315,7 +1355,7 @@ async fn catalog_fixture(drivers: bool) {
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(verifier)).with_stack_pool(pool)),
         Some(vault.clone()),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x44; 32]),
             plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 65536,

@@ -25,8 +25,8 @@ impl RdsDataApiApp {
         transport: FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: RollbackTransactionRequest = parse_json(&body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let target =
+            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
         let secret_arn = req
             .secret_arn
             .as_deref()
@@ -38,7 +38,7 @@ impl RdsDataApiApp {
             .verify_and_authorize_outcome(
                 data_api_sigv4_request(parts, &body),
                 iam::ROLLBACK_TRANSACTION,
-                &resource_arn,
+                &target.resource_arn,
                 secret_arn,
                 transport,
                 freshness_for_data_api_path("/RollbackTransaction"),
@@ -47,14 +47,25 @@ impl RdsDataApiApp {
         let plane_class = classify_data_api_plane("/RollbackTransaction");
         match outcome {
             RdsDataAuthzOutcome::Allowed(id) => {
+                target.require_namespace(&id.namespace)?;
                 let _plane = preauth.handoff(plane_class).map_err(data_api_plane_error)?;
                 let caller = TxCallerIdentity {
                     principal: &id.principal,
                     namespace: &id.namespace,
                 };
-                let tx_token =
-                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
-                let session = build_session(cluster, None, None, None, Some(&tx_token));
+                let tx_token = decode_tx_token(
+                    &self.tx_token_key,
+                    &req.transaction_id,
+                    &target.resource_arn,
+                    caller,
+                )?;
+                let session = build_session(
+                    target.cluster,
+                    None,
+                    None,
+                    tx_token.user.clone(),
+                    Some(&tx_token),
+                )?;
                 tokio::time::timeout(
                     self.request_timeout,
                     self.backend.rollback_tx(&session, tx_token.tx_id),
@@ -72,16 +83,26 @@ impl RdsDataApiApp {
                 namespace,
                 error,
             } => {
+                target.require_namespace(&namespace)?;
                 let caller = TxCallerIdentity {
                     principal: &principal,
                     namespace: &namespace,
                 };
-                let Ok(tx_token) =
-                    decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)
-                else {
+                let Ok(tx_token) = decode_tx_token(
+                    &self.tx_token_key,
+                    &req.transaction_id,
+                    &target.resource_arn,
+                    caller,
+                ) else {
                     return Err(error);
                 };
-                let session = build_session(cluster, None, None, None, Some(&tx_token));
+                let session = build_session(
+                    target.cluster,
+                    None,
+                    None,
+                    tx_token.user.clone(),
+                    Some(&tx_token),
+                )?;
                 let backend = Arc::clone(&self.backend);
                 let request_timeout = self.request_timeout;
                 let rollback = async move {

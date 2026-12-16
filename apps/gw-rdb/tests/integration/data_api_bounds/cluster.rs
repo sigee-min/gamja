@@ -83,7 +83,7 @@ async fn cluster_h2_listener_contract_and_id_vault_peer() {
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
         Some(resolver),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x44u8; 32]),
             plane: PlaneIsolation::new(PlaneIsolationLimits::default()).unwrap(),
             max_body_bytes: 64 * 1024,

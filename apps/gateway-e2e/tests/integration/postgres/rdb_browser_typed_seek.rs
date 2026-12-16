@@ -154,7 +154,13 @@ async fn exec_ddl(
 
 #[tokio::test]
 async fn rdb_browser_typed_cursor_seeks_uuid_and_timestamp_pks_through_gw_rdb() {
-    let stack = Arc::new(LiveRdbStack::start().await);
+    let stack = Arc::new(
+        LiveRdbStack::data_api(
+            1,
+            "arn:aws:secretsmanager:us-east-1:000000000000:secret:rdb/postgres",
+        )
+        .await,
+    );
     let policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["rds-data:*","secretsmanager:GetSecretValue"],"Resource":"*"}]}"#;
     let (ak, sk) = mint_akia_key(&stack.authority(), "rdb-typed-seek", policy).await;
     stack.sync_gw_authz();
