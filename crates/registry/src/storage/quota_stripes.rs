@@ -7,6 +7,8 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 mod leases;
+#[cfg(test)]
+mod tests;
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, KeyScalar, TableId, TableKey,
     TransactWriteAction, UpdateExpr,
@@ -71,13 +73,35 @@ fn parse_stripe_index(pk: &str) -> Option<usize> {
     (idx < QUOTA_STRIPES).then_some(idx)
 }
 
-fn read_u64(item: &contracts::table::Item, attr: &str) -> u64 {
-    item.get(attr)
-        .and_then(|v| match v {
-            AttributeValue::N(n) => n.parse::<u64>().ok(),
-            _ => None,
-        })
-        .unwrap_or(0)
+fn decode_u64(value: &AttributeValue, attr: &str) -> Result<u64> {
+    match value {
+        AttributeValue::N(raw) if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) => {
+            raw.parse::<u64>().map_err(|_| {
+                map_table_err(model::Error::corruption(format!(
+                    "invalid registry quota {attr}"
+                )))
+            })
+        }
+        _ => Err(map_table_err(model::Error::corruption(format!(
+            "corrupt registry quota {attr}"
+        )))),
+    }
+}
+
+fn read_required_u64(item: &contracts::table::Item, attr: &str) -> Result<u64> {
+    let value = item.get(attr).ok_or_else(|| {
+        map_table_err(model::Error::corruption(format!(
+            "missing registry quota {attr}"
+        )))
+    })?;
+    decode_u64(value, attr)
+}
+
+fn read_optional_u64(item: &contracts::table::Item, attr: &str) -> Result<u64> {
+    match item.get(attr) {
+        None => Ok(0),
+        Some(value) => decode_u64(value, attr),
+    }
 }
 
 fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
@@ -97,25 +121,36 @@ fn snapshot(tables: &RegistryTables, uploads_id: TableId) -> Result<Snapshot> {
             consistent_read: true,
         }],
     })?;
+    let [entry] = <[_; 1]>::try_from(resp.tables).map_err(|_| {
+        map_table_err(model::Error::corruption(
+            "invalid registry quota snapshot table count",
+        ))
+    })?;
+    if entry.table_id != uploads_id {
+        return Err(map_table_err(model::Error::corruption(
+            "mismatched registry quota snapshot table",
+        )));
+    }
+    if !entry.unprocessed_keys.is_empty() {
+        return Err(Error::busy());
+    }
     let mut leases = Vec::new();
     let mut revisions = [0; QUOTA_STRIPES];
     let mut stripes = [(0u64, 0u64); QUOTA_STRIPES];
-    for entry in resp.tables {
-        if !entry.unprocessed_keys.is_empty() {
-            return Err(Error::busy());
-        }
-        for item in entry.items {
-            let Some(AttributeValue::S(pk)) = item.get("record_kind") else {
-                continue;
-            };
-            let Some(idx) = parse_stripe_index(pk) else {
-                let (lease, rev) = super::extract_val::<leases::Lease>(&item)?;
-                leases.push((format!("{pk}/balance"), lease, rev));
-                continue;
-            };
-            revisions[idx] = read_u64(&item, "quota_revision");
-            stripes[idx] = (read_u64(&item, "uploads"), read_u64(&item, "bytes"));
-        }
+    for item in entry.items {
+        let Some(AttributeValue::S(pk)) = item.get("record_kind") else {
+            continue;
+        };
+        let Some(idx) = parse_stripe_index(pk) else {
+            let (lease, rev) = super::extract_val::<leases::Lease>(&item)?;
+            leases.push((format!("{pk}/balance"), lease, rev));
+            continue;
+        };
+        revisions[idx] = read_required_u64(&item, "quota_revision")?;
+        stripes[idx] = (
+            read_optional_u64(&item, "uploads")?,
+            read_optional_u64(&item, "bytes")?,
+        );
     }
     leases.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     Ok(Snapshot {
