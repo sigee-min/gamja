@@ -1,7 +1,7 @@
 use super::{env_cfg, sign_leaf};
 use contracts::{
     controller::PeerRole,
-    rdb::{RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
+    rdb::{RdbErrorCode, RdbIsolationLevel, RdbPort, RdbSessionContext, RdbValue},
     sqs::{CreateQueueReq, ReceiveMessageReq, SqsPort},
 };
 use gamja_agent::AgentNode;
@@ -63,6 +63,18 @@ fn rdb_rpc_extension_enforces_mtls_rbac_persists_toast_branch_and_sqs_outbox() -
             .rdb_client(addr, Duration::from_secs(10))
             .unwrap();
         let sqs = gw_sqs_pool.sqs_client().unwrap();
+
+        // Authenticate before any SQL can bootstrap this cluster.
+        let cold = rdb.get_role_auth_info("auth", "postgres").await.unwrap();
+        assert_eq!(cold.role_name, "postgres");
+        assert!(cold.can_login && cold.is_superuser && cold.has_rds_iam);
+        let warm = direct_rdb
+            .get_role_auth_info("auth", "postgres")
+            .await
+            .unwrap();
+        assert_eq!(warm, cold);
+        let missing = rdb.get_role_auth_info("auth", "missing").await.unwrap_err();
+        assert_eq!(missing.code, RdbErrorCode::InvalidPassword);
 
         let sess = RdbSessionContext::default();
         rdb.execute_statement(&sess, "CREATE EXTENSION IF NOT EXISTS vector", &[])
