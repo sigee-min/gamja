@@ -3,7 +3,7 @@
 
 use super::{
     BranchStore,
-    history_pins::{release_pins, stage_pins},
+    history_pins::{fork_timestamp_op, release_pins, stage_pins},
     query::{read_internal_state_snap, read_main_last_write_gen_snap},
     record_main_preimage_ops,
 };
@@ -383,10 +383,7 @@ impl BranchStore {
                     base_generation.to_be_bytes().to_vec(),
                 ));
             }
-            ops.push(OwnedKvOp::Put(
-                keys::fork_timestamp_key(&branch_ref),
-                Vec::new(),
-            ));
+            ops.push(fork_timestamp_op(&branch_ref));
         }
         if initialize_children {
             ops.push(OwnedKvOp::Put(

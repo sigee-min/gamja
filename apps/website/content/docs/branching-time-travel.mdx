@@ -12,8 +12,8 @@ Every bucket, table, and volume resolves through an atomic metadata root pointer
 <CowBranchDiagram />
 
 - **Zero overhead on `main`:** Production traffic on `main` reads straight from the active root snapshot with `0 ns` branching overhead, while branch mutations write strictly into an isolated delta and tombstone overlay.
-- **Read-only `as_of` time-travel:** Queries specifying a historical generation or Unix millisecond timestamp resolve against preserved pre-images and fail closed if a client attempts to mutate a historical view.
-- **Atomic three-way merge:** Compare exact added, modified, and deleted keys across branches in `O(|delta|)` time, then merge cleanly using `fast-forward`, `source-wins`, or `fail-on-conflict`.
+- **Read-only `as_of` time-travel:** Queries specifying a Unix millisecond timestamp resolve against preserved pre-images and fail closed if a client attempts to mutate a historical view.
+- **Atomic three-way merge:** Compare exact added, modified, and deleted keys across branches in `O(|delta|)` time, then merge cleanly using `fail`, `prefer-branch`, or `prefer-main`.
 
 ## Setup & usage
 
@@ -23,33 +23,34 @@ After [Compose setup](/docs/quickstart/), run the HTTPS examples from `tools/dep
 docker compose --env-file .env --profile table up -d --wait gamja-gw-table
 ```
 
-Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` from a User Portal static key with `s3:GetObject` and `gamjavector:HybridSearch`. The `gamja` CLI examples assume an enrolled operator with cluster mTLS and internal access.
+Use curl with SigV4 support. Export `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_REGION=us-east-1`. Use a static key authorized for the branch operations and their resources, `s3:GetObject` and `gamjavector:HybridSearch`. Set `GAMJA_ADDR` to the public data edge URL with a certificate trusted by the CLI. The CLI signs requests with these credentials. The Compose curl examples trust the local CA explicitly.
 
 ### 1. Fork, diff, and merge via `gamja branch`
 
 Upgrade all Controllers, Agents, gateways, Console instances and clients together. Stop writes and take a backup before the cutover. Check the stored branch catalog offline before starting the new fleet. Only GJBR02 frames with either an explicit absent owner or a qualified owner (issuer, account, subject kind and ID) are readable. GJBR01, bare subject IDs and legacy owner tags are rejected. If incompatible records exist, keep the fleet stopped and resolve them separately using verified historical ownership evidence. No branch records or Console ownership rows are automatically rewritten or deleted. A current login cannot establish historical ownership.
 
+Fork the current bucket, inspect the changes and stop on merge conflicts. For the table example, replace the RFC 3339 timestamp with one in retained history.
+
 ```sh
-# 1. Fork a 10 TB production bucket in < 1 ms (0 bytes copied)
-gamja branch create exp-rag --scope bucket:docs --parent main --json
-
-# 2. Fork a table at a specific historical Unix millisecond timestamp
-gamja branch create audit-snap --scope table:rag_docs --parent main --as-of ts:1764300000000 --json
-
-# 3. Inspect exact delta differences and merge safely
-gamja branch diff --source exp-rag --target main --json
-gamja branch merge --source exp-rag --target main --strategy fail-on-conflict --json
-
-# 4. Discard an experiment branch instantly
-gamja branch delete exp-rag --json
+gamja --output json branch create exp-rag --include s3:docs --addr "$GAMJA_ADDR"
+gamja --output json branch diff exp-rag --addr "$GAMJA_ADDR"
+gamja --output json branch merge exp-rag --strategy fail --addr "$GAMJA_ADDR"
+gamja --output json branch create audit-snap --at 2026-01-15T12:00:00Z --include table:rag_docs --addr "$GAMJA_ADDR"
+gamja --output json branch delete audit-snap --addr "$GAMJA_ADDR"
 ```
 
 ### 2. Target branches and timestamps over S3 headers
 
-Upload `dr-runbook.pdf` to the `docs` bucket first. The first GET reads the current object on `main`. For the historical GET, have the operator create a fork after the upload and share its `base_timestamp_ms`. This pins the bucket generation and records its timestamp on the server. A client clock reading alone cannot establish history on a fresh bucket. Keep the fork until the historical read completes.
+Upload `dr-runbook.pdf` to the `docs` bucket first. Run this script against the same deployment. Creating the fork pins the uploaded generation. Use the server timestamp from exactly one matching S3 member. If selection or either read fails, the script leaves the pin in place for investigation.
 
 ```sh
-AS_OF_MS=$(gamja branch create runbook-snapshot --scope bucket:docs --parent main --json | jq -er '.base_timestamp_ms')
+set -e
+snapshot=$(gamja --output json branch create runbook-snapshot --include s3:docs --addr "$GAMJA_ADDR")
+AS_OF_MS=$(printf '%s\n' "$snapshot" | jq -ser '
+  select(length == 1) | .[0].members | arrays
+  | map(select(.service == "s3" and .resource == "docs"))
+  | select(length == 1) | .[0].base_timestamp_ms
+  | numbers | select(. > 0 and isfinite and floor == .)')
 curl -fsS --cacert ./local-data-ca.crt \
   --aws-sigv4 aws:amz:us-east-1:s3 \
   --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
@@ -62,13 +63,13 @@ curl -fsS --cacert ./local-data-ca.crt \
   -H "x-gamja-branch: main" \
   -H "x-gamja-as-of: $AS_OF_MS" \
   https://localhost/docs/dr-runbook.pdf
-```
 
-When finished, the operator can release the pin with `gamja branch delete runbook-snapshot --json`.
+gamja --output json branch delete runbook-snapshot --addr "$GAMJA_ADDR"
+```
 
 ### 3. Target branches and timestamps in Table & Vector APIs
 
-Include `"BranchName"` and optional `"AsOfMs"` in DynamoDB JSON (`PutItem`, `GetItem`, `Query`, `Scan`) or Hybrid Vector search requests through the data Edge. Use the [hybrid table](/docs/tables-vector-rag/) from the Tables guide. To query a fork, substitute an existing table branch ID distinct from the bucket branch ID.
+Use `"BranchName"` for DynamoDB and Hybrid Vector requests through the data edge. For historical reads, add `"AsOfMs"` to `GetItem`, `Query`, `Scan` or Hybrid Vector search requests. Use the [hybrid table](/docs/tables-vector-rag/) from the Tables guide. To query a fork, substitute an existing table branch ID distinct from the bucket branch ID.
 
 ```sh
 curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
@@ -94,7 +95,7 @@ curl -fsS --cacert ./local-data-ca.crt https://localhost/ \
 | --- | --- | --- |
 | Branch creation | `< 1 ms` / `0` data bytes | Atomic metadata root clone across `bucket`, `table`, `volume`, or `namespace` |
 | `main` read overhead | `0 ns` | `main` bypasses branch overlay lookups directly to the committed snapshot |
-| Time-travel selectors | `latest`, `gen:<n>`, `ts:<ms>` | Historical `x-gamja-as-of` and `AsOfMs` views reject writes fail-closed |
-| Diff & merge | `fast-forward`, `source-wins`, `fail-on-conflict` | `fail-on-conflict` verifies base generation before promoting changes |
+| Time-travel selectors | `latest` or Unix milliseconds | Historical `x-gamja-as-of` and `AsOfMs` views reject writes fail-closed |
+| Diff & merge | `fail`, `prefer-branch`, `prefer-main` | `fail` stops the merge on conflicts |
 | GC protection | Base-generation pinning | Online garbage collection retains all chunks referenced by live branches |
 | Console & API parity | `/console/api/{admin,user}/branches*` | IAM-scoped per tenant Role; cross-tenant branch access denied fail-closed |
