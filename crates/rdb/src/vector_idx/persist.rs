@@ -11,7 +11,7 @@ use crate::catalog::IndexMethod;
 use contracts::{
     rdb::{RdbError, RdbResult},
     slab::{
-        ExtentPtr, SlabPort,
+        Codec, ContentId, ExtentPtr, SlabPort,
         publication::Journal,
         release_intent::{build_release_intent_entry, directory_release_items},
     },
@@ -37,15 +37,20 @@ const RECORD_VERSION: u8 = 1;
 const MAX_EXTENT_PTR_BYTES: usize = 256;
 const MAX_PK_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct VectorIndexManifest {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VectorIndexMeta {
     pub(super) method: IndexMethod,
     pub(super) metric: DistanceMetric,
     pub(super) dim: usize,
     pub(super) next_id: u64,
     pub(super) generation: u64,
-    pub(super) acquisition: Option<[u8; 32]>,
-    pub(super) dir_extent_ptr: Option<ExtentPtr>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VectorIndexManifest {
+    pub(super) meta: VectorIndexMeta,
+    pub(super) acquisition: [u8; 32],
+    pub(super) dir_extent_ptr: ExtentPtr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +70,7 @@ pub(super) struct HydratedVectorIndex {
 
 pub(super) struct DurableBuildBatch<'a> {
     pub(super) key: VectorIndexKey,
-    pub(super) manifest: &'a VectorIndexManifest,
+    pub(super) meta: VectorIndexMeta,
     pub(super) directory: &'a CentroidDirectory,
     pub(super) lists: &'a BTreeMap<PostingListId, PostingList>,
     pub(super) records: &'a [(u64, RecordMapping)],
@@ -73,7 +78,7 @@ pub(super) struct DurableBuildBatch<'a> {
 
 pub(super) struct DurableDeltaBatch<'a> {
     pub(super) key: VectorIndexKey,
-    pub(super) manifest: &'a VectorIndexManifest,
+    pub(super) meta: VectorIndexMeta,
     pub(super) directory: &'a CentroidDirectory,
     pub(super) updated_lists: &'a [PostingList],
     pub(super) deleted_list_ids: &'a [PostingListId],
@@ -156,33 +161,40 @@ fn metric_from_u8(tag: u8) -> model::Result<DistanceMetric> {
     }
 }
 
-fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
-    let dim = checked_u32_len(m.dim, "vector index dim").map_err(RdbError::from_model_error)?;
-    let mut out = Vec::with_capacity(64);
-    out.push(MANIFEST_VERSION);
-    out.push(m.method as u8);
-    out.push(metric_to_u8(m.metric));
-    out.extend_from_slice(&dim.to_be_bytes());
-    out.extend_from_slice(&m.next_id.to_be_bytes());
-    out.extend_from_slice(&m.generation.to_be_bytes());
-    match &m.dir_extent_ptr {
-        None => out.push(0),
-        Some(ptr) => {
-            let encoded = ptr.encode().map_err(RdbError::from_model_error)?;
-            let len = checked_u32_len(encoded.len(), "vector dir extent ptr")
-                .map_err(RdbError::from_model_error)?;
-            out.push(if m.acquisition.is_some() { 2 } else { 1 });
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&encoded);
-            if let Some(token) = m.acquisition {
-                out.extend_from_slice(&token);
-            }
-        }
+fn validate_dir_extent_ptr(ptr: &ExtentPtr) -> RdbResult<()> {
+    if ptr.codec == Codec::Zero || ptr.content_id == ContentId::ZERO {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "vector dir extent ptr must reference a live extent",
+        )));
     }
+    Ok(())
+}
+
+pub(super) fn encode_manifest(m: &VectorIndexManifest) -> RdbResult<Vec<u8>> {
+    validate_dir_extent_ptr(&m.dir_extent_ptr)?;
+    let dim =
+        checked_u32_len(m.meta.dim, "vector index dim").map_err(RdbError::from_model_error)?;
+    let encoded = m
+        .dir_extent_ptr
+        .encode()
+        .map_err(RdbError::from_model_error)?;
+    let len = checked_u32_len(encoded.len(), "vector dir extent ptr")
+        .map_err(RdbError::from_model_error)?;
+    let mut out = Vec::with_capacity(28 + encoded.len() + 32);
+    out.push(MANIFEST_VERSION);
+    out.push(m.meta.method as u8);
+    out.push(metric_to_u8(m.meta.metric));
+    out.extend_from_slice(&dim.to_be_bytes());
+    out.extend_from_slice(&m.meta.next_id.to_be_bytes());
+    out.extend_from_slice(&m.meta.generation.to_be_bytes());
+    out.push(2);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&encoded);
+    out.extend_from_slice(&m.acquisition);
     Ok(out)
 }
 
-fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
+pub(super) fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
     let mut cur = ByteCursor::new(bytes);
     let version = cur.read_u8().map_err(RdbError::from_model_error)?;
     if version != MANIFEST_VERSION {
@@ -199,47 +211,40 @@ fn decode_manifest(bytes: &[u8]) -> RdbResult<VectorIndexManifest> {
     let dim = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
     let next_id = cur.read_u64_be().map_err(RdbError::from_model_error)?;
     let generation = cur.read_u64_be().map_err(RdbError::from_model_error)?;
-    let has_ptr = cur.read_u8().map_err(RdbError::from_model_error)?;
-    let dir_extent_ptr = match has_ptr {
-        0 => None,
-        1 | 2 => {
-            let len = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
-            if len > MAX_EXTENT_PTR_BYTES {
-                return Err(RdbError::from_model_error(model::Error::corruption(
-                    "vector dir extent ptr exceeds bound",
-                )));
-            }
-            let raw = cur.read_slice(len).map_err(RdbError::from_model_error)?;
-            Some(ExtentPtr::decode(raw).map_err(RdbError::from_model_error)?)
-        }
-        _ => {
-            return Err(RdbError::from_model_error(model::Error::corruption(
-                "invalid vector dir extent ptr flag",
-            )));
-        }
-    };
-    let acquisition = if has_ptr == 2 {
-        Some(cur.read_bytes::<32>()?)
-    } else {
-        None
-    };
+    if cur.read_u8().map_err(RdbError::from_model_error)? != 2 {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "invalid vector dir extent ptr flag",
+        )));
+    }
+    let len = cur.read_u32_be().map_err(RdbError::from_model_error)? as usize;
+    if len > MAX_EXTENT_PTR_BYTES {
+        return Err(RdbError::from_model_error(model::Error::corruption(
+            "vector dir extent ptr exceeds bound",
+        )));
+    }
+    let raw = cur.read_slice(len).map_err(RdbError::from_model_error)?;
+    let dir_extent_ptr = ExtentPtr::decode(raw).map_err(RdbError::from_model_error)?;
+    validate_dir_extent_ptr(&dir_extent_ptr)?;
+    let acquisition = cur.read_bytes::<32>()?;
     if !cur.is_empty() {
         return Err(RdbError::from_model_error(model::Error::corruption(
             "trailing bytes in vector index manifest",
         )));
     }
     Ok(VectorIndexManifest {
-        method,
-        metric,
-        dim,
-        next_id,
-        generation,
+        meta: VectorIndexMeta {
+            method,
+            metric,
+            dim,
+            next_id,
+            generation,
+        },
         dir_extent_ptr,
         acquisition,
     })
 }
 
-pub(crate) fn directory_pointer(bytes: &[u8]) -> model::Result<Option<ExtentPtr>> {
+pub(crate) fn directory_pointer(bytes: &[u8]) -> model::Result<ExtentPtr> {
     decode_manifest(bytes)
         .map(|m| m.dir_extent_ptr)
         .map_err(|e| model::Error::corruption(e.message))
@@ -336,7 +341,7 @@ pub(super) fn persist_full_index(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
-) -> RdbResult<Option<ExtentPtr>> {
+) -> RdbResult<()> {
     drain_directory_release(batch.key, store, durability, slab)?;
     let snap = store.snapshot().map_err(RdbError::from_model_error)?;
     let pfx = index_prefix(batch.key);
@@ -358,15 +363,8 @@ pub(super) fn persist_full_index(
         owned_ops.push((record_key(batch.key, *rec_id), Some(encoded)));
     }
     publish_directory(
-        store,
-        durability,
-        slab,
-        batch.key,
-        batch.manifest.clone(),
-        &dir_bytes,
-        owned_ops,
+        store, durability, slab, batch.key, batch.meta, &dir_bytes, owned_ops,
     )
-    .map(Some)
 }
 
 /// Atomically persist incremental vector mutations (`upsert` / `delete`) and swap the
@@ -376,7 +374,7 @@ pub(super) fn persist_delta(
     store: &Store,
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
-) -> RdbResult<Option<ExtentPtr>> {
+) -> RdbResult<()> {
     let dir_bytes = batch
         .directory
         .encode()
@@ -402,15 +400,8 @@ pub(super) fn persist_delta(
         owned_ops.push((record_key(batch.key, rec_id), None));
     }
     publish_directory(
-        store,
-        durability,
-        slab,
-        batch.key,
-        batch.manifest.clone(),
-        &dir_bytes,
-        owned_ops,
+        store, durability, slab, batch.key, batch.meta, &dir_bytes, owned_ops,
     )
-    .map(Some)
 }
 
 /// Remove all persisted KV entries for `key` and release any `SlabFabric` centroid directory extent.
@@ -459,16 +450,13 @@ pub(super) fn hydrate_persisted_index(
     let Some(manifest) = read_manifest_at(&snap, key)? else {
         return Ok(None);
     };
-    let Some(ptr) = manifest.dir_extent_ptr.as_ref() else {
-        return Err(RdbError::from_model_error(model::Error::corruption(
-            "persisted vector index manifest missing SlabFabric directory pointer",
-        )));
-    };
-    let dir_bytes = slab.get(ptr).map_err(RdbError::from_model_error)?;
+    let dir_bytes = slab
+        .get(&manifest.dir_extent_ptr)
+        .map_err(RdbError::from_model_error)?;
     let directory = CentroidDirectory::decode(&dir_bytes).map_err(RdbError::from_model_error)?;
 
-    if directory.config.dim != manifest.dim
-        || directory.config.metric != manifest.metric
+    if directory.config.dim != manifest.meta.dim
+        || directory.config.metric != manifest.meta.metric
         || directory.config.nlist_target != vector::spfresh::NlistTarget::Unconfigured
     {
         return Err(
@@ -553,7 +541,7 @@ fn commit_owned_ops(
         .map_err(RdbError::from_model_error)
 }
 
-fn directory_release_prefix(key: VectorIndexKey) -> Vec<u8> {
+pub(super) fn directory_release_prefix(key: VectorIndexKey) -> Vec<u8> {
     let mut prefix = index_prefix(key);
     prefix.push(b'r');
     prefix
@@ -592,10 +580,10 @@ fn publish_directory(
     durability: &dyn KvDurabilityPort,
     slab: &dyn SlabPort,
     key: VectorIndexKey,
-    mut manifest: VectorIndexManifest,
+    meta: VectorIndexMeta,
     bytes: &[u8],
     mut edits: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-) -> RdbResult<ExtentPtr> {
+) -> RdbResult<()> {
     durability.before_write(0)?;
     drain_directory_release(key, store, durability, slab)?;
     let owner = manifest_key(key);
@@ -608,9 +596,11 @@ fn publish_directory(
     let mut write = journal.begin(&owner)?;
     let previous = store.get(&owner)?;
     let old = previous.as_deref().map(decode_manifest).transpose()?;
-    let ptr = write.put_for_owner(&journal, bytes)?;
-    manifest.dir_extent_ptr = Some(ptr);
-    manifest.acquisition = Some(write.first_token()?);
+    let manifest = VectorIndexManifest {
+        meta,
+        dir_extent_ptr: write.put_for_owner(&journal, bytes)?,
+        acquisition: write.first_token()?,
+    };
     edits.retain(|(k, _)| k != &owner);
     edits.push((owner.clone(), Some(encode_manifest(&manifest)?)));
     stage_directory_release(key, old, &mut edits)?;
@@ -624,8 +614,7 @@ fn publish_directory(
     }));
     let generation = write.publish(&journal, &ops)?;
     durability.after_commit(0, generation)?;
-    drain_directory_release(key, store, durability, slab)?;
-    Ok(ptr)
+    drain_directory_release(key, store, durability, slab)
 }
 
 fn stage_directory_release(
@@ -633,16 +622,16 @@ fn stage_directory_release(
     old: Option<VectorIndexManifest>,
     edits: &mut Vec<(Vec<u8>, Option<Vec<u8>>)>,
 ) -> RdbResult<()> {
-    if let Some(manifest) = old
-        && let Some(ptr) = manifest.dir_extent_ptr
-        && let Some((suffix, value)) =
-            build_release_intent_entry(b"rdb-vector-directory", &manifest_key(key), &[ptr])?
-    {
+    if let Some(manifest) = old {
+        let (suffix, value) = build_release_intent_entry(
+            b"rdb-vector-directory",
+            &manifest_key(key),
+            &[manifest.dir_extent_ptr],
+        )?
+        .ok_or_else(|| Error::corruption("vector dir extent ptr is not releasable"))?;
         let mut scoped = directory_release_prefix(key);
         scoped.extend_from_slice(&suffix);
-        if let Some(token) = manifest.acquisition {
-            scoped.extend_from_slice(&token);
-        }
+        scoped.extend_from_slice(&manifest.acquisition);
         edits.push((scoped, Some(value)));
     }
     Ok(())

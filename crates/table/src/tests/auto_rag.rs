@@ -40,6 +40,10 @@ fn mk_pol(
     .into_policy(1_700_000_000_000)
     .unwrap();
     policy.provider_dims = dense;
+    policy.binding = Some(
+        contracts::auto_rag::PolicyBinding::new(contracts::auto_rag::PolicyOwner::Operator)
+            .unwrap(),
+    );
     policy.source_owner = Some(contracts::auto_rag::SourceOwner {
         account_id: "team-a".into(),
         dataset: 1,
@@ -96,6 +100,9 @@ fn website_rag_policies_index_and_search_after_failover() -> Result<()> {
 
     for (dense, request) in [false, true].into_iter().zip(policies) {
         let mut policy = request.into_policy(now)?;
+        policy.binding = Some(contracts::auto_rag::PolicyBinding::new(
+            contracts::auto_rag::PolicyOwner::Operator,
+        )?);
         policy.provider_dims = dense.then_some(4);
         assert_eq!(policy.target_table, schema.name);
         assert_eq!(policy.provider_id.is_some(), dense);
@@ -673,7 +680,8 @@ fn auto_rag_metadata_mutations_invoke_bridge_and_fail_closed_when_fenced() -> Re
     let mut retry_policy = pol.clone();
     retry_policy.chunk_tokens = 512;
     retry_policy.updated_at_ms += 1;
-    healthy.upsert_policy(&retry_policy)?;
+    retry_policy.binding = Some(pol.binding.as_ref().unwrap().next_revision()?);
+    healthy.replace_policy(&retry_policy, Some(&pol))?;
 
     // 3. DLQ replay commits recovery + DLQ clear through DurabilityBridge.
     bridge.reset();

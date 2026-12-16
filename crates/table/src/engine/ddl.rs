@@ -1223,15 +1223,21 @@ mod tests {
         for (shard, engine) in cluster.primary_engines.iter().enumerate() {
             engine.create_table(&plan.schema)?;
             let old = cluster.slab.put(&[shard as u8 + 1; 4096])?;
-            let cold = cluster.slab.put(&[shard as u8 + 9; 4096])?;
+            let cold_owner = keys::meta_key(tid, b"cold_pin")?;
+            let mut write = engine.manifest_write(tid, &cold_owner)?;
+            let cold = write.put(&[shard as u8 + 9; 4096])?;
             engine.execute_write_tx(tid, &ctx, |tx| {
+                tx.manifest = Some(write);
+                tx.put(&cold_owner, &[1])
+            })?;
+            let stage_ctx = WriteContext {
+                table_id: tid,
+                kind: WriteOpKind::DeleteTable,
+            };
+            engine.execute_write_tx(tid, &stage_ctx, |tx| {
                 stage_retirement(tx, &releases, &directory, &[old])?;
-                stage_retirement(
-                    tx,
-                    &manifests,
-                    &keys::spfresh_cold_meta_key(tid, index)?,
-                    &[cold],
-                )
+                tx.delete(&cold_owner)?;
+                tx.retire_manifest(tid, &cold_owner, vec![cold])
             })?;
             engine.stage_ddl(&plan, id, &image)?;
             {

@@ -50,6 +50,7 @@ fn table_schema_with_gsi_and_vec(id: u64, name: &str) -> TableSchema {
         r#"{{
             "id": {id},
             "name": "{name}",
+            "ownership": "User",
             "key_schema": {{
                 "partition_key": {{"name": "pk", "kind": "String"}},
                 "sort_key": {{"name": "sk", "kind": "Number"}}
@@ -64,9 +65,15 @@ fn table_schema_with_gsi_and_vec(id: u64, name: &str) -> TableSchema {
             "vector_indexes": [
                 {{"name": "vec_idx", "vector_attr": "emb", "dimension": 4, "metric": "Cosine", "quantization": "Float32", "nlist": 2}}
             ],
+            "sparse_indexes": [],
+            "payload_indexes": [],
+            "multi_vector_indexes": [],
             "ttl": null,
             "throughput": {{"read_capacity_units": 0, "write_capacity_units": 0}},
-            "created_at_ms": 1700000000000
+            "created_at_ms": 1700000000000,
+            "incarnation": 0,
+            "stream_specification": null,
+            "schema_version": 0
         }}"#
     ))
 }
@@ -1627,6 +1634,7 @@ fn delta_reads(rows: i64) -> Result<()> {
             r#"{{
                 "id": {},
                 "name": "scale_tbl",
+                "ownership": "User",
                 "key_schema": {{
                     "partition_key": {{"name": "pk", "kind": "String"}},
                     "sort_key": null
@@ -1634,9 +1642,15 @@ fn delta_reads(rows: i64) -> Result<()> {
                 "lsis": [],
                 "gsis": [],
                 "vector_indexes": [],
+                "sparse_indexes": [],
+                "payload_indexes": [],
+                "multi_vector_indexes": [],
                 "ttl": null,
                 "throughput": {{"read_capacity_units": 0, "write_capacity_units": 0}},
-                "created_at_ms": 1700000000000
+                "created_at_ms": 1700000000000,
+                "incarnation": 0,
+                "stream_specification": null,
+                "schema_version": 0
             }}"#,
             tid.0
         ));
@@ -1858,6 +1872,7 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
             r#"{{
                 "id": {},
                 "name": "hist_scale_tbl",
+                "ownership": "User",
                 "key_schema": {{
                     "partition_key": {{"name": "pk", "kind": "String"}},
                     "sort_key": null
@@ -1865,9 +1880,15 @@ fn historical_diff_read_cost_scales_with_delta_independent_of_pre_base_history()
                 "lsis": [],
                 "gsis": [],
                 "vector_indexes": [],
+                "sparse_indexes": [],
+                "payload_indexes": [],
+                "multi_vector_indexes": [],
                 "ttl": null,
                 "throughput": {{"read_capacity_units": 0, "write_capacity_units": 0}},
-                "created_at_ms": 1700000000000
+                "created_at_ms": 1700000000000,
+                "incarnation": 0,
+                "stream_specification": null,
+                "schema_version": 0
             }}"#,
             tid.0
         ));

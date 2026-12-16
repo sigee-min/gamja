@@ -11,13 +11,13 @@ use crate::{
 };
 use contracts::{
     rdb::{RdbError, RdbResult},
-    slab::{ExtentPtr, SlabPort},
+    slab::SlabPort,
 };
 use parking_lot::RwLock;
 pub(crate) use persist::directory_pointer;
 use persist::{
-    DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexManifest,
-    hydrate_persisted_index, persist_delta, persist_full_index, purge_persisted_index,
+    DurableBuildBatch, DurableDeltaBatch, RecordMapping, VectorIndexMeta, hydrate_persisted_index,
+    persist_delta, persist_full_index, purge_persisted_index,
 };
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 use vector::{
@@ -85,20 +85,16 @@ struct LiveVectorIndex {
     pk_to_meta: BTreeMap<Vec<u8>, (u64, Option<PostingListId>, u64)>,
     next_id: u64,
     generation: u64,
-    /// Authoritative `SlabFabric` extent pointer for the serialized `CentroidDirectory`.
-    dir_extent_ptr: Option<ExtentPtr>,
 }
 
 impl LiveVectorIndex {
-    fn manifest(&self) -> VectorIndexManifest {
-        VectorIndexManifest {
+    fn meta(&self) -> VectorIndexMeta {
+        VectorIndexMeta {
             method: self.method,
             metric: self.metric,
             dim: self.dim,
             next_id: self.next_id,
             generation: self.generation,
-            acquisition: None,
-            dir_extent_ptr: self.dir_extent_ptr,
         }
     }
 }
@@ -173,18 +169,17 @@ impl VectorIndexRegistry {
         };
         persist::drain_directory_release(key, store, self.durability_for(store)?.as_ref(), slab)?;
         guard.entry(key).or_insert_with(|| LiveVectorIndex {
-            method: hydrated.manifest.method,
-            metric: hydrated.manifest.metric,
-            dim: hydrated.manifest.dim,
+            method: hydrated.manifest.meta.method,
+            metric: hydrated.manifest.meta.metric,
+            dim: hydrated.manifest.meta.dim,
             directory: hydrated.directory,
             storage: CachedPostingStorage {
                 lists: hydrated.lists,
             },
             id_to_pk: hydrated.id_to_pk,
             pk_to_meta: hydrated.pk_to_meta,
-            next_id: hydrated.manifest.next_id,
-            generation: hydrated.manifest.generation,
-            dir_extent_ptr: hydrated.manifest.dir_extent_ptr,
+            next_id: hydrated.manifest.meta.next_id,
+            generation: hydrated.manifest.meta.generation,
         });
         Ok(true)
     }
@@ -236,7 +231,6 @@ impl VectorIndexRegistry {
             pk_to_meta: BTreeMap::new(),
             next_id: 1,
             generation: 1,
-            dir_extent_ptr: None,
         };
         if !initial.is_empty() {
             let mut upserts = Vec::with_capacity(initial.len());
@@ -295,15 +289,15 @@ impl VectorIndexRegistry {
             ));
         }
         let durability = self.durability_for(store)?;
-        let manifest = live.manifest();
+        let index_meta = live.meta();
         // Final cancellation boundary before the non-interruptible durable
         // persistence and in-memory publication section.
         let mut indexes = self.indexes.write();
         check_deadline(None)?;
-        let new_ptr = persist_full_index(
+        persist_full_index(
             &DurableBuildBatch {
                 key,
-                manifest: &manifest,
+                meta: index_meta,
                 directory: &live.directory,
                 lists: &live.storage.lists,
                 records: &records,
@@ -315,7 +309,6 @@ impl VectorIndexRegistry {
         .inspect_err(|_| {
             indexes.remove(&key);
         })?;
-        live.dir_extent_ptr = new_ptr;
 
         indexes.insert(key, live);
         Ok(())
@@ -403,17 +396,17 @@ impl VectorIndexRegistry {
             live.next_id
         };
         let next_gen = live.generation.saturating_add(1);
-        let manifest = VectorIndexManifest {
+        let meta = VectorIndexMeta {
             dim: next_dim,
             next_id,
             generation: next_gen,
-            ..live.manifest()
+            ..live.meta()
         };
         let durability = self.durability_for(store)?;
-        let result = persist_delta(
+        if let Err(e) = persist_delta(
             &DurableDeltaBatch {
                 key,
-                manifest: &manifest,
+                meta,
                 directory: &outcome.directory,
                 updated_lists: &outcome.updated_lists,
                 deleted_list_ids: &outcome.deleted_list_ids,
@@ -423,21 +416,16 @@ impl VectorIndexRegistry {
             store,
             durability.as_ref(),
             slab,
-        );
-        let new_ptr = match result {
-            Ok(ptr) => ptr,
-            Err(e) => {
-                guard.remove(&key);
-                return Err(e);
-            }
-        };
+        ) {
+            guard.remove(&key);
+            return Err(e);
+        }
 
         live.dim = next_dim;
         live.next_id = next_id;
         live.generation = next_gen;
         live.directory = outcome.directory.clone();
         live.storage.apply(&outcome);
-        live.dir_extent_ptr = new_ptr;
         if allocated_new {
             live.id_to_pk.insert(rec_id, pk.clone());
         }
@@ -491,15 +479,15 @@ impl VectorIndexRegistry {
         let dir_ref = outcome
             .as_ref()
             .map_or(&live.directory, |out| &out.directory);
-        let manifest = VectorIndexManifest {
+        let meta = VectorIndexMeta {
             generation: next_gen,
-            ..live.manifest()
+            ..live.meta()
         };
         let durability = self.durability_for(store)?;
-        let result = persist_delta(
+        if let Err(e) = persist_delta(
             &DurableDeltaBatch {
                 key,
-                manifest: &manifest,
+                meta,
                 directory: dir_ref,
                 updated_lists: outcome
                     .as_ref()
@@ -513,19 +501,14 @@ impl VectorIndexRegistry {
             store,
             durability.as_ref(),
             slab,
-        );
-        let new_ptr = match result {
-            Ok(ptr) => ptr,
-            Err(e) => {
-                guard.remove(&key);
-                return Err(e);
-            }
-        };
+        ) {
+            guard.remove(&key);
+            return Err(e);
+        }
 
         live.pk_to_meta.remove(pk);
         live.id_to_pk.remove(&rec_id);
         live.generation = next_gen;
-        live.dir_extent_ptr = new_ptr;
         if let Some(out) = outcome {
             live.directory = out.directory.clone();
             live.storage.apply(&out);
@@ -736,8 +719,8 @@ mod tests {
                         .build_index(&meta, 4, &initial, deadline, &store, &slab)
                         .unwrap();
                     let manifest = persist::read_manifest(&store, key).unwrap().unwrap();
-                    assert_eq!(manifest.next_id, count as u64 + 1);
-                    let actual_directory = slab.get(&manifest.dir_extent_ptr.unwrap()).unwrap();
+                    assert_eq!(manifest.meta.next_id, count as u64 + 1);
+                    let actual_directory = slab.get(&manifest.dir_extent_ptr).unwrap();
                     assert_eq!(
                         actual_directory.as_ref(),
                         expected.directory.encode().unwrap()
@@ -1086,5 +1069,386 @@ mod tests {
         );
         assert_eq!(slab.live_extents(), 0);
         assert_eq!(slab.live_refcounts(), 0);
+    }
+
+    #[test]
+    fn manifest_requires_tag_2_and_exact_wire_bytes_and_rejects_obsolete_or_malformed() {
+        use contracts::slab::{
+            Codec, ContentId, ExtentPtr, ExtentRootSink, SlabId, TracedExtentRoot,
+        };
+        use persist::{VectorIndexManifest, VectorIndexMeta, decode_manifest, encode_manifest};
+
+        let ptr = ExtentPtr {
+            content_id: ContentId::from_bytes(b"deterministic-rdb-vector-dir"),
+            slab_id: SlabId(7),
+            byte_offset: 64,
+            stored_len: 128,
+            raw_len: 128,
+            codec: Codec::Raw,
+            delta_base: None,
+        };
+        let token = [0xA5u8; 32];
+        let manifest = VectorIndexManifest {
+            meta: VectorIndexMeta {
+                method: IndexMethod::Spfresh,
+                metric: DistanceMetric::Cosine,
+                dim: 16,
+                next_id: 42,
+                generation: 9,
+            },
+            acquisition: token,
+            dir_extent_ptr: ptr,
+        };
+
+        // Byte-exact check against current tag-2 wire layout.
+        let encoded_ptr = ptr.encode().unwrap();
+        let mut expected = Vec::new();
+        expected.push(1); // MANIFEST_VERSION
+        expected.push(IndexMethod::Spfresh as u8);
+        expected.push(1); // DistanceMetric::Cosine
+        expected.extend_from_slice(&16u32.to_be_bytes());
+        expected.extend_from_slice(&42u64.to_be_bytes());
+        expected.extend_from_slice(&9u64.to_be_bytes());
+        expected.push(2); // tag 2 (acquired extent ptr + 32-byte token)
+        expected.extend_from_slice(&(encoded_ptr.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&encoded_ptr);
+        expected.extend_from_slice(&token);
+
+        let actual = encode_manifest(&manifest).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(decode_manifest(&expected).unwrap(), manifest);
+        assert_eq!(directory_pointer(&expected).unwrap(), ptr);
+
+        // Obsolete tag 0 (header only, no ptr/token).
+        let mut tag0 = expected[..23].to_vec();
+        tag0.push(0);
+        assert!(decode_manifest(&tag0).is_err());
+        assert!(directory_pointer(&tag0).is_err());
+
+        // Obsolete tag 1 (ptr without 32-byte token).
+        let mut tag1 = expected[..expected.len() - 32].to_vec();
+        tag1[23] = 1;
+        assert!(decode_manifest(&tag1).is_err());
+        assert!(directory_pointer(&tag1).is_err());
+
+        // Unknown tags.
+        for bad_tag in [3u8, 255] {
+            let mut bad = expected.clone();
+            bad[23] = bad_tag;
+            assert!(decode_manifest(&bad).is_err());
+        }
+
+        // Truncated at every byte boundary and trailing byte.
+        for cut in 0..expected.len() {
+            assert!(decode_manifest(&expected[..cut]).is_err(), "cut={cut}");
+        }
+        let mut trailing = expected.clone();
+        trailing.push(0xFF);
+        assert!(decode_manifest(&trailing).is_err());
+
+        // Zero extent pointer rejected on both encode and decode.
+        let zero_manifest = VectorIndexManifest {
+            dir_extent_ptr: ExtentPtr::zero(4096),
+            ..manifest.clone()
+        };
+        assert!(encode_manifest(&zero_manifest).is_err());
+        let zero_ptr_bytes = ExtentPtr::zero(4096).encode().unwrap();
+        let mut zero_wire = expected[..24].to_vec();
+        zero_wire.extend_from_slice(&(zero_ptr_bytes.len() as u32).to_be_bytes());
+        zero_wire.extend_from_slice(&zero_ptr_bytes);
+        zero_wire.extend_from_slice(&token);
+        assert!(decode_manifest(&zero_wire).is_err());
+
+        // Hydrate and GC root scanning reject obsolete manifests without mutating store or slab.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(&dir, "obsolete_manifest.img");
+        let slab = MemSlab::default();
+        let key = (1, 77);
+        for malformed in [&tag0, &tag1] {
+            store
+                .commit_kv_ops(
+                    &[volume::KvOp::Put(&persist::manifest_key(key), malformed)],
+                    volume::DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+            let generation = store.generation().unwrap();
+            let reg = VectorIndexRegistry::new();
+            assert!(reg.hydrate_index(key, &store, &slab).is_err());
+            assert!(!reg.is_loaded(key));
+            struct NullSink;
+            impl ExtentRootSink for NullSink {
+                fn visit_extent(&mut self, _: TracedExtentRoot) -> Result<()> {
+                    Ok(())
+                }
+            }
+            let snap = store.snapshot().unwrap();
+            assert!(crate::storage::visit_rdb_snapshot_extents(&snap, &mut NullSink).is_err());
+            assert_eq!(store.generation().unwrap(), generation);
+            assert_eq!(slab.live_refcounts(), 0);
+        }
+    }
+
+    #[test]
+    fn shared_directory_extents_preserve_independent_pins_across_replacement_drop_and_restart() {
+        use contracts::slab::{CompactReport, ContentId, ExtentPtr};
+        use parking_lot::Mutex;
+
+        #[derive(Default)]
+        struct DedupMemSlab {
+            pins: contracts::test_support::TestPins,
+            inner: MemSlab,
+            by_content: Mutex<BTreeMap<ContentId, ExtentPtr>>,
+        }
+
+        impl SlabPort for DedupMemSlab {
+            contracts::test_slab_acquisitions!();
+            fn put(&self, raw: &[u8]) -> Result<ExtentPtr> {
+                let cid = ContentId::from_bytes(raw);
+                let mut map = self.by_content.lock();
+                if let Some(&ptr) = map.get(&cid)
+                    && let Ok(pinned) = self.inner.pin(&ptr)
+                {
+                    return Ok(pinned);
+                }
+                let ptr = self.inner.put(raw)?;
+                map.insert(cid, ptr);
+                Ok(ptr)
+            }
+            fn put_batch(&self, chunks: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
+                chunks.iter().map(|(raw, _)| self.put(raw)).collect()
+            }
+            fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+                self.inner.put_stream(input)
+            }
+            fn put_aligned(&self, raw: &[u8], frame: usize) -> Result<Vec<ExtentPtr>> {
+                self.inner.put_aligned(raw, frame)
+            }
+            fn pin(&self, ptr: &ExtentPtr) -> Result<ExtentPtr> {
+                self.inner.pin(ptr)
+            }
+            fn get(&self, ptr: &ExtentPtr) -> Result<bytes::Bytes> {
+                self.inner.get(ptr)
+            }
+            fn get_batch(&self, ptrs: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+                self.inner.get_batch(ptrs)
+            }
+            fn release(&self, ptr: &ExtentPtr) -> Result<()> {
+                self.inner.release(ptr)
+            }
+            fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+                let mut seen = self.pins.released.lock();
+                for &(token, ptr) in items {
+                    if seen.insert(token) {
+                        self.release(&ptr)?;
+                    }
+                }
+                Ok(())
+            }
+            fn compact(&self) -> Result<CompactReport> {
+                self.inner.compact()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let slab = DedupMemSlab::default();
+        let name = "shared_pins.img";
+        let rows = sample_vectors(8);
+        let key_a = (1, 301);
+        let key_b = (1, 302);
+
+        {
+            let store = open_test_store(&dir, name);
+            let reg = VectorIndexRegistry::new();
+            reg.build_index(
+                &test_meta(IndexMethod::Spfresh, 301),
+                4,
+                &rows,
+                None,
+                &store,
+                &slab,
+            )
+            .unwrap();
+            reg.build_index(
+                &test_meta(IndexMethod::Spfresh, 302),
+                4,
+                &rows,
+                None,
+                &store,
+                &slab,
+            )
+            .unwrap();
+            let ma = persist::read_manifest(&store, key_a).unwrap().unwrap();
+            let mb = persist::read_manifest(&store, key_b).unwrap().unwrap();
+            assert_eq!(ma.dir_extent_ptr, mb.dir_extent_ptr);
+            assert_ne!(ma.acquisition, mb.acquisition);
+            assert_eq!(slab.inner.live_extents(), 1);
+            assert_eq!(slab.inner.live_refcounts(), 2);
+        }
+
+        // Restart recovery keeps both independent pins intact.
+        {
+            let store = reopen(&dir, name);
+            let reg = VectorIndexRegistry::new();
+            assert!(reg.hydrate_index(key_a, &store, &slab).unwrap());
+            assert!(reg.hydrate_index(key_b, &store, &slab).unwrap());
+
+            // Replacement of index A retires only A's pin, leaving B's pin live.
+            reg.upsert(
+                key_a,
+                99u32.to_be_bytes().to_vec(),
+                vec![50., 50., 50., 50.],
+                &store,
+                &slab,
+            )
+            .unwrap();
+            let ma = persist::read_manifest(&store, key_a).unwrap().unwrap();
+            let mb = persist::read_manifest(&store, key_b).unwrap().unwrap();
+            assert_ne!(ma.dir_extent_ptr, mb.dir_extent_ptr);
+            assert_eq!(slab.inner.live_extents(), 2);
+            assert_eq!(slab.inner.live_refcounts(), 2);
+
+            // Dropping A leaves B intact across restart.
+            reg.drop_index(key_a, &store, &slab).unwrap();
+            assert_eq!(slab.inner.live_extents(), 1);
+            assert_eq!(slab.inner.live_refcounts(), 1);
+        }
+
+        {
+            let store = reopen(&dir, name);
+            let reg = VectorIndexRegistry::new();
+            assert!(!reg.hydrate_index(key_a, &store, &slab).unwrap());
+            assert!(reg.hydrate_index(key_b, &store, &slab).unwrap());
+            let hits = reg
+                .search_top_k(
+                    key_b,
+                    &store,
+                    &slab,
+                    VectorQueryParams {
+                        query: &[0., 0., 0., 1.],
+                        metric: DistanceMetric::L2,
+                        top_k: 3,
+                    },
+                )
+                .unwrap()
+                .unwrap();
+            assert!(!hits.is_empty());
+
+            reg.drop_index(key_b, &store, &slab).unwrap();
+            assert_eq!(rdb_kv_count(&store), 0);
+            assert_eq!(slab.inner.live_extents(), 0);
+            assert_eq!(slab.inner.live_refcounts(), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_directory_release_intent_fails_drain_without_changing_refcounts() {
+        use contracts::slab::release_intent::build_release_intent_entry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_test_store(&dir, "bad_release.img");
+        let slab = MemSlab::default();
+        let reg = VectorIndexRegistry::new();
+        let key_a = (1, 401);
+        let key_b = (1, 402);
+
+        reg.build_index(
+            &test_meta(IndexMethod::Spfresh, 401),
+            4,
+            &sample_vectors(4),
+            None,
+            &store,
+            &slab,
+        )
+        .unwrap();
+        reg.build_index(
+            &test_meta(IndexMethod::Spfresh, 402),
+            4,
+            &sample_vectors(6),
+            None,
+            &store,
+            &slab,
+        )
+        .unwrap();
+        let ma = persist::read_manifest(&store, key_a).unwrap().unwrap();
+        let mb = persist::read_manifest(&store, key_b).unwrap().unwrap();
+        assert_ne!(ma.dir_extent_ptr, mb.dir_extent_ptr);
+        assert_eq!(slab.live_refcounts(), 2);
+
+        let prefix = persist::directory_release_prefix(key_a);
+        let (intent_a, val_a) = build_release_intent_entry(
+            b"rdb-vector-directory",
+            &persist::manifest_key(key_a),
+            &[ma.dir_extent_ptr],
+        )
+        .unwrap()
+        .unwrap();
+        let (intent_b, val_b) = build_release_intent_entry(
+            b"rdb-vector-directory",
+            &persist::manifest_key(key_a),
+            &[mb.dir_extent_ptr],
+        )
+        .unwrap()
+        .unwrap();
+        let (intent_two, val_two) = build_release_intent_entry(
+            b"rdb-vector-directory",
+            &persist::manifest_key(key_a),
+            &[ma.dir_extent_ptr, mb.dir_extent_ptr],
+        )
+        .unwrap()
+        .unwrap();
+
+        let bad_cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            // Empty token (pre-acquisition format).
+            ([prefix.as_slice(), &intent_a].concat(), val_a.clone()),
+            // Wrong-size tokens (16 bytes and 33 bytes).
+            (
+                [prefix.as_slice(), &intent_a, &[0x11; 16]].concat(),
+                val_a.clone(),
+            ),
+            (
+                [prefix.as_slice(), &intent_a, &[0x22; 33]].concat(),
+                val_a.clone(),
+            ),
+            // Unowned 32-byte token.
+            (
+                [prefix.as_slice(), &intent_a, &[0xEE; 32]].concat(),
+                val_a.clone(),
+            ),
+            // Mismatched pointer (valid token for A paired with B's extent).
+            (
+                [prefix.as_slice(), &intent_b, &ma.acquisition].concat(),
+                val_b,
+            ),
+            // Multiple extents in one directory release intent.
+            (
+                [prefix.as_slice(), &intent_two, &ma.acquisition].concat(),
+                val_two,
+            ),
+        ];
+
+        for (bad_key, bad_val) in bad_cases {
+            store
+                .commit_kv_ops(
+                    &[volume::KvOp::Put(&bad_key, &bad_val)],
+                    volume::DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+            let err = persist::drain_directory_release(
+                key_a,
+                &store,
+                &contracts::storage::NoopKvDurabilityPort,
+                &slab,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, RdbErrorCode::InternalError, "{err:?}");
+            assert_eq!(slab.live_refcounts(), 2);
+            // Clean up injected row before testing the next malformed case.
+            store
+                .commit_kv_ops(
+                    &[volume::KvOp::Delete(&bad_key)],
+                    volume::DEFAULT_KV_COMMIT_TIMEOUT,
+                )
+                .unwrap();
+        }
     }
 }

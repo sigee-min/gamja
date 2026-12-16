@@ -105,7 +105,7 @@ mod tests {
     };
 
     fn sample_policy(dense: Option<&str>) -> AutoRagPolicy {
-        CreateAutoRagPolicyReq {
+        let mut policy = CreateAutoRagPolicyReq {
             policy_id: "docs-hybrid".into(),
             source_bucket: "knowledge-base".into(),
             prefix_filter: "guides/".into(),
@@ -120,7 +120,11 @@ mod tests {
             enabled: true,
         }
         .into_policy(1_700_000_000_000)
-        .unwrap()
+        .unwrap();
+        policy.binding = Some(
+            crate::auto_rag::PolicyBinding::new(crate::auto_rag::PolicyOwner::Operator).unwrap(),
+        );
+        policy
     }
 
     fn assert_versioned_sealed_contract<T: PartialEq + std::fmt::Debug>(
@@ -553,6 +557,9 @@ mod tests {
         ));
         free_form.policy_id = "caller-policy".into();
         let mut policy = free_form.into_policy(1)?;
+        policy.binding = Some(crate::auto_rag::PolicyBinding::new(
+            crate::auto_rag::PolicyOwner::User("alice".into()),
+        )?);
         policy.provider_id = Some("embed-openai".into());
         policy.include_prefixes = vec!["docs/".into()];
         policy.include_suffixes = vec![".md".into(), ".txt".into()];
@@ -566,6 +573,155 @@ mod tests {
         assert!(policy.matches_object("docs", "docs/readme.md"));
         assert!(!policy.matches_object("docs", "docs/image.png"));
         assert!(!policy.matches_object("docs", "other/readme.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn policy_codec_requires_valid_binding_and_preserves_bound_wire_format() -> Result<()> {
+        use crate::{
+            Ulid,
+            auto_rag::{PolicyBinding, PolicyOwner},
+        };
+        use model::binary::{seal_blake3_frame, verify_blake3_frame};
+
+        let inc = Ulid::from_u128(0x0195_0000_0000_0000_0000_0000_0000_0042);
+        let inc_str = inc.to_string();
+
+        // Round-trip Operator and User policies and verify exact bound v5 wire trailer bytes.
+        for (owner, expected_owner_wire) in [
+            (PolicyOwner::Operator, vec![0u8]),
+            (
+                PolicyOwner::User("alice".into()),
+                [&[1u8][..], &(5u16.to_be_bytes())[..], b"alice"].concat(),
+            ),
+        ] {
+            let mut policy = sample_policy(None);
+            policy.binding = Some(PolicyBinding {
+                owner: owner.clone(),
+                incarnation: inc,
+                revision: 7,
+            });
+            let encoded = encode_policy(&policy)?;
+            assert_eq!(decode_policy(&encoded)?, policy);
+
+            let body = verify_blake3_frame(&encoded, AUTO_RAG_POLICY_MAGIC, 2)?;
+            let mut expected_tail = vec![1u8, 0u8]; // has_binding=true, reserved_owner_flag=false
+            expected_tail.extend_from_slice(&expected_owner_wire);
+            expected_tail.extend_from_slice(&(inc_str.len() as u16).to_be_bytes());
+            expected_tail.extend_from_slice(inc_str.as_bytes());
+            expected_tail.extend_from_slice(&7u64.to_be_bytes());
+            assert!(
+                body.ends_with(&expected_tail),
+                "bound wire trailer changed for {owner:?}"
+            );
+
+            // Corrupt the persisted frame in every invalid way and confirm decode_policy rejects it.
+            let prefix_len = body.len() - expected_tail.len();
+
+            // 1. Unbound v5 frame (`has_binding = false`).
+            let mut unbound = body[..prefix_len].to_vec();
+            unbound.push(0);
+            let unbound_frame = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &unbound);
+            assert!(matches!(
+                decode_policy(&unbound_frame),
+                Err(Error::Corruption(_))
+            ));
+
+            // 2. Reserved v5 owner flag set to true.
+            let mut reserved = body.to_vec();
+            reserved[prefix_len + 1] = 1;
+            let reserved_frame = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &reserved);
+            assert!(matches!(
+                decode_policy(&reserved_frame),
+                Err(Error::Corruption(_))
+            ));
+
+            // 3. Revision 0 in persisted bytes.
+            let mut rev0 = body.to_vec();
+            let rev_start = rev0.len() - 8;
+            rev0[rev_start..].copy_from_slice(&0u64.to_be_bytes());
+            let rev0_frame = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &rev0);
+            assert!(matches!(
+                decode_policy(&rev0_frame),
+                Err(Error::Corruption(_))
+            ));
+
+            // 4. Zero ULID incarnation in persisted bytes.
+            let mut zero_inc = body.to_vec();
+            let inc_bytes = Ulid::from_u128(0).to_string();
+            let inc_start = rev_start - inc_bytes.len();
+            zero_inc[inc_start..rev_start].copy_from_slice(inc_bytes.as_bytes());
+            let zero_inc_frame = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &zero_inc);
+            assert!(matches!(
+                decode_policy(&zero_inc_frame),
+                Err(Error::Corruption(_))
+            ));
+        }
+
+        // Invalid user owner strings in persisted v5 frames must fail decode.
+        let mut user_policy = sample_policy(None);
+        user_policy.binding = Some(PolicyBinding {
+            owner: PolicyOwner::User("abc".into()),
+            incarnation: inc,
+            revision: 1,
+        });
+        let user_encoded = encode_policy(&user_policy)?;
+        let user_body = verify_blake3_frame(&user_encoded, AUTO_RAG_POLICY_MAGIC, 2)?;
+        let prefix_len = user_body.len() - (2 + 1 + 2 + 3 + 2 + inc_str.len() + 8);
+        for bad_name in ["", " bob ", "a\nb"] {
+            let mut bad_body = user_body[..prefix_len].to_vec();
+            bad_body.extend_from_slice(&[1, 0, 1]);
+            bad_body.extend_from_slice(&(bad_name.len() as u16).to_be_bytes());
+            bad_body.extend_from_slice(bad_name.as_bytes());
+            bad_body.extend_from_slice(&(inc_str.len() as u16).to_be_bytes());
+            bad_body.extend_from_slice(inc_str.as_bytes());
+            bad_body.extend_from_slice(&1u64.to_be_bytes());
+            let bad_frame = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &bad_body);
+            assert!(
+                matches!(decode_policy(&bad_frame), Err(Error::Corruption(_))),
+                "bad persisted owner {bad_name:?} must fail"
+            );
+        }
+
+        // Reject missing binding and invalid bindings on encode_policy.
+        let mut unbound_policy = sample_policy(None);
+        unbound_policy.binding = None;
+        assert!(matches!(
+            encode_policy(&unbound_policy),
+            Err(Error::Unauthorized)
+        ));
+
+        for bad_binding in [
+            PolicyBinding {
+                owner: PolicyOwner::User(String::new()),
+                incarnation: inc,
+                revision: 1,
+            },
+            PolicyBinding {
+                owner: PolicyOwner::User(" padded ".into()),
+                incarnation: inc,
+                revision: 1,
+            },
+            PolicyBinding {
+                owner: PolicyOwner::User("bad\x07owner".into()),
+                incarnation: inc,
+                revision: 1,
+            },
+            PolicyBinding {
+                owner: PolicyOwner::Operator,
+                incarnation: inc,
+                revision: 0,
+            },
+            PolicyBinding {
+                owner: PolicyOwner::Operator,
+                incarnation: Ulid::from_u128(0),
+                revision: 1,
+            },
+        ] {
+            let mut p = sample_policy(None);
+            p.binding = Some(bad_binding);
+            assert!(matches!(encode_policy(&p), Err(Error::Unauthorized)));
+        }
         Ok(())
     }
 }

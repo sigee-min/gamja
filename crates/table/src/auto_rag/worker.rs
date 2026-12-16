@@ -185,17 +185,7 @@ impl AutoRagWorker {
         })?;
         self.engine.commit_auto_rag_tx(|tx| {
             super::publication::require_idle(tx, &policy.policy_id)?;
-            if policy.binding.is_some() {
-                guard_policy(tx, &policy.policy_id, observed)?;
-            } else if tx
-                .get(&pkey)?
-                .as_deref()
-                .map(decode_policy)
-                .transpose()?
-                .is_some_and(|p| p.binding.is_some())
-            {
-                return Err(Error::Unauthorized);
-            }
+            guard_policy(tx, &policy.policy_id, observed)?;
             tx.put_auto_rag_kv(&pkey, encoded_policy)?;
             if reserve_target {
                 tx.put_auto_rag_kv(&disabled_reservation_key(&policy.policy_id), Vec::new())?;
@@ -237,7 +227,6 @@ impl AutoRagWorker {
             }
             if policy.enabled
                 && policy.source_owner.is_some()
-                && (is_bucket_auto_index_policy_id(&policy.policy_id) || policy.binding.is_some())
                 && !super::store::staged(&snap, &policy.policy_id)?
             {
                 policies.push(policy);

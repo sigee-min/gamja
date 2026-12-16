@@ -36,7 +36,7 @@ fn create_user_json(id: u64, name: &str) -> String {
     let g = ReplicaGroupId([0x21; 16]).to_hex();
     let r = ReplicaId([1; 16]).to_hex();
     format!(
-        r#"{{"cmd":"create_table","schema":{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}},"directory":{{"table_id":{id},"epoch":1,"partitions":[{{"id":{id},"table_id":{id},"start_key":[],"end_key":null,"group_id":"{g}","epoch":1}}]}},"replica_groups":[{{"group_id":"{g}","leader_replica":"{r}","term":1,"members":["{r}"],"erasure":null,"last_promotion_ms":0,"sub_quorum_fail_closed":false}}]}}"#
+        r#"{{"cmd":"create_table","schema":{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000,"incarnation":0,"stream_specification":null,"schema_version":0}},"directory":{{"table_id":{id},"epoch":1,"partitions":[{{"id":{id},"table_id":{id},"start_key":[],"end_key":null,"group_id":"{g}","epoch":1}}]}},"replica_groups":[{{"group_id":"{g}","leader_replica":"{r}","term":1,"members":["{r}"],"erasure":null,"last_promotion_ms":0,"sub_quorum_fail_closed":false}}]}}"#
     )
 }
 

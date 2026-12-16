@@ -493,7 +493,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
 
     // 2. Table branch + remote `__gamja_table_branch` RPC + `as_of` + vector/hybrid branch queries.
     let tr = node.table_runtime().unwrap();
-    tr.create_table(&j(r#"{"id":55,"name":"docs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"vec-idx","vector_attr":"emb","dimension":2,"metric":"Cosine","quantization":"Float32","nlist":2}],"sparse_indexes":[{"name":"bm25-idx","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#))?;
+    tr.create_table(&j(r#"{"id":55,"name":"docs","ownership":"User","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"vec-idx","vector_attr":"emb","dimension":2,"metric":"Cosine","quantization":"Float32","nlist":2}],"sparse_indexes":[{"name":"bm25-idx","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}"#))?;
     let mk_put = |sk: i64, body: &str, emb: [f32; 2]| PutItemReq {
         table_id: tid,
         item: BTreeMap::from([

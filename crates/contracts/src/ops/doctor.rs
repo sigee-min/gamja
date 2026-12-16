@@ -107,9 +107,7 @@ pub struct PreflightReport {
 #[serde(deny_unknown_fields)]
 pub struct ClusterFeatureGate {
     pub min_node_version: String,
-    #[serde(default)]
     pub supported_features: Vec<String>,
-    #[serde(default)]
     pub active_features: Vec<String>,
 }
 
@@ -170,4 +168,54 @@ pub struct TopologyPlanReport {
     pub policies: Vec<PlacementPolicySummary>,
     #[serde(default)]
     pub recommendations: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClusterFeatureGate;
+
+    #[test]
+    fn cluster_feature_gate_requires_all_keys_and_denies_unknown_fields() {
+        for gate in [
+            ClusterFeatureGate {
+                min_node_version: "0.1.0".into(),
+                supported_features: vec!["cluster_map_epoch_v1".into()],
+                active_features: vec!["cluster_map_epoch_v1".into()],
+            },
+            ClusterFeatureGate {
+                min_node_version: "0.1.0".into(),
+                supported_features: Vec::new(),
+                active_features: Vec::new(),
+            },
+        ] {
+            let wire = serde_json::to_string(&gate).unwrap();
+            let decoded: ClusterFeatureGate = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded, gate);
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), wire);
+        }
+
+        let full = serde_json::json!({
+            "min_node_version": "0.1.0",
+            "supported_features": [],
+            "active_features": []
+        });
+        assert!(serde_json::from_value::<ClusterFeatureGate>(full.clone()).is_ok());
+
+        for required in ["min_node_version", "supported_features", "active_features"] {
+            let mut partial = full.clone();
+            partial.as_object_mut().unwrap().remove(required).unwrap();
+            let err = serde_json::from_value::<ClusterFeatureGate>(partial).unwrap_err();
+            assert!(
+                err.to_string().contains(required),
+                "omitting {required} produced unexpected error: {err}"
+            );
+        }
+
+        let mut extra = full;
+        extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_flag".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<ClusterFeatureGate>(extra).is_err());
+    }
 }
