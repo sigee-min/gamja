@@ -82,7 +82,10 @@ impl TableClient {
         self.connection.shares_transport(&other.connection)
     }
 
-    fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
+    fn call_op<T: TryFrom<TableRpcResponse, Error = Error>>(
+        &self,
+        req: &TableRpcRequest,
+    ) -> Result<T> {
         let fenced;
         let wire_req = if self.schema_fences.is_empty() {
             req
@@ -104,7 +107,7 @@ impl TableClient {
                 .map_or(cap, |grant| cap.min(grant as usize)),
             _ => cap,
         };
-        if self.is_platform {
+        let response = if self.is_platform {
             let payload = encode_platform_rpc_request(wire_req)?;
             let raw = self.connection.raw_binary(
                 table_wire::PATH_PLATFORM_RPC,
@@ -118,19 +121,8 @@ impl TableClient {
                 .connection
                 .raw_binary(table_wire::PATH_OP, payload, response_limit)?;
             decode_rpc_response(&raw)
-        }
-    }
-
-    fn call_admin(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
-        self.call_table_rpc(table_wire::PATH_ADMIN, req)
-    }
-
-    fn call_table_rpc(&self, path: &str, req: &TableRpcRequest) -> Result<TableRpcResponse> {
-        let payload = encode_rpc_request(req)?;
-        let raw = self
-            .connection
-            .raw_binary(path, payload, MAX_WIRE_FRAME_BYTES)?;
-        decode_rpc_response(&raw)
+        }?;
+        response.try_into()
     }
 
     /// Pin split RPCs to the observed primary without modifying the pooled connection.
@@ -167,10 +159,8 @@ impl DecisionPort for TableClient {
         if !request.is_valid() {
             return Ok(DecisionReply::Rejected);
         }
-        match self.call_op(&TableRpcRequest::Decision(request.clone())) {
-            Ok(TableRpcResponse::Decision(reply)) => Ok(reply),
-            _ => Err(Error::OutcomeUnknown("decision RPC failed".into())),
-        }
+        self.call_op(&TableRpcRequest::Decision(request.clone()))
+            .map_err(|_| Error::OutcomeUnknown("decision RPC failed".into()))
     }
 }
 
@@ -180,38 +170,23 @@ fn unexpected_resp() -> Error {
 
 impl TablePort for TableClient {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-        match self.call_op(&TableRpcRequest::PutItem(req.clone()))? {
-            TableRpcResponse::PutItem(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::PutItem(req.clone()))
     }
 
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        match self.call_op(&TableRpcRequest::GetItem(req.clone()))? {
-            TableRpcResponse::GetItem(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::GetItem(req.clone()))
     }
 
     fn update_item(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        match self.call_op(&TableRpcRequest::UpdateItem(req.clone()))? {
-            TableRpcResponse::UpdateItem(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::UpdateItem(req.clone()))
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        match self.call_op(&TableRpcRequest::DeleteItem(req.clone()))? {
-            TableRpcResponse::DeleteItem(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::DeleteItem(req.clone()))
     }
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
-        match self.call_op(&TableRpcRequest::Query(req.clone()))? {
-            TableRpcResponse::Query(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::Query(req.clone()))
     }
 
     fn batch_get_snapshot(
@@ -225,62 +200,38 @@ impl TablePort for TableClient {
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        match self.call_op(&TableRpcRequest::BatchGet(req.clone()))? {
-            TableRpcResponse::BatchGet(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::BatchGet(req.clone()))
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        match self.call_op(&TableRpcRequest::BatchWrite(req.clone()))? {
-            TableRpcResponse::BatchWrite(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::BatchWrite(req.clone()))
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
-        match self.call_op(&TableRpcRequest::TransactWrite(req.clone()))? {
-            TableRpcResponse::TransactWrite(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::TransactWrite(req.clone()))
     }
 
     fn transact_write_before(&self, req: &TransactWriteReq, before_ms: u64) -> Result<()> {
-        match self.call_op(&TableRpcRequest::TransactWriteBefore(
+        self.call_op(&TableRpcRequest::TransactWriteBefore(
             req.clone(),
             before_ms,
-        ))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        ))
     }
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        match self.call_op(&TableRpcRequest::PrepareTransact(req.clone()))? {
-            TableRpcResponse::PrepareTransact(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::PrepareTransact(req.clone()))
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        match self.call_op(&TableRpcRequest::CommitTransact(*req))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::CommitTransact(*req))
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        match self.call_op(&TableRpcRequest::AbortTransact(*req))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::AbortTransact(*req))
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
-        match self.call_op(&TableRpcRequest::GetMetrics(table_id))? {
-            TableRpcResponse::Metrics(m) => Ok(m),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::GetMetrics(table_id))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TablePort>> {
@@ -290,10 +241,7 @@ impl TablePort for TableClient {
 
 impl TableScanPort for TableClient {
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        match self.call_op(&TableRpcRequest::Scan(req.clone()))? {
-            TableRpcResponse::Scan(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::Scan(req.clone()))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn TableScanPort>> {
@@ -303,31 +251,23 @@ impl TableScanPort for TableClient {
 
 impl VectorSearchPort for TableClient {
     fn vector_query(&self, req: &VectorQueryReq) -> Result<VectorQueryResp> {
-        match self.call_op(&TableRpcRequest::VectorQuery(req.clone()))? {
-            TableRpcResponse::VectorQuery(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::VectorQuery(req.clone()))
     }
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        match self.call_admin(&TableRpcRequest::CompactVectors(req.clone()))? {
-            TableRpcResponse::CompactVectors(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        let payload = encode_rpc_request(&TableRpcRequest::CompactVectors(req.clone()))?;
+        let raw =
+            self.connection
+                .raw_binary(table_wire::PATH_ADMIN, payload, MAX_WIRE_FRAME_BYTES)?;
+        decode_rpc_response(&raw)?.try_into()
     }
 
     fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        match self.call_op(&TableRpcRequest::HybridQuery(req.clone()))? {
-            TableRpcResponse::HybridQuery(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::HybridQuery(req.clone()))
     }
 
     fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        match self.call_op(&TableRpcRequest::MultiVectorQuery(req.clone()))? {
-            TableRpcResponse::MultiVectorQuery(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::MultiVectorQuery(req.clone()))
     }
 
     fn with_schema_fences(&self, fences: &[(TableId, u64)]) -> Option<Arc<dyn VectorSearchPort>> {
@@ -337,50 +277,33 @@ impl VectorSearchPort for TableClient {
 
 impl StreamConsumerPort for TableClient {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
-        match self.call_op(&TableRpcRequest::PollCdc(*req))? {
-            TableRpcResponse::PollCdc(r) => Ok(r),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::PollCdc(*req))
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
-        match self.call_op(&TableRpcRequest::ApplyGsiBatch(req.clone()))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::ApplyGsiBatch(req.clone()))
     }
 }
 
 impl PartitionDirectoryPort for TableClient {
     fn get_table_schema(&self, table_id: TableId) -> Result<TableSchema> {
-        match self.call_op(&TableRpcRequest::GetTableSchema(table_id))? {
-            TableRpcResponse::TableSchema(s) => Ok(*s),
-            _ => Err(unexpected_resp()),
-        }
+        Ok(*self.call_op::<Box<TableSchema>>(&TableRpcRequest::GetTableSchema(table_id))?)
     }
 
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        match self.call_op(&TableRpcRequest::GetTableSchemaByName(name.clone()))? {
-            TableRpcResponse::TableSchema(s) => Ok(*s),
-            _ => Err(unexpected_resp()),
-        }
+        Ok(*self
+            .call_op::<Box<TableSchema>>(&TableRpcRequest::GetTableSchemaByName(name.clone()))?)
     }
 
     fn get_directory(&self, table_id: TableId) -> Result<PartitionDirectorySnapshot> {
-        match self.call_op(&TableRpcRequest::GetDirectory(table_id))? {
-            TableRpcResponse::DirectorySnapshot(d) => Ok(d),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::GetDirectory(table_id))
     }
 
     fn route_key(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<PartitionRange> {
-        match self.call_op(&TableRpcRequest::RouteKey {
+        self.call_op(&TableRpcRequest::RouteKey {
             table_id,
             pk_bytes: pk_bytes.to_vec(),
-        })? {
-            TableRpcResponse::PartitionRange(p) => Ok(p),
-            _ => Err(unexpected_resp()),
-        }
+        })
     }
 }
 
@@ -528,37 +451,34 @@ impl TableDdlPort for TableClient {
         expected_schema_version: u64,
         update: &TableSchemaUpdate,
     ) -> Result<TableSchema> {
-        match self.call_op(&TableRpcRequest::UpdateTableSchema {
+        let schema: Box<TableSchema> = self.call_op(&TableRpcRequest::UpdateTableSchema {
             table_id,
             expected_schema_version,
             update: update.clone(),
-        })? {
-            TableRpcResponse::TableSchema(schema) if schema.id == table_id => Ok(*schema),
-            _ => Err(unexpected_resp()),
+        })?;
+        if schema.id != table_id {
+            return Err(unexpected_resp());
         }
+        Ok(*schema)
     }
 
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         spec.validate()?;
-        match self.call_op(&TableRpcRequest::CreateTable(Box::new(spec.clone())))? {
-            TableRpcResponse::TableSchema(schema) if schema.name == spec.name => Ok(*schema),
-            _ => Err(unexpected_resp()),
+        let schema: Box<TableSchema> =
+            self.call_op(&TableRpcRequest::CreateTable(Box::new(spec.clone())))?;
+        if schema.name != spec.name {
+            return Err(unexpected_resp());
         }
+        Ok(*schema)
     }
 
     fn list_tables(&self) -> Result<Vec<TableSchema>> {
-        match self.call_op(&TableRpcRequest::ListTables)? {
-            TableRpcResponse::TableList(tables) => Ok(tables),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::ListTables)
     }
 
     fn delete_table(&self, table_id: TableId) -> Result<()> {
         table_id.validate()?;
-        match self.call_op(&TableRpcRequest::DeleteTable(table_id))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
+        self.call_op(&TableRpcRequest::DeleteTable(table_id))
     }
 }
 

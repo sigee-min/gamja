@@ -388,7 +388,7 @@ impl PartitionDirectoryPort for MockTable {
 }
 impl TableDdlPort for MockTable {
     fn create_table(&self, _: &TableSpec) -> Result<TableSchema> {
-        unreachable!()
+        Ok(self.schema.clone())
     }
     fn update_table_schema(
         &self,
@@ -396,7 +396,7 @@ impl TableDdlPort for MockTable {
         _: u64,
         _: &TableSchemaUpdate,
     ) -> Result<TableSchema> {
-        unreachable!()
+        Ok(self.schema.clone())
     }
     fn list_tables(&self) -> Result<Vec<TableSchema>> {
         self.calls.fetch_add(1, Ordering::Relaxed);
@@ -851,6 +851,19 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
     );
     ctrl.drop_table_schema(tid)?;
 
+    // The mock returns its own valid schema regardless of the requested identity.
+    let spec = TableSpec::from(schema(tid, "other"));
+    assert!(matches!(
+        ctrl.create_table(&spec),
+        Err(Error::Corruption(_))
+    ));
+    let update =
+        TableSchemaUpdate::SetStreamSpecification(be.schema.stream_specification.clone().unwrap());
+    assert!(matches!(
+        ctrl.update_table_schema(TableId(2), 2, &update),
+        Err(Error::Corruption(_))
+    ));
+
     assert!(hits.load(Ordering::Relaxed) > 0);
     deny.store(true, Ordering::Release);
     assert!(matches!(
@@ -904,6 +917,8 @@ fn platform_writes_require_platform_transport_and_missing_ddl_counts_once() -> R
     assert!(matches!(user.put_item(&put), Err(Error::Unauthorized)));
     let lookup = DecisionRequest::Lookup(DecisionId::table(TransactId([3; 16])));
     let gw = gateway.table(srv.address())?;
+    let invalid = DecisionRequest::Lookup(DecisionId::table(TransactId([0; 16])));
+    assert!(matches!(gw.decision(&invalid)?, DecisionReply::Rejected));
     assert!(matches!(gw.decision(&lookup)?, DecisionReply::Absent));
     assert!(matches!(
         gw.with_platform().decision(&lookup),

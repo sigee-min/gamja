@@ -27,21 +27,16 @@ pub use platform::{
     encode_ensure_platform_tables_request, encode_platform_rpc_request,
     encode_platform_rpc_response,
 };
-pub use resp::decode_rpc_response;
+pub use resp::{TableRpcResponse, decode_rpc_response};
 
 use super::{
     dto::{
-        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
-        PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
-        TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
+        AbortTransactReq, BatchGetReq, BatchWriteReq, CommitTransactReq, CompactVectorsReq,
+        PollCdcReq, PrepareTransactReq, TransactWriteAction, TransactWriteReq, VectorQueryReq,
     },
     dto_gsi::ApplyGsiBatchReq,
-    dto_hybrid::{HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp},
-    expr::{
-        DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, PutItemReq, PutItemResp, QueryReq,
-        QueryResp, ScanReq, ScanResp, UpdateItemReq, UpdateItemResp,
-    },
+    dto_hybrid::{HybridQueryReq, MultiVectorQueryReq},
+    expr::{DeleteItemReq, GetItemReq, PutItemReq, QueryReq, ScanReq, UpdateItemReq},
     item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
@@ -138,32 +133,6 @@ impl TableRpcRequest {
             other => other,
         }
     }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum TableRpcResponse {
-    Decision(super::decision::DecisionReply),
-    PutItem(PutItemResp),
-    GetItem(GetItemResp),
-    UpdateItem(UpdateItemResp),
-    DeleteItem(DeleteItemResp),
-    Query(QueryResp),
-    Scan(ScanResp),
-    BatchGet(BatchGetResp),
-    BatchWrite(BatchWriteResp),
-    TransactWrite(TransactWriteResp),
-    PrepareTransact(PrepareTransactResp),
-    Ack,
-    VectorQuery(VectorQueryResp),
-    CompactVectors(CompactVectorsResp),
-    TableSchema(Box<TableSchema>),
-    DirectorySnapshot(PartitionDirectorySnapshot),
-    PartitionRange(PartitionRange),
-    PollCdc(PollCdcResp),
-    Metrics(TableMetricsSnapshot),
-    HybridQuery(HybridQueryResp),
-    MultiVectorQuery(MultiVectorQueryResp),
-    TableList(Vec<TableSchema>),
 }
 
 pub fn encode_attribute_value(val: &AttributeValue) -> Result<Vec<u8>> {
