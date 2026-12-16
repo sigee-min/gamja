@@ -1,6 +1,7 @@
 use super::{
     MAX_CERT_DNS_SANS, MAX_CERT_IP_SANS, MAX_ECDSA_P256_SIG_LEN, MAX_JOIN_TOKEN_TTL_SECS,
-    MAX_JOIN_TOKEN_USES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, hex16_serde, validate_node_id,
+    MAX_JOIN_TOKEN_USES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, hex16_serde, hex32_serde,
+    validate_node_id,
 };
 use crate::secret::REDACTED;
 use model::{Error, Result};
@@ -279,6 +280,202 @@ impl RevokeJoinTokenRequest {
     }
 }
 
+/// Maximum issued certificate metadata entries returned in one `/v1/ctrl/certs/list` page.
+pub const MAX_ISSUED_CERT_LIST_LIMIT: usize = 256;
+
+/// Maximum byte length accepted for an operator-supplied certificate revocation reason.
+pub const MAX_REVOKE_REASON_BYTES: usize = 256;
+
+const fn default_cert_list_limit() -> usize {
+    64
+}
+
+mod option_hex32_serde {
+    use model::hex::{decode_array_lower, encode};
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<[u8; 32]>,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serializer.serialize_some(&encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Option<[u8; 32]>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|text| {
+            decode_array_lower::<32>(&text, "expected 64 lowercase hex digits")
+                .map_err(de::Error::custom)
+        })
+        .transpose()
+    }
+}
+
+/// Public metadata for one persisted issued peer certificate (zero private key or secret material).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedCertSummary {
+    #[serde(with = "hex32_serde")]
+    pub issuer_ca_sha256_pin: [u8; 32],
+    pub serial: u64,
+    #[serde(with = "hex16_serde")]
+    pub fingerprint: [u8; 16],
+    pub role: PeerRole,
+    pub node_id: String,
+    #[serde(default)]
+    pub dns_names: Vec<String>,
+    #[serde(default)]
+    pub ip_addrs: Vec<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub revoked: bool,
+    #[serde(with = "hex32_serde")]
+    pub pubkey_sha256: [u8; 32],
+}
+
+/// Filter query for listing persisted issued peer certificate metadata (`POST /v1/ctrl/certs/list`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedCertListRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<PeerRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked: Option<bool>,
+    #[serde(default)]
+    pub after_serial: u64,
+    #[serde(default = "default_cert_list_limit")]
+    pub limit: usize,
+}
+
+impl Default for IssuedCertListRequest {
+    fn default() -> Self {
+        Self {
+            serial: None,
+            role: None,
+            node_id: None,
+            revoked: None,
+            after_serial: 0,
+            limit: default_cert_list_limit(),
+        }
+    }
+}
+
+impl IssuedCertListRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.serial == Some(0) {
+            return Err(Error::InvalidArgument(
+                "certificate serial must be nonzero".into(),
+            ));
+        }
+        if let Some(node_id) = &self.node_id {
+            validate_node_id(node_id)?;
+        }
+        if self.limit == 0 || self.limit > MAX_ISSUED_CERT_LIST_LIMIT {
+            return Err(Error::InvalidArgument(
+                "certificate list limit outside 1..=256 bound".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Public issued peer certificate metadata returned by `POST /v1/ctrl/certs/list`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IssuedCertListReply {
+    #[serde(with = "hex32_serde")]
+    pub issuer_ca_sha256_pin: [u8; 32],
+    pub certs: Vec<IssuedCertSummary>,
+    pub has_more: bool,
+}
+
+/// Request to irreversibly revoke one issued peer certificate before expiry
+/// (`POST /v1/ctrl/certs/revoke`).
+///
+/// Requires an exact match against the active cluster CA (`issuer_ca_sha256_pin`)
+/// and the persisted issuance record (`serial`, `role`, `node_id`, `fingerprint`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeCertRequest {
+    #[serde(with = "hex32_serde")]
+    pub issuer_ca_sha256_pin: [u8; 32],
+    pub serial: u64,
+    pub role: PeerRole,
+    pub node_id: String,
+    #[serde(with = "hex16_serde")]
+    pub fingerprint: [u8; 16],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl RevokeCertRequest {
+    pub fn validate(&self) -> Result<()> {
+        if self.issuer_ca_sha256_pin == [0; 32] {
+            return Err(Error::InvalidArgument(
+                "issuer CA SHA-256 pin must be nonzero".into(),
+            ));
+        }
+        if self.serial == 0 {
+            return Err(Error::InvalidArgument(
+                "certificate serial must be nonzero".into(),
+            ));
+        }
+        if self.fingerprint == [0; 16] {
+            return Err(Error::InvalidArgument(
+                "certificate fingerprint must be nonzero".into(),
+            ));
+        }
+        validate_node_id(&self.node_id)?;
+        if let Some(reason) = &self.reason {
+            let trimmed = reason.trim();
+            if trimmed.is_empty()
+                || reason.len() > MAX_REVOKE_REASON_BYTES
+                || reason.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(Error::InvalidArgument(
+                    "revocation reason must be 1..=256 printable non-control bytes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic state transition outcome for `POST /v1/ctrl/certs/revoke`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeCertStatus {
+    /// Certificate transitioned from active to revoked in this commit.
+    Revoked,
+    /// Certificate was already committed as revoked before this request.
+    AlreadyRevoked,
+}
+
+/// Committed outcome returned by `POST /v1/ctrl/certs/revoke`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeCertReply {
+    pub status: RevokeCertStatus,
+    pub cert: IssuedCertSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_seq: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "option_hex32_serde"
+    )]
+    pub audit_hash: Option<[u8; 32]>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,5 +514,96 @@ mod tests {
         assert!(issued_dbg.contains(REDACTED));
         assert!(!issued_dbg.contains("secretpayload9999"));
         assert!(!issued_dbg.contains(secret_tok));
+    }
+
+    #[test]
+    fn cert_list_and_revoke_contracts_validate_and_round_trip() {
+        let default_list: IssuedCertListRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_list, IssuedCertListRequest::default());
+        assert_eq!(default_list.limit, 64);
+        default_list.validate().unwrap();
+
+        let bad_serial = IssuedCertListRequest {
+            serial: Some(0),
+            ..Default::default()
+        };
+        assert!(bad_serial.validate().is_err());
+        let bad_limit = IssuedCertListRequest {
+            limit: MAX_ISSUED_CERT_LIST_LIMIT + 1,
+            ..Default::default()
+        };
+        assert!(bad_limit.validate().is_err());
+
+        let revoke = RevokeCertRequest {
+            issuer_ca_sha256_pin: [0xaa; 32],
+            serial: 7,
+            role: PeerRole::Agent,
+            node_id: "agent-01".into(),
+            fingerprint: [0xbb; 16],
+            reason: Some("key compromise".into()),
+        };
+        revoke.validate().unwrap();
+        let encoded = serde_json::to_value(&revoke).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RevokeCertRequest>(encoded.clone()).unwrap(),
+            revoke
+        );
+        let mut with_extra = encoded;
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<RevokeCertRequest>(with_extra).is_err());
+
+        let bad_cases = [
+            RevokeCertRequest {
+                issuer_ca_sha256_pin: [0; 32],
+                ..revoke.clone()
+            },
+            RevokeCertRequest {
+                serial: 0,
+                ..revoke.clone()
+            },
+            RevokeCertRequest {
+                fingerprint: [0; 16],
+                ..revoke.clone()
+            },
+            RevokeCertRequest {
+                reason: Some("   ".into()),
+                ..revoke.clone()
+            },
+            RevokeCertRequest {
+                reason: Some("line1\nline2".into()),
+                ..revoke.clone()
+            },
+        ];
+        for bad in bad_cases {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+
+        let reply = RevokeCertReply {
+            status: RevokeCertStatus::Revoked,
+            cert: IssuedCertSummary {
+                issuer_ca_sha256_pin: [0xaa; 32],
+                serial: 7,
+                fingerprint: [0xbb; 16],
+                role: PeerRole::Agent,
+                node_id: "agent-01".into(),
+                dns_names: vec!["agent-01.local".into()],
+                ip_addrs: vec!["127.0.0.1".into()],
+                issued_at_ms: 1_000,
+                expires_at_ms: 2_000,
+                revoked: true,
+                pubkey_sha256: [0xcc; 32],
+            },
+            audit_seq: Some(42),
+            audit_hash: Some([0xdd; 32]),
+        };
+        let encoded_reply = serde_json::to_value(&reply).unwrap();
+        assert_eq!(encoded_reply["status"], "revoked");
+        assert_eq!(
+            serde_json::from_value::<RevokeCertReply>(encoded_reply).unwrap(),
+            reply
+        );
     }
 }

@@ -65,3 +65,7 @@ observability:
     additionalLabels:
       release: kube-prometheus-stack
 ```
+
+## Peer Certificate Revocation
+
+To inspect and irreversibly revoke an issued peer certificate before expiry at `gamja-controller` (strictly `PeerRole::CliAdmin`, including the `CliAdmin`-only restriction on issuing `cli_admin` join tokens, pre-existing token cleanup, controller-only enforcement boundaries, and replacement recovery), see [Peer Certificate Revocation](../../../docs/certificate-revocation.md).

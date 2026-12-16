@@ -496,6 +496,7 @@ fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secret
             content_type: "application/json".into(),
             body: vec![],
             peer: None,
+            peer_cert: None,
             fingerprint: None,
             remote_addr: None,
         }));
@@ -1223,6 +1224,7 @@ fn autopilot_latest_outbox_seq_contract_and_boundaries() -> Result<()> {
             content_type: "application/json".into(),
             body: exact_req.as_bytes().to_vec(),
             peer: None,
+            peer_cert: None,
             fingerprint: None,
             remote_addr: None,
         }));

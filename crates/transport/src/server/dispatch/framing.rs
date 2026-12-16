@@ -292,6 +292,7 @@ pub(super) async fn dispatch_controller_json(
     }
     .to_owned();
 
+    let peer_cert = peer.as_ref().and_then(|p| p.cert_identity.clone());
     let (peer, fingerprint) = extract_peer_identity(peer);
     if state.config.enforces_role_rbac()
         && !matches!(path.as_str(), "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s")
@@ -327,6 +328,7 @@ pub(super) async fn dispatch_controller_json(
         content_type,
         body,
         peer,
+        peer_cert,
         fingerprint,
         remote_addr,
     })
@@ -338,6 +340,12 @@ pub(super) async fn dispatch_controller_json(
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static(reply.content_type),
     );
+    if reply.close_connection {
+        resp.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
     if let Some(leader) = reply.leader_hint
         && let Ok(val) = hyper::header::HeaderValue::from_str(&leader)
     {

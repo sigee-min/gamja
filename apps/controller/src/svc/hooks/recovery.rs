@@ -151,6 +151,7 @@ async fn replay_request(consensus: &Arc<ConsensusEngine>, id: &str, expected: u1
                 node_id: "operator".into(),
                 fingerprint: [1; 16],
             }),
+            peer_cert: None,
             remote_addr: None,
         },
     )

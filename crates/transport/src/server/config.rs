@@ -4,7 +4,7 @@ use bytes::Bytes;
 use contracts::block::BlockAdmin;
 use http_body_util::combinators::UnsyncBoxBody;
 use model::{Error, Result};
-use pki::PeerPrincipal;
+use pki::{LeafCertIdentity, PeerPrincipal};
 use std::{
     convert::Infallible,
     future::Future,
@@ -186,6 +186,7 @@ pub struct ControllerHttpRequest {
     pub content_type: String,
     pub body: Vec<u8>,
     pub peer: Option<PeerPrincipal>,
+    pub peer_cert: Option<LeafCertIdentity>,
     pub fingerprint: Option<[u8; 16]>,
     pub remote_addr: Option<SocketAddr>,
 }
@@ -197,6 +198,7 @@ pub struct ControllerHttpResponse {
     pub content_type: &'static str,
     pub body: Vec<u8>,
     pub leader_hint: Option<String>,
+    pub close_connection: bool,
 }
 
 impl ControllerHttpResponse {
@@ -206,6 +208,7 @@ impl ControllerHttpResponse {
             content_type: "application/json",
             body,
             leader_hint: None,
+            close_connection: false,
         }
     }
 
@@ -215,11 +218,17 @@ impl ControllerHttpResponse {
             content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE,
             body,
             leader_hint: None,
+            close_connection: false,
         }
     }
 
     pub fn with_leader_hint(mut self, leader: Option<String>) -> Self {
         self.leader_hint = leader;
+        self
+    }
+
+    pub fn with_close_connection(mut self) -> Self {
+        self.close_connection = true;
         self
     }
 }
@@ -258,6 +267,7 @@ pub(crate) type ResponseBody = UnsyncBoxBody<Bytes, Infallible>;
 pub(crate) struct PeerConnection {
     pub(crate) fingerprint: [u8; 16],
     pub(crate) principal: PeerPrincipal,
+    pub(crate) cert_identity: Option<LeafCertIdentity>,
 }
 
 #[cfg(test)]

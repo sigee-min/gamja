@@ -352,6 +352,7 @@ impl ApiCaller {
             content_type: "application/json".into(),
             body,
             peer: Some(p.clone()),
+            peer_cert: None,
             fingerprint: None,
             remote_addr: None,
         }))
@@ -367,6 +368,7 @@ impl ApiCaller {
             content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE.into(),
             body,
             peer: Some(p.clone()),
+            peer_cert: None,
             fingerprint: None,
             remote_addr: None,
         }))

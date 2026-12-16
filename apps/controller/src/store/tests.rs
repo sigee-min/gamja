@@ -82,8 +82,15 @@ fn cert_json(serial: u64, fp: u8, iss: u64, exp: u64) -> String {
     )
 }
 fn apply(s: &ControllerStore, cmd: &Cmd) {
+    let _ = apply_outcome(s, cmd);
+}
+fn apply_outcome(s: &ControllerStore, cmd: &Cmd) -> super::ApplyOutcome {
     let b = s.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
-    s.apply_committed_up_to(b.last_order()).unwrap();
+    s.apply_committed_up_to(b.last_order())
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1
 }
 fn apply_j(s: &ControllerStore, raw: &str) {
     apply(s, &de::<Cmd>(raw));
@@ -2617,6 +2624,7 @@ fn registered_autopilot_peer_checks_fingerprint_role_node_revocation_expiry_and_
             &store,
             &Cmd::RenewCert {
                 cert_record: Box::new(cert),
+                source_cert: None,
                 audit: Box::new(crate::audit::AuditInput {
                     timestamp_ms: 1_000,
                     actor: "pki".into(),
@@ -2660,4 +2668,546 @@ fn registered_autopilot_peer_checks_fingerprint_role_node_revocation_expiry_and_
 
     // Incremental snapshot matches cold-loaded snapshot from disk.
     assert_parity(&store);
+}
+
+#[test]
+fn cert_revocation_identity_mismatch_unknown_replay_persistence_audit_and_autopilot_parity() {
+    use crate::{
+        audit::AuditInput,
+        ca::{CaRootRecord, IssuedCertRecord},
+        store::{ApplyOutcome, DeduplicatedCommand, RejectedKind, RevokeCertCmd},
+    };
+    use contracts::controller::{IssuedCertListRequest, PeerRole, RevokeCertStatus};
+    use pki::{
+        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, generate_keypair_and_pop,
+    };
+
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([17; 16]), ReplicaId([1; 16]));
+    let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+
+    let now_s = pki::now_secs();
+    let now_ms = now_s.saturating_mul(1_000);
+    let (ca_mat, ca_auth) = CaAuthority::generate("cert-revoke-unit", now_s).unwrap();
+    let ca_root = CaRootRecord {
+        cluster_id: ca_mat.cluster_id.clone(),
+        root_cert_pem: ca_mat.cert_pem.clone(),
+        root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+        ski: ca_mat.ski,
+        ca_sha256_pin: ca_mat.sha256_pin,
+        next_serial: 2,
+    };
+    apply(
+        &store,
+        &Cmd::InitCa {
+            root: Box::new(ca_root.clone()),
+        },
+    );
+
+    let sign_and_record = |serial: u64, role: PeerRole, node_id: &str| -> IssuedCertRecord {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let (_, rec) = crate::ca::sign_workload_leaf(
+            &ca_root,
+            &LeafCertSpec {
+                serial,
+                role,
+                node_id,
+                dns_names: &["localhost".into()],
+                ip_addrs: &[std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now_s,
+            },
+        )
+        .unwrap();
+        let outcome = apply_outcome(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(rec.clone()),
+                source_cert: None,
+                audit: Box::new(AuditInput {
+                    timestamp_ms: now_ms,
+                    actor: node_id.into(),
+                    actor_role: role,
+                    action: "cert_enroll".into(),
+                    target: format!("{}:{node_id}", role.as_str()),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: format!("serial={serial}"),
+                }),
+            },
+        );
+        assert!(matches!(outcome, ApplyOutcome::Ok { .. }));
+        rec
+    };
+
+    let agent_rec = sign_and_record(2, PeerRole::Agent, "agent-rev");
+    let ap_rec = sign_and_record(3, PeerRole::Autopilot, "autopilot-rev");
+    let indep_rec = sign_and_record(4, PeerRole::Agent, "agent-indep");
+
+    let mk_revoke_cmd =
+        |pin: [u8; 32], serial: u64, role: PeerRole, node_id: &str, fingerprint: [u8; 16]| {
+            Cmd::RevokeCert(Box::new(RevokeCertCmd {
+                issuer_ca_sha256_pin: pin,
+                serial,
+                role,
+                node_id: node_id.into(),
+                fingerprint,
+                audit: AuditInput {
+                    timestamp_ms: now_ms,
+                    actor: "ops-cli".into(),
+                    actor_role: PeerRole::CliAdmin,
+                    action: "cert_revoke".into(),
+                    target: format!("{}:{node_id}:serial={serial}", role.as_str()),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: format!("serial={serial}"),
+                },
+            }))
+        };
+
+    let audit_before = store.raft_meta().audit_head_seq;
+    let rev_before = store.raft_meta().revision;
+
+    // 1. Unknown serial -> deterministic NotFound, zero state/audit change.
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &mk_revoke_cmd(
+                ca_auth.sha256_pin(),
+                999,
+                PeerRole::Agent,
+                "agent-rev",
+                agent_rec.fingerprint
+            ),
+        ),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::NotFound,
+            ..
+        }
+    ));
+
+    // 2. Issuer mismatch -> deterministic Conflict, zero state/audit change.
+    let mut wrong_pin = ca_auth.sha256_pin();
+    wrong_pin[0] ^= 0xff;
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &mk_revoke_cmd(
+                wrong_pin,
+                agent_rec.serial,
+                agent_rec.role,
+                &agent_rec.node_id,
+                agent_rec.fingerprint
+            ),
+        ),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+
+    // 3. Stale/mismatched identity (wrong role, wrong node_id, wrong fingerprint) -> Conflict.
+    let mut wrong_fp = agent_rec.fingerprint;
+    wrong_fp[0] ^= 0xff;
+    for bad in [
+        mk_revoke_cmd(
+            ca_auth.sha256_pin(),
+            agent_rec.serial,
+            PeerRole::Console,
+            &agent_rec.node_id,
+            agent_rec.fingerprint,
+        ),
+        mk_revoke_cmd(
+            ca_auth.sha256_pin(),
+            agent_rec.serial,
+            agent_rec.role,
+            "other-agent",
+            agent_rec.fingerprint,
+        ),
+        mk_revoke_cmd(
+            ca_auth.sha256_pin(),
+            agent_rec.serial,
+            agent_rec.role,
+            &agent_rec.node_id,
+            wrong_fp,
+        ),
+    ] {
+        assert!(matches!(
+            apply_outcome(&store, &bad),
+            ApplyOutcome::Rejected {
+                kind: RejectedKind::Conflict,
+                ..
+            }
+        ));
+    }
+    assert_eq!(store.raft_meta().audit_head_seq, audit_before);
+    assert_eq!(store.raft_meta().revision, rev_before);
+    assert!(
+        !store
+            .get_issued_cert(agent_rec.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+
+    // 4. First revocation with request_id commits revoked=true + audit atomically; replay returns identical outcome.
+    let valid_agent_cmd = mk_revoke_cmd(
+        ca_auth.sha256_pin(),
+        agent_rec.serial,
+        agent_rec.role,
+        &agent_rec.node_id,
+        agent_rec.fingerprint,
+    );
+    let dedup_cmd = Cmd::Deduplicated(Box::new(DeduplicatedCommand {
+        request_id: "revoke-agent-2".into(),
+        request_digest: None,
+        reply_json: None,
+        command: valid_agent_cmd.clone(),
+    }));
+    let first = apply_outcome(&store, &dedup_cmd);
+    let first_audit_seq = match &first {
+        ApplyOutcome::CertRevoked {
+            status: RevokeCertStatus::Revoked,
+            cert,
+            audit: Some(entry),
+            ..
+        } => {
+            assert!(cert.revoked);
+            assert_eq!(cert.serial, agent_rec.serial);
+            assert_eq!(entry.action, "cert_revoke");
+            assert_eq!(entry.actor, "ops-cli");
+            assert_eq!(entry.actor_role, PeerRole::CliAdmin);
+            entry.seq
+        }
+        other => panic!("expected CertRevoked(Revoked), got {other:?}"),
+    };
+    assert_eq!(store.raft_meta().audit_head_seq, first_audit_seq);
+    assert_eq!(store.raft_meta().revision, rev_before + 1);
+
+    // Replaying exact same request_id returns identical outcome without extra audit or revision bump.
+    let replay = apply_outcome(&store, &dedup_cmd);
+    assert_eq!(replay, first);
+    assert_eq!(store.raft_meta().audit_head_seq, first_audit_seq);
+    assert_eq!(store.raft_meta().revision, rev_before + 1);
+
+    // Fresh non-dedup revocation on already-revoked serial returns AlreadyRevoked, never resets flag.
+    let second = apply_outcome(&store, &valid_agent_cmd);
+    assert!(matches!(
+        second,
+        ApplyOutcome::CertRevoked {
+            status: RevokeCertStatus::AlreadyRevoked,
+            audit: None,
+            ..
+        }
+    ));
+    assert_eq!(store.raft_meta().audit_head_seq, first_audit_seq);
+
+    // Stale identity against already-revoked serial is STILL rejected with Conflict.
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &mk_revoke_cmd(
+                ca_auth.sha256_pin(),
+                agent_rec.serial,
+                agent_rec.role,
+                "stale-node",
+                agent_rec.fingerprint
+            ),
+        ),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+
+    // Existing record fields are preserved intact and serial cannot be overwritten/reset.
+    let stored = store.get_issued_cert(agent_rec.serial).unwrap().unwrap();
+    assert!(stored.revoked);
+    assert_eq!(stored.fingerprint, agent_rec.fingerprint);
+    assert_eq!(stored.pubkey_sha256, agent_rec.pubkey_sha256);
+    assert_eq!(stored.cert_pem, agent_rec.cert_pem);
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(agent_rec.clone()),
+                source_cert: None,
+                audit: Box::new(AuditInput {
+                    timestamp_ms: now_ms,
+                    actor: "attacker".into(),
+                    actor_role: PeerRole::Agent,
+                    action: "cert_renew".into(),
+                    target: "agent".into(),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: String::new(),
+                }),
+            },
+        ),
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Conflict,
+            ..
+        }
+    ));
+
+    // 5. Autopilot revocation updates topology.autopilot_certs in the SAME commit (no restart needed).
+    let ap_peer = PeerPrincipal {
+        fingerprint: ap_rec.fingerprint,
+        role: PeerRole::Autopilot,
+        node_id: ap_rec.node_id.clone(),
+    };
+    assert!(store.is_registered_autopilot_peer(&ap_peer, now_ms));
+    let ap_outcome = apply_outcome(
+        &store,
+        &mk_revoke_cmd(
+            ca_auth.sha256_pin(),
+            ap_rec.serial,
+            ap_rec.role,
+            &ap_rec.node_id,
+            ap_rec.fingerprint,
+        ),
+    );
+    assert!(matches!(
+        ap_outcome,
+        ApplyOutcome::CertRevoked {
+            status: RevokeCertStatus::Revoked,
+            audit: Some(_),
+            ..
+        }
+    ));
+    assert!(
+        !store.is_registered_autopilot_peer(&ap_peer, now_ms),
+        "revoked Autopilot cert must be denied immediately in-memory without restart"
+    );
+    // Independent cert remains active.
+    assert!(
+        !store
+            .get_issued_cert(indep_rec.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    let listed = store
+        .list_issued_certs(&IssuedCertListRequest::default())
+        .unwrap();
+    assert_eq!(listed.certs.len(), 3);
+    assert_eq!(listed.issuer_ca_sha256_pin, ca_auth.sha256_pin());
+
+    // Incremental snapshot matches cold-loaded snapshot from disk and audit chain verifies.
+    assert_parity(&store);
+    store.verify_full_audit_chain().unwrap();
+
+    // 6. Persistence across store reopen from disk.
+    drop(store);
+    let reopened = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    assert!(
+        reopened
+            .get_issued_cert(agent_rec.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        reopened
+            .get_issued_cert(ap_rec.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        !reopened
+            .get_issued_cert(indep_rec.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(!reopened.is_registered_autopilot_peer(&ap_peer, now_ms));
+    reopened.verify_full_audit_chain().unwrap();
+}
+
+#[test]
+fn cert_revocation_and_renewal_both_commit_orders_are_serialized() {
+    use crate::{
+        audit::AuditInput,
+        ca::{CaRootRecord, IssuedCertRecord},
+        store::{ApplyOutcome, RejectedKind, RenewSourceCert, RevokeCertCmd},
+    };
+    use contracts::controller::{PeerRole, RevokeCertStatus};
+    use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
+
+    let dir = tempdir().unwrap();
+    let store =
+        ControllerStore::open(dir.path(), ReplicaGroupId([18; 16]), ReplicaId([1; 16])).unwrap();
+
+    let now_s = pki::now_secs();
+    let now_ms = now_s.saturating_mul(1_000);
+    let (ca_mat, ca_auth) = CaAuthority::generate("cert-race-orders", now_s).unwrap();
+    let ca_root = CaRootRecord {
+        cluster_id: ca_mat.cluster_id.clone(),
+        root_cert_pem: ca_mat.cert_pem.clone(),
+        root_key_pkcs8_der: ca_mat.key_pkcs8_der.to_vec(),
+        ski: ca_mat.ski,
+        ca_sha256_pin: ca_mat.sha256_pin,
+        next_serial: 2,
+    };
+    apply(
+        &store,
+        &Cmd::InitCa {
+            root: Box::new(ca_root.clone()),
+        },
+    );
+
+    let sign_leaf = |serial: u64, node_id: &str| -> IssuedCertRecord {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let (_, rec) = crate::ca::sign_workload_leaf(
+            &ca_root,
+            &LeafCertSpec {
+                serial,
+                role: PeerRole::Agent,
+                node_id,
+                dns_names: &[],
+                ip_addrs: &[],
+                pubkey_sec1: &kp.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now_s,
+            },
+        )
+        .unwrap();
+        rec
+    };
+    let mk_audit = |action: &str, serial: u64| {
+        Box::new(AuditInput {
+            timestamp_ms: now_ms,
+            actor: "actor".into(),
+            actor_role: PeerRole::CliAdmin,
+            action: action.into(),
+            target: format!("agent:serial={serial}"),
+            confirmation_digest: None,
+            outcome: "ok".into(),
+            detail: format!("serial={serial}"),
+        })
+    };
+
+    // Order 1: Revoke commits BEFORE Renew -> Renew MUST fail closed with Unauthorized.
+    let old_1 = sign_leaf(2, "agent-order-1");
+    let new_1 = sign_leaf(3, "agent-order-1");
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(old_1.clone()),
+                source_cert: None,
+                audit: mk_audit("cert_enroll", 2),
+            },
+        ),
+        ApplyOutcome::Ok { .. }
+    ));
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RevokeCert(Box::new(RevokeCertCmd {
+                issuer_ca_sha256_pin: ca_auth.sha256_pin(),
+                serial: old_1.serial,
+                role: old_1.role,
+                node_id: old_1.node_id.clone(),
+                fingerprint: old_1.fingerprint,
+                audit: *mk_audit("cert_revoke", 2),
+            })),
+        ),
+        ApplyOutcome::CertRevoked {
+            status: RevokeCertStatus::Revoked,
+            ..
+        }
+    ));
+    let audit_before_rejected_renew = store.raft_meta().audit_head_seq;
+    let renew_after_revoke = apply_outcome(
+        &store,
+        &Cmd::RenewCert {
+            cert_record: Box::new(new_1.clone()),
+            source_cert: Some(Box::new(RenewSourceCert {
+                serial: old_1.serial,
+                fingerprint: old_1.fingerprint,
+                role: old_1.role,
+                node_id: old_1.node_id.clone(),
+            })),
+            audit: mk_audit("cert_renew", 3),
+        },
+    );
+    assert!(matches!(
+        renew_after_revoke,
+        ApplyOutcome::Rejected {
+            kind: RejectedKind::Unauthorized,
+            ..
+        }
+    ));
+    assert!(store.get_issued_cert(new_1.serial).unwrap().is_none());
+    assert_eq!(
+        store.raft_meta().audit_head_seq,
+        audit_before_rejected_renew
+    );
+
+    // Order 2: Renew commits BEFORE Revoke -> Renew commits distinct serial, then Revoke retires ONLY old serial.
+    let old_2 = sign_leaf(10, "agent-order-2");
+    let new_2 = sign_leaf(11, "agent-order-2");
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(old_2.clone()),
+                source_cert: None,
+                audit: mk_audit("cert_enroll", 10),
+            },
+        ),
+        ApplyOutcome::Ok { .. }
+    ));
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RenewCert {
+                cert_record: Box::new(new_2.clone()),
+                source_cert: Some(Box::new(RenewSourceCert {
+                    serial: old_2.serial,
+                    fingerprint: old_2.fingerprint,
+                    role: old_2.role,
+                    node_id: old_2.node_id.clone(),
+                })),
+                audit: mk_audit("cert_renew", 11),
+            },
+        ),
+        ApplyOutcome::Ok { .. }
+    ));
+    assert!(matches!(
+        apply_outcome(
+            &store,
+            &Cmd::RevokeCert(Box::new(RevokeCertCmd {
+                issuer_ca_sha256_pin: ca_auth.sha256_pin(),
+                serial: old_2.serial,
+                role: old_2.role,
+                node_id: old_2.node_id.clone(),
+                fingerprint: old_2.fingerprint,
+                audit: *mk_audit("cert_revoke", 10),
+            })),
+        ),
+        ApplyOutcome::CertRevoked {
+            status: RevokeCertStatus::Revoked,
+            ..
+        }
+    ));
+    assert!(
+        store
+            .get_issued_cert(old_2.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert!(
+        !store
+            .get_issued_cert(new_2.serial)
+            .unwrap()
+            .unwrap()
+            .revoked
+    );
+    assert_parity(&store);
+    store.verify_full_audit_chain().unwrap();
 }

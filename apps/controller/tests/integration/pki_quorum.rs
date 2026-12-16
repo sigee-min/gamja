@@ -892,6 +892,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
         content_type: "application/json".into(),
         body: agent_body.clone(),
         peer: None,
+        peer_cert: None,
         fingerprint: None,
         remote_addr: Some("10.244.1.18:41234".parse().unwrap()),
     }));
@@ -901,6 +902,7 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
         content_type: "application/json".into(),
         body: agent_body,
         peer: None,
+        peer_cert: None,
         fingerprint: None,
         remote_addr: Some("10.244.1.17:41234".parse().unwrap()),
     }));
@@ -911,4 +913,454 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
     assert_eq!(agent_reply.node_id, "gamja-agent-0");
 
     node.shutdown()
+}
+
+/// Transparent TCP forwarding proxy that counts accepted TCP connections so tests can prove
+/// sequential mTLS requests reused one already-established keep-alive connection.
+fn spawn_counting_tcp_proxy(target: SocketAddr) -> (String, Arc<AtomicUsize>) {
+    use std::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    thread::spawn(move || {
+        while let Ok((client, _)) = listener.accept() {
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let Ok(server) = TcpStream::connect(target) else {
+                continue;
+            };
+            let (Ok(mut c_read), Ok(mut s_write)) = (client.try_clone(), server.try_clone()) else {
+                continue;
+            };
+            let (mut s_read, mut c_write) = (server, client);
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut c_read, &mut s_write);
+                let _ = s_write.shutdown(std::net::Shutdown::Write);
+            });
+            thread::spawn(move || {
+                let _ = std::io::copy(&mut s_read, &mut c_write);
+                let _ = c_write.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+    (format!("https://127.0.0.1:{}", proxy_addr.port()), accepts)
+}
+
+#[test]
+fn cert_revocation_quorum_reused_conn_autopilot_rbac_failover_restart_and_fail_closed() -> Result<()>
+{
+    use contracts::controller::{IssuedCertListRequest, RevokeCertRequest, RevokeCertStatus};
+
+    let dir = tempfile::tempdir()?;
+    let (configs, listeners, init) = build_three_node_cluster(dir.path(), "cert-revoke-quorum")?;
+    let (mut nodes, leader_idx, seeds, follower_first_seeds) =
+        start_three_nodes(&configs, listeners)?;
+    let bootstrap_admin = mk_admin(seeds.clone(), &init)?;
+
+    // 1. Enroll disposable peers: CliAdmin operator, Console, two Agents, two Autopilots.
+    let (cli_enr, cli_kp, cli_ops) =
+        enroll_peer(&bootstrap_admin, &seeds, PeerRole::CliAdmin, "cli-ops-1")?;
+    let (_, _, console_cli) =
+        enroll_peer(&bootstrap_admin, &seeds, PeerRole::Console, "console-ops-1")?;
+    let (ap_rev_enr, ap_rev_kp, _) = enroll_peer(
+        &bootstrap_admin,
+        &seeds,
+        PeerRole::Autopilot,
+        "autopilot-rev-1",
+    )?;
+    let (_, _, ap_ok_cli) = enroll_peer(
+        &bootstrap_admin,
+        &seeds,
+        PeerRole::Autopilot,
+        "autopilot-ok-1",
+    )?;
+    // Connect Autopilot follower-first to prove linearizable enforcement across followers too.
+    let ap_rev_cli = ControllerClient::connect_mtls(
+        follower_first_seeds.clone(),
+        ap_rev_enr.ca_cert_pem.as_bytes(),
+        ap_rev_enr.cert_pem.as_bytes(),
+        ap_rev_kp.key_pem.as_bytes(),
+    )?;
+
+    // Connect using a Controller peer's own mTLS certificate from disk to test Controller-role rules.
+    let ctrl_role_cli =
+        ControllerClient::connect_mtls_files(seeds.clone(), &configs[leader_idx].pki_dir())?;
+
+    // 2. Demonstrate distinct effects of join-token revocation vs issued-certificate revocation:
+    //    - Token A (2 uses): enroll `agent-rev-1`; later revoke its cert -> 2nd use of Token A STILL works!
+    //    - Token B (2 uses): enroll `agent-tok-rev`; revoke Token B -> `agent-tok-rev` cert STILL works & renews,
+    //      while a 2nd enrollment using Token B is rejected!
+    let tok_a = JoinToken::parse(
+        &cli_ops
+            .issue_join_token(&JoinTokenSpec {
+                role: PeerRole::Agent,
+                node_hint: None,
+                ttl_secs: 3600,
+                max_uses: 2,
+            })?
+            .token,
+    )?;
+    let (agent_rev_enr, agent_rev_kp) = ControllerClient::enroll_with_token(
+        &seeds,
+        &tok_a,
+        "agent-rev-1",
+        vec!["localhost".into()],
+        vec!["127.0.0.1".into()],
+    )?;
+
+    let tok_b = JoinToken::parse(
+        &cli_ops
+            .issue_join_token(&JoinTokenSpec {
+                role: PeerRole::Agent,
+                node_hint: None,
+                ttl_secs: 3600,
+                max_uses: 2,
+            })?
+            .token,
+    )?;
+    let (agent_tok_rev_enr, agent_tok_rev_kp) = ControllerClient::enroll_with_token(
+        &seeds,
+        &tok_b,
+        "agent-tok-rev",
+        vec!["localhost".into()],
+        vec!["127.0.0.1".into()],
+    )?;
+    cli_ops.revoke_join_token(tok_b.token_id)?;
+    assert!(matches!(
+        ControllerClient::enroll_with_token(
+            &seeds,
+            &tok_b,
+            "agent-tok-rev-2",
+            vec!["localhost".into()],
+            vec!["127.0.0.1".into()],
+        ),
+        Err(Error::Unauthorized)
+    ));
+    let agent_tok_rev_cli = ControllerClient::connect_mtls(
+        seeds.clone(),
+        agent_tok_rev_enr.ca_cert_pem.as_bytes(),
+        agent_tok_rev_enr.cert_pem.as_bytes(),
+        agent_tok_rev_kp.key_pem.as_bytes(),
+    )?;
+    assert_eq!(
+        agent_tok_rev_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    let (tok_rev_renewed, _) =
+        agent_tok_rev_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()])?;
+    assert!(tok_rev_renewed.serial > agent_tok_rev_enr.serial);
+
+    // 3. Verify authenticated use BEFORE revocation — including over a counted keep-alive TCP socket.
+    let leader_sock = nodes[leader_idx].as_ref().unwrap().address();
+    let (proxy_origin, proxy_accepts) = spawn_counting_tcp_proxy(leader_sock);
+    let agent_reused_cli = ControllerClient::connect_mtls(
+        vec![proxy_origin],
+        agent_rev_enr.ca_cert_pem.as_bytes(),
+        agent_rev_enr.cert_pem.as_bytes(),
+        agent_rev_kp.key_pem.as_bytes(),
+    )?;
+    assert_eq!(
+        agent_reused_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    assert_eq!(agent_reused_cli.tree_position(None)?.cluster_size, 0);
+    assert_eq!(
+        proxy_accepts.load(Ordering::SeqCst),
+        1,
+        "pre-revocation requests must share one keep-alive mTLS connection"
+    );
+    assert_eq!(ap_rev_cli.latest_outbox_seq()?, 0);
+    assert_eq!(ap_ok_cli.latest_outbox_seq()?, 0);
+
+    // 4. Verify safe metadata lookup & Requirement A/B denials for Controller, Console, Autopilot, Agent.
+    let listed = cli_ops.list_issued_certs(&IssuedCertListRequest::default())?;
+    assert_eq!(listed.issuer_ca_sha256_pin, init.ca_sha256_pin);
+    let agent_meta = listed
+        .certs
+        .iter()
+        .find(|c| c.serial == agent_rev_enr.serial)
+        .expect("agent-rev-1 metadata")
+        .clone();
+    let ap_meta = listed
+        .certs
+        .iter()
+        .find(|c| c.serial == ap_rev_enr.serial)
+        .expect("autopilot-rev-1 metadata")
+        .clone();
+    assert!(!agent_meta.revoked && !ap_meta.revoked);
+
+    let agent_revoke_req = RevokeCertRequest {
+        issuer_ca_sha256_pin: init.ca_sha256_pin,
+        serial: agent_meta.serial,
+        role: agent_meta.role,
+        node_id: agent_meta.node_id.clone(),
+        fingerprint: agent_meta.fingerprint,
+        reason: Some("disposable cert revocation test".into()),
+    };
+
+    // CliAdmin succeeds issuing a CliAdmin token on both paths (capturing request_ids for replay checks).
+    let cli_spec = tok_spec(PeerRole::CliAdmin, Some("cli-extra"));
+    let _ = cli_ops.issue_join_token_with_request_id(&cli_spec, "quorum-cli-tok-1")?;
+    let cli_admin_exec_req = AdminOpRequest {
+        on_behalf_of: "bootstrap-admin".into(),
+        confirmation_digest: "2222222222222222222222222222222222222222222222222222222222222222"
+            .into(),
+        op: AdminOpKind::IssueJoinToken(tok_spec(PeerRole::CliAdmin, Some("cli-extra-2"))),
+    };
+    assert!(
+        cli_ops
+            .admin_execute_with_request_id(&cli_admin_exec_req, "quorum-cli-exec-1")?
+            .ok
+    );
+
+    let audit_before_denials = audit_verified(&cli_ops)?.head_seq;
+    for denied in [&ctrl_role_cli, &console_cli, &ap_ok_cli, &agent_reused_cli] {
+        assert!(matches!(
+            denied.list_issued_certs(&IssuedCertListRequest::default()),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            denied.revoke_cert(&agent_revoke_req),
+            Err(Error::Unauthorized)
+        ));
+    }
+    for denied_admin in [&ctrl_role_cli, &console_cli] {
+        assert!(matches!(
+            denied_admin.issue_join_token(&cli_spec),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            denied_admin.issue_join_token_with_request_id(&cli_spec, "quorum-cli-tok-1"),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            denied_admin.admin_execute(&cli_admin_exec_req),
+            Err(Error::Unauthorized)
+        ));
+        assert!(matches!(
+            denied_admin.admin_execute_with_request_id(&cli_admin_exec_req, "quorum-cli-exec-1"),
+            Err(Error::Unauthorized)
+        ));
+    }
+    assert_eq!(audit_verified(&cli_ops)?.head_seq, audit_before_denials);
+
+    // Controller and Console still issue non-CliAdmin tokens cleanly.
+    assert_eq!(
+        ctrl_role_cli
+            .issue_join_token(&tok_spec(PeerRole::Agent, Some("ctrl-issued-agent")))?
+            .summary
+            .role,
+        PeerRole::Agent
+    );
+    assert_eq!(
+        console_cli
+            .issue_join_token(&tok_spec(PeerRole::GatewayS3, Some("console-issued-s3")))?
+            .summary
+            .role,
+        PeerRole::GatewayS3
+    );
+
+    // 5. Commit audited revocation of agent-rev-1 and autopilot-rev-1.
+    let mut wrong_pin_req = agent_revoke_req.clone();
+    wrong_pin_req.issuer_ca_sha256_pin[0] ^= 0xff;
+    assert!(matches!(
+        cli_ops.revoke_cert(&wrong_pin_req),
+        Err(Error::Conflict(_))
+    ));
+    let mut unknown_serial_req = agent_revoke_req.clone();
+    unknown_serial_req.serial = 999_999;
+    assert!(matches!(
+        cli_ops.revoke_cert(&unknown_serial_req),
+        Err(Error::NotFound)
+    ));
+
+    let rev_reply = cli_ops.revoke_cert_with_request_id(&agent_revoke_req, "rev-agent-1")?;
+    assert_eq!(rev_reply.status, RevokeCertStatus::Revoked);
+    assert!(rev_reply.cert.revoked);
+    assert!(rev_reply.audit_seq.is_some());
+    // Exact request_id replay returns identical Revoked reply.
+    assert_eq!(
+        cli_ops.revoke_cert_with_request_id(&agent_revoke_req, "rev-agent-1")?,
+        rev_reply
+    );
+    // Fresh call returns deterministic AlreadyRevoked.
+    let already_reply = cli_ops.revoke_cert(&agent_revoke_req)?;
+    assert_eq!(already_reply.status, RevokeCertStatus::AlreadyRevoked);
+    assert!(already_reply.audit_seq.is_none());
+
+    let ap_revoke_req = RevokeCertRequest {
+        issuer_ca_sha256_pin: init.ca_sha256_pin,
+        serial: ap_meta.serial,
+        role: ap_meta.role,
+        node_id: ap_meta.node_id.clone(),
+        fingerprint: ap_meta.fingerprint,
+        reason: Some("autopilot cert rotation test".into()),
+    };
+    let ap_rev_reply = cli_ops.revoke_cert(&ap_revoke_req)?;
+    assert_eq!(ap_rev_reply.status, RevokeCertStatus::Revoked);
+
+    // Audit attribution carries CliAdmin actor and ZERO private key / PEM / secret material.
+    let aud = audit_verified(&cli_ops)?;
+    let rev_entry = aud
+        .entries
+        .iter()
+        .find(|e| e.seq == rev_reply.audit_seq.unwrap())
+        .expect("cert_revoke audit entry");
+    assert_eq!(rev_entry.actor, "cli-ops-1");
+    assert_eq!(rev_entry.actor_role, PeerRole::CliAdmin);
+    assert_eq!(rev_entry.action, "cert_revoke");
+    assert!(!rev_entry.detail.contains("BEGIN PRIVATE KEY"));
+    assert!(!rev_entry.detail.contains("BEGIN CERTIFICATE"));
+    assert!(!rev_entry.detail.contains("gjt1."));
+
+    // 6. Enforce immediately on the ALREADY-OPEN reused keep-alive connection (zero new TCP accept!),
+    //    on fresh connections, on renewal, AND immediately on Autopilot without restart.
+    assert!(matches!(
+        agent_reused_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        proxy_accepts.load(Ordering::SeqCst),
+        1,
+        "revocation must be enforced on the reused keep-alive connection without a new handshake"
+    );
+    let agent_fresh_cli = ControllerClient::connect_mtls(
+        follower_first_seeds.clone(),
+        agent_rev_enr.ca_cert_pem.as_bytes(),
+        agent_rev_enr.cert_pem.as_bytes(),
+        agent_rev_kp.key_pem.as_bytes(),
+    )?;
+    assert!(matches!(
+        agent_fresh_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        agent_fresh_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()]),
+        Err(Error::Unauthorized)
+    ));
+    // Revoked Autopilot cert is denied IMMEDIATELY without controller restart (in-commit topology.autopilot_certs update).
+    assert!(matches!(
+        ap_rev_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_rev_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()]),
+        Err(Error::Unauthorized)
+    ));
+
+    // Remaining use of Token A is unaffected by revoking agent-rev-1's cert -> enroll independent peer!
+    let (indep_enr, indep_kp) = ControllerClient::enroll_with_token(
+        &seeds,
+        &tok_a,
+        "agent-indep-1",
+        vec!["localhost".into()],
+        vec!["127.0.0.1".into()],
+    )?;
+    let indep_cli = ControllerClient::connect_mtls(
+        follower_first_seeds.clone(),
+        indep_enr.ca_cert_pem.as_bytes(),
+        indep_enr.cert_pem.as_bytes(),
+        indep_kp.key_pem.as_bytes(),
+    )?;
+    assert_eq!(
+        indep_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    assert_eq!(ap_ok_cli.latest_outbox_seq()?, 0);
+
+    // 7. Leader change: kill current leader, elect a new leader -> revoked certs remain denied,
+    //    independent peers remain operational.
+    let failover_bound = election_timing::worst_case_failover(&configs[leader_idx]);
+    drop(nodes[leader_idx].take().unwrap());
+    let new_leader = wait_for_leader(&nodes, failover_bound).expect("new leader elected");
+    assert_ne!(new_leader, leader_idx);
+    assert!(matches!(
+        agent_fresh_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        agent_fresh_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()]),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_rev_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        indep_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    assert_eq!(ap_ok_cli.latest_outbox_seq()?, 0);
+
+    // 8. Full restart from disk: bring killed node back, restart all nodes -> revocations persist.
+    for slot in &mut nodes {
+        if let Some(n) = slot.take() {
+            n.shutdown()?;
+        }
+    }
+    for (i, cfg) in configs.iter().enumerate() {
+        nodes[i] = Some(ControllerNode::start(cfg.clone())?);
+    }
+    wait_for_leader(&nodes, Duration::from_secs(5)).expect("quorum after restart");
+    assert!(matches!(
+        agent_fresh_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        agent_fresh_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()]),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        ap_rev_cli.latest_outbox_seq(),
+        Err(Error::Unauthorized)
+    ));
+    assert_eq!(
+        indep_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    assert_eq!(ap_ok_cli.latest_outbox_seq()?, 0);
+
+    // 9. Recovery via separately authorized replacement certificate (distinct serial) works while
+    //    the revoked serial stays permanently denied.
+    let (repl_enr, repl_kp, repl_cli) =
+        enroll_peer(&cli_ops, &seeds, PeerRole::Agent, "agent-rev-1")?;
+    assert!(repl_enr.serial > agent_rev_enr.serial);
+    assert_eq!(
+        repl_cli.cluster_snapshot()?.cluster_id,
+        "cert-revoke-quorum"
+    );
+    let _ = repl_cli.renew(vec!["localhost".into()], vec!["127.0.0.1".into()])?;
+    assert!(matches!(
+        agent_fresh_cli.cluster_snapshot(),
+        Err(Error::Unauthorized)
+    ));
+    // Verify cli-ops-1 cert itself is still active and valid.
+    assert_eq!(
+        peer_principal(cli_enr.cert_pem.as_bytes())?.node_id,
+        "cli-ops-1"
+    );
+    let _ = (cli_kp, repl_kp);
+
+    // 10. Fail closed when current revocation status cannot be established (1-of-3 no quorum).
+    let cur_leader = wait_for_leader(&nodes, Duration::from_secs(2)).expect("leader");
+    let other_down = (cur_leader + 1) % 3;
+    let survivor = (cur_leader + 2) % 3;
+    drop(nodes[cur_leader].take().unwrap());
+    drop(nodes[other_down].take().unwrap());
+    let iso_indep = ControllerClient::connect_mtls(
+        vec![seeds[survivor].clone()],
+        indep_enr.ca_cert_pem.as_bytes(),
+        indep_enr.cert_pem.as_bytes(),
+        indep_kp.key_pem.as_bytes(),
+    )?;
+    iso_indep.with_timeout(Duration::from_millis(800))?;
+    assert!(matches!(
+        iso_indep.cluster_snapshot(),
+        Err(Error::ResourceExhausted(_) | Error::OutcomeUnknown(_))
+    ));
+
+    for n in nodes.into_iter().flatten() {
+        n.shutdown()?;
+    }
+    Ok(())
 }

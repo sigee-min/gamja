@@ -8,8 +8,8 @@ pub use domain::{
 pub use types::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord,
     CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
-    StoredGenerationTable,
+    RenewSourceCert, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RevokeCertCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable,
 };
 
 #[cfg(test)]
@@ -133,7 +133,7 @@ mod tests {
             r#"{"cmd":"noop"}"#.into(),
             r#"{"cmd":"deduplicated","request_id":"req-1","command":{"cmd":"noop"}}"#.into(),
             r#"{"cmd":"batch","commands":[]}"#.into(),
-            // Pki (5)
+            // Pki (6)
             format!(
                 r#"{{"cmd":"init_ca","root":{{"cluster_id":"c1","root_cert_pem":"pem","root_key_pkcs8_der":[1,2,3],"ski":{arr20},"ca_sha256_pin":{arr32},"next_serial":1}}}}"#
             ),
@@ -145,6 +145,9 @@ mod tests {
                 r#"{{"cmd":"enroll_cert","token_id":{arr16},"now_ms":1,"cert_record":{cert},"audit":{audit}}}"#
             ),
             format!(r#"{{"cmd":"renew_cert","cert_record":{cert},"audit":{audit}}}"#),
+            format!(
+                r#"{{"cmd":"revoke_cert","issuer_ca_sha256_pin":{arr32},"serial":1,"role":"agent","node_id":"n1","fingerprint":{arr16},"audit":{audit}}}"#
+            ),
             // Topology (11)
             format!(r#"{{"cmd":"upsert_agent","record":{agent}}}"#),
             format!(r#"{{"cmd":"clear_agent_fence","record":{agent}}}"#),
@@ -244,7 +247,7 @@ mod tests {
             r#"{"cmd":"drop_generation_table","table_id":42}"#.into(),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 57);
+        assert_eq!(ControllerCommand::METADATA.len(), 58);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();

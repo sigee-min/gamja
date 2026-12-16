@@ -65,6 +65,7 @@ pub enum RemoteCommand {
     Status,
     Nodes,
     JoinToken,
+    Cert,
     Audit,
     Node,
     Repl,
@@ -95,6 +96,7 @@ impl RemoteCommand {
         Self::Status,
         Self::Nodes,
         Self::JoinToken,
+        Self::Cert,
         Self::Audit,
         Self::Node,
         Self::Repl,
@@ -279,6 +281,18 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         subcommands: &["issue", "list", "revoke"],
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Remote(RemoteCommand::JoinToken),
+    },
+    CliCommandSpec {
+        name: "cert",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Inspect and revoke issued peer certificates",
+        usage_lines: &[
+            "cert list [--serial <n>] [--role <role>] [--node-id <id>] [--revoked|--active] [--after-serial <n>] [--limit <n>]",
+            "cert revoke --serial <n> --issuer-pin <64hex> --role <role> --node-id <id> --fingerprint <32hex> [--reason <text>] [--request-id <id>]",
+        ],
+        subcommands: &["list", "revoke"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Remote(RemoteCommand::Cert),
     },
     CliCommandSpec {
         name: "audit",
@@ -806,6 +820,7 @@ mod tests {
                 RemoteCommand::Status
                 | RemoteCommand::Nodes
                 | RemoteCommand::JoinToken
+                | RemoteCommand::Cert
                 | RemoteCommand::Audit
                 | RemoteCommand::Node
                 | RemoteCommand::Repl

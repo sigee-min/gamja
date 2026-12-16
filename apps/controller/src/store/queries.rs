@@ -1,6 +1,7 @@
 use super::{
-    AUDIT_LOG, AgentsSnapshot, CLIENT_DEDUP_TABLE, ControllerStore, ISSUED_CERTS_TABLE,
-    PartitionDirectory, TableCatalog, commands::ClientDedupRecord, read_raft_meta_in_read,
+    AUDIT_LOG, AgentsSnapshot, CA_ROOT_KEY, CA_STATE_TABLE, CLIENT_DEDUP_TABLE, ControllerStore,
+    ISSUED_CERTS_TABLE, PartitionDirectory, TableCatalog, commands::ClientDedupRecord,
+    read_raft_meta_in_read,
 };
 use crate::{
     audit::{list_audit_entries, verify_stored_audit_chain},
@@ -8,7 +9,8 @@ use crate::{
 };
 use contracts::{
     controller::{
-        AgentRecord, AuditEntry, JoinTokenSummary, PlacementPolicyRecord, ReplicaGroupRecord,
+        AgentRecord, AuditEntry, IssuedCertListReply, IssuedCertListRequest, JoinTokenSummary,
+        PlacementPolicyRecord, ReplicaGroupRecord,
     },
     replication::{ReplicaGroupId, ReplicaId},
     table::{
@@ -18,6 +20,15 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{cmp::Ordering, sync::Arc};
+
+/// Result of checking a peer certificate against the active CA and `ISSUED_CERTS_TABLE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerCertCheck {
+    Active,
+    Revoked,
+    IssuerMismatch,
+    IdentityMismatch,
+}
 
 fn list_catalog_tables_page(
     catalog: &TableCatalog,
@@ -47,6 +58,126 @@ impl ControllerStore {
     pub fn get_issued_cert(&self, serial: u64) -> Result<Option<IssuedCertRecord>> {
         let tx = self.db.begin_read()?;
         ISSUED_CERTS_TABLE.get_read(&tx, &serial.to_be_bytes())
+    }
+
+    /// Verify a peer's certificate against the active CA and the persisted `ISSUED_CERTS_TABLE`.
+    /// Fails closed on any storage read error or if issued certificate records exist without an
+    /// initialized Root CA.
+    pub fn check_peer_cert(
+        &self,
+        peer: &pki::PeerPrincipal,
+        peer_cert: Option<&pki::LeafCertIdentity>,
+    ) -> Result<PeerCertCheck> {
+        let tx = self.db.begin_read()?;
+        if let Some(cert) = peer_cert {
+            if &cert.principal != peer {
+                return Ok(PeerCertCheck::IdentityMismatch);
+            }
+            let Some(ca) = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)? else {
+                let has_issued = tx
+                    .open_table(ISSUED_CERTS_TABLE.def())?
+                    .iter()?
+                    .next()
+                    .transpose()?
+                    .is_some();
+                if has_issued {
+                    return Err(Error::Corruption(
+                        "issued certificate records present without initialized controller Root CA"
+                            .into(),
+                    ));
+                }
+                return Ok(PeerCertCheck::Active);
+            };
+            let ca_dn = pki::cert_subject_dn_der(ca.root_cert_pem.as_bytes()).map_err(|_| {
+                Error::Corruption("active controller Root CA PEM is invalid".into())
+            })?;
+            if cert.issuer_dn_der != ca_dn || cert.aki != Some(ca.ski) {
+                return Ok(PeerCertCheck::IssuerMismatch);
+            }
+            if let Some(rec) = ISSUED_CERTS_TABLE.get_read(&tx, &cert.serial.to_be_bytes())? {
+                if rec.revoked {
+                    return Ok(PeerCertCheck::Revoked);
+                }
+                if rec.fingerprint != peer.fingerprint
+                    || rec.role != peer.role
+                    || rec.node_id != peer.node_id
+                {
+                    return Ok(PeerCertCheck::IdentityMismatch);
+                }
+            }
+            return Ok(PeerCertCheck::Active);
+        }
+        if let Some(&serial) = self
+            .snapshot
+            .load()
+            .topology
+            .revoked_cert_fingerprints
+            .get(&peer.fingerprint)
+            && ISSUED_CERTS_TABLE
+                .get_read(&tx, &serial.to_be_bytes())?
+                .is_some_and(|rec| rec.revoked)
+        {
+            return Ok(PeerCertCheck::Revoked);
+        }
+        Ok(PeerCertCheck::Active)
+    }
+
+    /// List public metadata for persisted issued peer certificates in ascending `serial` order.
+    pub fn list_issued_certs(&self, req: &IssuedCertListRequest) -> Result<IssuedCertListReply> {
+        req.validate()?;
+        let tx = self.db.begin_read()?;
+        let ca = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)?.ok_or_else(|| {
+            Error::ResourceExhausted("controller Root CA is not initialized".into())
+        })?;
+        let matches_filters = |rec: &IssuedCertRecord| {
+            req.role.is_none_or(|role| rec.role == role)
+                && req
+                    .node_id
+                    .as_deref()
+                    .is_none_or(|node| rec.node_id == node)
+                && req.revoked.is_none_or(|revoked| rec.revoked == revoked)
+        };
+        if let Some(serial) = req.serial {
+            let certs = ISSUED_CERTS_TABLE
+                .get_read(&tx, &serial.to_be_bytes())?
+                .filter(matches_filters)
+                .map(|rec| rec.summary(ca.ca_sha256_pin))
+                .into_iter()
+                .collect();
+            return Ok(IssuedCertListReply {
+                issuer_ca_sha256_pin: ca.ca_sha256_pin,
+                certs,
+                has_more: false,
+            });
+        }
+        let mut certs = Vec::new();
+        let mut has_more = false;
+        let tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+        for row in tbl.iter()? {
+            let (k, v) = row?;
+            let key_bytes: [u8; 8] = k
+                .value()
+                .try_into()
+                .map_err(|_| Error::Corruption("invalid issued_certs serial key".into()))?;
+            let serial = u64::from_be_bytes(key_bytes);
+            if serial <= req.after_serial {
+                continue;
+            }
+            let rec = ISSUED_CERTS_TABLE.codec().decode(v.value())?;
+            if !matches_filters(&rec) {
+                continue;
+            }
+            if certs.len() >= req.limit {
+                has_more = true;
+                break;
+            }
+            certs.push(rec.summary(ca.ca_sha256_pin));
+        }
+        Ok(IssuedCertListReply {
+            issuer_ca_sha256_pin: ca.ca_sha256_pin,
+            certs,
+            has_more,
+        })
     }
 
     /// Return `true` iff `peer` is an active, non-revoked, unexpired enrolled `PeerRole::Autopilot`

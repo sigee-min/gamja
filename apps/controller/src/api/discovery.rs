@@ -81,6 +81,8 @@ async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wai
 
 pub(super) async fn handle_watch_delta(
     state: Arc<ApiState>,
+    peer: pki::PeerPrincipal,
+    peer_cert: Option<pki::LeafCertIdentity>,
     req: WatchTopologyDeltaRequest,
     include_features: bool,
 ) -> ControllerHttpResponse {
@@ -96,6 +98,16 @@ pub(super) async fn handle_watch_delta(
     }
     if req.snapshot_cursor.is_none() {
         wait_for_revision(&state.consensus, req.since_revision, req.wait_timeout_ms).await;
+    }
+    if let Err(resp) = super::enforce_peer_cert_revocation(
+        &state.consensus,
+        Some(&peer),
+        peer_cert.as_ref(),
+        super::RevocationGate::LinearizableRead,
+    )
+    .await
+    {
+        return resp;
     }
     // Recheck the bounded lease after long polling before serving topology deltas.
     let (_, leader_id, leader_addr) = match state

@@ -4,21 +4,36 @@
 use crate::{
     api::{
         ApiState, GuardedMutation, error_json, error_response,
-        guarded_op::{GuardedOpInput, run_guarded_op_dedup},
+        guarded_op::{GuardedOpInput, GuardedReply, run_guarded_op_dedup},
         ok_json, ok_json_arcs, propose_error_response,
     },
     audit::AuditInput,
     ca::{self, CaRootRecord, IssuedCertRecord, JoinTokenRecord},
     consensus::ProposeError,
-    store::ControllerCommand,
+    store::{ApplyOutcome, ControllerCommand, PeerCertCheck, RenewSourceCert, RevokeCertCmd},
 };
 use contracts::controller::{
-    AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec,
-    JoinTokenSummary, RenewReply, RenewRequest, RevokeJoinTokenRequest, derive_join_token_id,
+    AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedCertListRequest,
+    IssuedJoinToken, JoinTokenSpec, JoinTokenSummary, PeerRole, RenewReply, RenewRequest,
+    RevokeCertReply, RevokeCertRequest, RevokeJoinTokenRequest, derive_join_token_id,
 };
 use model::Error;
-use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, now_secs};
+use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertIdentity, LeafCertSpec, PeerPrincipal, now_secs};
 use transport::ControllerHttpResponse;
+
+/// Single authorization authority for issuing a `PeerRole::CliAdmin` join token.
+///
+/// Decided strictly from the authenticated mTLS peer role (`caller_role`), never from any
+/// role, actor, or identity in the request body.
+pub(crate) fn authorize_join_token_issue(
+    caller_role: PeerRole,
+    target_role: PeerRole,
+) -> std::result::Result<(), &'static str> {
+    if target_role == PeerRole::CliAdmin && caller_role != PeerRole::CliAdmin {
+        return Err("issuing a CliAdmin join token requires PeerRole::CliAdmin");
+    }
+    Ok(())
+}
 
 fn enroll_reply_from_record(ca_root: &CaRootRecord, cert: &IssuedCertRecord) -> EnrollReply {
     EnrollReply {
@@ -164,19 +179,43 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
 pub(crate) fn handle_renew(
     state: &ApiState,
     peer: PeerPrincipal,
+    peer_cert: Option<LeafCertIdentity>,
     req: RenewRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
     }
+    let Some(cert_id) = peer_cert else {
+        return error_json(401, "mTLS peer certificate identity required for renewal");
+    };
     if let Err(err) = ca::verify_renewal_request(peer.role, &peer.node_id, &req) {
         return error_response(err);
     }
     let _sign_guard = state.ca_sign_lock.lock();
     let now_secs = now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
+    let store = state.consensus.store();
 
-    let ca_root = match state.consensus.store().get_ca_root() {
+    match store.check_peer_cert(&peer, Some(&cert_id)) {
+        Ok(PeerCertCheck::Active) => {}
+        Ok(PeerCertCheck::Revoked) => {
+            return error_json(401, "peer certificate has been revoked").with_close_connection();
+        }
+        Ok(PeerCertCheck::IssuerMismatch) => {
+            return error_json(401, "peer certificate issuer does not match active CA")
+                .with_close_connection();
+        }
+        Ok(PeerCertCheck::IdentityMismatch) => {
+            return error_json(
+                401,
+                "peer certificate identity does not match issuance record",
+            )
+            .with_close_connection();
+        }
+        Err(err) => return error_response(err),
+    }
+
+    let ca_root = match store.get_ca_root() {
         Ok(Some(root)) => root,
         Ok(None) => return error_json(503, "controller Root CA is not initialized"),
         Err(err) => return error_response(err),
@@ -210,11 +249,17 @@ pub(crate) fn handle_renew(
         target: format!("{}:{}", peer.role.as_str(), peer.node_id),
         confirmation_digest: None,
         outcome: "ok".into(),
-        detail: format!("serial={}", signed.serial),
+        detail: format!("serial={} prev_serial={}", signed.serial, cert_id.serial),
     };
 
     let committed = match state.consensus.propose(ControllerCommand::RenewCert {
         cert_record: Box::new(cert_record),
+        source_cert: Some(Box::new(RenewSourceCert {
+            serial: cert_id.serial,
+            fingerprint: peer.fingerprint,
+            role: peer.role,
+            node_id: peer.node_id.clone(),
+        })),
         audit: Box::new(audit),
     }) {
         Ok(outcome) => outcome,
@@ -242,6 +287,9 @@ pub(crate) fn handle_issue_token(
     spec: JoinTokenSpec,
     request_id: Option<String>,
 ) -> ControllerHttpResponse {
+    if let Err(msg) = authorize_join_token_issue(peer.role, spec.role) {
+        return error_json(403, msg);
+    }
     run_guarded_op_dedup(
         GuardedOpInput {
             consensus: &state.consensus,
@@ -340,6 +388,90 @@ pub(crate) fn handle_revoke_token(
                     audit: Box::new(audit),
                 },
                 serde_json::json!({ "revoked": true }),
+            ))
+        },
+        |_, _| {},
+    )
+}
+
+pub(crate) fn handle_list_certs(
+    state: &ApiState,
+    req: IssuedCertListRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = state.consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    if let Err(err) = req.validate() {
+        return error_response(err);
+    }
+    match state.consensus.store().list_issued_certs(&req) {
+        Ok(reply) => ok_json(&reply),
+        Err(err) => error_response(err),
+    }
+}
+
+struct CertRevokedReply;
+
+impl GuardedReply for CertRevokedReply {
+    fn respond(&self, committed: &ApplyOutcome) -> ControllerHttpResponse {
+        match committed {
+            ApplyOutcome::CertRevoked {
+                status,
+                cert,
+                audit,
+                ..
+            } => ok_json(&RevokeCertReply {
+                status: *status,
+                cert: (**cert).clone(),
+                audit_seq: audit.as_ref().map(|entry| entry.seq),
+                audit_hash: audit.as_ref().map(|entry| entry.entry_hash),
+            }),
+            _ => error_response(Error::Corruption(
+                "missing CertRevoked outcome after RevokeCert commit".into(),
+            )),
+        }
+    }
+}
+
+pub(crate) fn handle_revoke_cert(
+    state: &ApiState,
+    peer: PeerPrincipal,
+    req: RevokeCertRequest,
+    request_id: Option<String>,
+) -> ControllerHttpResponse {
+    run_guarded_op_dedup(
+        GuardedOpInput {
+            consensus: &state.consensus,
+            peer: &peer,
+            req,
+            request_id,
+        },
+        |r| r.validate(),
+        |ctx, r| {
+            let target = format!("{}:{}:serial={}", r.role.as_str(), r.node_id, r.serial);
+            let fp_hex = model::hex::encode(&r.fingerprint);
+            let pin_hex = model::hex::encode(&r.issuer_ca_sha256_pin);
+            let detail = match r.reason.as_deref().map(str::trim) {
+                Some(reason) if !reason.is_empty() => format!(
+                    "serial={} fingerprint={fp_hex} issuer_pin={pin_hex} reason={reason}",
+                    r.serial
+                ),
+                _ => format!(
+                    "serial={} fingerprint={fp_hex} issuer_pin={pin_hex}",
+                    r.serial
+                ),
+            };
+            let audit = ctx.audit("cert_revoke", target, detail);
+            Ok(GuardedMutation::new(
+                ControllerCommand::RevokeCert(Box::new(RevokeCertCmd {
+                    issuer_ca_sha256_pin: r.issuer_ca_sha256_pin,
+                    serial: r.serial,
+                    role: r.role,
+                    node_id: r.node_id,
+                    fingerprint: r.fingerprint,
+                    audit,
+                })),
+                CertRevokedReply,
             ))
         },
         |_, _| {},

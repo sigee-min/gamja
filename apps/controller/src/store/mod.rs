@@ -31,10 +31,11 @@ mod tests;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
     ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
-    RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
-    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
-    TableSplitOp, TableSplitPhase,
+    RecordPromotionAuditCmd, RejectedKind, RenewSourceCert, RestoreGroupQuorumCmd,
+    RestoreWormSnapshotCmd, RevokeCertCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    StoredGenerationTable, TableSchemaPublication, TableSplitOp, TableSplitPhase,
 };
+pub use queries::PeerCertCheck;
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
 pub use snapshot::{
     AgentsSnapshot, PartitionDirectory, TableCatalog, default_cluster_feature_gate,

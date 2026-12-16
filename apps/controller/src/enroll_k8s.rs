@@ -210,6 +210,7 @@ pub(crate) fn handle_enroll_k8s(
 
     let committed = match state.consensus.propose(ControllerCommand::RenewCert {
         cert_record: Box::new(cert_record),
+        source_cert: None,
         audit: Box::new(audit),
     }) {
         Ok(outcome) => outcome,
