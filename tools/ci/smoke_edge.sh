@@ -639,33 +639,58 @@ create_guide_snapshot() {
   AWS_ACCESS_KEY_ID="${ak}" AWS_SECRET_ACCESS_KEY="${sk}" AWS_REGION=us-east-1 \
     env -u AWS_SESSION_TOKEN python3 - "${HTTPS_PORT}" "${PUBLIC_HOST}" "${WORK}/data-ca.crt" \
     "${gamja_bin}" --output json branch create runbook-snapshot --include "s3:${bucket}" <<'PYTHON'
-import select
+import asyncio
 import socket
 import ssl
-import subprocess
 import sys
 
-port, host, ca = sys.argv[1:4]
-context = ssl.create_default_context(cafile=ca)
-with socket.create_connection(("127.0.0.1", int(port)), timeout=20) as raw, \
-     context.wrap_socket(raw, server_hostname=host) as edge, \
-     socket.create_server(("127.0.0.1", 0)) as listener:
-    listener.settimeout(20)
-    addr = f"http://127.0.0.1:{listener.getsockname()[1]}"
-    with subprocess.Popen([*sys.argv[4:], "--addr", addr]) as cli:
-        client, _ = listener.accept()
-        with client:
-            client.settimeout(20)
-            while True:
-                ready = [edge] if edge.pending() else select.select([client, edge], [], [], 20)[0]
-                if not ready:
-                    raise TimeoutError("guide branch request timed out")
-                source = ready[0]
-                data = source.recv(65536)
-                if not data:
-                    break
-                (edge if source is client else client).sendall(data)
-        sys.exit(cli.wait(timeout=20))
+
+async def forward(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    if writer.can_write_eof():
+        writer.write_eof()
+
+
+async def exchange(listener, edge_reader, edge_writer):
+    client, _ = await asyncio.get_running_loop().sock_accept(listener)
+    reader, writer = await asyncio.open_connection(sock=client)
+    try:
+        await asyncio.gather(forward(reader, edge_writer), forward(edge_reader, writer))
+    finally:
+        writer.close()
+
+
+async def snapshot():
+    port, host, ca = sys.argv[1:4]
+    context = ssl.create_default_context(cafile=ca)
+    edge_reader, edge_writer = await asyncio.open_connection(
+        "127.0.0.1", int(port), ssl=context, server_hostname=host)
+    try:
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.setblocking(False)
+            addr = f"http://127.0.0.1:{listener.getsockname()[1]}"
+            cli = await asyncio.create_subprocess_exec(*sys.argv[4:], "--addr", addr)
+            relay = asyncio.create_task(exchange(listener, edge_reader, edge_writer))
+            exited = asyncio.create_task(cli.wait())
+            try:
+                # A successful CLI can leave the upstream HTTP connection open.
+                done, _ = await asyncio.wait((relay, exited), return_when=asyncio.FIRST_COMPLETED)
+                if relay in done:
+                    await relay
+                return await exited
+            finally:
+                relay.cancel()
+                if cli.returncode is None:
+                    cli.kill()
+                await cli.wait()
+                await asyncio.gather(relay, return_exceptions=True)
+    finally:
+        edge_writer.transport.abort()
+
+
+sys.exit(asyncio.run(asyncio.wait_for(snapshot(), timeout=20)))
 PYTHON
 }
 
