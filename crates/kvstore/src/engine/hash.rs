@@ -102,7 +102,7 @@ fn hset_atomic(
     operands: &[(&[u8], &[u8])],
 ) -> Result<u64, RespValue> {
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = engine.get_collection_meta(pk)?;
+        let raw_meta = engine.get_fence(pk)?;
         let (publication, mut meta, is_new) =
             engine.plan_value(pk, raw_meta.as_ref(), KeyType::Hash)?;
         let mut planned = Vec::with_capacity(operands.len());
@@ -280,7 +280,7 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
     };
 
     for _attempt in 0..MAX_TX_CONFLICT_RETRIES {
-        let raw_meta = match engine.get_collection_meta(&pk) {
+        let raw_meta = match engine.get_fence(&pk) {
             Ok(m) => m,
             Err(e) => return e,
         };

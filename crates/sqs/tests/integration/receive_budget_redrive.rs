@@ -422,14 +422,10 @@ fn fifo_full_working_set_spill_and_budget_deferral_respects_resident_cap() {
         receive_wait_time_seconds: 0,
         visibility_timeout: 30,
         policy: None,
-        redrive_policy: Some(
-            serde_json::json!({
-                "deadLetterTargetArn": "arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo",
-                "maxReceiveCount": 1
-            })
-            .to_string(),
-        ),
-        dlq_target_arn: Some("arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo".into()),
+        redrive_policy: Some(contracts::sqs::RedrivePolicy {
+            dead_letter_target_arn: "arn:aws:sqs:us-east-1:000000000000:cap-budget-dlq.fifo".into(),
+            max_receive_count: 1,
+        }),
         redrive_allow_policy: None,
         tags: BTreeMap::new(),
         created_ts: now_ms / 1000,

@@ -716,7 +716,16 @@ fn competing_queue_plans_cannot_adopt_or_publish_through_a_policy() -> Result<()
     );
     let c = catalog(&t);
     let before = c.get_queue_by_pk(PK).unwrap();
-    let policy = BTreeMap::from([("Policy".into(), "{}".into())]);
+    let deny = serde_json::json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Deny",
+            "Principal": "*",
+            "Action": "sqs:SendMessage",
+            "Resource": before.queue_arn
+        }]
+    });
+    let policy = BTreeMap::from([("Policy".into(), deny.to_string())]);
     delayed.mutation = Mutation::Update(id.clone());
     let attrs = QueueChange::Attributes {
         revision: before.revision,

@@ -45,7 +45,7 @@ impl ClusterProvider {
         ];
         management.truncate(8);
 
-        let (storage_usage, storage_usage_summary) = self.bounded_usage_summary();
+        let (storage_usage, storage_usage_summary) = self.bounded_usage_summary()?;
 
         let snapshot = Snapshot {
             source: if self.controller.is_some() {
@@ -99,8 +99,10 @@ impl ClusterProvider {
         Ok(snapshot)
     }
 
-    fn bounded_usage_summary(&self) -> (Vec<StorageSpaceUsage>, Option<StorageUsageSummary>) {
-        match self.cached_usage() {
+    fn bounded_usage_summary(
+        &self,
+    ) -> Result<(Vec<StorageSpaceUsage>, Option<StorageUsageSummary>)> {
+        match self.cached_usage()? {
             Some(mut report) => {
                 if report.spaces.len() > MAX_USAGE_SPACES {
                     report.spaces.truncate(MAX_USAGE_SPACES);
@@ -115,9 +117,9 @@ impl ClusterProvider {
                     report.spaces.pop();
                     report.summary.truncated = true;
                 }
-                (report.spaces, Some(report.summary))
+                Ok((report.spaces, Some(report.summary)))
             }
-            None => (Vec::new(), None),
+            None => Ok((Vec::new(), None)),
         }
     }
 }

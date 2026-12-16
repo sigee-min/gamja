@@ -1132,3 +1132,81 @@ fn finding5_unknown_batch_item_failure_id_fails_entire_batch() {
     .unwrap_err();
     assert!(err.contains("Unknown itemIdentifier"), "err={err}");
 }
+
+#[tokio::test]
+async fn corrupt_lease_never_grants_or_overwrites_ownership() {
+    use contracts::table::{
+        AttributeValue as A, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey,
+        platform_specs::function_event_source_mappings_spec,
+    };
+    let (table, store, _, _, service) = setup();
+    seed_function(&store, "leased").await;
+    let (status, created) = http_call(
+        &service,
+        Method::POST,
+        ESM_PATH,
+        "",
+        Some(json!({"EventSourceArn":STD_QUEUE_ARN,"FunctionName":"leased"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let uuid = created["UUID"].as_str().unwrap();
+    let table_id = PlatformTableClient::from_unified(table.clone())
+        .ensure_table(&function_event_source_mappings_spec())
+        .unwrap();
+    let row = table
+        .get_item(&GetItemReq {
+            table_id,
+            key: TableKey {
+                pk: KeyScalar::String(NS.into()),
+                sk: Some(KeyScalar::String(uuid.into())),
+            },
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: Default::default(),
+        })
+        .unwrap()
+        .item
+        .unwrap();
+    let acquire = || {
+        store.acquire_or_renew_esm_lease(EsmLeaseRequest {
+            namespace: NS,
+            uuid,
+            owner: "worker",
+            now_ms: 10,
+            ttl_ms: 100,
+        })
+    };
+    let write = |item| {
+        table
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap()
+    };
+    for (field, bad) in [
+        ("lease_owner", None),
+        ("lease_owner", Some(A::Bool(false))),
+        ("lease_owner", Some(A::S(" ".into()))),
+        ("lease_expires_at_ms", None),
+        ("lease_expires_at_ms", Some(A::S("0".into()))),
+        ("lease_expires_at_ms", Some(A::N("-1".into()))),
+        ("lease_expires_at_ms", Some(A::N("1".into()))),
+    ] {
+        let mut item = row.clone();
+        item.remove(field);
+        if let Some(value) = bad {
+            item.insert(field.into(), value);
+        }
+        write(item);
+        let writes = table.row_write_count(table_id);
+        assert!(acquire().await.is_err(), "{field}");
+        assert_eq!(table.row_write_count(table_id), writes);
+    }
+    write(row);
+    assert!(acquire().await.unwrap().is_some());
+    assert!(acquire().await.unwrap().is_some());
+}

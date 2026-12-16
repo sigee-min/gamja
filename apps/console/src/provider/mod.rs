@@ -103,19 +103,21 @@ impl ClusterProvider {
         self.controller.as_ref()
     }
 
-    pub(super) fn cached_usage(&self) -> Option<StorageUsageReport> {
-        let provider = self.usage.as_ref()?;
+    pub(super) fn cached_usage(&self) -> Result<Option<StorageUsageReport>> {
+        let Some(provider) = self.usage.as_ref() else {
+            return Ok(None);
+        };
         {
             let guard = self.usage_cache.lock();
             if let Some((at, report)) = guard.as_ref()
                 && at.elapsed() < USAGE_CACHE_TTL
             {
-                return Some(report.clone());
+                return Ok(Some(report.clone()));
             }
         }
-        let report = provider.collect_usage(&UsageScope::all()).ok()?;
+        let report = provider.collect_usage(&UsageScope::all())?;
         *self.usage_cache.lock() = Some((Instant::now(), report.clone()));
-        Some(report)
+        Ok(Some(report))
     }
 }
 

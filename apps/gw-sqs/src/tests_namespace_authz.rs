@@ -633,3 +633,50 @@ async fn tenant_caller_binds_namespace_before_building_queue_arn() {
         assert_eq!(res.unwrap_err().code, SqsErrorCode::AccessDenied);
     }
 }
+
+#[tokio::test]
+async fn queue_policy_and_lookup_failures_gate_dispatch() {
+    use contracts::sqs::SqsError;
+    let h = Harness::start().await;
+    let sends = || h.backend.sends.load(std::sync::atomic::Ordering::Relaxed);
+    let send =
+        |name: &str| serde_json::json!({"QueueUrl":format!("/root/{name}"),"MessageBody":"test"});
+    for (name, action) in [
+        ("blocked", "sqs:SendMessage"),
+        ("permitted", "sqs:DeleteQueue"),
+    ] {
+        let policy = serde_json::json!({
+            "Version":"2012-10-17",
+            "Statement":[{"Effect":"Deny","Principal":"*","Action":action,"Resource":"*"}]
+        });
+        h.backend
+            .create_queue(&CreateQueueReq {
+                namespace: "root".into(),
+                queue_name: name.into(),
+                attributes: [("Policy".into(), policy.to_string())].into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    for (err, status) in [
+        (SqsError::internal("lookup failed"), 500),
+        (SqsError::access_denied("lookup denied"), 403),
+    ] {
+        *h.backend.lookup_error.lock() = Some(err);
+        let (st, body) = h.json(&h.all, "SendMessage", send("permitted")).await;
+        assert_eq!(st, status, "{body}");
+        assert_eq!(sends(), 0);
+    }
+    let (st, body) = h.json(&h.all, "SendMessage", send("blocked")).await;
+    assert_eq!(st, 403, "{body}");
+    assert_eq!(sends(), 0);
+    let (st, body) = h.json(&h.all, "SendMessage", send("missing")).await;
+    assert_eq!(st, 400, "{body}");
+    assert!(body.contains("QueueDoesNotExist"), "{body}");
+    assert_eq!(sends(), 1);
+    let (st, body) = h.json(&h.all, "SendMessage", send("permitted")).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(sends(), 2);
+    h.stop().await;
+}

@@ -237,3 +237,35 @@ fn pop_rejects_oversized_encoded_reply_before_writing() {
         assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
     }
 }
+
+#[test]
+fn corrupt_root_stops_pop_and_projected_delete_before_writes() {
+    for field in [
+        schema::ATTR_REV,
+        schema::ATTR_LEN,
+        schema::ATTR_HEAD,
+        schema::ATTR_TAIL,
+    ] {
+        let (engine, table, _, mut session, pk) = list(&["a"]);
+        let mut item = table.get_raw_row(&pk, schema::META_SK).unwrap();
+        assert!(item.remove(field).is_some());
+        table
+            .put_item(&PutItemReq {
+                table_id: TABLE,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .unwrap();
+        let before = table.rows_for_pk(&pk);
+        let writes = table.transact_write_calls.load(Ordering::SeqCst);
+        for command in ["LPOP", "DEL"] {
+            assert!(matches!(
+                exec(&engine, &mut session, &[command, "list"]),
+                RespValue::SimpleError(_)
+            ));
+            assert_eq!(table.rows_for_pk(&pk), before);
+            assert_eq!(table.transact_write_calls.load(Ordering::SeqCst), writes);
+        }
+    }
+}

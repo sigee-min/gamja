@@ -502,7 +502,7 @@ fn set_retries_only_project_fences_even_for_large_previous_values() {
         for row in rows {
             assert!(!row.contains_key("val"));
             if row.contains_key("t") {
-                assert_eq!(projection, Some("t,v,r,inc,exp_ms"));
+                assert_eq!(projection, Some("t,v,r,inc,exp_ms,len,head,tail"));
                 count.fetch_add(1, Ordering::SeqCst);
             }
         }

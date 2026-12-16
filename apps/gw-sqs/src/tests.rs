@@ -56,6 +56,8 @@ struct QueueEntry {
 
 #[derive(Default)]
 pub(crate) struct StubSqsBackend {
+    pub(crate) lookup_error: Mutex<Option<SqsError>>,
+    pub(crate) sends: std::sync::atomic::AtomicUsize,
     queues: Mutex<HashMap<String, QueueEntry>>,
     receive_pause: Mutex<Option<oneshot::Receiver<()>>>,
 }
@@ -196,6 +198,8 @@ impl SqsPort for StubSqsBackend {
 
     fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
         Box::pin(async move {
+            self.sends
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let k = Self::key(&req.queue_url)?;
             let mut g = self.queues.lock();
             let q = g.get_mut(&k).ok_or_else(SqsError::non_existent_queue)?;
@@ -425,6 +429,9 @@ impl SqsPort for StubSqsBackend {
 
     fn get_queue_authz_info<'a>(&'a self, queue_url: &'a str) -> SqsFuture<'a, QueueAuthzInfo> {
         Box::pin(async move {
+            if let Some(err) = self.lookup_error.lock().take() {
+                return Err(err);
+            }
             let k = Self::key(queue_url)?;
             let g = self.queues.lock();
             let q = g.get(&k).ok_or_else(SqsError::non_existent_queue)?;

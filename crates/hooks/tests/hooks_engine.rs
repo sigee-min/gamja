@@ -200,8 +200,15 @@ fn hmac_secret_redaction_and_all_six_preset_payloads() {
         (&tm["type"], &tm["attachments"][0]["content"]["type"]),
         (&json!("message"), &json!("AdaptiveCard"))
     );
-    let pd_t = format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &trig, None).unwrap();
-    let pd_r = format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &res, None).unwrap();
+    for secret in [None, Some("  ")] {
+        assert!(
+            format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &trig, secret).is_err()
+        );
+    }
+    let pd_t =
+        format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &trig, Some("route")).unwrap();
+    let pd_r =
+        format_hook_payload_with_secret(HookTargetPreset::PagerDuty, &res, Some("route")).unwrap();
     assert_eq!(
         (&pd_t["event_action"], &pd_r["event_action"]),
         (&json!("trigger"), &json!("resolve"))
@@ -346,7 +353,7 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
         "pager",
         HookTargetPreset::PagerDuty,
         url.clone(),
-        None,
+        Some("route"),
         0,
         HookEventFilter::default(),
     );
@@ -934,4 +941,30 @@ async fn snapshot_is_literal_atomic_and_fences_replaced_registrations() {
             .all(|r| !r.headers.contains_key(&header))
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn missing_pagerduty_route_stops_before_http_delivery() {
+    let (url, _, hits, srv) = mock_http(vec![200], Duration::ZERO).await;
+    let eng = mk_engine(0, CircuitBreakerConfig::default(), 10_000);
+    add_hook(
+        &eng,
+        "pd",
+        HookTargetPreset::PagerDuty,
+        url,
+        None,
+        0,
+        HookEventFilter::default(),
+    );
+    let mut event = evt("io.gamja.node.degraded", "node-1", EventSeverity::Critical);
+    assert!(eng.dispatch_event_at(&event, 1_000).await.is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    event.data["routing_key"] = json!("event-route");
+    let reports = eng.dispatch_event_at(&event, 2_000).await.unwrap();
+    assert_eq!(
+        reports[0].record.as_ref().unwrap().status,
+        HookDeliveryStatus::Delivered
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    srv.abort();
 }

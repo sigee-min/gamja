@@ -45,7 +45,7 @@ impl Removal {
         }
 
         for _ in 0..MAX_TX_CONFLICT_RETRIES {
-            let meta = engine.get_collection_meta(&pk)?;
+            let meta = engine.get_fence(&pk)?;
             let Some(prev) = meta.filter(|m| m.is_live(engine.now_ms())) else {
                 return Ok(0);
             };

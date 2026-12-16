@@ -6,8 +6,8 @@ use crate::{
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage, collect_share_usage},
 };
 use contracts::usage::{
-    MAX_USAGE_SPACES, StorageUsageProvider, StorageUsageReport, StorageUsageSummary, UsageScope,
-    sort_spaces,
+    MAX_USAGE_SPACES, StorageSpaceUsage, StorageUsageProvider, StorageUsageReport,
+    StorageUsageSummary, UsageScope, sort_spaces,
 };
 use model::Result;
 use std::sync::Arc;
@@ -49,65 +49,66 @@ impl ConsoleUsageProvider {
 
 impl StorageUsageProvider for ConsoleUsageProvider {
     fn collect_usage(&self, scope: &UsageScope) -> Result<StorageUsageReport> {
-        let mut spaces = Vec::new();
-        let mut list_truncated = false;
-
-        if scope.buckets.as_deref() != Some(&[]) {
-            match self
-                .buckets
-                .collect_usage(scope.buckets.as_deref(), self.max_bucket_items)
-            {
-                Ok((items, trunc)) => {
-                    spaces.extend(items);
-                    list_truncated |= trunc;
-                }
-                Err(_) => {
-                    list_truncated = true;
-                }
-            }
-        }
-
-        if scope.shares.as_deref() != Some(&[]) {
-            match collect_share_usage(
-                &self.shares,
-                scope.shares.as_deref(),
-                self.max_share_items,
-                self.max_share_dirs,
-            ) {
-                Ok((items, trunc)) => {
-                    spaces.extend(items);
-                    list_truncated |= trunc;
-                }
-                Err(_) => {
-                    list_truncated = true;
-                }
-            }
-        }
-
-        if let Some(reg) = &self.registry
-            && scope.registries.as_deref() != Some(&[])
-        {
-            match reg.collect_usage(
-                scope.registries.as_deref(),
-                MAX_USAGE_SPACES,
-                self.max_registry_images,
-            ) {
-                Ok((items, trunc)) => {
-                    spaces.extend(items);
-                    list_truncated |= trunc;
-                }
-                Err(_) => {
-                    list_truncated = true;
-                }
-            }
-        }
-
-        sort_spaces(&mut spaces);
-        if spaces.len() > MAX_USAGE_SPACES {
-            spaces.truncate(MAX_USAGE_SPACES);
-            list_truncated = true;
-        }
-        let summary = StorageUsageSummary::from_spaces(&spaces, list_truncated, now_ms());
-        Ok(StorageUsageReport { summary, spaces })
+        collect_sources([
+            (scope.buckets.as_deref() != Some(&[])).then(|| {
+                self.buckets
+                    .collect_usage(scope.buckets.as_deref(), self.max_bucket_items)
+            }),
+            (scope.shares.as_deref() != Some(&[])).then(|| {
+                collect_share_usage(
+                    &self.shares,
+                    scope.shares.as_deref(),
+                    self.max_share_items,
+                    self.max_share_dirs,
+                )
+            }),
+            self.registry
+                .as_ref()
+                .filter(|_| scope.registries.as_deref() != Some(&[]))
+                .map(|reg| {
+                    reg.collect_usage(
+                        scope.registries.as_deref(),
+                        MAX_USAGE_SPACES,
+                        self.max_registry_images,
+                    )
+                }),
+        ])
     }
+}
+
+type UsagePage = Result<(Vec<StorageSpaceUsage>, bool)>;
+
+fn collect_sources(sources: [Option<UsagePage>; 3]) -> Result<StorageUsageReport> {
+    let mut spaces = Vec::new();
+    let mut list_truncated = false;
+    for source in sources.into_iter().flatten() {
+        let (items, truncated) = source?;
+        spaces.extend(items);
+        list_truncated |= truncated;
+    }
+    sort_spaces(&mut spaces);
+    if spaces.len() > MAX_USAGE_SPACES {
+        spaces.truncate(MAX_USAGE_SPACES);
+        list_truncated = true;
+    }
+    let summary = StorageUsageSummary::from_spaces(&spaces, list_truncated, now_ms());
+    Ok(StorageUsageReport { summary, spaces })
+}
+
+#[test]
+fn usage_distinguishes_each_source_failure_from_empty_and_truncated_pages() -> Result<()> {
+    for index in 0..3 {
+        let mut pages = std::array::from_fn(|_| Some(Ok((Vec::new(), false))));
+        pages[index] = Some(Err(model::Error::NotFound));
+        assert!(matches!(
+            collect_sources(pages),
+            Err(model::Error::NotFound)
+        ));
+    }
+    for truncated in [false, true] {
+        let report = collect_sources([Some(Ok((vec![], truncated))), None, None])?;
+        assert!(report.spaces.is_empty());
+        assert_eq!(report.summary.truncated, truncated);
+    }
+    Ok(())
 }

@@ -451,9 +451,7 @@ async fn serve_http(
         move |req, peer| {
             let slot = Arc::clone(&slot);
             let gate = Arc::clone(&ready_gate);
-            let remote_ip = peer
-                .map(|addr| addr.ip())
-                .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            let remote_ip = peer.map(|addr| addr.ip());
             async move { route_node_request(slot, gate, req, remote_ip).await }
         },
     )
@@ -464,12 +462,18 @@ async fn route_node_request<B>(
     slot: Arc<RuntimeSlot>,
     ready_gate: Arc<AtomicBool>,
     req: Request<B>,
-    remote_ip: std::net::IpAddr,
+    remote_ip: Option<std::net::IpAddr>,
 ) -> Response<Full<Bytes>>
 where
     B: Body + Unpin,
     B::Data: Buf,
 {
+    let Some(remote_ip) = remote_ip else {
+        return json_status(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error":"missing peer address"}),
+        );
+    };
     let path = req.uri().path();
     let (phase, is_ready) = slot.probe_state(&ready_gate);
     if req.method() == http::Method::GET && path == "/livez" {

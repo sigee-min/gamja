@@ -16,9 +16,7 @@ use contracts::{
         parse_queue_arn, parse_queue_url_parts, platform_table_specs, queue_gamja_arn,
         validate_queue_name,
     },
-    table::platform_specs::{
-        SQS_DLQ_TARGET_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUE_ARN_INDEX, SQS_QUEUES_TABLE,
-    },
+    table::platform_specs::{SQS_DLQ_TARGET_INDEX, SQS_MOVE_TASKS_TABLE, SQS_QUEUES_TABLE},
     table::{
         AttributeValue, ConditionExpr, DeleteItemReq, GetItemReq, KeyCondition, KeyScalar,
         PlatformTableEnsurePort, PutItemReq, QueryReq, ReturnValues, TableId, TableKey, TablePort,
@@ -204,7 +202,6 @@ impl SqsCatalog {
             visibility_timeout: DEFAULT_VISIBILITY_TIMEOUT_SECS,
             policy: None,
             redrive_policy: None,
-            dlq_target_arn: None,
             redrive_allow_policy: None,
             tags: req.tags.clone(),
             created_ts: now,
@@ -332,43 +329,8 @@ impl SqsCatalog {
     pub fn get_queue_by_arn(&self, arn: &str) -> SqsResult<QueueRecord> {
         let (region, ns, name) = parse_queue_arn(arn)?;
         let arn = queue_gamja_arn(&region, &ns, &name);
-        let arn = arn.as_str();
-        let pk = Self::queue_pk(&ns, &name);
-        if let Ok(rec) = self.get_queue_by_pk(&pk)
-            && rec.queue_arn == arn
-        {
-            return Ok(rec);
-        }
-        let tables = self.ensure_tables()?;
-        let resp = self
-            .table
-            .query_settled(&QueryReq {
-                table_id: tables.queues_id,
-                index_name: Some(SQS_QUEUE_ARN_INDEX.to_owned()),
-                key_condition: KeyCondition {
-                    expression: "queue_arn = :arn".to_owned(),
-                    expr_attr_names: BTreeMap::new(),
-                    expr_attr_values: BTreeMap::from([(
-                        ":arn".to_owned(),
-                        AttributeValue::S(arn.to_owned()),
-                    )]),
-                },
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: false,
-                scan_index_forward: true,
-                limit: 1,
-                exclusive_start_key: None,
-            })
-            .map_err(SqsError::from_model_error)?;
-        let item = resp
-            .items
-            .into_iter()
-            .next()
-            .ok_or_else(SqsError::non_existent_queue)?;
-        let rec = QueueRecord::from_item(&item)?;
-        if rec.deleting {
+        let rec = self.get_queue_by_pk(&Self::queue_pk(&ns, &name))?;
+        if rec.queue_arn != arn {
             return Err(SqsError::non_existent_queue());
         }
         Ok(rec)
@@ -450,9 +412,8 @@ impl SqsCatalog {
             .map_err(SqsError::from_model_error)?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
-            if let Ok(rec) = QueueRecord::from_item(item)
-                && !rec.deleting
-            {
+            let rec = QueueRecord::from_item(item)?;
+            if !rec.deleting {
                 urls.push(rec.queue_url);
             }
         }
@@ -517,9 +478,8 @@ impl SqsCatalog {
             })?;
         let mut urls = Vec::with_capacity(resp.items.len());
         for item in &resp.items {
-            if let Ok(rec) = QueueRecord::from_item(item)
-                && !rec.deleting
-            {
+            let rec = QueueRecord::from_item(item)?;
+            if !rec.deleting {
                 urls.push(rec.queue_url);
             }
         }
@@ -541,7 +501,7 @@ impl SqsCatalog {
         let tables = self.ensure_tables()?;
         match self.table.put_item(&PutItemReq {
             table_id: tables.queues_id,
-            item: rec.to_item(),
+            item: rec.to_item()?,
             condition: Some(condition),
             return_values: ReturnValues::None,
         }) {

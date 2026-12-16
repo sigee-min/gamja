@@ -34,7 +34,7 @@ async fn route(method: Method, path: &str, role: PeerRole) -> (StatusCode, Bytes
         slot,
         Arc::new(AtomicBool::new(false)),
         req,
-        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
     ))
     .await;
     let status = resp.status();
@@ -89,4 +89,19 @@ async fn bootstrapping_node_keeps_peer_rpc_admission_and_front_door_status() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"], "id-vault is bootstrapping");
+}
+
+#[tokio::test]
+async fn missing_peer_stops_request_before_routing() {
+    let req = Request::get("/livez")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let resp = Box::pin(route_node_request(
+        Arc::new(RuntimeSlot::new()),
+        Arc::new(AtomicBool::new(true)),
+        req,
+        None,
+    ))
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 }
