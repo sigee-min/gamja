@@ -9,7 +9,7 @@ use crate::{
 use contracts::{
     ObjectService,
     containers::{Create, Directory, Kind, UploadActivity},
-    object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
+    object_meta::{self, ObjectMeta, S3_METADATA_MAGIC, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule},
     security_shield::WormLockTarget,
 };
@@ -355,5 +355,98 @@ fn stale_plan_executed_after_restart_rechecks_the_durable_lock() -> Result<()> {
         node.objects.head_object(dataset.dataset_id, KEY)?.version,
         before.version
     );
+    Ok(())
+}
+
+/// Replaces listed `application_metadata` for one key with a recognized `GAMJA_S3_META\0` prefix
+/// followed by unreadable JSON, and supplies a valid modification timestamp on listed objects so
+/// each object would qualify for expiration absent retention protection, while delegating every
+/// read and delete to the real store.
+struct CorruptListedMeta {
+    inner: Arc<dyn ObjectService>,
+    key: &'static str,
+    corrupt_meta: Vec<u8>,
+    modified_secs: u64,
+}
+
+impl ObjectService for CorruptListedMeta {
+    contracts::delegate_object_service!(
+        self => self.inner;
+        head_object, put_object, get_range, delete_object, rename_object,
+    );
+
+    fn list_objects(
+        &self,
+        dataset: DatasetId,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<ObjectPage> {
+        let mut page = self.inner.list_objects(dataset, prefix, after, limit)?;
+        for obj in &mut page.objects {
+            obj.modified_unix_seconds = Some(self.modified_secs);
+            if obj.key == self.key {
+                obj.application_metadata = self.corrupt_meta.clone();
+            }
+        }
+        Ok(page)
+    }
+}
+
+#[test]
+fn unreadable_retention_metadata_is_excluded_without_stalling_valid_or_absent_objects() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let node = Node::open(&image(dir.path())?)?;
+    let dataset = node.dataset()?;
+    let (unreadable_before, now_ms) = put_expirable(&node, &dataset)?;
+    let created_secs = now_ms / 1000 - 40 * DAY_SECS;
+    let valid_key = "logs/valid.bin";
+    let absent_meta_key = "logs/absent-meta.bin";
+    node.objects.put_object_bytes(
+        dataset.dataset_id,
+        valid_key,
+        b"valid-body",
+        ObjectCondition::Missing,
+        &meta(created_secs, &[]),
+    )?;
+    node.objects.put_object_bytes(
+        dataset.dataset_id,
+        absent_meta_key,
+        b"absent-meta-body",
+        ObjectCondition::Missing,
+        b"",
+    )?;
+
+    let mut corrupt_meta = S3_METADATA_MAGIC.to_vec();
+    corrupt_meta.extend_from_slice(b"{not-valid-json");
+    assert!(object_meta::decode(&corrupt_meta).is_err());
+
+    let ilm = node.ilm(Arc::new(CorruptListedMeta {
+        inner: node.objects.clone(),
+        key: KEY,
+        corrupt_meta,
+        modified_secs: created_secs,
+    }))?;
+    let report = ilm.tick_at(now_ms, None)?;
+
+    assert_eq!(report.objects_scanned, 3, "{report:?}");
+    assert_eq!(report.skipped_worm, 1, "{report:?}");
+    assert_eq!(report.skipped_untracked, 0, "{report:?}");
+    assert_eq!(report.expired_objects, 2, "{report:?}");
+    assert_eq!(ilm.stats().skipped_worm_total, 1);
+    assert_eq!(
+        node.objects.head_object(dataset.dataset_id, KEY)?.version,
+        unreadable_before.version
+    );
+    assert!(matches!(
+        node.objects.head_object(dataset.dataset_id, valid_key),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        node.objects
+            .head_object(dataset.dataset_id, absent_meta_key),
+        Err(Error::NotFound)
+    ));
     Ok(())
 }
