@@ -92,7 +92,6 @@ impl Default for TopologySnapshot {
 pub(in crate::store) struct TopologySnapshotDelta {
     pub(in crate::store) ca_root: Option<CaRootRecord>,
     pub(in crate::store) join_tokens: Vec<JoinTokenRecord>,
-    pub(in crate::store) evicted_tokens: Vec<[u8; 16]>,
     pub(in crate::store) agents: Vec<AgentRecord>,
     pub(in crate::store) removed_agents: Vec<ReplicaId>,
     pub(in crate::store) replica_groups: Vec<ReplicaGroupRecord>,
@@ -109,7 +108,6 @@ impl TopologySnapshotDelta {
             self.ca_root = Some(ca);
         }
         self.join_tokens.extend(other.join_tokens);
-        self.evicted_tokens.extend(other.evicted_tokens);
         self.agents.extend(other.agents);
         self.removed_agents.extend(other.removed_agents);
         self.replica_groups.extend(other.replica_groups);
@@ -149,7 +147,7 @@ impl TopologySnapshot {
             self.ca_root = Some(Arc::new(ca_root));
         }
 
-        self.apply_join_token_delta(delta.join_tokens, delta.evicted_tokens);
+        self.apply_join_token_delta(delta.join_tokens);
         let gate_changed = delta.feature_gate.is_some();
         if let Some(gate) = delta.feature_gate {
             self.feature_gate = Arc::new(gate);
@@ -199,8 +197,8 @@ impl TopologySnapshot {
         }
     }
 
-    fn apply_join_token_delta(&mut self, upsert: Vec<JoinTokenRecord>, evict: Vec<[u8; 16]>) {
-        if upsert.is_empty() && evict.is_empty() {
+    fn apply_join_token_delta(&mut self, upsert: Vec<JoinTokenRecord>) {
+        if upsert.is_empty() {
             return;
         }
         for tok in upsert {
@@ -212,12 +210,6 @@ impl TopologySnapshot {
             }
             self.join_token_summaries
                 .insert((summary.created_at_ms, token_id), summary);
-        }
-        for tok_id in evict {
-            if let Some(prev) = self.join_tokens.remove(&tok_id) {
-                self.join_token_summaries
-                    .remove(&(prev.summary.created_at_ms, tok_id));
-            }
         }
     }
 

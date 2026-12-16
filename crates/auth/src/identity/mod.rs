@@ -40,7 +40,6 @@ pub enum LocalIdpIdentityKind {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
-    #[serde(default)]
     pub provider: IdentityProvider,
     pub issuer: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,23 +47,17 @@ pub struct Identity {
     pub subject: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_idp_kind: Option<LocalIdpIdentityKind>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub email: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub display_name: Option<String>,
-    #[serde(default)]
     pub groups: Vec<String>,
-    #[serde(default)]
     pub roles: Vec<String>,
-    #[serde(default)]
     pub claims: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
     pub aud: Vec<String>,
-    #[serde(default)]
     pub tags: BTreeMap<String, String>,
-    #[serde(default)]
     pub transitive_tag_keys: Vec<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub source_identity: Option<String>,
 }
 impl Identity {
@@ -161,4 +154,47 @@ pub(crate) fn valid_claims(claims: &[String]) -> bool {
         && claims
             .iter()
             .all(|value| !value.is_empty() && value.len() <= 128)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_requires_all_always_written_keys_and_rejects_unknown_fields() {
+        let identity = Identity {
+            provider: IdentityProvider::Oidc,
+            issuer: "https://idp.example.test".into(),
+            tenant: None,
+            subject: "alice".into(),
+            local_idp_kind: None,
+            email: Some("alice@example.test".into()),
+            display_name: Some("Alice".into()),
+            groups: vec!["eng".into()],
+            roles: vec!["reader".into()],
+            claims: BTreeMap::from([("dept".into(), vec!["core".into()])]),
+            aud: vec!["gamja".into()],
+            tags: BTreeMap::from([("env".into(), "prod".into())]),
+            transitive_tag_keys: vec!["env".into()],
+            source_identity: Some("src-alice".into()),
+        };
+        contracts::test_support::assert_required_keys(
+            &identity,
+            &[
+                "provider",
+                "issuer",
+                "subject",
+                "groups",
+                "roles",
+                "claims",
+                "aud",
+                "tags",
+                "transitive_tag_keys",
+            ],
+            &["email", "display_name", "source_identity"],
+        );
+        let mut with_unknown = serde_json::to_value(&identity).unwrap();
+        with_unknown["unexpected"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Identity>(with_unknown).is_err());
+    }
 }

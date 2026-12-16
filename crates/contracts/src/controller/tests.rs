@@ -390,10 +390,15 @@ fn heartbeat_reply_domain_revisions_roundtrip_default_and_deny_unknown() {
         serde_json::from_str(r#"{"revision":7,"server_time_ms":123}"#).unwrap();
     assert_eq!(legacy.domain_revisions, ControlDomainRevisions::default());
 
-    // Unknown field inside domain_revisions fails closed.
-    assert!(
-        serde_json::from_str::<ControlDomainRevisions>(r#"{"topology":1,"unknown":9}"#).is_err()
+    // Every revision counter is required and unknown fields fail closed.
+    crate::test_support::assert_required_keys(
+        &reply.domain_revisions,
+        &["topology", "limits", "policy", "quota", "shield", "hooks"],
+        &[],
     );
+    let mut with_unknown = serde_json::to_value(reply.domain_revisions).unwrap();
+    with_unknown["unknown"] = serde_json::json!(9);
+    assert!(serde_json::from_value::<ControlDomainRevisions>(with_unknown).is_err());
 }
 
 #[test]

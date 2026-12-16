@@ -139,6 +139,7 @@ pub struct PasskeyCredential {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UserRow<S = UserStatus> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_id: Option<[u8; 16]>,
@@ -173,11 +174,10 @@ pub struct UserRow<S = UserStatus> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scim_roles: Vec<String>,
     pub revocation_gen: u64,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub membership_id: Option<[u8; 16]>,
@@ -192,8 +192,6 @@ pub struct GroupRow {
     pub updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scim_members: Vec<GroupMember>,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -275,4 +273,50 @@ fn group_member_requires_nullable_display() {
         &[],
         &["display"],
     );
+}
+
+#[test]
+fn directory_rows_reject_unknown_fields() {
+    let user = UserRow {
+        membership_id: None,
+        tenant: "root".into(),
+        user_id: "alice".into(),
+        email: "alice@example.test".into(),
+        email_verified: true,
+        email_verified_at_ms: Some(1),
+        pending_email: None,
+        email_challenge: None,
+        password_hash: Some("hash".into()),
+        totp_sealed_b64: None,
+        passkeys: Vec::new(),
+        principal_tags: BTreeMap::new(),
+        transitive_tag_keys: Vec::new(),
+        status: UserStatus::Active,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        external_id: None,
+        user_name: Some("alice".into()),
+        display_name: None,
+        scim_groups: Vec::new(),
+        scim_roles: Vec::new(),
+        revocation_gen: 0,
+    };
+    let mut bad_user = serde_json::to_value(&user).unwrap();
+    bad_user["future_private"] = serde_json::json!("opaque");
+    assert!(serde_json::from_value::<UserRow>(bad_user).is_err());
+
+    let group = GroupRow {
+        membership_id: None,
+        tenant: "root".into(),
+        group_name: "ops".into(),
+        principal_tags: BTreeMap::new(),
+        created_at_ms: 1,
+        group_id: Some("grp_1".into()),
+        external_id: None,
+        updated_at_ms: 1,
+        scim_members: Vec::new(),
+    };
+    let mut bad_group = serde_json::to_value(&group).unwrap();
+    bad_group["future_private"] = serde_json::json!("opaque");
+    assert!(serde_json::from_value::<GroupRow>(bad_group).is_err());
 }

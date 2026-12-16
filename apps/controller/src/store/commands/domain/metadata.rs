@@ -229,7 +229,6 @@ register_controller_commands! {
         RevokeJoinToken => ("revoke_join_token", required),
         EnrollCert => ("enroll_cert", required),
         RenewCert => ("renew_cert", required),
-        GcExpiredState => ("gc_expired_state", none),
     },
     Topology => {
         UpsertAgent => ("upsert_agent", none),

@@ -57,10 +57,7 @@ pub(crate) fn idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8
     idx_key_for_generation(policy_id, 0, bucket, object_key)
 }
 
-/// Generation-aware chunk manifest key.
-///
-/// Generation 0 preserves the legacy `\x82rag_idx/<policy_id>/<digest>` key format;
-/// generations `>= 1` key manifests under `\x82rag_idx/<policy_id>/g<gen>/<digest>`.
+/// Generation-aware chunk manifest key under `\x82rag_idx/<policy_id>/g<gen>/<digest>`.
 pub(crate) fn idx_key_for_generation(
     policy_id: &str,
     generation: u64,
@@ -68,44 +65,24 @@ pub(crate) fn idx_key_for_generation(
     object_key: &str,
 ) -> Vec<u8> {
     let digest = object_digest_hex(bucket, object_key);
-    if generation == 0 {
-        build_prefixed_key(AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), digest.as_bytes())
-    } else {
-        let mut out =
-            Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24 + digest.len());
-        out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
-        out.extend_from_slice(policy_id.as_bytes());
-        out.extend_from_slice(format!("/g{generation}/").as_bytes());
-        out.extend_from_slice(digest.as_bytes());
-        out
-    }
+    let mut out = idx_generation_prefix(policy_id, generation);
+    out.extend_from_slice(digest.as_bytes());
+    out
 }
 
 pub(crate) fn idx_generation_prefix(policy_id: &str, generation: u64) -> Vec<u8> {
-    if generation == 0 {
-        idx_policy_prefix(policy_id)
-    } else {
-        let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24);
-        out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
-        out.extend_from_slice(policy_id.as_bytes());
-        out.extend_from_slice(format!("/g{generation}/").as_bytes());
-        out
-    }
+    let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24);
+    out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
+    out.extend_from_slice(policy_id.as_bytes());
+    out.extend_from_slice(format!("/g{generation}/").as_bytes());
+    out
 }
 
 /// Returns `true` when `key` belongs specifically to `(policy_id, generation)`.
-///
-/// Generation 0 excludes any nested `/g<n>/` generation keys (since hex digests never contain `/`).
 pub(crate) fn is_idx_key_for_generation(policy_id: &str, generation: u64, key: &[u8]) -> bool {
     let pfx = idx_generation_prefix(policy_id, generation);
-    let Some(rest) = key.strip_prefix(pfx.as_slice()) else {
-        return false;
-    };
-    if generation == 0 {
-        !rest.contains(&b'/')
-    } else {
-        !rest.is_empty()
-    }
+    key.strip_prefix(pfx.as_slice())
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains(&b'/'))
 }
 
 pub(crate) fn doc_policy_prefix(policy_id: &str) -> Vec<u8> {
@@ -1048,6 +1025,82 @@ mod tests {
             Some(&[0x00, 0x03, 0x12, 0x34][..])
         );
         assert_eq!(slab_live_extent_count(&slab), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn idx_generation_layout_isolates_zero_and_nonzero_generations() -> Result<()> {
+        let (_dir, store, _slab, engine) = fixture("idx-gen-isolation.img")?;
+        let policy = "policy";
+        let g0_key = idx_key_for_generation(policy, 0, "docs", "a.md");
+        let g1_key = idx_key_for_generation(policy, 1, "docs", "a.md");
+        let g10_key = idx_key_for_generation(policy, 10, "docs", "a.md");
+        assert_eq!(g0_key, idx_key(policy, "docs", "a.md"));
+        assert!(g0_key.starts_with(&idx_generation_prefix(policy, 0)));
+        assert!(g0_key.starts_with(&[AUTO_RAG_IDX_PREFIX, b"policy/g0/"].concat()));
+        assert!(g1_key.starts_with(&[AUTO_RAG_IDX_PREFIX, b"policy/g1/"].concat()));
+        assert!(g10_key.starts_with(&[AUTO_RAG_IDX_PREFIX, b"policy/g10/"].concat()));
+
+        let bare_legacy = [
+            AUTO_RAG_IDX_PREFIX,
+            b"policy/",
+            object_digest_hex("docs", "a.md").as_bytes(),
+        ]
+        .concat();
+        assert!(is_idx_key_for_generation(policy, 0, &g0_key));
+        assert!(!is_idx_key_for_generation(policy, 0, &g1_key));
+        assert!(!is_idx_key_for_generation(policy, 0, &g10_key));
+        assert!(!is_idx_key_for_generation(policy, 0, &bare_legacy));
+        assert!(!is_idx_key_for_generation(
+            policy,
+            0,
+            &idx_generation_prefix(policy, 0)
+        ));
+        assert!(!is_idx_key_for_generation(
+            policy,
+            0,
+            &[idx_generation_prefix(policy, 0), b"nested/key".to_vec()].concat()
+        ));
+        assert!(is_idx_key_for_generation(policy, 1, &g1_key));
+        assert!(!is_idx_key_for_generation(policy, 1, &g0_key));
+        assert!(!is_idx_key_for_generation(policy, 1, &g10_key));
+        assert!(is_idx_key_for_generation(policy, 10, &g10_key));
+
+        engine.commit_auto_rag_tx(|tx| {
+            for key in [&g0_key, &g1_key, &g10_key] {
+                tx.put_auto_rag_kv(key, vec![0x00, 0x01])?;
+            }
+            Ok(())
+        })?;
+
+        let snap = store.snapshot()?;
+        for (generation, expected) in [(0u64, &g0_key), (1, &g1_key), (10, &g10_key)] {
+            let mut found = Vec::new();
+            crate::engine::store_io::scan_snapshot_prefix(
+                &snap,
+                &idx_generation_prefix(policy, generation),
+                None,
+                true,
+                |k, _| {
+                    found.push(k.to_vec());
+                    Ok(true)
+                },
+            )?;
+            assert_eq!(found, vec![expected.clone()]);
+        }
+
+        let mut all_for_policy = Vec::new();
+        crate::engine::store_io::scan_snapshot_prefix(
+            &snap,
+            &idx_policy_prefix(policy),
+            None,
+            true,
+            |k, _| {
+                all_for_policy.push(k.to_vec());
+                Ok(true)
+            },
+        )?;
+        assert_eq!(all_for_policy.len(), 3);
         Ok(())
     }
 }

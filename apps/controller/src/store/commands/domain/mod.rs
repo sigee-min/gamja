@@ -352,8 +352,6 @@ pub enum ControllerCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
-    /// Online garbage collection of expired join tokens and expired issued certificates.
-    GcExpiredState { now_ms: u64 },
     /// Append a CloudEvent to the persisted transactional outbox (`OUTBOX_EVENTS`).
     RecordOutboxEvent {
         event: Box<CloudEvent>,

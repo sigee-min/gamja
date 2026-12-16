@@ -501,8 +501,44 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
             tok_json(9, 1_000)
         ),
     );
-    apply(&store, &Cmd::GcExpiredState { now_ms: 2_000 });
-    assert!(store.get_join_token(&[9; 16]).unwrap().is_none());
+    let t9 = format!("[{}]", vec!["9"; 16].join(","));
+    let enroll_expired = format!(
+        r#"{{"cmd":"enroll_cert","token_id":{t9},"now_ms":2000,"cert_record":{},"audit":{AUD}}}"#,
+        cert_json(12, 9, 2_000, 40_000)
+    );
+    let assert_expired_rejected = |s: &ControllerStore| {
+        let staged = s
+            .stage_leader_batch(AuthorityTerm(1), &de::<Cmd>(&enroll_expired))
+            .unwrap();
+        assert!(matches!(
+            s.apply_committed_up_to(staged.last_order())
+                .unwrap()
+                .pop()
+                .unwrap()
+                .1,
+            super::ApplyOutcome::Rejected {
+                kind: super::commands::RejectedKind::Unauthorized,
+                ..
+            }
+        ));
+    };
+    assert_expired_rejected(&store);
+    assert_eq!(store.token_and_cert_counts(2_000).unwrap(), (1, 2));
+
+    drop(store);
+    let reopened = ControllerStore::open_with_capacity(dir.path(), gid, pid, cap).unwrap();
+    assert_expired_rejected(&reopened);
+    let rev_before = reopened.raft_meta().revision;
+    apply_j(
+        &reopened,
+        &format!(
+            r#"{{"cmd":"upsert_agent","record":{}}}"#,
+            agent_json(10, "follower", None)
+        ),
+    );
+    assert_eq!(reopened.raft_meta().revision, rev_before + 1);
+    assert_eq!(reopened.list_agents().unwrap().len(), 10);
+    assert_parity(&reopened);
 }
 
 #[test]

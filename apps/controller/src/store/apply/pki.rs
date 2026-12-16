@@ -1,4 +1,4 @@
-use super::{ApplyRejection, ApplyResult, autopilot::apply_gc_expired_state};
+use super::{ApplyRejection, ApplyResult};
 use crate::store::{
     AUDIT_LOG, CA_ROOT_KEY, CA_STATE_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_RECORDS,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
@@ -263,7 +263,6 @@ pub(super) fn apply_pki_command(
         ControllerCommand::RenewCert { cert_record, audit } => {
             apply_renew_cert(tx, meta, *cert_record, *audit)
         }
-        ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-pki command").into()),
     }
 }

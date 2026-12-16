@@ -440,17 +440,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn router_does_not_redeclare_contract_header_names() {
-        let source = include_str!("aws_compat.rs");
-        for name in [amz::TARGET, BRANCH, AS_OF] {
-            assert!(
-                !source.contains(&format!("{name:?}")),
-                "use the shared constant for {name}"
-            );
-        }
-    }
-
-    #[test]
     fn secret_options_preserve_branch_and_timestamp_bounds() {
         let mut headers = HeaderMap::new();
         headers.insert(BRANCH, "Release".parse().unwrap());

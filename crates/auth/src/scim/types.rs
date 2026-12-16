@@ -69,19 +69,16 @@ impl ScimConfig {
 #[serde(deny_unknown_fields)]
 pub struct ScimUserRecord {
     pub id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub external_id: Option<String>,
     pub user_name: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub display_name: Option<String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub email: Option<String>,
     pub active: bool,
-    #[serde(default)]
     pub groups: Vec<String>,
-    #[serde(default)]
     pub roles: Vec<String>,
-    #[serde(default)]
     pub revocation_gen: u64,
     pub updated_at: u64,
 }
@@ -90,7 +87,7 @@ pub struct ScimUserRecord {
 #[serde(deny_unknown_fields)]
 pub struct ScimGroupMember {
     pub value: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub display: Option<String>,
 }
 
@@ -98,10 +95,9 @@ pub struct ScimGroupMember {
 #[serde(deny_unknown_fields)]
 pub struct ScimGroupRecord {
     pub id: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub external_id: Option<String>,
     pub display_name: String,
-    #[serde(default)]
     pub members: Vec<ScimGroupMember>,
     pub updated_at: u64,
 }
@@ -216,6 +212,24 @@ pub(super) struct ScimRoleInput {
 
 #[cfg(any(feature = "scim-admin", test))]
 #[derive(Deserialize)]
+pub(super) struct ScimGroupMemberInput {
+    pub(super) value: String,
+    #[serde(default)]
+    pub(super) display: Option<String>,
+}
+
+#[cfg(any(feature = "scim-admin", test))]
+impl From<ScimGroupMemberInput> for ScimGroupMember {
+    fn from(input: ScimGroupMemberInput) -> Self {
+        Self {
+            value: input.value,
+            display: input.display,
+        }
+    }
+}
+
+#[cfg(any(feature = "scim-admin", test))]
+#[derive(Deserialize)]
 pub(super) struct ScimUserInput {
     #[serde(rename = "userName")]
     pub(super) user_name: String,
@@ -230,7 +244,7 @@ pub(super) struct ScimUserInput {
     #[serde(default)]
     pub(super) roles: Vec<ScimRoleInput>,
     #[serde(default)]
-    pub(super) groups: Vec<ScimGroupMember>,
+    pub(super) groups: Vec<ScimGroupMemberInput>,
 }
 
 #[cfg(any(feature = "scim-admin", test))]
@@ -241,7 +255,7 @@ pub(super) struct ScimGroupInput {
     #[serde(rename = "externalId", default)]
     pub(super) external_id: Option<String>,
     #[serde(default)]
-    pub(super) members: Vec<ScimGroupMember>,
+    pub(super) members: Vec<ScimGroupMemberInput>,
 }
 
 #[cfg(any(feature = "scim-admin", test))]
@@ -404,5 +418,62 @@ mod tests {
         ] {
             assert!(matches!(invalid.validate(), Err(Error::InvalidArgument(_))));
         }
+    }
+
+    #[test]
+    fn scim_records_require_all_always_written_keys_and_reject_unknown_fields() {
+        let user = ScimUserRecord {
+            id: "usr_1".into(),
+            external_id: Some("ext-1".into()),
+            user_name: "alice".into(),
+            display_name: Some("Alice".into()),
+            email: Some("alice@example.test".into()),
+            active: true,
+            groups: vec!["eng".into()],
+            roles: vec!["reader".into()],
+            revocation_gen: 1,
+            updated_at: 100,
+        };
+        contracts::test_support::assert_required_keys(
+            &user,
+            &[
+                "id",
+                "user_name",
+                "active",
+                "groups",
+                "roles",
+                "revocation_gen",
+                "updated_at",
+            ],
+            &["external_id", "display_name", "email"],
+        );
+        let mut bad_user = serde_json::to_value(&user).unwrap();
+        bad_user["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ScimUserRecord>(bad_user).is_err());
+
+        let member = ScimGroupMember {
+            value: "usr_1".into(),
+            display: Some("Alice".into()),
+        };
+        contracts::test_support::assert_required_keys(&member, &["value"], &["display"]);
+        let mut bad_member = serde_json::to_value(&member).unwrap();
+        bad_member["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ScimGroupMember>(bad_member).is_err());
+
+        let group = ScimGroupRecord {
+            id: "grp_1".into(),
+            external_id: Some("ext-g".into()),
+            display_name: "eng".into(),
+            members: vec![member],
+            updated_at: 100,
+        };
+        contracts::test_support::assert_required_keys(
+            &group,
+            &["id", "display_name", "members", "updated_at"],
+            &["external_id"],
+        );
+        let mut bad_group = serde_json::to_value(&group).unwrap();
+        bad_group["unknown"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<ScimGroupRecord>(bad_group).is_err());
     }
 }

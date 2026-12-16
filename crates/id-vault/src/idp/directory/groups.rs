@@ -25,8 +25,8 @@ fn matches_incarnation(value: Option<&AttributeValue>, expected: Option<[u8; 16]
 }
 
 impl DirectoryService {
-    // Bind an entity to a stable random incarnation on first use. SCIM
-    // preserves extra payload fields. Keep its other fields and indexes intact.
+    // Bind an entity to a stable random incarnation on first use. Keep
+    // declared private fields and indexes intact across SCIM edits.
     fn bind_entity<T: serde::de::DeserializeOwned + serde::Serialize>(
         &self,
         pk: String,
@@ -83,7 +83,6 @@ impl DirectoryService {
             created_at_ms: now,
             group_id: None,
             scim_members: Vec::new(),
-            extra: BTreeMap::new(),
             external_id: None,
             updated_at_ms: now,
         };

@@ -53,12 +53,10 @@ const GITIGNORE_MODE: u32 = 0o644;
 pub struct StackState {
     pub owner_id: String,
     pub profile: StackProfile,
-    #[serde(default)]
     pub with: Vec<OptionalService>,
     pub compose_dir: PathBuf,
     pub project: String,
     /// Relative paths inside `<state-dir>` generated and owned by bootstrap (eligible for `--purge`).
-    #[serde(default)]
     pub owned_files: BTreeSet<String>,
     /// Reserved leaf files whose initial publication may have been interrupted.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]

@@ -1,10 +1,9 @@
-//! Maintenance, placement-policy, agent state-transition, and expired-artifact GC handlers.
+//! Maintenance, placement-policy, and agent state-transition handlers.
 
 use super::super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS_TABLE, AUDIT_LOG, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, PLACEMENT_POLICIES_TABLE,
-    REPLICA_GROUPS_TABLE,
+    AGENTS_TABLE, AUDIT_LOG, PLACEMENT_POLICIES_TABLE, REPLICA_GROUPS_TABLE,
     apply::events::{AdminAgentStatePayload, AgentStateUpdatedPayload, encode_event_data},
     commands::{ApplyOutcome, RaftMeta},
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
@@ -177,54 +176,6 @@ pub(in crate::store::apply) fn apply_set_agents_state(
         ApplyOutcome::Ok {
             revision: meta.revision,
             audit: entry,
-        },
-        delta,
-    ))
-}
-
-pub(in crate::store::apply) fn apply_gc_expired_state(
-    tx: &kv::WriteTransaction<'_>,
-    meta: &RaftMeta,
-    now_ms: u64,
-) -> ApplyResult {
-    let mut delta = SnapshotDelta::default();
-
-    // Evict expired join tokens.
-    {
-        let mut tok_tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
-        let expired: Vec<_> = JOIN_TOKENS_TABLE
-            .scan(&tok_tbl)?
-            .into_iter()
-            .filter(|rec| now_ms >= rec.summary.expires_at_ms)
-            .map(|rec| rec.summary.token_id)
-            .collect();
-        for tok_id in expired {
-            let _ = tok_tbl.remove(tok_id.as_slice())?;
-            delta.topology.evicted_tokens.push(tok_id);
-        }
-    }
-
-    // Evict expired issued certificates.
-    {
-        let mut cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
-        let expired_serials: Vec<_> = ISSUED_CERTS_TABLE
-            .scan(&cert_tbl)?
-            .into_iter()
-            .filter(|rec| now_ms >= rec.expires_at_ms)
-            .map(|rec| rec.serial)
-            .collect();
-        if !expired_serials.is_empty() {
-            for serial in expired_serials {
-                let _ = cert_tbl.remove(serial.to_be_bytes().as_slice())?;
-            }
-            delta.topology.issued_certs_count = Some(cert_tbl.len()? as usize);
-        }
-    }
-
-    Ok((
-        ApplyOutcome::Ok {
-            revision: meta.revision,
-            audit: None,
         },
         delta,
     ))

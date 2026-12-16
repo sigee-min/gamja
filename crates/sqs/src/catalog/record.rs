@@ -204,13 +204,8 @@ impl QueueRecord {
         {
             return Err(invalid());
         }
-        // Rows created before generation-scoped routing already own the bare
-        // key. Keep that identity through edits, including the tombstone.
         let storage_key = match item.get("storage_key") {
-            None => pk.clone(),
-            Some(AttributeValue::S(key))
-                if key == &pk || *key == Self::generation_key(&pk, generation) =>
-            {
+            Some(AttributeValue::S(key)) if *key == Self::generation_key(&pk, generation) => {
                 key.clone()
             }
             _ => return Err(SqsError::internal("invalid queue storage identity")),
@@ -558,12 +553,39 @@ mod tests {
                 "{bad:?}"
             );
         };
-        for field in item.keys().filter(|k| k.as_str() != "storage_key") {
+        for field in item.keys() {
             let mut bad = item.clone();
             bad.remove(field);
             reject(&bad);
             bad.insert(field.clone(), AttributeValue::B(vec![]));
             reject(&bad);
+        }
+        for deleting in [false, true] {
+            let mut candidate = row.clone();
+            candidate.deleting = deleting;
+            let valid = candidate.to_item()?;
+            assert_eq!(QueueRecord::from_item(&valid)?, candidate);
+
+            let mut absent = valid.clone();
+            absent.remove("storage_key");
+            reject(&absent);
+
+            let mut bare = valid.clone();
+            bare.insert(
+                "storage_key".into(),
+                AttributeValue::S(candidate.pk.clone()),
+            );
+            reject(&bare);
+
+            let mut wrong_gen = valid.clone();
+            wrong_gen.insert(
+                "storage_key".into(),
+                AttributeValue::S(QueueRecord::generation_key(
+                    &candidate.pk,
+                    candidate.generation + 1,
+                )),
+            );
+            reject(&wrong_gen);
         }
         for field in [
             "policy",
