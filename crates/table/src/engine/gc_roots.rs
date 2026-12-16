@@ -75,8 +75,8 @@ pub fn visit_table_snapshot_extents(
 
     // 3. Branch overlays (`\x82br/`), base history (`\x82branch_hi2/`), and overlay history (`\x82branch_oh2/`).
     scan_snapshot_prefix(snap, bkeys::OVERLAY, None, true, |key, val| {
-        if let Ok((_, uk)) = bkeys::decode_branch_overlay_key(key)
-            && is_table_or_rag_key(uk)
+        let (_, uk) = bkeys::decode_branch_overlay_key(key)?;
+        if is_table_or_rag_key(uk)
             && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
         {
             emit_table_value_extents(uk, raw, slab, sink)?;
@@ -87,7 +87,8 @@ pub fn visit_table_snapshot_extents(
     for sub in [TABLE_KEY_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_DLQ_PREFIX] {
         let pfx = bkeys::history_namespace(sub);
         scan_snapshot_prefix(snap, &pfx, None, true, |key, val| {
-            if let Ok((uk, _)) = bkeys::decode_branch_hist_key(key)
+            let (uk, _) = bkeys::decode_branch_hist_key(key)?;
+            if is_table_or_rag_key(&uk)
                 && let bkeys::OverlayEntry::Live(raw) = bkeys::decode_overlay_value(val)?
             {
                 emit_table_value_extents(&uk, raw, slab, sink)?;
@@ -97,8 +98,8 @@ pub fn visit_table_snapshot_extents(
     }
 
     scan_snapshot_prefix(snap, bkeys::OHIST, None, true, |key, val| {
-        if let Ok((_, uk, _)) = bkeys::decode_branch_ohist_key(key)
-            && is_table_or_rag_key(&uk)
+        let (_, uk, _) = bkeys::decode_branch_ohist_key(key)?;
+        if is_table_or_rag_key(&uk)
             && let bkeys::OverlayHistoryEntry::Live(raw) = bkeys::decode_overlay_history_value(val)?
         {
             emit_table_value_extents(&uk, raw, slab, sink)?;
@@ -610,5 +611,182 @@ mod tests {
             &mut |_: TracedExtentRoot| panic!("failed scan emitted a root"),
         );
         assert!(matches!(result, Err(model::Error::ResourceExhausted(_))));
+    }
+
+    #[test]
+    fn branch_gc_scans_abort_on_malformed_keys_and_preserve_valid_and_unrelated_entries()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(Store::new(
+            Group::create_image(dir.path().join("branch-gc-corrupt.img"), 32 << 20)?,
+            Limits::default(),
+        )?);
+        let slab = Arc::new(MemSlab::tracing_reads());
+        let tid = TableId(17);
+        let branch = BranchId::parse("feature")?;
+
+        let ptr_id = |p: ExtentPtr| (p.slab_id.0, p.byte_offset, p.content_id.0);
+        let p_overlay = slab.put(b"tbl-overlay-row")?;
+        let p_hist_tbl = slab.put(b"tbl-hist-row")?;
+        let p_hist_idx = slab.put(b"rag-hist-idx")?;
+        let p_hist_dlq = slab.put(b"rag-hist-dlq")?;
+        let p_ohist = slab.put(b"tbl-ohist-row")?;
+        let unreferenced = slab.put(b"unreferenced-candidate-for-sweep")?;
+        let expected_ptrs = [p_overlay, p_hist_tbl, p_hist_idx, p_hist_dlq, p_ohist];
+        let expected_live: BTreeSet<_> = expected_ptrs.into_iter().map(ptr_id).collect();
+
+        let row_val = |ptr| spill(&[ptr]);
+        let entries = vec![
+            (
+                bkeys::HIST_GEN_MARKER.to_vec(),
+                bkeys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ),
+            (
+                bkeys::branch_overlay_key(&branch, &keys::row_key(tid, &tkey("ov", None))?)?,
+                bkeys::encode_live_value(&row_val(p_overlay)?)?,
+            ),
+            (
+                bkeys::branch_hist_key(&keys::row_key(tid, &tkey("hi", None))?, 2)?,
+                bkeys::encode_live_value(&row_val(p_hist_tbl)?)?,
+            ),
+            (
+                bkeys::branch_hist_key(&[AUTO_RAG_IDX_PREFIX, b"doc1"].concat(), 2)?,
+                bkeys::encode_live_value(&row_val(p_hist_idx)?)?,
+            ),
+            (
+                bkeys::branch_hist_key(&[AUTO_RAG_DLQ_PREFIX, b"dlq1"].concat(), 2)?,
+                bkeys::encode_live_value(&row_val(p_hist_dlq)?)?,
+            ),
+            (
+                bkeys::branch_ohist_key(&branch, &keys::row_key(tid, &tkey("oh", None))?, 2)?,
+                bkeys::encode_live_value(&row_val(p_ohist)?)?,
+            ),
+            // Valid unrelated keys under every branch prefix must decode cleanly and be ignored.
+            (
+                bkeys::branch_overlay_key(&branch, b"unrelated/overlay")?,
+                bkeys::encode_live_value(b"not-a-table-row")?,
+            ),
+            (
+                bkeys::branch_hist_key(b"unrelated/hist", 2)?,
+                bkeys::encode_live_value(b"not-a-table-row")?,
+            ),
+            (
+                bkeys::branch_ohist_key(&branch, b"unrelated/ohist", 2)?,
+                bkeys::encode_live_value(b"not-a-table-row")?,
+            ),
+        ];
+        let ops: Vec<_> = entries
+            .iter()
+            .map(|(k, v)| volume::KvOp::Put(k, v))
+            .collect();
+        store.commit_kv_ops(&ops, std::time::Duration::from_secs(5))?;
+
+        let visitor =
+            TableExtentRootVisitor::new(Arc::clone(&store), Arc::clone(&slab) as Arc<dyn SlabPort>);
+        let trace_all = || -> Result<BTreeSet<(u64, u32, [u8; 32])>> {
+            let mut traced = BTreeSet::new();
+            visitor.visit_extent_roots(Some(store.id()), &mut |root: TracedExtentRoot| {
+                assert_eq!(root.domain, ExtentRootDomain::Table);
+                traced.insert(ptr_id(root.ptr));
+                Ok(())
+            })?;
+            Ok(traced)
+        };
+        assert_eq!(trace_all()?, expected_live);
+
+        let malformed_cases: [(&str, Vec<u8>, Vec<u8>); 6] = [
+            (
+                "overlay missing delimiter",
+                [bkeys::OVERLAY, b"no-nul-delim"].concat(),
+                bkeys::encode_live_value(b"x")?,
+            ),
+            (
+                "table history invalid escape",
+                [
+                    bkeys::history_namespace(TABLE_KEY_PREFIX),
+                    b"bad\0\x01".to_vec(),
+                ]
+                .concat(),
+                bkeys::encode_live_value(&row_val(p_hist_tbl)?)?,
+            ),
+            (
+                "auto-rag idx history missing terminator",
+                [
+                    bkeys::history_namespace(AUTO_RAG_IDX_PREFIX),
+                    b"short".to_vec(),
+                ]
+                .concat(),
+                bkeys::encode_live_value(&row_val(p_hist_idx)?)?,
+            ),
+            (
+                "auto-rag dlq history missing terminator",
+                [
+                    bkeys::history_namespace(AUTO_RAG_DLQ_PREFIX),
+                    b"short".to_vec(),
+                ]
+                .concat(),
+                bkeys::encode_tombstone().to_vec(),
+            ),
+            (
+                "overlay history missing branch delimiter",
+                [bkeys::OHIST, b"no-branch-delim"].concat(),
+                bkeys::encode_live_value(b"x")?,
+            ),
+            (
+                "overlay history invalid suffix with absent marker",
+                [bkeys::OHIST, b"feature\0truncated"].concat(),
+                bkeys::encode_absent().to_vec(),
+            ),
+        ];
+
+        let live_before = slab.live_refcounts();
+        for (label, bad_key, bad_val) in malformed_cases {
+            store.commit_kv_ops(
+                &[volume::KvOp::Put(&bad_key, &bad_val)],
+                std::time::Duration::from_secs(5),
+            )?;
+
+            // Both direct scan and visitor must abort with Corruption, preventing any sweep.
+            assert!(
+                matches!(
+                    visit_table_snapshot_extents(
+                        &store.snapshot()?,
+                        slab.as_ref(),
+                        &mut |_| Ok(())
+                    ),
+                    Err(model::Error::Corruption(_))
+                ),
+                "{label}: visit_table_snapshot_extents must abort with Corruption"
+            );
+            let mut swept = false;
+            match trace_all() {
+                Ok(live) => {
+                    if !live.contains(&ptr_id(unreferenced)) {
+                        slab.release(&unreferenced)?;
+                        swept = true;
+                    }
+                }
+                Err(model::Error::Corruption(_)) => {}
+                Err(other) => panic!("{label}: expected Corruption, got {other:?}"),
+            }
+            assert!(!swept, "{label}: sweep must not run on incomplete trace");
+            assert_eq!(slab.live_refcounts(), live_before);
+
+            store.commit_kv_ops(
+                &[volume::KvOp::Delete(&bad_key)],
+                std::time::Duration::from_secs(5),
+            )?;
+        }
+
+        // After removing malformed keys, valid roots and unrelated keys behave identically.
+        let traced = trace_all()?;
+        assert_eq!(traced, expected_live);
+        assert!(!traced.contains(&ptr_id(unreferenced)));
+        slab.release(&unreferenced)?;
+        for ptr in expected_ptrs {
+            slab.release(&ptr)?;
+        }
+        assert_eq!(slab.live_refcounts(), 0);
+        Ok(())
     }
 }

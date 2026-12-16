@@ -372,7 +372,9 @@ impl WormLockStore {
                     self.resolve_existing_worm_lock_cas(&lock_key, &record)
                 }
                 Err(err) => {
-                    self.release_staged_extents(&staged_extents);
+                    if matches!(self.store.get(&lock_key), Ok(None)) {
+                        self.release_staged_extents(&staged_extents);
+                    }
                     Err(err)
                 }
             };
@@ -380,8 +382,7 @@ impl WormLockStore {
 
         if let Err(err) = commit::write_kv_batches(&self.store, &*self.durability, &staging_writes)
         {
-            let _ = self.cleanup_unsealed_staging(&record.lock_id);
-            self.release_staged_extents(&staged_extents);
+            self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
             return Err(err);
         }
         match self.commit_worm_seal_atomically(&lock_key, &seal_writes) {
@@ -393,12 +394,17 @@ impl WormLockStore {
                 self.resolve_existing_worm_lock_cas(&lock_key, &record)
             }
             Err(err) => {
-                if self.store.get(&lock_key).ok().flatten().is_none() {
-                    let _ = self.cleanup_unsealed_staging(&record.lock_id);
-                    self.release_staged_extents(&staged_extents);
-                }
+                self.cleanup_failed_seal(&lock_key, &record.lock_id, &staged_extents);
                 Err(err)
             }
+        }
+    }
+
+    fn cleanup_failed_seal(&self, lock_key: &[u8], lock_id: &str, staged_extents: &[ExtentPtr]) {
+        if matches!(self.store.get(lock_key), Ok(None))
+            && self.cleanup_unsealed_staging(lock_id).is_ok()
+        {
+            self.release_staged_extents(staged_extents);
         }
     }
 
@@ -582,9 +588,8 @@ impl WormLockStore {
         }
         let mut out = Vec::new();
         crate::scan_prefix_paged(&snap, &prefix).visit(|_, value| {
-            if let Ok(entry) = decode_worm_object_entry(value)
-                && entry.receipt.is_none()
-            {
+            let entry = decode_worm_object_entry(value)?;
+            if entry.receipt.is_none() {
                 out.extend(entry.extents);
             }
             Ok(())
