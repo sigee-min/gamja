@@ -98,6 +98,17 @@ pub fn eval_authorizer_in_place<R>(run: impl FnOnce() -> R) -> R {
     }
 }
 
+#[derive(Debug)]
+struct TagLoaderError(GatewaySigV4Error);
+
+impl std::fmt::Display for TagLoaderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+
+impl std::error::Error for TagLoaderError {}
+
 pub(super) async fn run_authorizer_blocking<F>(
     authorizer: Arc<Authorizer>,
     principal: Principal,
@@ -111,11 +122,16 @@ pub(super) async fn run_authorizer_blocking<F>(
     freshness: VerificationFreshness,
 ) -> Result<(), GatewaySigV4Error>
 where
-    F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+    F: Fn(&ContextNeeds) -> Result<LazyResourceContext, GatewaySigV4Error> + Send + Sync + 'static,
 {
     let deny_message = input.deny_message;
     let decision = tokio::task::spawn_blocking(move || {
         let eval = || {
+            let adapted_loader = tag_loader.as_ref().map(|loader| {
+                move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
+                    loader(needs).map_err(|err| model::Error::backend(TagLoaderError(err)))
+                }
+            });
             let mut decision = Decision::Deny(DenyReason::IMPLICIT_DENY);
             let candidates =
                 std::iter::once(input.action.as_str()).chain(equivalent_actions.iter().copied());
@@ -132,7 +148,7 @@ where
                 req.resource_policy_json = input.resource_policy_json.as_deref();
                 req.resource_policy_namespace = input.resource_policy_namespace.as_deref();
                 req.request_id = input.request_id;
-                if let Some(loader) = tag_loader.as_ref() {
+                if let Some(loader) = adapted_loader.as_ref() {
                     req.tag_loader = Some(loader as LazyTagLoader<'_>);
                 }
                 match authorizer.authorize_with_freshness(&principal, &req, freshness)? {
@@ -156,7 +172,13 @@ where
     })
     .await
     .map_err(|_| GatewaySigV4Error::Backend("authorization worker failed".to_owned()))?
-    .map_err(|e| GatewaySigV4Error::Backend(e.to_string()))?;
+    .map_err(|e| match e {
+        model::Error::Backend(boxed) => match boxed.downcast::<TagLoaderError>() {
+            Ok(loader_err) => loader_err.0,
+            Err(other) => GatewaySigV4Error::Backend(other.to_string()),
+        },
+        other => GatewaySigV4Error::Backend(other.to_string()),
+    })?;
 
     if !decision.is_allow() {
         return Err(GatewaySigV4Error::AccessDenied(deny_message.to_owned()));

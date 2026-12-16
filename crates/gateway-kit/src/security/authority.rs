@@ -892,7 +892,10 @@ mod tests {
                         "arn:aws:dynamodb:us-east-1:root:table/orders",
                     ),
                     Some(
-                        |_: &ContextNeeds| -> Result<auth::authz::LazyResourceContext> {
+                        |_: &ContextNeeds| -> std::result::Result<
+                            auth::authz::LazyResourceContext,
+                            GatewaySigV4Error,
+                        > {
                             panic!("simulated authorization worker crash");
                         },
                     ),

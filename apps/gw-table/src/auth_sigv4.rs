@@ -8,6 +8,7 @@ pub use auth::sigv4::{SigV4Credentials, sha256_hex};
 use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode},
+    leading_keys::LeadingKeysError,
     mapper::TargetOp,
 };
 use auth::{
@@ -162,31 +163,25 @@ impl SigV4Verifier {
         let op_requires_leading_keys = ctx
             .op
             .is_some_and(crate::leading_keys::requires_leading_keys);
-        let loader_denial = Arc::new(parking_lot::Mutex::new(None::<String>));
-        let loader_denial_slot = Arc::clone(&loader_denial);
-        let loader = move |needs: &ContextNeeds| -> model::Result<LazyResourceContext> {
+        let loader = move |needs: &ContextNeeds| -> Result<LazyResourceContext, GatewaySigV4Error> {
             let mut leading_keys = Vec::new();
             if needs.needs_leading_keys {
                 if let Some(lctx) = leading_ctx.as_ref() {
-                    match crate::leading_keys::extract_for_table(
+                    leading_keys = crate::leading_keys::extract_for_table(
                         lctx.op,
                         &lctx.table,
                         lctx.body.as_ref(),
                         lctx.executor.as_ref(),
-                    ) {
-                        Ok(keys) => leading_keys = keys,
-                        Err(err) => {
-                            *loader_denial_slot.lock() = Some(err.to_string());
-                            return Err(err);
-                        }
-                    }
+                    )
+                    .map_err(|err| match err {
+                        LeadingKeysError::Request(msg) => GatewaySigV4Error::AccessDenied(msg),
+                        LeadingKeysError::Backend(msg) => GatewaySigV4Error::Backend(msg),
+                    })?;
                 } else if op_requires_leading_keys {
-                    let err = model::Error::invalid_input(
-                        "leading key context",
-                        "LeadingKeys authorization context is unavailable for key-bearing operation",
-                    );
-                    *loader_denial_slot.lock() = Some(err.to_string());
-                    return Err(err);
+                    return Err(GatewaySigV4Error::AccessDenied(
+                            "leading key context: LeadingKeys authorization context is unavailable for key-bearing operation"
+                                .to_owned(),
+                        ));
                 }
             }
             Ok(LazyResourceContext {
@@ -214,15 +209,7 @@ impl SigV4Verifier {
                 ctx.freshness,
             )
             .await
-            .map_err(|err| {
-                if matches!(err, GatewaySigV4Error::Backend(_))
-                    && let Some(msg) = loader_denial.lock().take()
-                {
-                    DynamoError::access_denied(msg)
-                } else {
-                    map_gateway_error(err)
-                }
-            })?;
+            .map_err(map_gateway_error)?;
 
         let namespace = verified.namespace().to_owned();
         Ok(AuthIdentity {
@@ -255,7 +242,7 @@ impl SigV4Verifier {
             .map_err(map_gateway_error)?;
 
         self.inner
-            .authorize_session_with_loader_freshness::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>(
+            .authorize_session_with_freshness(
                 &verified,
                 SigV4AuthzInput {
                     passed_to_service: None,
@@ -269,7 +256,6 @@ impl SigV4Verifier {
                     deny_message: "caller policy denies requested table stream operation",
                     request_id: ctx.request_id,
                 },
-                None,
                 ctx.freshness,
             )
             .await
@@ -505,13 +491,13 @@ mod tests {
         }
     }
 
-    fn signed_batch_get(
+    fn signed_dynamo_request(
         access_key: &str,
         secret_key: &str,
         amz_date: &str,
+        target: &str,
         body: &Value,
     ) -> (Vec<u8>, HeaderMap) {
-        let target = "DynamoDB_20120810.BatchGetItem";
         let raw_body = serde_json::to_vec(body).unwrap();
         let authz = sign_v4(
             SigV4Credentials {
@@ -538,6 +524,21 @@ mod tests {
         headers.insert(contracts::headers::amz::TARGET, target.parse().unwrap());
         headers.insert(http::header::AUTHORIZATION, authz.parse().unwrap());
         (raw_body, headers)
+    }
+
+    fn signed_batch_get(
+        access_key: &str,
+        secret_key: &str,
+        amz_date: &str,
+        body: &Value,
+    ) -> (Vec<u8>, HeaderMap) {
+        signed_dynamo_request(
+            access_key,
+            secret_key,
+            amz_date,
+            "DynamoDB_20120810.BatchGetItem",
+            body,
+        )
     }
 
     fn sig_post<'a>(headers: &'a HeaderMap, body: &'a [u8]) -> SigV4Request<'a> {
@@ -926,5 +927,272 @@ mod tests {
             .await
             .expect_err("explicit deny policy must fail with AccessDeniedException");
         assert_eq!(deny_err.code, DynamoErrorCode::AccessDeniedException);
+
+        // LeadingKeys policy: transient schema lookup/refresh failures -> retryable 500 with
+        // fixed message and logged detail; missing partition key or missing table -> AccessDenied.
+        struct FaultableSchemaExecutor {
+            schema: Arc<TableSchema>,
+            resolve_err: parking_lot::Mutex<Option<DynamoError>>,
+            refresh_err: parking_lot::Mutex<Option<DynamoError>>,
+        }
+        impl PartitionExecutor for FaultableSchemaExecutor {
+            fn resolve_schema(
+                &self,
+                table_name: &str,
+            ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+                if let Some(err) = self.resolve_err.lock().clone() {
+                    return Err(err);
+                }
+                if table_name == self.schema.name {
+                    Ok(Arc::clone(&self.schema))
+                } else {
+                    Err(DynamoError::not_found(format!(
+                        "table '{table_name}' not found"
+                    )))
+                }
+            }
+            fn try_refresh_schema_on_mismatch(
+                &self,
+                _: &str,
+            ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
+                if let Some(err) = self.refresh_err.lock().clone() {
+                    return Err(err);
+                }
+                Ok(None)
+            }
+            fn resolve_schema_by_id(
+                &self,
+                _: TableId,
+            ) -> std::result::Result<Arc<TableSchema>, DynamoError> {
+                unused()
+            }
+            fn directory(
+                &self,
+                _: TableId,
+            ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+                unused()
+            }
+            fn refresh_directory(
+                &self,
+                _: TableId,
+            ) -> std::result::Result<Arc<PartitionDirectorySnapshot>, DynamoError> {
+                unused()
+            }
+            fn route_key(
+                &self,
+                _: TableId,
+                _: &[u8],
+            ) -> std::result::Result<PartitionRange, DynamoError> {
+                unused()
+            }
+            fn port_for_partition(
+                &self,
+                _: TableId,
+                _: PartitionId,
+            ) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+                unused()
+            }
+            fn primary_port(&self) -> std::result::Result<Arc<dyn TablePort>, DynamoError> {
+                unused()
+            }
+        }
+
+        let leading_key = authority
+            .create_static_key_as_root(auth::static_key::CreateStaticKeyRequest {
+                name: "table-leading-keys".into(),
+                policy_json: Some(
+                    r#"{
+                        "Version": "2012-10-17",
+                        "Statement": [{
+                            "Effect": "Allow",
+                            "Action": ["dynamodb:BatchGetItem", "dynamodb:Query"],
+                            "Resource": "arn:aws:dynamodb:*:*:table/orders",
+                            "Condition": { "ForAllValues:StringEquals": { "dynamodb:LeadingKeys": ["ord-1"] } }
+                        }]
+                    }"#
+                    .into(),
+                ),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let schema_exec_concrete = Arc::new(FaultableSchemaExecutor {
+            schema: Arc::new(make_schema(10, "orders", false, 0, 0)),
+            resolve_err: parking_lot::Mutex::new(None),
+            refresh_err: parking_lot::Mutex::new(None),
+        });
+        let schema_exec: Arc<dyn PartitionExecutor> = schema_exec_concrete.clone();
+
+        let (lk_raw, lk_headers) = signed_batch_get(
+            &leading_key.access_key,
+            leading_key.secret_access_key.expose_secret(),
+            amz_date,
+            body.as_ref(),
+        );
+        let lk_ctx = TableAuthContext {
+            op: Some(TargetOp::BatchGetItem),
+            body: Some(&body),
+            executor: Some(&schema_exec),
+            ..Default::default()
+        };
+
+        for (code, secret_detail) in [
+            (
+                DynamoErrorCode::InternalServerError,
+                "internal-schema-controller-timeout",
+            ),
+            (
+                DynamoErrorCode::ProvisionedThroughputExceededException,
+                "internal-schema-rpc-saturated",
+            ),
+        ] {
+            *schema_exec_concrete.resolve_err.lock() = Some(DynamoError::new(code, secret_detail));
+            let err = verifier
+                .verify_and_authorize_ctx_at(
+                    sig_post(&lk_headers, &lk_raw),
+                    "dynamodb:BatchGetItem",
+                    Some("orders"),
+                    false,
+                    &lk_ctx,
+                    now_secs,
+                )
+                .await
+                .expect_err("transient schema lookup failure must fail closed");
+            assert_eq!(err.code, DynamoErrorCode::InternalServerError);
+            assert_eq!(
+                err.code.http_status(),
+                http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+            assert_eq!(err.message, AUTHZ_BACKEND_ERROR_MSG);
+            assert!(!err.message.contains(secret_detail));
+            assert!(
+                capture.snapshot().contains(secret_detail),
+                "schema lookup failure detail must be logged"
+            );
+        }
+
+        // Missing table (ResourceNotFoundException) keeps AccessDeniedException.
+        *schema_exec_concrete.resolve_err.lock() =
+            Some(DynamoError::not_found("table 'orders' not found"));
+        let not_found_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&lk_headers, &lk_raw),
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &lk_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("missing table under LeadingKeys policy must remain AccessDenied");
+        assert_eq!(not_found_err.code, DynamoErrorCode::AccessDeniedException);
+        *schema_exec_concrete.resolve_err.lock() = None;
+
+        // Missing partition key in the request keeps AccessDeniedException when schema resolves.
+        let missing_pk_body = Arc::new(json!({
+            "RequestItems": { "orders": { "Keys": [{ "other": { "S": "ord-1" } }] } }
+        }));
+        let (missing_pk_raw, missing_pk_headers) = signed_batch_get(
+            &leading_key.access_key,
+            leading_key.secret_access_key.expose_secret(),
+            amz_date,
+            missing_pk_body.as_ref(),
+        );
+        let missing_pk_ctx = TableAuthContext {
+            op: Some(TargetOp::BatchGetItem),
+            body: Some(&missing_pk_body),
+            executor: Some(&schema_exec),
+            ..Default::default()
+        };
+        let missing_pk_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&missing_pk_headers, &missing_pk_raw),
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &missing_pk_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("request missing partition key must fail with AccessDeniedException");
+        assert_eq!(missing_pk_err.code, DynamoErrorCode::AccessDeniedException);
+
+        // Transient schema refresh failure on mismatch (Ok(true) branch) -> 500 without detail.
+        const REFRESH_SECRET: &str = "internal-schema-refresh-mismatch-detail";
+        *schema_exec_concrete.refresh_err.lock() = Some(DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            REFRESH_SECRET,
+        ));
+        let refresh_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&missing_pk_headers, &missing_pk_raw),
+                "dynamodb:BatchGetItem",
+                Some("orders"),
+                false,
+                &missing_pk_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("failed schema refresh on mismatch must fail with 500");
+        assert_eq!(refresh_err.code, DynamoErrorCode::InternalServerError);
+        assert_eq!(refresh_err.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!refresh_err.message.contains(REFRESH_SECRET));
+        assert!(capture.snapshot().contains(REFRESH_SECRET));
+
+        // Transient schema refresh failure on Query extraction error (Err branch) -> 500, not denial.
+        const QUERY_REFRESH_SECRET: &str = "internal-query-schema-refresh-detail";
+        let bad_query_body = Arc::new(json!({
+            "TableName": "orders",
+            "IndexName": "unknown_gsi",
+            "KeyConditionExpression": "pk = :pk",
+            "ExpressionAttributeValues": { ":pk": { "S": "ord-1" } }
+        }));
+        let (query_raw, query_headers) = signed_dynamo_request(
+            &leading_key.access_key,
+            leading_key.secret_access_key.expose_secret(),
+            amz_date,
+            "DynamoDB_20120810.Query",
+            bad_query_body.as_ref(),
+        );
+        let query_ctx = TableAuthContext {
+            op: Some(TargetOp::Query),
+            body: Some(&bad_query_body),
+            executor: Some(&schema_exec),
+            ..Default::default()
+        };
+        *schema_exec_concrete.refresh_err.lock() = Some(DynamoError::new(
+            DynamoErrorCode::InternalServerError,
+            QUERY_REFRESH_SECRET,
+        ));
+        let query_refresh_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&query_headers, &query_raw),
+                "dynamodb:Query",
+                Some("orders"),
+                false,
+                &query_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("failed schema refresh after Query mismatch must fail with 500");
+        assert_eq!(query_refresh_err.code, DynamoErrorCode::InternalServerError);
+        assert_eq!(query_refresh_err.message, AUTHZ_BACKEND_ERROR_MSG);
+        assert!(!query_refresh_err.message.contains(QUERY_REFRESH_SECRET));
+        assert!(capture.snapshot().contains(QUERY_REFRESH_SECRET));
+
+        *schema_exec_concrete.refresh_err.lock() = None;
+        let query_deny_err = verifier
+            .verify_and_authorize_ctx_at(
+                sig_post(&query_headers, &query_raw),
+                "dynamodb:Query",
+                Some("orders"),
+                false,
+                &query_ctx,
+                now_secs,
+            )
+            .await
+            .expect_err("unknown Query IndexName without refresh failure must remain AccessDenied");
+        assert_eq!(query_deny_err.code, DynamoErrorCode::AccessDeniedException);
     }
 }

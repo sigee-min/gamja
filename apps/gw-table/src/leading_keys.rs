@@ -2,6 +2,7 @@
 
 use crate::{
     coordinator_2pc::PartitionExecutor,
+    error::{DynamoError, DynamoErrorCode},
     mapper::{TableOpSpec, TargetOp},
 };
 use contracts::table::{
@@ -9,7 +10,60 @@ use contracts::table::{
     json_codec::decode_attr_value,
 };
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt};
+
+/// Typed failure from `dynamodb:LeadingKeys` extraction, keeping request-caused
+/// rejections separate from infrastructure failures in the schema executor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LeadingKeysError {
+    /// Request-caused failure (branch selector, body/key shape, missing partition key,
+    /// invalid table/branch name, missing table/branch, or forbidden platform table).
+    Request(String),
+    /// Transient or internal infrastructure failure during schema lookup or refresh.
+    Backend(String),
+}
+
+impl LeadingKeysError {
+    fn request(context: &'static str, detail: impl fmt::Display) -> Self {
+        Self::Request(format!("{context}: {detail}"))
+    }
+
+    fn request_model(err: model::Error) -> Self {
+        Self::Request(err.to_string())
+    }
+
+    fn from_executor(context: &'static str, table_name: &str, err: DynamoError) -> Self {
+        let detail = format!("{context}: table '{table_name}': {}", err.message);
+        match err.code {
+            DynamoErrorCode::ValidationException
+            | DynamoErrorCode::ResourceNotFoundException
+            | DynamoErrorCode::AccessDeniedException => Self::Request(detail),
+            DynamoErrorCode::InternalServerError
+            | DynamoErrorCode::ProvisionedThroughputExceededException
+            | DynamoErrorCode::ThrottlingException
+            | DynamoErrorCode::LimitExceededException
+            | DynamoErrorCode::ResourceInUseException
+            | DynamoErrorCode::ConditionalCheckFailedException
+            | DynamoErrorCode::TransactionCanceledException
+            | DynamoErrorCode::TransactionConflictException
+            | DynamoErrorCode::IdempotentParameterMismatchException
+            | DynamoErrorCode::UnrecognizedClientException
+            | DynamoErrorCode::InvalidSignatureException
+            | DynamoErrorCode::ExpiredIteratorException
+            | DynamoErrorCode::TrimmedDataAccessException => Self::Backend(detail),
+        }
+    }
+}
+
+impl fmt::Display for LeadingKeysError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(msg) | Self::Backend(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for LeadingKeysError {}
 
 /// Returns `true` when `op` operates on item partition keys and therefore requires
 /// `dynamodb:LeadingKeys` extraction whenever an authorization policy references it.
@@ -34,7 +88,7 @@ pub(crate) fn extract_for_table(
     table_name: &str,
     body: &Value,
     executor: &dyn PartitionExecutor,
-) -> model::Result<Vec<String>> {
+) -> Result<Vec<String>, LeadingKeysError> {
     if !requires_leading_keys(op) {
         return Ok(Vec::new());
     }
@@ -47,20 +101,17 @@ pub(crate) fn extract_for_table(
         }
         _ => Ok(None),
     }
-    .map_err(|err| model::Error::invalid_input("leading key branch selector", err.message))?;
+    .map_err(|err| LeadingKeysError::request("leading key branch selector", err.message))?;
     let resolved = match &branch_ctx {
         Some(ctx) => executor.resolve_branch_schema(table_name, ctx),
         None => executor.resolve_schema(table_name),
     };
-    let mut schema = resolved.map_err(|err| {
-        model::Error::invalid_input(
-            "leading key schema resolution",
-            format!("table '{table_name}': {}", err.message),
-        )
+    let schema = resolved.map_err(|err| {
+        LeadingKeysError::from_executor("leading key schema resolution", table_name, err)
     })?;
     let Some(obj) = body.as_object() else {
         executor.lock_authz_schema(table_name, schema);
-        return Err(model::Error::invalid_input(
+        return Err(LeadingKeysError::request(
             "leading key extraction",
             "request body must be a JSON object",
         ));
@@ -68,8 +119,11 @@ pub(crate) fn extract_for_table(
     let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
     if branch_ctx.is_some() {
-        if spec.extract_leading_keys(obj, table_name, &schema, &mut keys)? {
-            return Err(model::Error::invalid_input(
+        let mismatch = spec
+            .extract_leading_keys(obj, table_name, &schema, &mut keys)
+            .map_err(LeadingKeysError::request_model)?;
+        if mismatch {
+            return Err(LeadingKeysError::request(
                 "leading key extraction",
                 format!(
                     "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
@@ -78,57 +132,46 @@ pub(crate) fn extract_for_table(
         }
         return Ok(keys.into_iter().collect());
     }
-    match spec.extract_leading_keys(obj, table_name, &schema, &mut keys) {
+    let initial_request_err = match spec.extract_leading_keys(obj, table_name, &schema, &mut keys) {
         Ok(false) => {
             executor.lock_authz_schema(table_name, schema);
-            Ok(keys.into_iter().collect())
+            return Ok(keys.into_iter().collect());
         }
-        Ok(true) => match executor.try_refresh_schema_on_mismatch(table_name) {
-            Ok(Some(fresh)) if fresh.as_ref() != schema.as_ref() => {
-                keys.clear();
-                let still_mismatch =
-                    spec.extract_leading_keys(obj, table_name, &fresh, &mut keys)?;
-                schema = fresh;
-                executor.lock_authz_schema(table_name, schema);
-                if still_mismatch {
-                    return Err(model::Error::invalid_input(
-                        "leading key extraction",
-                        format!(
-                            "table '{table_name}': unable to extract partition key under refreshed schema"
-                        ),
-                    ));
-                }
-                Ok(keys.into_iter().collect())
-            }
-            Ok(_) => {
-                executor.lock_authz_schema(table_name, schema);
-                Err(model::Error::invalid_input(
+        Ok(true) => LeadingKeysError::request(
+            "leading key extraction",
+            format!(
+                "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
+            ),
+        ),
+        Err(err) => LeadingKeysError::request_model(err),
+    };
+    match executor.try_refresh_schema_on_mismatch(table_name) {
+        Ok(Some(fresh)) if fresh.as_ref() != schema.as_ref() => {
+            keys.clear();
+            let retry = spec.extract_leading_keys(obj, table_name, &fresh, &mut keys);
+            executor.lock_authz_schema(table_name, fresh);
+            match retry {
+                Ok(false) => Ok(keys.into_iter().collect()),
+                Ok(true) => Err(LeadingKeysError::request(
                     "leading key extraction",
                     format!(
-                        "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
+                        "table '{table_name}': unable to extract partition key under refreshed schema"
                     ),
-                ))
+                )),
+                Err(retry_err) => Err(LeadingKeysError::request_model(retry_err)),
             }
-            Err(err) => {
-                executor.lock_authz_schema(table_name, schema);
-                Err(model::Error::invalid_input(
-                    "leading key schema refresh",
-                    format!("table '{table_name}': {}", err.message),
-                ))
-            }
-        },
-        Err(err) => {
-            if let Ok(Some(fresh)) = executor.try_refresh_schema_on_mismatch(table_name)
-                && fresh.as_ref() != schema.as_ref()
-            {
-                keys.clear();
-                let retry = spec.extract_leading_keys(obj, table_name, &fresh, &mut keys);
-                executor.lock_authz_schema(table_name, fresh);
-                retry?;
-                return Ok(keys.into_iter().collect());
-            }
+        }
+        Ok(_) => {
             executor.lock_authz_schema(table_name, schema);
-            Err(err)
+            Err(initial_request_err)
+        }
+        Err(err) => {
+            executor.lock_authz_schema(table_name, schema);
+            Err(LeadingKeysError::from_executor(
+                "leading key schema refresh",
+                table_name,
+                err,
+            ))
         }
     }
 }
