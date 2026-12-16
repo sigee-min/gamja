@@ -61,7 +61,7 @@ fn authorize(d: &mut Decoder<'_>, writer: [u8; 16]) -> Result<contracts::block::
 fn writer(request: &RpcRequest, local: Option<[u8; 16]>) -> Result<[u8; 16]> {
     request
         .peer()
-        .map(|p| p.fingerprint)
+        .map(|p| p.fingerprint())
         .or(local)
         .ok_or(Error::Unauthorized)
 }
@@ -75,7 +75,7 @@ pub(super) async fn admin(
         if admin.identity != [0; 16] {
             request
                 .peer()
-                .is_some_and(|peer| peer.fingerprint == admin.identity)
+                .is_some_and(|peer| peer.fingerprint() == admin.identity)
         } else {
             // Identity-less BlockAdminPeer is only permitted in role-based mTLS modes
             // where RBAC already verified CsiController | Controller | CliAdmin.

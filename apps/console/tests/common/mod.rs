@@ -1035,7 +1035,7 @@ impl TlsClusterHarness {
                     "/v1/ctrl/ops/ilm/list" => Chr::json(200, br#"[{"policy_id":"ilm-a","dataset":"bucket-a","rules":[{"id":"expire-logs","prefix":"logs/","action":{"action":"expire","after_days":30},"enabled":true}],"updated_at_ms":1700000000000}]"#.to_vec()),
                     "/v1/ctrl/ops/auth/get" => ok(&auth_cfg.lock().unwrap().masked()),
                     "/v1/ctrl/ops/auth/runtime" => {
-                        if req.peer.as_ref().map(|p| p.role) != Some(PeerRole::Console) {
+                        if req.peer_principal().map(|p| p.role) != Some(PeerRole::Console) {
                             Chr::json(
                                 403,
                                 transport::http_json::encode_status_error_body(

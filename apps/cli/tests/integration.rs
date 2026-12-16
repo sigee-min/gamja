@@ -1056,7 +1056,7 @@ fn cli_cert_list_and_revoke_commands_round_trip_over_controller_mtls() {
         let rev_flag = Arc::clone(&rev_flag);
         let seen_flag = Arc::clone(&seen_flag);
         Box::pin(async move {
-            let peer = req.peer.expect("mTLS peer required");
+            let peer = req.peer_principal().expect("mTLS peer required");
             assert_eq!(peer.role, PeerRole::CliAdmin);
             match req.path.as_str() {
                 "/v1/ctrl/certs/list" => {

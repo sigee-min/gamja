@@ -67,7 +67,7 @@ where
     Req: Send + 'static,
     F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+    let peer = match require_roles(req.peer_principal(), allowed_roles) {
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
@@ -89,7 +89,7 @@ where
     Req: DeserializeOwned + Send + 'static,
     F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+    let peer = match require_roles(req.peer_principal(), allowed_roles) {
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
@@ -117,7 +117,7 @@ where
     Req: DeserializeOwned + Send + 'static,
     F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+    let peer = match require_roles(req.peer_principal(), allowed_roles) {
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
@@ -161,7 +161,7 @@ where
     Req: DeserializeOwned + Send + 'static,
     F: FnOnce(PeerPrincipal, Req, Option<String>) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+    let peer = match require_roles(req.peer_principal(), allowed_roles) {
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
@@ -186,7 +186,7 @@ where
     Req: DeserializeOwned + Default + Send + 'static,
     F: FnOnce(PeerPrincipal, Req) -> ControllerHttpResponse + Send + 'static,
 {
-    let peer = match require_roles(req.peer.as_ref(), allowed_roles) {
+    let peer = match require_roles(req.peer_principal(), allowed_roles) {
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };

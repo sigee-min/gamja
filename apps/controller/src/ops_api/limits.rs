@@ -31,7 +31,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
 ) -> ControllerHttpResponse {
     match path {
         "/v1/ctrl/ops/telemetry" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
+            if let Err(resp) = require_roles(req.peer_principal(), OPS_READ_ROLES) {
                 return resp;
             }
             let body: TelemetryQueryRequest =
@@ -85,7 +85,7 @@ pub(super) async fn handle_ops_diagnostics_routes(
             }
         }
         "/v1/ctrl/ops/upgrade/plan" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_roles(req.peer_principal(), OPS_ADMIN_ROLES) {
                 return resp;
             }
             let body: UpgradeTargetRequest = match transport::http_json::parse_json_body(&req.body)

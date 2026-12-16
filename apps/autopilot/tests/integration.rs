@@ -621,7 +621,9 @@ fn start_mock_controller(
                     if parsed.newest && st.reject_newest_outbox.load(Ordering::Acquire) {
                         return Chr::json(400, transport::http_json::encode_status_error_body(400, "unknown field newest"));
                     }
-                    if req.peer.as_ref().is_some_and(|p| p.role == PeerRole::Autopilot)
+                    if req
+                        .peer_principal()
+                        .is_some_and(|p| p.role == PeerRole::Autopilot)
                         && parsed.newest
                         && parsed.since_seq == 0
                         && parsed.limit == 1

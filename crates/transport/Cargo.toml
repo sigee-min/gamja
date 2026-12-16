@@ -35,6 +35,7 @@ xmltree.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 contracts = { path = "../contracts", features = ["test-support"] }
+pki = { path = "../pki", features = ["test-support"] }
 metadata = { path = "../metadata" }
 nfs = { path = "../nfs" }
 pool = { path = "../pool" }

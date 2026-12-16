@@ -892,8 +892,6 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
         content_type: "application/json".into(),
         body: agent_body.clone(),
         peer: None,
-        peer_cert: None,
-        fingerprint: None,
         remote_addr: Some("10.244.1.18:41234".parse().unwrap()),
     }));
     assert_eq!(mismatched.status, 401);
@@ -902,8 +900,6 @@ fn k8s_sa_jwt_zero_touch_bootstrap_e2e_over_live_controller_tls() -> Result<()> 
         content_type: "application/json".into(),
         body: agent_body,
         peer: None,
-        peer_cert: None,
-        fingerprint: None,
         remote_addr: Some("10.244.1.17:41234".parse().unwrap()),
     }));
     assert_eq!(matched.status, 200);

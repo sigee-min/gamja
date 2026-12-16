@@ -178,16 +178,13 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
 
 pub(crate) fn handle_renew(
     state: &ApiState,
-    peer: PeerPrincipal,
-    peer_cert: Option<LeafCertIdentity>,
+    peer_cert: LeafCertIdentity,
     req: RenewRequest,
 ) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {
         return propose_error_response(err);
     }
-    let Some(cert_id) = peer_cert else {
-        return error_json(401, "mTLS peer certificate identity required for renewal");
-    };
+    let peer = &peer_cert.principal;
     if let Err(err) = ca::verify_renewal_request(peer.role, &peer.node_id, &req) {
         return error_response(err);
     }
@@ -196,7 +193,7 @@ pub(crate) fn handle_renew(
     let now_ms = now_secs.saturating_mul(1_000);
     let store = state.consensus.store();
 
-    match store.check_peer_cert(&peer, Some(&cert_id)) {
+    match store.check_peer_cert(&peer_cert) {
         Ok(PeerCertCheck::Active) => {}
         Ok(PeerCertCheck::Revoked) => {
             return error_json(401, "peer certificate has been revoked").with_close_connection();
@@ -249,13 +246,13 @@ pub(crate) fn handle_renew(
         target: format!("{}:{}", peer.role.as_str(), peer.node_id),
         confirmation_digest: None,
         outcome: "ok".into(),
-        detail: format!("serial={} prev_serial={}", signed.serial, cert_id.serial),
+        detail: format!("serial={} prev_serial={}", signed.serial, peer_cert.serial),
     };
 
     let committed = match state.consensus.propose(ControllerCommand::RenewCert {
         cert_record: Box::new(cert_record),
         source_cert: Some(Box::new(RenewSourceCert {
-            serial: cert_id.serial,
+            serial: peer_cert.serial,
             fingerprint: peer.fingerprint,
             role: peer.role,
             node_id: peer.node_id.clone(),
@@ -271,8 +268,8 @@ pub(crate) fn handle_renew(
 
     ok_json(&RenewReply {
         cluster_id: ca_root.cluster_id.clone(),
-        role: peer.role,
-        node_id: peer.node_id,
+        role: peer_cert.principal.role,
+        node_id: peer_cert.principal.node_id,
         serial: signed.serial,
         ca_cert_pem: ca_root.root_cert_pem.clone(),
         cert_pem: signed.cert_pem,

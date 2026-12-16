@@ -33,7 +33,7 @@ pub(super) async fn handle_events_routes(
 ) -> ControllerHttpResponse {
     match path {
         "/v1/ctrl/events/outbox" => {
-            let Some(peer) = req.peer.as_ref() else {
+            let Some(peer) = req.peer_principal() else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             };
             if peer.role == PeerRole::Autopilot {
@@ -95,7 +95,7 @@ pub(super) async fn handle_events_routes(
             .await
         }
         "/v1/ctrl/events/replay" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_roles(req.peer_principal(), OPS_ADMIN_ROLES) {
                 return resp;
             }
             let body: OutboxReplayRequest =
@@ -196,7 +196,7 @@ pub(super) async fn handle_hooks_routes(
             }
         }
         "/v1/ctrl/hooks/dlq/replay" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_roles(req.peer_principal(), OPS_ADMIN_ROLES) {
                 return resp;
             }
             if let Err(err) = consensus.require_leader() {
@@ -221,7 +221,7 @@ pub(super) async fn handle_hooks_routes(
             }
         }
         "/v1/ctrl/hooks/test" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            if let Err(resp) = require_roles(req.peer_principal(), OPS_ADMIN_ROLES) {
                 return resp;
             }
             if let Err(err) = consensus.require_leader() {

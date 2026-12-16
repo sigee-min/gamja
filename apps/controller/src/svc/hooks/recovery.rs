@@ -145,13 +145,9 @@ async fn replay_request(consensus: &Arc<ConsensusEngine>, id: &str, expected: u1
             path: "/v1/ctrl/hooks/dlq/replay".into(),
             content_type: "application/json".into(),
             body: serde_json::to_vec(&request).unwrap(),
-            fingerprint: Some([1; 16]),
-            peer: Some(pki::PeerPrincipal {
-                role: PeerRole::CliAdmin,
-                node_id: "operator".into(),
-                fingerprint: [1; 16],
-            }),
-            peer_cert: None,
+            peer: Some(
+                pki::test_support::peer_identity(None, PeerRole::CliAdmin, "operator").unwrap(),
+            ),
             remote_addr: None,
         },
     )

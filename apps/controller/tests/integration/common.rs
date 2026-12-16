@@ -15,7 +15,7 @@ use gamja_controller::{
 };
 use model::Result;
 use parking_lot::Mutex;
-use pki::{GeneratedKeypair, JoinToken, PeerPrincipal, now_ms};
+use pki::{CaAuthority, GeneratedKeypair, JoinToken, LeafCertIdentity, now_ms};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -324,42 +324,44 @@ pub fn mk_group(
     }
 }
 
-pub fn peer(role: PeerRole, node_id: &str) -> PeerPrincipal {
-    PeerPrincipal {
-        fingerprint: [role as u8; 16],
-        node_id: node_id.into(),
-        role,
-    }
-}
-
 pub struct ApiCaller {
     rt: tokio::runtime::Runtime,
     handler: Arc<ControllerHandler>,
+    ca: CaAuthority,
 }
 impl ApiCaller {
     pub fn new(node: &ControllerNode) -> Self {
+        let ca = node
+            .store()
+            .get_ca_root()
+            .unwrap()
+            .expect("controller node CA initialized")
+            .authority()
+            .unwrap();
         Self {
             rt: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap(),
             handler: api::build_handler(node.consensus().clone()),
+            ca,
         }
     }
-    pub fn call(&self, p: &PeerPrincipal, path: &str, body: Vec<u8>) -> ControllerHttpResponse {
+    pub fn peer(&self, role: PeerRole, node_id: &str) -> LeafCertIdentity {
+        pki::test_support::peer_identity(Some(&self.ca), role, node_id).unwrap()
+    }
+    pub fn call(&self, p: &LeafCertIdentity, path: &str, body: Vec<u8>) -> ControllerHttpResponse {
         self.rt.block_on((self.handler)(ControllerHttpRequest {
             path: path.into(),
             content_type: "application/json".into(),
             body,
             peer: Some(p.clone()),
-            peer_cert: None,
-            fingerprint: None,
             remote_addr: None,
         }))
     }
     pub fn call_binary(
         &self,
-        p: &PeerPrincipal,
+        p: &LeafCertIdentity,
         path: &str,
         body: Vec<u8>,
     ) -> ControllerHttpResponse {
@@ -368,14 +370,12 @@ impl ApiCaller {
             content_type: contracts::controller::CTRL_BINARY_CONTENT_TYPE.into(),
             body,
             peer: Some(p.clone()),
-            peer_cert: None,
-            fingerprint: None,
             remote_addr: None,
         }))
     }
     pub fn post_heartbeat(
         &self,
-        p: &PeerPrincipal,
+        p: &LeafCertIdentity,
         req: &HeartbeatRequest,
     ) -> ControllerHttpResponse {
         let descriptor = contracts::controller::NodeDescriptor {
@@ -431,18 +431,18 @@ impl ApiCaller {
             .expect("encode heartbeat batch");
         self.call_binary(p, "/v1/ctrl/heartbeat", bytes)
     }
-    pub fn post(&self, p: &PeerPrincipal, path: &str, raw: &str) -> ControllerHttpResponse {
+    pub fn post(&self, p: &LeafCertIdentity, path: &str, raw: &str) -> ControllerHttpResponse {
         self.call(p, path, raw.as_bytes().to_vec())
     }
     pub fn post_json<T: serde::Serialize>(
         &self,
-        p: &PeerPrincipal,
+        p: &LeafCertIdentity,
         path: &str,
         v: &T,
     ) -> ControllerHttpResponse {
         self.call(p, path, serde_json::to_vec(v).unwrap())
     }
-    pub fn run_cases(&self, p: &PeerPrincipal, spec: &str) {
+    pub fn run_cases(&self, p: &LeafCertIdentity, spec: &str) {
         for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let mut it = line.split(" | ");
             let (path, exp_st): (&str, u16) =

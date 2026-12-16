@@ -97,7 +97,7 @@ async fn require_readable(
     req: &ControllerHttpRequest,
     roles: &[PeerRole],
 ) -> Result<(), ControllerHttpResponse> {
-    require_roles(req.peer.as_ref(), roles)?;
+    require_roles(req.peer_principal(), roles)?;
     require_read(consensus, ReadConsistency::Linearizable).await
 }
 
@@ -117,7 +117,7 @@ pub(super) fn authenticate_peer(
     req: &ControllerHttpRequest,
     allowed_roles: &[PeerRole],
 ) -> Result<PeerPrincipal, ControllerHttpResponse> {
-    let Some(peer) = req.peer.as_ref() else {
+    let Some(peer) = req.peer_principal() else {
         return Err(error_response(model::Error::Unauthorized));
     };
     require_roles(Some(peer), allowed_roles)?;

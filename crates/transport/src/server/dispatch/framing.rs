@@ -103,9 +103,11 @@ pub(super) fn extract_peer_identity(
 ) -> (Option<pki::PeerPrincipal>, Option<[u8; 16]>) {
     match peer {
         Some(p) => {
-            let fp = p.fingerprint;
-            let principal = Arc::try_unwrap(p)
-                .map_or_else(|arc| arc.principal.clone(), |owned| owned.principal);
+            let fp = p.fingerprint();
+            let principal = Arc::try_unwrap(p).map_or_else(
+                |arc| arc.identity.principal.clone(),
+                |owned| owned.identity.principal,
+            );
             (Some(principal), Some(fp))
         }
         None => (None, None),
@@ -292,19 +294,22 @@ pub(super) async fn dispatch_controller_json(
     }
     .to_owned();
 
-    let peer_cert = peer.as_ref().and_then(|p| p.cert_identity.clone());
-    let (peer, fingerprint) = extract_peer_identity(peer);
+    let peer = peer.map(|p| {
+        Arc::try_unwrap(p).map_or_else(|arc| arc.identity.clone(), |owned| owned.identity)
+    });
     if state.config.enforces_role_rbac()
         && !matches!(path.as_str(), "/v1/ctrl/enroll" | "/v1/ctrl/enroll-k8s")
     {
-        let Some(ref principal) = peer else {
+        let Some(ref peer_id) = peer else {
             return reject_pre_body(
                 body,
                 status_error_response(401, "mTLS SPIFFE peer certificate required"),
             )
             .await;
         };
-        if path.starts_with("/v1/ctrl/consensus/") && principal.role != pki::PeerRole::Controller {
+        if path.starts_with("/v1/ctrl/consensus/")
+            && peer_id.principal.role != pki::PeerRole::Controller
+        {
             return reject_pre_body(
                 body,
                 status_error_response(403, "controller consensus requires PeerRole::Controller"),
@@ -328,8 +333,6 @@ pub(super) async fn dispatch_controller_json(
         content_type,
         body,
         peer,
-        peer_cert,
-        fingerprint,
         remote_addr,
     })
     .await;

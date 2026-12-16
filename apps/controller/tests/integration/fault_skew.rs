@@ -1,6 +1,6 @@
 use super::common::{
     ApiCaller, audit_verified, build_single_node_cluster, free_port, group_id, mk_admin,
-    mk_agent_record, mk_group, peer, replica_id, sample_agent_status, sample_heartbeat, topology,
+    mk_agent_record, mk_group, replica_id, sample_agent_status, sample_heartbeat, topology,
     wait_for_leader,
 };
 use contracts::{
@@ -830,7 +830,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         .into_result()?;
 
     // Attempt 1: Stale writer (term 1 < 2) heartbeats claiming Primary + Active -> MUST stay Fenced & Follower!
-    let stale_peer = peer(PeerRole::Agent, "writer-stale");
+    let stale_peer = api.peer(PeerRole::Agent, "writer-stale");
     let mut stale_claim_t1 = sample_agent_status(
         r_stale,
         "writer-stale",

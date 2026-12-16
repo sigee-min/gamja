@@ -517,7 +517,7 @@ fn k8s_sa_enroll_env_parsing_and_live_controller_tls_e2e() -> Result<()> {
                     ControllerHttpResponse::json(200, serde_json::to_vec(&reply).unwrap())
                 }
                 "/v1/ctrl/watch-delta" => {
-                    let Some(peer) = req.peer else {
+                    let Some(peer) = req.peer_principal() else {
                         return ControllerHttpResponse::json(
                             401,
                             crate::http_json::encode_status_error_body(401, "no peer"),

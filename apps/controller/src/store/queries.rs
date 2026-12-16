@@ -63,61 +63,38 @@ impl ControllerStore {
     /// Verify a peer's certificate against the active CA and the persisted `ISSUED_CERTS_TABLE`.
     /// Fails closed on any storage read error or if issued certificate records exist without an
     /// initialized Root CA.
-    pub fn check_peer_cert(
-        &self,
-        peer: &pki::PeerPrincipal,
-        peer_cert: Option<&pki::LeafCertIdentity>,
-    ) -> Result<PeerCertCheck> {
+    pub fn check_peer_cert(&self, cert: &pki::LeafCertIdentity) -> Result<PeerCertCheck> {
         let tx = self.db.begin_read()?;
-        if let Some(cert) = peer_cert {
-            if &cert.principal != peer {
-                return Ok(PeerCertCheck::IdentityMismatch);
-            }
-            let Some(ca) = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)? else {
-                let has_issued = tx
-                    .open_table(ISSUED_CERTS_TABLE.def())?
-                    .iter()?
-                    .next()
-                    .transpose()?
-                    .is_some();
-                if has_issued {
-                    return Err(Error::Corruption(
-                        "issued certificate records present without initialized controller Root CA"
-                            .into(),
-                    ));
-                }
-                return Ok(PeerCertCheck::Active);
-            };
-            let ca_dn = pki::cert_subject_dn_der(ca.root_cert_pem.as_bytes()).map_err(|_| {
-                Error::Corruption("active controller Root CA PEM is invalid".into())
-            })?;
-            if cert.issuer_dn_der != ca_dn || cert.aki != Some(ca.ski) {
-                return Ok(PeerCertCheck::IssuerMismatch);
-            }
-            if let Some(rec) = ISSUED_CERTS_TABLE.get_read(&tx, &cert.serial.to_be_bytes())? {
-                if rec.revoked {
-                    return Ok(PeerCertCheck::Revoked);
-                }
-                if rec.fingerprint != peer.fingerprint
-                    || rec.role != peer.role
-                    || rec.node_id != peer.node_id
-                {
-                    return Ok(PeerCertCheck::IdentityMismatch);
-                }
+        let Some(ca) = CA_STATE_TABLE.get_read(&tx, CA_ROOT_KEY)? else {
+            let has_issued = tx
+                .open_table(ISSUED_CERTS_TABLE.def())?
+                .iter()?
+                .next()
+                .transpose()?
+                .is_some();
+            if has_issued {
+                return Err(Error::Corruption(
+                    "issued certificate records present without initialized controller Root CA"
+                        .into(),
+                ));
             }
             return Ok(PeerCertCheck::Active);
+        };
+        let ca_dn = pki::cert_subject_dn_der(ca.root_cert_pem.as_bytes())
+            .map_err(|_| Error::Corruption("active controller Root CA PEM is invalid".into()))?;
+        if cert.issuer_dn_der != ca_dn || cert.aki != Some(ca.ski) {
+            return Ok(PeerCertCheck::IssuerMismatch);
         }
-        if let Some(&serial) = self
-            .snapshot
-            .load()
-            .topology
-            .revoked_cert_fingerprints
-            .get(&peer.fingerprint)
-            && ISSUED_CERTS_TABLE
-                .get_read(&tx, &serial.to_be_bytes())?
-                .is_some_and(|rec| rec.revoked)
-        {
-            return Ok(PeerCertCheck::Revoked);
+        if let Some(rec) = ISSUED_CERTS_TABLE.get_read(&tx, &cert.serial.to_be_bytes())? {
+            if rec.revoked {
+                return Ok(PeerCertCheck::Revoked);
+            }
+            if rec.fingerprint != cert.principal.fingerprint
+                || rec.role != cert.principal.role
+                || rec.node_id != cert.principal.node_id
+            {
+                return Ok(PeerCertCheck::IdentityMismatch);
+            }
         }
         Ok(PeerCertCheck::Active)
     }

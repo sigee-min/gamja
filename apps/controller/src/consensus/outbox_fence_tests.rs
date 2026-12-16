@@ -14,7 +14,6 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch},
 };
 use model::{Error, Result};
-use pki::PeerPrincipal;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::Path,
@@ -214,18 +213,12 @@ async fn counting_webhook() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandl
 
 fn replay_request(hook_id: Option<&str>) -> ControllerHttpRequest {
     let body = serde_json::json!({ "from_seq": 1, "hook_id": hook_id, "limit": 16 });
-    let peer = PeerPrincipal {
-        role: PeerRole::CliAdmin,
-        node_id: "cli-1".into(),
-        fingerprint: [7; 16],
-    };
+    let peer = pki::test_support::peer_identity(None, PeerRole::CliAdmin, "cli-1").unwrap();
     ControllerHttpRequest {
         path: "/v1/ctrl/events/replay".into(),
         content_type: "application/json".into(),
         body: serde_json::to_vec(&body).unwrap(),
-        fingerprint: Some(peer.fingerprint),
         peer: Some(peer),
-        peer_cert: None,
         remote_addr: None,
     }
 }
