@@ -36,6 +36,7 @@ fn audit_hash_chain_detects_tampering_and_gaps() -> Result<()> {
         e
     };
     let e1 = mk(1, [0; 32], "join_token_issue", "issued");
+    crate::test_support::assert_required_keys(&e1, &["detail"], &[]);
     let e2 = mk(2, e1.entry_hash, "gc_trigger", "reclaimed 64MiB");
     verify_audit_chain(&[e1.clone(), e2.clone()], Some([0; 32]))?;
 
@@ -124,6 +125,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         sub_quorum_fail_closed: false,
     };
     assert!(!rec.sub_quorum_fail_closed);
+    crate::test_support::assert_required_keys(&rec, &["sub_quorum_fail_closed"], &[]);
     rec.validate()?;
 
     let labels = BTreeMap::from([("rack".into(), "rack-a1".into())]);
@@ -179,6 +181,7 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         labels,
         primary_affinity: Some(100),
     };
+    crate::test_support::assert_required_keys(&agent, &["rack", "labels"], &[]);
     agent.validate()?;
     ClusterMapEpoch {
         epoch: 4,

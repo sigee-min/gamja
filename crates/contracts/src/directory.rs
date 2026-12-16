@@ -200,7 +200,7 @@ pub struct GroupRow {
 #[serde(deny_unknown_fields)]
 pub struct GroupMember {
     pub value: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub display: Option<String>,
 }
 
@@ -263,4 +263,16 @@ pub fn scim_lookup_pks_for(
         keys.insert(lookup_email(email));
     }
     keys
+}
+
+#[test]
+fn group_member_requires_nullable_display() {
+    crate::test_support::assert_required_keys(
+        &GroupMember {
+            value: "member".into(),
+            display: Some("Member".into()),
+        },
+        &[],
+        &["display"],
+    );
 }

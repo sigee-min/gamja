@@ -114,7 +114,7 @@ mod tests {
             r#"{{"group_id":"{id16}","leader_replica":"{id16}","term":1,"members":["{id16}"],"erasure":null,"last_promotion_ms":0,"sub_quorum_fail_closed":false}}"#
         );
         let cert = format!(
-            r#"{{"serial":1,"fingerprint":{arr16},"role":"agent","node_id":"n1","dns_names":[],"ip_addrs":[],"issued_at_ms":1,"expires_at_ms":2,"revoked":false}}"#
+            r#"{{"serial":1,"fingerprint":{arr16},"role":"agent","node_id":"n1","dns_names":[],"ip_addrs":[],"issued_at_ms":1,"expires_at_ms":2,"pubkey_sha256":{arr32},"revoked":false}}"#
         );
         let schema = r#"{"id":42,"name":"docs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000}"#;
         let dir = format!(
@@ -123,7 +123,7 @@ mod tests {
         let cloud_evt = r#"{"specversion":"1.0","id":"e1","source":"ctrl/a","type":"io.gamja.ops.test","time_ms":1700000000000,"subject":"s","severity":"info","data":{"ok":true}}"#;
 
         let agent = format!(
-            r#"{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","last_heartbeat_ms":1,"last_status":null}}"#
+            r#"{{"replica_id":"{id16}","pool_id":"p1","node_id":"n1","rack":"r1","rpc_addr":"127.0.0.1:7001","role":"standalone","node_state":"active","labels":{{}},"last_heartbeat_ms":1,"last_status":null}}"#
         );
         let all_raw_commands: Vec<String> = vec![
             // Control (3)

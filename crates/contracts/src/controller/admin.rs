@@ -35,7 +35,6 @@ pub struct AuditEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_digest: Option<String>,
     pub outcome: String,
-    #[serde(default)]
     pub detail: String,
     #[serde(with = "hex32_serde")]
     pub prev_hash: [u8; 32],

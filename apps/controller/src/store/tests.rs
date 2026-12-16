@@ -59,7 +59,7 @@ fn agent_json(id: u8, role: &str, gid: Option<ReplicaGroupId>) -> String {
     let rid = ReplicaId([id; 16]).to_hex();
     let g = gid.map_or_else(|| "null".into(), |x| format!("\"{}\"", x.to_hex()));
     format!(
-        r#"{{"replica_id":"{rid}","pool_id":"pool-a","node_id":"node-{id}","rack":"rack-1","rpc_addr":"127.0.0.1:700{id}","role":"{role}","node_state":"active","last_heartbeat_ms":100,"last_status":{{"replica_id":"{rid}","pool_id":"pool-a","node_id":"node-{id}","rack":"rack-1","node_state":"active","role":"{role}","group_id":{g},"last_term":1,"last_order":1,"committed_order":1,"applied_order":1,"generation":1,"uptime_secs":1,"version":"0.1.0","rpc_addr":"127.0.0.1:700{id}","disk":{{"capacity_bytes":0,"committed_bytes":0,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":0,"used_bytes":0,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
+        r#"{{"replica_id":"{rid}","pool_id":"pool-a","node_id":"node-{id}","rack":"rack-1","rpc_addr":"127.0.0.1:700{id}","role":"{role}","node_state":"active","labels":{{}},"last_heartbeat_ms":100,"last_status":{{"replica_id":"{rid}","pool_id":"pool-a","node_id":"node-{id}","rack":"rack-1","node_state":"active","role":"{role}","group_id":{g},"last_term":1,"last_order":1,"committed_order":1,"applied_order":1,"generation":1,"uptime_secs":1,"version":"0.1.0","rpc_addr":"127.0.0.1:700{id}","disk":{{"capacity_bytes":0,"committed_bytes":0,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":0,"used_bytes":0,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
     )
 }
 fn schema_json(id: u64, name: &str) -> String {
@@ -76,8 +76,9 @@ fn tok_json(id: u8, exp: u64) -> String {
 }
 fn cert_json(serial: u64, fp: u8, iss: u64, exp: u64) -> String {
     let f = format!("[{}]", vec![fp.to_string(); 16].join(","));
+    let key = serde_json::json!(vec![fp; 32]);
     format!(
-        r#"{{"serial":{serial},"fingerprint":{f},"role":"agent","node_id":"node-1","dns_names":[],"ip_addrs":[],"issued_at_ms":{iss},"expires_at_ms":{exp},"revoked":false}}"#
+        r#"{{"serial":{serial},"fingerprint":{f},"role":"agent","node_id":"node-1","dns_names":[],"ip_addrs":[],"issued_at_ms":{iss},"expires_at_ms":{exp},"pubkey_sha256":{key},"revoked":false}}"#
     )
 }
 fn apply(s: &ControllerStore, cmd: &Cmd) {

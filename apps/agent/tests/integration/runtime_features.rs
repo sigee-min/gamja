@@ -379,7 +379,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
         unavailable_replicas: vec![r1],
         replica_groups: vec![],
         agents: vec![j(&format!(
-            r#"{{"replica_id":"{}","pool_id":"{}","node_id":"g1-node-1","rack":"rack-1","rpc_addr":"{a1}","role":"primary","node_state":"fenced","last_heartbeat_ms":1000}}"#,
+            r#"{{"replica_id":"{}","pool_id":"{}","node_id":"g1-node-1","rack":"rack-1","rpc_addr":"{a1}","role":"primary","node_state":"fenced","labels":{{}},"last_heartbeat_ms":1000}}"#,
             r1.to_hex(),
             "01".repeat(16)
         ))],

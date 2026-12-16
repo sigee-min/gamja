@@ -486,13 +486,32 @@ fn legacy_staging_journal_never_authorizes_removal() {
 }
 
 #[test]
-fn legacy_purge_plan_leaves_inventory_entries_in_place() {
+fn purge_rejects_missing_proof_and_preserves_entries_with_null_proof() {
     let complete = published_with_journal().unwrap();
     let trace = inject(None, || complete.purge());
     let index = trace
         .iter()
         .position(|step| *step == "purge plan saved")
         .unwrap();
+    let mut invalid = published_with_journal().unwrap();
+    inject(Some(index), || invalid.purge());
+    invalid
+        .edit_journal(|journal| {
+            let plan = &mut journal["phase"]["purging"];
+            let decoded: PurgePlan = serde_json::from_value(plan.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), *plan);
+            plan["files"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("proof")
+                .unwrap();
+        })
+        .unwrap_err();
+    assert!(invalid.dir.path().join(STATE_FILE_NAME).is_file());
+    for rel in TRIPLET {
+        assert!(invalid.dir.path().join(rel).is_file());
+    }
+
     let mut fixture = published_with_journal().unwrap();
     inject(Some(index), || fixture.purge());
     fixture
@@ -500,7 +519,7 @@ fn legacy_purge_plan_leaves_inventory_entries_in_place() {
             let plan = &mut journal["phase"]["purging"];
             for list in ["files", "directories"] {
                 for entry in plan[list].as_array_mut().unwrap() {
-                    entry.as_object_mut().unwrap().remove("proof");
+                    entry["proof"] = serde_json::Value::Null;
                 }
             }
         })
