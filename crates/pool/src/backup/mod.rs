@@ -42,9 +42,6 @@ const MAX_ID_BYTES: usize = 128;
 /// Unpublished snapshots are staged under `<root>/staging/<id>`, outside the published
 /// `<root>/snapshots/` namespace, so staging cleanup can never alias a published backup.
 const STAGING_DIR: &str = "staging";
-/// Staging prefix used inside `snapshots/` by earlier layouts. Directories carrying it are
-/// only skipped by timestamp resolution when they are unpublished leftovers (see `verify`).
-pub(super) const LEGACY_STAGING_PREFIX: &str = ".tmp-";
 
 /// Streaming input object/blob passed to [`IncrementalBackupEngine::create_backup`].
 #[derive(Debug)]

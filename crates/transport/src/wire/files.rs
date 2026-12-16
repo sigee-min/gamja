@@ -66,7 +66,6 @@ pub(crate) struct ReaddirReq {
     pub after_cookie: Option<u64>,
     pub after_name: Option<String>,
     pub limit: usize,
-    #[serde(default)]
     pub include_attrs: bool,
 }
 

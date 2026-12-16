@@ -181,24 +181,14 @@ impl IncrementalBackupEngine {
         let mut best: Option<(u64, String)> = None;
         for entry in fs::read_dir(&snaps_dir)? {
             let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str() else {
-                continue;
-            };
             if !entry.file_type()?.is_dir() {
                 continue;
             }
-            let manifest_path = entry.path().join("manifest.json");
-            // Legacy in-namespace staging leftovers either lack a manifest or carry the
-            // unprefixed target ID; published `.tmp-*` backups name themselves exactly.
-            let legacy_staging = id.starts_with(super::LEGACY_STAGING_PREFIX);
-            if legacy_staging && !manifest_path.is_file() {
-                continue;
-            }
-            let manifest = read_and_verify_manifest(&manifest_path)?;
-            if legacy_staging && manifest.snapshot_id != id {
-                continue;
-            }
+            let name = entry.file_name();
+            let id = name
+                .to_str()
+                .ok_or_else(|| Error::Corruption("invalid snapshot directory name".into()))?;
+            let manifest = self.read_and_verify_manifest(id)?;
             if manifest.created_at_ms <= ts_ms {
                 let candidate = (manifest.created_at_ms, manifest.snapshot_id);
                 if best.as_ref().is_none_or(|b| candidate > *b) {
@@ -224,16 +214,7 @@ impl IncrementalBackupEngine {
                     "backup base_snapshot_id cycle detected".into(),
                 ));
             }
-            let dir = self.snapshot_dir(&id);
-            if !dir.exists() {
-                return Err(Error::NotFound);
-            }
-            let manifest = read_and_verify_manifest(&dir.join("manifest.json"))?;
-            if manifest.snapshot_id != id {
-                return Err(Error::Corruption(
-                    "backup manifest snapshot_id mismatch".into(),
-                ));
-            }
+            let manifest = self.read_and_verify_manifest(&id)?;
             cursor = manifest.base_snapshot_id.clone();
             reverse_chain.push(manifest);
         }
@@ -241,20 +222,26 @@ impl IncrementalBackupEngine {
         reverse_chain.reverse();
         Ok(reverse_chain)
     }
-}
 
-fn read_and_verify_manifest(path: &Path) -> Result<BackupManifest> {
-    let bytes = match model::fs::read_bounded(path, MAX_BACKUP_MANIFEST_BYTES) {
-        Ok(b) => b,
-        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::NotFound);
+    fn read_and_verify_manifest(&self, id: &str) -> Result<BackupManifest> {
+        let path = self.snapshot_dir(id).join("manifest.json");
+        let bytes = match model::fs::read_bounded(&path, MAX_BACKUP_MANIFEST_BYTES) {
+            Ok(b) => b,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::NotFound);
+            }
+            Err(err) => return Err(err),
+        };
+        let mut manifest: BackupManifest = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Corruption("corrupt backup manifest JSON".into()))?;
+        manifest.verify_checksum()?;
+        if manifest.snapshot_id != id {
+            return Err(Error::Corruption(
+                "backup manifest snapshot_id mismatch".into(),
+            ));
         }
-        Err(err) => return Err(err),
-    };
-    let mut manifest: BackupManifest = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::Corruption("corrupt backup manifest JSON".into()))?;
-    manifest.verify_checksum()?;
-    Ok(manifest)
+        Ok(manifest)
+    }
 }
 
 pub(super) fn open_verified_bundle(path: &Path, manifest: &BackupManifest) -> Result<File> {

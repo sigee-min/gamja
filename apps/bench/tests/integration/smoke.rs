@@ -8,7 +8,6 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
     let result = Command::new(env!("CARGO_BIN_EXE_gamja-bench"))
         .arg(&output)
         .args([
-            "--native",
             "--capacity-bytes",
             &capacity.to_string(),
             "--iterations",
@@ -32,7 +31,7 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
     );
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["backend"], "native-pool-image");
-    assert_eq!(report["settings"]["native"], true);
+    assert!(report["settings"].get("native").is_none());
     assert_eq!(report["settings"]["capacity_bytes"], capacity);
     assert_eq!(report["completed_iterations"], 4);
     assert_eq!(report["completed_operations"], 8);
@@ -112,7 +111,8 @@ fn rejects_unbounded_workload_capacity_and_cache_bounds_before_creating_output()
     for (index, args) in [
         vec!["--iterations", "100001"],
         vec!["--capacity-bytes", "1"],
-        vec!["--native", "--capacity-bytes", "1099511631872"],
+        vec!["--native"],
+        vec!["--capacity-bytes", "1099511631872"],
         vec!["--capacity-bytes", "268435457"],
         vec!["--cache-bytes", "67108864"],
     ]
