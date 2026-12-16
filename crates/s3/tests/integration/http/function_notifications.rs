@@ -8,7 +8,7 @@ use serde_json::Value;
 use std::{collections::HashSet, pin::Pin};
 
 #[derive(Default)]
-struct MemNotifStore(parking_lot::Mutex<BTreeMap<String, BucketNotificationConfig>>);
+struct MemNotifStore(parking_lot::Mutex<BTreeMap<String, (u64, BucketNotificationConfig)>>);
 
 impl NotificationConfigStore for MemNotifStore {
     fn get_bucket_notification<'a>(
@@ -17,10 +17,8 @@ impl NotificationConfigStore for MemNotifStore {
     ) -> NotificationFuture<'a, contracts::notification::Document> {
         let val = self.0.lock().get(bucket).cloned();
         Box::pin(async move {
-            Ok(contracts::notification::Document {
-                revision: u64::from(val.is_some()),
-                config: val.unwrap_or_default(),
-            })
+            let (revision, config) = val.unwrap_or_default();
+            Ok(contracts::notification::Document { revision, config })
         })
     }
     fn put_bucket_notification<'a>(
@@ -28,7 +26,9 @@ impl NotificationConfigStore for MemNotifStore {
         bucket: &'a str,
         cfg: &'a BucketNotificationConfig,
     ) -> NotificationFuture<'a, ()> {
-        self.0.lock().insert(bucket.to_owned(), cfg.clone());
+        let mut map = self.0.lock();
+        let next_rev = map.get(bucket).map_or(1, |(rev, _)| rev + 1);
+        map.insert(bucket.to_owned(), (next_rev, cfg.clone()));
         Box::pin(async move { Ok(()) })
     }
 }
@@ -387,6 +387,7 @@ async fn quiet_and_verbose_batch_deletes_both_succeed_and_emit_sqs_events() {
 struct MutableBucketDirectory {
     buckets: parking_lot::Mutex<Vec<contracts::containers::Container>>,
     next_rev: std::sync::atomic::AtomicU64,
+    fail_containers: parking_lot::Mutex<Option<String>>,
 }
 
 impl MutableBucketDirectory {
@@ -403,7 +404,12 @@ impl MutableBucketDirectory {
                 creation_token: None,
             }]),
             next_rev: std::sync::atomic::AtomicU64::new(2),
+            fail_containers: parking_lot::Mutex::new(None),
         }
+    }
+
+    fn set_containers_failure(&self, message: Option<&str>) {
+        *self.fail_containers.lock() = message.map(str::to_owned);
     }
 
     fn recreate(&self, name: &str) -> contracts::containers::Container {
@@ -432,6 +438,9 @@ impl contracts::containers::Directory for MutableBucketDirectory {
         &self,
         kind: contracts::containers::Kind,
     ) -> model::Result<Vec<contracts::containers::Container>> {
+        if let Some(detail) = self.fail_containers.lock().clone() {
+            return Err(model::Error::backend_message(detail));
+        }
         Ok(self
             .buckets
             .lock()
@@ -846,6 +855,98 @@ async fn end_to_end_signed_s3_to_function_path_validates_and_enqueues() {
     assert_eq!(validated[0].0, internal_pair(fn_arn, "allowed-bucket").0);
     assert_eq!(validated[0].1, "arn:gamja:s3:::allowed-bucket");
     assert_eq!(validated[0].2, "team-a");
+
+    srv.stop().await;
+}
+
+#[tokio::test]
+async fn directory_lookup_failure_returns_5xx_on_get_and_preserves_state_on_put() {
+    const SECRET_DETAIL: &str = "internal-bucket-directory-rpc-timeout-detail";
+    let fn_arn = "arn:aws:lambda:us-east-1:root:function:thumb";
+    let other_fn_arn = "arn:aws:lambda:us-east-1:root:function:other";
+    let fn_disp = Arc::new(RecordingFunctionDispatcher::default());
+    fn_disp
+        .allowed_pairs
+        .lock()
+        .insert(internal_pair(fn_arn, "test-bucket"));
+    fn_disp
+        .allowed_pairs
+        .lock()
+        .insert(internal_pair(other_fn_arn, "test-bucket"));
+    let dir = Arc::new(MutableBucketDirectory::new("test-bucket"));
+    let notif_store = Arc::new(MemNotifStore::default());
+    let store = Arc::new(MemObjects::new());
+    let srv = Running::start_cfg(store, Path::new("."), |cfg| {
+        cfg.security.bucket_directory =
+            Arc::clone(&dir) as Arc<dyn contracts::containers::Directory>;
+        cfg.security.notification_store =
+            Some(Arc::clone(&notif_store) as Arc<dyn NotificationConfigStore>);
+        cfg.security.function_dispatcher =
+            Some(Arc::clone(&fn_disp) as Arc<dyn FunctionEventDispatcher>);
+    })
+    .await;
+
+    let initial_xml = notification_xml(fn_arn, None);
+    assert_eq!(
+        srv.st("PUT", "/test-bucket?notification", &initial_xml, &[])
+            .await,
+        200
+    );
+    let baseline = srv.get("/test-bucket?notification").await;
+    assert_eq!(baseline.status, 200);
+    assert_eq!(
+        baseline
+            .headers
+            .get(contracts::headers::RESOURCE_REVISION)
+            .and_then(|v| v.to_str().ok()),
+        Some("1")
+    );
+    assert!(String::from_utf8_lossy(&baseline.body).contains(":function:thumb"));
+
+    dir.set_containers_failure(Some(SECRET_DETAIL));
+
+    let failed_get = srv.get("/test-bucket?notification").await;
+    assert!(
+        (500..600).contains(&failed_get.status),
+        "expected 5xx on GET during directory failure, got {}",
+        failed_get.status
+    );
+    assert!(
+        !failed_get
+            .headers
+            .contains_key(contracts::headers::RESOURCE_REVISION),
+        "failed GET must not return a usable revision header"
+    );
+    let failed_get_body = String::from_utf8_lossy(&failed_get.body);
+    assert!(!failed_get_body.contains("<NotificationConfiguration"));
+    assert!(!failed_get_body.contains(SECRET_DETAIL));
+
+    let replacement_xml = notification_xml(other_fn_arn, None);
+    let failed_put = srv
+        .call("PUT", "/test-bucket?notification", &replacement_xml, &[])
+        .await;
+    assert!(
+        (500..600).contains(&failed_put.status),
+        "expected 5xx on PUT during directory failure, got {}",
+        failed_put.status
+    );
+    assert!(!String::from_utf8_lossy(&failed_put.body).contains(SECRET_DETAIL));
+
+    dir.set_containers_failure(None);
+
+    let after = srv.get("/test-bucket?notification").await;
+    assert_eq!(after.status, 200);
+    assert_eq!(
+        after
+            .headers
+            .get(contracts::headers::RESOURCE_REVISION)
+            .and_then(|v| v.to_str().ok()),
+        Some("1"),
+        "failed PUT must leave persisted revision unchanged"
+    );
+    let after_body = String::from_utf8_lossy(&after.body);
+    assert!(after_body.contains(":function:thumb"));
+    assert!(!after_body.contains(":function:other"));
 
     srv.stop().await;
 }

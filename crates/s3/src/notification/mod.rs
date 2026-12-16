@@ -25,6 +25,23 @@ struct VerifiedBucket {
     bucket_generation: String,
 }
 
+enum BucketVerificationError {
+    Unverified(String),
+    Backend(model::Error),
+}
+
+fn verification_backend_error(bucket: &str, err: model::Error) -> s3s::S3Error {
+    model::log::error(
+        "s3",
+        "bucket notification verification backend failure",
+        &[
+            model::log::Field::str("bucket", bucket),
+            model::log::Field::display("error", &err),
+        ],
+    );
+    crate::object::storage_error(err)
+}
+
 pub type NotificationFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// Port for reading and persisting per-bucket notification rules (`_gamja.s3.notifications`).
@@ -94,10 +111,13 @@ pub(crate) async fn get_bucket_notification_configuration(
     };
     let mut cfg = document.config;
     if !cfg.function_configurations.is_empty() {
-        let current_gen = resolve_verified_bucket(gateway, &req.input.bucket)
-            .await
-            .ok()
-            .map(|v| v.bucket_generation);
+        let current_gen = match resolve_verified_bucket(gateway, &req.input.bucket).await {
+            Ok(v) => Some(v.bucket_generation),
+            Err(BucketVerificationError::Unverified(_)) => None,
+            Err(BucketVerificationError::Backend(err)) => {
+                return Err(verification_backend_error(&req.input.bucket, err));
+            }
+        };
         cfg.function_configurations
             .retain(|r| r.bucket_generation.is_some() && r.bucket_generation == current_gen);
     }
@@ -125,7 +145,7 @@ pub(crate) async fn put_bucket_notification_configuration(
     if !cfg.function_configurations.is_empty() {
         let verified = match resolve_verified_bucket(gateway, &req.input.bucket).await {
             Ok(v) => v,
-            Err(reason) => {
+            Err(BucketVerificationError::Unverified(reason)) => {
                 model::log::warn(
                     "s3",
                     "rejecting function notification configuration: unverified bucket owner",
@@ -138,6 +158,9 @@ pub(crate) async fn put_bucket_notification_configuration(
                     s3s::S3ErrorCode::InvalidArgument,
                     "Unable to validate the following destination configurations",
                 ));
+            }
+            Err(BucketVerificationError::Backend(err)) => {
+                return Err(verification_backend_error(&req.input.bucket, err));
             }
         };
         validate_destinations(
@@ -169,18 +192,22 @@ pub(crate) async fn put_bucket_notification_configuration(
 async fn resolve_verified_bucket(
     gateway: &Gateway,
     bucket: &str,
-) -> std::result::Result<VerifiedBucket, String> {
+) -> std::result::Result<VerifiedBucket, BucketVerificationError> {
     let dir = std::sync::Arc::clone(&gateway.state.config.security.bucket_directory);
     let authorizer = gateway.state.config.security.authorizer.clone();
     let bucket_owned = bucket.to_owned();
     tokio::task::spawn_blocking(move || {
         let containers = dir
             .containers(contracts::containers::Kind::Bucket)
-            .map_err(|e| format!("bucket directory lookup failed: {e}"))?;
+            .map_err(BucketVerificationError::Backend)?;
         let live = containers
             .into_iter()
             .find(|c| c.name == bucket_owned)
-            .ok_or_else(|| format!("live bucket '{bucket_owned}' not found"))?;
+            .ok_or_else(|| {
+                BucketVerificationError::Unverified(format!(
+                    "live bucket '{bucket_owned}' not found"
+                ))
+            })?;
         let live_id = format!("{}:{}", live.dataset, live.revision);
         let Some(authz) = authorizer else {
             return Ok(VerifiedBucket {
@@ -191,12 +218,16 @@ async fn resolve_verified_bucket(
         let rec = authz
             .store()
             .get_bucket_owner(&bucket_owned)
-            .map_err(|e| format!("bucket ownership lookup failed: {e}"))?
-            .ok_or_else(|| format!("bucket '{bucket_owned}' has no active owner record"))?;
+            .map_err(BucketVerificationError::Backend)?
+            .ok_or_else(|| {
+                BucketVerificationError::Unverified(format!(
+                    "bucket '{bucket_owned}' has no active owner record"
+                ))
+            })?;
         if rec.bucket_id.as_deref() != Some(live_id.as_str()) {
-            return Err(format!(
+            return Err(BucketVerificationError::Unverified(format!(
                 "bucket '{bucket_owned}' owner record does not match live instance '{live_id}'"
-            ));
+            )));
         }
         Ok(VerifiedBucket {
             owner_namespace: rec.owner_namespace,
@@ -204,7 +235,7 @@ async fn resolve_verified_bucket(
         })
     })
     .await
-    .map_err(|e| format!("bucket ownership verification task failed: {e}"))?
+    .map_err(|e| BucketVerificationError::Backend(model::Error::backend(e)))?
 }
 
 pub(crate) async fn emit_object_event(
