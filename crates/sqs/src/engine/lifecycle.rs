@@ -223,6 +223,7 @@ impl SqsEngine {
             Arc::clone(&self.wheel_wake),
             Arc::clone(&self.clock),
             crate::cell::DEFAULT_MAX_RESIDENT_PER_CELL,
+            self.config.max_receive_attempts_per_queue,
         )?);
         // A peer can tombstone during runtime recovery. Only cleanup may
         // unpin, since it can still need this route to find durable cells.

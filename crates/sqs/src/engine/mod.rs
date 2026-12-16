@@ -9,7 +9,7 @@ pub mod ops;
 use crate::{
     catalog::{QueueRecord, SqsCatalog},
     cell::{
-        QueueRuntime, TimerDispatchOutcome,
+        DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE, QueueRuntime, TimerDispatchOutcome,
         store::{SingleSqsStoreRouter, SqsStoreRouter},
         wheel::{
             DEFAULT_MAX_PENDING_TIMER_RETRIES, TimerEntry, TimerMetrics, TimerMetricsSnapshot,
@@ -46,6 +46,7 @@ pub struct SqsConfig {
     pub max_message_size_cap: usize,
     pub purge_cooldown_secs: u64,
     pub max_pending_timer_retries: usize,
+    pub max_receive_attempts_per_queue: usize,
     /// Only isolated fixtures may substitute the queue generation entropy source.
     #[cfg(feature = "test-support")]
     pub generation_id: crate::catalog::GenerationIdSource,
@@ -59,6 +60,7 @@ impl Default for SqsConfig {
             max_message_size_cap: EXTENDED_MAX_MESSAGE_SIZE,
             purge_cooldown_secs: 60,
             max_pending_timer_retries: DEFAULT_MAX_PENDING_TIMER_RETRIES,
+            max_receive_attempts_per_queue: DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE,
             #[cfg(feature = "test-support")]
             generation_id: contracts::request_id::Ulid::try_new,
         }

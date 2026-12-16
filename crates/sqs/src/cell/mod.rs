@@ -1,8 +1,10 @@
 //! Sharded queue cells (`NUM_CELLS = 16`) with Standard & FIFO lanes, 5m SHA-256 dedup,
 //! reactive `tokio::sync::Notify` Long Polling, and timing-wheel visibility/delay management.
 
+pub(crate) mod attempt;
 pub mod codec;
 pub mod fifo_order;
+pub(crate) use attempt::DEFAULT_MAX_RECEIVE_ATTEMPTS_PER_QUEUE;
 pub(crate) use fifo_order::enqueue_ready_in_shard;
 mod msg_gate;
 mod peek;
@@ -156,6 +158,8 @@ pub struct QueueRuntime {
     pub(crate) next_seq: AtomicU64,
     pub(crate) writer_id: u64,
     pub(crate) fifo_publish: fifo_order::FifoPublishStripes,
+    pub(crate) attempt_gates: attempt::AttemptGates,
+    pub(crate) receive_attempts: attempt::ReceiveAttemptTable,
     pub(crate) msg_ops: msg_gate::MsgOpStripes,
     pub(crate) rr_cell: AtomicUsize,
     pub(crate) ready_count: AtomicUsize,
@@ -582,6 +586,7 @@ impl QueueRuntime {
         self.ready_count.store(0, Ordering::Relaxed);
         self.inflight_count.store(0, Ordering::Relaxed);
         self.delayed_count.store(0, Ordering::Relaxed);
+        self.receive_attempts.clear();
         self.reset_move_claims();
     }
 }
