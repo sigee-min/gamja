@@ -6,7 +6,6 @@
 use bytes::Bytes;
 use contracts::{
     agent::*,
-    auto_rag::rpc::{AutoRagRpcReq, AutoRagRpcResp},
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Container, Create, Directory, Kind as CK},
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
@@ -38,10 +37,10 @@ use std::{
     time::Duration,
 };
 use transport::{
-    AutoRagRpcExtension, AutoRagRpcHandler, BranchRpcExtension, BranchRpcHandler, CatalogServices,
-    ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest, DeleteTableRequest,
-    DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices, ObjectServices,
-    ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, ServerHandle,
+    BranchRpcExtension, BranchRpcHandler, CatalogServices, ControllerHandler,
+    ControllerHttpResponse as Chr, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
+    FilesServices, ListTablesReply, ListTablesRequest, ListTablesScope, MultiplexServices,
+    ObjectServices, ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, ServerHandle,
     TableDirectoryRequest, TableServices, bootstrap::write_pki_files_atomic, start_controller_tls,
     start_multiplex_tls,
 };
@@ -270,22 +269,15 @@ impl AgentAdmin for MockAgent {
     }
 }
 
-#[derive(Default)]
-pub struct TableState {
-    pub next_id: u64,
-    pub by_name: BTreeMap<String, TableSchema>,
-    pub by_id: BTreeMap<u64, TableSchema>,
-    pub items: BTreeMap<u64, BTreeMap<String, Item>>,
-    pub branch_overlays: BTreeMap<(String, u64), BTreeMap<String, Option<Item>>>,
-    pub compactions: Vec<CompactVectorsReq>,
-}
+pub type BranchOverlayMap = BTreeMap<(String, u64), BTreeMap<Vec<u8>, (TableKey, Option<Item>)>>;
 
 pub struct MockBranchState {
     next_gen: u64,
     branches: BTreeMap<String, contracts::branch::BranchRef>,
     block_volumes: BTreeMap<String, contracts::block::BlockVolumeInfo>,
     timestamps: BTreeMap<u64, u64>,
-    table_state: Arc<Mutex<TableState>>,
+    tables: Arc<MemTable>,
+    overlays: Arc<Mutex<BranchOverlayMap>>,
 }
 
 type StackList = dyn Fn(
@@ -304,7 +296,7 @@ pub struct MockBranchStateHandler {
 }
 
 impl MockBranchStateHandler {
-    pub fn new(table_state: Arc<Mutex<TableState>>) -> Self {
+    pub fn new(tables: Arc<MemTable>, overlays: Arc<Mutex<BranchOverlayMap>>) -> Self {
         let mut timestamps = BTreeMap::new();
         timestamps.insert(1_700_000_000_000, 1);
         Self {
@@ -316,7 +308,8 @@ impl MockBranchStateHandler {
                 branches: BTreeMap::new(),
                 block_volumes: BTreeMap::new(),
                 timestamps,
-                table_state,
+                tables,
+                overlays,
             }),
         }
     }
@@ -419,16 +412,13 @@ impl MockBranchStateHandler {
                 {
                     return Err(Error::NotFound);
                 }
-                let ts = g.table_state.lock().unwrap();
+                let overlays = g.overlays.lock().unwrap();
                 let mut entries = Vec::new();
-                for ((br, tid), map) in &ts.branch_overlays {
+                for ((br, tid), map) in overlays.iter() {
                     if br == req.source_branch.as_str() {
-                        for (k, v) in map {
+                        for (tk, v) in map.values() {
                             let mut pk = contracts::table::Item::new();
-                            pk.insert(
-                                "pk".to_owned(),
-                                contracts::table::AttributeValue::S(k.clone()),
-                            );
+                            pk.insert("pk".to_owned(), tk.pk.to_attribute_value());
                             entries.push(BranchDiffEntry {
                                 service: contracts::branch::MemberService::Table,
                                 key: contracts::branch::DiffKey::Table {
@@ -461,24 +451,33 @@ impl MockBranchStateHandler {
                 src.status = BranchStatus::Merged;
                 let mut applied = 0u64;
                 if req.target_branch.is_main() {
-                    let mut ts = g.table_state.lock().unwrap();
-                    let matching: Vec<(String, u64)> = ts
-                        .branch_overlays
+                    let mut overlays = g.overlays.lock().unwrap();
+                    let matching: Vec<(String, u64)> = overlays
                         .keys()
                         .filter(|(b, _)| b == req.source_branch.as_str())
                         .cloned()
                         .collect();
                     for k_ov in matching {
-                        if let Some(ov) = ts.branch_overlays.remove(&k_ov) {
-                            let main_tbl = ts.items.entry(k_ov.1).or_default();
-                            for (rk, opt_item) in ov {
+                        if let Some(ov) = overlays.remove(&k_ov) {
+                            let tid = TableId(k_ov.1);
+                            for (_, (key, opt_item)) in ov {
                                 match opt_item {
-                                    Some(it) => {
-                                        main_tbl.insert(rk, it);
+                                    Some(item) => {
+                                        g.tables.put_item(&PutItemReq {
+                                            table_id: tid,
+                                            item,
+                                            condition: None,
+                                            return_values: ReturnValues::None,
+                                        })?;
                                         applied += 1;
                                     }
                                     None => {
-                                        main_tbl.remove(&rk);
+                                        g.tables.delete_item(&DeleteItemReq {
+                                            table_id: tid,
+                                            key,
+                                            condition: None,
+                                            return_values: ReturnValues::None,
+                                        })?;
                                         applied += 1;
                                     }
                                 }
@@ -679,215 +678,46 @@ impl ProjectionRpcHandler for MockProjectionStateHandler {
     }
 }
 
-#[path = "../../src/autorag_ops/fixture.rs"]
-mod autorag_fixture;
-#[derive(Default)]
-pub struct MockAutoRagStateHandler {
-    records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
-}
-
-fn autorag_extension() -> AutoRagRpcExtension {
-    AutoRagRpcExtension::new(Arc::new(MockAutoRagStateHandler::default()))
-}
-
-impl AutoRagRpcHandler for MockAutoRagStateHandler {
-    fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
-        use contracts::auto_rag::{rpc::AutoRagDlqReplayReport, *};
-        match req {
-            AutoRagRpcReq::Provider {
-                request: contracts::embedding::ProviderRequest::GetEmbeddingProvider { provider_id },
-                ..
-            } if provider_id == "offline" => Ok(AutoRagRpcResp::Providers(vec![
-                contracts::embedding::EmbeddingProviderSpec::deterministic("offline", 4, 42),
-            ])),
-            AutoRagRpcReq::Provider { .. } => Err(Error::NotFound),
-            AutoRagRpcReq::Mutate { policy_id, change } => autorag_fixture::mutate_fixture(
-                &mut self.records.lock().unwrap(),
-                &policy_id,
-                change,
-            ),
-            AutoRagRpcReq::ListPolicies => {
-                let g = self.records.lock().unwrap();
-                Ok(AutoRagRpcResp::Policies(
-                    g.values().map(|r| r.policy.clone()).collect(),
-                ))
-            }
-            AutoRagRpcReq::GetStatus { policy_id } => {
-                validate_policy_id(&policy_id)?;
-                let g = self.records.lock().unwrap();
-                Ok(AutoRagRpcResp::Status(g.get(&policy_id).map(|r| {
-                    Box::new(AutoRagStatusReply {
-                        policy: r.policy.clone(),
-                        stats: r.stats.clone(),
-                        dlq_entries: r.dlq_entries.clone(),
-                        dlq_next_cursor: None,
-                    })
-                })))
-            }
-            AutoRagRpcReq::GetStatuses { policy_ids } => {
-                let records = self.records.lock().unwrap();
-                let statuses = policy_ids
-                    .iter()
-                    .map(|id| {
-                        validate_policy_id(id)?;
-                        Ok(records.get(id).cloned().map(Box::new))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(AutoRagRpcResp::Statuses(statuses))
-            }
-            req @ (AutoRagRpcReq::ListAllDlq { .. } | AutoRagRpcReq::ListPolicyDlq { .. }) => {
-                let (policy_id, limit, after) = match req {
-                    AutoRagRpcReq::ListAllDlq { limit, after } => (None, limit, after),
-                    AutoRagRpcReq::ListPolicyDlq {
-                        policy_id,
-                        limit,
-                        after,
-                    } => (Some(policy_id), limit, after),
-                    _ => unreachable!(),
-                };
-                let g = self.records.lock().unwrap();
-                let policy = policy_id
-                    .as_ref()
-                    .map(|id| {
-                        g.get(id)
-                            .map(|record| (&record.policy).into())
-                            .ok_or(Error::NotFound)
-                    })
-                    .transpose()?;
-                let limit = limit.unwrap_or(DLQ_PAGE_SIZE);
-                let mut entries: Vec<_> = g
-                    .values()
-                    .filter(|record| {
-                        policy_id
-                            .as_ref()
-                            .is_none_or(|id| *id == record.policy.policy_id)
-                    })
-                    .flat_map(|record| &record.dlq_entries)
-                    .filter(|entry| {
-                        after
-                            .as_deref()
-                            .is_none_or(|cursor| entry.cursor().as_str() > cursor)
-                    })
-                    .collect();
-                entries.sort_by_cached_key(|entry| entry.cursor());
-                let has_more = entries.len() > limit;
-                entries.truncate(limit);
-                let next_cursor = entries
-                    .last()
-                    .filter(|_| has_more)
-                    .map(|entry| entry.cursor());
-                let page = AutoRagDlqPage {
-                    entries: entries.into_iter().cloned().collect(),
-                    next_cursor,
-                };
-                Ok(match policy {
-                    Some(policy) => {
-                        AutoRagRpcResp::PolicyDlq(AutoRagPolicyDlqPage { policy, page })
-                    }
-                    None => AutoRagRpcResp::Dlq(page),
-                })
-            }
-            AutoRagRpcReq::QueueStats => Ok(AutoRagRpcResp::QueueStats(Default::default())),
-            AutoRagRpcReq::UpsertPolicy(mut next)
-            | AutoRagRpcReq::EnsureTableAndUpsertPolicy {
-                policy: mut next, ..
-            } => {
-                validate_policy_id(&next.policy_id)?;
-                let pid = next.policy_id.clone();
-                let mut g = self.records.lock().unwrap();
-                let (stats, dlq_entries) = if let Some(prev) = g.get(&pid) {
-                    next.created_at_ms = prev.policy.created_at_ms;
-                    (prev.stats.clone(), prev.dlq_entries.clone())
-                } else {
-                    (
-                        AutoRagStats {
-                            policy_id: pid.clone(),
-                            ..Default::default()
-                        },
-                        Vec::new(),
-                    )
-                };
-                next.validate()?;
-                g.insert(
-                    pid,
-                    AutoRagStatusReply {
-                        policy: next,
-                        stats,
-                        dlq_entries,
-                        dlq_next_cursor: None,
-                    },
-                );
-                Ok(AutoRagRpcResp::Unit)
-            }
-            AutoRagRpcReq::DeletePolicy { policy_id } => {
-                validate_policy_id(&policy_id)?;
-                self.records
-                    .lock()
-                    .unwrap()
-                    .remove(&policy_id)
-                    .map(|_| AutoRagRpcResp::Unit)
-                    .ok_or(Error::NotFound)
-            }
-            AutoRagRpcReq::EnqueueEvent { .. } => Ok(AutoRagRpcResp::Unit),
-            AutoRagRpcReq::ReplayDlq {
-                policy_id,
-                entry_id,
-                limit,
-            } => {
-                let pid =
-                    policy_id.ok_or_else(|| Error::InvalidArgument("policy_id required".into()))?;
-                validate_policy_id(&pid)?;
-                let mut g = self.records.lock().unwrap();
-                let rec = g.get_mut(&pid).ok_or(Error::NotFound)?;
-                if let Some(eid) = entry_id.as_deref()
-                    && !rec.dlq_entries.iter().any(|e| e.entry_id == eid)
-                {
-                    return Err(Error::NotFound);
-                }
-                let target_ids: Vec<String> = rec
-                    .dlq_entries
-                    .iter()
-                    .filter(|e| entry_id.as_deref().is_none_or(|eid| e.entry_id == eid))
-                    .take(limit)
-                    .map(|e| e.entry_id.clone())
-                    .collect();
-                rec.dlq_entries
-                    .retain(|e| !target_ids.iter().any(|tid| tid == &e.entry_id));
-                rec.stats.dlq_count = rec.dlq_entries.len() as u64;
-                let count = target_ids.len();
-                Ok(AutoRagRpcResp::ReplayReport(AutoRagDlqReplayReport {
-                    attempted: count,
-                    recovered: count,
-                    still_failing: 0,
-                    replayed_ids: target_ids,
-                }))
-            }
-            AutoRagRpcReq::DrainNow => Ok(AutoRagRpcResp::Drained(0)),
-            AutoRagRpcReq::PutBucketAutoIndex(_)
-            | AutoRagRpcReq::GetBucketAutoIndex { .. }
-            | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
-            | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => Err(Error::InvalidArgument(
-                "bucket auto-index mock not configured".into(),
-            )),
-        }
-    }
-}
-
 pub struct MockBranchTableHandler {
-    state: Arc<Mutex<TableState>>,
+    tables: Arc<MemTable>,
+    overlays: Arc<Mutex<BranchOverlayMap>>,
 }
 
 impl MockBranchTableHandler {
-    pub fn new(state: Arc<Mutex<TableState>>) -> Self {
-        Self { state }
+    pub fn new(tables: Arc<MemTable>, overlays: Arc<Mutex<BranchOverlayMap>>) -> Self {
+        Self { tables, overlays }
     }
 
-    fn merged_items(g: &TableState, tid: u64, branch: Option<&str>) -> BTreeMap<String, Item> {
-        let mut out = g.items.get(&tid).cloned().unwrap_or_default();
+    fn merged_items(&self, tid: TableId, branch: Option<&str>) -> Result<BTreeMap<Vec<u8>, Item>> {
+        let schema = self.tables.get_table_schema(tid)?;
+        let mut out = BTreeMap::new();
+        let mut start = None;
+        loop {
+            let page = self.tables.scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: MAX_QUERY_LIMIT,
+                exclusive_start_key: start,
+                segment: 0,
+                total_segments: 1,
+            })?;
+            for item in page.items {
+                let key = TableKey::from_item(&item, &schema.key_schema)?.encode_composite_key()?;
+                out.insert(key, item);
+            }
+            match page.last_evaluated_key {
+                Some(k) => start = Some(k),
+                None => break,
+            }
+        }
         if let Some(br) = branch
-            && let Some(ov) = g.branch_overlays.get(&(br.to_owned(), tid))
+            && let Some(ov) = self.overlays.lock().unwrap().get(&(br.to_owned(), tid.0))
         {
-            for (k, v) in ov {
+            for (k, (_, v)) in ov {
                 match v {
                     Some(it) => {
                         out.insert(k.clone(), it.clone());
@@ -898,11 +728,10 @@ impl MockBranchTableHandler {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     pub fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
-        let mut g = self.state.lock().unwrap();
         let resp = match req {
             BranchTableRpcReq::PutItem { req, ctx } => {
                 if ctx.as_of_ms.is_some() {
@@ -910,27 +739,28 @@ impl MockBranchTableHandler {
                         "cannot mutate historical as_of_ms".into(),
                     )))
                 } else {
-                    let s = match g.by_id.get(&req.table_id.0) {
-                        Some(s) => s.clone(),
-                        None => {
-                            return Ok(BranchTableRpcResp::Err(BranchRpcError::from_model(
-                                &Error::NotFound,
-                            )));
+                    let schema = match self.tables.get_table_schema(req.table_id) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            return Ok(BranchTableRpcResp::Err(BranchRpcError::from_model(&e)));
                         }
                     };
-                    let rk = rk_item(&s, &req.item);
+                    let tk = TableKey::from_item(&req.item, &schema.key_schema)?;
+                    let rk = tk.encode_composite_key()?;
                     let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    g.branch_overlays
+                    self.overlays
+                        .lock()
+                        .unwrap()
                         .entry((br, req.table_id.0))
                         .or_default()
-                        .insert(rk, Some(req.item));
+                        .insert(rk, (tk, Some(req.item)));
                     BranchTableRpcResp::PutItem(PutItemResp { attributes: None })
                 }
             }
             BranchTableRpcReq::GetItem { req, ctx } => {
-                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
                 BranchTableRpcResp::GetItem(GetItemResp {
-                    item: merged.get(&rk_tk(&req.key)).cloned(),
+                    item: merged.get(&req.key.encode_composite_key()?).cloned(),
                 })
             }
             BranchTableRpcReq::UpdateItem { req, ctx } => {
@@ -939,17 +769,29 @@ impl MockBranchTableHandler {
                         "cannot mutate historical as_of_ms".into(),
                     )))
                 } else {
-                    let rk = rk_tk(&req.key);
-                    let mut cur =
-                        Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref())
-                            .remove(&rk)
-                            .unwrap_or_default();
-                    apply_mock_patch(&mut cur, &req.update);
+                    let rk = req.key.encode_composite_key()?;
+                    let mut cur = self
+                        .merged_items(req.table_id, ctx.branch_name.as_deref())?
+                        .remove(&rk)
+                        .unwrap_or_default();
+                    for (placeholder, name) in &req.update.expr_attr_names {
+                        if placeholder.starts_with("#r") {
+                            cur.remove(name);
+                        } else if let Some(value) = req
+                            .update
+                            .expr_attr_values
+                            .get(&placeholder.replacen('#', ":", 1))
+                        {
+                            cur.insert(name.clone(), value.clone());
+                        }
+                    }
                     let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    g.branch_overlays
+                    self.overlays
+                        .lock()
+                        .unwrap()
                         .entry((br, req.table_id.0))
                         .or_default()
-                        .insert(rk, Some(cur.clone()));
+                        .insert(rk, (req.key, Some(cur.clone())));
                     BranchTableRpcResp::UpdateItem(UpdateItemResp {
                         attributes: Some(cur),
                     })
@@ -961,16 +803,19 @@ impl MockBranchTableHandler {
                         "cannot mutate historical as_of_ms".into(),
                     )))
                 } else {
+                    let rk = req.key.encode_composite_key()?;
                     let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    g.branch_overlays
+                    self.overlays
+                        .lock()
+                        .unwrap()
                         .entry((br, req.table_id.0))
                         .or_default()
-                        .insert(rk_tk(&req.key), None);
+                        .insert(rk, (req.key, None));
                     BranchTableRpcResp::DeleteItem(DeleteItemResp { attributes: None })
                 }
             }
             BranchTableRpcReq::Query { req, ctx } => {
-                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
                 let pk_val = req.key_condition.expr_attr_values.get(":pk");
                 let pk_name = req.key_condition.expr_attr_names.get("#pk");
                 let items: Vec<Item> = merged
@@ -989,7 +834,7 @@ impl MockBranchTableHandler {
                 })
             }
             BranchTableRpcReq::Scan { req, ctx } => {
-                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
                 let items: Vec<Item> = merged.into_values().take(req.limit).collect();
                 let scanned_count = items.len();
                 BranchTableRpcResp::Scan(ScanResp {
@@ -1071,23 +916,28 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
                 let (_, scope, request) = a.into_parts();
                 let member = lookup(&scope.name)?.members[request.member as usize].clone();
                 let state = self.branch.inner.lock().unwrap();
-                let tables = state.table_state.lock().unwrap();
-                let table = tables
-                    .by_name
-                    .get(&member.resource)
-                    .ok_or(Error::NotFound)?;
+                let table = state
+                    .tables
+                    .get_table_schema_by_name(&TableName::parse(&member.resource)?)?;
+                let overlays = state.overlays.lock().unwrap();
                 let mut page = contracts::branch::DiffPage::default();
                 let mut details = Vec::new();
-                for (key, row) in tables
-                    .branch_overlays
+                for (tk, row) in overlays
                     .get(&(member.branch_id.as_str().to_owned(), table.id.0))
                     .into_iter()
-                    .flatten()
+                    .flat_map(|m| m.values())
                 {
                     let Some(item) = row else { continue };
-                    let main = tables.items[&table.id.0]
-                        .get(key)
-                        .cloned()
+                    let main = state
+                        .tables
+                        .get_item(&GetItemReq {
+                            table_id: table.id,
+                            key: tk.clone(),
+                            consistent_read: true,
+                            projection_expr: None,
+                            expr_attr_names: BTreeMap::new(),
+                        })?
+                        .item
                         .map_or(DiffImage::Absent, DiffImage::Table);
                     details.push(DiffImages {
                         base: main.clone(),
@@ -1198,364 +1048,52 @@ impl BranchRpcHandler for MockBranchAndTableHandler {
     }
 }
 
-pub fn new_platform_mem_table() -> Arc<MemTable> {
+pub fn seeded_docs_vec_table() -> Arc<MemTable> {
     let mem = MemTable::new();
-    let sentinel: TableSchema = de(
-        r#"{"id":1000000,"name":"__reserved_sentinel","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":0}"#,
+    let schema: TableSchema = de(
+        r#"{"id":7,"name":"docs-vec","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":128,"metric":"Cosine","quantization":"Int8Scalar","nlist":8}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":128,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
     );
-    mem.create_table(&sentinel).unwrap();
+    mem.create_table(&schema).unwrap();
     Arc::new(mem)
 }
 
-pub struct CombinedTableService {
-    pub user: Option<Arc<MockTableService>>,
-    pub platform: Arc<MemTable>,
+pub struct VectorSearchStub {
+    tables: Arc<MemTable>,
+    pub compactions: Arc<Mutex<Vec<CompactVectorsReq>>>,
 }
 
-impl CombinedTableService {
-    pub fn new(user: Option<Arc<MockTableService>>, platform: Arc<MemTable>) -> Arc<Self> {
-        Arc::new(Self { user, platform })
-    }
-    fn user_ref(&self) -> Result<&MockTableService> {
-        self.user.as_deref().ok_or(Error::NotFound)
-    }
-    fn is_platform(id: TableId) -> bool {
-        id.0 > 1_000_000
-    }
-}
-
-impl PlatformTableEnsurePort for CombinedTableService {
-    fn ensure_platform_tables(
-        &self,
-        req: &EnsurePlatformTablesRequest,
-    ) -> Result<EnsurePlatformTablesReply> {
-        self.platform.ensure_platform_tables(req)
-    }
-}
-
-impl TablePort for CombinedTableService {
-    fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.put_item(r)
-        } else {
-            self.user_ref()?.put_item(r)
-        }
-    }
-    fn get_item(&self, r: &GetItemReq) -> Result<GetItemResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.get_item(r)
-        } else {
-            self.user_ref()?.get_item(r)
-        }
-    }
-    fn update_item(&self, r: &UpdateItemReq) -> Result<UpdateItemResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.update_item(r)
-        } else {
-            self.user_ref()?.update_item(r)
-        }
-    }
-    fn delete_item(&self, r: &DeleteItemReq) -> Result<DeleteItemResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.delete_item(r)
-        } else {
-            self.user_ref()?.delete_item(r)
-        }
-    }
-    fn table_metrics(&self, tid: TableId) -> Result<TableMetricsSnapshot> {
-        if Self::is_platform(tid) {
-            self.platform.table_metrics(tid)
-        } else {
-            self.user_ref()?.table_metrics(tid)
-        }
-    }
-    fn query(&self, r: &QueryReq) -> Result<QueryResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.query(r)
-        } else {
-            self.user_ref()?.query(r)
-        }
-    }
-    fn batch_get(&self, r: &BatchGetReq) -> Result<BatchGetResp> {
-        if r.tables
-            .first()
-            .is_some_and(|t| Self::is_platform(t.table_id))
-        {
-            self.platform.batch_get(r)
-        } else {
-            self.user_ref()?.batch_get(r)
-        }
-    }
-    fn batch_write(&self, r: &BatchWriteReq) -> Result<BatchWriteResp> {
-        if r.tables
-            .first()
-            .is_some_and(|t| Self::is_platform(t.table_id))
-        {
-            self.platform.batch_write(r)
-        } else {
-            self.user_ref()?.batch_write(r)
-        }
-    }
-    fn transact_write(&self, r: &TransactWriteReq) -> Result<TransactWriteResp> {
-        let is_plat = r
-            .items
-            .first()
-            .is_some_and(|a| Self::is_platform(a.table_id()));
-        if is_plat {
-            self.platform.transact_write(r)
-        } else {
-            self.user_ref()?.transact_write(r)
-        }
-    }
-    fn prepare_transact_item(&self, r: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-        let tid = r.action.table_id();
-        if Self::is_platform(tid) {
-            self.platform.prepare_transact_item(r)
-        } else {
-            self.user_ref()?.prepare_transact_item(r)
-        }
-    }
-    fn commit_transact(&self, r: &CommitTransactReq) -> Result<()> {
-        if self.user.is_some() {
-            self.user_ref()?.commit_transact(r)
-        } else {
-            self.platform.commit_transact(r)
-        }
-    }
-    fn abort_transact(&self, r: &AbortTransactReq) -> Result<()> {
-        if self.user.is_some() {
-            self.user_ref()?.abort_transact(r)
-        } else {
-            self.platform.abort_transact(r)
-        }
-    }
-}
-
-impl PartitionDirectoryPort for CombinedTableService {
-    fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
-        if Self::is_platform(id) {
-            self.platform.get_table_schema(id)
-        } else {
-            self.user_ref()?.get_table_schema(id)
-        }
-    }
-    fn get_table_schema_by_name(&self, n: &TableName) -> Result<TableSchema> {
-        if n.as_str().starts_with("_gamja.") {
-            self.platform.get_table_schema_by_name(n)
-        } else {
-            self.user_ref()?.get_table_schema_by_name(n)
-        }
-    }
-    fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
-        if Self::is_platform(tid) {
-            self.platform.get_directory(tid)
-        } else {
-            self.user_ref()?.get_directory(tid)
-        }
-    }
-    fn route_key(&self, tid: TableId, k: &[u8]) -> Result<PartitionRange> {
-        if Self::is_platform(tid) {
-            self.platform.route_key(tid, k)
-        } else {
-            self.user_ref()?.route_key(tid, k)
-        }
-    }
-}
-
-impl VectorSearchPort for CombinedTableService {
-    fn vector_query(&self, r: &VectorQueryReq) -> Result<VectorQueryResp> {
-        self.user_ref()?.vector_query(r)
-    }
-    fn compact_vectors(&self, r: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.user_ref()?.compact_vectors(r)
-    }
-    fn hybrid_query(&self, r: &HybridQueryReq) -> Result<HybridQueryResp> {
-        self.user_ref()?.hybrid_query(r)
-    }
-    fn multi_vector_query(&self, r: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
-        self.user_ref()?.multi_vector_query(r)
-    }
-}
-
-impl StreamConsumerPort for CombinedTableService {
-    fn poll_cdc(&self, r: &PollCdcReq) -> Result<PollCdcResp> {
-        self.user_ref()?.poll_cdc(r)
-    }
-}
-pub struct MockTableService {
-    pub state: Arc<Mutex<TableState>>,
-    pub group_id: ReplicaGroupId,
-}
-impl MockTableService {
-    pub fn seeded_docs_vec() -> Arc<Self> {
-        let s: TableSchema = de(
-            r#"{"id":7,"name":"docs-vec","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"Number"}},"lsis":[],"gsis":[],"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":128,"metric":"Cosine","quantization":"Int8Scalar","nlist":8}],"sparse_indexes":[{"name":"bm25_body","attribute":"body","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"pl_tenant","attribute":"tenant","field_type":"Keyword"},{"name":"pl_tags","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_colbert","attribute":"tok_embs","dimensions":128,"metric":"Dot","compression":"RaBitQ4"}],"ttl":{"attr_name":"ttl","enabled":true},"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1700000000000}"#,
-        );
-        let mut st = TableState {
-            next_id: 8,
-            ..Default::default()
-        };
-        st.by_name.insert(s.name.clone(), s.clone());
-        st.by_id.insert(7, s);
+impl VectorSearchStub {
+    fn new(tables: Arc<MemTable>) -> Arc<Self> {
         Arc::new(Self {
-            state: Arc::new(Mutex::new(st)),
-            group_id: ReplicaGroupId([0x44; 16]),
+            tables,
+            compactions: Arc::default(),
         })
     }
-    fn first_item(&self, tid: u64, fb: &str) -> Item {
-        self.state
-            .lock()
-            .unwrap()
-            .items
-            .get(&tid)
-            .and_then(|m| m.values().next().cloned())
+
+    fn first_item(&self, tid: TableId, fb: &str) -> Item {
+        self.tables
+            .scan(&ScanReq {
+                table_id: tid,
+                index_name: None,
+                filter: None,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+                consistent_read: true,
+                limit: 1,
+                exclusive_start_key: None,
+                segment: 0,
+                total_segments: 1,
+            })
+            .ok()
+            .and_then(|resp| resp.items.into_iter().next())
             .unwrap_or_else(|| BTreeMap::from([("pk".into(), AttributeValue::S(fb.into()))]))
     }
 }
-fn rk_item(s: &TableSchema, it: &Item) -> String {
-    let f = |n: &str| it.get(n).map(|v| format!("{v:?}")).unwrap_or_default();
-    let sk = s
-        .key_schema
-        .sort_key
-        .as_ref()
-        .map_or(String::new(), |k| f(&k.name));
-    format!("{}|{sk}", f(&s.key_schema.partition_key.name))
-}
-fn rk_tk(k: &TableKey) -> String {
-    let sa = |s: &KeyScalar| match s {
-        KeyScalar::String(v) => format!("S({v:?})"),
-        KeyScalar::Number(v) => format!("N({v:?})"),
-        KeyScalar::Binary(v) => format!("B({v:?})"),
-    };
-    format!("{}|{}", sa(&k.pk), k.sk.as_ref().map_or(String::new(), sa))
-}
-// Follow the Console patch placeholders directly. Iterating map values by
-// ordinal loses the binding when SET and REMOVE appear in one request.
-fn apply_mock_patch(item: &mut Item, patch: &UpdateExpr) {
-    for (placeholder, name) in &patch.expr_attr_names {
-        if placeholder.starts_with("#r") {
-            item.remove(name);
-        } else if let Some(value) = patch
-            .expr_attr_values
-            .get(&placeholder.replacen('#', ":", 1))
-        {
-            item.insert(name.clone(), value.clone());
-        }
-    }
-}
 
-impl TablePort for MockTableService {
-    fn put_item(&self, r: &PutItemReq) -> Result<PutItemResp> {
-        let mut g = self.state.lock().unwrap();
-        let s = g.by_id.get(&r.table_id.0).cloned().ok_or(Error::NotFound)?;
-        let k = rk_item(&s, &r.item);
-        Ok(PutItemResp {
-            attributes: g
-                .items
-                .entry(r.table_id.0)
-                .or_default()
-                .insert(k, r.item.clone()),
-        })
-    }
-    fn get_item(&self, r: &GetItemReq) -> Result<GetItemResp> {
-        let g = self.state.lock().unwrap();
-        Ok(GetItemResp {
-            item: g
-                .items
-                .get(&r.table_id.0)
-                .and_then(|m| m.get(&rk_tk(&r.key)))
-                .cloned(),
-        })
-    }
-    fn update_item(&self, r: &UpdateItemReq) -> Result<UpdateItemResp> {
-        let mut g = self.state.lock().unwrap();
-        let e = g
-            .items
-            .get_mut(&r.table_id.0)
-            .and_then(|m| m.get_mut(&rk_tk(&r.key)))
-            .ok_or(Error::NotFound)?;
-        apply_mock_patch(e, &r.update);
-        Ok(UpdateItemResp {
-            attributes: (!matches!(r.return_values, ReturnValues::None)).then(|| e.clone()),
-        })
-    }
-    fn delete_item(&self, r: &DeleteItemReq) -> Result<DeleteItemResp> {
-        let mut g = self.state.lock().unwrap();
-        Ok(DeleteItemResp {
-            attributes: g
-                .items
-                .get_mut(&r.table_id.0)
-                .and_then(|m| m.remove(&rk_tk(&r.key))),
-        })
-    }
-    fn table_metrics(&self, tid: TableId) -> Result<TableMetricsSnapshot> {
-        let g = self.state.lock().unwrap();
-        if !g.by_id.contains_key(&tid.0) {
-            return Err(Error::NotFound);
-        }
-        let n = g.items.get(&tid.0).map_or(250, |m| m.len() as u64);
-        Ok(de(&format!(
-            r#"{{"table_id":{},"item_count":{n},"total_bytes":65536,"read_ops_total":40,"write_ops_total":12,"vector_queries_total":18,"cdc_events_pending":3,"captured_at_ms":1700000123000}}"#,
-            tid.0
-        )))
-    }
-    ret_stub! {
-        fn query(&QueryReq) -> Result<QueryResp> = QueryResp { items: vec![], scanned_count: 0, last_evaluated_key: None };
-        fn batch_get(&BatchGetReq) -> Result<BatchGetResp> = BatchGetResp { tables: vec![] };
-        fn batch_write(&BatchWriteReq) -> Result<BatchWriteResp> = BatchWriteResp { unprocessed: vec![] };
-        fn transact_write(&TransactWriteReq) -> Result<TransactWriteResp> = TransactWriteResp { committed_at_ms: 1 };
-        fn prepare_transact_item(&PrepareTransactReq) -> Result<PrepareTransactResp> = PrepareTransactResp { prepared: true };
-        fn commit_transact(&CommitTransactReq) -> Result<()> = ();
-        fn abort_transact(&AbortTransactReq) -> Result<()> = ();
-    }
-}
-impl contracts::table::TableScanPort for MockTableService {
-    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
-        use std::ops::Bound::{Excluded, Unbounded};
-        let state = self.state.lock().unwrap();
-        let schema = state.by_id.get(&req.table_id.0).ok_or(Error::NotFound)?;
-        let start = req
-            .exclusive_start_key
-            .as_ref()
-            .map_or(Unbounded, |k| Excluded(rk_tk(k)));
-        let mut rows = state
-            .items
-            .get(&req.table_id.0)
-            .into_iter()
-            .flat_map(|m| m.range((start.clone(), Unbounded)));
-        let items: Vec<_> = rows
-            .by_ref()
-            .take(req.limit)
-            .map(|(_, i)| i.clone())
-            .collect();
-        let last_evaluated_key = if rows.next().is_some() {
-            items
-                .last()
-                .map(|i| TableKey::from_item(i, &schema.key_schema))
-                .transpose()?
-        } else {
-            None
-        };
-        Ok(ScanResp {
-            scanned_count: items.len(),
-            items,
-            last_evaluated_key,
-        })
-    }
-}
-impl contracts::table::TableScanPort for CombinedTableService {
-    fn scan(&self, r: &ScanReq) -> Result<ScanResp> {
-        if Self::is_platform(r.table_id) {
-            self.platform.scan(r)
-        } else {
-            self.user_ref()?.scan(r)
-        }
-    }
-}
-impl VectorSearchPort for MockTableService {
+impl VectorSearchPort for VectorSearchStub {
     ret_stub! { fn vector_query(&VectorQueryReq) -> Result<VectorQueryResp> = VectorQueryResp { hits: vec![], probed_lists: 0 }; }
     fn compact_vectors(&self, r: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.state.lock().unwrap().compactions.push(r.clone());
+        self.compactions.lock().unwrap().push(r.clone());
         Ok(CompactVectorsResp {
             compacted_vectors: 42,
             segment_bytes: 8192,
@@ -1567,9 +1105,7 @@ impl VectorSearchPort for MockTableService {
         } else {
             "HybridRrf"
         };
-        let item = r
-            .include_item
-            .then(|| self.first_item(r.table_id.0, "doc-1"));
+        let item = r.include_item.then(|| self.first_item(r.table_id, "doc-1"));
         let plan = if r.explain {
             format!(r#"{{"execution_path":"{ep}","estimated_candidates":24,"selectivity_bps":75}}"#)
         } else {
@@ -1583,7 +1119,7 @@ impl VectorSearchPort for MockTableService {
     fn multi_vector_query(&self, r: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         let item = r
             .include_item
-            .then(|| self.first_item(r.table_id.0, "doc-mv"));
+            .then(|| self.first_item(r.table_id, "doc-mv"));
         let plan = if r.explain {
             r#"{"execution_path":"MultiVectorMaxSim","estimated_candidates":16,"selectivity_bps":1000}"#
         } else {
@@ -1595,41 +1131,8 @@ impl VectorSearchPort for MockTableService {
         )))
     }
 }
-impl PartitionDirectoryPort for MockTableService {
-    fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
-        self.state
-            .lock()
-            .unwrap()
-            .by_id
-            .get(&id.0)
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-    fn get_table_schema_by_name(&self, n: &TableName) -> Result<TableSchema> {
-        self.state
-            .lock()
-            .unwrap()
-            .by_name
-            .get(n.as_str())
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-    fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
-        if !self.state.lock().unwrap().by_id.contains_key(&tid.0) {
-            return Err(Error::NotFound);
-        }
-        Ok(de(&format!(
-            r#"{{"table_id":{},"epoch":1,"partitions":[{{"id":101,"table_id":{},"start_key":[],"end_key":null,"group_id":"{}","epoch":1}}]}}"#,
-            tid.0,
-            tid.0,
-            self.group_id.to_hex()
-        )))
-    }
-    fn route_key(&self, tid: TableId, _: &[u8]) -> Result<PartitionRange> {
-        Ok(self.get_directory(tid)?.partitions.remove(0))
-    }
-}
-impl StreamConsumerPort for MockTableService {
+
+impl StreamConsumerPort for VectorSearchStub {
     ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0, stream_generations: vec![] }; }
 }
 
@@ -2334,6 +1837,7 @@ pub struct DirectHarness {
     pub node: ConsoleNodes,
     pub rpc_server: ServerHandle,
     pub agent: Arc<MockAgent>,
+    pub compactions: Arc<Mutex<Vec<CompactVectorsReq>>>,
     pub origin: String,
     pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -2342,7 +1846,7 @@ impl DirectHarness {
         pw: &str,
         metrics_bind: Option<SocketAddr>,
         table_telemetry: Option<TableTelemetrySummary>,
-        table_svc: Option<Arc<MockTableService>>,
+        tables: Option<Arc<MemTable>>,
         ap_cap: Option<CapturedApRequests>,
     ) -> Result<Self> {
         let (dir, agent) = (
@@ -2362,20 +1866,20 @@ impl DirectHarness {
                 "tenant:web-multipart-parts",
                 Arc::new(MemObjects::default()),
             );
-        let platform = new_platform_mem_table();
-        let combined = CombinedTableService::new(table_svc, platform);
-        let tbls = TableServices::new(combined.clone())
-            .with_scan(combined.clone())
-            .with_vector(combined.clone())
-            .with_directory(combined.clone())
-            .with_stream(combined.clone())
-            .with_platform_ensure(combined);
+        let tables = tables.unwrap_or_else(|| Arc::new(MemTable::new()));
+        let vec_stub = VectorSearchStub::new(tables.clone());
+        let compactions = vec_stub.compactions.clone();
+        let tbls = TableServices::new(tables.clone())
+            .with_scan(tables.clone())
+            .with_vector(vec_stub.clone())
+            .with_directory(tables.clone())
+            .with_stream(vec_stub)
+            .with_platform_ensure(tables);
         let svcs = MultiplexServices::default()
             .with_objects(objs)
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
             .with_agent_admin(agent.clone())
-            .with_table(tbls)
-            .with_extension(&autorag_extension())?;
+            .with_table(tbls);
         let rpc_server = start_multiplex_tls(sc, svcs, &ac, &ak, &ca_pem)?;
         *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
@@ -2398,6 +1902,7 @@ impl DirectHarness {
             node,
             rpc_server,
             agent,
+            compactions,
             origin,
             ap_handle,
         })
@@ -2419,8 +1924,7 @@ pub struct TlsClusterHarness {
     pub ctrl_srv: ServerHandle,
     pub origin: String,
     pub objects: Arc<MemObjects>,
-    pub platform_tables: Arc<MemTable>,
-    pub user_tables: Arc<Mutex<TableState>>,
+    pub tables: Arc<MemTable>,
     pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
@@ -2459,8 +1963,7 @@ impl TlsClusterHarness {
         let pki_dir = dir.path().join("pki");
         write_pki_files_atomic(&pki_dir, &ca_pem, &nc, &nk)?;
 
-        let (objects, platform_tables) =
-            (Arc::new(MemObjects::default()), new_platform_mem_table());
+        let (objects, tables) = (Arc::new(MemObjects::default()), Arc::new(MemTable::new()));
         let catalog = Arc::new(MemCatalog(Mutex::new(vec![
             MemCatalog::ctr(CK::Bucket, "bucket-a", 11, 1),
             MemCatalog::ctr(CK::Bucket, "bucket-b", 12, 2),
@@ -2478,14 +1981,7 @@ impl TlsClusterHarness {
         let notes = files.seed_dir(1, "notes").unwrap();
         files.seed_file(notes, "v1.txt", &[0u8; 16]).unwrap();
         let (group1, rep1) = (MemTable::GROUP_ID, ReplicaId([1; 16]));
-        let ts = Arc::new(Mutex::new(TableState {
-            next_id: 1,
-            ..Default::default()
-        }));
-        let tsvc = Arc::new(MockTableService {
-            state: ts.clone(),
-            group_id: group1,
-        });
+        let overlays: Arc<Mutex<BranchOverlayMap>> = Arc::default();
         let mut ag_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
         (ag_cfg.allow_console_admin, ag_cfg.max_connections) = (true, 64);
         let objs = ObjectServices::scoped()
@@ -2495,8 +1991,11 @@ impl TlsClusterHarness {
                 Arc::new(MemObjects::default()),
             )
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
-        let branch_state = Arc::new(MockBranchStateHandler::new(ts.clone()));
-        let branch_table = Arc::new(MockBranchTableHandler::new(ts.clone()));
+        let branch_state = Arc::new(MockBranchStateHandler::new(
+            tables.clone(),
+            overlays.clone(),
+        ));
+        let branch_table = Arc::new(MockBranchTableHandler::new(tables.clone(), overlays));
         let branch_ext = Arc::new(BranchRpcExtension::new(Arc::new(
             MockBranchAndTableHandler {
                 branch: branch_state.clone(),
@@ -2509,13 +2008,13 @@ impl TlsClusterHarness {
                 projections: Default::default(),
             },
         )));
-        let combined = CombinedTableService::new(Some(tsvc), platform_tables.clone());
-        let tbls = TableServices::new(combined.clone())
-            .with_scan(combined.clone())
-            .with_vector(combined.clone())
-            .with_directory(combined.clone())
-            .with_stream(combined.clone())
-            .with_platform_ensure(combined);
+        let vec_stub = VectorSearchStub::new(tables.clone());
+        let tbls = TableServices::new(tables.clone())
+            .with_scan(tables.clone())
+            .with_vector(vec_stub.clone())
+            .with_directory(tables.clone())
+            .with_stream(vec_stub)
+            .with_platform_ensure(tables.clone());
         let ag_svcs = MultiplexServices::default()
             .with_objects(objs)
             .with_catalog(CatalogServices::new(catalog))
@@ -2523,8 +2022,7 @@ impl TlsClusterHarness {
             .with_agent_admin(Arc::new(MockAgent::new(None)))
             .with_table(tbls)
             .with_extension(branch_ext.as_ref())?
-            .with_extension(proj_ext.as_ref())?
-            .with_extension(&autorag_extension())?;
+            .with_extension(proj_ext.as_ref())?;
         let agent_srv = start_multiplex_tls(ag_cfg, ag_svcs, &ac, &ak, &ca_pem)?;
 
         let hooks: Arc<Mutex<Vec<HookConfig>>> = Arc::new(Mutex::new(webhook_url.map(|u| de(&format!(r#"{{"id":"admin-global-hook","name":"Admin","preset":"webhook","url":{},"secret_masked":null,"enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}"#, to_j(&u)))).into_iter().collect()));
@@ -2558,20 +2056,20 @@ impl TlsClusterHarness {
         // The real controller persists quarantine records into `_gamja.shield.quarantine`, which
         // every binary's canonical security sync reads; the mock mirrors that write path.
         let quarantine_tid =
-            contracts::table::PlatformTableClient::from_unified(Arc::clone(&platform_tables))
+            contracts::table::PlatformTableClient::from_unified(Arc::clone(&tables))
                 .ensure_table(&contracts::table::platform_specs::shield_quarantine_spec())?;
-        let quarantine_table = Arc::clone(&platform_tables);
+        let quarantine_table = Arc::clone(&tables);
         let dlq_c = dlq.clone();
         let outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>> = Arc::default();
         let outbox_c = Arc::clone(&outbox);
-        let user_tables = ts.clone();
+        let ctrl_tables = Arc::clone(&tables);
         let ctrl_handler: Arc<ControllerHandler> = Arc::new(move |req| {
             let quarantine_table = Arc::clone(&quarantine_table);
             let outbox = Arc::clone(&outbox_c);
-            let (agents, groups, ts, hooks, dlq, auth_cfg, shield) = (
+            let (agents, groups, ctrl_tables, hooks, dlq, auth_cfg, shield) = (
                 agents_list.clone(),
                 groups_list.clone(),
-                ts.clone(),
+                ctrl_tables.clone(),
                 hooks.clone(),
                 dlq_c.clone(),
                 auth_cfg.clone(),
@@ -2604,10 +2102,10 @@ impl TlsClusterHarness {
                     "/v1/ctrl/watch-delta" => Chr::binary(200, contracts::test_support::watch_delta_snapshot_body(&req.body, 1, &agents, &groups).unwrap()),
                     "/v1/ctrl/events/outbox" => { let p: transport::control::OutboxListRequest = js(&req.body); ok(&outbox.lock().unwrap().iter().filter(|r| r.seq > p.since_seq).take(p.limit).cloned().collect::<Vec<_>>()) }
                     "/v1/ctrl/cluster/snapshot" => ok(&json!({"cluster_id":"tls-cluster","revision":1,"term":1,"committed_order":1,"applied_order":1,"leader_id":rep1,"leader_addr":"https://127.0.0.1:7443","quorum_size":1,"controllers":[],"agents":agents,"replica_groups":groups,"ca_sha256_pin":z32,"active_join_tokens":0,"issued_certs_count":3,"audit_head_seq":1,"audit_head_hash":z32,"captured_at_ms":1700000000000u64})),
-                    "/v1/ctrl/tables/create" => { let p: CreateTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); let tid = TableId(g.next_id); g.next_id += 1; let schema = p.spec.into_schema(tid); g.by_name.insert(schema.name.clone(), schema.clone()); g.by_id.insert(tid.0, schema.clone()); ok(&json!({"schema": schema, "directory": mk_dir(tid)})) }
-                    "/v1/ctrl/tables/describe" => { let p: DescribeTableRequest = js(&req.body); let g = ts.lock().unwrap(); p.table_id.and_then(|id| g.by_id.get(&id.0).cloned()).or_else(|| p.table_name.as_deref().and_then(|n| g.by_name.get(n).cloned())).map_or_else(nf, |s| ok(&json!({"directory": mk_dir(s.id), "schema": s}))) }
-                    "/v1/ctrl/tables/list" => ok(&ListTablesReply { tables: ts.lock().unwrap().by_name.values().cloned().collect(), last_evaluated_table_name: None }),
-                    "/v1/ctrl/tables/delete" => { let p: DeleteTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); match p.table_name.as_deref().and_then(|n| g.by_name.remove(n)).or_else(|| p.table_id.and_then(|id| g.by_id.remove(&id.0))) { Some(s) => { g.by_id.remove(&s.id.0); g.by_name.remove(&s.name); g.items.remove(&s.id.0); ok(&json!({"deleted": true, "table_id": s.id, "table_name": s.name})) } None => nf() } }
+                    "/v1/ctrl/tables/create" => { let p: CreateTableRequest = js(&req.body); let schema = ctrl_tables.create_table_spec(p.spec).unwrap(); ok(&json!({"schema": schema, "directory": mk_dir(schema.id)})) }
+                    "/v1/ctrl/tables/describe" => { let p: DescribeTableRequest = js(&req.body); p.table_id.and_then(|id| ctrl_tables.get_table_schema(id).ok()).or_else(|| p.table_name.as_deref().and_then(|n| TableName::parse(n).ok()).and_then(|n| ctrl_tables.get_table_schema_by_name(&n).ok())).map_or_else(nf, |s| ok(&json!({"directory": mk_dir(s.id), "schema": s}))) }
+                    "/v1/ctrl/tables/list" => { let p: ListTablesRequest = js(&req.body); let tables = ctrl_tables.list_tables().into_iter().filter(|s| match p.scope { ListTablesScope::UserOnly => !s.is_platform_managed(), ListTablesScope::PlatformOnly => s.is_platform_managed(), ListTablesScope::All => true }).collect(); ok(&ListTablesReply { tables, last_evaluated_table_name: None }) }
+                    "/v1/ctrl/tables/delete" => { let p: DeleteTableRequest = js(&req.body); let removed = p.table_name.as_deref().and_then(|n| ctrl_tables.delete_table_by_name(n).ok()).or_else(|| p.table_id.and_then(|id| ctrl_tables.delete_table(id).ok())); match removed { Some(s) => ok(&json!({"deleted": true, "table_id": s.id, "table_name": s.name})), None => nf() } }
                     "/v1/ctrl/tables/directory" => ok(&mk_dir(js::<TableDirectoryRequest>(&req.body).table_id.unwrap_or(TableId(1)))),
                     "/v1/ctrl/hooks/list" => ok(&*hooks.lock().unwrap()),
                     "/v1/ctrl/hooks/upsert" => { let up: HookUpsertRequest = js(&req.body); let cfg = HookConfig { id: up.id, name: up.name, preset: up.preset, url: up.url, secret_masked: up.secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())), enabled: up.enabled, dedup_window_secs: up.dedup_window_secs, filter: up.filter }; let mut g = hooks.lock().unwrap(); if let Some(i) = g.iter().position(|h| h.id == cfg.id) { g[i] = cfg.clone(); } else { g.push(cfg.clone()); } ok(&cfg) }
@@ -2710,8 +2208,7 @@ impl TlsClusterHarness {
             ctrl_srv,
             origin,
             objects,
-            user_tables,
-            platform_tables,
+            tables,
             branch_state,
             files,
             dlq,

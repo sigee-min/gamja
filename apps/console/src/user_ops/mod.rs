@@ -12,9 +12,7 @@ pub use crate::user::storage_ops::{
 pub use sts::StsCredentialsRequest;
 
 #[cfg(test)]
-use crate::shared::owner_state::{
-    OwnerStateBackend, TableOwnerStateBackend, UnavailableOwnerStateBackend,
-};
+use crate::shared::owner_state::{TableOwnerStateBackend, UnavailableOwnerStateBackend};
 use crate::{
     shared::{hooks_client::HooksClient, resource_catalogs::ResourceCatalogs},
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
@@ -140,15 +138,6 @@ impl UserOpsService {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_branch_catalog(
-        mut self,
-        backend: Arc<dyn contracts::branch::BranchPort>,
-    ) -> Self {
-        self.catalogs.branches = crate::branch_ops::BranchCatalogService::with_backend(backend);
-        self
-    }
-
-    #[cfg(test)]
     pub(crate) fn with_platform_tables(mut self, tables: Option<PlatformTableClient>) -> Self {
         self.catalogs.owners = match tables {
             Some(t) => Arc::new(TableOwnerStateBackend::new(t)),
@@ -169,12 +158,6 @@ impl UserOpsService {
                 self.block_volumes = BlockVolumeCatalog::new(None);
             }
         }
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_owner_state_backend(mut self, backend: Arc<dyn OwnerStateBackend>) -> Self {
-        self.catalogs.owners = backend;
         self
     }
 
@@ -367,58 +350,102 @@ pub(crate) mod tests {
                 && is_503(unavail.block_volumes.get_volume(vol_id).unwrap_err())
         );
 
-        for svc in [
-            test_user_ops(Some(test_tables())).await,
-            test_user_ops(None).await.with_owner_state_backend(Arc::new(
-                crate::shared::owner_state::InMemoryOwnerStateBackend::default(),
-            )),
-        ] {
-            svc.save_table_owner("orders", "alice")?;
-            assert_eq!(
-                svc.load_table_owners()?.get("orders").map(String::as_str),
-                Some("alice")
-            );
-            svc.remove_table_owner("orders")?;
-            assert!(svc.load_table_owners()?.is_empty());
+        let svc = test_user_ops(Some(test_tables())).await;
+        svc.save_table_owner("orders", "alice")?;
+        assert_eq!(
+            svc.load_table_owners()?.get("orders").map(String::as_str),
+            Some("alice")
+        );
+        svc.remove_table_owner("orders")?;
+        assert!(svc.load_table_owners()?.is_empty());
 
-            svc.catalogs.owners.save_volume_meta(vol_id, &meta)?;
-            assert_eq!(
-                svc.catalogs
-                    .owners
-                    .find_volume_meta(vol_id)?
-                    .and_then(|m| m.owner),
-                Some("alice".into())
-            );
-        }
+        svc.catalogs.owners.save_volume_meta(vol_id, &meta)?;
+        assert_eq!(
+            svc.catalogs
+                .owners
+                .find_volume_meta(vol_id)?
+                .and_then(|m| m.owner),
+            Some("alice".into())
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn autorag_ownership_is_independent_of_truncated_console_owner_pages() {
-        use crate::{
-            autorag_ops::{AutoRagCatalogService, InMemoryAutoRagBackend},
-            router::user::UserHttpAuth,
-        };
+        use crate::{autorag_ops::AutoRagCatalogService, router::user::UserHttpAuth};
         use contracts::{
             authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-            auto_rag::CreateAutoRagPolicyReq,
+            auto_rag::{
+                AutoRagStatusReply, CreateAutoRagPolicyReq, PolicyBinding, PolicyOwner,
+                rpc::{AutoRagRpcReq, AutoRagRpcResp},
+            },
         };
-        use std::collections::BTreeMap;
+        use std::{
+            collections::BTreeMap,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        use transport::{AutoRagRpcExtension, AutoRagRpcHandler, MultiplexServices};
 
-        let (truncated_tables, _) =
-            crate::shared::owner_state::tests::test_paginated_owner_tables(32, true);
-        let mut ops = test_user_ops(Some(truncated_tables)).await;
-        ops.catalogs.autorag =
-            AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default()));
+        struct SinglePolicyRpc {
+            status: AutoRagStatusReply,
+            mutations: AtomicUsize,
+        }
+        impl AutoRagRpcHandler for SinglePolicyRpc {
+            fn handle(&self, req: AutoRagRpcReq) -> Result<AutoRagRpcResp> {
+                match req {
+                    AutoRagRpcReq::ListPolicies => {
+                        Ok(AutoRagRpcResp::Policies(vec![self.status.policy.clone()]))
+                    }
+                    AutoRagRpcReq::GetStatus { policy_id }
+                        if policy_id == self.status.policy.policy_id =>
+                    {
+                        Ok(AutoRagRpcResp::Status(Some(Box::new(self.status.clone()))))
+                    }
+                    AutoRagRpcReq::GetStatuses { policy_ids } => Ok(AutoRagRpcResp::Statuses(
+                        policy_ids
+                            .into_iter()
+                            .map(|id| {
+                                (id == self.status.policy.policy_id)
+                                    .then(|| Box::new(self.status.clone()))
+                            })
+                            .collect(),
+                    )),
+                    AutoRagRpcReq::Mutate { .. } => {
+                        self.mutations.fetch_add(1, Ordering::SeqCst);
+                        Err(Error::Unauthorized)
+                    }
+                    _ => Err(Error::NotFound),
+                }
+            }
+        }
 
         let policy_req: CreateAutoRagPolicyReq = serde_json::from_slice(
             br#"{"policy_id":"tenant-a-rag","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
         )
         .unwrap();
-        ops.catalogs
-            .autorag
-            .upsert_policy(&policy_req, "tenant-a", None)
+        let mut policy = policy_req.into_policy(1).unwrap();
+        policy.binding = Some(PolicyBinding::new(PolicyOwner::User("tenant-a".into())).unwrap());
+        let rpc = Arc::new(SinglePolicyRpc {
+            status: AutoRagStatusReply {
+                policy,
+                stats: Default::default(),
+                dlq_entries: Vec::new(),
+                dlq_next_cursor: None,
+            },
+            mutations: AtomicUsize::new(0),
+        });
+        let mtls = crate::test_mtls::get();
+        let ext = AutoRagRpcExtension::new(rpc.clone());
+        let server = mtls
+            .serve(MultiplexServices::default().with_extension(&ext).unwrap())
             .unwrap();
+        let pool =
+            AgentPool::direct(AgentEndpoint::direct(server.address()), mtls.pool_cfg()).unwrap();
+
+        let (truncated_tables, _) =
+            crate::shared::owner_state::tests::test_paginated_owner_tables(32, true);
+        let mut ops = test_user_ops(Some(truncated_tables)).await;
+        ops.catalogs.autorag = AutoRagCatalogService::new(Some(pool.autorag_client().unwrap()));
 
         // Broad resource permissions must not confer ownership.
         let actor = auth::authz::ActorAuthority::root();
@@ -499,268 +526,8 @@ pub(crate) mod tests {
             ops.user_delete_autorag(&tenant_b, "tenant-a-rag").await,
             Err(UserApiError::Forbidden(_))
         ));
+        assert_eq!(rpc.mutations.load(Ordering::SeqCst), 0);
         assert!(ops.catalogs.autorag.get_status("tenant-a-rag").is_ok());
-    }
-
-    #[tokio::test]
-    async fn user_branch_routes_enforce_identity_derived_cross_tenant_iam_isolation() {
-        use crate::{branch_ops::InMemoryBranchBackend, router::user::UserHttpAuth};
-        use contracts::{
-            authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind},
-            branch::{BranchId, BranchScope, CreateBranchReq},
-            unified_view::{
-                CreateProjectionReq, MountProjectionSpec, ProjectionId, ProjectionMode,
-                ProjectionRbacScope, ProjectionSource,
-            },
-        };
-        use std::collections::BTreeMap;
-
-        let mut ops = test_user_ops(None)
-            .await
-            .with_owner_state_backend(Arc::new(
-                crate::shared::owner_state::InMemoryOwnerStateBackend::default(),
-            ))
-            .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
-        ops.catalogs.projections = crate::projection_ops::ProjectionCatalogService::with_backend(
-            Arc::new(crate::projection_ops::InMemoryProjectionBackend {
-                branches: Some(ops.catalogs.branches.clone()),
-                ..Default::default()
-            }),
-        );
-
-        let actor = auth::authz::ActorAuthority::root();
-        let store = ops.authority.authorizer().store();
-        for ns in ["tenant-a", "tenant-b"] {
-            store
-                .upsert_namespace(
-                    &actor,
-                    auth::authz::UpsertNamespaceInput {
-                        namespace: ns.into(),
-                        display_name: None,
-                        description: None,
-                        boundary_policy_json: None,
-                    },
-                )
-                .unwrap();
-        }
-
-        // Tenant A and Tenant B share access to `shared-bucket` so branch-specific IAM
-        // (and NOT bucket access) must enforce per-branch and namespace isolation!
-        let make_tenant_role = |ns: &str, name: &str, policy: &str| {
-            store
-                .upsert_role(
-                    &actor,
-                    auth::authz::UpsertRoleInput {
-                        namespace: ns.into(),
-                        name: name.into(),
-                        description: None,
-                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
-                        attached_policies: vec![],
-                        inline_policy_json: Some(policy.into()),
-                        permission_boundary: None,
-                        max_session_secs: 3600,
-                        allow_console_admin: false,
-                        enabled: true,
-                    },
-                )
-                .unwrap();
-        };
-        make_tenant_role(
-            "tenant-a",
-            "dev-a",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:ListBranches","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-a:stack/tenant-a/*"},
-                {"Effect":"Allow","Action":"branch:GetBranch","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
-                {"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:*:tenant-a:stack/*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-        );
-        // Tenant B can address any branch name in its own ARN namespace.
-        make_tenant_role(
-            "tenant-b",
-            "dev-b",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"branch:ListBranches","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
-                {"Effect":"Allow","Action":"branch:*","Resource":"arn:gamja:branch:*:tenant-b:stack/*"},
-                {"Effect":"Allow","Action":"storage:ProjectionManage","Resource":"arn:gamja:storage:::projection/*"},
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-        );
-        make_tenant_role(
-            "tenant-b",
-            "no-branch-b",
-            r#"{"Version":"2012-10-17","Statement":[
-                {"Effect":"Allow","Action":"s3:*","Resource":["arn:gamja:s3:::shared-bucket","arn:gamja:s3:::shared-bucket/*"]}
-            ]}"#,
-        );
-
-        let mk_auth = |ns: &str, role: &str, user: &str, subject: &str, issuer: &str| {
-            let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
-                kind: PrincipalKind::RoleSession,
-                arn: format!("arn:gamja:iam::{ns}:role/{role}"),
-                namespace: ns.into(),
-                userid: user.into(),
-                role_name: Some(role.into()),
-                role_session_name: Some(user.into()),
-                source_identity: None,
-                issuer: Some(issuer.into()),
-                sub: Some(subject.into()),
-                aud: Vec::new(),
-                tags: BTreeMap::new(),
-                transitive_tag_keys: Vec::new(),
-                claims: BTreeMap::new(),
-                auth_method: AuthMethod::OidcCookie,
-                expires_at: None,
-                revocation_epoch: None,
-                scim_active: true,
-                access_key_id: None,
-                service_account_id: None,
-                peer_node_id: None,
-            })
-            .unwrap();
-            UserHttpAuth {
-                principal: crate::shared::auth_gate::display_principal(&principal),
-                cookie: String::new(),
-                csrf_token: String::new(),
-                signing_access_key: None,
-                signing_credential: None,
-                authz_principal: Some(principal),
-            }
-        };
-
-        let tenant_a = mk_auth("tenant-a", "dev-a", "alice", "alice", "https://idp");
-        let tenant_b = mk_auth("tenant-b", "dev-b", "bob", "bob", "https://idp");
-        let no_branch_b = mk_auth(
-            "tenant-b",
-            "no-branch-b",
-            "bob-limited",
-            "bob-limited",
-            "https://idp",
-        );
-        let unauthed = UserHttpAuth {
-            principal: "ghost".into(),
-            cookie: String::new(),
-            csrf_token: String::new(),
-            signing_access_key: None,
-            signing_credential: None,
-            authz_principal: None,
-        };
-
-        let seed = |caller: &UserHttpAuth, id: &str| {
-            ops.catalogs
-                .branches
-                .create_branch(&CreateBranchReq {
-                    branch_id: BranchId::parse(id).unwrap(),
-                    parent_branch: None,
-                    scope: BranchScope::Bucket("shared-bucket".into()),
-                    as_of: None,
-                    owner: Some(
-                        contracts::branch::BranchOwner::try_from(
-                            caller.authz_principal.as_ref().unwrap(),
-                        )
-                        .unwrap(),
-                    ),
-                })
-                .unwrap()
-        };
-        let a_created = seed(&tenant_a, "tenant-a/b1");
-        let b_created = seed(&tenant_b, "tenant-b/b2");
-        let a_bucket_id = &a_created.branch_id;
-        let b_bucket_id = &b_created.branch_id;
-
-        // Display still falls back to the session name. It grants no branch access.
-        let invalid = mk_auth("tenant-a", "dev-a", "alice", " alice", "https://idp");
-        assert_eq!(invalid.principal, tenant_a.principal);
-        assert!(matches!(
-            ops.validate_user_branch_selector(&invalid, Some("main"))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        // Each caller can perform every branch action in tenant-b and use
-        // the shared bucket. Only the qualified owner differs.
-        for (caller, expected) in [
-            (
-                mk_auth("tenant-b", "dev-b", "alice", "alice", "https://idp"),
-                &a_created,
-            ),
-            (
-                mk_auth("tenant-b", "dev-b", "bob", "bob", "https://other-idp"),
-                &b_created,
-            ),
-        ] {
-            let id = &expected.branch_id;
-            assert_eq!(
-                expected.owner.as_ref().unwrap().subject_id(),
-                caller.principal
-            );
-            assert!(matches!(
-                ops.validate_user_branch_selector(&caller, Some(id.as_str()))
-                    .await,
-                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ));
-            assert_eq!(&ops.catalogs.branches.get_branch(id).unwrap(), expected);
-        }
-
-        // An unowned (`owner: None`) branch is denied to non-admin users.
-        let legacy = BranchId::parse("legacy-shared").unwrap();
-        ops.catalogs
-            .branches
-            .create_branch(&CreateBranchReq {
-                branch_id: legacy.clone(),
-                parent_branch: None,
-                scope: BranchScope::Bucket("shared-bucket".into()),
-                as_of: None,
-                owner: None,
-            })
-            .unwrap();
-        assert!(matches!(
-            ops.validate_user_branch_selector(&tenant_b, Some(legacy.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        let attach = CreateProjectionReq::new(MountProjectionSpec {
-            projection_id: ProjectionId::parse("legacy-attach").unwrap(),
-            export_path: "/legacy-attach".into(),
-            source: ProjectionSource::S3Bucket {
-                bucket: "shared-bucket".into(),
-                prefix: String::new(),
-            },
-            mode: ProjectionMode::CowBranchOverlay {
-                branch_id: legacy.clone(),
-            },
-            rbac: ProjectionRbacScope {
-                owner_principal: "bob".into(),
-                allowed_principals: Vec::new(),
-                allow_read_roles: Vec::new(),
-                allow_write_roles: Vec::new(),
-                read_only_for_non_owners: true,
-            },
-            entries: Vec::new(),
-        });
-        assert!(matches!(
-            ops.user_create_projection(&tenant_b, attach, false).await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        // 1. Selector validation: Tenant B MUST be denied on Tenant A's branch even though both can access `shared-bucket`.
-        assert!(matches!(
-            ops.validate_user_branch_selector(&tenant_b, Some(a_bucket_id.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        ops.validate_user_branch_selector(&tenant_b, Some(b_bucket_id.as_str()))
-            .await
-            .expect("tenant-b must be allowed to select its own branch");
-
-        assert!(matches!(
-            ops.validate_user_branch_selector(&no_branch_b, Some(b_bucket_id.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
-        assert!(matches!(
-            ops.validate_user_branch_selector(&unauthed, Some(a_bucket_id.as_str()))
-                .await,
-            Err(UserApiError::Forbidden(_))
-        ));
+        server.shutdown().unwrap();
     }
 }

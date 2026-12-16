@@ -170,158 +170,6 @@ impl ShieldBackend for UnavailableShieldBackend {
     }
 }
 
-#[cfg(test)]
-#[derive(Default)]
-struct InMemoryShieldState {
-    policy: contracts::security_shield::ShieldPolicy,
-    policy_revision: u64,
-    worm_locks: std::collections::BTreeMap<String, WormLockRecord>,
-    quarantined: std::collections::BTreeMap<String, QuarantinedPrincipal>,
-    suspected_alerts_total: u64,
-}
-
-/// Test-only in-memory Ransomware Shield strategy.
-#[cfg(test)]
-#[derive(Default)]
-pub struct InMemoryShieldBackend {
-    state: parking_lot::Mutex<InMemoryShieldState>,
-}
-
-#[cfg(test)]
-impl ShieldBackend for InMemoryShieldBackend {
-    fn status(&self) -> ShieldFuture<'_, ShieldStatusReply> {
-        let guard = self.state.lock();
-        let res = Ok(ShieldStatusReply {
-            policy: guard.policy.clone(),
-            policy_revision: guard.policy_revision,
-            active_worm_locks: guard.worm_locks.values().cloned().collect(),
-            quarantined_principals: guard.quarantined.values().cloned().collect(),
-            suspected_alerts_total: guard.suspected_alerts_total,
-        });
-        Box::pin(async move { res })
-    }
-
-    fn update_policy(&self, update: ShieldPolicyUpdate) -> ShieldFuture<'_, ShieldPolicyReply> {
-        let mut guard = self.state.lock();
-        if update.expected_policy_revision != guard.policy_revision {
-            return Box::pin(async { Err(model::Error::Conflict("stale policy".into())) });
-        }
-        guard.policy = update.policy.clone();
-        guard.policy_revision += 1;
-        let reply = ShieldPolicyReply {
-            policy: update.policy,
-            policy_revision: guard.policy_revision,
-        };
-        Box::pin(async move { Ok(reply) })
-    }
-
-    fn seal_worm(&self, req: SealWormRequest, actor: String) -> ShieldFuture<'_, WormLockRecord> {
-        let res = (|| {
-            let sealed_at_ms = req.sealed_at_ms.unwrap_or_else(crate::shared::now_ms);
-            let retain_until_ms = req.retain_until_ms.unwrap_or_else(|| {
-                sealed_at_ms.saturating_add(req.retain_secs.saturating_mul(1_000))
-            });
-            let lock_id = req.lock_id.clone().unwrap_or_else(|| {
-                let raw = format!(
-                    "worm-{}-{}",
-                    req.target.base_generation, req.target.snapshot_id
-                );
-                if raw.len() <= contracts::security_shield::MAX_SHIELD_ID_BYTES {
-                    raw
-                } else {
-                    raw[..contracts::security_shield::MAX_SHIELD_ID_BYTES].to_owned()
-                }
-            });
-            let record = WormLockRecord {
-                lock_id: lock_id.clone(),
-                target: req.target,
-                retain_until_ms,
-                sealed_at_ms,
-                sealed_by: req.sealed_by.unwrap_or(actor),
-            };
-            record.validate()?;
-            let mut guard = self.state.lock();
-            if guard.worm_locks.contains_key(&lock_id) {
-                return Err(model::Error::Conflict(
-                    format!("WORM lock '{lock_id}' already exists and is immutable").into(),
-                ));
-            }
-            guard.worm_locks.insert(lock_id, record.clone());
-            Ok(record)
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn restore_worm(&self, req: RestoreWormRequest) -> ShieldFuture<'_, RestoreWormReply> {
-        let res = (|| {
-            let guard = self.state.lock();
-            let lock = guard
-                .worm_locks
-                .get(&req.lock_id)
-                .cloned()
-                .ok_or(model::Error::NotFound)?;
-            let target_scope = req
-                .target_scope
-                .unwrap_or_else(|| lock.target.scope.clone());
-            let target_generation = req.target_generation.unwrap_or(lock.target.base_generation);
-            Ok(RestoreWormReply {
-                restored: true,
-                lock,
-                target_scope,
-                target_generation,
-                restored_at_ms: crate::shared::now_ms(),
-            })
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn quarantine(
-        &self,
-        req: QuarantineRequest,
-        actor: String,
-    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
-        let res = (|| {
-            let ts = crate::shared::now_ms();
-            let record = QuarantinedPrincipal {
-                target: req.target,
-                incident_id: req.incident_id.unwrap_or_else(|| format!("inc-{ts}")),
-                quarantined_at_ms: ts,
-                quarantined_by: req.quarantined_by.unwrap_or(actor),
-            };
-            record.validate()?;
-            let mut guard = self.state.lock();
-            guard
-                .quarantined
-                .insert(record.target.principal_id.clone(), record.clone());
-            let list = guard.quarantined.values().cloned().collect();
-            Ok((record, Some(list)))
-        })();
-        Box::pin(async move { res })
-    }
-
-    fn unquarantine(
-        &self,
-        req: UnquarantineRequest,
-    ) -> ShieldFuture<'_, (UnquarantineReply, Option<Vec<QuarantinedPrincipal>>)> {
-        let res = (|| {
-            let mut guard = self.state.lock();
-            let prior = guard
-                .quarantined
-                .remove(&req.principal_id)
-                .ok_or(model::Error::NotFound)?;
-            let list = guard.quarantined.values().cloned().collect();
-            Ok((
-                UnquarantineReply {
-                    unquarantined: true,
-                    principal: prior,
-                },
-                Some(list),
-            ))
-        })();
-        Box::pin(async move { res })
-    }
-}
-
 /// Admin-only Console service managing Ransomware Shield policy, WORM locks, and principal quarantine.
 pub struct ConsoleShieldService {
     authority: Arc<Authority>,
@@ -334,10 +182,6 @@ impl ConsoleShieldService {
             Some(ctrl) => Arc::new(ControllerShieldBackend::new(ctrl)),
             None => Arc::new(UnavailableShieldBackend),
         };
-        Self::with_backend(authority, backend)
-    }
-
-    pub fn with_backend(authority: Arc<Authority>, backend: Arc<dyn ShieldBackend>) -> Self {
         Self { authority, backend }
     }
 
@@ -405,46 +249,6 @@ mod tests {
     use model::Error;
 
     #[tokio::test]
-    async fn in_memory_shield_backend_lifecycle_and_quarantine_mirror() -> Result<()> {
-        let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
-        cfg.network.allow_insecure_loopback = true;
-        let authority = Authority::new(test_tables(), cfg).await?;
-        let svc = ConsoleShieldService::with_backend(
-            Arc::clone(&authority),
-            Arc::new(InMemoryShieldBackend::default()),
-        );
-
-        let seal: SealWormRequest = serde_json::from_str(
-            r#"{"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":3,"retain_secs":3600,"principal_id":"alice","reason":"test"}"#,
-        )
-        .unwrap();
-        let locked = svc.seal_worm(seal.clone(), "admin").await?;
-        assert_eq!(locked.lock_id, "worm-1");
-        assert!(matches!(
-            svc.seal_worm(seal, "admin").await,
-            Err(Error::Conflict(_))
-        ));
-
-        let restored = svc
-            .restore_worm(
-                serde_json::from_str(r#"{"lock_id":"worm-1","reason":"verify"}"#).unwrap(),
-            )
-            .await?;
-        assert!(restored.restored && restored.target_generation == 3);
-
-        let qreq: QuarantineRequest =
-            serde_json::from_str(r#"{"principal_id":"alice","reason":"burst"}"#).unwrap();
-        svc.quarantine(qreq, "admin").await?;
-        assert!(authority.is_quarantined("alice"));
-        assert_eq!(svc.status().await?.quarantined_principals.len(), 1);
-
-        svc.unquarantine(serde_json::from_str(r#"{"principal_id":"alice"}"#).unwrap())
-            .await?;
-        assert!(!authority.is_quarantined("alice"));
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn shield_without_controller_fails_closed_with_503() -> Result<()> {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
         cfg.network.allow_insecure_loopback = true;
@@ -481,57 +285,14 @@ mod tests {
         Ok(())
     }
 
-    struct StatusFailingQuarantineBackend;
-
-    impl ShieldBackend for StatusFailingQuarantineBackend {
-        fn status(&self) -> ShieldFuture<'_, ShieldStatusReply> {
-            Box::pin(async { Err(Error::ResourceExhausted("transient status outage".into())) })
-        }
-
-        fn update_policy(
-            &self,
-            _update: ShieldPolicyUpdate,
-        ) -> ShieldFuture<'_, ShieldPolicyReply> {
-            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
-        }
-
-        fn seal_worm(
-            &self,
-            _req: SealWormRequest,
-            _actor: String,
-        ) -> ShieldFuture<'_, WormLockRecord> {
-            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
-        }
-
-        fn restore_worm(&self, _req: RestoreWormRequest) -> ShieldFuture<'_, RestoreWormReply> {
-            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
-        }
-
-        fn quarantine(
-            &self,
-            req: QuarantineRequest,
-            actor: String,
-        ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
-            let record = QuarantinedPrincipal {
-                target: req.target,
-                incident_id: req.incident_id.unwrap_or_else(|| "inc-c".into()),
-                quarantined_at_ms: crate::shared::now_ms(),
-                quarantined_by: req.quarantined_by.unwrap_or(actor),
-            };
-            // Simulate `ctrl.shield_quarantine` succeeding while follow-up `ctrl.shield_status` fails.
-            Box::pin(async move { Ok((record, None)) })
-        }
-
-        fn unquarantine(
-            &self,
-            _req: UnquarantineRequest,
-        ) -> ShieldFuture<'_, (UnquarantineReply, Option<Vec<QuarantinedPrincipal>>)> {
-            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
-        }
-    }
-
     #[tokio::test]
     async fn quarantine_preserves_existing_principals_when_status_refresh_fails() -> Result<()> {
+        use std::net::Ipv4Addr;
+        use transport::{
+            ControllerHandler, ControllerHttpResponse as Chr, MultiplexServices, ServerConfig,
+            start_controller_tls,
+        };
+
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
         cfg.network.allow_insecure_loopback = true;
         let authority = Authority::new(test_tables(), cfg).await?;
@@ -550,10 +311,46 @@ mod tests {
         }
         assert!(authority.is_quarantined("alice") && authority.is_quarantined("bob"));
 
-        let svc = ConsoleShieldService::with_backend(
-            Arc::clone(&authority),
-            Arc::new(StatusFailingQuarantineBackend),
-        );
+        // Exercise real ControllerShieldBackend when `shield_quarantine` succeeds
+        // and the follow-up `shield_status` refresh returns 503.
+        let handler: Arc<ControllerHandler> = Arc::new(|req| {
+            Box::pin(async move {
+                match req.path.as_str() {
+                    "/v1/ctrl/ops/shield/quarantine" => {
+                        let q: QuarantineRequest = serde_json::from_slice(&req.body).unwrap();
+                        let rec = QuarantinedPrincipal {
+                            target: q.target,
+                            incident_id: q.incident_id.unwrap_or_else(|| "inc-c".into()),
+                            quarantined_at_ms: crate::shared::now_ms(),
+                            quarantined_by: q.quarantined_by.unwrap_or_else(|| "admin".into()),
+                        };
+                        Chr::json(200, serde_json::to_vec(&rec).unwrap())
+                    }
+                    _ => Chr::json(
+                        503,
+                        transport::http_json::encode_status_error_body(
+                            503,
+                            "transient status outage",
+                        ),
+                    ),
+                }
+            })
+        });
+        let mtls = crate::test_mtls::get();
+        let server = start_controller_tls(
+            ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+            MultiplexServices::default().with_controller_api(handler),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let client = ControllerClient::connect_mtls(
+            vec![format!("https://{}", server.address())],
+            &mtls.ca,
+            &mtls.cli_cert,
+            &mtls.cli_key,
+        )?;
+        let svc = ConsoleShieldService::new(Arc::clone(&authority), Some(client));
         let qreq: QuarantineRequest =
             serde_json::from_str(r#"{"principal_id":"charlie","reason":"burst"}"#).unwrap();
         let rec = svc.quarantine(qreq, "admin").await?;
@@ -564,6 +361,7 @@ mod tests {
         assert!(authority.is_quarantined("bob"));
         assert!(authority.is_quarantined("charlie"));
         assert_eq!(authority.list_quarantined().len(), 3);
+        server.shutdown()?;
         Ok(())
     }
 }

@@ -131,94 +131,6 @@ impl OpsTelemetryBackend for UnavailableOpsBackend {
 }
 
 #[cfg(test)]
-#[derive(Default)]
-struct InMemoryOpsState {
-    outbox: std::collections::VecDeque<OutboxEventRecord>,
-    quotas: std::collections::BTreeMap<String, TenantQuota>,
-    ilm: std::collections::BTreeMap<String, IlmPolicy>,
-    schedules: std::collections::BTreeMap<String, SnapshotSchedule>,
-}
-
-/// Test-only in-memory policy and event store.
-#[cfg(test)]
-#[derive(Default)]
-pub struct InMemoryOpsBackend {
-    state: parking_lot::Mutex<InMemoryOpsState>,
-}
-
-#[cfg(test)]
-impl OpsPolicyBackend for InMemoryOpsBackend {
-    fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
-        Ok(self.state.lock().quotas.values().cloned().collect())
-    }
-
-    fn upsert_quota(&self, quota: TenantQuota) -> Result<TenantQuota> {
-        self.state
-            .lock()
-            .quotas
-            .insert(quota.tenant_id.clone(), quota.clone());
-        Ok(quota)
-    }
-
-    fn list_ilm(&self) -> Result<Vec<IlmPolicy>> {
-        Ok(self.state.lock().ilm.values().cloned().collect())
-    }
-
-    fn upsert_ilm(&self, policy: IlmPolicy) -> Result<IlmPolicy> {
-        self.state
-            .lock()
-            .ilm
-            .insert(policy.policy_id.clone(), policy.clone());
-        Ok(policy)
-    }
-
-    fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        Ok(self.state.lock().schedules.values().cloned().collect())
-    }
-
-    fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
-        self.state
-            .lock()
-            .schedules
-            .insert(schedule.schedule_id.clone(), schedule.clone());
-        Ok(schedule)
-    }
-}
-
-#[cfg(test)]
-impl OpsEventsBackend for InMemoryOpsBackend {
-    fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
-        let guard = self.state.lock();
-        Ok(guard
-            .outbox
-            .iter()
-            .filter(|rec| rec.seq > since_seq)
-            .take(limit)
-            .cloned()
-            .collect())
-    }
-}
-
-#[cfg(test)]
-impl OpsTelemetryBackend for InMemoryOpsBackend {
-    fn telemetry(&self, _window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        Err(controller_unavailable())
-    }
-
-    fn doctor(&self) -> Result<DoctorReport> {
-        Err(controller_unavailable())
-    }
-
-    fn preflight(&self) -> Result<PreflightReport> {
-        Err(controller_unavailable())
-    }
-
-    fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        Err(controller_unavailable())
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -373,17 +285,6 @@ mod tests {
         assert!(is_503(
             svc.hooks().list_hook_dlq(Default::default()).unwrap_err()
         ));
-
-        // Test-only InMemoryOpsBackend round-trips cleanly when wired explicitly.
-        let mem = Arc::new(InMemoryOpsBackend::default());
-        let mem_svc = OpsProxyService::with_backend(test_provider(), hooks, mem);
-        mem_svc.upsert_quota(quota)?;
-        mem_svc.upsert_ilm(ilm)?;
-        mem_svc.upsert_backup_schedule(sched)?;
-        assert_eq!(mem_svc.list_quotas()?.len(), 1);
-        assert_eq!(mem_svc.list_ilm()?.len(), 1);
-        assert_eq!(mem_svc.list_backup_schedules()?.len(), 1);
-        assert!(mem_svc.list_outbox(0, 10)?.is_empty());
         Ok(())
     }
 }

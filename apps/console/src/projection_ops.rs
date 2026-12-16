@@ -170,114 +170,6 @@ impl ProjectionBackend for UnavailableProjectionBackend {
     }
 }
 
-/// Test-only in-memory unified projection catalog backend.
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct InMemoryProjectionBackend {
-    pub(crate) branches: Option<crate::branch_ops::BranchCatalogService>,
-    pub(crate) projections: parking_lot::Mutex<std::collections::BTreeMap<String, ProjectionRef>>,
-}
-
-#[cfg(test)]
-impl ProjectionBackend for InMemoryProjectionBackend {
-    fn origin(&self, id: &contracts::branch::BranchId) -> Result<Box<ProjectionOrigin>> {
-        use contracts::{
-            replication::{AuthorityTerm, ReplicaGroupId},
-            table::decision::{BranchPlacement, DecisionAuthority},
-        };
-        let branch = self
-            .branches
-            .as_ref()
-            .ok_or(Error::FeatureNotActive)?
-            .get_branch(id)?;
-        Ok(Box::new(ProjectionOrigin {
-            branch,
-            incarnation: 1,
-            placement: BranchPlacement {
-                participant: DecisionAuthority {
-                    group: ReplicaGroupId([1; 16]),
-                    term: AuthorityTerm(1),
-                },
-                shard: 0,
-                epoch: 1,
-                revision: 1,
-            },
-        }))
-    }
-
-    fn list_projections(&self) -> Result<Vec<ProjectionRef>> {
-        Ok(self.projections.lock().values().cloned().collect())
-    }
-
-    fn inspect(&self, id: &ProjectionId) -> Result<MountedProjection> {
-        self.projections
-            .lock()
-            .get(id.as_str())
-            .cloned()
-            .map(|projection| MountedProjection {
-                projection,
-                incarnation: 1,
-            })
-            .ok_or(Error::NotFound)
-    }
-
-    fn create_projection(
-        &self,
-        req: &CreateProjectionReq,
-        _proof: Option<Box<ProjectionOrigin>>,
-    ) -> Result<ProjectionRef> {
-        req.validate()?;
-        let mut guard = self.projections.lock();
-        if guard.contains_key(req.spec.projection_id.as_str()) {
-            return Err(Error::Conflict(
-                format!("projection '{}' already exists", req.spec.projection_id).into(),
-            ));
-        }
-        let mut dirs = std::collections::BTreeSet::new();
-        let mut total_bytes = 0u64;
-        for entry in &req.spec.entries {
-            let segments = contracts::projection::normalize_relative_path(&entry.logical_path)?;
-            let mut prefix = String::new();
-            for seg in &segments[..segments.len().saturating_sub(1)] {
-                if !prefix.is_empty() {
-                    prefix.push('/');
-                }
-                prefix.push_str(seg);
-                dirs.insert(prefix.clone());
-            }
-            total_bytes =
-                total_bytes
-                    .checked_add(entry.size_bytes)
-                    .ok_or(Error::InvalidArgument(
-                        "projection total_bytes overflow".into(),
-                    ))?;
-        }
-        let proj = ProjectionRef {
-            projection_id: req.spec.projection_id.clone(),
-            export_path: req.spec.export_path.clone(),
-            source: req.spec.source.clone(),
-            mode: req.spec.mode.clone(),
-            rbac: req.spec.rbac.clone(),
-            file_count: req.spec.entries.len() as u64,
-            dir_count: 1u64.saturating_add(dirs.len() as u64),
-            total_bytes,
-            copied_bytes: 0,
-            created_at_ms: crate::shared::now_ms(),
-        };
-        guard.insert(proj.projection_id.as_str().to_owned(), proj.clone());
-        Ok(proj)
-    }
-
-    fn delete_projection(&self, req: &DeleteProjectionReq, _incarnation: u64) -> Result<()> {
-        req.validate()?;
-        self.projections
-            .lock()
-            .remove(req.projection_id.as_str())
-            .map(|_| ())
-            .ok_or(Error::NotFound)
-    }
-}
-
 pub struct ProjectionCatalogService {
     backend: Arc<dyn ProjectionBackend>,
 }
@@ -288,10 +180,6 @@ impl ProjectionCatalogService {
             Some(c) => Arc::new(RpcProjectionBackend::new(c)),
             None => Arc::new(UnavailableProjectionBackend),
         };
-        Self::with_backend(backend)
-    }
-
-    pub(crate) fn with_backend(backend: Arc<dyn ProjectionBackend>) -> Self {
         Self { backend }
     }
 
@@ -349,7 +237,7 @@ mod tests {
     use transport::{AgentEndpoint, AgentPool};
 
     #[test]
-    fn projection_catalog_forwards_and_fails_closed() -> Result<()> {
+    fn projection_catalog_fails_closed_without_agent() -> Result<()> {
         let dead = SocketAddr::from((Ipv4Addr::LOCALHOST, 1));
         let pool = AgentPool::direct(
             AgentEndpoint::direct(dead),
@@ -370,17 +258,6 @@ mod tests {
                 })
                 .is_err()
         );
-
-        let svc =
-            ProjectionCatalogService::with_backend(Arc::new(InMemoryProjectionBackend::default()));
-        let created = svc.create_projection(&create_req)?;
-        assert_eq!(created.copied_bytes, 0);
-        assert_eq!(svc.list_projections(Some("s3_bucket"))?.len(), 1);
-        assert_eq!(svc.inspect(&id)?.projection, created);
-        svc.delete_projection(&DeleteProjectionReq {
-            projection_id: id.clone(),
-        })?;
-        assert!(svc.list_projections(None)?.is_empty());
 
         let unavail = ProjectionCatalogService::new(None);
         let is_503 = |e: Error| {

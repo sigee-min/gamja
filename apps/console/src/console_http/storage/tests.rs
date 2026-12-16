@@ -179,12 +179,36 @@ fn post_json(uri: &str, payload: Value) -> Request<Full<Bytes>> {
 #[tokio::test]
 async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Result<()> {
     use crate::{
-        branch_ops::InMemoryBranchBackend,
         shared::auth_gate::authorize_http_caller,
-        user_ops::{UserApiError, tests::test_user_ops_with_authority},
+        user_ops::{UserApiError, fixture_user_ops},
     };
-    use contracts::branch_stack::{BranchRequest, CreateStackReq, MemberService, MemberSpec};
+    use contracts::{
+        branch_rpc::{BranchRpcReq, BranchRpcResp, StackBranchRpcReq, StackBranchRpcResp},
+        branch_stack::{BranchRequest, CreateStackReq, MemberService, MemberSpec},
+    };
     use gateway_kit::security::SecuritySyncTracker;
+    use transport::{
+        AgentEndpoint, AgentPool, BranchRpcExtension, BranchRpcHandler, MultiplexServices,
+    };
+
+    struct CountingBranchRpc(AtomicUsize);
+    impl BranchRpcHandler for CountingBranchRpc {
+        fn handle_branch(&self, _: BranchRpcReq) -> Result<BranchRpcResp> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Unauthorized)
+        }
+        fn handle_table_branch(
+            &self,
+            _: contracts::table::BranchTableRpcReq,
+        ) -> Result<contracts::table::BranchTableRpcResp> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Unauthorized)
+        }
+        fn handle_stack_branch(&self, _: StackBranchRpcReq) -> Result<StackBranchRpcResp> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(Error::Unauthorized)
+        }
+    }
 
     let idp = MockIdp::start("AnOnYmOuS", &["operators"], "console").await;
     let auth = Authority::new(test_tables(), idp.config("console")).await?;
@@ -210,8 +234,12 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
     assert_eq!(caller.principal, "AnOnYmOuS");
     assert!(caller.authz_principal.is_none());
 
-    let ops = test_user_ops_with_authority(auth)
-        .with_branch_catalog(Arc::new(InMemoryBranchBackend::default()));
+    let rpc = Arc::new(CountingBranchRpc(AtomicUsize::new(0)));
+    let mtls = crate::test_mtls::get();
+    let ext = BranchRpcExtension::new(rpc.clone());
+    let server = mtls.serve(MultiplexServices::default().with_extension(&ext)?)?;
+    let pool = AgentPool::direct(AgentEndpoint::direct(server.address()), mtls.pool_cfg())?;
+    let ops = fixture_user_ops(auth, pool)?;
     let create = CreateStackReq {
         name: "feature".into(),
         members: vec![MemberSpec::new(MemberService::S3, "shared-bucket")],
@@ -224,7 +252,8 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
             "invalid authenticated principal for branch authorization"
         ))
     ));
-    assert!(ops.catalogs.branches.list_branches(None)?.is_empty());
+    assert_eq!(rpc.0.load(Ordering::SeqCst), 0);
+    server.shutdown()?;
     Ok(())
 }
 

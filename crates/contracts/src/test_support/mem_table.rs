@@ -8,7 +8,7 @@ use crate::table::{
     PartitionDirectorySnapshot, PartitionId, PartitionRange, PlatformTableEnsurePort,
     PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
     ReplicaGroupId, ReturnValues, ScanReq, ScanResp, TableId, TableKey, TableMetricsSnapshot,
-    TableName, TablePort, TableScanPort, TableSchema, TransactId, TransactWriteAction,
+    TableName, TablePort, TableScanPort, TableSchema, TableSpec, TransactId, TransactWriteAction,
     TransactWriteReq, TransactWriteResp, UpdateExpr, UpdateItemReq, UpdateItemResp, cmp_number_str,
 };
 use model::{Error, Result, time::now_ms};
@@ -73,6 +73,41 @@ impl MemTable {
         st.schemas.insert(schema.id, schema.clone());
         st.rows.insert(schema.id, BTreeMap::new());
         Ok(())
+    }
+
+    pub fn create_table_spec(&self, spec: TableSpec) -> Result<TableSchema> {
+        let mut st = self.state.lock();
+        if st.names.contains_key(&spec.name) {
+            return Err(Error::Conflict("table already exists".into()));
+        }
+        st.next_id = st.next_id.saturating_add(1).max(1);
+        let id = TableId(st.next_id);
+        let schema = spec.into_schema(id);
+        schema.validate()?;
+        st.names.insert(schema.name.clone(), id);
+        st.schemas.insert(id, schema.clone());
+        st.rows.insert(id, BTreeMap::new());
+        Ok(schema)
+    }
+
+    pub fn list_tables(&self) -> Vec<TableSchema> {
+        self.state.lock().schemas.values().cloned().collect()
+    }
+
+    pub fn delete_table(&self, table_id: TableId) -> Result<TableSchema> {
+        let mut st = self.state.lock();
+        let schema = st.schemas.remove(&table_id).ok_or(Error::NotFound)?;
+        st.names.remove(&schema.name);
+        st.rows.remove(&table_id);
+        Ok(schema)
+    }
+
+    pub fn delete_table_by_name(&self, name: &str) -> Result<TableSchema> {
+        let mut st = self.state.lock();
+        let id = st.names.remove(name).ok_or(Error::NotFound)?;
+        let schema = st.schemas.remove(&id).ok_or(Error::NotFound)?;
+        st.rows.remove(&id);
+        Ok(schema)
     }
 }
 
@@ -998,21 +1033,14 @@ impl TableScanPort for MemTable {
         let st = self.state.lock();
         let schema = st.schemas.get(&req.table_id).ok_or(Error::NotFound)?;
         let rows = st.rows.get(&req.table_id).ok_or(Error::NotFound)?;
-        let start_after = match &req.exclusive_start_key {
-            Some(k) => Some(k.encode_composite_key()?),
-            None => None,
+        let start_bound = match &req.exclusive_start_key {
+            Some(k) => std::ops::Bound::Excluded(k.encode_composite_key()?),
+            None => std::ops::Bound::Unbounded,
         };
-        let mut started = start_after.is_none();
         let mut items = Vec::new();
         let mut last_evaluated_key = None;
         let limit = req.limit.min(MAX_QUERY_LIMIT);
-        for (enc, item) in rows {
-            if !started {
-                if start_after.as_deref() == Some(enc.as_slice()) {
-                    started = true;
-                }
-                continue;
-            }
+        for (_, item) in rows.range((start_bound, std::ops::Bound::Unbounded)) {
             if let Some(filter) = &req.filter
                 && !eval_expr_text(
                     &filter.expression,

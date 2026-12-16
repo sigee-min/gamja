@@ -15,12 +15,19 @@ async fn browser_million_table_pages() -> Result<()> {
     )
     .await;
     {
-        let mut state = fx.h.user_tables.lock().unwrap();
-        let id = state.by_name["team_a_docs"].id.0;
-        let rows = state.items.entry(id).or_default();
+        use contracts::table::{PartitionDirectoryPort, TableName, TablePort};
+        let id =
+            fx.h.tables
+                .get_table_schema_by_name(&TableName::parse("team_a_docs")?)?
+                .id;
         for i in 0..1_000_000 {
             let pk = AttributeValue::S(format!("row-{i:06}"));
-            rows.insert(format!("{pk:?}|"), Item::from([("pk".into(), pk)]));
+            fx.h.tables.put_item(&PutItemReq {
+                table_id: id,
+                item: Item::from([("pk".into(), pk)]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
         }
     }
     let url = "/console/api/user/tables/team_a_docs/items/query?browser=table";

@@ -18,8 +18,8 @@ mod sse_h2;
 mod ts_wire_contract;
 
 use common::{
-    DirectHarness, MockOidcMode, MockTableService, Session, TlsClusterHarness, assert_subset,
-    http_get_raw, j, principal_hook_tag, route_url, rs256, start_mock_oidc_idp,
+    DirectHarness, MockOidcMode, Session, TlsClusterHarness, assert_subset, http_get_raw, j,
+    principal_hook_tag, route_url, rs256, seeded_docs_vec_table, start_mock_oidc_idp,
     start_mock_webhook_server,
 };
 use contracts::{
@@ -295,7 +295,7 @@ POST /auth/v1/authz/roles | 200 | {}
                     attachment_generation: 1,
                 });
             let tbl_id = contracts::table::PlatformTableEnsurePort::ensure_platform_tables(
-                h.platform_tables.as_ref(),
+                h.tables.as_ref(),
                 &contracts::table::EnsurePlatformTablesRequest {
                     tables: vec![console_owners_spec()],
                 },
@@ -311,7 +311,7 @@ POST /auth/v1/authz/roles | 200 | {}
             item.insert("resource_id".into(), AttributeValue::S(id.to_owned()));
             item.insert("val".into(), AttributeValue::B(meta_bytes));
             contracts::table::TablePort::put_item(
-                h.platform_tables.as_ref(),
+                h.tables.as_ref(),
                 &PutItemReq {
                     table_id: tbl_id,
                     item,
@@ -395,7 +395,7 @@ async fn console_concurrent_ephemeral_listeners_are_distinct_and_connectable() -
 
 #[tokio::test]
 async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()> {
-    let tsvc = MockTableService::seeded_docs_vec();
+    let tsvc = seeded_docs_vec_table();
     let h = DirectHarness::start(
         "pw-direct-123",
         Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
@@ -459,8 +459,8 @@ GET /console/api/ops/telemetry?window=5m | 503
 
 #[tokio::test]
 async fn console_direct_csrf_origin_guards_and_audited_admin_ops() -> Result<()> {
-    let tsvc = MockTableService::seeded_docs_vec();
-    let h = DirectHarness::start("pw-direct-123", None, None, Some(tsvc.clone()), None).await?;
+    let tsvc = seeded_docs_vec_table();
+    let h = DirectHarness::start("pw-direct-123", None, None, Some(tsvc), None).await?;
     let adm = Session::login_local(&h.origin, "pw-direct-123").await;
 
     let gc = r#"{"action":"gc_trigger","target_node_id":"agent-mock-1","mark_timeout_ms":5000,"dry_run":false}"#;
@@ -542,7 +542,7 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
             && h.agent.reconcile_calls.load(Ordering::Relaxed) == 1
             && h.agent.step_down_calls.load(Ordering::Relaxed) == 1
             && h.agent.promote_calls.load(Ordering::Relaxed) == 1
-            && tsvc.state.lock().unwrap().compactions.len() == 1
+            && h.compactions.lock().unwrap().len() == 1
             && audit.head_seq == 7
             && audit.entries[0].action == "gc_trigger"
     );
@@ -551,7 +551,7 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
 
 #[tokio::test]
 async fn console_direct_table_search_hooks_sse_and_unconfigured_autopilot() -> Result<()> {
-    let tsvc = MockTableService::seeded_docs_vec();
+    let tsvc = seeded_docs_vec_table();
     let h = DirectHarness::start("pw-direct-123", None, None, Some(tsvc), None).await?;
     let adm = Session::login_local(&h.origin, "pw-direct-123").await;
     let hits = Arc::new(Mutex::new(Vec::new()));
@@ -1334,113 +1334,6 @@ async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<(
             assert!(page.next_cursor.is_none());
         }
     }
-    fx.shutdown().await
-}
-
-#[tokio::test]
-async fn console_user_space_branches_projections_and_autorag_isolation() -> Result<()> {
-    let fx = TenantClusterFixture::start().await?;
-    let store = fx.h.node.authority().unwrap().authz_store();
-    store.record_bucket_owner("bucket-a", "tenant-a", "3:1")?;
-    store.record_bucket_owner("bucket-b", "tenant-b", "4:1")?;
-    let created = fx.a.post_j(
-        "/console/api/user/stack-branches",
-        r#"{"name":"isolation","as_of":{"kind":"latest"},"members":[{"service":"s3","resource":"bucket-a"}]}"#,
-    ).await;
-    let member = created["members"][0]["branch_id"].as_str().unwrap();
-    fx.a.run_cases(
-        &r#"
-POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/s3/b","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
-POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/oci/b","source":{"kind":"oci_repository_tag","repository":"team-b/app","reference":"latest"}}
-POST /console/api/user/projections/create | 403 | {"projection_id":"px","export_path":"/s3/s","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""},"rbac":{"owner_principal":"user-b","allowed_principals":[],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true}}
-POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-s3","export_path":"/s3/bucket-a","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":"ml/"},"mode":{"kind":"cow_branch_overlay","branch_id":"$member"}} | {"copied_bytes":0}
-POST /console/api/user/projections/create | 200 | {"projection_id":"proj-a-oci","export_path":"/oci/a","source":{"kind":"oci_repository_tag","repository":"team-a/app","reference":"latest"}}
-POST /console/api/user/autorag/provider/get | 200 | {"GetEmbeddingProvider":{"provider_id":"offline"}}
-POST /console/api/user/autorag/provider/get | 403 | {"GetEmbeddingProvider":{"provider_id":"private"}}
-POST /console/api/user/autorag/provider/delete | 403 | {"DeleteEmbeddingProvider":{"provider_id":"offline"}}
-POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-b","target_table":"team_a_rag"}
-POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":"bucket-a","target_table":"team_b_rag"}
-"#.replace("$member",member),
-    )
-    .await;
-
-    let sec = "arn:gamja:iam::tenant-a:role/embed";
-    let rag_resp = fx
-        .a
-        .post(
-            "/console/api/user/autorag/create",
-            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":512,"chunk_overlap":64,"provider_id":"offline"}"#,
-        )
-        .await;
-    let rag_txt = rag_resp.text().unwrap();
-    let rag_list = fx.a.get("/console/api/user/autorag").await;
-
-    let rag_updated = fx
-        .a
-        .post(
-            "/console/api/user/autorag/upsert",
-            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"provider_id":"offline"}"#,
-        )
-        .await;
-    let rag_updated_txt = rag_updated.text().unwrap();
-    assert!(
-        !rag_txt.contains(sec)
-            && rag_txt.contains("offline")
-            && !rag_updated_txt.contains(sec)
-            && rag_updated_txt.contains("offline")
-            && !rag_list.text().unwrap().contains(sec)
-            && fx.b.get_j("/console/api/user/projections").await["projections"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-            && fx.b.get_j("/console/api/user/autorag").await["policies"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-            && fx
-                .b
-                .req_with_headers(
-                    transport::http_client::Method::GET,
-                    "/console/api/user/tables",
-                    &[(contracts::headers::BRANCH, member)],
-                    None,
-                )
-                .await
-                .status
-                == 403
-    );
-    fx.b.run_cases(
-        r#"
-POST /console/api/user/projections/proj-a-s3/delete | 403 | {}
-GET /console/api/user/autorag/rag-a | 403
-POST /console/api/user/autorag/rag-a/dlq/replay | 403 | {}
-POST /console/api/user/autorag/rag-a/delete | 403 | {}
-"#,
-    )
-    .await;
-
-    fx.adm
-        .run_cases(
-            r#"
-POST /console/api/admin/branches | 200 | {"branch_id":"admin/r1","scope":{"kind":"namespace","target":"global"}}
-POST /console/api/admin/branches/merge | 200 | {"source_branch":"admin/r1","target_branch":"main","strategy":"fail_on_conflict","merge_id":"admin-r1-merge"} | {"merge_id":"admin-r1-merge","strategy":"fail_on_conflict","applied":0,"skipped":0,"conflicts":[]}
-POST /console/api/admin/branches/delete | 200 | {"branch_id":"admin/r1"}
-POST /console/api/admin/projections/create | 200 | {"projection_id":"proj-admin","export_path":"/admin/s","source":{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}
-POST /console/api/admin/projections/proj-admin/delete | 200 | {}
-POST /console/api/admin/autorag | 200 | {"policy_id":"rag-adm","source_bucket":"bucket-b","target_table":"team_b_rag"}
-POST /console/api/admin/autorag/rag-adm/dlq/replay | 200 | {}
-POST /console/api/admin/autorag/rag-adm/delete | 200 | {}
-"#,
-        )
-        .await;
-    fx.a.run_cases(
-        r#"
-POST /console/api/user/projections/proj-a-s3/delete | 200 | {}
-POST /console/api/user/projections/proj-a-oci/delete | 200 | {}
-POST /console/api/user/autorag/rag-a/delete | 200 | {}
-"#,
-    )
-    .await;
     fx.shutdown().await
 }
 

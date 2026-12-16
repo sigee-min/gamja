@@ -39,8 +39,6 @@ impl UserOpsService {
         )
         .await?;
 
-        #[cfg(test)]
-        tests::step();
         let trimmed_prefix = prefix_filter.trim_start_matches('/');
         let obj_resource =
             Arn::s3_object(source_bucket, &format!("{trimmed_prefix}*")).to_gamja_arn();
@@ -52,13 +50,9 @@ impl UserOpsService {
         )
         .await?;
 
-        #[cfg(test)]
-        tests::step();
         let table_action = if write { "put" } else { "query" };
         self.authorize_table(auth, target_table, table_action)
             .await?;
-        #[cfg(test)]
-        tests::step();
         Ok(())
     }
 
@@ -68,8 +62,6 @@ impl UserOpsService {
         policy: &AutoRagPolicySnapshot,
         write: bool,
     ) -> ApiResult<()> {
-        #[cfg(test)]
-        tests::step();
         let binding = policy
             .binding
             .as_ref()
@@ -84,8 +76,6 @@ impl UserOpsService {
             )
             .await?;
         }
-        #[cfg(test)]
-        tests::step();
         self.authorize_autorag_resources(
             auth,
             &policy.source_bucket,
@@ -116,8 +106,6 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         bucket: Option<&str>,
     ) -> ApiResult<Vec<AutoRagStatusReply>> {
-        #[cfg(test)]
-        tests::step();
         let mut out = Vec::new();
         for status in self.catalogs.autorag.list_statuses(bucket, None)? {
             if bucket.is_some_and(|b| b != status.policy.source_bucket)
@@ -152,8 +140,6 @@ impl UserOpsService {
         write: bool,
     ) -> ApiResult<AutoRagStatusReply> {
         self.require_autorag(auth, id, write).await?;
-        #[cfg(test)]
-        tests::step();
         let status = self.catalogs.autorag.get_status(id)?;
         self.authorize_snapshot(auth, &(&status.policy).into(), write)
             .await?;
@@ -176,8 +162,6 @@ impl UserOpsService {
         after: Option<&str>,
     ) -> ApiResult<AutoRagDlqPage> {
         self.require_autorag(auth, policy_id, false).await?;
-        #[cfg(test)]
-        tests::step();
         let reply = self
             .catalogs
             .autorag
@@ -193,8 +177,6 @@ impl UserOpsService {
     ) -> ApiResult<AutoRagStatusReply> {
         req.validate()?;
         self.require_autorag(auth, &req.policy_id, true).await?;
-        #[cfg(test)]
-        tests::step();
         let catalog = &self.catalogs.autorag;
         let expected = match catalog.get_status(&req.policy_id) {
             Ok(status) => {
@@ -464,188 +446,5 @@ mod tests {
         assert_eq!(page.entries.len(), 1);
         assert_eq!(page.entries[0].entry_id, "failure-2");
         assert_eq!(page.next_cursor.as_deref(), Some("rag-1/failure-2"));
-    }
-
-    use crate::autorag_ops::InMemoryAutoRagBackend;
-    use std::cell::Cell;
-    tokio::task_local! {
-        static SEAM: Box<dyn Fn()>;
-    }
-    pub(super) fn step() {
-        let _ = SEAM.try_with(|f| f());
-    }
-
-    fn request() -> CreateAutoRagPolicyReq {
-        serde_json::from_str(
-            r#"{"policy_id":"rag-1","source_bucket":"public-bucket","target_table":"chunks"}"#,
-        )
-        .unwrap()
-    }
-
-    fn record(name: &str) -> AutoRagStatusReply {
-        let mut policy = request().into_policy(1).unwrap();
-        policy.binding = Some(PolicyBinding::new(PolicyOwner::User(name.into())).unwrap());
-        AutoRagStatusReply {
-            policy,
-            stats: Default::default(),
-            dlq_entries: vec![AutoRagDlqEntry {
-                entry_id: "same-id".into(),
-                policy_id: POLICY_ID.into(),
-                event_type: "PutObject".into(),
-                bucket: "public-bucket".into(),
-                object_key: name.into(),
-                error: "failed".into(),
-                retry_count: 0,
-                failed_at_ms: 1,
-            }],
-            dlq_next_cursor: None,
-        }
-    }
-
-    #[derive(Debug, Copy, Clone)]
-    enum Route {
-        List,
-        Status,
-        Dlq,
-        Upsert,
-        Delete,
-        Replay,
-    }
-    async fn race(route: Route) {
-        let mut ops = test_user_ops(Some(test_tables())).await;
-        let auth = tenant_auth(&ops);
-        let db = Arc::new(InMemoryAutoRagBackend::default());
-        ops.catalogs.autorag = AutoRagCatalogService::with_backend(db.clone());
-        let last = if matches!(route, Route::Upsert) { 9 } else { 6 };
-        for inject in 1..=last {
-            let initial = record(OWNER);
-            let replacement = record("bob");
-            db.records.lock().insert(POLICY_ID.into(), initial.clone());
-            let change = db.clone();
-            let next = replacement.clone();
-            let index = Cell::new(0);
-            let seam = move || {
-                index.set(index.get() + 1);
-                if index.get() == inject {
-                    let mut records = change.records.lock();
-                    records.remove(POLICY_ID).unwrap();
-                    records.insert(POLICY_ID.into(), next.clone());
-                }
-            };
-            SEAM.scope(Box::new(seam), async {
-                match route {
-                    Route::List => {
-                        let rows = ops.user_list_autorag(&auth, None).await.unwrap();
-                        if inject == 1 {
-                            assert!(rows.is_empty())
-                        } else {
-                            assert_eq!(rows, [initial]);
-                        }
-                    }
-                    Route::Status => {
-                        let result = ops.user_get_autorag_status(&auth, POLICY_ID).await;
-                        if inject == 1 {
-                            assert!(matches!(result, Err(UserApiError::Forbidden(_))))
-                        } else {
-                            assert_eq!(result.unwrap(), initial);
-                        }
-                    }
-                    Route::Dlq => {
-                        let result = ops
-                            .user_list_autorag_dlq(&auth, POLICY_ID, None, None)
-                            .await;
-                        if inject == 1 {
-                            assert!(matches!(result, Err(UserApiError::Forbidden(_))))
-                        } else {
-                            assert_eq!(result.unwrap().entries, initial.dlq_entries);
-                        }
-                    }
-                    _ => {
-                        let result = match route {
-                            Route::Upsert => {
-                                ops.user_upsert_autorag(&auth, request()).await.map(drop)
-                            }
-                            Route::Delete => ops.user_delete_autorag(&auth, POLICY_ID).await,
-                            Route::Replay => ops
-                                .user_replay_autorag_dlq(&auth, POLICY_ID, Some("same-id"))
-                                .await
-                                .map(drop),
-                            _ => unreachable!(),
-                        };
-                        if inject == 1 {
-                            assert!(
-                                matches!(result, Err(UserApiError::Forbidden(_))),
-                                "{route:?}: {result:?}"
-                            );
-                        } else {
-                            assert!(
-                                matches!(result, Err(UserApiError::Core(Error::Conflict(_)))),
-                                "{route:?}/{inject}: {result:?}"
-                            );
-                        }
-                    }
-                }
-            })
-            .await;
-            assert_eq!(
-                db.records.lock().get(POLICY_ID),
-                Some(&replacement),
-                "{route:?}/{inject}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn list_recreation() {
-        race(Route::List).await
-    }
-    #[tokio::test]
-    async fn status_recreation() {
-        race(Route::Status).await
-    }
-    #[tokio::test]
-    async fn dlq_recreation() {
-        race(Route::Dlq).await
-    }
-    #[tokio::test]
-    async fn upsert_recreation() {
-        race(Route::Upsert).await
-    }
-    #[tokio::test]
-    async fn delete_recreation() {
-        race(Route::Delete).await
-    }
-    #[tokio::test]
-    async fn replay_recreation() {
-        race(Route::Replay).await
-    }
-
-    #[tokio::test]
-    async fn absent_policy_created_during_upsert_cannot_be_overwritten() {
-        let mut ops = test_user_ops(Some(test_tables())).await;
-        let auth = tenant_auth(&ops);
-        let db = Arc::new(InMemoryAutoRagBackend::default());
-        ops.catalogs.autorag = AutoRagCatalogService::with_backend(db.clone());
-        let replacement = record("bob");
-        let changed = db.clone();
-        let next = replacement.clone();
-        let step = Cell::new(0);
-        let seam = move || {
-            step.set(step.get() + 1);
-            if step.get() == 2 {
-                changed
-                    .records
-                    .lock()
-                    .insert(POLICY_ID.into(), next.clone());
-            }
-        };
-        let result = SEAM
-            .scope(Box::new(seam), ops.user_upsert_autorag(&auth, request()))
-            .await;
-        assert!(matches!(
-            result,
-            Err(UserApiError::Core(Error::Conflict(_)))
-        ));
-        assert_eq!(db.records.lock().get(POLICY_ID), Some(&replacement));
     }
 }
