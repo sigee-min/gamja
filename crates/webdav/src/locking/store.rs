@@ -200,6 +200,18 @@ pub(super) fn fence_check_action(
     }
 }
 
+fn decode_fence_epoch(item: &Item) -> Result<u64> {
+    match item.get("epoch") {
+        Some(AttributeValue::N(raw))
+            if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            raw.parse::<u64>()
+                .map_err(|_| Error::corruption("invalid DAV fence epoch"))
+        }
+        _ => Err(Error::corruption("invalid DAV fence epoch")),
+    }
+}
+
 pub(super) fn load_fences(
     tables: &PlatformTableClient,
     tid: TableId,
@@ -223,22 +235,36 @@ pub(super) fn load_fences(
             consistent_read: true,
         }],
     })?;
+    let [entry] = <[_; 1]>::try_from(resp.tables)
+        .map_err(|_| Error::corruption("invalid DAV fence batch table count"))?;
+    if entry.table_id != tid {
+        return Err(Error::corruption("mismatched DAV fence batch table"));
+    }
+    if !entry.unprocessed_keys.is_empty() {
+        return Err(Error::resource_exhausted(
+            "incomplete DAV ancestor fence read",
+        ));
+    }
     let mut out = BTreeMap::new();
-    for entry in resp.tables {
-        for item in entry.items {
-            let Some(AttributeValue::S(sk)) = item.get("path_token") else {
-                continue;
-            };
-            let Some(path) = sk.strip_prefix(FENCE_SK_PREFIX) else {
-                continue;
-            };
-            let epoch = match item.get("epoch") {
-                Some(AttributeValue::N(n)) => n.parse::<u64>().unwrap_or(0),
-                _ => 0,
-            };
-            if let Some(rev) = item_rev(&item) {
-                out.insert(path.to_owned(), (epoch, rev));
-            }
+    for item in entry.items {
+        if let Some(sk) = item.get("scope_key")
+            && !matches!(sk, AttributeValue::S(s) if s == scope_key)
+        {
+            return Err(Error::corruption("mismatched DAV fence scope_key"));
+        }
+        let Some(AttributeValue::S(sk)) = item.get("path_token") else {
+            return Err(Error::corruption("invalid DAV fence path_token"));
+        };
+        let Some(path) = sk.strip_prefix(FENCE_SK_PREFIX) else {
+            return Err(Error::corruption("invalid DAV fence path_token"));
+        };
+        if !paths.iter().any(|expected| expected == path) {
+            return Err(Error::corruption("unexpected DAV fence path_token"));
+        }
+        let epoch = decode_fence_epoch(&item)?;
+        let rev = item_rev(&item).ok_or_else(|| Error::corruption("invalid DAV fence rev"))?;
+        if out.insert(path.to_owned(), (epoch, rev)).is_some() {
+            return Err(Error::corruption("duplicate DAV fence row"));
         }
     }
     Ok(out)

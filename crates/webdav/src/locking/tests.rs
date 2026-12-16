@@ -3,13 +3,14 @@ use super::*;
 use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{
     table::{
-        AttributeValue, DeleteItemReq, GetItemReq, GetItemResp, MAX_QUERY_LIMIT,
-        PlatformTableClient, PutItemReq, QueryReq, QueryResp, ScanReq, TablePort, TableScanPort,
-        TransactWriteAction, TransactWriteReq, TransactWriteResp,
-        platform_specs::webdav_locks_spec,
+        AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, DeleteItemReq, GetItemReq,
+        GetItemResp, Item, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, QueryReq, QueryResp,
+        ScanReq, TableId, TablePort, TableScanPort, TransactWriteAction, TransactWriteReq,
+        TransactWriteResp, platform_specs::webdav_locks_spec,
     },
     test_support::MemTable,
 };
+use model::ChunkId;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -42,6 +43,8 @@ impl Storage for Unused {
     }
 }
 
+type BatchGetHook = Arc<dyn Fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp> + Send + Sync>;
+
 #[derive(Default)]
 struct Records {
     inner: MemTable,
@@ -52,9 +55,12 @@ struct Records {
     changed: Condvar,
     race_barrier: Mutex<Option<Arc<OneShotBarrier>>>,
     get_item_calls: std::sync::atomic::AtomicUsize,
+    batch_get_calls: std::sync::atomic::AtomicUsize,
     transact_write_calls: std::sync::atomic::AtomicUsize,
+    recorded_transact_writes: parking_lot::Mutex<Vec<TransactWriteReq>>,
     before_prune_delete: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     query_probe: parking_lot::Mutex<Option<Arc<QueryProbe>>>,
+    batch_get_hook: parking_lot::Mutex<Option<BatchGetHook>>,
 }
 
 // Observe actual synchronous TablePort calls, not elapsed time. The first call
@@ -147,6 +153,19 @@ impl Records {
         let probe = Arc::new(probe);
         *self.query_probe.lock() = Some(probe.clone());
         probe
+    }
+
+    fn set_batch_get_hook(
+        &self,
+        hook: Option<
+            impl Fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp> + Send + Sync + 'static,
+        >,
+    ) {
+        *self.batch_get_hook.lock() = hook.map(|f| Arc::new(f) as BatchGetHook);
+    }
+
+    fn take_recorded_transact_writes(&self) -> Vec<TransactWriteReq> {
+        std::mem::take(&mut *self.recorded_transact_writes.lock())
     }
 
     fn release(&self) {
@@ -243,6 +262,15 @@ impl contracts::test_support::TestTablePort for Records {
         self.get_item_calls.fetch_add(1, Ordering::AcqRel);
         self.inner.get_item(req)
     }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.batch_get_calls.fetch_add(1, Ordering::AcqRel);
+        let resp = self.inner.batch_get(req)?;
+        let hook = self.batch_get_hook.lock().clone();
+        match hook {
+            Some(hook) => hook(req, resp),
+            None => Ok(resp),
+        }
+    }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         let probe = self.query_probe.lock().clone();
         if let Some(probe) = probe
@@ -254,6 +282,7 @@ impl contracts::test_support::TestTablePort for Records {
     }
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
         self.transact_write_calls.fetch_add(1, Ordering::AcqRel);
+        self.recorded_transact_writes.lock().push(req.clone());
         if self.fail_apply.load(Ordering::Acquire) {
             return Err(Error::backend_message("injected"));
         }
@@ -1065,5 +1094,481 @@ async fn parallel_prefix_depth_root_and_aggregate_count_boundaries() {
         store::query_path_chain(&tables, tid, l.scope_key(), &ancestors, false),
         Err(Error::Corruption(_))
     ));
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+fn fence_item(scope_key: &str, path: &str, epoch: u64, rev: ChunkId, ttl_secs: u64) -> Item {
+    BTreeMap::from([
+        (
+            "scope_key".to_owned(),
+            AttributeValue::S(scope_key.to_owned()),
+        ),
+        (
+            "path_token".to_owned(),
+            AttributeValue::S(store::fence_sk(path)),
+        ),
+        ("epoch".to_owned(), AttributeValue::N(epoch.to_string())),
+        ("rev".to_owned(), AttributeValue::B(rev.0.to_vec())),
+        (
+            "ttl_secs".to_owned(),
+            AttributeValue::N(ttl_secs.to_string()),
+        ),
+    ])
+}
+
+fn put_raw_item(r: &Arc<Records>, tid: TableId, item: Item) {
+    r.inner
+        .put_item(&PutItemReq {
+            table_id: tid,
+            item,
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn partial_ancestor_fence_batch_rejects_lock_and_complete_batch_uses_revisions() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fence-partial");
+    let tables = r.client();
+    let tid = store::table_id(&tables).unwrap();
+    let ttl = now() + 600;
+    let rev_root = ChunkId::from_bytes(&2u64.to_be_bytes());
+    let rev_dir = ChunkId::from_bytes(&5u64.to_be_bytes());
+    put_raw_item(&r, tid, fence_item(l.scope_key(), "", 2, rev_root, ttl));
+    put_raw_item(&r, tid, fence_item(l.scope_key(), "dir", 5, rev_dir, ttl));
+
+    let ancestors = store::ancestor_paths("dir/sub").unwrap();
+    assert_eq!(ancestors, vec!["", "dir", "dir/sub"]);
+
+    let unprocessed_key = store::path_key(l.scope_key(), &store::fence_sk("dir"));
+    let unprocessed_sk = store::fence_sk("dir");
+    let expected_unprocessed = unprocessed_key.clone();
+    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, mut resp: BatchGetResp| {
+        let table = &mut resp.tables[0];
+        table.items.retain(|item| {
+            !matches!(
+                item.get("path_token"),
+                Some(AttributeValue::S(sk)) if sk == &unprocessed_sk
+            )
+        });
+        assert_eq!(
+            table.items.len(),
+            1,
+            "partial batch must still contain the valid returned root fence"
+        );
+        table.unprocessed_keys.push(expected_unprocessed.clone());
+        Ok(resp)
+    }));
+
+    // Direct fence load fails with the retryable busy error.
+    let err = store::load_fences(&tables, tid, l.scope_key(), &ancestors)
+        .expect_err("partial batch with unprocessed_keys must fail");
+    assert!(
+        matches!(err, Error::ResourceExhausted(_)) && err.is_backpressure(),
+        "expected retryable busy error, got: {err:?}"
+    );
+
+    // Lock acquisition must fail closed and attempt zero conditional lock writes.
+    r.transact_write_calls.store(0, Ordering::Release);
+    r.take_recorded_transact_writes();
+    let rejected = l
+        .lock(
+            &DavPath::new("/dir/sub").unwrap(),
+            Some("owner"),
+            None,
+            Some(Duration::from_secs(60)),
+            false,
+            false,
+        )
+        .await
+        .expect_err("partial ancestor fence batch must abort lock acquisition");
+    assert!(rejected.token.is_empty(), "read failure must fail closed");
+    assert_eq!(
+        r.transact_write_calls.load(Ordering::Acquire),
+        0,
+        "no conditional lock write may be attempted after an incomplete fence read"
+    );
+    assert!(r.take_recorded_transact_writes().is_empty());
+    assert_eq!(r.lock_count_in(Some(l.scope_key())), 0);
+
+    // Clear the partial-batch hook and repeat with a complete response.
+    r.set_batch_get_hook(None::<fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp>>);
+    let loaded = store::load_fences(&tables, tid, l.scope_key(), &ancestors).unwrap();
+    assert_eq!(
+        loaded,
+        BTreeMap::from([
+            (String::new(), (2, rev_root)),
+            ("dir".to_owned(), (5, rev_dir)),
+        ])
+    );
+
+    let created = acq(&l, "/dir/sub", "owner", Some(60), false).await;
+    assert_eq!(r.transact_write_calls.load(Ordering::Acquire), 1);
+    let writes = r.take_recorded_transact_writes();
+    assert_eq!(writes.len(), 1);
+    let actions = &writes[0].items;
+    assert_eq!(actions.len(), 4);
+
+    // Target fence ("dir/sub") was genuinely absent -> attribute_not_exists(scope_key), epoch 1.
+    assert!(actions.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::Put { item, condition, .. }
+            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("dir/sub")))
+                && item.get("epoch") == Some(&AttributeValue::N("1".to_owned()))
+                && condition.as_ref() == Some(&store::missing_condition())
+    )));
+    // Ancestor fences ("", "dir") must check the exact revisions returned by batch_get.
+    for (anc, expected_rev) in [("", rev_root), ("dir", rev_dir)] {
+        let expected_key = store::path_key(l.scope_key(), &store::fence_sk(anc));
+        let expected_cond = store::rev_condition(expected_rev);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action.as_ref(),
+                TransactWriteAction::ConditionCheck { key, condition, .. }
+                    if *key == expected_key && *condition == expected_cond
+            )),
+            "expected rev condition for ancestor '{anc}'"
+        );
+    }
+
+    // Subsequent lock on a child observes the newly created "dir/sub" fence revision as well.
+    let rev_sub_1 = ChunkId::from_bytes(&1u64.to_be_bytes());
+    r.transact_write_calls.store(0, Ordering::Release);
+    let _child = acq(&l, "/dir/sub/leaf", "owner", Some(60), false).await;
+    let writes = r.take_recorded_transact_writes();
+    assert_eq!(writes.len(), 1);
+    let sub_key = store::path_key(l.scope_key(), &store::fence_sk("dir/sub"));
+    assert!(writes[0].items.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::ConditionCheck { key, condition, .. }
+            if *key == sub_key && *condition == store::rev_condition(rev_sub_1)
+    )));
+    assert!(r.load_rec(&l, &created.token).is_some());
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn malformed_ancestor_fence_rows_return_corruption_even_with_valid_rows() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fence-corrupt");
+    let tables = r.client();
+    let tid = store::table_id(&tables).unwrap();
+    let scope_key = l.scope_key().to_owned();
+    let ttl = now() + 600;
+    let valid_root = fence_item(
+        &scope_key,
+        "",
+        3,
+        ChunkId::from_bytes(&3u64.to_be_bytes()),
+        ttl,
+    );
+    let valid_sub = fence_item(
+        &scope_key,
+        "dir/sub",
+        7,
+        ChunkId::from_bytes(&7u64.to_be_bytes()),
+        ttl,
+    );
+    let base_dir = || {
+        fence_item(
+            &scope_key,
+            "dir",
+            4,
+            ChunkId::from_bytes(&4u64.to_be_bytes()),
+            ttl,
+        )
+    };
+    let ancestors = store::ancestor_paths("dir/sub").unwrap();
+
+    let mut cases: Vec<(&str, Item, Option<&str>)> = Vec::new();
+
+    // Missing and malformed path_token.
+    let mut item = base_dir();
+    item.remove("path_token");
+    cases.push(("missing path_token", item, None));
+
+    let mut item = base_dir();
+    item.insert("path_token".to_owned(), AttributeValue::N("42".to_owned()));
+    cases.push(("wrong path_token type (N)", item, Some("42")));
+
+    let mut item = base_dir();
+    item.insert(
+        "path_token".to_owned(),
+        AttributeValue::B(b"f/dir".to_vec()),
+    );
+    cases.push(("wrong path_token type (B)", item, None));
+
+    for (label, bad_sk) in [
+        ("path_token without prefix", "dir"),
+        ("path_token lock prefix", "l/dir\0secret-tok"),
+        ("empty path_token", ""),
+        ("truncated fence prefix", "f"),
+        ("unexpected path_token not requested", "f/other-secret"),
+    ] {
+        let mut item = base_dir();
+        item.insert(
+            "path_token".to_owned(),
+            AttributeValue::S(bad_sk.to_owned()),
+        );
+        let secret = bad_sk.contains("secret").then_some(bad_sk);
+        cases.push((label, item, secret));
+    }
+
+    // Missing, wrong type, invalid text, and overflowing epoch.
+    let mut item = base_dir();
+    item.remove("epoch");
+    cases.push(("missing epoch", item, None));
+
+    for (label, bad_val) in [
+        ("epoch wrong type (S)", AttributeValue::S("4".to_owned())),
+        ("epoch wrong type (B)", AttributeValue::B(vec![4])),
+        ("epoch wrong type (Bool)", AttributeValue::Bool(true)),
+        ("epoch wrong type (Null)", AttributeValue::Null),
+    ] {
+        let mut item = base_dir();
+        item.insert("epoch".to_owned(), bad_val);
+        cases.push((label, item, None));
+    }
+
+    for (label, bad_num) in [
+        ("epoch empty text", ""),
+        ("epoch negative", "-1"),
+        ("epoch leading plus", "+1"),
+        ("epoch decimal", "1.5"),
+        ("epoch scientific", "1e2"),
+        ("epoch non-numeric text", "not-a-number-secret"),
+        ("epoch whitespace", " 1 "),
+        ("epoch u64 overflow", "18446744073709551616"),
+    ] {
+        let mut item = base_dir();
+        item.insert("epoch".to_owned(), AttributeValue::N(bad_num.to_owned()));
+        let secret =
+            (bad_num.contains("secret") || bad_num == "18446744073709551616").then_some(bad_num);
+        cases.push((label, item, secret));
+    }
+
+    // Missing, wrong type, and wrong length rev.
+    let mut item = base_dir();
+    item.remove("rev");
+    cases.push(("missing rev", item, None));
+
+    for (label, bad_rev) in [
+        (
+            "rev wrong type (S)",
+            AttributeValue::S("secret-rev".to_owned()),
+        ),
+        ("rev wrong type (N)", AttributeValue::N("1".to_owned())),
+        ("rev wrong type (Null)", AttributeValue::Null),
+        ("rev empty bytes", AttributeValue::B(Vec::new())),
+        (
+            "rev too short (31 bytes)",
+            AttributeValue::B(vec![0xab; 31]),
+        ),
+        ("rev too long (33 bytes)", AttributeValue::B(vec![0xab; 33])),
+    ] {
+        let mut item = base_dir();
+        item.insert("rev".to_owned(), bad_rev);
+        let secret = (label == "rev wrong type (S)").then_some("secret-rev");
+        cases.push((label, item, secret));
+    }
+
+    // Mismatched scope_key.
+    let mut item = base_dir();
+    item.insert(
+        "scope_key".to_owned(),
+        AttributeValue::S("other-scope-secret".to_owned()),
+    );
+    cases.push(("mismatched scope_key", item, Some("other-scope-secret")));
+
+    for (label, corrupt_item, secret) in cases {
+        let items = vec![valid_root.clone(), corrupt_item, valid_sub.clone()];
+        r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
+            Ok(BatchGetResp {
+                tables: vec![BatchGetTableItems {
+                    table_id: tid,
+                    items: items.clone(),
+                    unprocessed_keys: Vec::new(),
+                }],
+            })
+        }));
+
+        let err = store::load_fences(&tables, tid, &scope_key, &ancestors)
+            .expect_err(&format!("case '{label}' must fail with Corruption"));
+        assert!(
+            matches!(err, Error::Corruption(_)),
+            "case '{label}' expected Error::Corruption, got: {err:?}"
+        );
+        if let Some(secret) = secret {
+            assert!(
+                !err.to_string().contains(secret),
+                "case '{label}' must not leak raw payload in error: {err}"
+            );
+        }
+
+        // Also verify lock() fails closed with zero transactional writes.
+        r.transact_write_calls.store(0, Ordering::Release);
+        let rejected = l
+            .lock(
+                &DavPath::new("/dir/sub").unwrap(),
+                Some("owner"),
+                None,
+                Some(Duration::from_secs(60)),
+                false,
+                false,
+            )
+            .await
+            .expect_err(&format!("case '{label}' must abort lock()"));
+        assert!(rejected.token.is_empty(), "case '{label}' must fail closed");
+        assert_eq!(
+            r.transact_write_calls.load(Ordering::Acquire),
+            0,
+            "case '{label}' must not attempt transact_write"
+        );
+    }
+
+    // Duplicate path_token in the same batch must also fail with Corruption.
+    let dup_items = vec![valid_root.clone(), base_dir(), base_dir()];
+    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
+        Ok(BatchGetResp {
+            tables: vec![BatchGetTableItems {
+                table_id: tid,
+                items: dup_items.clone(),
+                unprocessed_keys: Vec::new(),
+            }],
+        })
+    }));
+    assert!(matches!(
+        store::load_fences(&tables, tid, &scope_key, &ancestors),
+        Err(Error::Corruption(_))
+    ));
+
+    // Wrong table count and mismatched table_id must fail with Corruption.
+    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
+        Ok(BatchGetResp { tables: Vec::new() })
+    }));
+    assert!(matches!(
+        store::load_fences(&tables, tid, &scope_key, &ancestors),
+        Err(Error::Corruption(_))
+    ));
+
+    r.set_batch_get_hook(Some(move |_req: &BatchGetReq, _resp: BatchGetResp| {
+        Ok(BatchGetResp {
+            tables: vec![BatchGetTableItems {
+                table_id: TableId(tid.0.wrapping_add(1)),
+                items: vec![valid_root.clone()],
+                unprocessed_keys: Vec::new(),
+            }],
+        })
+    }));
+    assert!(matches!(
+        store::load_fences(&tables, tid, &scope_key, &ancestors),
+        Err(Error::Corruption(_))
+    ));
+
+    r.set_batch_get_hook(None::<fn(&BatchGetReq, BatchGetResp) -> Result<BatchGetResp>>);
+    g.quiesce(Duration::from_secs(3)).await.unwrap();
+}
+
+#[tokio::test]
+async fn fence_reads_preserve_empty_input_absent_fences_and_valid_zero_epoch() {
+    let r = Arc::new(Records::default());
+    let g = gw(&r);
+    let l = bound(&g, "owner", "fence-valid-boundaries");
+    let tables = r.client();
+    let tid = store::table_id(&tables).unwrap();
+
+    // 1. Empty input returns an empty map without issuing a batch_get.
+    r.batch_get_calls.store(0, Ordering::Release);
+    let empty = store::load_fences(&tables, tid, l.scope_key(), &[]).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(r.batch_get_calls.load(Ordering::Acquire), 0);
+
+    // 2. Complete read where no fences exist returns an empty map (genuinely absent).
+    let absent_paths = store::ancestor_paths("fresh/path").unwrap();
+    let absent = store::load_fences(&tables, tid, l.scope_key(), &absent_paths).unwrap();
+    assert!(absent.is_empty());
+    assert_eq!(r.batch_get_calls.load(Ordering::Acquire), 1);
+
+    // 3. Valid zero epoch (e.g., produced when u64::MAX wraps to 0) is accepted and preserved.
+    let ttl = now() + 600;
+    let rev_max = ChunkId::from_bytes(&u64::MAX.to_be_bytes());
+    put_raw_item(
+        &r,
+        tid,
+        fence_item(l.scope_key(), "wrap", u64::MAX, rev_max, ttl),
+    );
+    let wrap_ancestors = store::ancestor_paths("wrap").unwrap();
+    let before_wrap = store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap();
+    assert_eq!(
+        before_wrap,
+        BTreeMap::from([("wrap".to_owned(), (u64::MAX, rev_max))])
+    );
+
+    // Acquiring a lock on "/wrap" wraps epoch u64::MAX -> 0 using rev_max.
+    r.take_recorded_transact_writes();
+    let wrap_lock = acq(&l, "/wrap", "owner", Some(60), false).await;
+    let writes = r.take_recorded_transact_writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].items.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::Put { item, condition, .. }
+            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("wrap")))
+                && item.get("epoch") == Some(&AttributeValue::N("0".to_owned()))
+                && condition.as_ref() == Some(&store::rev_condition(rev_max))
+    )));
+    l.unlock(&DavPath::new("/wrap").unwrap(), &wrap_lock.token)
+        .await
+        .unwrap();
+
+    // Reading the wrapped zero-epoch fence succeeds and returns (0, rev_zero).
+    let rev_zero = ChunkId::from_bytes(&0u64.to_be_bytes());
+    let after_wrap = store::load_fences(&tables, tid, l.scope_key(), &wrap_ancestors).unwrap();
+    assert_eq!(
+        after_wrap,
+        BTreeMap::from([("wrap".to_owned(), (0, rev_zero))])
+    );
+
+    // Subsequent lock on "/wrap" advances 0 -> 1 conditioned on rev_zero (not missing_condition).
+    r.take_recorded_transact_writes();
+    let _re_locked = acq(&l, "/wrap", "owner", Some(60), false).await;
+    let writes = r.take_recorded_transact_writes();
+    assert_eq!(writes.len(), 1);
+    assert!(writes[0].items.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::Put { item, condition, .. }
+            if item.get("path_token") == Some(&AttributeValue::S(store::fence_sk("wrap")))
+                && item.get("epoch") == Some(&AttributeValue::N("1".to_owned()))
+                && condition.as_ref() == Some(&store::rev_condition(rev_zero))
+    )));
+
+    // And an explicit zero-epoch ancestor fence is checked by revision (not missing) when locking a child.
+    let zero_child_rev = ChunkId::from_bytes(&0u64.to_be_bytes());
+    put_raw_item(
+        &r,
+        tid,
+        fence_item(l.scope_key(), "zero-anc", 0, zero_child_rev, ttl),
+    );
+    r.take_recorded_transact_writes();
+    let _child_lock = acq(&l, "/zero-anc/doc", "owner", Some(60), false).await;
+    let writes = r.take_recorded_transact_writes();
+    assert_eq!(writes.len(), 1);
+    let zero_anc_key = store::path_key(l.scope_key(), &store::fence_sk("zero-anc"));
+    assert!(writes[0].items.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::ConditionCheck { key, condition, .. }
+            if *key == zero_anc_key && *condition == store::rev_condition(zero_child_rev)
+    )));
+    // Root "" was genuinely absent -> checked with missing_condition().
+    let root_key = store::path_key(l.scope_key(), &store::fence_sk(""));
+    assert!(writes[0].items.iter().any(|action| matches!(
+        action.as_ref(),
+        TransactWriteAction::ConditionCheck { key, condition, .. }
+            if *key == root_key && *condition == store::missing_condition()
+    )));
+
     g.quiesce(Duration::from_secs(3)).await.unwrap();
 }
