@@ -45,7 +45,7 @@ fn retained_bytes(size: usize) -> usize {
     let mut total = 0;
     let mut rows = 0;
     *table.read_observer.lock() = Some(Box::new(move |projection, items| {
-        assert_eq!(projection, Some("pk,t,v,r,inc,exp_ms"));
+        assert_eq!(projection, Some("pk,t,v,r,inc,exp_ms,len,head,tail"));
         for item in items {
             assert!(!item.contains_key("val"));
             total += validated_item_bytes(item, MAX_ITEM_BYTES).unwrap_or_else(|e| panic!("{e}"));
@@ -113,7 +113,7 @@ fn hash_overwrites_and_deletes_read_only_fences_length_and_field_keys() {
             calls.fetch_add(1, SeqCst);
             assert!(items.iter().all(|i| i.len() == 1 && i.contains_key("sk")));
         } else {
-            assert_eq!(projection, Some("t,v,r,inc,exp_ms,len"));
+            assert_eq!(projection, Some("t,v,r,inc,exp_ms,len,head,tail"));
         }
     }));
     assert_eq!(
@@ -157,7 +157,7 @@ fn removal_projects_keys_through_chunks_and_unprocessed_retries() {
                         .all(|item| item.len() == 1 && item.contains_key("sk"))
                 );
             } else {
-                assert_eq!(projection, Some("t,v,r,inc,exp_ms,len"));
+                assert_eq!(projection, Some("t,v,r,inc,exp_ms,len,head,tail"));
             }
         }));
         let misses: Vec<_> = (1..MAX_BATCH_GET_ITEMS).map(|i| i.to_string()).collect();

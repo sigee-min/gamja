@@ -1826,7 +1826,6 @@ async fn bounded_working_set_cold_open_demand_paging_and_fifo_order() {
         visibility_timeout: 30,
         policy: None,
         redrive_policy: None,
-        dlq_target_arn: None,
         redrive_allow_policy: None,
         tags: std::collections::BTreeMap::new(),
         created_ts: clock.now_ms() / 1000,

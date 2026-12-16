@@ -80,8 +80,8 @@ pub fn resolve_pagerduty_routing_key<'a>(
         .data
         .get("routing_key")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| secret.filter(|s| !s.is_empty()))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| secret.filter(|s| !s.trim().is_empty()))
 }
 
 /// Shared derived envelope fields avoiding duplicated formatting boilerplate across targets.
@@ -239,8 +239,8 @@ impl TargetFormatter for TeamsFormatter {
 
 fn format_pagerduty_payload(event: &CloudEvent, secret: Option<&str>) -> Result<Value> {
     let env = EventEnvelope::new(event);
-    let routing_key =
-        resolve_pagerduty_routing_key(event, secret).unwrap_or("gamja-default-routing-key");
+    let routing_key = resolve_pagerduty_routing_key(event, secret)
+        .ok_or_else(|| HookError::InvalidArgument("missing PagerDuty routing key".into()))?;
     let action = if env.is_resolve() {
         "resolve"
     } else {

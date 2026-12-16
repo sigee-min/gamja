@@ -460,7 +460,8 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: unknown type"))?;
     let version = get_u64_attr(&item, ATTR_VERSION)?
         .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing version"))?;
-    let rev = get_u64_attr(&item, ATTR_REV)?.unwrap_or(1);
+    let rev = get_u64_attr(&item, ATTR_REV)?
+        .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing revision"))?;
     let incarnation = match item.get(ATTR_INCARNATION) {
         Some(AttributeValue::S(s)) if s.len() == 32 => u128::from_str_radix(s, 16)
             .map_err(|_| RespValue::error("ERR corrupt key metadata: invalid incarnation"))?,
@@ -476,9 +477,23 @@ pub fn parse_meta(mut item: Item) -> Result<KeyMeta, RespValue> {
         None => None,
         _ => return Err(RespValue::error("ERR corrupt key metadata: invalid value")),
     };
-    let head = get_i64_attr(&item, ATTR_HEAD)?.unwrap_or(0);
-    let tail = get_i64_attr(&item, ATTR_TAIL)?.unwrap_or(0);
-    let len = get_u64_attr(&item, ATTR_LEN)?.unwrap_or(0);
+    let (head, tail) = if kind == KeyType::List {
+        (
+            get_i64_attr(&item, ATTR_HEAD)?
+                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing head"))?,
+            get_i64_attr(&item, ATTR_TAIL)?
+                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing tail"))?,
+        )
+    } else {
+        (0, 0)
+    };
+    let len = match kind {
+        KeyType::String | KeyType::Deleted => 0,
+        KeyType::List | KeyType::Hash | KeyType::Set | KeyType::ZSet => {
+            get_u64_attr(&item, ATTR_LEN)?
+                .ok_or_else(|| RespValue::error("ERR corrupt key metadata: missing length"))?
+        }
+    };
     Ok(KeyMeta {
         kind,
         version,
@@ -615,3 +630,35 @@ pub fn normalize_range(start: i64, stop: i64, len: u64) -> Option<(usize, usize)
 
 #[cfg(test)]
 mod owned_values;
+
+#[test]
+fn metadata_requires_writer_fields_even_when_zero() {
+    for kind in [
+        KeyType::String,
+        KeyType::Deleted,
+        KeyType::List,
+        KeyType::Hash,
+        KeyType::Set,
+        KeyType::ZSet,
+    ] {
+        let mut meta = KeyMeta::fresh(kind, 0, None);
+        meta.rev = 0;
+        let item = meta_item("pk".into(), &mut meta);
+        assert_eq!(parse_meta(item.clone()), Ok(meta));
+        for field in [ATTR_REV, ATTR_HEAD, ATTR_TAIL, ATTR_LEN] {
+            if !item.contains_key(field) {
+                continue;
+            }
+            let mut bad = item.clone();
+            bad.remove(field);
+            assert!(parse_meta(bad.clone()).is_err(), "{kind:?} {field}");
+            for value in [
+                AttributeValue::S("0".into()),
+                AttributeValue::N("bad".into()),
+            ] {
+                bad.insert(field.into(), value);
+                assert!(parse_meta(bad.clone()).is_err(), "{kind:?} {field}");
+            }
+        }
+    }
+}

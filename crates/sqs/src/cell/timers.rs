@@ -162,7 +162,7 @@ impl QueueRuntime {
             return Ok(None);
         }
         if !is_move_claim
-            && let Some(ref rp) = queue.parsed_redrive_policy()
+            && let Some(rp) = queue.redrive_policy.as_ref()
             && stored.receive_count >= rp.max_receive_count
         {
             let mut shard = self.cells[cell_idx].lock();

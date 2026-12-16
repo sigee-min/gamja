@@ -224,7 +224,7 @@ impl SqsEngine {
                 continue;
             };
             if let Ok(Some(dlq_cand)) = rt.handle_timer_event(&queue, &entry)
-                && let Some(rp) = queue.parsed_redrive_policy()
+                && let Some(rp) = queue.redrive_policy.as_ref()
             {
                 let _ = self.redrive_to_dlq(&queue, &rt, &rp.dead_letter_target_arn, dlq_cand);
             }

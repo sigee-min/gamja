@@ -41,8 +41,13 @@ pub(crate) enum WriteErr {
 
 /// Columns required by parse_meta for liveness and conditional writes.
 pub(super) fn fence_columns() -> String {
-    use schema::{ATTR_EXP_MS, ATTR_INCARNATION, ATTR_REV, ATTR_TYPE, ATTR_VERSION};
-    format!("{ATTR_TYPE},{ATTR_VERSION},{ATTR_REV},{ATTR_INCARNATION},{ATTR_EXP_MS}")
+    use schema::{
+        ATTR_EXP_MS, ATTR_HEAD, ATTR_INCARNATION, ATTR_LEN, ATTR_REV, ATTR_TAIL, ATTR_TYPE,
+        ATTR_VERSION,
+    };
+    format!(
+        "{ATTR_TYPE},{ATTR_VERSION},{ATTR_REV},{ATTR_INCARNATION},{ATTR_EXP_MS},{ATTR_LEN},{ATTR_HEAD},{ATTR_TAIL}"
+    )
 }
 
 impl KvEngine {
@@ -81,14 +86,6 @@ impl KvEngine {
             .transpose()
     }
 
-    /// Read the collection length and CAS fence without fetching a string payload.
-    pub(super) fn get_collection_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
-        let projection = format!("{},{}", fence_columns(), schema::ATTR_LEN);
-        self.root_item(pk, Some(projection))?
-            .map(schema::parse_meta)
-            .transpose()
-    }
-
     /// Batch reads can span multiple snapshots. A no-op has no write CAS, so
     /// validate the original root with a consistent read before returning zero.
     pub(super) fn collection_unchanged(
@@ -96,7 +93,7 @@ impl KvEngine {
         pk: &str,
         original: Option<&KeyMeta>,
     ) -> Result<bool, RespValue> {
-        Ok(self.get_collection_meta(pk)?.as_ref() == original)
+        Ok(self.get_fence(pk)?.as_ref() == original)
     }
 
     pub(crate) fn get_raw_meta(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {

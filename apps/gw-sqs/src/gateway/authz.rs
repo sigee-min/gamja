@@ -7,8 +7,8 @@ use contracts::{
     authz::arn::normalize_account_to_namespace,
     iam_actions::sqs as iam,
     sqs::{
-        SqsError, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn, parse_queue_url_parts,
-        queue_gamja_arn,
+        SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, parse_queue_arn,
+        parse_queue_url_parts, queue_gamja_arn,
     },
 };
 use gateway_kit::security::FrontDoorTransport;
@@ -113,7 +113,10 @@ pub(crate) async fn authz_context(
                     ctx.resource_policy_namespace = Some(info.namespace);
                     target
                 }
-                Err(_) => parse_queue_url_parts(url, BACKEND_DEFAULT_NAMESPACE)?,
+                Err(err) if err.code == SqsErrorCode::NonExistentQueue => {
+                    parse_queue_url_parts(url, BACKEND_DEFAULT_NAMESPACE)?
+                }
+                Err(err) => return Err(err),
             }),
             None => None,
         },

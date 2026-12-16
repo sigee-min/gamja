@@ -1,16 +1,15 @@
 //! Queue & DLQ move-task record models, attribute parsing, and DynamoDB Item conversions.
 
+use contracts::authz::{PolicyKind, compile_policy};
 pub use contracts::sqs::{RedriveAllowPolicy, RedrivePolicy};
 use contracts::{
     sqs::{
-        DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MESSAGE_RETENTION_SECS, DEFAULT_VISIBILITY_TIMEOUT_SECS,
         EXTENDED_MAX_MESSAGE_SIZE, MAX_DELAY_SECS, MAX_VISIBILITY_TIMEOUT_SECS, MAX_WAIT_TIME_SECS,
         MIN_MESSAGE_SIZE, MIN_RETENTION_SECS, MessageMoveTaskInfo, SqsError, SqsResult,
-        canonical_queue_arn,
+        canonical_queue_arn, parse_queue_arn, parse_queue_url_parts,
     },
     table::{AttributeValue, ConditionExpr, Item},
 };
-use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// Persisted SQS queue metadata in `_gamja.sqs.queues`.
@@ -33,9 +32,8 @@ pub struct QueueRecord {
     pub receive_wait_time_seconds: u32,
     pub visibility_timeout: u32,
     pub policy: Option<String>,
-    pub redrive_policy: Option<String>,
-    pub dlq_target_arn: Option<String>,
-    pub redrive_allow_policy: Option<String>,
+    pub redrive_policy: Option<RedrivePolicy>,
+    pub redrive_allow_policy: Option<RedriveAllowPolicy>,
     pub tags: BTreeMap<String, String>,
     pub created_ts: u64,
     pub last_modified_ts: u64,
@@ -50,37 +48,21 @@ impl QueueRecord {
         format!("{pk}#{generation:016x}")
     }
 
-    pub fn parsed_redrive_policy(&self) -> Option<RedrivePolicy> {
-        self.redrive_policy
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-    }
-
-    pub fn parsed_redrive_allow_policy(&self) -> Option<RedriveAllowPolicy> {
-        self.redrive_allow_policy
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-    }
-
     pub(crate) fn render_redrive_attributes(
         &self,
         attrs: &mut BTreeMap<String, String>,
     ) -> SqsResult<()> {
-        if let Some(raw) = &self.redrive_policy {
-            let policy: RedrivePolicy = serde_json::from_str(raw)
-                .map_err(|_| SqsError::internal("invalid stored RedrivePolicy"))?;
-            attrs.insert("RedrivePolicy".into(), policy.wire_json()?);
+        if let Some(policy) = &self.redrive_policy {
+            attrs.insert("RedrivePolicy".into(), policy.clone().wire_json()?);
         }
-        if let Some(raw) = &self.redrive_allow_policy {
-            let policy: RedriveAllowPolicy = serde_json::from_str(raw)
-                .map_err(|_| SqsError::internal("invalid stored RedriveAllowPolicy"))?;
-            attrs.insert("RedriveAllowPolicy".into(), policy.wire_json()?);
+        if let Some(policy) = &self.redrive_allow_policy {
+            attrs.insert("RedriveAllowPolicy".into(), policy.clone().wire_json()?);
         }
         Ok(())
     }
 
     pub fn allows_redrive_from(&self, source_arn: &str) -> bool {
-        let Some(allow) = self.parsed_redrive_allow_policy() else {
+        let Some(allow) = &self.redrive_allow_policy else {
             return true;
         };
         match allow.redrive_permission.as_str() {
@@ -96,7 +78,7 @@ impl QueueRecord {
         }
     }
 
-    pub(crate) fn to_item(&self) -> Item {
+    pub(crate) fn to_item(&self) -> SqsResult<Item> {
         let mut item = BTreeMap::new();
         item.insert(
             "storage_key".into(),
@@ -156,18 +138,23 @@ impl QueueRecord {
             item.insert("policy".into(), AttributeValue::S(p.clone()));
         }
         if let Some(ref rp) = self.redrive_policy {
-            item.insert("redrive_policy".into(), AttributeValue::S(rp.clone()));
-        }
-        if let Some(ref dlq) = self.dlq_target_arn {
-            item.insert("dlq_target_arn".into(), AttributeValue::S(dlq.clone()));
+            item.insert(
+                "redrive_policy".into(),
+                AttributeValue::S(rp.canonical_json()?),
+            );
+            item.insert(
+                "dlq_target_arn".into(),
+                AttributeValue::S(rp.dead_letter_target_arn.clone()),
+            );
         }
         if let Some(ref rap) = self.redrive_allow_policy {
             item.insert(
                 "redrive_allow_policy".into(),
-                AttributeValue::S(rap.clone()),
+                AttributeValue::S(rap.canonical_json()?),
             );
         }
-        let tags_json = serde_json::to_string(&self.tags).unwrap_or_else(|_| "{}".to_owned());
+        let tags_json = serde_json::to_string(&self.tags)
+            .map_err(|_| SqsError::internal("serialize queue tags"))?;
         item.insert("tags_json".into(), AttributeValue::S(tags_json));
         item.insert(
             "created_ts".into(),
@@ -190,15 +177,33 @@ impl QueueRecord {
             "revision".into(),
             AttributeValue::N(self.revision.to_string()),
         );
-        item
+        Ok(item)
     }
 
     pub(crate) fn from_item(item: &Item) -> SqsResult<Self> {
-        let tags: BTreeMap<String, String> = attr_opt_str(item, "tags_json")
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let invalid = || SqsError::internal("invalid stored queue attributes");
+        let tags = serde_json::from_str(&attr_str(item, "tags_json")?).map_err(|_| invalid())?;
         let pk = attr_str(item, "pk")?;
-        let generation = version(item, "generation")?;
+        let generation = number(item, "generation")?;
+        let policy = attr_opt_str(item, "policy")?;
+        if let Some(raw) = &policy {
+            compile_policy(raw, PolicyKind::Resource).map_err(|_| invalid())?;
+        }
+        let redrive_policy = attr_opt_str(item, "redrive_policy")?
+            .as_deref()
+            .map(RedrivePolicy::parse_canonical)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let redrive_allow_policy = attr_opt_str(item, "redrive_allow_policy")?
+            .as_deref()
+            .map(RedriveAllowPolicy::parse_canonical)
+            .transpose()
+            .map_err(|_| invalid())?;
+        if attr_opt_str(item, "dlq_target_arn")?.as_ref()
+            != redrive_policy.as_ref().map(|rp| &rp.dead_letter_target_arn)
+        {
+            return Err(invalid());
+        }
         // Rows created before generation-scoped routing already own the bare
         // key. Keep that identity through edits, including the tombstone.
         let storage_key = match item.get("storage_key") {
@@ -210,44 +215,80 @@ impl QueueRecord {
             }
             _ => return Err(SqsError::internal("invalid queue storage identity")),
         };
-        Ok(Self {
+        let row = Self {
             pk,
             storage_key,
+            generation,
+            policy,
+            redrive_policy,
+            redrive_allow_policy,
+            tags,
             namespace: attr_str(item, "namespace")?,
             queue_name: attr_str(item, "queue_name")?,
             queue_arn: attr_str(item, "queue_arn")?,
             queue_url: attr_str(item, "queue_url")?,
-            fifo: attr_bool(item, "fifo", false),
-            content_based_dedup: attr_bool(item, "content_based_dedup", false),
-            dedup_scope: attr_opt_str(item, "dedup_scope").unwrap_or_else(|| "queue".to_owned()),
-            fifo_throughput_limit: attr_opt_str(item, "fifo_throughput_limit")
-                .unwrap_or_else(|| "perQueue".to_owned()),
-            delay_seconds: attr_u64(item, "delay_seconds", 0) as u32,
-            max_message_size: attr_u64(item, "max_message_size", DEFAULT_MAX_MESSAGE_SIZE as u64)
-                as usize,
-            message_retention_period: attr_u64(
-                item,
-                "message_retention_period",
-                DEFAULT_MESSAGE_RETENTION_SECS as u64,
-            ) as u32,
-            receive_wait_time_seconds: attr_u64(item, "receive_wait_time_seconds", 0) as u32,
-            visibility_timeout: attr_u64(
-                item,
-                "visibility_timeout",
-                DEFAULT_VISIBILITY_TIMEOUT_SECS as u64,
-            ) as u32,
-            policy: attr_opt_str(item, "policy"),
-            redrive_policy: attr_opt_str(item, "redrive_policy"),
-            dlq_target_arn: attr_opt_str(item, "dlq_target_arn"),
-            redrive_allow_policy: attr_opt_str(item, "redrive_allow_policy"),
-            tags,
-            created_ts: attr_u64(item, "created_ts", 0),
-            last_modified_ts: attr_u64(item, "last_modified_ts", 0),
-            last_purge_ms: attr_u64(item, "last_purge_ms", 0),
-            deleting: attr_bool(item, "deleting", false),
-            generation,
-            revision: version(item, "revision")?,
-        })
+            dedup_scope: attr_str(item, "dedup_scope")?,
+            fifo_throughput_limit: attr_str(item, "fifo_throughput_limit")?,
+            fifo: attr_bool(item, "fifo")?,
+            content_based_dedup: attr_bool(item, "content_based_dedup")?,
+            deleting: attr_bool(item, "deleting")?,
+            delay_seconds: number(item, "delay_seconds")?,
+            max_message_size: number(item, "max_message_size")?,
+            message_retention_period: number(item, "message_retention_period")?,
+            receive_wait_time_seconds: number(item, "receive_wait_time_seconds")?,
+            visibility_timeout: number(item, "visibility_timeout")?,
+            created_ts: number(item, "created_ts")?,
+            last_modified_ts: number(item, "last_modified_ts")?,
+            last_purge_ms: number(item, "last_purge_ms")?,
+            revision: number(item, "revision")?,
+        };
+        let (_, ns, name) = parse_queue_arn(&row.queue_arn).map_err(|_| invalid())?;
+        if ns != row.namespace
+            || name != row.queue_name
+            || row.pk != super::SqsCatalog::queue_pk(&ns, &name)
+            || parse_queue_url_parts(&row.queue_url, "root").map_err(|_| invalid())? != (ns, name)
+            || row.fifo != row.queue_name.ends_with(".fifo")
+            || (!row.fifo && row.content_based_dedup)
+            || !(matches!(row.dedup_scope.as_str(), "messageGroup" | "queue")
+                || !row.fifo && row.dedup_scope.is_empty())
+            || !(matches!(
+                row.fifo_throughput_limit.as_str(),
+                "perMessageGroupId" | "perQueue"
+            ) || !row.fifo && row.fifo_throughput_limit.is_empty())
+        {
+            return Err(invalid());
+        }
+        row.validate_limits().map_err(|_| invalid())?;
+        Ok(row)
+    }
+
+    fn validate_limits(&self) -> SqsResult<()> {
+        if self.delay_seconds > MAX_DELAY_SECS {
+            return Err(SqsError::invalid_attr_val("DelaySeconds must be 0..=900"));
+        }
+        if !(MIN_MESSAGE_SIZE..=EXTENDED_MAX_MESSAGE_SIZE).contains(&self.max_message_size) {
+            return Err(SqsError::invalid_attr_val(
+                "MaximumMessageSize out of range",
+            ));
+        }
+        if !(MIN_RETENTION_SECS..=contracts::sqs::validation::MAX_RETENTION_SECS)
+            .contains(&self.message_retention_period)
+        {
+            return Err(SqsError::invalid_attr_val(
+                "MessageRetentionPeriod must be 60..=1209600",
+            ));
+        }
+        if self.receive_wait_time_seconds > MAX_WAIT_TIME_SECS {
+            return Err(SqsError::invalid_attr_val(
+                "ReceiveMessageWaitTimeSeconds must be 0..=20",
+            ));
+        }
+        if self.visibility_timeout > MAX_VISIBILITY_TIMEOUT_SECS {
+            return Err(SqsError::invalid_attr_val(
+                "VisibilityTimeout must be 0..=43200",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -259,34 +300,15 @@ pub(crate) fn queue_not_exists_condition() -> ConditionExpr {
     }
 }
 
-// Rows predating a version field compare as zero only when it is absent.
-fn version(item: &Item, key: &str) -> SqsResult<u64> {
-    let invalid = || SqsError::internal("invalid queue version");
-    match item.get(key) {
-        None => Ok(0),
-        Some(AttributeValue::N(n)) => n.parse().map_err(|_| invalid()),
-        _ => Err(invalid()),
-    }
-}
-
 impl QueueRecord {
     pub(super) fn condition(&self) -> ConditionExpr {
         let mut clauses = vec!["attribute_exists(pk)".to_owned()];
         let mut values = BTreeMap::new();
         for (key, value) in [("generation", self.generation), ("revision", self.revision)] {
-            let equal = format!("{key} = :{key}");
-            clauses.push(if value == 0 {
-                format!("(attribute_not_exists({key}) OR {equal})")
-            } else {
-                equal
-            });
+            clauses.push(format!("{key} = :{key}"));
             values.insert(format!(":{key}"), AttributeValue::N(value.to_string()));
         }
-        clauses.push(if self.deleting {
-            "deleting = :state".into()
-        } else {
-            "(attribute_not_exists(deleting) OR deleting = :state)".into()
-        });
+        clauses.push("deleting = :state".into());
         values.insert(":state".into(), AttributeValue::Bool(self.deleting));
         ConditionExpr {
             expression: clauses.join(" AND "),
@@ -308,21 +330,15 @@ impl QueueRecord {
 
 pub(crate) fn move_task_from_item(item: &Item) -> SqsResult<MessageMoveTaskInfo> {
     Ok(MessageMoveTaskInfo {
-        task_handle: attr_opt_str(item, "task_handle"),
+        task_handle: Some(attr_str(item, "task_handle")?),
         status: attr_str(item, "status")?,
         source_arn: attr_str(item, "source_arn")?,
-        destination_arn: attr_opt_str(item, "destination_arn"),
-        max_number_of_messages_per_second: item.get("max_per_sec").and_then(|v| match v {
-            AttributeValue::N(n) => n.parse().ok(),
-            _ => None,
-        }),
-        approximate_number_of_messages_moved: attr_u64(item, "approx_moved", 0),
-        approximate_number_of_messages_to_move: item.get("approx_to_move").and_then(|v| match v {
-            AttributeValue::N(n) => n.parse().ok(),
-            _ => None,
-        }),
-        failure_reason: attr_opt_str(item, "failure_reason"),
-        started_timestamp: attr_u64(item, "started_ts", 0),
+        destination_arn: attr_opt_str(item, "destination_arn")?,
+        max_number_of_messages_per_second: optional_number(item, "max_per_sec")?,
+        approximate_number_of_messages_moved: number(item, "approx_moved")?,
+        approximate_number_of_messages_to_move: optional_number(item, "approx_to_move")?,
+        failure_reason: attr_opt_str(item, "failure_reason")?,
+        started_timestamp: number(item, "started_ts")?,
     })
 }
 
@@ -337,62 +353,37 @@ pub(crate) fn apply_attributes(
                 let n: u32 = v
                     .parse()
                     .map_err(|_| SqsError::invalid_attr_val("Invalid DelaySeconds"))?;
-                if n > MAX_DELAY_SECS {
-                    return Err(SqsError::invalid_attr_val("DelaySeconds must be 0..=900"));
-                }
                 rec.delay_seconds = n;
             }
             "MaximumMessageSize" => {
                 let n: usize = v
                     .parse()
                     .map_err(|_| SqsError::invalid_attr_val("Invalid MaximumMessageSize"))?;
-                if !(MIN_MESSAGE_SIZE..=EXTENDED_MAX_MESSAGE_SIZE).contains(&n) {
-                    return Err(SqsError::invalid_attr_val(
-                        "MaximumMessageSize out of range",
-                    ));
-                }
                 rec.max_message_size = n;
             }
             "MessageRetentionPeriod" => {
                 let n: u32 = v
                     .parse()
                     .map_err(|_| SqsError::invalid_attr_val("Invalid MessageRetentionPeriod"))?;
-                if !(MIN_RETENTION_SECS..=contracts::sqs::validation::MAX_RETENTION_SECS)
-                    .contains(&n)
-                {
-                    return Err(SqsError::invalid_attr_val(
-                        "MessageRetentionPeriod must be 60..=1209600",
-                    ));
-                }
                 rec.message_retention_period = n;
             }
             "ReceiveMessageWaitTimeSeconds" => {
                 let n: u32 = v.parse().map_err(|_| {
                     SqsError::invalid_attr_val("Invalid ReceiveMessageWaitTimeSeconds")
                 })?;
-                if n > MAX_WAIT_TIME_SECS {
-                    return Err(SqsError::invalid_attr_val(
-                        "ReceiveMessageWaitTimeSeconds must be 0..=20",
-                    ));
-                }
                 rec.receive_wait_time_seconds = n;
             }
             "VisibilityTimeout" => {
                 let n: u32 = v
                     .parse()
                     .map_err(|_| SqsError::invalid_attr_val("Invalid VisibilityTimeout"))?;
-                if n > MAX_VISIBILITY_TIMEOUT_SECS {
-                    return Err(SqsError::invalid_attr_val(
-                        "VisibilityTimeout must be 0..=43200",
-                    ));
-                }
                 rec.visibility_timeout = n;
             }
             "Policy" => {
                 if v.trim().is_empty() {
                     rec.policy = None;
                 } else {
-                    let _: Value = serde_json::from_str(v)
+                    compile_policy(v, PolicyKind::Resource)
                         .map_err(|_| SqsError::invalid_attr_val("Invalid Policy JSON"))?;
                     rec.policy = Some(v.clone());
                 }
@@ -400,19 +391,15 @@ pub(crate) fn apply_attributes(
             "RedrivePolicy" => {
                 if v.trim().is_empty() {
                     rec.redrive_policy = None;
-                    rec.dlq_target_arn = None;
                 } else {
-                    let rp = RedrivePolicy::parse_canonical(v)?;
-                    rec.dlq_target_arn = Some(rp.dead_letter_target_arn.clone());
-                    rec.redrive_policy = Some(rp.canonical_json()?);
+                    rec.redrive_policy = Some(RedrivePolicy::parse_canonical(v)?);
                 }
             }
             "RedriveAllowPolicy" => {
                 if v.trim().is_empty() {
                     rec.redrive_allow_policy = None;
                 } else {
-                    let rap = RedriveAllowPolicy::parse_canonical(v)?;
-                    rec.redrive_allow_policy = Some(rap.canonical_json()?);
+                    rec.redrive_allow_policy = Some(RedriveAllowPolicy::parse_canonical(v)?);
                 }
             }
             "FifoQueue" => {
@@ -455,7 +442,7 @@ pub(crate) fn apply_attributes(
             }
         }
     }
-    Ok(())
+    rec.validate_limits()
 }
 
 pub(crate) fn attributes_match_existing(
@@ -502,23 +489,170 @@ pub(crate) fn attr_str(item: &Item, k: &str) -> SqsResult<String> {
     }
 }
 
-fn attr_opt_str(item: &Item, k: &str) -> Option<String> {
+fn attr_opt_str(item: &Item, k: &str) -> SqsResult<Option<String>> {
+    item.get(k).map(|_| attr_str(item, k)).transpose()
+}
+
+fn optional_number<T: std::str::FromStr>(item: &Item, k: &str) -> SqsResult<Option<T>> {
+    item.get(k).map(|_| number(item, k)).transpose()
+}
+
+fn number<T: std::str::FromStr>(item: &Item, k: &str) -> SqsResult<T> {
+    let invalid = || SqsError::internal(format!("invalid numeric attr {k}"));
     match item.get(k) {
-        Some(AttributeValue::S(s)) => Some(s.clone()),
-        _ => None,
+        Some(AttributeValue::N(n)) => n.parse().map_err(|_| invalid()),
+        _ => Err(invalid()),
     }
 }
 
-fn attr_u64(item: &Item, k: &str, default: u64) -> u64 {
+fn attr_bool(item: &Item, k: &str) -> SqsResult<bool> {
     match item.get(k) {
-        Some(AttributeValue::N(n)) => n.parse().unwrap_or(default),
-        _ => default,
+        Some(AttributeValue::Bool(b)) => Ok(*b),
+        _ => Err(SqsError::internal(format!("invalid boolean attr {k}"))),
     }
 }
 
-fn attr_bool(item: &Item, k: &str, default: bool) -> bool {
-    match item.get(k) {
-        Some(AttributeValue::Bool(b)) => *b,
-        _ => default,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::SqsCatalog;
+    use contracts::{
+        sqs::{CreateQueueReq, SqsErrorCode},
+        table::{PutItemReq, ReturnValues, TablePort},
+        test_support::MemTable,
+    };
+    use std::sync::Arc;
+
+    #[test]
+    fn queue_writer_fields_are_required_before_mutation() -> SqsResult<()> {
+        let table = Arc::new(MemTable::new());
+        let catalog = SqsCatalog::new(
+            table.clone(),
+            table.clone(),
+            "us-east-1",
+            "https://sqs.test",
+        );
+        let table_id = catalog.ensure_tables()?.queues_id;
+        let mut row = catalog.new_queue(
+            &CreateQueueReq {
+                queue_name: "orders".into(),
+                ..Default::default()
+            },
+            "root",
+            false,
+        )?;
+        row.generation = 0;
+        row.revision = 0;
+        row.storage_key = QueueRecord::generation_key(&row.pk, 0);
+        let item = row.to_item()?;
+        assert_eq!(QueueRecord::from_item(&item)?, row);
+        let reject = |bad: &Item| {
+            assert!(
+                matches!(
+                    QueueRecord::from_item(bad),
+                    Err(SqsError {
+                        code: SqsErrorCode::InternalError,
+                        ..
+                    })
+                ),
+                "{bad:?}"
+            );
+        };
+        for field in item.keys().filter(|k| k.as_str() != "storage_key") {
+            let mut bad = item.clone();
+            bad.remove(field);
+            reject(&bad);
+            bad.insert(field.clone(), AttributeValue::B(vec![]));
+            reject(&bad);
+        }
+        for field in [
+            "policy",
+            "redrive_policy",
+            "redrive_allow_policy",
+            "dlq_target_arn",
+            "tags_json",
+            "dedup_scope",
+            "fifo_throughput_limit",
+            "queue_arn",
+            "queue_url",
+            "pk",
+        ] {
+            for value in [
+                AttributeValue::S("invalid".into()),
+                AttributeValue::Bool(false),
+            ] {
+                let mut bad = item.clone();
+                bad.insert(field.into(), value);
+                reject(&bad);
+            }
+        }
+        for (field, n) in [
+            ("generation", "bad"),
+            ("revision", "-1"),
+            ("delay_seconds", "4294967296"),
+            ("visibility_timeout", "43201"),
+            ("message_retention_period", "59"),
+            ("max_message_size", "0"),
+            ("receive_wait_time_seconds", "21"),
+        ] {
+            let mut bad = item.clone();
+            bad.insert(field.into(), AttributeValue::N(n.into()));
+            reject(&bad);
+        }
+        let redrive = serde_json::json!({
+            "deadLetterTargetArn":"arn:gamja:sqs:us-east-1:root:dlq", "maxReceiveCount":1
+        });
+        let deny = serde_json::json!({
+            "Version":"2012-10-17",
+            "Statement":[{"Effect":"Deny","Principal":"*","Action":"sqs:SendMessage","Resource":"*"}]
+        });
+        let attrs = BTreeMap::from([
+            ("RedrivePolicy".into(), redrive.to_string()),
+            (
+                "RedriveAllowPolicy".into(),
+                r#"{"redrivePermission":"denyAll"}"#.into(),
+            ),
+            ("Policy".into(), deny.to_string()),
+        ]);
+        apply_attributes(&mut row, &attrs, false)?;
+        let mut bad = row.to_item()?;
+        assert_eq!(QueueRecord::from_item(&bad)?, row);
+        bad.remove("dlq_target_arn");
+        reject(&bad);
+        let mut bad = row.to_item()?;
+        bad.insert("tags_json".into(), AttributeValue::S(r#"{"key":1}"#.into()));
+        table
+            .put_item(&PutItemReq {
+                table_id,
+                item: bad,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .map_err(SqsError::from_model_error)?;
+        let before = table.row_write_count(table_id);
+        assert_eq!(
+            catalog
+                .list_dlq_source_queues("arn:gamja:sqs:us-east-1:root:dlq", None, None)
+                .unwrap_err()
+                .code,
+            SqsErrorCode::InternalError
+        );
+        assert_eq!(
+            catalog
+                .list_queues("root", None, None, None)
+                .unwrap_err()
+                .code,
+            SqsErrorCode::InternalError
+        );
+        assert_eq!(
+            catalog.get_queue_by_arn(&row.queue_arn).unwrap_err().code,
+            SqsErrorCode::InternalError
+        );
+        assert_eq!(
+            catalog.record_purge(&row.pk, 1).unwrap_err().code,
+            SqsErrorCode::InternalError
+        );
+        assert_eq!(table.row_write_count(table_id), before);
+        Ok(())
     }
 }

@@ -65,7 +65,11 @@ impl Harness {
         );
         let now = 1_000_000;
         let mut queue = make_queue(name, fifo, now);
-        queue.redrive_policy = redrive_policy;
+        queue.redrive_policy = redrive_policy
+            .as_deref()
+            .map(contracts::sqs::RedrivePolicy::parse_canonical)
+            .transpose()
+            .unwrap();
         Self {
             _dir: dir,
             store,
@@ -161,7 +165,6 @@ fn make_queue(name: &str, fifo: bool, now_ms: u64) -> QueueRecord {
         visibility_timeout: VIS_SECS,
         policy: None,
         redrive_policy: None,
-        dlq_target_arn: None,
         redrive_allow_policy: None,
         tags: BTreeMap::new(),
         created_ts: now_ms / 1000,

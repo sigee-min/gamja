@@ -80,13 +80,19 @@ struct EsmRow {
 
 fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
     let owner = match item.get(LEASE_OWNER_ATTR) {
-        Some(AttributeValue::S(s)) if !s.is_empty() => Some(s.clone()),
-        _ => None,
+        Some(AttributeValue::S(s)) if s.is_empty() => None,
+        Some(AttributeValue::S(s)) if !s.trim().is_empty() => Some(s.clone()),
+        _ => return Err(service_error("invalid lease owner")),
     };
     let expires_at_ms = match item.get(LEASE_EXPIRES_ATTR) {
-        Some(AttributeValue::N(n)) => n.parse::<u64>().unwrap_or(0),
-        _ => 0,
+        Some(AttributeValue::N(n)) => n
+            .parse::<u64>()
+            .map_err(|_| service_error("invalid lease expiry"))?,
+        _ => return Err(service_error("invalid lease expiry")),
     };
+    if owner.is_none() && expires_at_ms != 0 {
+        return Err(service_error("lease expiry without owner"));
+    }
     let pending_schedule = match item.get(PENDING_SCHEDULE_ATTR) {
         Some(AttributeValue::S(payload)) => {
             Some(serde_json::from_str(payload).map_err(service_error)?)
@@ -451,6 +457,9 @@ impl PlatformFunctionMetadataStore {
         now_ms: u64,
         ttl_ms: u64,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
+        if owner.trim().is_empty() {
+            return Err(FunctionError::invalid("missing lease owner"));
+        }
         self.retry(|| {
             let Some(mut old) = self.read_esm_row(namespace, uuid)? else {
                 return Ok(Some(None));

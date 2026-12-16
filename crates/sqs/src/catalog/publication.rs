@@ -119,7 +119,7 @@ impl SqsEngine {
         }
         let action = TransactWriteAction::Put {
             table_id: self.catalog.ensure_tables()?.queues_id,
-            item: row.to_item(),
+            item: row.to_item()?,
             condition: Some(guard),
         };
         Ok((row, action))

@@ -62,7 +62,6 @@ fn make_queue(name: &str, fifo: bool, retention_secs: u32, now_ms: u64) -> Queue
         visibility_timeout: 30,
         policy: None,
         redrive_policy: None,
-        dlq_target_arn: None,
         redrive_allow_policy: None,
         tags: BTreeMap::new(),
         created_ts: now_ms / 1000,
