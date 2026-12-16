@@ -47,6 +47,7 @@ struct CrashInjectTable {
     fail_from_tx: AtomicUsize,
     pause_on_commit: parking_lot::Mutex<Option<CommitPause>>,
     pause_on_batch_get: parking_lot::Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>,
+    batch_get_limit: AtomicUsize,
 }
 
 impl CrashInjectTable {
@@ -58,7 +59,12 @@ impl CrashInjectTable {
             fail_from_tx: AtomicUsize::new(fail_from_tx),
             pause_on_commit: parking_lot::Mutex::new(None),
             pause_on_batch_get: parking_lot::Mutex::new(None),
+            batch_get_limit: AtomicUsize::new(usize::MAX),
         })
+    }
+
+    fn set_batch_get_limit(&self, limit: usize) {
+        self.batch_get_limit.store(limit, Ordering::SeqCst);
     }
 
     fn committed(&self) -> usize {
@@ -87,7 +93,22 @@ impl contracts::test_support::TestTablePort for CrashInjectTable {
         Some(self.inner.as_ref())
     }
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
-        let resp = self.inner.batch_get(req)?;
+        let limit = self.batch_get_limit.load(Ordering::SeqCst);
+        let resp = if limit == usize::MAX {
+            self.inner.batch_get(req)?
+        } else {
+            let mut partial_req = req.clone();
+            let mut deferred = Vec::with_capacity(partial_req.tables.len());
+            for entry in &mut partial_req.tables {
+                let split = limit.min(entry.keys.len());
+                deferred.push(entry.keys.split_off(split));
+            }
+            let mut resp = self.inner.batch_get(&partial_req)?;
+            for (table, unprocessed) in resp.tables.iter_mut().zip(deferred) {
+                table.unprocessed_keys.extend(unprocessed);
+            }
+            resp
+        };
         let pause = self.pause_on_batch_get.lock().take();
         if let Some((reached, resume)) = pause {
             reached.wait();
@@ -1221,4 +1242,221 @@ fn multipart_requires_persisted_keys() {
         expected: None,
     };
     assert_required_keys(&metadata, &[], &["completion", "failure"]);
+}
+
+#[test]
+fn incomplete_quota_batch_get_returns_retryable_error_and_complete_read_counts_once() {
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_spool_bytes = 64 * SESSION_CHARGE;
+    let setup_table = CrashInjectTable::new(mem.clone(), MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let setup_gw = build_gateway(setup_table, parts.clone(), max_spool_bytes, 64);
+    seed_stripes(
+        &setup_gw.state,
+        &[(0, 2, 2 * SESSION_CHARGE), (40, 3, 3 * SESSION_CHARGE)],
+    );
+    drop(setup_gw);
+
+    let table = CrashInjectTable::new(mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw = build_gateway(table.clone(), parts, max_spool_bytes, 64);
+    assert_eq!(gw.state.quota.durable(), 5 * SESSION_CHARGE);
+
+    // Return stripes 0..32 and leave stripes 32..64 (including nonzero stripe 40) unprocessed.
+    table.set_batch_get_limit(32);
+
+    let read_err = read_quota(&gw.state.s3_tables)
+        .expect_err("incomplete batch_get must not return undercounted totals");
+    assert_eq!(read_err.kind(), model::ErrorKind::ResourceExhausted);
+    assert!(read_err.is_backpressure());
+
+    let avail_err = quota::available_creates(&gw.state)
+        .expect_err("available_creates must fail with retryable SlowDown on incomplete read");
+    assert_eq!(avail_err.code(), &S3ErrorCode::SlowDown);
+
+    assert!(
+        !reconcile_durable_quota(&gw.state),
+        "reconcile_durable_quota must reject incomplete snapshots"
+    );
+    assert_eq!(
+        gw.state.quota.durable(),
+        5 * SESSION_CHARGE,
+        "incomplete snapshot must not overwrite durable quota with an undercount"
+    );
+
+    // A complete subsequent read counts every stripe exactly once.
+    table.set_batch_get_limit(usize::MAX);
+    assert_eq!(
+        read_quota(&gw.state.s3_tables).unwrap(),
+        (5, 5 * SESSION_CHARGE)
+    );
+    let stripes = read_quota_stripes(&gw.state.s3_tables).unwrap();
+    assert_eq!(stripes[0], (2, 2 * SESSION_CHARGE));
+    assert_eq!(stripes[40], (3, 3 * SESSION_CHARGE));
+    for (idx, &(s, b)) in stripes.iter().enumerate() {
+        if idx != 0 && idx != 40 {
+            assert_eq!((s, b), (0, 0), "unexpected nonzero stripe {idx}");
+        }
+    }
+    assert!(reconcile_durable_quota(&gw.state));
+    assert_eq!(gw.state.quota.durable(), 5 * SESSION_CHARGE);
+}
+
+#[test]
+fn incomplete_quota_batch_get_blocks_reservation_and_refund_without_using_partial_totals() {
+    // 1. Reservation path: max_uploads=3, stripes 2 and 3 already hold 2 slots total.
+    //    Requesting 2 slots skips the single-stripe fast path (cap per stripe = 1) and reads
+    //    stripes. Hiding stripes 2..64 previously undercounted usage as 0 and over-admitted.
+    let mem = Arc::new(MemTable::new());
+    let parts = in_memory_persistent_state().parts;
+    let max_spool_bytes = 3 * SESSION_CHARGE;
+    let table = CrashInjectTable::new(mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let gw = build_gateway(table.clone(), parts.clone(), max_spool_bytes, 3);
+    seed_stripes(&gw.state, &[(2, 1, SESSION_CHARGE), (3, 1, SESSION_CHARGE)]);
+    assert_eq!(
+        read_quota(&gw.state.s3_tables).unwrap(),
+        (2, 2 * SESSION_CHARGE)
+    );
+
+    let committed_before = table.committed();
+    table.set_batch_get_limit(2);
+    let charge_err = charge_with_tx_limit(
+        &gw.state,
+        2,
+        2 * SESSION_CHARGE,
+        Vec::new(),
+        MAX_TRANSACT_WRITE_ITEMS,
+    )
+    .expect_err("reservation must reject incomplete snapshot instead of over-admitting");
+    assert_eq!(charge_err.code(), &S3ErrorCode::SlowDown);
+    assert_eq!(
+        table.committed(),
+        committed_before,
+        "incomplete snapshot must not commit any stripe or reservation write"
+    );
+
+    // Complete read sees the true total (2, 2*SESSION_CHARGE): requesting 2 still exceeds max 3,
+    // while requesting 1 succeeds and reaches exact max (3, 3*SESSION_CHARGE).
+    table.set_batch_get_limit(usize::MAX);
+    assert_eq!(
+        read_quota(&gw.state.s3_tables).unwrap(),
+        (2, 2 * SESSION_CHARGE)
+    );
+    let over_err = charge_with_tx_limit(
+        &gw.state,
+        2,
+        2 * SESSION_CHARGE,
+        Vec::new(),
+        MAX_TRANSACT_WRITE_ITEMS,
+    )
+    .expect_err("complete read must enforce quota limit");
+    assert_eq!(over_err.code(), &S3ErrorCode::SlowDown);
+    charge_with_tx_limit(
+        &gw.state,
+        1,
+        SESSION_CHARGE,
+        Vec::new(),
+        MAX_TRANSACT_WRITE_ITEMS,
+    )
+    .unwrap();
+    assert_eq!(
+        read_quota(&gw.state.s3_tables).unwrap(),
+        (3, 3 * SESSION_CHARGE)
+    );
+
+    // 2. Refund path: nonzero stripe 40 backs both an expired ChargeReservation and an aborting
+    //    upload. Hiding stripes 32..64 must return retryable SlowDown (not InternalError
+    //    underflow) without mutating stripes or finalizing targets.
+    let refund_mem = Arc::new(MemTable::new());
+    let refund_table = CrashInjectTable::new(refund_mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let refund_gw = build_gateway(refund_table.clone(), parts, 64 * SESSION_CHARGE, 64);
+    seed_stripes(&refund_gw.state, &[(40, 2, 2 * SESSION_CHARGE)]);
+
+    let res_id = hex_id(0x0026_7601);
+    let reservation = ChargeReservation {
+        id: res_id.clone(),
+        slots: 1,
+        bytes: SESSION_CHARGE,
+        touched: 1_700_000_000,
+        owner: "crashed-peer".to_owned(),
+        lease_expires_ms: 1,
+        refunded: RefundProgress::default(),
+    };
+    let (res_item, _) = build_multipart_item(
+        MP_PK_CHARGE,
+        &res_id,
+        &encode(&reservation).unwrap(),
+        Some(1_700_003_600),
+    )
+    .unwrap();
+    transact(
+        &refund_gw.state,
+        vec![TransactWriteAction::Put {
+            table_id: refund_gw.state.s3_tables.multipart,
+            item: res_item,
+            condition: None,
+        }],
+    )
+    .unwrap();
+
+    let upload_id = hex_id(0x0026_7602);
+    let upload = sample_upload(&upload_id, Phase::Aborting, None);
+    persist_upload_and_gc(&refund_gw.state, &upload, true);
+
+    let refund_committed_before = refund_table.committed();
+    refund_table.set_batch_get_limit(32);
+
+    let res_err =
+        recover_charge_reservation_at(&refund_gw.state, &res_id, 10_000, MAX_TRANSACT_WRITE_ITEMS)
+            .expect_err("charge reservation refund must reject incomplete snapshot");
+    assert_eq!(res_err.code(), &S3ErrorCode::SlowDown);
+
+    let mut remaining = 8;
+    let reap_err = reap_upload_with_tx_limit(
+        &refund_gw.state,
+        &upload_id,
+        &mut remaining,
+        MAX_TRANSACT_WRITE_ITEMS,
+    )
+    .expect_err("aborting upload refund must reject incomplete snapshot");
+    assert_eq!(reap_err.code(), &S3ErrorCode::SlowDown);
+
+    assert_eq!(
+        refund_table.committed(),
+        refund_committed_before,
+        "incomplete refund snapshot must not commit any transaction"
+    );
+    assert!(
+        load_charge_reservation(&refund_gw.state, &res_id)
+            .unwrap()
+            .is_some(),
+        "reservation must remain durable for retry"
+    );
+    assert!(
+        load_upload_raw(&refund_gw.state, &upload_id)
+            .unwrap()
+            .is_some(),
+        "aborting upload must remain durable for retry"
+    );
+
+    // Complete subsequent read sees the exact balance once and both refunds complete cleanly.
+    refund_table.set_batch_get_limit(usize::MAX);
+    assert_eq!(
+        read_quota(&refund_gw.state.s3_tables).unwrap(),
+        (2, 2 * SESSION_CHARGE)
+    );
+    assert!(
+        recover_charge_reservation_at(&refund_gw.state, &res_id, 10_000, MAX_TRANSACT_WRITE_ITEMS)
+            .unwrap()
+    );
+    let mut remaining = 8;
+    assert!(
+        reap_upload_with_tx_limit(
+            &refund_gw.state,
+            &upload_id,
+            &mut remaining,
+            MAX_TRANSACT_WRITE_ITEMS
+        )
+        .unwrap()
+    );
+    assert_eq!(read_quota(&refund_gw.state.s3_tables).unwrap(), (0, 0));
 }

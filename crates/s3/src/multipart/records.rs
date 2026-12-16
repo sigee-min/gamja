@@ -91,20 +91,35 @@ pub(super) fn read_quota_stripes(tables: &S3Tables) -> model::Result<[(u64, u64)
             consistent_read: true,
         }],
     })?;
+    let [entry] = <[_; 1]>::try_from(resp.tables)
+        .map_err(|_| model::Error::corruption("invalid S3 quota snapshot table count"))?;
+    if entry.table_id != tables.multipart {
+        return Err(model::Error::corruption(
+            "mismatched S3 quota snapshot table",
+        ));
+    }
+    if !entry.unprocessed_keys.is_empty() {
+        return Err(model::Error::resource_exhausted(
+            "incomplete S3 multipart quota snapshot",
+        ));
+    }
     let mut stripes = [(0u64, 0u64); QUOTA_STRIPES];
-    for entry in resp.tables {
-        for item in entry.items {
-            let Some(AttributeValue::S(pk)) = item.get("pk") else {
-                continue;
-            };
-            let Some(idx) = parse_stripe_index(pk) else {
-                continue;
-            };
-            stripes[idx] = (
-                read_u64_attr(&item, "slots")?,
-                read_u64_attr(&item, "bytes")?,
-            );
+    let mut seen = [false; QUOTA_STRIPES];
+    for item in entry.items {
+        let Some(AttributeValue::S(pk)) = item.get("pk") else {
+            continue;
+        };
+        let Some(idx) = parse_stripe_index(pk) else {
+            continue;
+        };
+        if seen[idx] {
+            return Err(model::Error::corruption("duplicate S3 quota stripe"));
         }
+        seen[idx] = true;
+        stripes[idx] = (
+            read_u64_attr(&item, "slots")?,
+            read_u64_attr(&item, "bytes")?,
+        );
     }
     Ok(stripes)
 }
