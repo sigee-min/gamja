@@ -100,7 +100,7 @@ fn test_data_api_app_with_max_active(
         Arc::new(RdsDataVerifier::new("us-east-1", 300, None)),
         None,
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x33u8; 32]),
             plane,
             max_body_bytes,

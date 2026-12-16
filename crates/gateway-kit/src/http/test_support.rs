@@ -469,8 +469,8 @@ pub fn data_request(
 
 pub fn execute_body(sql: &str) -> serde_json::Value {
     serde_json::json!({
-        "resourceArn": "arn:aws:rds:us-east-1:123456789012:cluster:default",
-        "secretArn": "arn:aws:secretsmanager:us-east-1:123456789012:secret:db-cred",
+        "resourceArn": "arn:aws:rds:us-east-1:000000000000:cluster:default",
+        "secretArn": "arn:aws:secretsmanager:us-east-1:000000000000:secret:db-cred",
         "database": "postgres",
         "sql": sql,
         "includeResultMetadata": true

@@ -62,8 +62,13 @@ async fn result_cap<const TOTAL_ROWS: usize>() {
     const RDB_ROW_PREFIX: &[u8] = b"\x83rdb/r";
     const ROW_BODY: &[u8] = b"fixture";
 
-    let stack =
-        LiveRdbStack::start_with_shards_and_tuning(None, 4, Some(512 * 1024 * 1024), Some(0)).await;
+    let stack = LiveRdbStack::data_api_with_tuning(
+        4,
+        "arn:aws:secretsmanager:us-east-1:000000000000:secret:db-cred",
+        Some(512 * 1024 * 1024),
+        Some(0),
+    )
+    .await;
     let authority = stack.authority();
     let (ak, sk) = mint_akia_key(&authority, "rdb-cap-tester", DATA_API_ALLOW_POLICY).await;
     authority.authorizer().record_security_sync();

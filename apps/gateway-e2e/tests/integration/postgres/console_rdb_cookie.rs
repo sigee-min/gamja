@@ -176,7 +176,7 @@ async fn check_denied_rollback(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn portal_cookie_rdb_role_intersection() -> Result<()> {
-    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let stack = LiveRdbStack::data_api(4, SECRET).await;
     seed(&stack).await;
     let paths = Arc::new(Mutex::new(Vec::new()));
     let data = edge(

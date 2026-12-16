@@ -38,6 +38,8 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+mod binding;
+
 struct FixedClock(u64);
 
 impl model::time::Clock for FixedClock {
@@ -48,12 +50,14 @@ impl model::time::Clock for FixedClock {
 
 struct StubRdbPort {
     next_tx: AtomicU64,
+    calls: parking_lot::Mutex<Vec<RdbSessionContext>>,
 }
 
 impl StubRdbPort {
     fn new() -> Self {
         Self {
             next_tx: AtomicU64::new(1),
+            calls: Default::default(),
         }
     }
 }
@@ -61,10 +65,11 @@ impl StubRdbPort {
 impl RdbPort for StubRdbPort {
     fn execute_statement<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _sql: &'a str,
         _params: &'a [RdbValue],
     ) -> RdbFuture<'a, RdbQueryResult> {
+        self.calls.lock().push(session.clone());
         Box::pin(async {
             Ok(RdbQueryResult {
                 columns: vec![],
@@ -89,19 +94,21 @@ impl RdbPort for StubRdbPort {
 
     fn batch_execute<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _sql: &'a str,
         _param_sets: &'a [Vec<RdbValue>],
     ) -> RdbFuture<'a, RdbBatchExecuteResp> {
-        Box::pin(async { Err(RdbError::internal("unused")) })
+        self.calls.lock().push(session.clone());
+        Box::pin(async { Ok(RdbBatchExecuteResp { results: vec![] }) })
     }
 
     fn begin_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _isolation: RdbIsolationLevel,
         _read_only: bool,
     ) -> RdbFuture<'a, RdbBeginTxResp> {
+        self.calls.lock().push(session.clone());
         Box::pin(async move {
             let id = self.next_tx.fetch_add(1, Ordering::Relaxed);
             Ok(RdbBeginTxResp { tx_id: RdbTxId(id) })
@@ -110,17 +117,19 @@ impl RdbPort for StubRdbPort {
 
     fn commit_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
+        self.calls.lock().push(session.clone());
         Box::pin(async { Ok(()) })
     }
 
     fn rollback_tx<'a>(
         &'a self,
-        _session: &'a RdbSessionContext,
+        session: &'a RdbSessionContext,
         _tx_id: RdbTxId,
     ) -> RdbFuture<'a, ()> {
+        self.calls.lock().push(session.clone());
         Box::pin(async { Ok(()) })
     }
 
@@ -143,35 +152,53 @@ impl RdbPort for StubRdbPort {
 
     fn get_role_auth_info<'a>(
         &'a self,
-        _cluster: &'a str,
-        _role_name: &'a str,
+        cluster: &'a str,
+        role: &'a str,
     ) -> RdbFuture<'a, RdbRoleAuthInfo> {
-        Box::pin(async {
+        assert!(matches!(cluster, "orders" | "default"));
+        let verifier = |password| {
+            contracts::rdb::ScramVerifier::from_password_with_salt(password, b"fixture-salt", 4096)
+                .format()
+        };
+        Box::pin(async move {
             Ok(RdbRoleAuthInfo {
-                role_name: "postgres".into(),
-                can_login: true,
-                is_superuser: true,
+                role_name: if role == "mismatch" { "other" } else { role }.into(),
+                can_login: role != "disabled",
+                is_superuser: false,
                 has_rds_iam: false,
-                scram_verifier: Some(contracts::rdb::hash_scram_sha256("pw").unwrap()),
+                scram_verifier: match role {
+                    "absent" => None,
+                    "malformed" => Some("invalid".into()),
+                    "wrong" => Some(verifier("different")),
+                    _ => Some(verifier("fixture-password")),
+                },
             })
         })
     }
 }
 
-struct StubSecretResolver;
+pub(super) struct StubSecretResolver;
 
 impl SecretResolver for StubSecretResolver {
     fn resolve_db_secret<'a>(
         &'a self,
-        _secret_arn: &'a str,
+        secret_arn: &'a str,
         _creds: &'a SecretLookupCreds,
     ) -> Pin<
         Box<dyn Future<Output = std::result::Result<ResolvedDbSecret, DataApiError>> + Send + 'a>,
     > {
-        Box::pin(async {
+        Box::pin(async move {
+            let role = secret_arn
+                .rsplit(['/', ':'])
+                .next()
+                .unwrap()
+                .trim_start_matches("app-");
+            if role == "unresolved" {
+                return Err(DataApiError::access_denied("secret unavailable"));
+            }
             Ok(ResolvedDbSecret {
-                username: "postgres".into(),
-                password: Zeroizing::new("pw".into()),
+                username: role.into(),
+                password: Zeroizing::new("fixture-password".into()),
             })
         })
     }
@@ -277,7 +304,7 @@ async fn cp_dp_preauth_isolation_metrics_and_drain() {
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
         Some(Arc::new(StubSecretResolver)),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x42u8; 32]),
             plane: Arc::clone(&plane),
             max_body_bytes: 64 * 1024,
@@ -592,7 +619,7 @@ async fn cp_and_dp_rate_exhaustion_never_starve_opposite_plane() {
             )),
             Some(Arc::new(StubSecretResolver)),
             DataApiOptions {
-                default_cluster: "default".into(),
+                cluster: "default".into(),
                 tx_token_key: Zeroizing::new([0x44u8; 32]),
                 plane: Arc::clone(&plane),
                 max_body_bytes: 64 * 1024,
@@ -643,7 +670,7 @@ async fn live_cp_revocation_rejects_commit_transaction_immediately_at_t0() {
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(gw_auth))),
         Some(Arc::new(StubSecretResolver)),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x43u8; 32]),
             plane,
             max_body_bytes: 64 * 1024,

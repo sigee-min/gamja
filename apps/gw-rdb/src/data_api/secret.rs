@@ -116,32 +116,31 @@ pub async fn resolve_and_verify_db_user(
     cluster: &str,
     secret_arn: &str,
     creds: &SecretLookupCreds,
-) -> std::result::Result<Option<String>, DataApiError> {
-    let Some(resolver) = resolver else {
-        return Ok(None);
-    };
+) -> std::result::Result<String, DataApiError> {
+    let resolver = resolver
+        .ok_or_else(|| DataApiError::access_denied("database secret resolver is not configured"))?;
     let secret = resolver.resolve_db_secret(secret_arn, creds).await?;
     let role = backend
         .get_role_auth_info(cluster, &secret.username)
         .await
         .map_err(|_| DataApiError::access_denied("database role from secretArn does not exist"))?;
-    if !role.can_login {
-        return Err(DataApiError::access_denied(format!(
-            "database role '{}' is not permitted to log in",
-            role.role_name
-        )));
+    if role.role_name != secret.username || !role.can_login {
+        return Err(DataApiError::access_denied(
+            "database role is not permitted to log in",
+        ));
     }
-    if let Some(ref scram_raw) = role.scram_verifier {
-        let verifier = ScramVerifier::parse(scram_raw).map_err(|_| {
-            DataApiError::access_denied("malformed SCRAM verifier for secretArn role")
-        })?;
-        if !verifier.verify_cleartext(&secret.password) {
-            return Err(DataApiError::access_denied(
-                "invalid database credentials in secretArn",
-            ));
-        }
+    let raw = role
+        .scram_verifier
+        .as_deref()
+        .ok_or_else(|| DataApiError::access_denied("database role has no SCRAM verifier"))?;
+    let verifier = ScramVerifier::parse(raw)
+        .map_err(|_| DataApiError::access_denied("malformed SCRAM verifier for secretArn role"))?;
+    if !verifier.verify_cleartext(&secret.password) {
+        return Err(DataApiError::access_denied(
+            "invalid database credentials in secretArn",
+        ));
     }
-    Ok(Some(role.role_name))
+    Ok(role.role_name)
 }
 
 #[derive(Deserialize)]

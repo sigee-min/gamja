@@ -53,7 +53,7 @@ use zeroize::Zeroizing;
 
 /// Runtime options for [`RdsDataApiApp`].
 pub struct DataApiOptions {
-    pub default_cluster: String,
+    pub cluster: String,
     pub tx_token_key: Zeroizing<[u8; 32]>,
     pub plane: Arc<PlaneIsolation>,
     pub max_body_bytes: usize,
@@ -67,7 +67,7 @@ pub struct RdsDataApiApp {
     backend: Arc<dyn RdbPort>,
     verifier: Arc<RdsDataVerifier>,
     secret_resolver: Option<Arc<dyn SecretResolver>>,
-    default_cluster: String,
+    cluster: String,
     tx_token_key: Zeroizing<[u8; 32]>,
     plane: Arc<PlaneIsolation>,
     body_budget: Arc<BodyByteBudget>,
@@ -91,7 +91,7 @@ impl RdsDataApiApp {
             backend,
             verifier,
             secret_resolver,
-            default_cluster: options.default_cluster,
+            cluster: options.cluster,
             tx_token_key: options.tx_token_key,
             plane: options.plane,
             body_budget: Arc::new(BodyByteBudget::new(budget_limit)),
@@ -217,20 +217,21 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<result_cap::ExecuteHttpPayload, DataApiError> {
         let req: ExecuteStatementRequest = parse_json(body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let target =
+            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::EXECUTE_STATEMENT,
-                &resource_arn,
+                &target.resource_arn,
                 Some(secret_arn),
                 transport,
                 freshness_for_data_api_path("/Execute"),
             )
             .await?;
+        target.require_namespace(&id.namespace)?;
         let _plane = preauth
             .handoff(classify_data_api_plane("/Execute"))
             .map_err(data_api_plane_error)?;
@@ -242,23 +243,23 @@ impl RdsDataApiApp {
         let tx_token = req
             .transaction_id
             .as_deref()
-            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &target.resource_arn, caller))
             .transpose()?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
-            &cluster,
+            &target.cluster,
             secret_arn,
             &id.secret_creds,
         )
         .await?;
         let session = build_session(
-            cluster,
+            target.cluster,
             req.database.clone(),
             req.schema.clone(),
             db_user,
             tx_token.as_ref(),
-        );
+        )?;
 
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
         let values = bind_parameters(&ordered_names, &req.parameters)?;
@@ -283,20 +284,21 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BatchExecuteStatementRequest = parse_json(body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let target =
+            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::BATCH_EXECUTE_STATEMENT,
-                &resource_arn,
+                &target.resource_arn,
                 Some(secret_arn),
                 transport,
                 freshness_for_data_api_path("/BatchExecute"),
             )
             .await?;
+        target.require_namespace(&id.namespace)?;
         let _plane = preauth
             .handoff(classify_data_api_plane("/BatchExecute"))
             .map_err(data_api_plane_error)?;
@@ -307,23 +309,23 @@ impl RdsDataApiApp {
         let tx_token = req
             .transaction_id
             .as_deref()
-            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &cluster, caller))
+            .map(|raw| decode_tx_token(&self.tx_token_key, raw, &target.resource_arn, caller))
             .transpose()?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
-            &cluster,
+            &target.cluster,
             secret_arn,
             &id.secret_creds,
         )
         .await?;
         let session = build_session(
-            cluster,
+            target.cluster,
             req.database,
             req.schema,
             db_user,
             tx_token.as_ref(),
-        );
+        )?;
 
         let (rewritten_sql, ordered_names) = rewrite_named_sql(&req.sql);
         let mut bound_sets = Vec::with_capacity(req.parameter_sets.len());
@@ -363,33 +365,34 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: BeginTransactionRequest = parse_json(body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let target =
+            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
         let secret_arn = validate_secret_arn(req.secret_arn.as_deref())?;
         let id = self
             .verifier
             .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::BEGIN_TRANSACTION,
-                &resource_arn,
+                &target.resource_arn,
                 Some(secret_arn),
                 transport,
                 freshness_for_data_api_path("/BeginTransaction"),
             )
             .await?;
+        target.require_namespace(&id.namespace)?;
         let _plane = preauth
             .handoff(classify_data_api_plane("/BeginTransaction"))
             .map_err(data_api_plane_error)?;
         let db_user = resolve_and_verify_db_user(
             self.secret_resolver.as_deref(),
             self.backend.as_ref(),
-            &cluster,
+            &target.cluster,
             secret_arn,
             &id.secret_creds,
         )
         .await?;
 
-        let session = build_session(cluster.clone(), req.database, req.schema, db_user, None);
+        let session = build_session(target.cluster, req.database, req.schema, db_user, None)?;
         let resp = tokio::time::timeout(
             self.request_timeout,
             self.backend
@@ -403,11 +406,10 @@ impl RdsDataApiApp {
             &self.tx_token_key,
             &StatelessTxToken {
                 tx_id: resp.tx_id,
-                cluster,
+                resource_arn: target.resource_arn,
                 database: session.database,
                 schema: session.schema,
                 user: session.user,
-                node_hint: String::new(),
                 caller_principal: id.principal,
                 caller_namespace: id.namespace,
             },
@@ -423,8 +425,8 @@ impl RdsDataApiApp {
         transport: gateway_kit::security::FrontDoorTransport,
     ) -> std::result::Result<Vec<u8>, DataApiError> {
         let req: CommitTransactionRequest = parse_json(body)?;
-        let (cluster, resource_arn) =
-            parse_cluster_from_arn(&req.resource_arn, &self.default_cluster)?;
+        let target =
+            parse_cluster_from_arn(&req.resource_arn, self.verifier.region(), &self.cluster)?;
         let secret_arn = req
             .secret_arn
             .as_deref()
@@ -436,12 +438,13 @@ impl RdsDataApiApp {
             .verify_and_authorize_with_freshness(
                 sig_req,
                 iam::COMMIT_TRANSACTION,
-                &resource_arn,
+                &target.resource_arn,
                 secret_arn,
                 transport,
                 freshness_for_data_api_path("/CommitTransaction"),
             )
             .await?;
+        target.require_namespace(&id.namespace)?;
         let _plane = preauth
             .handoff(classify_data_api_plane("/CommitTransaction"))
             .map_err(data_api_plane_error)?;
@@ -450,8 +453,19 @@ impl RdsDataApiApp {
             principal: &id.principal,
             namespace: &id.namespace,
         };
-        let tx_token = decode_tx_token(&self.tx_token_key, &req.transaction_id, &cluster, caller)?;
-        let session = build_session(cluster, None, None, None, Some(&tx_token));
+        let tx_token = decode_tx_token(
+            &self.tx_token_key,
+            &req.transaction_id,
+            &target.resource_arn,
+            caller,
+        )?;
+        let session = build_session(
+            target.cluster,
+            None,
+            None,
+            tx_token.user.clone(),
+            Some(&tx_token),
+        )?;
         tokio::time::timeout(
             self.request_timeout,
             self.backend.commit_tx(&session, tx_token.tx_id),
@@ -476,12 +490,30 @@ fn data_api_sigv4_request<'a>(parts: &'a Parts, body: &'a [u8]) -> SigV4Request<
     }
 }
 
+struct ClusterTarget {
+    cluster: String,
+    resource_arn: String,
+    namespace: String,
+}
+
+impl ClusterTarget {
+    fn require_namespace(&self, namespace: &str) -> Result<(), DataApiError> {
+        if self.namespace != namespace {
+            return Err(DataApiError::access_denied(
+                "resourceArn belongs to another namespace",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Resolve the target cluster and the canonical `arn:gamja:rdb:` Authorizer resource from a
 /// client `resourceArn` written in either the `arn:aws:rds:` or `arn:gamja:rdb:` spelling.
 fn parse_cluster_from_arn(
     resource_arn: &str,
-    default_cluster: &str,
-) -> std::result::Result<(String, String), DataApiError> {
+    region: &str,
+    expected_cluster: &str,
+) -> Result<ClusterTarget, DataApiError> {
     let arn = parse_arn(resource_arn)
         .map_err(|e| DataApiError::bad_request(format!("invalid resourceArn: {e}")))?;
     if arn.canonical_service() != "rdb" {
@@ -492,36 +524,51 @@ fn parse_cluster_from_arn(
     let cluster = arn
         .resource
         .strip_prefix("cluster:")
-        .filter(|s| !s.is_empty())
-        .unwrap_or(default_cluster);
-    Ok((cluster.to_owned(), arn.to_gamja_arn()))
+        .filter(|id| {
+            !id.is_empty() && !id.contains([':', '*', '?']) && !id.contains(char::is_whitespace)
+        })
+        .ok_or_else(|| {
+            DataApiError::bad_request("resourceArn requires an explicit cluster:<id>")
+        })?;
+    if cluster != expected_cluster || arn.region != region || arn.namespace.is_empty() {
+        return Err(DataApiError::access_denied(
+            "resourceArn does not match the gateway cluster",
+        ));
+    }
+    Ok(ClusterTarget {
+        cluster: cluster.to_owned(),
+        resource_arn: arn.to_gamja_arn(),
+        namespace: arn.namespace,
+    })
 }
 
 fn build_session(
     cluster: String,
     database: Option<String>,
     schema: Option<String>,
-    resolved_user: Option<String>,
+    user: String,
     tx_token: Option<&StatelessTxToken>,
-) -> RdbSessionContext {
+) -> Result<RdbSessionContext, DataApiError> {
+    if tx_token.is_some_and(|tx| tx.user != user) {
+        return Err(DataApiError::access_denied(
+            "transactionId belongs to another database role",
+        ));
+    }
     let db = database
         .or_else(|| tx_token.map(|t| t.database.clone()))
         .unwrap_or_else(|| "postgres".to_owned());
     let sch = schema
         .or_else(|| tx_token.map(|t| t.schema.clone()))
         .unwrap_or_else(|| "public".to_owned());
-    let user = resolved_user
-        .or_else(|| tx_token.map(|t| t.user.clone()))
-        .unwrap_or_else(|| "postgres".to_owned());
-    RdbSessionContext {
-        cluster: tx_token.map_or(cluster, |t| t.cluster.clone()),
+    Ok(RdbSessionContext {
+        cluster,
         database: db,
         schema: sch.clone(),
         user,
         tx_id: tx_token.map(|t| t.tx_id),
         search_path: vec![sch],
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(test)]
@@ -536,25 +583,27 @@ mod arn_tests {
             "arn:gamja:rdb:us-east-1:root:cluster:orders",
             "arn:gamja:rdb:us-east-1:000000000000:cluster:orders",
         ] {
-            let (cluster, resource) = parse_cluster_from_arn(raw, "default").unwrap();
+            let target = parse_cluster_from_arn(raw, "us-east-1", "orders").unwrap();
+            let cluster = target.cluster;
+            let resource = target.resource_arn;
             assert_eq!(cluster, "orders", "{raw}");
             assert_eq!(
                 resource, "arn:gamja:rdb:us-east-1:root:cluster:orders",
                 "{raw}"
             );
         }
-        let (cluster, resource) =
-            parse_cluster_from_arn("arn:aws:rds:us-east-1:tenant-a:db:main", "default").unwrap();
-        assert_eq!(cluster, "default");
-        assert_eq!(resource, "arn:gamja:rdb:us-east-1:tenant-a:db:main");
         for bad in [
+            "arn:aws:rds:us-east-1:tenant-a:db:main",
             "arn:aws:s3:::bucket",
             "arn:gamja:table:us-east-1:root:table/orders",
             "arn:other:rds:us-east-1:root:cluster:orders",
             "arn:aws:rds:us-east-1:root:cluster:",
             "not-an-arn",
         ] {
-            assert!(parse_cluster_from_arn(bad, "default").is_err(), "{bad}");
+            assert!(
+                parse_cluster_from_arn(bad, "us-east-1", "orders").is_err(),
+                "{bad}"
+            );
         }
     }
 }

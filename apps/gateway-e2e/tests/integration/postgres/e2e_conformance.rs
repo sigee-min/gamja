@@ -581,7 +581,8 @@ async fn pgwire_extended_mvcc_pgvector_outbox_branch_and_copy() {
 
 #[tokio::test]
 async fn rds_data_api_sigv4_transactions_batch_and_authz() {
-    let stack = LiveRdbStack::start().await;
+    let stack =
+        LiveRdbStack::data_api(1, "arn:aws:secretsmanager:us-east-1:root:secret:db-creds").await;
     let authority = stack.authority();
 
     let resource_arn = "arn:aws:rds:us-east-1:root:cluster:default";
@@ -945,71 +946,20 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
     let good_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-creds";
     let bad_pw_secret_arn = "arn:gamja:secretsmanager:us-east-1:root:secret:app-db-bad-pw";
 
-    // Mock id-vault Secrets Manager (`X-Amz-Target: secretsmanager.GetSecretValue`) on the
-    // cluster mTLS listener gw-rdb dials as `PeerRole::GatewayRdb`.
-    let sm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let sm_port = sm_listener.local_addr().unwrap().port();
-    let stack =
-        LiveRdbStack::start_with_id_vault(Some(format!("https://localhost:{sm_port}"))).await;
-    let sm_slot = gateway_kit::http::ClusterTlsReloader::new()
-        .install_material(
-            &stack.id_vault_cert_pem,
-            &stack.id_vault_key_pem,
-            &stack.ca_pem,
-        )
-        .unwrap();
-    let sm_good_arn = good_secret_arn.to_owned();
-    let sm_bad_arn = bad_pw_secret_arn.to_owned();
-    let handler = move |req: http::Request<hyper::body::Incoming>, _| {
-        let g_arn = sm_good_arn.clone();
-        let b_arn = sm_bad_arn.clone();
-        async move {
-            use http_body_util::BodyExt;
-            let body = req.into_body().collect().await.unwrap().to_bytes();
-            let parsed: serde_json::Value =
-                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
-            let sid = parsed["SecretId"].as_str().unwrap_or("");
-            let (status, resp_body) = if sid == g_arn {
-                let inner =
-                    json!({"username": "app_secret_user", "password": "Secret-Role-Password-123!"})
-                        .to_string();
-                (
-                    http::StatusCode::OK,
-                    json!({"ARN": g_arn, "SecretString": inner}).to_string(),
-                )
-            } else if sid == b_arn {
-                let inner = json!({"username": "app_secret_user", "password": "wrong-password"})
-                    .to_string();
-                (
-                    http::StatusCode::OK,
-                    json!({"ARN": b_arn, "SecretString": inner}).to_string(),
-                )
-            } else {
-                (
-                    http::StatusCode::NOT_FOUND,
-                    json!({"message": "secret not found"}).to_string(),
-                )
-            };
-            let mut resp =
-                http::Response::new(http_body_util::Full::new(bytes::Bytes::from(resp_body)));
-            *resp.status_mut() = status;
-            resp
-        }
-    };
-    let (sm_stop, sm_stopping) = tokio::sync::watch::channel(false);
-    let sm_task = tokio::spawn(gateway_kit::http::serve_api_http(
-        sm_listener,
-        Some(sm_slot),
-        gateway_kit::http::HttpServerConfig::api(
-            8,
-            std::time::Duration::from_secs(5),
-            std::time::Duration::from_millis(200),
-        )
-        .with_allowed_roles([gateway_kit::http::PeerRole::GatewayRdb]),
-        sm_stopping,
-        handler,
-    ));
-
+    let stack = LiveRdbStack::with_secrets(
+        1,
+        None,
+        None,
+        vec![
+            (
+                good_secret_arn,
+                "app_secret_user",
+                "Secret-Role-Password-123!",
+            ),
+            (bad_pw_secret_arn, "app_secret_user", "wrong-password"),
+        ],
+    )
+    .await;
     let authority = stack.authority();
 
     // Create DB role `app_secret_user` with SCRAM-SHA-256 password via IAM-authenticated postgres superuser.
@@ -1064,8 +1014,6 @@ async fn rds_data_api_resolves_secret_arn_and_binds_db_user() {
     assert_eq!(st, 403);
     assert_eq!(err_type.as_deref(), Some("AccessDeniedException"));
 
-    let _ = sm_stop.send(true);
-    let _ = sm_task.await;
     stack.shutdown().await;
 }
 
@@ -1134,7 +1082,11 @@ fn config_env_overrides_and_validation_rules() {
 
 #[tokio::test]
 async fn data_api_stateless_cross_pod_transaction_conformance() {
-    let stack = LiveRdbStack::start_with_shards(None, 4).await;
+    let stack = LiveRdbStack::data_api(
+        4,
+        "arn:aws:secretsmanager:us-east-1:root:secret:crosspod-secret",
+    )
+    .await;
     let gw_b = stack.start_replica_gw().await;
     let pod_a_addr = stack.gw.data_api_addr();
     let pod_b_addr = gw_b.data_api_addr();

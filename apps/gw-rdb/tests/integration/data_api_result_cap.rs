@@ -177,7 +177,9 @@ impl RdbPort for HeaderTestBackend {
                 can_login: true,
                 is_superuser: true,
                 has_rds_iam: false,
-                scram_verifier: None,
+                scram_verifier: Some(
+                    contracts::rdb::hash_scram_sha256("fixture-password").unwrap(),
+                ),
             })
         })
     }
@@ -190,9 +192,11 @@ fn build_app(
     RdsDataApiApp::new(
         backend,
         Arc::new(RdsDataVerifier::new("us-east-1", 300, Some(authority))),
-        None,
+        Some(Arc::new(
+            super::data_api_plane_isolation::StubSecretResolver,
+        )),
         DataApiOptions {
-            default_cluster: "default".into(),
+            cluster: "default".into(),
             tx_token_key: Zeroizing::new([0x44u8; 32]),
             plane: gateway_kit::PlaneIsolation::new(gateway_kit::PlaneIsolationLimits::default())
                 .unwrap(),

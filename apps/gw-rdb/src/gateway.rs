@@ -99,7 +99,7 @@ impl RdbGatewayNode {
             data_verifier,
             secret_resolver,
             DataApiOptions {
-                default_cluster: config.cluster.clone(),
+                cluster: config.cluster.clone(),
                 tx_token_key,
                 plane: Arc::clone(&plane),
                 max_body_bytes: config.max_body_bytes,
