@@ -9,6 +9,7 @@ publish.workspace = true
 allocation-counter.workspace = true
 async-trait.workspace = true
 auth = { path = "../../crates/auth", features = ["test-support"] }
+autopilot = { path = "../../crates/autopilot" }
 base64.workspace = true
 branch = { path = "../../crates/branch" }
 bytes.workspace = true
@@ -18,6 +19,7 @@ ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true
 function = { path = "../../crates/function" }
 gamja-agent = { path = "../agent", features = ["test-support"] }
+gamja-autopilot = { path = "../autopilot" }
 gamja-console = { path = "../console" }
 gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }

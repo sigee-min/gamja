@@ -83,6 +83,16 @@ impl ControllerStore {
         newest_outbox_window(&self.snapshot.load().ops.outbox, since_seq, limit)
     }
 
+    /// Return the latest retained outbox sequence number (`0` when the outbox is empty).
+    pub fn latest_outbox_seq(&self) -> u64 {
+        self.snapshot
+            .load()
+            .ops
+            .outbox
+            .last_key_value()
+            .map_or(0, |(seq, _)| *seq)
+    }
+
     pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {
         Ok(self
             .snapshot

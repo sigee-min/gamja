@@ -1,6 +1,6 @@
 use super::super::*;
 use super::{
-    FaultInjectingBackend, FaultInjectingPlatformTable, ModeWriteFault, fetch_from_vec,
+    FaultInjectingBackend, FaultInjectingPlatformTable, FnOutbox, ModeWriteFault, fetch_from_vec,
     mk_ransomware_record,
 };
 use crate::backend::ControllerBackend;
@@ -721,9 +721,15 @@ async fn standby_skips_fetch_and_mutation_until_state_and_cursor_are_restored() 
     let service = mode_service(store.clone());
     let mut state = SubscriberState::default();
     let before = table.items.lock().clone();
-    poll_subscriber_once(&mut state, &service, &store, |_| {
-        panic!("standby fetched events")
-    })
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        FnOutbox::new(
+            || panic!("standby fetched latest seq"),
+            |_| panic!("standby fetched events"),
+        ),
+    )
     .await;
     let card = service.status().await.unwrap().cards[0].card_id.clone();
     assert!(matches!(
@@ -745,13 +751,27 @@ async fn standby_skips_fetch_and_mutation_until_state_and_cursor_are_restored() 
     leader.reject_card(&card, "sre", "committed").await.unwrap();
     active.release_lease().unwrap();
     table.fail_cursor_read.store(true, Ordering::Release);
-    poll_subscriber_once(&mut state, &service, &store, |_| panic!("read failed")).await;
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        FnOutbox::new(|| panic!("read failed"), |_| panic!("read failed")),
+    )
+    .await;
     assert!(service.set_mode(select(ManualOnly)).await.is_err());
     table.fail_cursor_read.store(false, Ordering::Release);
-    poll_subscriber_once(&mut state, &service, &store, |query| {
-        assert!(matches!(query, OutboxQuery::After(0)));
-        Ok(vec![])
-    })
+    poll_subscriber_once(
+        &mut state,
+        &service,
+        &store,
+        FnOutbox::new(
+            || panic!("saved cursor must skip latest lookup"),
+            |since| {
+                assert_eq!(since, 0);
+                Ok(vec![])
+            },
+        ),
+    )
     .await;
     assert_eq!(store.held_epoch(), Some(2));
     let restored = service.status().await.unwrap();

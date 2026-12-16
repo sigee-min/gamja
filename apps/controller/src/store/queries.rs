@@ -49,6 +49,23 @@ impl ControllerStore {
         ISSUED_CERTS_TABLE.get_read(&tx, &serial.to_be_bytes())
     }
 
+    /// Return `true` iff `peer` is an active, non-revoked, unexpired enrolled `PeerRole::Autopilot`
+    /// leaf certificate recorded in quorum state.
+    pub fn is_registered_autopilot_peer(&self, peer: &pki::PeerPrincipal, now_ms: u64) -> bool {
+        peer.role == contracts::controller::PeerRole::Autopilot
+            && self
+                .snapshot
+                .load()
+                .topology
+                .autopilot_certs
+                .get(&peer.fingerprint)
+                .is_some_and(|cert| {
+                    !cert.revoked
+                        && cert.node_id.as_ref() == peer.node_id
+                        && now_ms < cert.expires_at_ms
+                })
+    }
+
     pub fn get_client_dedup(&self, request_id: &str) -> Result<Option<ClientDedupRecord>> {
         let tx = self.db.begin_read()?;
         CLIENT_DEDUP_TABLE.get_read(&tx, request_id.as_bytes())

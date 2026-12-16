@@ -12,12 +12,19 @@ use crate::{
     },
     consensus::{ConsensusEngine, ReadConsistency},
 };
-use contracts::events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest};
+use contracts::{
+    controller::PeerRole,
+    events::{CloudEvent, HookUpsertRequest, OutboxReplayRequest},
+};
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse,
     control::{HookDlqReplayRequest, HookIdRequest, HookTestRequest, OutboxListRequest},
 };
+
+const fn is_autopilot_latest_seq_request(req: &OutboxListRequest) -> bool {
+    req.newest && req.since_seq == 0 && req.limit == 1
+}
 
 pub(super) async fn handle_events_routes(
     consensus: &Arc<ConsensusEngine>,
@@ -26,7 +33,35 @@ pub(super) async fn handle_events_routes(
 ) -> ControllerHttpResponse {
     match path {
         "/v1/ctrl/events/outbox" => {
-            if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
+            let Some(peer) = req.peer.as_ref() else {
+                return error_json(401, "mTLS SPIFFE peer certificate required");
+            };
+            if peer.role == PeerRole::Autopilot {
+                // Registered Autopilot mTLS peers may repeatedly read only the latest
+                // numeric outbox sequence (`newest=true, since_seq=0, limit=1`).
+                // Ongoing event subscription (`After` polling) and all broader queries
+                // remain unauthorized.
+                let body: OutboxListRequest =
+                    match transport::http_json::parse_optional_json_body(&req.body) {
+                        Ok(v) => v,
+                        Err(err) => return error_response(err),
+                    };
+                if !is_autopilot_latest_seq_request(&body) {
+                    return error_json(
+                        403,
+                        "Autopilot peers may only read the latest outbox sequence (newest=true, since_seq=0, limit=1)",
+                    );
+                }
+                if let Err(resp) = require_read(consensus, ReadConsistency::Linearizable).await {
+                    return resp;
+                }
+                let store = consensus.store();
+                if !store.is_registered_autopilot_peer(peer, pki::now_ms()) {
+                    return error_json(403, "unregistered Autopilot peer certificate");
+                }
+                return ok_json(&store.latest_outbox_seq());
+            }
+            if let Err(resp) = require_roles(Some(peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
             let body: OutboxListRequest =

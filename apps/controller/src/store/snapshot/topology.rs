@@ -8,7 +8,7 @@ use super::{
     delta_helpers::{apply_arc_map_delta, apply_group_delta},
 };
 use crate::{
-    ca::{CaRootRecord, JoinTokenRecord},
+    ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
     store::{MAX_DELTA_RING, commands::RaftMeta},
 };
 use contracts::{
@@ -46,6 +46,24 @@ impl PartialEq for EphemeralDeltaRing {
     }
 }
 
+/// Active registration metadata for an enrolled `PeerRole::Autopilot` leaf certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::store) struct RegisteredAutopilotCert {
+    pub(in crate::store) node_id: Arc<str>,
+    pub(in crate::store) expires_at_ms: u64,
+    pub(in crate::store) revoked: bool,
+}
+
+impl From<&IssuedCertRecord> for RegisteredAutopilotCert {
+    fn from(cert: &IssuedCertRecord) -> Self {
+        Self {
+            node_id: Arc::from(cert.node_id.as_str()),
+            expires_at_ms: cert.expires_at_ms,
+            revoked: cert.revoked,
+        }
+    }
+}
+
 /// Core cluster topology, membership, placements, Raft cursors, PKI state, and runtime feature gate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::store) struct TopologySnapshot {
@@ -62,6 +80,7 @@ pub(in crate::store) struct TopologySnapshot {
     pub(in crate::store) replica_groups: PersistentMap<ReplicaGroupId, Arc<ReplicaGroupRecord>>,
     pub(in crate::store) placement_policies: PersistentMap<Arc<str>, Arc<PlacementPolicyRecord>>,
     pub(in crate::store) issued_certs_count: usize,
+    pub(in crate::store) autopilot_certs: PersistentMap<[u8; 16], Arc<RegisteredAutopilotCert>>,
     pub(in crate::store) feature_gate: Arc<ClusterFeatureGate>,
     pub(in crate::store) delta_ring: EphemeralDeltaRing,
 }
@@ -81,6 +100,7 @@ impl Default for TopologySnapshot {
             replica_groups: PersistentMap::new(),
             placement_policies: PersistentMap::new(),
             issued_certs_count: 0,
+            autopilot_certs: PersistentMap::new(),
             feature_gate: Arc::new(default_cluster_feature_gate()),
             delta_ring: EphemeralDeltaRing::default(),
         }
@@ -99,6 +119,7 @@ pub(in crate::store) struct TopologySnapshotDelta {
     pub(in crate::store) unavailable_replicas: Vec<ReplicaId>,
     pub(in crate::store) upsert_policies: Vec<PlacementPolicyRecord>,
     pub(in crate::store) issued_certs_count: Option<usize>,
+    pub(in crate::store) autopilot_certs: Vec<([u8; 16], RegisteredAutopilotCert)>,
     pub(in crate::store) feature_gate: Option<ClusterFeatureGate>,
 }
 
@@ -117,6 +138,7 @@ impl TopologySnapshotDelta {
         if let Some(cnt) = other.issued_certs_count {
             self.issued_certs_count = Some(cnt);
         }
+        self.autopilot_certs.extend(other.autopilot_certs);
         if let Some(gate) = other.feature_gate {
             self.feature_gate = Some(gate);
         }
@@ -163,6 +185,9 @@ impl TopologySnapshot {
 
         if let Some(count) = delta.issued_certs_count {
             self.issued_certs_count = count;
+        }
+        for (fingerprint, cert) in delta.autopilot_certs {
+            self.autopilot_certs.insert(fingerprint, Arc::new(cert));
         }
         apply_arc_map_delta(
             &mut self.placement_policies,
