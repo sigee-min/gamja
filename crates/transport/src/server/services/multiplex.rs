@@ -121,11 +121,6 @@ impl MultiplexServices {
         self
     }
 
-    pub fn with_control(mut self, control: Arc<crate::control::Handler>) -> Self {
-        self.control.control = Some(control);
-        self
-    }
-
     pub fn with_controller_api(mut self, controller_api: Arc<ControllerHandler>) -> Self {
         self.control.controller_api = Some(controller_api);
         self
@@ -223,11 +218,6 @@ impl MultiplexServicesBuilder {
 
     pub fn with_table(mut self, table: TableServices) -> Self {
         self.services = self.services.with_table(table);
-        self
-    }
-
-    pub fn with_control(mut self, control: Arc<crate::control::Handler>) -> Self {
-        self.services = self.services.with_control(control);
         self
     }
 
@@ -356,7 +346,7 @@ mod tests {
 
         let ctrl_handler: Arc<ControllerHandler> =
             Arc::new(|_| Box::pin(async { ControllerHttpResponse::json(200, b"{}".to_vec()) }));
-        let control = ControlPlaneServices::default().with_controller_api(ctrl_handler);
+        let control = ControlPlaneServices::default().with_controller_api(ctrl_handler.clone());
         assert!(!control.is_empty());
         assert!(control.wants_keep_alive());
 
@@ -371,10 +361,11 @@ mod tests {
         assert!(built.control.controller_api.is_some());
         assert!(built.wants_keep_alive());
 
-        let control_only = MultiplexServices::builder()
-            .with_control(Arc::new(|_| Ok(())))
+        let controller_only = MultiplexServices::builder()
+            .with_controller_api(ctrl_handler)
             .build();
-        assert!(!control_only.is_empty());
-        assert!(!control_only.wants_keep_alive());
+        assert!(!controller_only.is_empty());
+        assert!(controller_only.wants_keep_alive());
+        assert!(controller_only.extensions.get("/v1/control").is_none());
     }
 }

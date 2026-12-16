@@ -46,8 +46,7 @@ use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration}
 use store::ControllerStore;
 use transport::{
     ControllerClient, MetricsServerHandle, MultiplexServices, PreboundListener, ServerConfig,
-    ServerHandle, control, control::Client, control::Request, start_controller_tls,
-    start_metrics_server,
+    ServerHandle, control, start_controller_tls, start_metrics_server,
 };
 
 /// Running `gamja-controller` node handle (`:7443` mTLS + optional `:9090` probes/metrics + consensus).
@@ -281,17 +280,11 @@ pub fn run(args: &[OsString]) -> Result<()> {
         [op, config] if op == "check-config" => check_config_cli(Path::new(config)),
         [op, config] if op == "serve" => serve(Path::new(config)),
         [op, target] if op == "probe" => {
-            if let Some(url) = target.to_str()
-                && url.starts_with("http://")
-            {
-                transport::probe_loopback(url)
-            } else {
-                Client::load(Path::new(target))?.call(&Request::Probe)
-            }
+            transport::probe_loopback(&target.to_string_lossy())
         }
         [op, sub, rest @ ..] if op == "join-token" => run_join_token_cli(sub, rest),
         _ => Err(Error::InvalidArgument(
-            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | join-token issue|list|revoke ...".into(),
+            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz> | join-token issue|list|revoke ...".into(),
         )),
     }
 }
@@ -466,6 +459,29 @@ async fn wait_for_controller_shutdown(node: &ControllerNode) -> Result<()> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_uses_http_readiness_only() -> Result<()> {
+        let server = start_metrics_server(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(|| transport::MetricsSnapshot {
+                ready: true,
+                ..Default::default()
+            }),
+        )?;
+        let args = [
+            "probe".into(),
+            format!("http://{}/readyz", server.address()).into(),
+        ];
+        run(&args)?;
+        server.set_ready(false);
+        assert!(run(&args).is_err());
+        assert!(matches!(
+            run(&["probe".into(), "client.json".into()]),
+            Err(Error::InvalidArgument(_))
+        ));
+        server.shutdown()
+    }
 
     #[test]
     fn cli_plan_quorum_stripe_serve_and_check_config() -> Result<()> {

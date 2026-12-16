@@ -741,7 +741,6 @@ mod tests {
     {
         use crate::{
             ServerConfig,
-            control::Request as Ctrl,
             rpc::{
                 frame::{CREDIT_UNIT_BYTES, RequestHead, opcode},
                 tcp_mux::TcpMuxClient,
@@ -880,9 +879,9 @@ mod tests {
                         service.clone(),
                         NonZeroU64::new(7).unwrap(),
                     ))
-                    .with_control(Arc::new(|r| {
-                        assert!(matches!(r, Ctrl::Probe));
-                        Ok(())
+                    .with_controller_api(Arc::new(|r| {
+                        assert_eq!(r.body, b"{}");
+                        Box::pin(async { crate::ControllerHttpResponse::json(200, b"{}".to_vec()) })
                     })),
             )?;
             let client =
@@ -978,19 +977,15 @@ mod tests {
             assert!(leases.live.load(Ordering::Acquire) >= 8);
             assert!(!upload.is_finished());
 
-            let mut probe = wire::Encoder::request(1);
-            probe.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
-            let probe = Bytes::from(probe.finish()?);
-            let probe_head = RequestHead::encode_parts(
-                crate::control::PATH,
-                Some(probe.len() as u64),
-                &headers,
-            )?;
+            let probe = Bytes::from_static(b"{}");
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            let probe_head =
+                RequestHead::encode_parts("/v1/ctrl/enroll", Some(probe.len() as u64), &headers)?;
             if !fin {
                 assert_eq!(
                     client
                         .execute(
-                            opcode::CONTROL,
+                            opcode::CUSTOM_PATH,
                             QosTier::P0,
                             probe_head.clone(),
                             None,
@@ -1039,7 +1034,7 @@ mod tests {
                 assert_eq!(
                     client
                         .execute(
-                            opcode::CONTROL,
+                            opcode::CUSTOM_PATH,
                             QosTier::P0,
                             probe_head.clone(),
                             None,
@@ -1122,7 +1117,7 @@ mod tests {
             assert_eq!(
                 client
                     .execute(
-                        opcode::CONTROL,
+                        opcode::CUSTOM_PATH,
                         QosTier::P0,
                         probe_head,
                         None,
@@ -1144,7 +1139,6 @@ mod tests {
     fn tcp_mux_single_frame_fin_inline_rpc_roundtrip() -> Result<()> {
         use crate::{
             ServerConfig,
-            control::Request as Ctrl,
             rpc::{RpcClient, RpcRequestBody},
             server::{MultiplexServices, ObjectServices},
             start_multiplex, wire,
@@ -1159,9 +1153,9 @@ mod tests {
             cfg,
             MultiplexServices::default()
                 .with_objects(ObjectServices::default().with_epoch(NonZeroU64::new(7).unwrap()))
-                .with_control(Arc::new(|r| {
-                    assert!(matches!(r, Ctrl::Probe));
-                    Ok(())
+                .with_controller_api(Arc::new(|r| {
+                    assert_eq!(r.body, b"{}");
+                    Box::pin(async { crate::ControllerHttpResponse::json(200, b"{}".to_vec()) })
                 })),
         )?;
         let rpc = RpcClient::new(
@@ -1203,13 +1197,19 @@ mod tests {
             .status,
             400
         );
-        let mut enc = wire::Encoder::request(1);
-        enc.metadata(&serde_json::to_vec(&Ctrl::Probe).unwrap())?;
-        let req = Bytes::from(enc.finish()?);
+        for path in ["/v1/control", "/v1/repl/shard/replicate"] {
+            assert_eq!(
+                rpc.send(path, &hdrs, RpcRequestBody::Bytes(&[]), Some(0))?
+                    .status,
+                400
+            );
+        }
+        hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let req = Bytes::from_static(b"{}");
         for decl in [Some(req.len() as u64), None] {
             assert_eq!(
                 rpc.send(
-                    crate::control::PATH,
+                    "/v1/ctrl/enroll",
                     &hdrs,
                     RpcRequestBody::Owned(req.clone()),
                     decl

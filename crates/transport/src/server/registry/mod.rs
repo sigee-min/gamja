@@ -330,7 +330,11 @@ pub(crate) fn validate_extension_path(path: &str) -> Result<()> {
             "invalid RPC extension path (expected canonical /v1/<segment>, max 64 bytes)".into(),
         ));
     }
-    if routes::lookup_by_path(path).is_some() || dispatch::is_controller_json_path(path) {
+    if path == "/v1/control"
+        || path.starts_with("/v1/repl/shard/")
+        || routes::lookup_by_path(path).is_some()
+        || dispatch::is_controller_json_path(path)
+    {
         return Err(Error::Conflict(
             format!("RPC extension path collides with reserved route: {path}").into(),
         ));

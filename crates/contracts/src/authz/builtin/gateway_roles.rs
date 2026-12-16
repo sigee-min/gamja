@@ -43,8 +43,7 @@ pub(super) const GATEWAY_S3_POLICY_JSON: &str = r#"{
       "Action": ["peer:PlatformTableRead", "peer:PlatformTableWrite"],
       "Resource": [
         "arn:gamja:platform-table:::service/s3/*",
-        "arn:gamja:platform-table:::service/auth/_gamja.auth.resource_policies",
-        "arn:gamja:platform-table:::service/autorag/_gamja.autorag.outbox"
+        "arn:gamja:platform-table:::service/auth/_gamja.auth.resource_policies"
       ]
     },
     {

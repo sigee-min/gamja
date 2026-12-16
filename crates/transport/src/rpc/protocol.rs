@@ -530,7 +530,7 @@ mod tests {
     async fn read_frame_with_buf_reuses_and_shrinks_without_corrupting_pipelined_frames() {
         let (mut cw, mut sr) = tokio::io::duplex(2 * 1024 * 1024);
         let items = [
-            (QosTier::P1, opcode::CONTROL, 1u32, Bytes::new()),
+            (QosTier::P1, opcode::AGENT_STATUS, 1u32, Bytes::new()),
             (
                 QosTier::P1,
                 opcode::OBJECTS_READ,

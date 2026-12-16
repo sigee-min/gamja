@@ -245,16 +245,12 @@ impl ReplicationPlaneServices {
 pub struct ControlPlaneServices {
     pub block_admin: Option<BlockAdminPeer>,
     pub agent_admin: Option<Arc<dyn AgentAdmin>>,
-    pub control: Option<Arc<crate::control::Handler>>,
     pub controller_api: Option<Arc<ControllerHandler>>,
 }
 
 impl ControlPlaneServices {
     pub fn is_empty(&self) -> bool {
-        self.block_admin.is_none()
-            && self.agent_admin.is_none()
-            && self.control.is_none()
-            && self.controller_api.is_none()
+        self.block_admin.is_none() && self.agent_admin.is_none() && self.controller_api.is_none()
     }
 
     pub fn with_block_admin(mut self, admin: BlockAdminPeer) -> Self {
@@ -267,17 +263,12 @@ impl ControlPlaneServices {
         self
     }
 
-    pub fn with_control(mut self, control: Arc<crate::control::Handler>) -> Self {
-        self.control = Some(control);
-        self
-    }
-
     pub fn with_controller_api(mut self, controller_api: Arc<ControllerHandler>) -> Self {
         self.controller_api = Some(controller_api);
         self
     }
 
     pub(in crate::server) fn wants_keep_alive(&self) -> bool {
-        self.block_admin.is_some() || self.agent_admin.is_some() || self.controller_api.is_some()
+        !self.is_empty()
     }
 }

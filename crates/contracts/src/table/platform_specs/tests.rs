@@ -10,7 +10,6 @@ fn service_order_names_and_wire_tags_match_persisted_contract() {
         (PlatformService::Nfs, "nfs", 4),
         (PlatformService::Registry, "registry", 5),
         (PlatformService::Webdav, "webdav", 6),
-        (PlatformService::Autorag, "autorag", 7),
         (PlatformService::Shield, "shield", 8),
         (PlatformService::Autopilot, "autopilot", 9),
         (PlatformService::Sqs, "sqs", 10),
@@ -36,7 +35,8 @@ fn service_order_names_and_wire_tags_match_persisted_contract() {
         assert_eq!(service.to_tag(), tag);
         assert_eq!(PlatformService::from_tag(tag).unwrap(), service);
     }
-    for name in ["", "System", "unknown"] {
+    assert!(PlatformService::from_tag(7).is_err());
+    for name in ["autorag", "", "System", "unknown"] {
         assert!(PlatformService::parse(name).is_err());
     }
     for tag in 21..=u8::MAX {

@@ -13,7 +13,7 @@ use super::framing::{
 };
 use crate::metrics::RpcRoute as MetricsRpcRoute;
 use hyper::Response;
-use model::{Error, io::Class};
+use model::Error;
 use std::sync::Arc;
 
 pub(crate) async fn handle_rpc(
@@ -139,7 +139,6 @@ async fn dispatch_authorized_route(
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
     match route_id {
-        RouteId::Control => dispatch_control(request, state).await,
         RouteId::ObjectsCall => {
             dispatch_objects(ObjectRoute::Call, request, authorized, state).await
         }
@@ -177,20 +176,6 @@ async fn dispatch_authorized_route(
             dispatch_table(TableRoute::PlatformEnsure, request, authorized, state).await
         }
     }
-}
-
-async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(handler) = state.services.control.control.clone() else {
-        return reject_pre_body(
-            request.into_body(),
-            reply_error(Error::InvalidArgument("unknown RPC service path".into())),
-        )
-        .await;
-    };
-    work::message_class(request.into_body(), state, Class::Other, move |bytes| {
-        crate::control::dispatch(bytes, handler.as_ref())
-    })
-    .await
 }
 
 async fn dispatch_catalog(

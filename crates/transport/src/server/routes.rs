@@ -6,7 +6,6 @@
 //! - **Service dispatch** (`crate::server::dispatch`): `dispatch_authorized_route`
 
 use crate::{
-    control,
     rpc::frame::{QosTier, opcode},
     wire,
 };
@@ -86,7 +85,6 @@ pub(crate) enum RouteId {
     AgentStatus,
     AgentAdmin,
     AgentTelemetry,
-    Control,
     BlockCall,
     BlockRead,
     BlockAdmin,
@@ -115,25 +113,24 @@ impl RouteId {
             Self::Replication(ReplicationRoute::Vote) => 3,
             Self::AgentStatus => 4,
             Self::AgentAdmin => 5,
-            Self::Control => 6,
-            Self::BlockCall => 7,
-            Self::BlockRead => 8,
-            Self::BlockAdmin => 9,
-            Self::ObjectsCall => 10,
-            Self::ObjectsRead => 11,
-            Self::ObjectsWrite => 12,
-            Self::ObjectsActivation => 13,
-            Self::ObjectsClone => 14,
-            Self::FilesCall => 15,
-            Self::FilesRead => 16,
-            Self::FilesWrite => 17,
-            Self::Catalog => 18,
-            Self::TableOp => 19,
-            Self::TableSplit => 20,
-            Self::AgentTelemetry => 21,
-            Self::TableAdmin => 22,
-            Self::PlatformTableOp => 23,
-            Self::PlatformTableEnsure => 24,
+            Self::BlockCall => 6,
+            Self::BlockRead => 7,
+            Self::BlockAdmin => 8,
+            Self::ObjectsCall => 9,
+            Self::ObjectsRead => 10,
+            Self::ObjectsWrite => 11,
+            Self::ObjectsActivation => 12,
+            Self::ObjectsClone => 13,
+            Self::FilesCall => 14,
+            Self::FilesRead => 15,
+            Self::FilesWrite => 16,
+            Self::Catalog => 17,
+            Self::TableOp => 18,
+            Self::TableSplit => 19,
+            Self::AgentTelemetry => 20,
+            Self::TableAdmin => 21,
+            Self::PlatformTableOp => 22,
+            Self::PlatformTableEnsure => 23,
         }
     }
 }
@@ -141,7 +138,6 @@ impl RouteId {
 /// Typed dispatch destination resolved directly from [`ROUTE_TABLE`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DispatchTarget {
-    Control,
     Objects(ObjectRoute),
     Files(FilesRoute),
     Catalog,
@@ -216,14 +212,6 @@ pub(crate) const ROUTE_TABLE: &[RpcRoute] = &[
         qos: QosTier::P0,
         rbac: RouteRbacPolicy::AgentAdmin,
         target: DispatchTarget::Agent(AgentRoute::Admin),
-    },
-    RpcRoute {
-        id: RouteId::Control,
-        path: control::PATH,
-        opcode: opcode::CONTROL,
-        qos: QosTier::P0,
-        rbac: RouteRbacPolicy::Rpc,
-        target: DispatchTarget::Control,
     },
     RpcRoute {
         id: RouteId::PlatformTableOp,
@@ -547,9 +535,9 @@ mod tests {
 
     fn expected_roles_for_route(route: &RpcRoute) -> &'static [PeerRole] {
         match route.target {
-            DispatchTarget::Replication
-            | DispatchTarget::Control
-            | DispatchTarget::Table(TableRoute::Split) => ROLES_AGENT_OR_CONTROLLER,
+            DispatchTarget::Replication | DispatchTarget::Table(TableRoute::Split) => {
+                ROLES_AGENT_OR_CONTROLLER
+            }
             DispatchTarget::Agent(AgentRoute::ReadOnly) => ROLES_AGENT_READ,
             DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => ROLES_CSI_NODE,
             DispatchTarget::Block(BlockRoute::Admin) => ROLES_BLOCK_ADMIN,
@@ -594,7 +582,7 @@ mod tests {
 
     #[test]
     fn route_table_invariants_and_qos_opcode_parity() {
-        assert_eq!(ROUTE_TABLE.len(), 25);
+        assert_eq!(ROUTE_TABLE.len(), 24);
 
         let mut paths = HashSet::new();
         let mut opcodes = HashSet::new();
@@ -612,6 +600,18 @@ mod tests {
             assert_eq!(opcode_for_route(route.path), route.opcode);
             assert_eq!(tier_for_route(route.path), route.qos);
             assert_eq!(tier_for_opcode(route.opcode), route.qos);
+        }
+
+        assert_eq!(lookup_by_opcode(0x15), None);
+        let raw = crate::rpc::frame::FrameHeader::new(QosTier::P0, 0, 0x15, 1, 0, 1)
+            .unwrap()
+            .encode();
+        assert!(crate::rpc::frame::FrameHeader::decode(&raw).is_err());
+        for path in ["/v1/control", "/v1/repl/shard/replicate"] {
+            assert_eq!(lookup_by_path(path), None);
+            assert_eq!(MetricsRpcRoute::from_path(path), MetricsRpcRoute::Other);
+            assert_eq!(opcode_for_route(path), opcode::CUSTOM_PATH);
+            assert_eq!(tier_for_route(path), QosTier::P1);
         }
 
         // Control frame & unknown fallback invariants.
@@ -632,7 +632,6 @@ mod tests {
             opcode::QUORUM_VOTE,
             opcode::AGENT_STATUS,
             opcode::AGENT_ADMIN,
-            opcode::CONTROL,
             opcode::BLOCK,
             opcode::BLOCK_READ,
             opcode::BLOCK_ADMIN,
@@ -652,6 +651,13 @@ mod tests {
             opcode::PLATFORM_TABLE_OP,
             opcode::PLATFORM_TABLE_ENSURE,
         ];
+        assert_eq!(
+            defined,
+            [
+                0x10, 0x11, 0x12, 0x16, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+                0x28, 0x29, 0x2a, 0x2c, 0x31, 0x32, 0x45, 0x46, 0x17, 0x18,
+            ]
+        );
         assert_eq!(defined.len(), ROUTE_TABLE.len());
         for op in defined {
             assert!(
@@ -820,7 +826,6 @@ mod tests {
                 DispatchTarget::Table(
                     TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
                 ) => MetricsRpcRoute::TableAdmin,
-                DispatchTarget::Control => MetricsRpcRoute::Other,
             };
             assert_eq!(
                 MetricsRpcRoute::from_path(route.path),

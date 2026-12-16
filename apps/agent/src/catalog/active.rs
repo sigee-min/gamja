@@ -84,13 +84,12 @@ pub enum RetirePhase {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct RetiredRecord {
     pub(super) kind: RetireKind,
     pub(super) dataset: u64,
     pub(super) container_key: Option<String>,
     pub(super) phase: RetirePhase,
-    #[serde(default)]
-    pub(super) history_fenced: bool,
     #[serde(default)]
     pub(super) owner_shard: Option<u32>,
     /// Stable ID of the next shard to drain, independent of mount order.

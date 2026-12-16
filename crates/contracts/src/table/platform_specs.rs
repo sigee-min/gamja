@@ -172,8 +172,6 @@ macro_rules! catalog {
                         .ttl(AUTH_DENIALS_TTL_ATTR);
             }
             S3 "s3" 3 [] {
-                pub s3_buckets_spec: "buckets" =>
-                    table(string("bucket"), Some(string("record_key")));
                 pub s3_multipart_spec: "multipart" =>
                     table(string("pk"), Some(string("sk"))).ttl("ttl_secs");
                 pub s3_uploads_spec: "uploads" =>
@@ -211,14 +209,7 @@ macro_rules! catalog {
                         ("by_token", string("token_id"), None),
                     ]).ttl("ttl_secs");
             }
-            Autorag "autorag" 7 [] {
-                pub autorag_policies_spec: "policies" =>
-                    table(string("policy_id"), None);
-                pub autorag_outbox_spec: "outbox" =>
-                    table(string("policy_id"), Some(string("event_id")));
-                pub autorag_dlq_spec: "dlq" =>
-                    table(string("policy_id"), Some(string("entry_id")));
-            }
+            // Tag 7 is retired.
             Shield "shield" 8 [] {
                 pub shield_quarantine_spec: "quarantine" =>
                     table(string("scope"), Some(string("principal_id"))).ttl("ttl_secs");

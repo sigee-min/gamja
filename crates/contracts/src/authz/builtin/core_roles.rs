@@ -7,8 +7,6 @@ pub(super) const AGENT_POLICY_JSON: &str = r#"{
       "Action": "peer:RpcInvoke",
       "Resource": [
         "arn:gamja:rpc:::/v1/repl/quorum/*",
-        "arn:gamja:rpc:::/v1/repl/shard/*",
-        "arn:gamja:rpc:::/v1/control",
         "arn:gamja:rpc:::/v1/table/split",
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/table/admin",
@@ -76,8 +74,6 @@ pub(super) const CONTROLLER_POLICY_JSON: &str = r#"{
       "Action": "peer:RpcInvoke",
       "Resource": [
         "arn:gamja:rpc:::/v1/repl/quorum/*",
-        "arn:gamja:rpc:::/v1/repl/shard/*",
-        "arn:gamja:rpc:::/v1/control",
         "arn:gamja:rpc:::/v1/table/split",
         "arn:gamja:rpc:::/v1/table/op",
         "arn:gamja:rpc:::/v1/table/admin",
@@ -211,8 +207,7 @@ pub(super) const CONSOLE_POLICY_JSON: &str = r#"{
         "arn:gamja:platform-table:::service/auth/*",
         "arn:gamja:platform-table:::service/console/*",
         "arn:gamja:platform-table:::service/idp/*",
-        "arn:gamja:platform-table:::service/s3/*",
-        "arn:gamja:platform-table:::service/autorag/*"
+        "arn:gamja:platform-table:::service/s3/*"
       ]
     },
     {

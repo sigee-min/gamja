@@ -11,10 +11,10 @@ use contracts::{
     replication::*,
     routing::{OwnerEpoch, ShardId},
     table::{
-        AttributeType, AttributeValue, Item, KeyAttribute, KeySchema, PartitionDirectoryPort,
-        PartitionDirectorySnapshot, PartitionRange, PlatformService, ProvisionedThroughput,
-        PutItemReq, PutItemResp, ReturnValues, TableId, TableMetricsSnapshot, TableName,
-        TableOwnership, TablePort, TableSchema,
+        AttributeValue, Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
+        PutItemReq, PutItemResp, ReturnValues, TableId, TableMetricsSnapshot, TableName, TablePort,
+        TableSchema,
+        platform_specs::{S3_NOTIFICATIONS_TABLE, s3_notifications_spec},
     },
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
@@ -804,47 +804,18 @@ impl contracts::test_support::TestTablePort for LoopbackTable {
 }
 contracts::test_support::impl_table_port!(LoopbackTable);
 
-impl LoopbackTable {
-    fn schema(&self) -> TableSchema {
-        TableSchema {
-            id: TableId(1),
-            name: "_gamja.s3.buckets".into(),
-            ownership: TableOwnership::PlatformManaged {
-                service: PlatformService::S3,
-            },
-            key_schema: KeySchema {
-                partition_key: KeyAttribute {
-                    name: "pk".into(),
-                    kind: AttributeType::String,
-                },
-                sort_key: None,
-            },
-            lsis: vec![],
-            gsis: vec![],
-            vector_indexes: vec![],
-            sparse_indexes: vec![],
-            payload_indexes: vec![],
-            multi_vector_indexes: vec![],
-            ttl: None,
-            throughput: ProvisionedThroughput::default(),
-            created_at_ms: 1,
-            incarnation: 0,
-            stream_specification: None,
-            schema_version: 0,
-        }
-    }
-}
-
 impl PartitionDirectoryPort for LoopbackTable {
     fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
-        (tid == TableId(1))
-            .then(|| self.schema())
-            .ok_or(Error::NotFound)
+        if tid != TableId(1) {
+            return Err(Error::NotFound);
+        }
+        s3_notifications_spec().to_table_schema(tid, 1)
     }
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
-        (name.as_str() == "_gamja.s3.buckets")
-            .then(|| self.schema())
-            .ok_or(Error::NotFound)
+        if name.as_str() != S3_NOTIFICATIONS_TABLE {
+            return Err(Error::NotFound);
+        }
+        self.get_table_schema(TableId(1))
     }
     fn get_directory(&self, _: TableId) -> Result<PartitionDirectorySnapshot> {
         Err(Error::NotFound)

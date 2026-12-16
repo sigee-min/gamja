@@ -28,7 +28,6 @@ pub use table::TableClient;
 pub use table_pooled::{DirectoryFetcher, PooledTableClient};
 
 use crate::{
-    bootstrap::{parse_direct_agent_endpoint, resolve_first_addr},
     rpc::{RpcClient, RpcRequestBody, RpcResponse},
     server::auth,
     wire::{self, Decoder, Encoder},
@@ -120,24 +119,6 @@ impl Connection {
 
     pub(crate) fn max_stream_bytes(&self) -> u64 {
         self.max_stream_bytes
-    }
-
-    pub(crate) fn control(
-        authority: &str,
-        token: String,
-        tls: Option<ClientTlsConfig>,
-    ) -> Result<Self> {
-        let (host, port) = parse_direct_agent_endpoint(authority)
-            .map_err(|_| Error::InvalidArgument("invalid control address".into()))?;
-        let socket = resolve_first_addr(&host, port)?;
-        if tls.is_none() && !socket.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "control RPC needs a valid authority and mTLS outside loopback".into(),
-            ));
-        }
-        let mut config = ClientConfig::new(socket, token);
-        config.timeout = Duration::from_secs(2);
-        Self::build(config, tls, Some(host))
     }
 
     fn build(

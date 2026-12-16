@@ -5,50 +5,8 @@ use contracts::replication::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use zeroize::Zeroizing;
-
-#[derive(Deserialize, Serialize)]
-#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Request {
-    Probe,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientSettings {
-    pub address: String,
-    pub token_file: PathBuf,
-    pub tls: Option<TlsFiles>,
-}
-
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TlsFiles {
-    pub ca_file: PathBuf,
-    pub certificate_file: PathBuf,
-    pub key_file: PathBuf,
-}
-
-impl TlsFiles {
-    pub(super) fn read(&self) -> Result<[Zeroizing<Vec<u8>>; 3]> {
-        use contracts::validation::MAX_PEM_BYTES;
-        Ok([
-            read_file(&self.ca_file, MAX_PEM_BYTES)?,
-            read_file(&self.certificate_file, MAX_PEM_BYTES)?,
-            read_file(&self.key_file, MAX_PEM_BYTES)?,
-        ])
-    }
-}
-
-pub fn read_token(path: &Path) -> Result<String> {
-    let bytes = read_file(path, 258)?;
-    let token = std::str::from_utf8(&bytes)
-        .map_err(|_| Error::InvalidArgument("invalid control token".into()))?
-        .trim_end_matches(['\r', '\n']);
-    crate::server::auth::validate_token(token)?;
-    Ok(token.to_owned())
-}
 
 pub fn read_file(path: &Path, bound: usize) -> Result<Zeroizing<Vec<u8>>> {
     if !path.is_absolute() {

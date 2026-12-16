@@ -542,7 +542,6 @@ mod tests {
             ("/v1/repl/quorum/fence", QosTier::P0),
             ("/v1/repl/quorum/vote", QosTier::P0),
             ("/v1/agent/status", QosTier::P0),
-            ("/v1/control", QosTier::P0),
             ("/v1/table/op", QosTier::P1),
             ("/v1/block", QosTier::P1),
             ("/v1/objects/write", QosTier::P1),

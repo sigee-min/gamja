@@ -96,7 +96,6 @@ impl RpcRoute {
             DispatchTarget::Table(
                 TableRoute::Admin | TableRoute::Split | TableRoute::PlatformEnsure,
             ) => Self::TableAdmin,
-            DispatchTarget::Control => Self::Other,
         }
     }
 
@@ -125,8 +124,8 @@ const _: () = {
     let mut g = 0;
     while g < ROUTE_GROUP_COUNT {
         assert!(
-            covered[g],
-            "metrics RpcRoute group must be backed by crate::server::routes::ROUTE_TABLE"
+            covered[g] == (g != RpcRoute::Other as usize),
+            "only the fallback metrics group must lack a built-in route"
         );
         g += 1;
     }

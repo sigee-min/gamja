@@ -549,7 +549,7 @@ mod tests {
             let h = FrameHeader::new(
                 QosTier::P1,
                 FLAG_FIN,
-                opcode::CONTROL,
+                opcode::AGENT_STATUS,
                 900_000 + i as u32,
                 1,
                 64,

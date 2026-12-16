@@ -131,18 +131,6 @@ pub fn start_controller_tls(
     start_multiplex_internal_opts(config, services, Some(tls), true)
 }
 
-pub(crate) fn start_control(
-    config: ServerConfig,
-    tls: Option<tokio_rustls::TlsAcceptor>,
-    handler: Arc<crate::control::Handler>,
-) -> Result<ServerHandle> {
-    start_multiplex_internal(
-        config,
-        MultiplexServices::default().with_control(handler),
-        tls,
-    )
-}
-
 pub fn start_objects(
     config: ServerConfig,
     service: Arc<dyn ObjectService>,
