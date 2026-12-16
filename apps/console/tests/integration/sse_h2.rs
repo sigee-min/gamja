@@ -25,7 +25,7 @@ fn h2_get(authority: &str, path: &str, sess: &Session) -> Request<Full<Bytes>> {
 
 #[tokio::test]
 async fn console_sse_streams_over_h2_without_stalling_the_connection() -> Result<()> {
-    let h = DirectHarness::start("pw-sse-over-h2-test", None, None, None, None).await?;
+    let h = DirectHarness::start("pw-sse-over-h2-test", None, None, None).await?;
     let adm = Session::login_local(&h.origin, "pw-sse-over-h2-test").await;
     let addr = h.node.admin.http_addr();
     let authority = addr.to_string();

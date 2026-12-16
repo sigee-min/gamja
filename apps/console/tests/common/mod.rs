@@ -5,15 +5,12 @@
 )]
 use bytes::Bytes;
 use contracts::{
-    agent::*,
-    branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::{Container, Create, Directory, Kind as CK},
     controller::{AgentRecord, PeerRole, ReplicaGroupRecord},
     events::{HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookUpsertRequest},
-    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    replication::*,
+    replication::ReplicaId,
     table::*,
-    test_support::{MemFiles, MemObjects, MemTable},
+    test_support::{MemFiles, MemObjects, MemTable, StaticAgentTelemetry},
 };
 use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
@@ -30,17 +27,13 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use transport::{
-    BranchRpcExtension, BranchRpcHandler, CatalogServices, ControllerHandler,
-    ControllerHttpResponse as Chr, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
-    FilesServices, ListTablesReply, ListTablesRequest, ListTablesScope, MultiplexServices,
-    ObjectServices, ProjectionRpcExtension, ProjectionRpcHandler, ServerConfig, ServerHandle,
+    CatalogServices, ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest,
+    DeleteTableRequest, DescribeTableRequest, FilesServices, ListTablesReply, ListTablesRequest,
+    ListTablesScope, MultiplexServices, ObjectServices, ServerConfig, ServerHandle,
     TableDirectoryRequest, TableServices, bootstrap::write_pki_files_atomic, start_controller_tls,
     start_multiplex_tls,
 };
@@ -162,889 +155,6 @@ impl Directory for MemCatalog {
     }
     fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
         Ok(Box::new(()))
-    }
-}
-
-pub struct MockAgent {
-    pub rpc_addr: Mutex<String>,
-    pub metrics_addr: Option<String>,
-    pub table_telemetry: Option<TableTelemetrySummary>,
-    pub node_state: Mutex<NodeState>,
-    pub gc_runs: AtomicU64,
-    pub reconcile_calls: AtomicU64,
-    pub step_down_calls: AtomicU64,
-    pub promote_calls: AtomicU64,
-}
-impl MockAgent {
-    pub fn new(metrics_addr: Option<String>) -> Self {
-        Self::with_table_telemetry(metrics_addr, None)
-    }
-    pub fn with_table_telemetry(
-        metrics_addr: Option<String>,
-        table_telemetry: Option<TableTelemetrySummary>,
-    ) -> Self {
-        Self {
-            rpc_addr: Mutex::new("127.0.0.1:7000".into()),
-            metrics_addr,
-            table_telemetry,
-            node_state: Mutex::new(NodeState::Active),
-            gc_runs: 0.into(),
-            reconcile_calls: 0.into(),
-            step_down_calls: 0.into(),
-            promote_calls: 0.into(),
-        }
-    }
-}
-impl AgentAdmin for MockAgent {
-    fn status(&self) -> Result<AgentStatus> {
-        Ok(self.telemetry()?.status)
-    }
-    fn telemetry(&self) -> Result<AgentTelemetry> {
-        let gc = self.gc_runs.load(Ordering::Relaxed);
-        let mut status: AgentStatus = de(
-            r#"{"replica_id":"01010101010101010101010101010101","pool_id":"44444444444444444444444444444444","node_id":"agent-mock-1","rack":"rack-a","node_state":"active","role":"primary","group_id":"44444444444444444444444444444444","last_term":4,"last_order":120,"committed_order":120,"applied_order":118,"generation":9,"uptime_secs":300,"version":"0.1.0","rpc_addr":"127.0.0.1:7000","metrics_addr":null,"in_flight_maintenance":[],"disk":{"capacity_bytes":104857600,"committed_bytes":92274688,"reusable_bytes":20971520,"unallocated_bytes":12582912,"append_only":false,"oldest_pinned_snapshot_age_secs":2000,"pending_free_segments":4,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":85},"memory":{"budget_bytes":33554432,"used_bytes":4194304,"peak_bytes":8388608,"cache_bytes":2097152,"rss_bytes":16777216,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":95,"s3_fifo_misses_total":5,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0},"replication":{"group":"44444444444444444444444444444444","replica":"01010101010101010101010101010101","role":"primary","term":4,"committed_order":120,"applied_order":118,"fenced":false,"local_shards":6,"local_shard_bytes":2097152,"stripe_manifests":3,"peers":[{"replica":"02020202020202020202020202020202","node":"agent-phase6-2","reachable":false,"durable_order":110},{"replica":"03030303030303030303030303030303","node":"agent-phase6-3","reachable":false,"durable_order":115}],"last_reconcile":{"stripes_scanned":3,"stripes_healthy":2,"stripes_degraded":1,"stripes_unrecoverable":0,"stripes_repaired":0,"shards_repaired":0,"corrupt_shards_healed":0,"bytes_repaired":0,"brake_triggered":{"reason":"cluster_unhealthy_ratio_exceeded","unhealthy_nodes":2,"total_nodes":3,"limit_bps":3334}},"auto_seal":{"sealed_segments_total":5,"sealed_bytes_total":167772160,"skipped_insufficient_domains_total":1,"errors_total":0,"last_seal_unix_ms":1700000500000},"orphan_gc":{"pending_deletes":2,"deleted_remote_shards_total":4,"deleted_local_orphans_total":1,"reclaimed_shard_bytes_total":8388608,"reverse_scrub_runs_total":3}},"activity":{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}"#,
-        );
-        status.node_state = *self.node_state.lock().unwrap();
-        status.rpc_addr = self.rpc_addr.lock().unwrap().clone();
-        status.metrics_addr = self.metrics_addr.clone();
-        status.disk.gc_runs_total = gc;
-        status.disk.gc_reclaimed_bytes_total = gc * (4 << 20);
-        Ok(AgentTelemetry {
-            io_counter_epoch: contracts::agent::IoCounterEpoch([1; 16]),
-            status,
-            io: Default::default(),
-            devices: de(
-                r#"[{"id":0,"uuid":"abababababababababababababababab","path":"/var/lib/gamja/pool.img","error":null,"kind":"image","state":"ready","capacity_bytes":67108864,"observed_capacity_bytes":67108864,"committed_bytes":8388608,"pending_bytes":0,"logical_sector_bytes":4096,"physical_sector_bytes":4096}]"#,
-            ),
-            table: self.table_telemetry.clone(),
-        })
-    }
-    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
-        Ok(self.telemetry()?.status.replication)
-    }
-    fn trigger_online_gc(&self, r: OnlineGcRequest) -> Result<OnlineGcReport> {
-        r.validate()?;
-        let n = self.gc_runs.fetch_add(1, Ordering::Relaxed) + 1;
-        Ok(OnlineGcReport {
-            ran: !r.dry_run,
-            generation: 4 + n,
-            free_segments: 1,
-            retained_segments: 0,
-            reclaimed_bytes: 4 << 20,
-            detail: "ok".into(),
-        })
-    }
-    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
-        self.reconcile_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(ReconcileReport {
-            stripes_scanned: 3,
-            stripes_healthy: 3,
-            ..Default::default()
-        })
-    }
-    fn set_node_state(&self, r: NodeStateRequest) -> Result<NodeState> {
-        r.validate()?;
-        *self.node_state.lock().unwrap() = r.state;
-        Ok(r.state)
-    }
-    fn planned_step_down(&self, r: StepDownRequest) -> Result<StepDownReply> {
-        self.step_down_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(StepDownReply {
-            fenced_term: r.expected_term,
-            final_order: 120,
-        })
-    }
-    fn promote_term(&self, r: PromoteTermRequest) -> Result<PromoteTermReply> {
-        self.promote_calls.fetch_add(1, Ordering::Relaxed);
-        Ok(PromoteTermReply {
-            term: r.new_term,
-            leader: ReplicaId([1; 16]),
-            durable_order: r.min_required_order,
-        })
-    }
-    ret_stub! {
-        fn seal_segment(SealSegmentRequest) -> Result<SealSegmentReport> = Default::default();
-        fn analyze_capacity() -> Result<CapacityAnalysisDto> = Default::default();
-        fn device_op(DeviceOpRequest) -> Result<DeviceOpOutcome> = DeviceOpOutcome { detail: "ok".into(), analysis: None, submitted: false };
-    }
-}
-
-pub type BranchOverlayMap = BTreeMap<(String, u64), BTreeMap<Vec<u8>, (TableKey, Option<Item>)>>;
-
-pub struct MockBranchState {
-    next_gen: u64,
-    branches: BTreeMap<String, contracts::branch::BranchRef>,
-    block_volumes: BTreeMap<String, contracts::block::BlockVolumeInfo>,
-    timestamps: BTreeMap<u64, u64>,
-    tables: Arc<MemTable>,
-    overlays: Arc<Mutex<BranchOverlayMap>>,
-}
-
-type StackList = dyn Fn(
-        contracts::branch_stack::StackAuthContext,
-        contracts::branch_stack::ListStackReq,
-    ) -> contracts::branch_stack::StackBranchResult<
-        contracts::branch_stack::Page<contracts::branch_stack::StackRef>,
-    > + Send
-    + Sync;
-
-pub struct MockBranchStateHandler {
-    stacks: Mutex<BTreeMap<String, contracts::branch_stack::StackRef>>,
-    pub stack_list: Mutex<Option<Box<StackList>>>,
-    inner: Mutex<MockBranchState>,
-    pub stack_calls: AtomicU64,
-}
-
-impl MockBranchStateHandler {
-    pub fn new(tables: Arc<MemTable>, overlays: Arc<Mutex<BranchOverlayMap>>) -> Self {
-        let mut timestamps = BTreeMap::new();
-        timestamps.insert(1_700_000_000_000, 1);
-        Self {
-            stack_calls: AtomicU64::new(0),
-            stacks: Mutex::default(),
-            stack_list: Mutex::new(None),
-            inner: Mutex::new(MockBranchState {
-                next_gen: 1,
-                branches: BTreeMap::new(),
-                block_volumes: BTreeMap::new(),
-                timestamps,
-                tables,
-                overlays,
-            }),
-        }
-    }
-
-    pub fn seed_block_volume(&self, info: contracts::block::BlockVolumeInfo) {
-        self.inner
-            .lock()
-            .unwrap()
-            .block_volumes
-            .insert(info.volume_id.clone(), info);
-    }
-
-    pub fn set_block_volume_status(
-        &self,
-        volume_id: &str,
-        status: contracts::block::BlockVolumeStatus,
-    ) {
-        if let Some(v) = self.inner.lock().unwrap().block_volumes.get_mut(volume_id) {
-            v.status = status;
-        }
-    }
-}
-
-impl MockBranchStateHandler {
-    pub fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp> {
-        use contracts::branch::*;
-        let mut g = self.inner.lock().unwrap();
-        match req {
-            BranchRpcReq::ListBranches { scope } => {
-                let list: Vec<BranchRef> = match scope {
-                    Some(scope) => g
-                        .branches
-                        .values()
-                        .filter(|b| b.scope == scope)
-                        .cloned()
-                        .collect(),
-                    None => g.branches.values().cloned().collect(),
-                };
-                Ok(BranchRpcResp::Branches(list))
-            }
-            BranchRpcReq::GetBranch(id) => {
-                if id.is_main() {
-                    return Ok(BranchRpcResp::Branch(Some(BranchRef {
-                        branch_id: BranchId::main(),
-                        parent_branch: None,
-                        scope: BranchScope::Namespace("main".into()),
-                        base_generation: g.next_gen,
-                        base_timestamp_ms: 0,
-                        created_at_ms: 0,
-                        overlay_key_count: 0,
-                        status: BranchStatus::Active,
-                        owner: None,
-                    })));
-                }
-                Ok(BranchRpcResp::Branch(g.branches.get(id.as_str()).cloned()))
-            }
-            BranchRpcReq::ResolveAsOf(pt) => {
-                let gen_num = match pt {
-                    AsOfPoint::Latest => g.next_gen,
-                    AsOfPoint::Generation(v) if v <= g.next_gen => v,
-                    AsOfPoint::TimestampMs(ts) => g
-                        .timestamps
-                        .range(..=ts)
-                        .next_back()
-                        .map(|(_, v)| *v)
-                        .ok_or(Error::NotFound)?,
-                    _ => return Err(Error::NotFound),
-                };
-                Ok(BranchRpcResp::ResolvedGen(gen_num))
-            }
-            BranchRpcReq::CreateBranch(req) => {
-                req.validate()?;
-                if g.branches.contains_key(req.branch_id.as_str()) {
-                    return Err(Error::Conflict("branch already exists".into()));
-                }
-                let base_gen = g.next_gen;
-                g.next_gen += 1;
-                let now = 1_700_000_000_000 + g.next_gen;
-                let next_gen = g.next_gen;
-                g.timestamps.insert(now, next_gen);
-                let b = BranchRef {
-                    branch_id: req.branch_id.clone(),
-                    parent_branch: req.parent_branch,
-                    scope: req.scope,
-                    base_generation: base_gen,
-                    base_timestamp_ms: now,
-                    created_at_ms: now,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                    owner: req.owner,
-                };
-                g.branches
-                    .insert(req.branch_id.as_str().to_owned(), b.clone());
-                Ok(BranchRpcResp::CreatedBranch(b))
-            }
-            BranchRpcReq::DiffBranches(req) => {
-                req.validate()?;
-                if !req.source_branch.is_main()
-                    && !g.branches.contains_key(req.source_branch.as_str())
-                {
-                    return Err(Error::NotFound);
-                }
-                let overlays = g.overlays.lock().unwrap();
-                let mut entries = Vec::new();
-                for ((br, tid), map) in overlays.iter() {
-                    if br == req.source_branch.as_str() {
-                        for (tk, v) in map.values() {
-                            let mut pk = contracts::table::Item::new();
-                            pk.insert("pk".to_owned(), tk.pk.to_attribute_value());
-                            entries.push(BranchDiffEntry {
-                                service: contracts::branch::MemberService::Table,
-                                key: contracts::branch::DiffKey::Table {
-                                    table: format!("table-{tid}"),
-                                    pk,
-                                },
-                                change: if v.is_some() {
-                                    BranchDiffKind::Modified
-                                } else {
-                                    BranchDiffKind::Deleted
-                                },
-                                base_etag: None,
-                                branch_etag: None,
-                                main_etag: None,
-                            });
-                        }
-                    }
-                }
-                Ok(BranchRpcResp::Diff(contracts::branch::DiffPage {
-                    entries,
-                    next_cursor: None,
-                }))
-            }
-            BranchRpcReq::MergeBranch(req) => {
-                req.validate()?;
-                let src = g
-                    .branches
-                    .get_mut(req.source_branch.as_str())
-                    .ok_or(Error::NotFound)?;
-                src.status = BranchStatus::Merged;
-                let mut applied = 0u64;
-                if req.target_branch.is_main() {
-                    let mut overlays = g.overlays.lock().unwrap();
-                    let matching: Vec<(String, u64)> = overlays
-                        .keys()
-                        .filter(|(b, _)| b == req.source_branch.as_str())
-                        .cloned()
-                        .collect();
-                    for k_ov in matching {
-                        if let Some(ov) = overlays.remove(&k_ov) {
-                            let tid = TableId(k_ov.1);
-                            for (_, (key, opt_item)) in ov {
-                                match opt_item {
-                                    Some(item) => {
-                                        g.tables.put_item(&PutItemReq {
-                                            table_id: tid,
-                                            item,
-                                            condition: None,
-                                            return_values: ReturnValues::None,
-                                        })?;
-                                        applied += 1;
-                                    }
-                                    None => {
-                                        g.tables.delete_item(&DeleteItemReq {
-                                            table_id: tid,
-                                            key,
-                                            condition: None,
-                                            return_values: ReturnValues::None,
-                                        })?;
-                                        applied += 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                g.next_gen += 1;
-                Ok(BranchRpcResp::Merge(MergeReport {
-                    merge_id: req.merge_id.unwrap_or_else(|| "mock-merge".to_owned()),
-                    source_branch: req.source_branch,
-                    target_branch: req.target_branch,
-                    strategy: req.strategy,
-                    applied,
-                    skipped: 0,
-                    conflicts: Vec::new(),
-                    committed_generation: Some(g.next_gen),
-                    merged_at_ms: 1_700_000_000_000 + g.next_gen,
-                }))
-            }
-            BranchRpcReq::DeleteBranch(req) => {
-                req.validate()?;
-                g.branches
-                    .remove(req.branch_id.as_str())
-                    .ok_or(Error::NotFound)?;
-                Ok(BranchRpcResp::Unit)
-            }
-            BranchRpcReq::ListBlockVolumes => Ok(BranchRpcResp::BlockVolumes(
-                g.block_volumes.values().cloned().collect(),
-            )),
-            BranchRpcReq::GetBlockVolume(vid) => Ok(BranchRpcResp::BlockVolume(
-                g.block_volumes.get(&vid.to_hex()).cloned(),
-            )),
-            BranchRpcReq::CreateBlockSnapshot(req) => {
-                let vid = req.source_volume.to_hex();
-                let vol = g.block_volumes.get(&vid).cloned().ok_or(Error::NotFound)?;
-                let name = req
-                    .branch_name
-                    .clone()
-                    .ok_or_else(|| Error::InvalidArgument("missing branch_name".into()))?;
-                let bid = BranchId::parse(&name)?;
-                if g.branches.contains_key(bid.as_str()) {
-                    return Err(Error::Conflict("branch already exists".into()));
-                }
-                let base_gen = g.next_gen;
-                g.next_gen += 1;
-                let now = 1_700_000_000_000 + g.next_gen;
-                g.branches.insert(
-                    bid.as_str().to_owned(),
-                    BranchRef {
-                        branch_id: bid.clone(),
-                        parent_branch: None,
-                        scope: BranchScope::Volume(vid),
-                        base_generation: base_gen,
-                        base_timestamp_ms: now,
-                        created_at_ms: now,
-                        overlay_key_count: 0,
-                        status: BranchStatus::Active,
-                        owner: None,
-                    },
-                );
-                Ok(BranchRpcResp::BlockSnapshot(
-                    contracts::block::BlockBranchCloneResp {
-                        branch_id: bid.as_str().to_owned(),
-                        base_generation: base_gen,
-                        bytes: vol.capacity_bytes,
-                        branch_name: req.branch_name,
-                        as_of_ms: req.as_of_ms,
-                    },
-                ))
-            }
-            BranchRpcReq::RestoreBlockSnapshot(req) => {
-                let vol = g
-                    .block_volumes
-                    .get(&req.volume_id)
-                    .cloned()
-                    .ok_or(Error::NotFound)?;
-                if vol.status != contracts::block::BlockVolumeStatus::Detached {
-                    return Err(Error::Conflict(
-                        "cannot restore snapshot onto an attached block volume; detach volume first"
-                            .into(),
-                    ));
-                }
-                let b = g.branches.get(&req.branch_id).ok_or(Error::NotFound)?;
-                if b.scope != BranchScope::Volume(req.volume_id.clone()) {
-                    return Err(Error::InvalidArgument(
-                        "snapshot branch does not belong to target block volume".into(),
-                    ));
-                }
-                g.next_gen += 1;
-                Ok(BranchRpcResp::BlockRestore(
-                    contracts::block::BlockVolumeRestoreResp {
-                        volume_id: req.volume_id,
-                        branch_id: req.branch_id,
-                        shard: vol.shard,
-                        restored_sectors: 1,
-                        deleted_sectors: 0,
-                        committed_generation: g.next_gen,
-                        restored_at_ms: 1_700_000_000_000 + g.next_gen,
-                    },
-                ))
-            }
-        }
-    }
-}
-
-pub struct MockProjectionStateHandler {
-    branches: Arc<MockBranchStateHandler>,
-    projections: Mutex<BTreeMap<String, contracts::projection::ProjectionRef>>,
-}
-
-impl ProjectionRpcHandler for MockProjectionStateHandler {
-    fn handle(&self, req: ProjectionRpcReq) -> Result<ProjectionRpcResp> {
-        use contracts::projection::*;
-        match req {
-            ProjectionRpcReq::List => {
-                let g = self.projections.lock().unwrap();
-                Ok(ProjectionRpcResp::List(g.values().cloned().collect()))
-            }
-            ProjectionRpcReq::Get(id) => {
-                let g = self.projections.lock().unwrap();
-                Ok(ProjectionRpcResp::Get(g.get(id.as_str()).cloned()))
-            }
-            ProjectionRpcReq::Origin(id) => {
-                use contracts::{
-                    projection_rpc::ProjectionOrigin,
-                    replication::{AuthorityTerm, ReplicaGroupId},
-                    table::decision::{BranchPlacement, DecisionAuthority},
-                };
-                let branch = self
-                    .branches
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .branches
-                    .get(id.as_str())
-                    .cloned();
-                Ok(ProjectionRpcResp::Origin(branch.map(|branch| {
-                    Box::new(ProjectionOrigin {
-                        branch,
-                        incarnation: 1,
-                        placement: BranchPlacement {
-                            participant: DecisionAuthority {
-                                group: ReplicaGroupId([1; 16]),
-                                term: AuthorityTerm(1),
-                            },
-                            shard: 0,
-                            epoch: 1,
-                            revision: 1,
-                        },
-                    })
-                })))
-            }
-            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
-                self.projections
-                    .lock()
-                    .unwrap()
-                    .get(id.as_str())
-                    .cloned()
-                    .map(|projection| {
-                        Box::new(contracts::projection_rpc::MountedProjection {
-                            projection,
-                            incarnation: 1,
-                        })
-                    }),
-            )),
-            ProjectionRpcReq::Create(req) | ProjectionRpcReq::CreateOverlay(req, _) => {
-                req.validate()?;
-                let mut g = self.projections.lock().unwrap();
-                if g.contains_key(req.spec.projection_id.as_str()) {
-                    return Err(Error::Conflict("projection already exists".into()));
-                }
-                let pref = ProjectionRef {
-                    projection_id: req.spec.projection_id.clone(),
-                    export_path: req.spec.export_path,
-                    source: req.spec.source,
-                    mode: req.spec.mode,
-                    rbac: req.spec.rbac,
-                    file_count: req.spec.entries.len() as u64,
-                    dir_count: 1,
-                    total_bytes: req.spec.entries.iter().map(|e| e.size_bytes).sum(),
-                    copied_bytes: 0,
-                    created_at_ms: 1_700_000_000_000,
-                };
-                g.insert(pref.projection_id.as_str().to_owned(), pref.clone());
-                Ok(ProjectionRpcResp::Create(pref))
-            }
-            ProjectionRpcReq::DeleteBound(_, n) if n != 1 => Err(Error::Unauthorized),
-            ProjectionRpcReq::Delete(_) => Err(Error::conflict("missing incarnation")),
-            ProjectionRpcReq::DeleteBound(req, _) => self
-                .projections
-                .lock()
-                .unwrap()
-                .remove(req.projection_id.as_str())
-                .map(|_| ProjectionRpcResp::Unit)
-                .ok_or(Error::NotFound),
-        }
-    }
-}
-
-pub struct MockBranchTableHandler {
-    tables: Arc<MemTable>,
-    overlays: Arc<Mutex<BranchOverlayMap>>,
-}
-
-impl MockBranchTableHandler {
-    pub fn new(tables: Arc<MemTable>, overlays: Arc<Mutex<BranchOverlayMap>>) -> Self {
-        Self { tables, overlays }
-    }
-
-    fn merged_items(&self, tid: TableId, branch: Option<&str>) -> Result<BTreeMap<Vec<u8>, Item>> {
-        let schema = self.tables.get_table_schema(tid)?;
-        let mut out = BTreeMap::new();
-        let mut start = None;
-        loop {
-            let page = self.tables.scan(&ScanReq {
-                table_id: tid,
-                index_name: None,
-                filter: None,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-                consistent_read: true,
-                limit: MAX_QUERY_LIMIT,
-                exclusive_start_key: start,
-                segment: 0,
-                total_segments: 1,
-            })?;
-            for item in page.items {
-                let key = TableKey::from_item(&item, &schema.key_schema)?.encode_composite_key()?;
-                out.insert(key, item);
-            }
-            match page.last_evaluated_key {
-                Some(k) => start = Some(k),
-                None => break,
-            }
-        }
-        if let Some(br) = branch
-            && let Some(ov) = self.overlays.lock().unwrap().get(&(br.to_owned(), tid.0))
-        {
-            for (k, (_, v)) in ov {
-                match v {
-                    Some(it) => {
-                        out.insert(k.clone(), it.clone());
-                    }
-                    None => {
-                        out.remove(k);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
-        let resp = match req {
-            BranchTableRpcReq::PutItem { req, ctx } => {
-                if ctx.as_of_ms.is_some() {
-                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
-                        "cannot mutate historical as_of_ms".into(),
-                    )))
-                } else {
-                    let schema = match self.tables.get_table_schema(req.table_id) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            return Ok(BranchTableRpcResp::Err(BranchRpcError::from_model(&e)));
-                        }
-                    };
-                    let tk = TableKey::from_item(&req.item, &schema.key_schema)?;
-                    let rk = tk.encode_composite_key()?;
-                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    self.overlays
-                        .lock()
-                        .unwrap()
-                        .entry((br, req.table_id.0))
-                        .or_default()
-                        .insert(rk, (tk, Some(req.item)));
-                    BranchTableRpcResp::PutItem(PutItemResp { attributes: None })
-                }
-            }
-            BranchTableRpcReq::GetItem { req, ctx } => {
-                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
-                BranchTableRpcResp::GetItem(GetItemResp {
-                    item: merged.get(&req.key.encode_composite_key()?).cloned(),
-                })
-            }
-            BranchTableRpcReq::UpdateItem { req, ctx } => {
-                if ctx.as_of_ms.is_some() {
-                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
-                        "cannot mutate historical as_of_ms".into(),
-                    )))
-                } else {
-                    let rk = req.key.encode_composite_key()?;
-                    let mut cur = self
-                        .merged_items(req.table_id, ctx.branch_name.as_deref())?
-                        .remove(&rk)
-                        .unwrap_or_default();
-                    for (placeholder, name) in &req.update.expr_attr_names {
-                        if placeholder.starts_with("#r") {
-                            cur.remove(name);
-                        } else if let Some(value) = req
-                            .update
-                            .expr_attr_values
-                            .get(&placeholder.replacen('#', ":", 1))
-                        {
-                            cur.insert(name.clone(), value.clone());
-                        }
-                    }
-                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    self.overlays
-                        .lock()
-                        .unwrap()
-                        .entry((br, req.table_id.0))
-                        .or_default()
-                        .insert(rk, (req.key, Some(cur.clone())));
-                    BranchTableRpcResp::UpdateItem(UpdateItemResp {
-                        attributes: Some(cur),
-                    })
-                }
-            }
-            BranchTableRpcReq::DeleteItem { req, ctx } => {
-                if ctx.as_of_ms.is_some() {
-                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
-                        "cannot mutate historical as_of_ms".into(),
-                    )))
-                } else {
-                    let rk = req.key.encode_composite_key()?;
-                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
-                    self.overlays
-                        .lock()
-                        .unwrap()
-                        .entry((br, req.table_id.0))
-                        .or_default()
-                        .insert(rk, (req.key, None));
-                    BranchTableRpcResp::DeleteItem(DeleteItemResp { attributes: None })
-                }
-            }
-            BranchTableRpcReq::Query { req, ctx } => {
-                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
-                let pk_val = req.key_condition.expr_attr_values.get(":pk");
-                let pk_name = req.key_condition.expr_attr_names.get("#pk");
-                let items: Vec<Item> = merged
-                    .into_values()
-                    .filter(|it| match (pk_name, pk_val) {
-                        (Some(n), Some(v)) => it.get(n) == Some(v),
-                        _ => true,
-                    })
-                    .take(req.limit)
-                    .collect();
-                let scanned_count = items.len();
-                BranchTableRpcResp::Query(QueryResp {
-                    items,
-                    scanned_count,
-                    last_evaluated_key: None,
-                })
-            }
-            BranchTableRpcReq::Scan { req, ctx } => {
-                let merged = self.merged_items(req.table_id, ctx.branch_name.as_deref())?;
-                let items: Vec<Item> = merged.into_values().take(req.limit).collect();
-                let scanned_count = items.len();
-                BranchTableRpcResp::Scan(ScanResp {
-                    items,
-                    scanned_count,
-                    last_evaluated_key: None,
-                })
-            }
-            _ => BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
-                "unsupported mock branch op".into(),
-            ))),
-        };
-        Ok(resp)
-    }
-}
-
-pub struct MockBranchAndTableHandler {
-    pub branch: Arc<MockBranchStateHandler>,
-    pub table: Arc<MockBranchTableHandler>,
-}
-
-impl BranchRpcHandler for MockBranchAndTableHandler {
-    fn handle_branch(&self, req: BranchRpcReq) -> Result<BranchRpcResp> {
-        self.branch.handle_branch(req)
-    }
-    fn handle_table_branch(&self, req: BranchTableRpcReq) -> Result<BranchTableRpcResp> {
-        self.table.handle_table_branch(req)
-    }
-    fn handle_stack_branch(
-        &self,
-        req: contracts::branch_rpc::StackBranchRpcReq,
-    ) -> Result<contracts::branch_rpc::StackBranchRpcResp> {
-        use contracts::{
-            branch::{BranchScope, CreateBranchReq},
-            branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
-            branch_stack::{
-                StackBranchError, StackMember, StackRef, StackState, generate_stack_ulid,
-                stack_arn, stack_member_branch_id,
-            },
-        };
-
-        self.branch.stack_calls.fetch_add(1, Ordering::SeqCst);
-        if let StackBranchRpcReq::List { ctx, req } = req {
-            let handler = self.branch.stack_list.lock().unwrap();
-            return Ok(StackBranchRpcResp::Page(handler
-                .as_ref()
-                .ok_or(Error::NotFound)?(
-                ctx, req
-            )));
-        }
-        use contracts::{
-            branch::{DiffImage, DiffImages, MergeBranchReq},
-            branch_stack::{MergePreview, Promote, StackDiffPage},
-        };
-        let lookup = |name: &str| {
-            self.branch
-                .stacks
-                .lock()
-                .unwrap()
-                .get(name)
-                .cloned()
-                .ok_or(Error::NotFound)
-        };
-        match req {
-            StackBranchRpcReq::Get { name, .. } => {
-                return Ok(StackBranchRpcResp::Stack(Ok(lookup(&name)?)));
-            }
-            StackBranchRpcReq::Preview(a) => {
-                let (_, scope, _) = a.into_parts();
-                return Ok(StackBranchRpcResp::Preview(Ok(MergePreview {
-                    stack_id: lookup(&scope.name)?.stack_id,
-                    strategy: Promote::request().strategy,
-                    eligible: true,
-                    conflict_count: 0,
-                    conflicts: vec![],
-                })));
-            }
-            StackBranchRpcReq::Diff(a) => {
-                let (_, scope, request) = a.into_parts();
-                let member = lookup(&scope.name)?.members[request.member as usize].clone();
-                let state = self.branch.inner.lock().unwrap();
-                let table = state
-                    .tables
-                    .get_table_schema_by_name(&TableName::parse(&member.resource)?)?;
-                let overlays = state.overlays.lock().unwrap();
-                let mut page = contracts::branch::DiffPage::default();
-                let mut details = Vec::new();
-                for (tk, row) in overlays
-                    .get(&(member.branch_id.as_str().to_owned(), table.id.0))
-                    .into_iter()
-                    .flat_map(|m| m.values())
-                {
-                    let Some(item) = row else { continue };
-                    let main = state
-                        .tables
-                        .get_item(&GetItemReq {
-                            table_id: table.id,
-                            key: tk.clone(),
-                            consistent_read: true,
-                            projection_expr: None,
-                            expr_attr_names: BTreeMap::new(),
-                        })?
-                        .item
-                        .map_or(DiffImage::Absent, DiffImage::Table);
-                    details.push(DiffImages {
-                        base: main.clone(),
-                        main,
-                        branch: DiffImage::Table(item.clone()),
-                    });
-                    page.entries.push(contracts::branch::BranchDiffEntry {
-                        service: member.service,
-                        key: contracts::branch::DiffKey::Table {
-                            table: member.resource.clone(),
-                            pk: item
-                                .iter()
-                                .filter(|(k, _)| matches!(k.as_str(), "pk" | "sk"))
-                                .map(|(k, v)| (k.clone(), v.clone()))
-                                .collect(),
-                        },
-                        change: contracts::branch::BranchDiffKind::Modified,
-                        base_etag: None,
-                        main_etag: None,
-                        branch_etag: None,
-                    });
-                }
-                return Ok(StackBranchRpcResp::Diff(Ok(StackDiffPage {
-                    member,
-                    page,
-                    details: request.detail.then_some(details),
-                    next: None,
-                })));
-            }
-            StackBranchRpcReq::Promote(a) => {
-                let (_, scope, _) = a.into_parts();
-                for m in lookup(&scope.name)?.members {
-                    self.branch
-                        .handle_branch(BranchRpcReq::MergeBranch(MergeBranchReq {
-                            source_branch: m.branch_id,
-                            target_branch: contracts::branch::BranchId::main(),
-                            strategy: Promote::request().strategy,
-                            merge_id: Some("promote".into()),
-                        }))?;
-                }
-                return Ok(StackBranchRpcResp::Unit(Ok(())));
-            }
-            _ => {}
-        }
-        let StackBranchRpcReq::Create { ctx, req } = req else {
-            return Err(Error::NotFound);
-        };
-        let now = model::time::now_ms();
-        let stack_id = generate_stack_ulid(now).map_err(Error::from)?;
-        let mut members = Vec::new();
-        for (idx, spec) in req.members.into_iter().enumerate() {
-            let scope = match spec.service {
-                contracts::branch_stack::MemberService::S3 => {
-                    BranchScope::Bucket(spec.resource.clone())
-                }
-                contracts::branch_stack::MemberService::Table => {
-                    BranchScope::Table(spec.resource.clone())
-                }
-                service => return Err(Error::from(StackBranchError::UnsupportedService(service))),
-            };
-            let branch_id =
-                stack_member_branch_id(&stack_id, spec.service, idx).map_err(Error::from)?;
-            let owner = ctx.owner.clone();
-            let resp = self
-                .branch
-                .handle_branch(BranchRpcReq::CreateBranch(CreateBranchReq {
-                    branch_id,
-                    scope,
-                    parent_branch: None,
-                    as_of: Some(req.as_of),
-                    owner: Some(owner),
-                }))?;
-            let BranchRpcResp::CreatedBranch(branch) = resp else {
-                unreachable!("create branch reply");
-            };
-            members.push(StackMember {
-                service: spec.service,
-                resource: spec.resource,
-                branch_id: branch.branch_id,
-                shard_id: 0,
-                resource_id: String::new(),
-                base_generation: branch.base_generation,
-                base_timestamp_ms: branch.base_timestamp_ms,
-            });
-        }
-        let stack = StackRef {
-            arn: stack_arn(&ctx.region, &ctx.account, &req.name),
-            stack_id,
-            name: req.name,
-            account: ctx.account,
-            region: ctx.region,
-            as_of_ms: now,
-            state: StackState::Ready,
-            step: members.len() as u32,
-            members,
-            created_at_ms: now,
-            updated_at_ms: now,
-            owner_principal: ctx.principal,
-            owner: Some(ctx.owner),
-            error: None,
-        };
-        self.branch
-            .stacks
-            .lock()
-            .unwrap()
-            .insert(stack.name.clone(), stack.clone());
-        Ok(StackBranchRpcResp::Stack(Ok(stack)))
     }
 }
 
@@ -1396,24 +506,6 @@ impl Session {
         self.request(m, path, origin, csrf, &[], body.map(str::as_bytes))
             .await
     }
-    pub async fn req_with_headers(
-        &self,
-        m: transport::http_client::Method,
-        path: &str,
-        extra: &[(&str, &str)],
-        body: Option<&[u8]>,
-    ) -> transport::http_client::HttpResponse {
-        let cookie = self.access_key_id.is_none();
-        self.request(
-            m,
-            path,
-            cookie.then_some(self.origin.as_str()),
-            cookie.then_some(self.csrf.as_str()),
-            extra,
-            body,
-        )
-        .await
-    }
 
     async fn request(
         &self,
@@ -1486,23 +578,6 @@ impl Session {
             .await
             .status
             .as_u16()
-    }
-    pub async fn exec_op(&self, op: &str) -> Value {
-        let pv = self
-            .post_j(
-                "/console/api/admin/ops/preview",
-                &format!(r#"{{"op":{op}}}"#),
-            )
-            .await;
-        self.post_j(
-            "/console/api/admin/ops",
-            &format!(
-                r#"{{"op":{op},"confirmation_token":"{}","confirm_target":"{}"}}"#,
-                pv["confirmation_token"].as_str().unwrap(),
-                pv["expected_confirmation"].as_str().unwrap()
-            ),
-        )
-        .await
     }
     pub async fn run_cases(&self, spec: &str) {
         for line in spec.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -1689,8 +764,6 @@ pub struct DirectHarness {
     pub _dir: tempfile::TempDir,
     pub node: ConsoleNodes,
     pub rpc_server: ServerHandle,
-    pub agent: Arc<MockAgent>,
-    pub compactions: Arc<Mutex<Vec<CompactVectorsReq>>>,
     pub origin: String,
     pub ap_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -1698,14 +771,10 @@ impl DirectHarness {
     pub async fn start(
         pw: &str,
         metrics_bind: Option<SocketAddr>,
-        table_telemetry: Option<TableTelemetrySummary>,
         tables: Option<Arc<MemTable>>,
         ap_cap: Option<CapturedApRequests>,
     ) -> Result<Self> {
-        let (dir, agent) = (
-            tempfile::tempdir()?,
-            Arc::new(MockAgent::with_table_telemetry(None, table_telemetry)),
-        );
+        let dir = tempfile::tempdir()?;
         let ca_pem = cluster_ca_pem();
         let (ac, ak) = cluster_leaf(pki::PeerRole::Agent, "direct-agent-1");
         let (cc, ck) = cluster_leaf(pki::PeerRole::Console, "console-test");
@@ -1721,7 +790,6 @@ impl DirectHarness {
             );
         let tables = tables.unwrap_or_else(|| Arc::new(MemTable::new()));
         let vec_stub = VectorSearchStub::new(tables.clone());
-        let compactions = vec_stub.compactions.clone();
         let tbls = TableServices::new(tables.clone())
             .with_scan(tables.clone())
             .with_vector(vec_stub.clone())
@@ -1731,10 +799,12 @@ impl DirectHarness {
         let svcs = MultiplexServices::default()
             .with_objects(objs)
             .with_catalog(CatalogServices::new(Arc::new(MemCatalog::default())))
-            .with_agent_admin(agent.clone())
+            .with_agent_admin(Arc::new(StaticAgentTelemetry::new(
+                "direct-agent-1",
+                "127.0.0.1:0",
+            )))
             .with_table(tbls);
         let rpc_server = start_multiplex_tls(sc, svcs, &ac, &ak, &ca_pem)?;
-        *agent.rpc_addr.lock().unwrap() = rpc_server.address().to_string();
         let boot = BootstrapSettings {
             node_id: Some("console-test".into()),
             agent_addr: Some(rpc_server.address().to_string()),
@@ -1754,8 +824,6 @@ impl DirectHarness {
             _dir: dir,
             node,
             rpc_server,
-            agent,
-            compactions,
             origin,
             ap_handle,
         })
@@ -1778,8 +846,6 @@ pub struct TlsClusterHarness {
     pub origin: String,
     pub objects: Arc<MemObjects>,
     pub tables: Arc<MemTable>,
-    pub branch_state: Arc<MockBranchStateHandler>,
-    pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
     /// Controller transactional outbox served on `/v1/ctrl/events/outbox` (Console SSE source).
     pub outbox: Arc<Mutex<Vec<contracts::events::OutboxEventRecord>>>,
@@ -1834,7 +900,6 @@ impl TlsClusterHarness {
         let notes = files.seed_dir(1, "notes").unwrap();
         files.seed_file(notes, "v1.txt", &[0u8; 16]).unwrap();
         let (group1, rep1) = (MemTable::GROUP_ID, ReplicaId([1; 16]));
-        let overlays: Arc<Mutex<BranchOverlayMap>> = Arc::default();
         let mut ag_cfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
         (ag_cfg.allow_console_admin, ag_cfg.max_connections) = (true, 64);
         let objs = ObjectServices::scoped()
@@ -1844,23 +909,6 @@ impl TlsClusterHarness {
                 Arc::new(MemObjects::default()),
             )
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
-        let branch_state = Arc::new(MockBranchStateHandler::new(
-            tables.clone(),
-            overlays.clone(),
-        ));
-        let branch_table = Arc::new(MockBranchTableHandler::new(tables.clone(), overlays));
-        let branch_ext = Arc::new(BranchRpcExtension::new(Arc::new(
-            MockBranchAndTableHandler {
-                branch: branch_state.clone(),
-                table: branch_table,
-            },
-        )));
-        let proj_ext = Arc::new(ProjectionRpcExtension::new(Arc::new(
-            MockProjectionStateHandler {
-                branches: branch_state.clone(),
-                projections: Default::default(),
-            },
-        )));
         let vec_stub = VectorSearchStub::new(tables.clone());
         let tbls = TableServices::new(tables.clone())
             .with_scan(tables.clone())
@@ -1872,10 +920,11 @@ impl TlsClusterHarness {
             .with_objects(objs)
             .with_catalog(CatalogServices::new(catalog))
             .with_files(FilesServices::single(files.clone()))
-            .with_agent_admin(Arc::new(MockAgent::new(None)))
-            .with_table(tbls)
-            .with_extension(branch_ext.as_ref())?
-            .with_extension(proj_ext.as_ref())?;
+            .with_agent_admin(Arc::new(StaticAgentTelemetry::new(
+                "agent-1",
+                "127.0.0.1:0",
+            )))
+            .with_table(tbls);
         let agent_srv = start_multiplex_tls(ag_cfg, ag_svcs, &ac, &ak, &ca_pem)?;
 
         let hooks: Arc<Mutex<Vec<HookConfig>>> = Arc::new(Mutex::new(webhook_url.map(|u| de(&format!(r#"{{"id":"admin-global-hook","name":"Admin","preset":"webhook","url":{},"secret_masked":null,"enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}"#, to_j(&u)))).into_iter().collect()));
@@ -2062,8 +1111,6 @@ impl TlsClusterHarness {
             origin,
             objects,
             tables,
-            branch_state,
-            files,
             dlq,
             outbox,
             ap_handle,

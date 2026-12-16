@@ -22,6 +22,7 @@ contracts = { path = "../contracts", features = ["test-support"] }
 allocation-counter.workspace = true
 gamja-agent = { path = "../../apps/agent", features = ["test-support"] }
 pki = { path = "../pki" }
+table = { path = "../table" }
 tempfile.workspace = true
 toml.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }

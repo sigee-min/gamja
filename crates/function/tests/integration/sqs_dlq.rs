@@ -17,10 +17,10 @@ use std::{
 use contracts::sqs::{
     ChangeMessageVisibilityReq, ClaimMessageByCursorReq, ClaimMessageByCursorResp, CreateQueueReq,
     CreateQueueResp, DeleteMessageReq, FUNCTION_ASYNC_QUEUE_NAME, FUNCTION_DLQ_QUEUE_NAME,
-    GetQueueUrlReq, GetQueueUrlResp, PeekMessagesReq, PeekMessagesResp, PeekedSqsMessage,
-    ReceiveMessageReq, ReceiveMessageResp, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SendMessageResp,
-    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsMessage,
-    SqsPort, StartMessageMoveTaskReq, StartMessageMoveTaskResp, function_account_dlq_queue_name,
+    GetQueueUrlReq, GetQueueUrlResp, PeekMessagesReq, PeekMessagesResp, ReceiveMessageReq,
+    ReceiveMessageResp, SYSTEM_QUEUE_NAMESPACE, SendMessageReq, SendMessageResp,
+    SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsFuture, SqsPort,
+    StartMessageMoveTaskReq, StartMessageMoveTaskResp, function_account_dlq_queue_name,
     queue_gamja_arn,
 };
 use function::{
@@ -32,355 +32,6 @@ use function::{
 use parking_lot::Mutex;
 
 const REGION: &str = "us-east-1";
-
-struct Msg {
-    seq: u64,
-    id: String,
-    receipt_handle: String,
-    body: String,
-    receive_count: u32,
-    first_receive_ms: Option<u64>,
-    sent_ts_ms: u64,
-    visible: bool,
-}
-
-#[derive(Default)]
-struct QueueState {
-    attributes: BTreeMap<String, String>,
-    messages: Vec<Msg>,
-}
-
-#[derive(Default)]
-struct MockSqs {
-    seq: AtomicU64,
-    clock_ms: AtomicU64,
-    queues: Mutex<BTreeMap<String, QueueState>>,
-    receive_calls_by_queue: Mutex<BTreeMap<String, usize>>,
-    visibility_calls_by_queue: Mutex<BTreeMap<String, usize>>,
-    fail_send_to_queue: Mutex<Option<String>>,
-}
-
-impl MockSqs {
-    fn new(start_ms: u64) -> Arc<Self> {
-        let s = Self::default();
-        s.clock_ms.store(start_ms, Ordering::Relaxed);
-        Arc::new(s)
-    }
-
-    fn advance_ms(&self, delta: u64) {
-        self.clock_ms.fetch_add(delta, Ordering::Relaxed);
-    }
-
-    fn now(&self) -> u64 {
-        self.clock_ms.load(Ordering::Relaxed)
-    }
-
-    fn seed_existing_queue(&self, name: &str, attributes: BTreeMap<String, String>) -> String {
-        let url = format!("/{SYSTEM_QUEUE_NAMESPACE}/{name}");
-        self.queues.lock().insert(
-            url.clone(),
-            QueueState {
-                attributes,
-                messages: Vec::new(),
-            },
-        );
-        url
-    }
-
-    fn queue_attrs(&self, url: &str) -> BTreeMap<String, String> {
-        self.queues
-            .lock()
-            .get(url)
-            .map(|q| q.attributes.clone())
-            .unwrap_or_default()
-    }
-
-    fn queue_len(&self, url: &str) -> usize {
-        self.queues
-            .lock()
-            .get(url)
-            .map(|q| q.messages.len())
-            .unwrap_or(0)
-    }
-}
-
-impl SqsPort for MockSqs {
-    contracts::reject_sqs_management!();
-    fn create_queue<'a>(&'a self, req: &'a CreateQueueReq) -> SqsFuture<'a, CreateQueueResp> {
-        Box::pin(async move {
-            let url = format!("/{}/{}", req.namespace, req.queue_name);
-            let mut queues = self.queues.lock();
-            if let Some(existing) = queues.get(&url) {
-                if existing.attributes != req.attributes {
-                    return Err(SqsError::new(
-                        SqsErrorCode::QueueNameExists,
-                        "Queue already exists with different attributes",
-                    ));
-                }
-            } else {
-                queues.insert(
-                    url.clone(),
-                    QueueState {
-                        attributes: req.attributes.clone(),
-                        messages: Vec::new(),
-                    },
-                );
-            }
-            Ok(CreateQueueResp {
-                queue_url: url,
-                queue_arn: queue_gamja_arn(REGION, &req.namespace, &req.queue_name),
-            })
-        })
-    }
-
-    fn get_queue_url<'a>(&'a self, req: &'a GetQueueUrlReq) -> SqsFuture<'a, GetQueueUrlResp> {
-        Box::pin(async move {
-            let url = format!("/{}/{}", req.namespace, req.queue_name);
-            if self.queues.lock().contains_key(&url) {
-                Ok(GetQueueUrlResp { queue_url: url })
-            } else {
-                Err(SqsError::non_existent_queue())
-            }
-        })
-    }
-
-    fn set_queue_attributes<'a>(&'a self, req: &'a SetQueueAttributesReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            let mut queues = self.queues.lock();
-            let q = queues
-                .get_mut(&req.queue_url)
-                .ok_or_else(SqsError::non_existent_queue)?;
-            for (k, v) in &req.attributes {
-                q.attributes.insert(k.clone(), v.clone());
-            }
-            Ok(())
-        })
-    }
-
-    fn send_message<'a>(&'a self, req: &'a SendMessageReq) -> SqsFuture<'a, SendMessageResp> {
-        Box::pin(async move {
-            if self
-                .fail_send_to_queue
-                .lock()
-                .as_deref()
-                .is_some_and(|u| u == req.queue_url)
-            {
-                return Err(SqsError::internal("injected send failure"));
-            }
-            let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let now = self.now();
-            self.queues
-                .lock()
-                .entry(req.queue_url.clone())
-                .or_default()
-                .messages
-                .push(Msg {
-                    seq,
-                    id: format!("m-{seq}"),
-                    receipt_handle: format!("rh-{seq}"),
-                    body: req.message_body.clone(),
-                    receive_count: 0,
-                    first_receive_ms: None,
-                    sent_ts_ms: now,
-                    visible: true,
-                });
-            Ok(SendMessageResp {
-                message_id: format!("m-{seq}"),
-                ..Default::default()
-            })
-        })
-    }
-
-    fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move { self.send_message(&req.message).await.map(|_| ()) })
-    }
-
-    fn receive_message<'a>(
-        &'a self,
-        req: &'a ReceiveMessageReq,
-    ) -> SqsFuture<'a, ReceiveMessageResp> {
-        Box::pin(async move {
-            *self
-                .receive_calls_by_queue
-                .lock()
-                .entry(req.queue_url.clone())
-                .or_default() += 1;
-            let max = req.max_number_of_messages.unwrap_or(1) as usize;
-            let now = self.now();
-            let mut queues = self.queues.lock();
-            let Some(q) = queues.get_mut(&req.queue_url) else {
-                return Ok(ReceiveMessageResp {
-                    messages: Vec::new(),
-                });
-            };
-            let mut out = Vec::new();
-            for msg in &mut q.messages {
-                if out.len() >= max {
-                    break;
-                }
-                if !msg.visible {
-                    continue;
-                }
-                msg.visible = false;
-                msg.receive_count += 1;
-                let first = *msg.first_receive_ms.get_or_insert(now);
-                let mut attrs = BTreeMap::new();
-                if req
-                    .attribute_names
-                    .iter()
-                    .any(|a| a == "ApproximateReceiveCount")
-                {
-                    attrs.insert(
-                        "ApproximateReceiveCount".into(),
-                        msg.receive_count.to_string(),
-                    );
-                }
-                if req.attribute_names.iter().any(|a| a == "SentTimestamp") {
-                    attrs.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
-                }
-                if req
-                    .attribute_names
-                    .iter()
-                    .any(|a| a == "ApproximateFirstReceiveTimestamp")
-                {
-                    attrs.insert("ApproximateFirstReceiveTimestamp".into(), first.to_string());
-                }
-                out.push(SqsMessage {
-                    message_id: msg.id.clone(),
-                    receipt_handle: msg.receipt_handle.clone(),
-                    body: msg.body.clone(),
-                    attributes: attrs,
-                    ..Default::default()
-                });
-            }
-            Ok(ReceiveMessageResp { messages: out })
-        })
-    }
-
-    fn delete_message<'a>(&'a self, req: &'a DeleteMessageReq) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            if let Some(q) = self.queues.lock().get_mut(&req.queue_url) {
-                q.messages
-                    .retain(|m| m.receipt_handle != req.receipt_handle);
-            }
-            Ok(())
-        })
-    }
-
-    fn change_message_visibility<'a>(
-        &'a self,
-        req: &'a ChangeMessageVisibilityReq,
-    ) -> SqsFuture<'a, ()> {
-        Box::pin(async move {
-            *self
-                .visibility_calls_by_queue
-                .lock()
-                .entry(req.queue_url.clone())
-                .or_default() += 1;
-            if let Some(q) = self.queues.lock().get_mut(&req.queue_url) {
-                for m in &mut q.messages {
-                    if m.receipt_handle == req.receipt_handle {
-                        m.visible = req.visibility_timeout == 0;
-                    }
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn peek_messages<'a>(&'a self, req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp> {
-        Box::pin(async move {
-            let after_seq = match req.cursor.as_deref() {
-                None => 0u64,
-                Some(raw) => raw
-                    .parse::<u64>()
-                    .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?,
-            };
-            let max = req.max_number_of_messages.unwrap_or(10).clamp(1, 100) as usize;
-            let queues = self.queues.lock();
-            let mut out = Vec::new();
-            let mut has_more = false;
-            if let Some(q) = queues.get(&req.queue_url) {
-                for m in q.messages.iter().filter(|m| m.seq > after_seq) {
-                    if out.len() >= max {
-                        has_more = true;
-                        break;
-                    }
-                    let mut attrs = BTreeMap::new();
-                    attrs.insert("SentTimestamp".into(), m.sent_ts_ms.to_string());
-                    attrs.insert(
-                        "ApproximateReceiveCount".into(),
-                        m.receive_count.to_string(),
-                    );
-                    out.push(PeekedSqsMessage {
-                        cursor: m.seq.to_string(),
-                        message: SqsMessage {
-                            message_id: m.id.clone(),
-                            receipt_handle: String::new(),
-                            body: m.body.clone(),
-                            attributes: attrs,
-                            ..Default::default()
-                        },
-                    });
-                }
-            }
-            let next_cursor = has_more
-                .then(|| out.last().map(|p| p.cursor.clone()))
-                .flatten();
-            Ok(PeekMessagesResp {
-                messages: out,
-                next_cursor,
-            })
-        })
-    }
-
-    fn claim_message_by_cursor<'a>(
-        &'a self,
-        req: &'a ClaimMessageByCursorReq,
-    ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
-        Box::pin(async move {
-            let seq = req
-                .cursor
-                .parse::<u64>()
-                .map_err(|_| SqsError::invalid_param("Invalid peek cursor"))?;
-            let mut queues = self.queues.lock();
-            let Some(msg) = queues.get_mut(&req.queue_url).and_then(|q| {
-                q.messages
-                    .iter_mut()
-                    .find(|m| m.seq == seq && m.id == req.message_id && m.visible)
-            }) else {
-                return Ok(ClaimMessageByCursorResp { message: None });
-            };
-            msg.visible = false;
-            let mut attrs = BTreeMap::new();
-            attrs.insert("SentTimestamp".into(), msg.sent_ts_ms.to_string());
-            attrs.insert(
-                "ApproximateReceiveCount".into(),
-                msg.receive_count.to_string(),
-            );
-            Ok(ClaimMessageByCursorResp {
-                message: Some(SqsMessage {
-                    message_id: msg.id.clone(),
-                    receipt_handle: msg.receipt_handle.clone(),
-                    body: msg.body.clone(),
-                    attributes: attrs,
-                    ..Default::default()
-                }),
-            })
-        })
-    }
-
-    fn start_message_move_task<'a>(
-        &'a self,
-        _req: &'a StartMessageMoveTaskReq,
-    ) -> SqsFuture<'a, StartMessageMoveTaskResp> {
-        Box::pin(async {
-            Ok(StartMessageMoveTaskResp {
-                task_handle: "task-1".into(),
-            })
-        })
-    }
-}
 
 fn sample_env(ns: &str, fn_name: &str, req_id: &str) -> AsyncInvocationEnvelope {
     AsyncInvocationEnvelope {
@@ -395,243 +46,6 @@ fn sample_env(ns: &str, fn_name: &str, req_id: &str) -> AsyncInvocationEnvelope 
         first_attempt_ms: None,
         failure: None,
     }
-}
-
-#[tokio::test]
-async fn ensure_upgrades_preexisting_async_queue_in_place_on_queue_name_exists() {
-    let sqs = MockSqs::new(1_000_000);
-    // Simulate a cluster upgraded from an earlier version where `_gamja.function.async`
-    // already existed WITHOUT `RedrivePolicy`.
-    let mut legacy_attrs = BTreeMap::new();
-    legacy_attrs.insert("MaximumMessageSize".into(), "1048576".into());
-    legacy_attrs.insert("MessageRetentionPeriod".into(), "86400".into());
-    let async_url = sqs.seed_existing_queue(FUNCTION_ASYNC_QUEUE_NAME, legacy_attrs);
-
-    let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-        .await
-        .expect("ensure must upgrade pre-existing queue instead of failing on QueueNameExists");
-    assert_eq!(queue.queue_url(), async_url);
-
-    let attrs = sqs.queue_attrs(&async_url);
-    let redrive = attrs
-        .get("RedrivePolicy")
-        .expect("RedrivePolicy must be attached in-place");
-    let parsed: serde_json::Value = serde_json::from_str(redrive).unwrap();
-    assert_eq!(
-        parsed["deadLetterTargetArn"],
-        queue_gamja_arn(REGION, SYSTEM_QUEUE_NAMESPACE, FUNCTION_DLQ_QUEUE_NAME)
-    );
-    assert_eq!(parsed["maxReceiveCount"], 100);
-}
-
-#[tokio::test]
-async fn safety_net_dlq_demuxes_into_isolated_account_dlqs_with_failure_metadata() {
-    let sqs = MockSqs::new(2_000_000);
-    let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-        .await
-        .unwrap();
-
-    // Seed raw crash-looped messages (failure = None) directly into `_gamja.function.dlq`
-    // for two distinct accounts.
-    for (ns, fn_name, req_id) in [
-        ("acct-a", "fn-a", "req-poison-a"),
-        ("acct-b", "fn-b", "req-poison-b"),
-    ] {
-        sqs.send_message(&SendMessageReq {
-            queue_url: queue.system_dlq_url().to_owned(),
-            message_body: serde_json::to_string(&sample_env(ns, fn_name, req_id)).unwrap(),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    }
-
-    // Inject transient enqueue failure for acct-b: acct-a drains, acct-b remains in safety-net DLQ!
-    let acct_b_dlq_url = format!(
-        "/{}/{}",
-        SYSTEM_QUEUE_NAMESPACE,
-        function_account_dlq_queue_name("acct-b")
-    );
-    *sqs.fail_send_to_queue.lock() = Some(acct_b_dlq_url);
-    assert!(queue.drain_safety_net_dlq(10).await.is_err());
-    assert_eq!(
-        sqs.queue_len(queue.system_dlq_url()),
-        1,
-        "failed account enqueue must restore visibility and keep message in safety-net DLQ"
-    );
-
-    // Clear fault: ListDeadLetters for acct-a drains remaining messages into their own accounts.
-    *sqs.fail_send_to_queue.lock() = None;
-    let a_list = queue
-        .list_dead_letters("acct-a", None, None, 50)
-        .await
-        .unwrap();
-    assert_eq!(a_list.dead_letters.len(), 1);
-    assert_eq!(a_list.dead_letters[0].request_id, "req-poison-a");
-    let a_failure = a_list.dead_letters[0]
-        .failure
-        .as_ref()
-        .expect("synthesized failure metadata must be populated");
-    assert_eq!(a_failure.last_error_type, "MaxReceiveCountExceeded");
-    assert_eq!(a_failure.attempts, 0);
-
-    let b_list = queue
-        .list_dead_letters("acct-b", None, None, 50)
-        .await
-        .unwrap();
-    assert_eq!(b_list.dead_letters.len(), 1);
-    assert_eq!(b_list.dead_letters[0].request_id, "req-poison-b");
-    assert_eq!(sqs.queue_len(queue.system_dlq_url()), 0);
-}
-
-#[tokio::test]
-async fn filtered_list_and_redrive_beyond_1000_messages_never_truncate_or_mutate_visibility() {
-    let sqs = MockSqs::new(3_000_000);
-    let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-        .await
-        .unwrap();
-
-    // Seed 1,050 unrelated messages followed by 5 matching messages for `fn-target`.
-    let make_dlq_env = |fn_name: &str, idx: usize| {
-        let mut env = sample_env("acct-big", fn_name, &format!("req-{fn_name}-{idx}"));
-        env.failure = Some(DeadLetterFailure {
-            attempts: 3,
-            last_error_type: "Error".into(),
-            last_error_message: "boom".into(),
-            first_attempt_ms: 3_000_000,
-            last_attempt_ms: 3_001_000,
-            source: FailureSource::Async,
-        });
-        env
-    };
-    for i in 0..1_050 {
-        queue
-            .enqueue_dead_letter("acct-big", make_dlq_env("fn-noise", i))
-            .await
-            .unwrap();
-    }
-    for i in 0..5 {
-        queue
-            .enqueue_dead_letter("acct-big", make_dlq_env("fn-target", i))
-            .await
-            .unwrap();
-    }
-
-    let (account_dlq_url, _) = queue.ensure_account_dlq("acct-big").await.unwrap();
-
-    // Paginate ListDeadLetters(function = Some("fn-target")) until next_page is None.
-    let mut found = Vec::new();
-    let mut page_token = None;
-    let mut pages = 0;
-    loop {
-        pages += 1;
-        let resp = queue
-            .list_dead_letters("acct-big", Some("fn-target"), page_token.as_deref(), 50)
-            .await
-            .unwrap();
-        found.extend(resp.dead_letters);
-        if resp.next_page.is_none() {
-            break;
-        }
-        page_token = resp.next_page;
-        assert!(pages <= 5, "pagination must terminate");
-    }
-    assert_eq!(
-        pages, 2,
-        "first page hits 1,000-msg scan cap with next_page cursor; second page finds all 5"
-    );
-    assert_eq!(found.len(), 5);
-
-    // Zero receive_message or change_message_visibility calls on the account DLQ!
-    assert_eq!(
-        sqs.receive_calls_by_queue
-            .lock()
-            .get(&account_dlq_url)
-            .copied()
-            .unwrap_or(0),
-        0,
-        "ListDeadLetters must never call ReceiveMessage on account DLQ"
-    );
-    assert_eq!(
-        sqs.visibility_calls_by_queue
-            .lock()
-            .get(&account_dlq_url)
-            .copied()
-            .unwrap_or(0),
-        0,
-        "ListDeadLetters must never call ChangeMessageVisibility on account DLQ"
-    );
-
-    // Filtered RedriveDeadLetters finds and redrives all 5 `fn-target` messages past 1,050 noise messages.
-    let redrive = queue
-        .redrive_dead_letters("acct-big", Some("fn-target"), Some(5), None)
-        .await
-        .unwrap();
-    assert_eq!(redrive.redriven_count, Some(5));
-    assert_eq!(sqs.queue_len(&account_dlq_url), 1_050);
-    assert_eq!(sqs.queue_len(queue.queue_url()), 5);
-    assert_eq!(
-        sqs.receive_calls_by_queue
-            .lock()
-            .get(&account_dlq_url)
-            .copied()
-            .unwrap_or(0),
-        0,
-        "filtered RedriveDeadLetters must never call ReceiveMessage on account DLQ"
-    );
-}
-
-#[tokio::test]
-async fn unclaimed_receives_and_fresh_redrive_have_no_execution_timestamp() {
-    let sqs = MockSqs::new(5_000_000);
-    let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
-        .await
-        .unwrap();
-
-    // Enqueue with enqueued_at_ms = 5_000_000, then advance 30s before first poll.
-    let mut env = sample_env("acct-ts", "fn-ts", "req-ts-1");
-    env.enqueued_at_ms = 5_000_000;
-    queue.enqueue(env).await.unwrap();
-
-    sqs.advance_ms(30_000); // now = 5_030_000 (first receive)
-    let first = queue.poll(1, 0, 30).await.unwrap();
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].envelope.attempt, 0);
-    assert_eq!(first[0].envelope.first_attempt_ms, None);
-
-    // Nack and retry 15s later: ApproximateFirstReceiveTimestamp MUST remain 5_030_000.
-    queue
-        .nack_with_delay(&first[0].receipt_handle, 0)
-        .await
-        .unwrap();
-    sqs.advance_ms(15_000); // now = 5_045_000 (second receive)
-    let second = queue.poll(1, 0, 30).await.unwrap();
-    assert_eq!(second.len(), 1);
-    assert_eq!(second[0].envelope.attempt, 0);
-    assert_eq!(second[0].envelope.first_attempt_ms, None);
-    queue.ack(&second[0].receipt_handle).await.unwrap();
-
-    // Dead-letter and redrive 60s later: first_attempt_ms must reset until the next admission.
-    let mut dlq_env = second[0].envelope.clone();
-    dlq_env.failure = Some(DeadLetterFailure {
-        attempts: 2,
-        last_error_type: "Error".into(),
-        last_error_message: "boom".into(),
-        first_attempt_ms: 5_030_000,
-        last_attempt_ms: 5_045_000,
-        source: FailureSource::Async,
-    });
-    queue.enqueue_dead_letter("acct-ts", dlq_env).await.unwrap();
-    sqs.advance_ms(60_000); // now = 5_105_000
-    queue
-        .redrive_dead_letters("acct-ts", Some("fn-ts"), Some(1), None)
-        .await
-        .unwrap();
-    sqs.advance_ms(5_000); // now = 5_110_000
-    let redriven = queue.poll(1, 0, 30).await.unwrap();
-    assert_eq!(redriven.len(), 1);
-    assert_eq!(redriven[0].envelope.attempt, 0);
-    assert_eq!(redriven[0].envelope.first_attempt_ms, None);
 }
 
 mod real_storage {
@@ -723,6 +137,7 @@ mod real_storage {
         stores: [Arc<Store>; 4],
         destination_gate: Arc<WriteGate>,
         source_gate: Arc<WriteGate>,
+        fail_queue_pk: Mutex<Option<String>>,
     }
     impl SqsStoreRouter for Router {
         fn open_queue_handles(
@@ -730,9 +145,20 @@ mod real_storage {
             key: &[u8],
         ) -> Result<(Arc<Store>, Arc<dyn KvDurabilityPort>)> {
             let key = std::str::from_utf8(key).unwrap();
+            let queue_pk = key.split_once('#').unwrap().0;
+            if self
+                .fail_queue_pk
+                .lock()
+                .as_deref()
+                .is_some_and(|blocked| blocked == queue_pk)
+            {
+                return Err(model::Error::backend_message(
+                    "injected queue write failure",
+                ));
+            }
             let hash = queue_hash(key);
             let store = self.stores[usize::from(hash[0]) % self.stores.len()].clone();
-            let durability: Arc<dyn KvDurabilityPort> = if key.split_once('#').unwrap().0
+            let durability: Arc<dyn KvDurabilityPort> = if queue_pk
                 == sqs::catalog::SqsCatalog::queue_pk(
                     SYSTEM_QUEUE_NAMESPACE,
                     FUNCTION_ASYNC_QUEUE_NAME,
@@ -759,6 +185,7 @@ mod real_storage {
             stores,
             destination_gate: Default::default(),
             source_gate: Default::default(),
+            fail_queue_pk: Mutex::new(None),
         });
         let slab: Arc<dyn SlabPort> = Arc::new(InlineOnly);
         let tables = Arc::new(TableEngine::new(router.stores[0].clone(), slab.clone()));
@@ -786,7 +213,7 @@ mod real_storage {
         envelope
     }
 
-    fn assert_empty(engine: &SqsEngine, router: &Router, name: &str) {
+    fn queue_count(engine: &SqsEngine, router: &Router, name: &str) -> usize {
         let pk = sqs::catalog::SqsCatalog::queue_pk(SYSTEM_QUEUE_NAMESPACE, name);
         let pk = engine.queue_storage_key(&pk).unwrap();
         let (store, _) = router.open_queue_handles(pk.as_bytes()).unwrap();
@@ -798,7 +225,297 @@ mod real_storage {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(count, 0, "durable queue {name} has residual messages");
+        count
+    }
+
+    fn assert_empty(engine: &SqsEngine, router: &Router, name: &str) {
+        assert_eq!(
+            queue_count(engine, router, name),
+            0,
+            "durable queue {name} has residual messages"
+        );
+    }
+
+    #[tokio::test]
+    async fn ensure_upgrades_preexisting_async_queue_in_place_on_queue_name_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(1_000_000)));
+        let (sqs, _router) = open(dir.path(), clock);
+        let mut legacy_attrs = BTreeMap::new();
+        legacy_attrs.insert("MaximumMessageSize".into(), "1048576".into());
+        legacy_attrs.insert("MessageRetentionPeriod".into(), "86400".into());
+        let async_url = sqs
+            .create_queue(&CreateQueueReq {
+                namespace: SYSTEM_QUEUE_NAMESPACE.into(),
+                queue_name: FUNCTION_ASYNC_QUEUE_NAME.into(),
+                attributes: legacy_attrs,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .queue_url;
+
+        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
+            .await
+            .expect("ensure must upgrade pre-existing queue instead of failing on QueueNameExists");
+        assert_eq!(queue.queue_url(), async_url);
+
+        let attrs = sqs
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: async_url,
+                attribute_names: vec!["All".into()],
+            })
+            .await
+            .unwrap()
+            .attributes;
+        let redrive = attrs
+            .get("RedrivePolicy")
+            .expect("RedrivePolicy must be attached in-place");
+        let dlq_attrs = sqs
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: queue.system_dlq_url().to_owned(),
+                attribute_names: vec!["QueueArn".into()],
+            })
+            .await
+            .unwrap()
+            .attributes;
+        let expected_dlq_arn = dlq_attrs
+            .get("QueueArn")
+            .expect("system DLQ must expose QueueArn");
+        let parsed: serde_json::Value = serde_json::from_str(redrive).unwrap();
+        assert_eq!(parsed["deadLetterTargetArn"], expected_dlq_arn.as_str());
+        assert_eq!(parsed["maxReceiveCount"], 100);
+        sqs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn safety_net_dlq_demuxes_into_isolated_account_dlqs_with_failure_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(2_000_000)));
+        let (sqs, router) = open(dir.path(), clock);
+        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
+            .await
+            .unwrap();
+
+        for (ns, fn_name, req_id) in [
+            ("acct-a", "fn-a", "req-poison-a"),
+            ("acct-b", "fn-b", "req-poison-b"),
+        ] {
+            sqs.send_message(&SendMessageReq {
+                queue_url: queue.system_dlq_url().to_owned(),
+                message_body: serde_json::to_string(&sample_env(ns, fn_name, req_id)).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
+        // Inject transient enqueue failure for acct-b's durable DLQ: acct-a drains, acct-b remains.
+        let acct_b_pk = sqs::catalog::SqsCatalog::queue_pk(
+            SYSTEM_QUEUE_NAMESPACE,
+            &function_account_dlq_queue_name("acct-b"),
+        );
+        *router.fail_queue_pk.lock() = Some(acct_b_pk);
+        assert!(queue.drain_safety_net_dlq(10).await.is_err());
+        assert_eq!(
+            queue_count(&sqs, &router, FUNCTION_DLQ_QUEUE_NAME),
+            1,
+            "failed account enqueue must restore visibility and keep message in safety-net DLQ"
+        );
+
+        // Clear fault: ListDeadLetters for acct-a drains remaining messages into their own accounts.
+        *router.fail_queue_pk.lock() = None;
+        let a_list = queue
+            .list_dead_letters("acct-a", None, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(a_list.dead_letters.len(), 1);
+        assert_eq!(a_list.dead_letters[0].request_id, "req-poison-a");
+        let a_failure = a_list.dead_letters[0]
+            .failure
+            .as_ref()
+            .expect("synthesized failure metadata must be populated");
+        assert_eq!(a_failure.last_error_type, "MaxReceiveCountExceeded");
+        assert_eq!(a_failure.attempts, 0);
+
+        let b_list = queue
+            .list_dead_letters("acct-b", None, None, 50)
+            .await
+            .unwrap();
+        assert_eq!(b_list.dead_letters.len(), 1);
+        assert_eq!(b_list.dead_letters[0].request_id, "req-poison-b");
+        assert_empty(&sqs, &router, FUNCTION_DLQ_QUEUE_NAME);
+        sqs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn filtered_list_and_redrive_beyond_1000_messages_never_truncate_or_mutate_visibility() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(3_000_000)));
+        let (sqs, router) = open(dir.path(), clock);
+        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
+            .await
+            .unwrap();
+
+        let make_dlq_env = |fn_name: &str, idx: usize| {
+            let mut env = sample_env("acct-big", fn_name, &format!("req-{fn_name}-{idx}"));
+            env.failure = Some(DeadLetterFailure {
+                attempts: 3,
+                last_error_type: "Error".into(),
+                last_error_message: "boom".into(),
+                first_attempt_ms: 3_000_000,
+                last_attempt_ms: 3_001_000,
+                source: FailureSource::Async,
+            });
+            env
+        };
+        for i in 0..1_050 {
+            queue
+                .enqueue_dead_letter("acct-big", make_dlq_env("fn-noise", i))
+                .await
+                .unwrap();
+        }
+        for i in 0..5 {
+            queue
+                .enqueue_dead_letter("acct-big", make_dlq_env("fn-target", i))
+                .await
+                .unwrap();
+        }
+
+        let (account_dlq_url, _) = queue.ensure_account_dlq("acct-big").await.unwrap();
+        let account_dlq_name = function_account_dlq_queue_name("acct-big");
+
+        let mut found = Vec::new();
+        let mut page_token = None;
+        let mut pages = 0;
+        loop {
+            pages += 1;
+            let resp = queue
+                .list_dead_letters("acct-big", Some("fn-target"), page_token.as_deref(), 50)
+                .await
+                .unwrap();
+            found.extend(resp.dead_letters);
+            if resp.next_page.is_none() {
+                break;
+            }
+            page_token = resp.next_page;
+            assert!(pages <= 5, "pagination must terminate");
+        }
+        assert_eq!(
+            pages, 2,
+            "first page hits 1,000-msg scan cap with next_page cursor; second page finds all 5"
+        );
+        assert_eq!(found.len(), 5);
+
+        // Non-destructive peek never hides messages or increments receive counts.
+        let attrs = sqs
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: account_dlq_url.clone(),
+                attribute_names: vec!["All".into()],
+            })
+            .await
+            .unwrap()
+            .attributes;
+        assert_eq!(
+            attrs
+                .get("ApproximateNumberOfMessagesNotVisible")
+                .map(String::as_str),
+            Some("0"),
+            "ListDeadLetters must never make account DLQ messages invisible"
+        );
+        let sample_peek = sqs
+            .peek_messages(&PeekMessagesReq {
+                queue_url: account_dlq_url.clone(),
+                max_number_of_messages: Some(50),
+                cursor: None,
+            })
+            .await
+            .unwrap();
+        assert!(sample_peek.messages.iter().all(|m| {
+            m.message
+                .attributes
+                .get("ApproximateReceiveCount")
+                .map(String::as_str)
+                == Some("0")
+        }));
+
+        // Filtered RedriveDeadLetters finds and redrives all 5 `fn-target` messages past 1,050 noise messages.
+        let redrive = queue
+            .redrive_dead_letters("acct-big", Some("fn-target"), Some(5), None)
+            .await
+            .unwrap();
+        assert_eq!(redrive.redriven_count, Some(5));
+        assert_eq!(queue_count(&sqs, &router, &account_dlq_name), 1_050);
+        assert_eq!(queue_count(&sqs, &router, FUNCTION_ASYNC_QUEUE_NAME), 5);
+        let after_attrs = sqs
+            .get_queue_attributes(&GetQueueAttributesReq {
+                queue_url: account_dlq_url,
+                attribute_names: vec!["All".into()],
+            })
+            .await
+            .unwrap()
+            .attributes;
+        assert_eq!(
+            after_attrs
+                .get("ApproximateNumberOfMessagesNotVisible")
+                .map(String::as_str),
+            Some("0"),
+            "filtered RedriveDeadLetters must never receive or hide unrelated account DLQ messages"
+        );
+        sqs.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn unclaimed_receives_and_fresh_redrive_have_no_execution_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock(AtomicU64::new(5_000_000)));
+        let (sqs, _router) = open(dir.path(), clock.clone());
+        let queue = SqsAsyncInvocationQueue::ensure(sqs.clone(), REGION)
+            .await
+            .unwrap();
+
+        let mut env = sample_env("acct-ts", "fn-ts", "req-ts-1");
+        env.enqueued_at_ms = 5_000_000;
+        queue.enqueue(env).await.unwrap();
+
+        clock.advance(30_000);
+        let first = queue.poll(1, 0, 30).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].envelope.attempt, 0);
+        assert_eq!(first[0].envelope.first_attempt_ms, None);
+
+        queue
+            .nack_with_delay(&first[0].receipt_handle, 0)
+            .await
+            .unwrap();
+        clock.advance(15_000);
+        let second = queue.poll(1, 0, 30).await.unwrap();
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].envelope.attempt, 0);
+        assert_eq!(second[0].envelope.first_attempt_ms, None);
+        queue.ack(&second[0].receipt_handle).await.unwrap();
+
+        let mut dlq_env = second[0].envelope.clone();
+        dlq_env.failure = Some(DeadLetterFailure {
+            attempts: 2,
+            last_error_type: "Error".into(),
+            last_error_message: "boom".into(),
+            first_attempt_ms: 5_030_000,
+            last_attempt_ms: 5_045_000,
+            source: FailureSource::Async,
+        });
+        queue.enqueue_dead_letter("acct-ts", dlq_env).await.unwrap();
+        clock.advance(60_000);
+        queue
+            .redrive_dead_letters("acct-ts", Some("fn-ts"), Some(1), None)
+            .await
+            .unwrap();
+        clock.advance(5_000);
+        let redriven = queue.poll(1, 0, 30).await.unwrap();
+        assert_eq!(redriven.len(), 1);
+        assert_eq!(redriven[0].envelope.attempt, 0);
+        assert_eq!(redriven[0].envelope.first_attempt_ms, None);
+        sqs.shutdown().await;
     }
 
     #[tokio::test]

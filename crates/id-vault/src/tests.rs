@@ -129,85 +129,6 @@ impl PartitionDirectoryPort for LocalTableEnsure {
     }
 }
 
-struct TestMemSlab {
-    blobs: parking_lot::Mutex<std::collections::HashMap<[u8; 32], Bytes>>,
-    next_id: std::sync::atomic::AtomicU64,
-}
-
-impl TestMemSlab {
-    fn shared() -> Arc<dyn contracts::slab::SlabPort> {
-        Arc::new(Self {
-            blobs: parking_lot::Mutex::new(std::collections::HashMap::new()),
-            next_id: std::sync::atomic::AtomicU64::new(1),
-        })
-    }
-}
-
-impl contracts::slab::SlabPort for TestMemSlab {
-    fn put(&self, raw: &[u8]) -> Result<contracts::slab::ExtentPtr> {
-        let cid = contracts::slab::ContentId::from_bytes(raw);
-        self.blobs.lock().insert(cid.0, Bytes::copy_from_slice(raw));
-        Ok(contracts::slab::ExtentPtr {
-            content_id: cid,
-            slab_id: contracts::slab::SlabId(
-                self.next_id
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            ),
-            byte_offset: 0,
-            stored_len: raw.len() as u32,
-            raw_len: raw.len() as u32,
-            codec: contracts::slab::Codec::Raw,
-            delta_base: None,
-        })
-    }
-
-    fn put_batch(
-        &self,
-        chunks: &[(&[u8], model::cdc::Sketch)],
-    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        chunks.iter().map(|(raw, _)| self.put(raw)).collect()
-    }
-
-    fn put_stream(&self, input: &mut dyn std::io::Read) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        Ok(vec![self.put(&buf)?])
-    }
-
-    fn put_aligned(
-        &self,
-        raw: &[u8],
-        _frame_bytes: usize,
-    ) -> Result<Vec<contracts::slab::ExtentPtr>> {
-        Ok(vec![self.put(raw)?])
-    }
-
-    fn pin(&self, ptr: &contracts::slab::ExtentPtr) -> Result<contracts::slab::ExtentPtr> {
-        let _ = self.get(ptr)?;
-        Ok(*ptr)
-    }
-
-    fn get(&self, ptr: &contracts::slab::ExtentPtr) -> Result<Bytes> {
-        self.blobs
-            .lock()
-            .get(&ptr.content_id.0)
-            .cloned()
-            .ok_or(Error::NotFound)
-    }
-
-    fn get_batch(&self, ptrs: &[contracts::slab::ExtentPtr]) -> Result<Vec<Bytes>> {
-        ptrs.iter().map(|p| self.get(p)).collect()
-    }
-
-    fn release(&self, _ptr: &contracts::slab::ExtentPtr) -> Result<()> {
-        Ok(())
-    }
-
-    fn compact(&self) -> Result<contracts::slab::CompactReport> {
-        Ok(contracts::slab::CompactReport::default())
-    }
-}
-
 pub(crate) struct TestVaultHandle {
     _dir: Option<TempDir>,
     pub(crate) engine: Arc<TableEngine>,
@@ -244,7 +165,11 @@ async fn open_test_vault_tuned(
     let img = dir.path().join("vol.img");
     let group = Group::create_image(&img, 64 * 1024 * 1024)?;
     let vol = Arc::new(Store::new(group, Limits::default())?);
-    let engine = Arc::new(TableEngine::new(vol, TestMemSlab::shared()));
+    let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
+        vol.block_container(),
+        Some(Arc::clone(&vol)),
+    )?);
+    let engine = Arc::new(TableEngine::new(vol, slab));
     test_vault_on_engine(Some(dir), engine, unseal, password_guard_cfg, tune_auth).await
 }
 
@@ -2120,6 +2045,91 @@ mod aws_compat {
         assert_eq!(h.svc.audit.verify_chain()?, before);
         Ok(())
     }
+}
+
+#[test]
+fn vault_large_payload_exercises_canonical_slab_lifecycle_across_reopen() -> Result<()> {
+    use contracts::slab::SlabPort;
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("slab-lifecycle.img");
+    let large_v1 = "A".repeat(16 * 1024);
+    let large_v2 = "B".repeat(16 * 1024);
+    let kept_large = "C".repeat(16 * 1024);
+    let live_extents = |slab: &replication::slab::SlabFabric| -> u64 {
+        slab.directory()
+            .list_slab_ids(None, usize::MAX)
+            .into_iter()
+            .filter_map(|id| slab.cas_index().slab_live_extents(id))
+            .sum()
+    };
+    let open_store = |vol: Arc<Store>| -> Result<(Arc<replication::slab::SlabFabric>, VaultStore)> {
+        let slab = Arc::new(replication::slab::SlabFabric::open_embedded_container(
+            vol.block_container(),
+            Some(Arc::clone(&vol)),
+        )?);
+        let engine = Arc::new(TableEngine::new(
+            vol,
+            Arc::clone(&slab) as Arc<dyn SlabPort>,
+        ));
+        let ensure = LocalTableEnsure {
+            engine: Arc::clone(&engine),
+        };
+        let ids = ensure_vault_tables(&ensure, &ensure)?;
+        Ok((slab, VaultStore::new(engine as Arc<dyn TablePort>, ids)))
+    };
+
+    let table_id = {
+        let group = Group::create_image(&img, 64 * 1024 * 1024)?;
+        let vol = Arc::new(Store::new(group, Limits::default())?);
+        let (slab, vstore) = open_store(vol)?;
+        let tid = vstore.ids.vault_secrets;
+        vstore.put_json(tid, "slab-test", "mutated", &large_v1, |_| {})?;
+        vstore.put_json(tid, "slab-test", "kept", &kept_large, |_| {})?;
+        let live_before = live_extents(&slab);
+        assert!(
+            live_before >= 2,
+            "large vault items must spill into canonical SlabFabric (got {live_before} live extents)"
+        );
+        tid
+    };
+
+    // Reopen from disk and prove slab-backed extents survive restart, update, release, and compaction.
+    let group = Group::open(std::slice::from_ref(&img))?;
+    let vol = Arc::new(Store::new(group, Limits::default())?);
+    let (slab, vstore) = open_store(vol)?;
+    assert_eq!(vstore.ids.vault_secrets, table_id);
+    assert_eq!(
+        vstore.get_json::<String>(table_id, "slab-test", "mutated")?,
+        Some(large_v1)
+    );
+    assert_eq!(
+        vstore.get_json::<String>(table_id, "slab-test", "kept")?,
+        Some(kept_large.clone())
+    );
+
+    // Overwrite then delete the mutated record; seal active slab and compact released extents.
+    vstore.put_json(table_id, "slab-test", "mutated", &large_v2, |_| {})?;
+    assert_eq!(
+        vstore.get_json::<String>(table_id, "slab-test", "mutated")?,
+        Some(large_v2)
+    );
+    vstore.delete_item(table_id, "slab-test", "mutated")?;
+    assert_eq!(
+        vstore.get_json::<String>(table_id, "slab-test", "mutated")?,
+        None
+    );
+    slab.seal_active_slab()?;
+    let _report = slab.compact()?;
+    let live_after = live_extents(&slab);
+    assert_eq!(
+        live_after, 1,
+        "only the surviving slab-backed record should remain live after overwrite, delete and compact"
+    );
+    assert_eq!(
+        vstore.get_json::<String>(table_id, "slab-test", "kept")?,
+        Some(kept_large)
+    );
+    Ok(())
 }
 
 mod listing;

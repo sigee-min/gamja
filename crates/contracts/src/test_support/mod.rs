@@ -33,10 +33,14 @@ mod table_port;
 pub use crate::impl_table_port;
 #[cfg(feature = "table")]
 pub use table_port::{HookedTable, TestTablePort};
+#[cfg(feature = "control")]
+mod agent_admin;
 pub mod prop;
 #[cfg(feature = "control")]
 mod watch_delta;
 
+#[cfg(feature = "control")]
+pub use agent_admin::StaticAgentTelemetry;
 #[cfg(feature = "files")]
 pub use mem_files::MemFiles;
 #[cfg(feature = "object")]
