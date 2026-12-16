@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::{AttributeValue, TableId};
 use kvstore::engine::schema::{ATTR_TTL_SECS, ERR_NOAUTH, ERR_WRONGTYPE, MAX_KEY_BYTES, data_pk};
 use kvstore::{Keyspace, KvEngine, RespValue, RespVersion, SessionState, StaticPasswordAuth};
@@ -16,8 +16,8 @@ use kvstore::{Keyspace, KvEngine, RespValue, RespVersion, SessionState, StaticPa
 fn make_engine(
     initial_ms: u64,
     auth: Option<Arc<dyn kvstore::AuthVerifier>>,
-) -> (KvEngine, Arc<InMemoryTablePort>, Arc<MockClock>) {
-    let table = Arc::new(InMemoryTablePort::new());
+) -> (KvEngine, Arc<RealKvTable>, Arc<MockClock>) {
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(initial_ms));
     let engine = KvEngine::new(TableId(7), table.clone(), clock.clone(), auth);
     (engine, table, clock)
@@ -1055,7 +1055,7 @@ fn zadd_aborts_after_former_chunk_then_preserves_unknown_commit_on_restart() {
 
 fn assert_prepare_abort(
     engine: &KvEngine,
-    table: &InMemoryTablePort,
+    table: &RealKvTable,
     session: &mut SessionState,
     args: &[String],
     pk: &str,

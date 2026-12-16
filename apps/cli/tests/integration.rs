@@ -17,21 +17,11 @@ mod stack_export;
 #[path = "integration/table_vector_e2e.rs"]
 mod table_vector_e2e;
 
-use contracts::{
-    auto_rag::{
-        AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
-        rpc::{AutoRagRpcReq, AutoRagRpcResp},
-    },
-    projection_rpc::{ProjectionRpcReq, ProjectionRpcResp},
-    table::{PartitionDirectoryPort, PlatformTableEnsurePort, TablePort},
-    test_support::MemTable,
-    unified_view::ProjectionRef,
-};
+use contracts::containers::{Create, Directory, Kind};
 use parking_lot::Mutex;
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener},
     path::Path,
@@ -40,9 +30,8 @@ use std::{
     thread,
 };
 use transport::{
-    AutoRagRpcExtension, AutoRagRpcHandler, MultiplexServices, ProjectionRpcExtension,
-    ProjectionRpcHandler, ServerConfig, TableServices, bootstrap::write_pki_files_atomic,
-    start_multiplex_tls,
+    CatalogClient, ClientConfig, DirectPeerPool, MultiplexServices, ServerConfig,
+    bootstrap::write_pki_files_atomic, start_multiplex_tls,
 };
 
 fn cli(line: &str, env: Option<(&str, &Path)>) -> String {
@@ -212,107 +201,6 @@ where
         });
     });
     (addr, h)
-}
-
-#[derive(Default)]
-struct MockClusterRpc {
-    projections: Mutex<BTreeMap<String, ProjectionRef>>,
-    rag_policies: Mutex<BTreeMap<String, AutoRagPolicy>>,
-}
-
-impl ProjectionRpcHandler for MockClusterRpc {
-    fn handle(&self, req: ProjectionRpcReq) -> model::Result<ProjectionRpcResp> {
-        match req {
-            ProjectionRpcReq::Create(r) => {
-                let pref = ProjectionRef {
-                    projection_id: r.spec.projection_id.clone(),
-                    export_path: r.spec.export_path,
-                    source: r.spec.source,
-                    mode: r.spec.mode,
-                    rbac: r.spec.rbac,
-                    file_count: 0,
-                    dir_count: 1,
-                    total_bytes: 0,
-                    copied_bytes: 0,
-                    created_at_ms: 1_700_000_000_000,
-                };
-                self.projections
-                    .lock()
-                    .insert(pref.projection_id.as_str().to_owned(), pref.clone());
-                Ok(ProjectionRpcResp::Create(pref))
-            }
-            ProjectionRpcReq::List => Ok(ProjectionRpcResp::List(
-                self.projections.lock().values().cloned().collect(),
-            )),
-            ProjectionRpcReq::Get(id) => Ok(ProjectionRpcResp::Get(
-                self.projections.lock().get(id.as_str()).cloned(),
-            )),
-            ProjectionRpcReq::Origin(_) => Ok(ProjectionRpcResp::Origin(None)),
-            ProjectionRpcReq::CreateOverlay(..) => Err(model::Error::NotFound),
-            ProjectionRpcReq::Inspect(id) => Ok(ProjectionRpcResp::Inspect(
-                self.projections
-                    .lock()
-                    .get(id.as_str())
-                    .cloned()
-                    .map(|projection| {
-                        Box::new(contracts::projection_rpc::MountedProjection {
-                            projection,
-                            incarnation: 1,
-                        })
-                    }),
-            )),
-            ProjectionRpcReq::DeleteBound(r, 1) => {
-                self.projections
-                    .lock()
-                    .remove(r.projection_id.as_str())
-                    .ok_or(model::Error::NotFound)?;
-                Ok(ProjectionRpcResp::Unit)
-            }
-            ProjectionRpcReq::Delete(_) | ProjectionRpcReq::DeleteBound(..) => {
-                Err(model::Error::conflict("missing or stale incarnation"))
-            }
-        }
-    }
-}
-
-impl AutoRagRpcHandler for MockClusterRpc {
-    fn handle(&self, req: AutoRagRpcReq) -> model::Result<AutoRagRpcResp> {
-        match req {
-            AutoRagRpcReq::UpsertPolicy(p) => {
-                self.rag_policies.lock().insert(p.policy_id.clone(), p);
-                Ok(AutoRagRpcResp::Unit)
-            }
-            AutoRagRpcReq::ListPolicies => Ok(AutoRagRpcResp::Policies(
-                self.rag_policies.lock().values().cloned().collect(),
-            )),
-            AutoRagRpcReq::GetStatus { policy_id } => {
-                let st = self.rag_policies.lock().get(&policy_id).cloned().map(|p| {
-                    Box::new(AutoRagStatusReply {
-                        policy: p,
-                        stats: AutoRagStats {
-                            policy_id,
-                            indexed_objects: 4,
-                            indexed_chunks: 20,
-                            skipped_unchanged_chunks: 3,
-                            deleted_objects: 0,
-                            failed_events: 0,
-                            dlq_count: 0,
-                            last_sync_ms: 1_700_000_001_000,
-                            last_error: None,
-                        },
-                        dlq_entries: Vec::new(),
-                        dlq_next_cursor: None,
-                    })
-                });
-                Ok(AutoRagRpcResp::Status(st))
-            }
-            AutoRagRpcReq::DeletePolicy { policy_id } => {
-                self.rag_policies.lock().remove(&policy_id);
-                Ok(AutoRagRpcResp::Unit)
-            }
-            _ => Err(model::Error::InvalidArgument("unsupported".into())),
-        }
-    }
 }
 
 #[test]
@@ -758,38 +646,79 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
     let (agent_cert, agent_key) = pki.issue(PeerRole::Agent, "agent-1");
     let (ctrl_cert, ctrl_key) = pki.issue(PeerRole::Controller, "ctrl-1");
     let (cli_cert, cli_key) = pki.issue(PeerRole::CliAdmin, "cli-admin-1");
+    let (s3_cert, s3_key) = pki.issue(PeerRole::GatewayS3, "gw-s3-1");
     let pki_dir = dir.path().join("pki");
     write_pki_files_atomic(&pki_dir, &pki.ca_pem, &cli_cert, &cli_key).unwrap();
+    let agent_pki_dir = dir.path().join("agent-pki");
+    write_pki_files_atomic(&agent_pki_dir, &pki.ca_pem, &agent_cert, &agent_key).unwrap();
 
-    // 1. Start mock :7000 mTLS Agent supporting Projection, Auto-RAG, and PlatformTable.
-    let rpc = Arc::new(MockClusterRpc::default());
-    let mem_tables = Arc::new(MemTable::new());
-    let mut table_svc = TableServices::new(Arc::clone(&mem_tables) as Arc<dyn TablePort>);
-    table_svc.directory = Some(Arc::clone(&mem_tables) as Arc<dyn PartitionDirectoryPort>);
-    table_svc.platform_ensure = Some(Arc::clone(&mem_tables) as Arc<dyn PlatformTableEnsurePort>);
-    let svcs = MultiplexServices::default()
-        .with_table(table_svc)
-        .with_extension(&ProjectionRpcExtension::new(
-            Arc::clone(&rpc) as Arc<dyn ProjectionRpcHandler>
-        ))
-        .unwrap()
-        .with_extension(&AutoRagRpcExtension::new(
-            Arc::clone(&rpc) as Arc<dyn AutoRagRpcHandler>
-        ))
-        .unwrap();
-    let agent = start_multiplex_tls(
-        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        svcs,
-        &agent_cert,
-        &agent_key,
+    // 1. Start a real :7000 mTLS gamja-agent supporting Projection, Auto-RAG, and PlatformTable.
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let addrs = msa_e2e::reserve_loopback_addrs(2);
+    let (agent_rpc, agent_metrics) = (addrs[0], addrs[1]);
+    let img = dir.path().join("cli-remote.img");
+    msa_e2e::run_bin_ok(
+        msa_e2e::SiblingBin::Cli,
+        &[
+            "storage",
+            "create-image",
+            img.to_str().unwrap(),
+            "134217728",
+        ],
+        &[],
+    );
+    let agent = msa_e2e::spawn_svc(
+        msa_e2e::SiblingBin::Agent,
+        "cli-remote-agent",
+        &["serve"],
+        &format!(
+            "GAMJA_NODE_ID=cli-remote-agent-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={agent_rpc}\nGAMJA_METRICS_BIND={agent_metrics}\nGAMJA_TLS_DIR={}\nGAMJA_AGENT_ALLOW_CONSOLE_ADMIN=true",
+            img.display(),
+            agent_pki_dir.display(),
+        ),
+        agent_metrics,
+        &logs,
+    );
+    let catalog = CatalogClient::with_tls(
+        ClientConfig::mtls(agent_rpc),
         &pki.ca_pem,
+        &s3_cert,
+        &s3_key,
     )
     .unwrap();
-    let aflags = format!(
-        "--agent {} --tls-dir {}",
-        agent.address(),
-        pki_dir.display()
-    );
+    let peer_pool = DirectPeerPool::new_mtls(&pki.ca_pem, &s3_cert, &s3_key).unwrap();
+    let platform_tables = contracts::table::PlatformTableClient::from_unified(Arc::new(
+        peer_pool
+            .table_client(agent_rpc, std::time::Duration::from_secs(10))
+            .unwrap()
+            .with_platform(),
+    ));
+    let owners = auth::authz::AuthzStore::new(platform_tables, Default::default()).unwrap();
+    let reservation = owners
+        .reserve_bucket_owner("bucket-a", "root", None)
+        .unwrap();
+    let token = reservation.creation_token.unwrap();
+    let bucket_container = catalog
+        .create(Create {
+            kind: Kind::Bucket,
+            name: "bucket-a".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: Some(token.clone()),
+        })
+        .unwrap();
+    owners
+        .activate_bucket_owner(
+            "bucket-a",
+            reservation.generation,
+            &bucket_container.bucket_instance_id(),
+            &token,
+        )
+        .unwrap();
+    let aflags = format!("--agent {agent_rpc} --tls-dir {}", pki_dir.display());
 
     // Mount (Projection) over :7000 mTLS
     assert_eq!(
@@ -825,11 +754,12 @@ fn cli_branch_mount_rag_authz_shield_and_hook_pure_mtls_and_console_purge() {
         clij(&format!("rag list {aflags} --json"), None).pointer("/policies/0/policy/policy_id"),
         Some(&json!("remote-rag"))
     );
+    let rag_status = clij(&format!("rag status remote-rag {aflags} --json"), None);
     assert_eq!(
-        clij(&format!("rag status remote-rag {aflags} --json"), None)
-            .pointer("/stats/indexed_chunks"),
-        Some(&json!(20))
+        rag_status.pointer("/policy/policy_id"),
+        Some(&json!("remote-rag"))
     );
+    assert_eq!(rag_status.pointer("/stats/indexed_chunks"), Some(&json!(0)));
     assert_eq!(
         clij(&format!("rag delete remote-rag {aflags} --json"), None)["deleted"],
         json!(true)
@@ -890,7 +820,7 @@ roles:
     );
     assert_ne!(explained_deny["decision"], json!("allow"));
 
-    agent.shutdown().unwrap();
+    drop(agent);
 
     // 2. Shield & Hook test strictly over Controller :7443 mTLS.
     let (ctrl_addr, ctrl_srv) = mock_mtls_http(

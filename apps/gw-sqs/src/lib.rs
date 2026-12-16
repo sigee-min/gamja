@@ -2,10 +2,10 @@
 //! (`:8085` + `:9090`).
 #![forbid(unsafe_code)]
 
-mod auth_sigv4;
+pub mod auth_sigv4;
 mod config;
 mod error;
-mod gateway;
+pub mod gateway;
 mod wire_json;
 mod wire_xml;
 

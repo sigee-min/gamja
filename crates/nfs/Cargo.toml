@@ -22,9 +22,11 @@ rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+pool = { path = "../pool" }
 tempfile.workspace = true
 nfs-v4.workspace = true
 onc-xdr.workspace = true
+volume = { path = "../volume", features = ["test-fast-sync"] }
 
 [lints]
 workspace = true

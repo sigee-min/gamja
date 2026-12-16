@@ -17,7 +17,14 @@ use std::{
     thread,
     time::Duration,
 };
-use volume::{Limits, Store, device::Group};
+use volume::{
+    Limits, Store,
+    device::Group,
+    journal::{
+        Shard,
+        approval::{ApprovalJournal, Executor, LogRead, ReplicatedRecord},
+    },
+};
 
 pub(crate) fn id16(n: u8) -> [u8; 16] {
     let mut b = [0u8; 16];
@@ -51,9 +58,30 @@ pub(crate) fn create_store(
     bytes: u64,
     limits: Limits,
 ) -> Result<Arc<Store>> {
-    let path = dir.join(name);
-    let group = Group::create_image(&path, bytes)?;
-    Ok(Arc::new(Store::new(group, limits)?))
+    open_store_sized(&dir.join(name), bytes, true, limits)
+}
+
+pub(crate) fn open_store(dir: &Path, create: bool) -> Result<Arc<Store>> {
+    open_store_sized(&dir.join("store.bin"), 64 << 20, create, Limits::default())
+}
+
+pub(crate) fn open_store_sized(
+    path: &Path,
+    bytes: u64,
+    create: bool,
+    limits: Limits,
+) -> Result<Arc<Store>> {
+    let store = if create {
+        let group = Group::create_image(path, bytes)?;
+        Store::new(group, limits)?
+    } else {
+        Store::open(&[path.to_path_buf()], limits)?
+    };
+    let backings = store
+        .stable_backing_ids()?
+        .expect("image store has stable backing id");
+    store.approve_backings(&backings)?;
+    Ok(Arc::new(store))
 }
 
 pub(crate) fn make_target_ex(
@@ -228,116 +256,89 @@ impl Clock for ManualClock {
     }
 }
 
-/// In-memory model of the approval journal behind [`ApprovalApplyPort`]: held entries with
-/// their creation terms, a projected (committed) order, and truncation of the unprojected suffix.
-#[derive(Default)]
-pub(crate) struct MemoryJournal {
-    entries: parking_lot::Mutex<Vec<volume::journal::approval::LogEntry>>,
-    projected: AtomicU64,
+/// Real embedded `volume::journal::approval` port backed by an on-disk [`Store`].
+pub(crate) struct RealJournalPort {
+    exec: Executor<(), (), 16>,
+    pub(crate) projected: parking_lot::Mutex<Vec<(u64, u64)>>,
 }
 
-impl MemoryJournal {
-    /// `(order, term)` of every held entry.
+impl RealJournalPort {
+    pub(crate) fn open(store: &Arc<Store>, create: bool) -> Result<Arc<Self>> {
+        let container = store.block_container();
+        let shards = if create {
+            [
+                Shard::create_embedded(container, store.clone(), 0)?,
+                Shard::create_embedded(container, store.clone(), 1)?,
+            ]
+        } else {
+            [
+                Shard::open_embedded(container, store.clone(), 0, true)?,
+                Shard::open_embedded(container, store.clone(), 1, true)?,
+            ]
+        };
+        let journal = ApprovalJournal::recover(shards, |_, _, _| Ok(()))?;
+        let exec = Executor::new(journal)?;
+        Ok(Arc::new(Self {
+            exec,
+            projected: Default::default(),
+        }))
+    }
+
+    pub(crate) fn proof_read_count(&self) -> u64 {
+        self.exec.proof_read_count()
+    }
+
+    /// `(order, term)` of every held entry in the real approval journal.
     pub(crate) fn history(&self) -> Vec<(u64, u64)> {
-        self.entries
-            .lock()
-            .iter()
+        self.read_log(0, u64::MAX, usize::MAX, usize::MAX, false)
+            .expect("read_log history")
+            .entries
+            .into_iter()
             .map(|entry| (entry.order, entry.term))
             .collect()
     }
 
     /// Payload bytes of every held entry, in order.
     pub(crate) fn payloads(&self) -> Vec<Vec<u8>> {
-        self.entries
-            .lock()
-            .iter()
-            .map(|entry| entry.payload.clone().unwrap_or_default())
+        self.read_log(0, u64::MAX, usize::MAX, usize::MAX, true)
+            .expect("read_log payloads")
+            .entries
+            .into_iter()
+            .map(|entry| entry.payload.unwrap_or_default())
             .collect()
-    }
-
-    /// Model a restart: nothing above the (absent) checkpoint is known projected anymore.
-    pub(crate) fn crash(&self) {
-        self.projected.store(0, Ordering::Release);
     }
 }
 
-impl ApprovalApplyPort for MemoryJournal {
+impl ApprovalApplyPort for RealJournalPort {
     fn last_order(&self) -> u64 {
-        self.entries.lock().last().map_or(0, |entry| entry.order)
+        self.exec.last_order()
     }
 
     fn last_term(&self) -> u64 {
-        self.entries.lock().last().map_or(0, |entry| entry.term)
+        self.exec.last_term()
     }
 
     fn projected_order(&self) -> u64 {
-        self.projected.load(Ordering::Acquire)
+        self.exec.projected_order()
     }
 
-    fn append_replicated_batch(
-        &self,
-        records: &[volume::journal::approval::ReplicatedRecord<'_>],
-    ) -> Result<usize> {
-        let mut log = self.entries.lock();
-        for record in records {
-            let (next, last_term) = log
-                .last()
-                .map_or((1, 0), |entry| (entry.order + 1, entry.term));
-            if record.order != next || record.term < last_term {
-                return Err(Error::Conflict("non-contiguous replicated record".into()));
-            }
-            log.push(volume::journal::approval::LogEntry {
-                order: record.order,
-                epoch: record.epoch,
-                term: record.term,
-                origin_incarnation: record.origin_incarnation,
-                origin_sequence: record.origin_sequence,
-                mutation: record.mutation.to_vec(),
-                payload_hash: model::ChunkId::from_bytes(record.payload).0,
-                payload: Some(record.payload.to_vec()),
-            });
-        }
-        Ok(records.len())
+    fn append_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize> {
+        self.exec.append_replicated(records)
     }
 
     fn append_barrier(&self, term: u64) -> Result<u64> {
-        if term < self.last_term() {
-            return Err(Error::Conflict("barrier term precedes log term".into()));
-        }
-        let order = self.last_order() + 1;
-        self.entries
-            .lock()
-            .push(volume::journal::approval::LogEntry {
-                order,
-                epoch: 0,
-                term,
-                origin_incarnation: [0xba; 16],
-                origin_sequence: order,
-                mutation: model::binary::Magic::VolumeApprovalBarrier
-                    .as_bytes()
-                    .to_vec(),
-                payload_hash: model::ChunkId::from_bytes(&[]).0,
-                payload: Some(Vec::new()),
-            });
-        Ok(order)
+        self.exec.append_barrier(term)
     }
 
     fn project_through(&self, order: u64) -> Result<u64> {
-        let target = order.min(self.last_order());
-        Ok(self
-            .projected
-            .fetch_max(target, Ordering::AcqRel)
-            .max(target))
+        self.exec.project_through(order, |_, _, d| {
+            self.projected.lock().push((d.order, d.term));
+            Ok(())
+        })
     }
 
     fn truncate_after(&self, order: u64) -> Result<()> {
-        if order < self.projected_order() {
-            return Err(Error::Conflict(
-                "cannot truncate committed approval records".into(),
-            ));
-        }
-        self.entries.lock().retain(|entry| entry.order <= order);
-        Ok(())
+        self.exec.truncate_after(order)
     }
 
     fn read_log(
@@ -345,60 +346,47 @@ impl ApprovalApplyPort for MemoryJournal {
         after_order: u64,
         through: u64,
         max_entries: usize,
-        _max_payload_bytes: usize,
+        max_payload_bytes: usize,
         with_payload: bool,
-    ) -> Result<volume::journal::approval::LogRead> {
-        let entries = self
-            .entries
-            .lock()
-            .iter()
-            .filter(|entry| entry.order > after_order && entry.order <= through)
-            .take(max_entries)
-            .map(|entry| {
-                let mut entry = entry.clone();
-                if !with_payload {
-                    entry.payload = None;
-                }
-                entry
-            })
-            .collect();
-        Ok(volume::journal::approval::LogRead {
-            entries,
-            cursor: None,
-        })
+    ) -> Result<LogRead> {
+        self.exec.read_log(
+            after_order,
+            None,
+            volume::journal::approval::LogReadLimit {
+                entries: max_entries,
+                through,
+            },
+            max_payload_bytes,
+            with_payload,
+        )
     }
 
     fn term_at(&self, order: u64) -> Result<Option<u64>> {
-        if order == 0 {
-            return Ok(Some(0));
-        }
-        Ok(self
-            .entries
-            .lock()
-            .iter()
-            .find(|entry| entry.order == order)
-            .map(|entry| entry.term))
+        self.exec.term_at(order)
     }
 
     fn checkpoint_batch_limit(&self) -> usize {
-        64
+        32
     }
 
-    fn checkpoint(&self, _maximum: usize) -> Result<usize> {
-        Ok(0)
+    fn checkpoint(&self, maximum: usize) -> Result<usize> {
+        Ok(self
+            .exec
+            .checkpoint(maximum, |tx, _, _, _| Ok(tx), |_| Ok(()))?
+            .count())
     }
 
     fn notify_checkpoint_if_needed(&self) {}
 }
 
-/// A replicated log over a fresh [`MemoryJournal`] and an archive in `dir`.
-pub(crate) fn memory_log(
+/// A replicated log over a real embedded [`RealJournalPort`] and archive in `dir`.
+pub(crate) fn real_log(
     dir: &Path,
     store: Arc<Store>,
     group: ReplicaGroupId,
     replica: ReplicaId,
-) -> Result<(Arc<MemoryJournal>, Arc<ReplicatedLog>)> {
-    let journal = Arc::new(MemoryJournal::default());
+) -> Result<(Arc<RealJournalPort>, Arc<ReplicatedLog>)> {
+    let journal = RealJournalPort::open(&store, true)?;
     let port: Arc<dyn ApprovalApplyPort> = journal.clone();
     let archive = Arc::new(CatchupLog::open(
         dir.to_path_buf(),

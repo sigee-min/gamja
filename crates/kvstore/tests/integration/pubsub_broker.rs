@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock, publish_on_test_worker};
+use common::{MockClock, RealKvTable, publish_on_test_worker};
 use contracts::table::{AttributeValue, TableId};
 use kvstore::pubsub::{
     ATTR_CH, ATTR_PAYLOAD, ATTR_PK, ATTR_SK, ATTR_TTL_SECS, MAX_SUBSCRIPTIONS_PER_CONN,
@@ -22,7 +22,7 @@ const PUBSUB_TABLE_ID: TableId = TableId(9002);
 
 fn make_broker(
     pod_id: &str,
-    table: Arc<InMemoryTablePort>,
+    table: Arc<RealKvTable>,
     clock: Arc<MockClock>,
     max_msgs: usize,
     max_bytes: usize,
@@ -37,7 +37,7 @@ fn make_broker(
 
 #[tokio::test]
 async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1_700_000_000_000));
     let broker = make_broker("pod-a", table, clock, 256, 256 * 1024);
     let scope = PubSubScope::new("tenant-a", "default");
@@ -126,7 +126,7 @@ async fn local_exact_and_pattern_pubsub_and_resp2_vs_resp3_encoding() {
 
 #[tokio::test]
 async fn zero_ddb_polling_when_no_subscribers_and_stops_on_unsubscribe() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1_700_000_000_000));
     let broker = make_broker("pod-idle", Arc::clone(&table), clock, 256, 256 * 1024);
     let scope = PubSubScope::new("tenant-a", "default");
@@ -167,7 +167,7 @@ async fn zero_ddb_polling_when_no_subscribers_and_stops_on_unsubscribe() {
 
 #[tokio::test]
 async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1_700_000_010_000));
     let pod_a = make_broker(
         "pod-a",
@@ -305,7 +305,7 @@ async fn cross_pod_fanout_row_format_zero_local_echo_and_tenant_isolation() {
 
 #[tokio::test]
 async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publisher() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1_700_000_020_000));
     let scope = PubSubScope::new("tenant-a", "default");
 
@@ -391,7 +391,7 @@ async fn slow_subscriber_eviction_on_msg_cap_and_byte_cap_without_blocking_publi
 
 #[tokio::test]
 async fn max_subscriptions_per_connection_cap_enforced() {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1_700_000_030_000));
     let broker = make_broker("pod-cap", table, clock, 256, 256 * 1024);
     let scope = PubSubScope::new("tenant-a", "default");
@@ -428,7 +428,7 @@ async fn overlapping_routes_evict_once_per_full_queue() {
     for count in [32, 64] {
         let broker = make_broker(
             "node-z",
-            Arc::new(InMemoryTablePort::new()),
+            Arc::new(RealKvTable::new()),
             Arc::new(MockClock::new(1_700_000_000_000)),
             2,
             4096,
@@ -477,7 +477,7 @@ async fn overlapping_routes_evict_once_per_full_queue() {
 async fn shared_patterns_survive_partial_removal_and_cancelled_join_in_one_scope() {
     let broker = make_broker(
         "reader",
-        Arc::new(InMemoryTablePort::new()),
+        Arc::new(RealKvTable::new()),
         Arc::new(MockClock::new(1700000000000)),
         32,
         65536,

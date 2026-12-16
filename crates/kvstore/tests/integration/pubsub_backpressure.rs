@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::{InMemoryTablePort, MockClock};
+use common::{MockClock, RealKvTable};
 use contracts::table::{AttributeValue, QueryReq, QueryResp, TableId, TablePort};
 use kvstore::pubsub::{PubSubBroker, PubSubConfig, PubSubScope, channel_stripe, pubsub_pk};
 use kvstore::resp::RespValue;
@@ -27,7 +27,7 @@ const MODE_INVALID_ARG: u8 = 4;
 const MODE_MIXED_STRIPES: u8 = 5;
 
 struct FaultingTablePort {
-    inner: InMemoryTablePort,
+    inner: RealKvTable,
     mode: AtomicU8,
     fail_remaining: AtomicUsize,
     query_attempts: AtomicUsize,
@@ -37,7 +37,7 @@ struct FaultingTablePort {
 impl FaultingTablePort {
     fn new(mode: u8, fail_count: usize) -> Self {
         Self {
-            inner: InMemoryTablePort::new(),
+            inner: RealKvTable::new(),
             mode: AtomicU8::new(mode),
             fail_remaining: AtomicUsize::new(fail_count),
             query_attempts: AtomicUsize::new(0),
@@ -83,7 +83,7 @@ impl contracts::test_support::TestTablePort for FaultingTablePort {
             mode => mode,
         };
         match mode {
-            MODE_OK => self.inner.query(req),
+            MODE_OK => TablePort::query(&self.inner, req),
             MODE_RESOURCE_EXHAUSTED_N => {
                 let prev =
                     self.fail_remaining
@@ -91,7 +91,7 @@ impl contracts::test_support::TestTablePort for FaultingTablePort {
                 if prev.is_ok() {
                     Err(Error::ResourceExhausted("RPC workers are busy".into()))
                 } else {
-                    self.inner.query(req)
+                    TablePort::query(&self.inner, req)
                 }
             }
             MODE_ALWAYS_RESOURCE_EXHAUSTED => {
@@ -99,7 +99,7 @@ impl contracts::test_support::TestTablePort for FaultingTablePort {
             }
             MODE_BACKEND_ERROR => Err(Error::backend_message("storage engine failure")),
             MODE_INVALID_ARG => Err(Error::InvalidArgument("bad key expression".into())),
-            _ => self.inner.query(req),
+            _ => TablePort::query(&self.inner, req),
         }
     }
 }

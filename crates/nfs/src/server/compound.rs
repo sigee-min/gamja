@@ -367,7 +367,7 @@ mod tests {
         Config, Server, operations,
         pair::tests::{
             Fixture,
-            support::{MemoryFs, WriteGate},
+            support::{RealNfsFs, WriteGate},
         },
         worker,
     };
@@ -716,7 +716,7 @@ mod tests {
 
     #[test]
     fn concurrent_metadata_executes_without_replays_or_state_locks_and_respects_pause() {
-        let fs = Arc::new(MemoryFs::new());
+        let fs = Arc::new(RealNfsFs::new());
         let file = fs
             .create(
                 1,

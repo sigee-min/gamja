@@ -3,7 +3,7 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::{MAX_TRANSACT_WRITE_ITEMS, PutItemReq, ReturnValues, TableId, TablePort};
 use kvstore::engine::schema;
 use kvstore::{KvEngine, RespValue, SessionState};
@@ -14,12 +14,12 @@ fn list(
     values: &[&str],
 ) -> (
     Arc<KvEngine>,
-    Arc<InMemoryTablePort>,
+    Arc<RealKvTable>,
     Arc<MockClock>,
     SessionState,
     String,
 ) {
-    let table = Arc::new(InMemoryTablePort::new());
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1000));
     let engine = Arc::new(KvEngine::new(TABLE, table.clone(), clock.clone(), None));
     let mut session = SessionState::new(1, "ns", "cl", false);

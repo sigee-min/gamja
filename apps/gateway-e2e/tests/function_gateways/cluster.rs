@@ -120,9 +120,16 @@ async fn async_destination_reaches_gw_sqs_over_cluster_mtls_as_gateway_function(
     assert_status(&invoke, StatusCode::ACCEPTED);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while fixture.sqs_deliveries.lock().is_empty() {
-        assert!(tokio::time::Instant::now() < deadline, "no SQS delivery");
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    loop {
+        let notified = fixture.sqs_delivered.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !fixture.sqs_deliveries.lock().is_empty() {
+            break;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .expect("no SQS delivery");
     }
     assert_eq!(
         fixture.sqs_deliveries.lock()[0].0,

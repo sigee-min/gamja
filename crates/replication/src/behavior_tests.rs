@@ -6,7 +6,7 @@ use crate::{
     slab::ShardTransport,
     state::MAX_PENDING_DELETE_SCAN_LIMIT,
     test_support::{
-        ManualClock, create_store, dummy_batch, grp_id, make_target, memory_log, pattern_bytes,
+        ManualClock, create_store, dummy_batch, grp_id, make_target, pattern_bytes, real_log,
         rep_id,
     },
 };
@@ -114,7 +114,7 @@ fn tier1_planned_step_down_times_out_when_in_flight_batch_blocks() -> Result<()>
     let group = grp_id(7);
     let store = create_store(dir.path(), "block.img", 128 << 20, Limits::default())?;
     let state = Arc::new(ReplState::new(store.clone()));
-    let (journal, log) = memory_log(&dir.path().join("clog"), store, group, rep_id(1))?;
+    let (journal, log) = real_log(&dir.path().join("clog"), store, group, rep_id(1))?;
     let entered = Arc::new((Mutex::new(false), Condvar::new()));
     let release = Arc::new((Mutex::new(false), Condvar::new()));
     let peer = Arc::new(BlockingPeer {

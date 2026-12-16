@@ -34,7 +34,7 @@ fn open_op(cid: u64, owner: &[u8], seqid: u32, openhow: OpenFlag4, claim: OpenCl
 
 #[test]
 fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
-    let fs = Arc::new(MemoryFs::new());
+    let fs = Arc::new(RealNfsFs::new());
     let srv = start_srv(
         fs.clone(),
         Config::with_tables(Arc::new(MemoryTableStore::default()).client()),
@@ -107,7 +107,7 @@ fn independent_client_opens_confirms_writes_renames_reads_and_closes() {
 #[test]
 fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
     let store = Arc::new(MemoryTableStore::default());
-    let fs = Arc::new(MemoryFs::new());
+    let fs = Arc::new(RealNfsFs::new());
     fs.create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     let srv = start_srv(fs.clone(), Config::with_tables(store.client()));
@@ -216,7 +216,7 @@ fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
 
 #[test]
 fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
-    let fs = Arc::new(MemoryFs::new());
+    let fs = Arc::new(RealNfsFs::new());
     let inode = fs
         .create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
@@ -257,7 +257,7 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
         .status,
         wire::SHARE_DENIED
     );
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].bytes, b"abcdefghij");
+    assert_eq!(fs.read_bytes(inode), b"abcdefghij");
 
     // Duplicate REMOVE RPC replays exact cached response.
     let mut rm_body = Vec::new();
@@ -365,7 +365,7 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
 
 #[test]
 fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
-    let fs = Arc::new(MemoryFs::new());
+    let fs = Arc::new(RealNfsFs::new());
     let inode = fs
         .create(1, "private", FileKind::File, &Default::default(), None)
         .unwrap();
@@ -454,7 +454,7 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
         .status,
         wire::ROFS
     );
-    assert_eq!(fs.nodes.lock().unwrap()[&inode].bytes, b"secret");
+    assert_eq!(fs.read_bytes(inode), b"secret");
     drop(c);
     srv.shutdown().unwrap();
 

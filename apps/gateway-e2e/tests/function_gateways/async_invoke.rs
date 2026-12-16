@@ -1,25 +1,59 @@
 use super::schedule::{fire_slot, schedule_request};
 use crate::support::{
     ALLOWED_DEST_ARN, DELETED_DEST_ARN, DENIED_DEST_ARN, EVENT_INVOKE_FUNCTIONS, FUNCTIONS,
-    Fixture, PassRole, ROLE, assert_status, json_body, zip,
+    Fixture, PassRole, ROLE, S3KeyGate, assert_status, json_body, zip,
 };
 use function::record::AsyncInvocationEnvelope;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::sync::Notify;
 
-async fn wait_for<F>(timeout: Duration, mut cond: F)
+async fn wait_for<F>(timeout: Duration, notify: &Notify, mut cond: F)
 where
     F: FnMut() -> bool,
 {
     let deadline = tokio::time::Instant::now() + timeout;
-    while tokio::time::Instant::now() < deadline {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if cond() {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for async condition after {timeout:?}"));
     }
-    panic!("timed out waiting for async condition after {timeout:?}");
+}
+
+async fn wait_for_dlq_item(fixture: &Fixture, function: &str, timeout: Duration) -> Value {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let notified = fixture.queue_stub.dlq_enqueued.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let resp = fixture
+            .request(
+                Method::POST,
+                "/",
+                Some(json!({ "function": function })),
+                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
+            )
+            .await;
+        assert_status(&resp, StatusCode::OK);
+        if let Some(first) = json_body(&resp)["dead_letters"]
+            .as_array()
+            .unwrap()
+            .first()
+            .cloned()
+        {
+            return first;
+        }
+        tokio::time::timeout_at(deadline, notified)
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {function} event in default DLQ"));
+    }
 }
 
 #[tokio::test]
@@ -75,7 +109,7 @@ async fn async_event_invocation_runs_v8_and_delivers_on_success_sqs_destination(
     assert!(resp.headers.get("x-amzn-requestid").is_some());
     assert!(resp.headers.get("x-amz-log-result").is_none());
 
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
     })
     .await;
@@ -145,7 +179,7 @@ async fn async_retry_exhaustion_delivers_on_failure_sqs_destination() {
         StatusCode::ACCEPTED,
     );
 
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
     })
     .await;
@@ -313,7 +347,7 @@ async fn async_destination_dispatch_enforces_execution_role_sqs_iam() {
         StatusCode::ACCEPTED,
     );
 
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_denied_notify, || {
         !fixture.sqs_denied.lock().is_empty()
     })
     .await;
@@ -327,9 +361,8 @@ async fn async_destination_dispatch_enforces_execution_role_sqs_iam() {
 #[tokio::test]
 async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
     let mut fixture = Fixture::start(PassRole::Lambda).await;
-    let started = std::sync::Arc::new(tokio::sync::Notify::new());
-    let release = std::sync::Arc::new(tokio::sync::Notify::new());
-    *fixture.s3_gate.lock() = Some((started.clone(), release.clone()));
+    let gate = S3KeyGate::new(&["drain-gate"], 1);
+    *fixture.s3_gate.lock() = Some(gate.clone());
 
     assert_status(
         &fixture
@@ -380,9 +413,7 @@ async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
     );
 
     // Deterministically wait until the V8 invocation is actively executing in-flight.
-    tokio::time::timeout(Duration::from_secs(10), started.notified())
-        .await
-        .expect("timed out waiting for in-flight async invocation to start");
+    gate.wait_ready(Duration::from_secs(10)).await;
 
     let workers = fixture.take_workers().expect("workers running");
     let shutdown_task = tokio::spawn(workers.shutdown(Duration::from_secs(5)));
@@ -392,7 +423,7 @@ async fn async_worker_pool_drains_in_flight_invocation_on_shutdown() {
         "shutdown returned before in-flight async invocation completed"
     );
 
-    release.notify_one();
+    gate.release();
     shutdown_task.await.unwrap();
 
     let deliveries = fixture.sqs_deliveries.lock().clone();
@@ -451,28 +482,7 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
     );
 
     // Wait until the failed event appears in the default DLQ.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let dlq_item = loop {
-        let resp = fixture
-            .request(
-                Method::POST,
-                "/",
-                Some(json!({"function": "async-default-dlq"})),
-                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-            )
-            .await;
-        assert_status(&resp, StatusCode::OK);
-        let body = json_body(&resp);
-        let items = body["dead_letters"].as_array().unwrap();
-        if !items.is_empty() {
-            break items[0].clone();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for event in default DLQ"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let dlq_item = wait_for_dlq_item(&fixture, "async-default-dlq", Duration::from_secs(10)).await;
     assert_eq!(dlq_item["function_name"], "async-default-dlq");
     assert_eq!(dlq_item["failure"]["attempts"], 2);
     assert_eq!(dlq_item["failure"]["last_error_type"], "Error");
@@ -550,7 +560,7 @@ async fn async_failure_without_on_failure_lands_in_default_dlq_and_redrives_once
         "expected StartMessageMoveTask handle, got {redrive_body}"
     );
 
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
     })
     .await;
@@ -650,28 +660,8 @@ async fn async_on_failure_pointing_to_deleted_queue_falls_back_to_default_dlq() 
         StatusCode::ACCEPTED,
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let dlq_item = loop {
-        let resp = fixture
-            .request(
-                Method::POST,
-                "/",
-                Some(json!({"function": "async-deleted-onfail"})),
-                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-            )
-            .await;
-        assert_status(&resp, StatusCode::OK);
-        let body = json_body(&resp);
-        let items = body["dead_letters"].as_array().unwrap();
-        if !items.is_empty() {
-            break items[0].clone();
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out waiting for OnFailure fallback in default DLQ"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let dlq_item =
+        wait_for_dlq_item(&fixture, "async-deleted-onfail", Duration::from_secs(10)).await;
     assert_eq!(dlq_item["function_name"], "async-deleted-onfail");
     assert_eq!(dlq_item["failure"]["attempts"], 1);
     assert!(fixture.sqs_deliveries.lock().is_empty());
@@ -757,7 +747,7 @@ async fn filtered_redrive_only_moves_matching_function_and_leaves_others_in_dlq(
     assert_eq!(redrive_body["redriven_count"], 1);
     assert!(redrive_body["task_handle"].is_null());
 
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
     })
     .await;
@@ -802,27 +792,7 @@ async fn async_invoke_resource_not_found_routes_immediately_to_dlq_without_retry
         .await
         .unwrap();
 
-    let mut dlq_item = None;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        let resp = fixture
-            .request(
-                Method::POST,
-                "/",
-                Some(json!({ "function": "deleted-before-delivery" })),
-                &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-            )
-            .await;
-        assert_status(&resp, StatusCode::OK);
-        let items = json_body(&resp)["dead_letters"].as_array().unwrap().clone();
-        if let Some(first) = items.into_iter().next() {
-            dlq_item = Some(first);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-
-    let item = dlq_item.expect("ResourceNotFound async event must dead-letter immediately");
+    let item = wait_for_dlq_item(&fixture, "deleted-before-delivery", Duration::from_secs(5)).await;
     assert_eq!(item["request_id"], "req-missing-fn");
     assert_eq!(
         item["failure"]["attempts"], 1,
@@ -883,28 +853,7 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
         .await
         .unwrap();
 
-    let wait_for_dlq = || async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while tokio::time::Instant::now() < deadline {
-            let resp = fixture
-                .request(
-                    Method::POST,
-                    "/",
-                    Some(json!({ "function": "fn-first-attempt" })),
-                    &[("x-amz-target", "GamjaFunction_20260101.ListDeadLetters")],
-                )
-                .await;
-            assert_status(&resp, StatusCode::OK);
-            let items = json_body(&resp)["dead_letters"].as_array().unwrap().clone();
-            if let Some(first) = items.into_iter().next() {
-                return first;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        panic!("timed out waiting for dead-lettered event");
-    };
-
-    let first_dlq = wait_for_dlq().await;
+    let first_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
     assert_eq!(first_dlq["failure"]["attempts"], 2);
     let first_attempt_ms = first_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
     let last_attempt_ms = first_dlq["failure"]["last_attempt_ms"].as_u64().unwrap();
@@ -918,7 +867,6 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
     );
 
     // Redrive and let it fail again: first_attempt_ms must reset to the new lifecycle.
-    tokio::time::sleep(Duration::from_millis(20)).await;
     let redrive = fixture
         .request(
             Method::POST,
@@ -929,7 +877,7 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
         .await;
     assert_status(&redrive, StatusCode::OK);
 
-    let second_dlq = wait_for_dlq().await;
+    let second_dlq = wait_for_dlq_item(&fixture, "fn-first-attempt", Duration::from_secs(10)).await;
     let redriven_first_ms = second_dlq["failure"]["first_attempt_ms"].as_u64().unwrap();
     assert!(
         redriven_first_ms > first_attempt_ms,
@@ -975,7 +923,7 @@ async fn acknowledged_history(
     fixture: &Fixture,
     name: &str,
 ) -> Vec<function::history::InvocationSummary> {
-    wait_for(Duration::from_secs(5), || {
+    wait_for(Duration::from_secs(5), &fixture.queue_stub.acked, || {
         !fixture.queue_stub.acknowledged.lock().is_empty()
     })
     .await;
@@ -1074,10 +1022,13 @@ async fn config_failure_then_runtime_retry_records_only_the_two_admissions() {
     put(invalid);
     enqueue_admission(&fixture).await;
     let nacks = &fixture.queue_stub.nacks;
-    wait_for(Duration::from_secs(5), || nacks.load(Ordering::SeqCst) == 1).await;
+    wait_for(Duration::from_secs(5), &fixture.queue_stub.nacked, || {
+        nacks.load(Ordering::SeqCst) == 1
+    })
+    .await;
     assert!(fixture.queue_stub.attempts.lock().is_empty());
     put(valid);
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.queue_stub.nacked, || {
         nacks.load(Ordering::SeqCst) == 2
     })
     .await;
@@ -1093,7 +1044,7 @@ async fn config_failure_then_runtime_retry_records_only_the_two_admissions() {
             .await,
         StatusCode::OK,
     );
-    wait_for(Duration::from_secs(10), || {
+    wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
         !fixture.sqs_deliveries.lock().is_empty()
     })
     .await;
@@ -1132,7 +1083,7 @@ async fn unknown_admission_and_lost_ack_exhaust_the_last_slot_without_another_ex
             .lose_ack
             .store(!lose_claim, Ordering::SeqCst);
         enqueue_admission(&fixture).await;
-        wait_for(Duration::from_secs(10), || {
+        wait_for(Duration::from_secs(10), &fixture.sqs_delivered, || {
             fixture
                 .sqs_deliveries
                 .lock()
@@ -1205,9 +1156,10 @@ async fn scheduled_invocation_links_fired_and_sandbox_traces_to_signed_history()
     );
     let (uuid, request_id) = fire_first_slot(&fixture).await;
     // Acknowledgement follows submission of the history row. Drain before querying it.
-    tokio::time::timeout(Duration::from_secs(5), fixture.queue_stub.acked.notified())
-        .await
-        .unwrap();
+    wait_for(Duration::from_secs(5), &fixture.queue_stub.acked, || {
+        !fixture.queue_stub.acknowledged.lock().is_empty()
+    })
+    .await;
     fixture
         .service
         .shutdown_invocation_writer(Duration::from_secs(5))
@@ -1332,7 +1284,7 @@ async fn paused_events_cannot_cross_a_function_recreation() {
         fixture.service.clone(),
         AsyncWorkerConfig::from_gateway(1, 5),
     );
-    wait_for(Duration::from_secs(5), || {
+    wait_for(Duration::from_secs(5), &fixture.queue_stub.acked, || {
         fixture.queue_stub.acknowledged.lock().len() == 3
     })
     .await;

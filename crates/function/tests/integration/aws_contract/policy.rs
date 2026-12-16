@@ -76,8 +76,13 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
         "arn:aws:lambda:us-east-1:acme:function:thumb"
     );
     {
-        let tables = h.metadata.0.lock();
-        let stored = tables.policies.values().next().unwrap();
+        use function::ports::FunctionPolicyStore;
+        let stored = h
+            .metadata
+            .get_function_policy(NS, "thumb", "")
+            .await
+            .unwrap()
+            .unwrap();
         let internal: Value = serde_json::from_str(&stored.policy_json).unwrap();
         assert_eq!(
             internal["Statement"][0]["Resource"],
@@ -244,5 +249,21 @@ async fn policy_add_get_remove_cas_and_delete_function_cleanup() {
         204,
     )
     .await;
-    assert!(h.metadata.0.lock().policies.is_empty());
+    {
+        use function::ports::FunctionPolicyStore;
+        assert!(
+            h.metadata
+                .get_function_policy(NS, "thumb", "$LATEST")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            h.metadata
+                .get_function_policy(NS, "thumb", "prod")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

@@ -57,7 +57,7 @@ async fn create_and_get_round_trip_the_full_configuration() {
             "Tags": {"team": "core"},
         })
     );
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -79,7 +79,7 @@ async fn create_applies_defaults_and_publishes_on_request() {
         published["FunctionArn"],
         "arn:aws:lambda:us-east-1:acme:function:pub:1"
     );
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -128,7 +128,7 @@ async fn update_code_compares_revisions_and_replaces_the_bundle() {
     let updated = h.call(Method::PUT, &uri, body.clone(), 200).await;
     assert_eq!(updated["CodeSha256"], sha("v2"));
     assert_ne!(updated["RevisionId"], created["RevisionId"]);
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 
     h.expect_error(
         request(Method::PUT, &uri, body),
@@ -138,7 +138,7 @@ async fn update_code_compares_revisions_and_replaces_the_bundle() {
     .await;
     let current = h.get(&format!("{FUNCTIONS}/fn/configuration")).await;
     assert_eq!(current, updated);
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 
     let body = json!({"ZipFile": zip("v3"), "Publish": true});
     let published = h.call(Method::PUT, &uri, body, 200).await;
@@ -146,7 +146,7 @@ async fn update_code_compares_revisions_and_replaces_the_bundle() {
         (&published["Version"], &published["CodeSha256"]),
         (&json!("1"), &json!(sha("v3")))
     );
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -185,7 +185,7 @@ async fn update_configuration_merges_fields_and_compares_revisions() {
         (&cleared["Runtime"], &cleared["Timeout"]),
         (&json!("v8"), &json!(20))
     );
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -243,7 +243,7 @@ async fn publish_version_freezes_code_and_skips_unchanged_functions() {
             .await,
         first
     );
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 }
 
 #[tokio::test]
@@ -300,7 +300,7 @@ async fn delete_leaves_zero_residual() {
     let alias = json!({"Name": "prod", "FunctionVersion": "2"});
     h.call(Method::POST, &format!("{FUNCTIONS}/fn/aliases"), alias, 201)
         .await;
-    assert_eq!(h.bundles.0.lock().len(), 4);
+    assert_eq!(h.bundles.len(), 4);
 
     let delete = |qualifier: &str| {
         let uri = format!("{FUNCTIONS}/fn?Qualifier={qualifier}");
@@ -315,8 +315,8 @@ async fn delete_leaves_zero_residual() {
     h.expect_error(delete("prod"), 400, "InvalidParameterValueException")
         .await;
     assert_eq!(h.send(delete("1")).await.status, 204);
-    h.assert_exact_blob_ownership();
-    assert_eq!(h.bundles.0.lock().len(), 3);
+    h.assert_exact_blob_ownership().await;
+    assert_eq!(h.bundles.len(), 3);
 
     // Deleted version numbers are not reused.
     let body = json!({"Timeout": 9});
@@ -334,13 +334,30 @@ async fn delete_leaves_zero_residual() {
 
     let uri = format!("{FUNCTIONS}/fn");
     h.call(Method::DELETE, &uri, Value::Null, 204).await;
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
     {
-        let t = h.metadata.0.lock();
-        assert_eq!(t.functions.len(), 1);
-        assert!(t.versions.is_empty() && t.aliases.is_empty());
-        let blobs = h.bundles.0.lock();
-        assert!(blobs.len() == 1 && blobs.keys().all(|k| k.starts_with("code/acme/keep/")));
+        use contracts::table::{
+            PlatformTableClient, TablePort,
+            platform_specs::{function_aliases_spec, function_versions_spec},
+        };
+        assert_eq!(h.all_functions().await.len(), 1);
+        let client = PlatformTableClient::from_unified(h.metadata.table.clone());
+        let ver_tid = client.ensure_table(&function_versions_spec()).unwrap();
+        let alias_tid = client.ensure_table(&function_aliases_spec()).unwrap();
+        assert_eq!(
+            h.metadata.table.table_metrics(ver_tid).unwrap().item_count,
+            0
+        );
+        assert_eq!(
+            h.metadata
+                .table
+                .table_metrics(alias_tid)
+                .unwrap()
+                .item_count,
+            0
+        );
+        let blobs = h.bundles.keys();
+        assert!(blobs.len() == 1 && blobs.iter().all(|k| k.starts_with("code/acme/keep/")));
     }
     h.expect_error(
         request(Method::DELETE, &uri, Value::Null),
@@ -400,8 +417,8 @@ async fn invalid_creates_are_rejected_without_side_effects() {
     let malformed = raw_request(Method::POST, FUNCTIONS, "{");
     h.expect_error(malformed, 400, "InvalidParameterValueException")
         .await;
-    assert!(h.metadata.0.lock().functions.is_empty());
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.all_functions().await.is_empty());
+    assert!(h.bundles.is_empty());
 }
 
 #[tokio::test]
@@ -411,7 +428,7 @@ async fn duplicate_missing_and_oversized_requests_use_aws_errors() {
     let duplicate = request(Method::POST, FUNCTIONS, create_body("fn", "v2"));
     h.expect_error(duplicate, 409, "ResourceConflictException")
         .await;
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 
     for (method, path, body) in [
         (Method::GET, "/none", Value::Null),
@@ -428,7 +445,7 @@ async fn duplicate_missing_and_oversized_requests_use_aws_errors() {
         let req = request(method, &format!("{FUNCTIONS}{path}"), body);
         h.expect_error(req, 404, "ResourceNotFoundException").await;
     }
-    h.assert_exact_blob_ownership();
+    h.assert_exact_blob_ownership().await;
 
     let mut oversized_zip = create_body("big", "v1");
     oversized_zip["Code"]["ZipFile"] =

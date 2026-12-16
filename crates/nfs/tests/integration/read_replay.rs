@@ -37,7 +37,7 @@ fn read_data(bytes: &[u8]) -> Vec<u8> {
 }
 
 struct Fix {
-    fs: Arc<MemoryFs>,
+    fs: Arc<RealNfsFs>,
     inode: u64,
     srv: nfs::RunningServer,
     c: Client,
@@ -46,7 +46,7 @@ struct Fix {
     open: nfs_v4::Stateid4,
 }
 fn fixture() -> Fix {
-    let fs = Arc::new(MemoryFs::new());
+    let fs = Arc::new(RealNfsFs::new());
     let sa = FileSetAttributes {
         mode: Some(0o666),
         ..Default::default()
@@ -131,7 +131,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     assert_eq!(res(&f1).status, 0);
     fs.write(inode, 0, b"outside").unwrap();
     assert_eq!(c.raw(&wr, Some(201)), f1);
-    assert_eq!(&fs.nodes.lock().unwrap()[&inode].bytes[..7], b"outside");
+    assert_eq!(&fs.read_bytes(inode)[..7], b"outside");
 
     let id = c.identity(b"client");
     let anon_read = ArgOp::Read {
@@ -199,11 +199,7 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
     gate.release();
     cl.join().unwrap();
     let reply = rd.join().unwrap();
-    assert!(
-        started
-            && closed_before.unwrap() == wire::OK
-            && !fs.nodes.lock().unwrap().contains_key(&inode)
-    );
+    assert!(started && closed_before.unwrap() == wire::OK && !fs.exists(inode));
     assert!(
         reply.status == wire::OK
             && matches!(&reply.results[1].data, ResOpData::Read { data, .. } if data == b"first!!")
@@ -320,7 +316,7 @@ fn pinned_read_survives_close_and_file_sync_orders_write_and_overlapped_reads() 
     assert_eq!(
         (
             fs.read_calls.load(Ordering::Acquire),
-            fs.nodes.lock().unwrap()[&inode].bytes.as_slice()
+            fs.read_bytes(inode).as_slice()
         ),
         (4, b"newst!!".as_slice())
     );

@@ -2580,10 +2580,12 @@ dependencies = [
  "dashboard",
  "ed25519-dalek",
  "flate2",
+ "function",
  "gamja-agent",
  "gamja-console",
  "gamja-controller",
  "gamja-edge",
+ "gamja-gw-function",
  "gamja-gw-kvstore",
  "gamja-gw-rdb",
  "gamja-gw-s3",
@@ -2604,12 +2606,14 @@ dependencies = [
  "parking_lot 0.13.0",
  "pki",
  "pool",
+ "rawzip",
  "ring",
  "rustls",
  "s3",
  "serde",
  "serde_json",
  "sha2",
+ "sqs",
  "stack",
  "stack-client",
  "streaming",
@@ -2617,6 +2621,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "toml",
  "transport",
  "url",
@@ -3698,7 +3703,10 @@ dependencies = [
  "parking_lot 0.13.0",
  "serde",
  "serde_json",
+ "table",
+ "tempfile",
  "tokio",
+ "volume",
 ]
 
 [[package]]
@@ -3984,8 +3992,10 @@ dependencies = [
  "nfs-v4",
  "onc-xdr",
  "parking_lot 0.13.0",
+ "pool",
  "rustix 1.1.6",
  "tempfile",
+ "volume",
 ]
 
 [[package]]

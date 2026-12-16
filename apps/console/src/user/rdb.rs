@@ -376,3 +376,37 @@ impl UserOpsService {
             .map_err(map_data_source_error)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn invalid_cookie_session_fails_with_access_denied_before_data_api_call() {
+        let authority = auth::Authority::new(
+            crate::shared::tests::test_tables(),
+            auth::Config::new("https://console.example.test").unwrap(),
+        )
+        .await
+        .unwrap();
+        let auth = UserHttpAuth {
+            principal: "alice".to_owned(),
+            cookie: "session-cookie".to_owned(),
+            csrf_token: "csrf-1".to_owned(),
+            signing_access_key: None,
+            signing_credential: None,
+            authz_principal: None,
+        };
+        let err = resolve_rdb_signing_credential(&authority, &auth)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "AccessDenied");
+        match map_data_source_error(err) {
+            UserApiError::Json { status, body, .. } => {
+                assert_eq!(status, 403);
+                assert_eq!(body["code"], "AccessDenied");
+            }
+            other => panic!("expected Json error, got {other:?}"),
+        }
+    }
+}

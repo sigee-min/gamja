@@ -6,7 +6,11 @@ import re
 CONSOLE_PACKAGE = "gamja-console"
 METRICS_PACKAGE = "bench"
 UI_PACKAGES = {"dashboard", CONSOLE_PACKAGE, "gateway-e2e"}
-SANDBOX = {"function": "test:runtime_v8", "gamja-gw-function": "test:e2e_function"}
+SANDBOX = {
+    "function": "test:runtime_v8",
+    "gamja-gw-function": "test:e2e_function",
+    "gateway-e2e": "test:function_gateways",
+}
 # Console runs a sandbox worker inside its ordinary library tests. It needs
 # Bubblewrap whenever selected, without the opt-in filtering above for dedicated suites.
 SANDBOX_TARGETS = {**SANDBOX, CONSOLE_PACKAGE: "lib"}

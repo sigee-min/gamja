@@ -159,7 +159,7 @@ mod tests {
     use super::*;
     use crate::{
         CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ReplState,
-        test_support::{MemoryJournal, create_store, grp_id, rep_id},
+        test_support::{RealJournalPort, create_store, grp_id, rep_id},
     };
     use std::collections::BTreeSet;
 
@@ -170,6 +170,7 @@ mod tests {
             let group = derive_shard_group_id(grp_id(1), shard_id);
             let name = format!("{shard_id}-{replica_number}");
             let store = create_store(dir.path(), &name, 32 << 20, volume::Limits::default())?;
+            let journal = RealJournalPort::open(&store, true)?;
             let archive = CatchupLog::open(
                 dir.path().join(format!("{name}-archive")),
                 Arc::clone(&store),
@@ -178,7 +179,7 @@ mod tests {
             let applier = ReplicaApplier::new(
                 group,
                 rep_id(replica_number),
-                Arc::new(MemoryJournal::default()),
+                journal,
                 Arc::new(ReplState::new(store)),
                 Arc::new(archive),
             )?;

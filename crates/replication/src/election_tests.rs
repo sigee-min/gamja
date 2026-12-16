@@ -5,7 +5,9 @@
 use crate::{
     ApprovalApplyPort, CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ElectionOutcome, QuorumConfig,
     QuorumPeer, ReplState, ReplicaApplier, election_rank, run_election,
-    test_support::{MemoryJournal, dummy_batch, grp_id, rep_id, sim_offline},
+    test_support::{
+        RealJournalPort, dummy_batch, grp_id, open_store, open_store_sized, rep_id, sim_offline,
+    },
 };
 use bytes::Bytes;
 use contracts::controller::{VoteReply, VoteRequest};
@@ -20,16 +22,16 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use volume::{Limits, Store, device::Group, journal::approval::ReplicatedRecord};
+use volume::{Limits, Store, journal::approval::ReplicatedRecord};
 
 const GROUP: u8 = 21;
 
-/// One replica with durable `ReplState` and `CatchupLog` on its own image.
+/// One replica with durable `ReplState`, `ApprovalJournal` and `CatchupLog` on its own image.
 struct Replica {
     id: ReplicaId,
     image: PathBuf,
     clog: PathBuf,
-    journal: Arc<MemoryJournal>,
+    journal: Arc<RealJournalPort>,
     applier: Arc<ReplicaApplier>,
 }
 
@@ -37,12 +39,17 @@ impl Replica {
     fn create(dir: &Path, n: u8) -> Result<Self> {
         Self::create_in(dir, n, grp_id(GROUP))
     }
+    fn create_sized(dir: &Path, n: u8, bytes: u64) -> Result<Self> {
+        Self::create_in_sized(dir, n, grp_id(GROUP), bytes)
+    }
     fn create_in(dir: &Path, n: u8, lane: ReplicaGroupId) -> Result<Self> {
+        Self::create_in_sized(dir, n, lane, 64 << 20)
+    }
+    fn create_in_sized(dir: &Path, n: u8, lane: ReplicaGroupId, bytes: u64) -> Result<Self> {
         let image = dir.join(format!("r{n}.img"));
-        let group = Group::create_image(&image, 64 << 20)?;
-        let store = Arc::new(Store::new(group, Limits::default())?);
+        let store = open_store_sized(&image, bytes, true, Limits::default())?;
         let clog = dir.join(format!("clog-{n}"));
-        let journal = Arc::new(MemoryJournal::default());
+        let journal = RealJournalPort::open(&store, true)?;
         let applier = Self::open_applier(lane, n, store, &clog, journal.clone())?;
         Ok(Self {
             id: rep_id(n),
@@ -58,7 +65,7 @@ impl Replica {
         n: u8,
         store: Arc<Store>,
         clog: &Path,
-        journal: Arc<MemoryJournal>,
+        journal: Arc<RealJournalPort>,
     ) -> Result<Arc<ReplicaApplier>> {
         let catchup = Arc::new(CatchupLog::open(
             clog.to_path_buf(),
@@ -74,7 +81,7 @@ impl Replica {
         )?))
     }
 
-    /// Crash and reopen: drop every in-memory handle and recover state from disk.
+    /// Crash and reopen: drop every in-memory handle and recover state and journal from disk.
     fn restart(self, n: u8) -> Result<Self> {
         let Self {
             id,
@@ -85,11 +92,9 @@ impl Replica {
         } = self;
         let lane = applier.group();
         drop(applier);
-        journal.crash();
-        let store = Arc::new(Store::new(
-            Group::open(std::slice::from_ref(&image))?,
-            Limits::default(),
-        )?);
+        drop(journal);
+        let store = open_store_sized(&image, 0, false, Limits::default())?;
+        let journal = RealJournalPort::open(&store, false)?;
         let applier = Self::open_applier(lane, n, store, &clog, journal.clone())?;
         Ok(Self {
             id,
@@ -962,9 +967,7 @@ fn truncation_caps_same_term_fence_at_surviving_boundary() -> Result<()> {
     Ok(())
 }
 
-use crate::log_archive_tests::{
-    RealJournalPort, append_entries, collect_archived_cursors, open_store,
-};
+use crate::log_archive_tests::{append_entries, collect_archived_cursors};
 
 fn durable_lane(
     path: &Path,
@@ -1120,10 +1123,10 @@ fn tiny_overlap_stops_inside_large_frame_and_journal_even_after_restart() -> Res
         assert_eq!(held[0].1.payload.len(), 8);
         Ok(OVERLAP.get())
     };
-    // A full shipping page exceeds the embedded fixture's payload ring. Exercise
-    // it on the same replication port with a real archive and memory-backed journal.
+    // A full shipping page needs a 256 MiB sparse container so the embedded journal
+    // lanes hold all 7 MiB of payload on disk alongside the real archive.
     let large = tempfile::tempdir()?;
-    let c = Replica::create(large.path(), 3)?;
+    let c = Replica::create_sized(large.path(), 3, 256 << 20)?;
     for order in 1..=8 {
         let mut batch = dummy_batch(
             grp_id(GROUP),

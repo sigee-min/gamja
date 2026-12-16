@@ -1,14 +1,23 @@
-//! In-memory ports and an HTTP-level harness.
+//! Canonical `PlatformFunctionMetadataStore` + `ObjectCodeBundleStore` HTTP harness for AWS Lambda
+//! contract tests, adding only deterministic fault injection hooks.
+#![allow(clippy::expect_used)]
 
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use contracts::{
+    ObjectService,
+    table::PlatformTableClient,
+    test_support::{MemObjects, MemTable},
+};
 use function::{
     FunctionError, FunctionResult, FunctionService,
     aws::{LambdaHttpRequest, LambdaHttpResponse, dispatch},
-    esm::record::{
-        EsmLease, EventSourceMappingRecord, EventSourceMappingState, LeasedEventSourceMapping,
+    esm::record::{EventSourceMappingRecord, LeasedEventSourceMapping},
+    history::{
+        GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
     },
+    invocations::InvocationRecordStore,
     ports::{
         AsyncInvocationDelivery, AsyncInvocationQueue, CleanupIntent, CodeBundleStore,
         EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, FunctionMetadataStore,
@@ -18,379 +27,157 @@ use function::{
     record::{
         AliasRecord, AsyncInvocationEnvelope, CodeUpdate, ConfigurationUpdate,
         EventInvokeConfigRecord, FunctionPolicyRecord, FunctionRecord, FunctionVersionRecord,
-        VersionPublish, VersionRef,
+        InvocationRecord, VersionPublish, VersionRef,
     },
+    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
+use model::DatasetId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 
 pub const REGION: &str = "us-east-1";
 pub const NS: &str = "acme";
 pub const ROLE: &str = "arn:aws:iam::acme:role/lambda-exec";
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
 
-type FunctionKey = (String, String);
-
 #[derive(Default)]
-pub struct Tables {
-    pub functions: BTreeMap<FunctionKey, FunctionRecord>,
-    pub versions: BTreeMap<(FunctionKey, u64), FunctionVersionRecord>,
-    pub aliases: BTreeMap<(FunctionKey, String), AliasRecord>,
-    pub event_invoke_configs: BTreeMap<(FunctionKey, String), EventInvokeConfigRecord>,
-    pub event_source_mappings: BTreeMap<(String, String), (EventSourceMappingRecord, EsmLease)>,
-    pub policies: BTreeMap<(FunctionKey, String), FunctionPolicyRecord>,
-    pub invocations: Vec<function::record::InvocationRecord>,
+pub struct FaultState {
     /// Number of upcoming function commits that lose a race to a concurrent configuration change.
     pub lose_races: usize,
     /// Commit the next code update, then report an ambiguous failure.
     pub ambiguous_code_commit: bool,
-    pub cleanups: BTreeMap<String, CleanupIntent>,
     pub pause_after_commit: Option<Arc<TestPause>>,
 }
 
-#[derive(Clone, Default)]
-pub struct MemMetadata(pub Arc<Mutex<Tables>>);
-
-fn key(ns: &str, name: &str) -> FunctionKey {
-    (ns.to_owned(), name.to_owned())
+/// Thin deterministic fault wrapper over the real `PlatformFunctionMetadataStore`.
+#[derive(Clone)]
+pub struct FaultingMetadata {
+    inner: PlatformFunctionMetadataStore,
+    pub table: Arc<MemTable>,
+    pub faults: Arc<Mutex<FaultState>>,
 }
 
-fn missing(what: &str) -> FunctionError {
-    FunctionError::ResourceNotFound(format!("{what} not found"))
-}
-
-fn page<T: Clone>(matching: impl Iterator<Item = T>, max_items: usize) -> Page<T> {
-    let mut items: Vec<T> = matching.take(max_items + 1).collect();
-    let has_more = items.len() > max_items;
-    items.truncate(max_items);
-    Page { items, has_more }
-}
-
-impl Tables {
-    fn function(&mut self, ns: &str, name: &str) -> FunctionResult<&mut FunctionRecord> {
-        self.functions
-            .get_mut(&key(ns, name))
-            .ok_or_else(|| missing("function"))
-    }
-
-    fn function_at(
-        &mut self,
-        ns: &str,
-        name: &str,
-        expected: &str,
-    ) -> FunctionResult<&mut FunctionRecord> {
-        let race = self.lose_races > 0;
-        self.lose_races = self.lose_races.saturating_sub(1);
-        let races_left = self.lose_races;
-        let record = self.function(ns, name)?;
-        if race {
-            record.revision_id = format!("concurrent-{races_left}");
+impl Default for FaultingMetadata {
+    fn default() -> Self {
+        let table = Arc::new(MemTable::new());
+        let inner =
+            PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(table.clone()))
+                .expect("initialize PlatformFunctionMetadataStore");
+        Self {
+            inner,
+            table,
+            faults: Arc::new(Mutex::new(FaultState::default())),
         }
-        record.check_revision(expected)?;
-        Ok(record)
-    }
-
-    fn check_target(&self, alias: &AliasRecord) -> FunctionResult<()> {
-        let function = key(&alias.namespace, &alias.function_name);
-        let exists = self.functions.contains_key(&function)
-            && match alias.target {
-                VersionRef::Latest => true,
-                VersionRef::Published(v) => self.versions.contains_key(&(function, v)),
-            };
-        exists.then_some(()).ok_or_else(|| missing("version"))
     }
 }
 
-fn alias_key(alias: &AliasRecord) -> (FunctionKey, String) {
-    (
-        key(&alias.namespace, &alias.function_name),
-        alias.name.clone(),
-    )
+impl FaultingMetadata {
+    fn take_lost_race(&self) -> FunctionResult<()> {
+        let mut f = self.faults.lock();
+        if f.lose_races > 0 {
+            f.lose_races = f.lose_races.saturating_sub(1);
+            return Err(FunctionError::PreconditionFailed(
+                "concurrent revision conflict".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
-impl function::invocations::InvocationRecordStore for MemMetadata {
-    async fn insert_missing_invocation(
-        &self,
-        record: function::record::InvocationRecord,
-    ) -> FunctionResult<bool> {
-        let mut t = self.0.lock();
-        if t.functions
-            .get(&key(&record.namespace, &record.function_name))
-            .is_none_or(|f| f.instance_id != record.function_instance_id)
-            || t.invocations.iter().any(|r| {
-                r.namespace == record.namespace
-                    && r.function_name == record.function_name
-                    && r.function_instance_id == record.function_instance_id
-                    && r.started_ms == record.started_ms
-                    && r.request_id == record.request_id
-            })
-        {
-            return Ok(false);
-        }
-        t.invocations.push(record);
-        Ok(true)
+impl InvocationRecordStore for FaultingMetadata {
+    async fn insert_missing_invocation(&self, record: InvocationRecord) -> FunctionResult<bool> {
+        self.inner.insert_missing_invocation(record).await
     }
-
-    async fn put_invocation_record(
-        &self,
-        record: function::record::InvocationRecord,
-    ) -> FunctionResult<()> {
-        let mut t = self.0.lock();
-        let Some(func) = t
-            .functions
-            .get(&key(&record.namespace, &record.function_name))
-        else {
-            return Err(missing("function"));
-        };
-        if func.instance_id != record.function_instance_id {
-            return Err(missing("function"));
-        }
-        t.invocations.push(record);
-        Ok(())
+    async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()> {
+        self.inner.put_invocation_record(record).await
     }
-
     async fn list_invocations(
         &self,
         namespace: &str,
-        request: function::history::ListInvocationsRequest,
-    ) -> FunctionResult<function::history::ListInvocationsResponse> {
-        self.history_store(namespace, &request.function)
-            .await?
-            .list_invocations(namespace, request)
-            .await
+        request: ListInvocationsRequest,
+    ) -> FunctionResult<ListInvocationsResponse> {
+        self.inner.list_invocations(namespace, request).await
     }
-
     async fn get_invocation(
         &self,
         namespace: &str,
-        request: function::history::GetInvocationRequest,
-    ) -> FunctionResult<function::history::InvocationSummary> {
-        self.history_store(namespace, &request.function)
-            .await?
-            .get_invocation(namespace, request)
-            .await
-    }
-}
-
-impl MemMetadata {
-    // Exercise the real query and cursor contract over the fixture data.
-    async fn history_store(
-        &self,
-        ns: &str,
-        name: &str,
-    ) -> FunctionResult<function::store::PlatformFunctionMetadataStore> {
-        use function::invocations::InvocationRecordStore;
-        let (parent, records) = {
-            let t = self.0.lock();
-            let parent = t
-                .functions
-                .get(&key(ns, name))
-                .ok_or_else(|| missing("function"))?
-                .clone();
-            let records = t
-                .invocations
-                .iter()
-                .filter(|r| {
-                    r.namespace == ns
-                        && r.function_name == name
-                        && r.function_instance_id == parent.instance_id
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            (parent, records)
-        };
-        let table = Arc::new(contracts::test_support::MemTable::new());
-        let store = function::store::PlatformFunctionMetadataStore::new(
-            contracts::table::PlatformTableClient::from_unified(table),
-        )
-        .unwrap();
-        store.create_function(parent).await?;
-        for r in records {
-            store.put_invocation_record(r).await?;
-        }
-        Ok(store)
+        request: GetInvocationRequest,
+    ) -> FunctionResult<InvocationSummary> {
+        self.inner.get_invocation(namespace, request).await
     }
 }
 
 #[async_trait]
-impl EventSourceMappingStore for MemMetadata {
+impl EventSourceMappingStore for FaultingMetadata {
     async fn create_event_source_mapping(
         &self,
         record: EventSourceMappingRecord,
     ) -> FunctionResult<EventSourceMappingRecord> {
-        let mut tables = self.0.lock();
-        if !tables
-            .functions
-            .contains_key(&key(&record.namespace, &record.function_name))
-        {
-            return Err(missing("function"));
-        }
-        let dup = tables.event_source_mappings.values().any(|(r, _)| {
-            r.namespace == record.namespace
-                && r.state != EventSourceMappingState::Deleting
-                && r.event_source_arn == record.event_source_arn
-                && r.function_arn == record.function_arn
-        });
-        if dup {
-            return Err(FunctionError::ResourceConflict(
-                "Event source mapping already exists".into(),
-            ));
-        }
-        tables.event_source_mappings.insert(
-            (record.namespace.clone(), record.uuid.clone()),
-            (record.clone(), EsmLease::default()),
-        );
-        Ok(record)
+        self.inner.create_event_source_mapping(record).await
     }
-
     async fn get_event_source_mapping(
         &self,
         namespace: &str,
         uuid: &str,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .event_source_mappings
-            .get(&(namespace.to_owned(), uuid.to_owned()))
-            .map(|(r, _)| r.clone()))
+        self.inner.get_event_source_mapping(namespace, uuid).await
     }
-
     async fn update_event_source_mapping(
         &self,
         record: EventSourceMappingRecord,
         expected_revision_id: &str,
     ) -> FunctionResult<EventSourceMappingRecord> {
-        let mut tables = self.0.lock();
-        let map_key = (record.namespace.clone(), record.uuid.clone());
-        let Some((current, lease)) = tables.event_source_mappings.get(&map_key).cloned() else {
-            return Err(missing("event source mapping"));
-        };
-        current.check_revision(expected_revision_id)?;
-        if record.function_arn != current.function_arn {
-            let dup = tables.event_source_mappings.values().any(|(r, _)| {
-                r.namespace == record.namespace
-                    && r.uuid != record.uuid
-                    && r.state != EventSourceMappingState::Deleting
-                    && r.event_source_arn == record.event_source_arn
-                    && r.function_arn == record.function_arn
-            });
-            if dup {
-                return Err(FunctionError::ResourceConflict(
-                    "Event source mapping already exists".into(),
-                ));
-            }
-        }
-        let next_lease = if record.state == EventSourceMappingState::Enabled {
-            lease
-        } else {
-            EsmLease::default()
-        };
-        tables
-            .event_source_mappings
-            .insert(map_key, (record.clone(), next_lease));
-        Ok(record)
+        self.inner
+            .update_event_source_mapping(record, expected_revision_id)
+            .await
     }
-
     async fn delete_event_source_mapping(
         &self,
         namespace: &str,
         uuid: &str,
     ) -> FunctionResult<EventSourceMappingRecord> {
-        self.0
-            .lock()
-            .event_source_mappings
-            .remove(&(namespace.to_owned(), uuid.to_owned()))
-            .map(|(r, _)| r)
-            .ok_or_else(|| missing("event source mapping"))
+        self.inner
+            .delete_event_source_mapping(namespace, uuid)
+            .await
     }
-
     async fn list_event_source_mappings(
         &self,
         query: EsmListQuery<'_>,
     ) -> FunctionResult<Page<EventSourceMappingRecord>> {
-        let tables = self.0.lock();
-        let matching = tables
-            .event_source_mappings
-            .iter()
-            .filter(|((ns, uuid), (r, _))| {
-                ns == query.namespace
-                    && query.marker.is_none_or(|m| uuid.as_str() > m)
-                    && query
-                        .event_source_arn
-                        .is_none_or(|src| r.event_source_arn == src)
-                    && query.function_arn.is_none_or(|arn| r.function_arn == arn)
-                    && query
-                        .function_name
-                        .is_none_or(|name| r.function_name == name)
-            })
-            .map(|(_, (r, _))| r.clone());
-        Ok(page(matching, query.max_items))
+        self.inner.list_event_source_mappings(query).await
     }
-
     async fn list_enabled_event_source_mappings(
         &self,
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<LeasedEventSourceMapping>> {
-        let tables = self.0.lock();
-        let mut enabled: Vec<LeasedEventSourceMapping> = tables
-            .event_source_mappings
-            .values()
-            .filter(|(r, _)| {
-                r.state == EventSourceMappingState::Enabled
-                    && marker.is_none_or(|m| r.uuid.as_str() > m)
-            })
-            .map(|(r, l)| LeasedEventSourceMapping {
-                record: r.clone(),
-                lease: l.clone(),
-            })
-            .collect();
-        enabled.sort_by(|a, b| a.record.uuid.cmp(&b.record.uuid));
-        Ok(page(enabled.into_iter(), max_items))
+        self.inner
+            .list_enabled_event_source_mappings(marker, max_items)
+            .await
     }
-
     async fn acquire_or_renew_esm_lease(
         &self,
         req: EsmLeaseRequest<'_>,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
-        let mut tables = self.0.lock();
-        let Some((record, lease)) = tables
-            .event_source_mappings
-            .get_mut(&(req.namespace.to_owned(), req.uuid.to_owned()))
-        else {
-            return Ok(None);
-        };
-        if record.state != EventSourceMappingState::Enabled
-            || !lease.is_available_for(req.owner, req.now_ms)
-        {
-            return Ok(None);
-        }
-        lease.owner = Some(req.owner.to_owned());
-        lease.expires_at_ms = req.now_ms.saturating_add(req.ttl_ms);
-        Ok(Some(record.clone()))
+        self.inner.acquire_or_renew_esm_lease(req).await
     }
-
     async fn release_esm_lease(
         &self,
         namespace: &str,
         uuid: &str,
         owner: &str,
     ) -> FunctionResult<()> {
-        let mut tables = self.0.lock();
-        if let Some((_, lease)) = tables
-            .event_source_mappings
-            .get_mut(&(namespace.to_owned(), uuid.to_owned()))
-            && lease.owner.as_deref() == Some(owner)
-        {
-            *lease = EsmLease::default();
-        }
-        Ok(())
+        self.inner.release_esm_lease(namespace, uuid, owner).await
     }
-
     async fn update_esm_processing_result(
         &self,
         namespace: &str,
@@ -398,64 +185,33 @@ impl EventSourceMappingStore for MemMetadata {
         result: &str,
         now_ms: u64,
     ) -> FunctionResult<()> {
-        let mut tables = self.0.lock();
-        if let Some((record, _)) = tables
-            .event_source_mappings
-            .get_mut(&(namespace.to_owned(), uuid.to_owned()))
-        {
-            record.last_processing_result = result.to_owned();
-            record.last_modified_ms = now_ms;
-        }
-        Ok(())
+        self.inner
+            .update_esm_processing_result(namespace, uuid, result, now_ms)
+            .await
     }
 }
 
 #[async_trait]
-impl FunctionPolicyStore for MemMetadata {
+impl FunctionPolicyStore for FaultingMetadata {
     async fn get_function_policy(
         &self,
         namespace: &str,
         function_name: &str,
         qualifier: &str,
     ) -> FunctionResult<Option<FunctionPolicyRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .policies
-            .get(&(key(namespace, function_name), qualifier.to_owned()))
-            .cloned())
+        self.inner
+            .get_function_policy(namespace, function_name, qualifier)
+            .await
     }
-
     async fn put_function_policy(
         &self,
         record: FunctionPolicyRecord,
         expected_revision_id: Option<&str>,
     ) -> FunctionResult<FunctionPolicyRecord> {
-        let mut tables = self.0.lock();
-        let fk = key(&record.namespace, &record.function_name);
-        if !tables.functions.contains_key(&fk) {
-            return Err(missing("Function"));
-        }
-        let pk = (fk, record.qualifier.clone());
-        match (expected_revision_id, tables.policies.get(&pk)) {
-            (Some(expected), Some(existing)) => existing.check_revision(expected)?,
-            (Some(expected), None) => {
-                return Err(FunctionError::PreconditionFailed(format!(
-                    "The RevisionId provided ({expected}) does not match the latest RevisionId."
-                )));
-            }
-            (None, Some(existing)) => {
-                return Err(FunctionError::PreconditionFailed(format!(
-                    "A policy already exists with RevisionId ({}); expected no existing policy.",
-                    existing.revision_id
-                )));
-            }
-            (None, None) => {}
-        }
-        tables.policies.insert(pk, record.clone());
-        Ok(record)
+        self.inner
+            .put_function_policy(record, expected_revision_id)
+            .await
     }
-
     async fn delete_function_policy(
         &self,
         namespace: &str,
@@ -463,52 +219,33 @@ impl FunctionPolicyStore for MemMetadata {
         qualifier: &str,
         expected_revision_id: &str,
     ) -> FunctionResult<()> {
-        let mut tables = self.0.lock();
-        let fk = key(namespace, function_name);
-        let pk = (fk, qualifier.to_owned());
-        let existing = tables.policies.get(&pk).ok_or_else(|| missing("Policy"))?;
-        existing.check_revision(expected_revision_id)?;
-        tables.policies.remove(&pk);
-        Ok(())
+        self.inner
+            .delete_function_policy(namespace, function_name, qualifier, expected_revision_id)
+            .await
     }
 }
 
 #[async_trait]
-impl FunctionMetadataStore for MemMetadata {
+impl FunctionMetadataStore for FaultingMetadata {
     async fn create_function(&self, record: FunctionRecord) -> FunctionResult<()> {
-        let pause = {
-            let mut t = self.0.lock();
-            let key = key(&record.namespace, &record.name);
-            if t.functions.contains_key(&key) {
-                return Err(FunctionError::ResourceConflict("exists".into()));
-            }
-            t.functions.insert(key, record);
-            t.pause_after_commit.take()
-        };
+        self.inner.create_function(record).await?;
+        let pause = self.faults.lock().pause_after_commit.take();
         if let Some(pause) = pause {
             pause.wait().await;
         }
         Ok(())
     }
-
     async fn get_function(&self, ns: &str, name: &str) -> FunctionResult<Option<FunctionRecord>> {
-        Ok(self.0.lock().functions.get(&key(ns, name)).cloned())
+        self.inner.get_function(ns, name).await
     }
-
     async fn list_functions(
         &self,
         ns: &str,
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<FunctionRecord>> {
-        let t = self.0.lock();
-        let matching = t
-            .functions
-            .values()
-            .filter(|f| f.namespace == ns && marker.is_none_or(|m| f.name.as_str() > m));
-        Ok(page(matching.cloned(), max_items))
+        self.inner.list_functions(ns, marker, max_items).await
     }
-
     async fn update_function_code(
         &self,
         ns: &str,
@@ -516,38 +253,28 @@ impl FunctionMetadataStore for MemMetadata {
         update: CodeUpdate,
         expected: &str,
     ) -> FunctionResult<FunctionRecord> {
-        let (record, pause) = {
-            let mut t = self.0.lock();
-            let record = t.function_at(ns, name, expected)?;
-            let replaced = record.code.blob_key.clone();
-            record.apply_code(update);
-            let record = record.clone();
-            let id = record.revision_id.clone();
-            t.cleanups.insert(
-                id.clone(),
-                CleanupIntent {
-                    id,
-                    namespace: ns.into(),
-                    function_name: name.into(),
-                    deleted_blob_keys: vec![replaced],
-                    versions: Vec::new(),
-                    deleted_instance_id: None,
-                    deleted_invocation_partition: None,
-                },
-            );
-            if std::mem::take(&mut t.ambiguous_code_commit) {
-                return Err(FunctionError::Service(
-                    "connection reset after commit".into(),
-                ));
-            }
-            (record, t.pause_after_commit.take())
+        self.take_lost_race()?;
+        let record = self
+            .inner
+            .update_function_code(ns, name, update, expected)
+            .await?;
+        let (ambiguous, pause) = {
+            let mut f = self.faults.lock();
+            (
+                std::mem::take(&mut f.ambiguous_code_commit),
+                f.pause_after_commit.take(),
+            )
         };
+        if ambiguous {
+            return Err(FunctionError::Service(
+                "connection reset after commit".into(),
+            ));
+        }
         if let Some(pause) = pause {
             pause.wait().await;
         }
         Ok(record)
     }
-
     async fn update_function_configuration(
         &self,
         ns: &str,
@@ -555,12 +282,11 @@ impl FunctionMetadataStore for MemMetadata {
         update: ConfigurationUpdate,
         expected: &str,
     ) -> FunctionResult<FunctionRecord> {
-        let mut t = self.0.lock();
-        let record = t.function_at(ns, name, expected)?;
-        record.apply_configuration(update);
-        Ok(record.clone())
+        self.take_lost_race()?;
+        self.inner
+            .update_function_configuration(ns, name, update, expected)
+            .await
     }
-
     async fn publish_version(
         &self,
         ns: &str,
@@ -568,27 +294,19 @@ impl FunctionMetadataStore for MemMetadata {
         publish: VersionPublish,
         expected: &str,
     ) -> FunctionResult<FunctionVersionRecord> {
-        let mut t = self.0.lock();
-        let version = t.function_at(ns, name, expected)?.apply_publish(publish)?;
-        t.versions
-            .insert((key(ns, name), version.version), version.clone());
-        Ok(version)
+        self.take_lost_race()?;
+        self.inner
+            .publish_version(ns, name, publish, expected)
+            .await
     }
-
     async fn get_version(
         &self,
         ns: &str,
         name: &str,
         version: u64,
     ) -> FunctionResult<Option<FunctionVersionRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .versions
-            .get(&(key(ns, name), version))
-            .cloned())
+        self.inner.get_version(ns, name, version).await
     }
-
     async fn list_versions(
         &self,
         ns: &str,
@@ -596,33 +314,19 @@ impl FunctionMetadataStore for MemMetadata {
         marker: Option<u64>,
         max_items: usize,
     ) -> FunctionResult<Page<FunctionVersionRecord>> {
-        let t = self.0.lock();
-        let matching = t.versions.values().filter(|v| {
-            v.namespace == ns && v.name == name && marker.is_none_or(|m| v.version > m)
-        });
-        Ok(page(matching.cloned(), max_items))
+        self.inner.list_versions(ns, name, marker, max_items).await
     }
-
     async fn create_alias(&self, record: AliasRecord) -> FunctionResult<()> {
-        let mut t = self.0.lock();
-        t.check_target(&record)?;
-        if t.aliases.contains_key(&alias_key(&record)) {
-            return Err(FunctionError::ResourceConflict("alias exists".into()));
-        }
-        t.aliases.insert(alias_key(&record), record);
-        Ok(())
+        self.inner.create_alias(record).await
     }
-
     async fn get_alias(
         &self,
         ns: &str,
         function_name: &str,
         alias: &str,
     ) -> FunctionResult<Option<AliasRecord>> {
-        let key = (key(ns, function_name), alias.to_owned());
-        Ok(self.0.lock().aliases.get(&key).cloned())
+        self.inner.get_alias(ns, function_name, alias).await
     }
-
     async fn list_aliases(
         &self,
         ns: &str,
@@ -631,203 +335,91 @@ impl FunctionMetadataStore for MemMetadata {
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<AliasRecord>> {
-        let t = self.0.lock();
-        let matching = t.aliases.values().filter(|a| {
-            a.namespace == ns
-                && a.function_name == function_name
-                && target.is_none_or(|v| a.target == v)
-                && marker.is_none_or(|m| a.name.as_str() > m)
-        });
-        Ok(page(matching.cloned(), max_items))
+        self.inner
+            .list_aliases(ns, function_name, target, marker, max_items)
+            .await
     }
-
     async fn update_alias(&self, record: AliasRecord, expected: &str) -> FunctionResult<()> {
-        let mut t = self.0.lock();
-        t.check_target(&record)?;
-        let current = t
-            .aliases
-            .get_mut(&alias_key(&record))
-            .ok_or_else(|| missing("alias"))?;
-        current.check_revision(expected)?;
-        *current = record;
-        Ok(())
+        self.inner.update_alias(record, expected).await
     }
-
     async fn delete_alias(&self, ns: &str, function_name: &str, alias: &str) -> FunctionResult<()> {
-        let mut t = self.0.lock();
-        t.function(ns, function_name)?;
-        t.aliases
-            .remove(&(key(ns, function_name), alias.to_owned()));
-        Ok(())
+        self.inner.delete_alias(ns, function_name, alias).await
     }
-
     async fn tag_resource(
         &self,
         ns: &str,
         name: &str,
         tags: BTreeMap<String, String>,
     ) -> FunctionResult<()> {
-        self.0.lock().function(ns, name)?.apply_tags(tags)
+        self.inner.tag_resource(ns, name, tags).await
     }
-
     async fn untag_resource(
         &self,
         ns: &str,
         name: &str,
         tag_keys: &[String],
     ) -> FunctionResult<()> {
-        self.0.lock().function(ns, name)?.remove_tags(tag_keys);
-        Ok(())
+        self.inner.untag_resource(ns, name, tag_keys).await
     }
-
     async fn list_tags(&self, ns: &str, name: &str) -> FunctionResult<BTreeMap<String, String>> {
-        Ok(self.0.lock().function(ns, name)?.tags.clone())
+        self.inner.list_tags(ns, name).await
     }
-
     async fn delete_function(
         &self,
         ns: &str,
         name: &str,
         version: Option<u64>,
     ) -> FunctionResult<CleanupIntent> {
-        let mut t = self.0.lock();
-        let function = key(ns, name);
-        let mut deleted_blob_keys = Vec::new();
-        if let Some(version) = version {
-            let row = (function.clone(), version);
-            if !t.versions.contains_key(&row) {
-                return Err(missing("version"));
-            }
-            if t.aliases
-                .iter()
-                .any(|((f, _), a)| *f == function && a.target == VersionRef::Published(version))
-            {
-                return Err(FunctionError::ResourceConflict(
-                    "alias references it".into(),
-                ));
-            }
-            deleted_blob_keys.extend(t.versions.remove(&row).map(|v| v.code.blob_key));
-        } else {
-            let record = t
-                .functions
-                .remove(&function)
-                .ok_or_else(|| missing("function"))?;
-            deleted_blob_keys.push(record.code.blob_key);
-            t.aliases.retain(|(f, _), _| *f != function);
-            t.policies.retain(|(f, _), _| *f != function);
-            t.invocations.retain(|r| {
-                !(r.namespace == ns
-                    && r.function_name == name
-                    && r.function_instance_id == record.instance_id)
-            });
-            t.versions.retain(|(f, _), v| {
-                if *f == function {
-                    deleted_blob_keys.push(v.code.blob_key.clone());
-                }
-                *f != function
-            });
-        }
-        let id = deleted_blob_keys[0].clone();
-        let intent = CleanupIntent {
-            id: id.clone(),
-            namespace: ns.into(),
-            function_name: name.into(),
-            deleted_blob_keys,
-            versions: version.into_iter().collect(),
-            deleted_instance_id: None,
-            deleted_invocation_partition: None,
-        };
-        t.cleanups.insert(id, intent.clone());
-        Ok(intent)
+        self.inner.delete_function(ns, name, version).await
     }
-
     async fn list_pending_cleanups(
         &self,
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<CleanupIntent>> {
-        let t = self.0.lock();
-        Ok(page(
-            t.cleanups
-                .values()
-                .filter(|intent| marker.is_none_or(|m| intent.id.as_str() > m))
-                .cloned(),
-            max_items,
-        ))
+        self.inner.list_pending_cleanups(marker, max_items).await
     }
-
-    async fn cleanup_ready(&self, _: &CleanupIntent) -> FunctionResult<bool> {
-        Ok(true)
+    async fn cleanup_ready(&self, intent: &CleanupIntent) -> FunctionResult<bool> {
+        self.inner.cleanup_ready(intent).await
     }
-
     async fn ack_cleanup(&self, id: &str) -> FunctionResult<()> {
-        self.0.lock().cleanups.remove(id);
-        Ok(())
+        self.inner.ack_cleanup(id).await
     }
-
     async fn put_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
     ) -> FunctionResult<EventInvokeConfigRecord> {
-        let mut tables = self.0.lock();
-        let fk = key(&record.namespace, &record.function_name);
-        if !tables.functions.contains_key(&fk) {
-            return Err(missing("Function"));
-        }
-        tables
-            .event_invoke_configs
-            .insert((fk, record.qualifier.clone()), record.clone());
-        Ok(record)
+        self.inner.put_event_invoke_config(record).await
     }
-
     async fn get_event_invoke_config(
         &self,
         namespace: &str,
         function_name: &str,
         qualifier: &str,
     ) -> FunctionResult<Option<EventInvokeConfigRecord>> {
-        Ok(self
-            .0
-            .lock()
-            .event_invoke_configs
-            .get(&(key(namespace, function_name), qualifier.to_owned()))
-            .cloned())
+        self.inner
+            .get_event_invoke_config(namespace, function_name, qualifier)
+            .await
     }
-
     async fn update_event_invoke_config(
         &self,
         record: EventInvokeConfigRecord,
         expected_revision_id: &str,
     ) -> FunctionResult<EventInvokeConfigRecord> {
-        let mut tables = self.0.lock();
-        let k = (
-            key(&record.namespace, &record.function_name),
-            record.qualifier.clone(),
-        );
-        let current = tables
-            .event_invoke_configs
-            .get(&k)
-            .ok_or_else(|| missing("EventInvokeConfig"))?;
-        current.check_revision(expected_revision_id)?;
-        tables.event_invoke_configs.insert(k, record.clone());
-        Ok(record)
+        self.inner
+            .update_event_invoke_config(record, expected_revision_id)
+            .await
     }
-
     async fn delete_event_invoke_config(
         &self,
         namespace: &str,
         function_name: &str,
         qualifier: &str,
     ) -> FunctionResult<()> {
-        let mut tables = self.0.lock();
-        let k = (key(namespace, function_name), qualifier.to_owned());
-        tables
-            .event_invoke_configs
-            .remove(&k)
-            .ok_or_else(|| missing("EventInvokeConfig"))?;
-        Ok(())
+        self.inner
+            .delete_event_invoke_config(namespace, function_name, qualifier)
+            .await
     }
-
     async fn list_event_invoke_configs(
         &self,
         namespace: &str,
@@ -835,31 +427,67 @@ impl FunctionMetadataStore for MemMetadata {
         marker: Option<&str>,
         max_items: usize,
     ) -> FunctionResult<Page<EventInvokeConfigRecord>> {
-        let tables = self.0.lock();
-        let fk = key(namespace, function_name);
-        if !tables.functions.contains_key(&fk) {
-            return Err(missing("Function"));
-        }
-        Ok(page(
-            tables
-                .event_invoke_configs
-                .iter()
-                .filter(|((k, q), _)| *k == fk && marker.is_none_or(|m| q.as_str() > m))
-                .map(|(_, v)| v.clone()),
-            max_items,
-        ))
+        self.inner
+            .list_event_invoke_configs(namespace, function_name, marker, max_items)
+            .await
     }
 }
 
-#[derive(Clone, Default)]
-pub struct MemBundles(
-    pub Arc<Mutex<BTreeMap<String, Bytes>>>,
-    pub Arc<BundleObservation>,
-);
+/// Thin observation wrapper over the real `ObjectCodeBundleStore` backed by `MemObjects`.
+#[derive(Clone)]
+pub struct ObservedBundles {
+    inner: Arc<ObjectCodeBundleStore>,
+    pub objects: Arc<MemObjects>,
+    pub obs: Arc<BundleObservation>,
+}
+
+impl Default for ObservedBundles {
+    fn default() -> Self {
+        let objects = Arc::new(MemObjects::new());
+        let inner = Arc::new(ObjectCodeBundleStore::new(objects.clone(), DatasetId(1), 0));
+        Self {
+            inner,
+            objects,
+            obs: Arc::new(BundleObservation::default()),
+        }
+    }
+}
+
+impl ObservedBundles {
+    pub fn len(&self) -> usize {
+        self.objects.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.objects.is_empty()
+    }
+
+    pub fn keys(&self) -> Vec<String> {
+        self.objects
+            .list_objects(DatasetId(1), "", None, usize::MAX)
+            .expect("list MemObjects")
+            .objects
+            .into_iter()
+            .map(|e| e.key)
+            .collect()
+    }
+
+    pub fn get_bytes(&self, key: &str) -> Vec<u8> {
+        let head = self
+            .objects
+            .head_object(DatasetId(1), key)
+            .expect("head MemObjects");
+        let mut buf = Vec::new();
+        self.objects
+            .get_range(&head, 0, head.size, &mut buf)
+            .expect("read MemObjects");
+        buf
+    }
+}
 
 #[derive(Default)]
 pub struct BundleObservation {
-    pub reads: std::sync::atomic::AtomicUsize,
+    pub reads: AtomicUsize,
     pub pause: Mutex<Option<Arc<TestPause>>>,
 }
 
@@ -877,35 +505,22 @@ impl TestPause {
 }
 
 #[async_trait]
-impl CodeBundleStore for MemBundles {
+impl CodeBundleStore for ObservedBundles {
     async fn put_bundle(&self, blob_key: &str, bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
-        let meta = StoredBundleMeta {
-            sha256_base64: STANDARD.encode(model::crypto::sha256(&bytes)),
-            code_size: bytes.len() as u64,
-        };
-        let previous = self.0.lock().insert(blob_key.to_owned(), bytes);
-        assert!(previous.is_none(), "blob key {blob_key} was reused");
-        Ok(meta)
+        self.inner.put_bundle(blob_key, bytes).await
     }
 
     async fn get_bundle(&self, blob_key: &str) -> FunctionResult<Bytes> {
-        self.1
-            .reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pause = self.1.pause.lock().take();
+        self.obs.reads.fetch_add(1, Ordering::Relaxed);
+        let pause = self.obs.pause.lock().take();
         if let Some(pause) = pause {
             pause.wait().await;
         }
-        let blobs = self.0.lock();
-        blobs.get(blob_key).cloned().ok_or_else(|| missing("blob"))
+        self.inner.get_bundle(blob_key).await
     }
 
     async fn delete_bundles(&self, blob_keys: &[String]) -> FunctionResult<()> {
-        let mut blobs = self.0.lock();
-        for key in blob_keys {
-            blobs.remove(key);
-        }
-        Ok(())
+        self.inner.delete_bundles(blob_keys).await
     }
 }
 
@@ -954,24 +569,22 @@ impl FunctionRuntime for FakeRuntime {
     }
 }
 
+/// Deterministic recording queue port for non-SQS unit/contract assertions.
 #[derive(Clone, Default)]
-pub struct FakeAsyncQueue {
+pub struct RecordingAsyncQueue {
     pub enqueued: Arc<Mutex<Vec<AsyncInvocationEnvelope>>>,
     pub dead_letters: Arc<Mutex<Vec<(String, AsyncInvocationEnvelope)>>>,
-    pub fail_dlq_write: Arc<std::sync::atomic::AtomicBool>,
+    pub fail_dlq_write: Arc<AtomicBool>,
 }
 
 #[async_trait]
-impl function::dlq::DeadLetterQueue for FakeAsyncQueue {
+impl function::dlq::DeadLetterQueue for RecordingAsyncQueue {
     async fn enqueue_dead_letter(
         &self,
         namespace: &str,
         envelope: AsyncInvocationEnvelope,
     ) -> FunctionResult<()> {
-        if self
-            .fail_dlq_write
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if self.fail_dlq_write.load(Ordering::SeqCst) {
             return Err(FunctionError::Service("injected DLQ write failure".into()));
         }
         self.dead_letters
@@ -982,77 +595,34 @@ impl function::dlq::DeadLetterQueue for FakeAsyncQueue {
 
     async fn list_dead_letters(
         &self,
-        namespace: &str,
-        function: Option<&str>,
-        _page: Option<&str>,
-        page_size: usize,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
     ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
-        let items = self
-            .dead_letters
-            .lock()
-            .iter()
-            .enumerate()
-            .filter(|(_, (ns, env))| {
-                ns == namespace && function.is_none_or(|f| env.function_name == f)
-            })
-            .take(page_size)
-            .map(|(idx, (_, env))| function::dlq::DeadLetterSummary {
-                message_id: format!("dlq-{idx}"),
-                request_id: env.request_id.clone(),
-                function_name: env.function_name.clone(),
-                qualifier: env.qualifier.clone(),
-                enqueued_at_ms: env.enqueued_at_ms,
-                failure: env.failure.clone(),
-            })
-            .collect();
         Ok(function::dlq::ListDeadLettersResponse {
-            dead_letters: items,
+            dead_letters: Vec::new(),
             next_page: None,
         })
     }
 
     async fn redrive_dead_letters(
         &self,
-        namespace: &str,
-        function: Option<&str>,
-        max_messages: Option<usize>,
-        _page: Option<&str>,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+        _: Option<&str>,
     ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
-        let mut dlq = self.dead_letters.lock();
-        let mut enqueued = self.enqueued.lock();
-        let mut remaining = Vec::new();
-        let mut moved = 0u64;
-        for (ns, mut env) in dlq.drain(..) {
-            let matches = ns == namespace && function.is_none_or(|f| env.function_name == f);
-            let under_cap = max_messages.is_none_or(|m| (moved as usize) < m);
-            if matches && under_cap {
-                env.failure = None;
-                env.attempt = 0;
-                enqueued.push(env);
-                moved += 1;
-            } else {
-                remaining.push((ns, env));
-            }
-        }
-        *dlq = remaining;
-        if function.is_none() && max_messages.is_none() {
-            Ok(function::dlq::RedriveDeadLettersResponse {
-                task_handle: Some("fake-move-task".into()),
-                redriven_count: None,
-                next_page: None,
-            })
-        } else {
-            Ok(function::dlq::RedriveDeadLettersResponse {
-                task_handle: None,
-                redriven_count: Some(moved),
-                next_page: None,
-            })
-        }
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+            next_page: None,
+        })
     }
 }
 
 #[async_trait]
-impl AsyncInvocationQueue for FakeAsyncQueue {
+impl AsyncInvocationQueue for RecordingAsyncQueue {
     async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
         self.enqueued.lock().push(envelope);
         Ok(())
@@ -1072,11 +642,11 @@ impl AsyncInvocationQueue for FakeAsyncQueue {
 }
 
 pub struct Harness {
-    pub metadata: MemMetadata,
-    pub bundles: MemBundles,
+    pub metadata: FaultingMetadata,
+    pub bundles: ObservedBundles,
     pub runtime: FakeRuntime,
-    pub async_queue: Arc<FakeAsyncQueue>,
-    pub service: Arc<FunctionService<MemMetadata, MemBundles, FakeRuntime>>,
+    pub async_queue: Arc<RecordingAsyncQueue>,
+    pub service: Arc<FunctionService<FaultingMetadata, ObservedBundles, FakeRuntime>>,
 }
 
 impl Harness {
@@ -1085,13 +655,13 @@ impl Harness {
     }
 
     pub fn with_policy(policy: RuntimePolicyConfig) -> Self {
-        let metadata = MemMetadata::default();
-        let bundles = MemBundles::default();
+        let metadata = FaultingMetadata::default();
+        let bundles = ObservedBundles::default();
         let runtime = FakeRuntime {
             slots: Some(Arc::new(tokio::sync::Semaphore::new(policy.max_isolates))),
             ..FakeRuntime::default()
         };
-        let async_queue = Arc::new(FakeAsyncQueue::default());
+        let async_queue = Arc::new(RecordingAsyncQueue::default());
         let service = FunctionService::new(
             REGION,
             policy,
@@ -1142,22 +712,38 @@ impl Harness {
         assert_error(&self.send(req).await, status, code, &uri)
     }
 
+    pub async fn all_functions(&self) -> Vec<FunctionRecord> {
+        self.metadata
+            .list_functions(NS, None, 1000)
+            .await
+            .unwrap()
+            .items
+    }
+
+    pub async fn all_versions(&self, name: &str) -> Vec<FunctionVersionRecord> {
+        self.metadata
+            .list_versions(NS, name, None, 1000)
+            .await
+            .unwrap()
+            .items
+    }
+
     /// Assert the stored blobs are exactly those referenced by function and version records, each
     /// owned once and named after its owner.
-    pub fn assert_exact_blob_ownership(&self) {
-        let t = self.metadata.0.lock();
-        let mut owned: Vec<String> = t
-            .functions
-            .values()
-            .map(|f| f.code.blob_key.clone())
-            .chain(t.versions.values().map(|v| {
+    pub async fn assert_exact_blob_ownership(&self) {
+        let functions = self.all_functions().await;
+        let mut owned = Vec::new();
+        for f in &functions {
+            owned.push(f.code.blob_key.clone());
+            for v in self.all_versions(&f.name).await {
                 let expected = format!("code/{}/{}/{}", v.namespace, v.name, v.revision_id);
                 assert_eq!(v.code.blob_key, expected);
-                expected
-            }))
-            .collect();
+                owned.push(expected);
+            }
+        }
         owned.sort();
-        let stored: Vec<String> = self.bundles.0.lock().keys().cloned().collect();
+        let mut stored = self.bundles.keys();
+        stored.sort();
         assert_eq!(stored, owned);
     }
 }

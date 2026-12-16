@@ -1,14 +1,18 @@
 //! End-to-end ESM integration tests over `PlatformFunctionMetadataStore` (`_gamja.function.event_source_mappings`),
 //! `EsmSupervisor`, and `SqsEventSourcePoller` covering all Issue #488 Acceptance Criteria.
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use async_trait::async_trait;
 use auth::TemporaryCredentials;
 use bytes::Bytes;
 use contracts::{
+    sqs::{
+        CreateQueueReq, DeleteMessageReq, GetQueueAttributesReq, ReceiveMessageReq, SendMessageReq,
+        SqsMessageAttributeValue, SqsPort,
+    },
     table::{PlatformTableClient, TablePort, platform_specs::function_platform_table_specs},
-    test_support::MemTable,
+    test_support::{InlineOnly, MemObjects, MemTable},
 };
 use function::{
     FunctionError, FunctionResult, FunctionService,
@@ -26,26 +30,29 @@ use function::{
         },
     },
     ports::{
-        AsyncInvocationDelivery, AsyncInvocationQueue, CodeBundleStore, EsmLeaseRequest,
-        EventSourceMappingStore, FunctionMetadataStore, FunctionRuntime, InternalCallRequest,
-        InternalCallResponse, InternalPlatformBridge, InvocationOutcome, InvocationRequest,
-        RuntimePolicyConfig, StoredBundleMeta,
+        AsyncInvocationDelivery, AsyncInvocationQueue, EsmLeaseRequest, EventSourceMappingStore,
+        FunctionMetadataStore, FunctionRuntime, InternalCallRequest, InternalCallResponse,
+        InternalPlatformBridge, InvocationOutcome, InvocationRequest, RuntimePolicyConfig,
     },
     record::{AsyncInvocationEnvelope, CodeArtifact, FunctionRecord, FunctionSettings},
-    store::PlatformFunctionMetadataStore,
+    store::{ObjectCodeBundleStore, PlatformFunctionMetadataStore},
 };
 use http::{HeaderMap, Method, StatusCode};
+use model::DatasetId;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use sqs::{SqsConfig, SqsEngine};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
+use table::engine::TableEngine;
 use tokio::sync::Notify;
+use volume::{Limits, Store, device::Group};
 
 use crate::esm_tables;
 
@@ -61,25 +68,8 @@ const ESM_PATH: &str = "/2015-03-31/event-source-mappings";
 const STD_QUEUE_ARN: &str = "arn:aws:sqs:us-east-1:acme:orders";
 const FIFO_QUEUE_ARN: &str = "arn:aws:sqs:us-east-1:acme:orders.fifo";
 
-#[derive(Default)]
-struct NoopBundles;
-
-#[async_trait]
-impl CodeBundleStore for NoopBundles {
-    async fn put_bundle(&self, _key: &str, _bytes: Bytes) -> FunctionResult<StoredBundleMeta> {
-        Ok(StoredBundleMeta {
-            sha256_base64: "abc".into(),
-            code_size: 4,
-        })
-    }
-
-    async fn get_bundle(&self, _key: &str) -> FunctionResult<Bytes> {
-        Ok(Bytes::from_static(b"PK\x03\x04"))
-    }
-
-    async fn delete_bundles(&self, _keys: &[String]) -> FunctionResult<()> {
-        Ok(())
-    }
+fn real_bundles() -> ObjectCodeBundleStore {
+    ObjectCodeBundleStore::new(Arc::new(MemObjects::new()), DatasetId(1), 0)
 }
 
 #[derive(Default)]
@@ -142,33 +132,91 @@ impl AsyncInvocationQueue for TestAsyncQueue {
 }
 
 #[derive(Default)]
-struct MockSqsState {
-    queues: BTreeMap<String, VecDeque<Value>>,
+struct SqsFaultState {
     deleted: Vec<(String, String)>,
+    receipt_to_msg: BTreeMap<String, String>,
     deny_receive: bool,
     deny_delete: bool,
     receive_calls: usize,
 }
 
-struct MockSqsBridge {
-    state: Arc<Mutex<MockSqsState>>,
+/// Real `sqs::SqsEngine` behind `InternalPlatformBridge` with deterministic authz denial toggles.
+struct RealSqsBridge {
+    _dir: tempfile::TempDir,
+    engine: Arc<SqsEngine>,
+    state: Arc<Mutex<SqsFaultState>>,
     notify_delete: Arc<Notify>,
 }
 
-impl MockSqsBridge {
-    fn new() -> (Arc<Self>, Arc<Mutex<MockSqsState>>, Arc<Notify>) {
-        let state = Arc::new(Mutex::new(MockSqsState::default()));
+impl RealSqsBridge {
+    async fn new() -> (Arc<Self>, Arc<Mutex<SqsFaultState>>, Arc<Notify>) {
+        let dir = tempfile::tempdir().expect("create sqs esm dir");
+        let group =
+            Group::create_image(dir.path().join("sqs.img"), 32 << 20).expect("create sqs image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("open sqs store"));
+        let slab = Arc::new(InlineOnly);
+        let tables = Arc::new(TableEngine::new(store.clone(), slab.clone()));
+        let engine = SqsEngine::open(store, slab, tables.clone(), tables, SqsConfig::default());
+        engine
+            .create_queue(&CreateQueueReq {
+                namespace: NS.into(),
+                queue_name: "orders".into(),
+                attributes: BTreeMap::new(),
+                tags: BTreeMap::new(),
+            })
+            .await
+            .expect("create standard queue");
+        engine
+            .create_queue(&CreateQueueReq {
+                namespace: NS.into(),
+                queue_name: "orders.fifo".into(),
+                attributes: BTreeMap::from([
+                    ("FifoQueue".into(), "true".into()),
+                    ("ContentBasedDeduplication".into(), "true".into()),
+                ]),
+                tags: BTreeMap::new(),
+            })
+            .await
+            .expect("create fifo queue");
+        let state = Arc::new(Mutex::new(SqsFaultState::default()));
         let notify = Arc::new(Notify::new());
         let bridge = Arc::new(Self {
+            _dir: dir,
+            engine,
             state: Arc::clone(&state),
             notify_delete: Arc::clone(&notify),
         });
         (bridge, state, notify)
     }
+
+    async fn send(&self, queue_url: &str, body: &str, group: Option<&str>) -> String {
+        let mut message_attributes = BTreeMap::new();
+        message_attributes.insert(
+            "trace".into(),
+            SqsMessageAttributeValue {
+                data_type: "String".into(),
+                string_value: Some("t-123".into()),
+                ..Default::default()
+            },
+        );
+        self.engine
+            .send_message(&SendMessageReq {
+                queue_url: queue_url.into(),
+                message_body: body.into(),
+                delay_seconds: None,
+                message_attributes,
+                message_system_attributes: BTreeMap::new(),
+                message_deduplication_id: None,
+                message_group_id: group.map(str::to_owned),
+            })
+            .await
+            .expect("send real sqs message")
+            .message_id
+    }
 }
 
 #[async_trait]
-impl InternalPlatformBridge for MockSqsBridge {
+impl InternalPlatformBridge for RealSqsBridge {
     async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
         let target = req
             .headers
@@ -177,26 +225,60 @@ impl InternalPlatformBridge for MockSqsBridge {
             .unwrap_or("");
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
         let queue_url = body["QueueUrl"].as_str().unwrap_or("").to_owned();
-        let mut st = self.state.lock();
         match target {
             "AmazonSQS.ReceiveMessage" => {
-                st.receive_calls += 1;
-                if st.deny_receive {
+                let deny = {
+                    let mut st = self.state.lock();
+                    st.receive_calls += 1;
+                    st.deny_receive
+                };
+                if deny {
                     return Ok(InternalCallResponse {
                         status: StatusCode::FORBIDDEN,
                         headers: HeaderMap::new(),
                         body: Bytes::from_static(b"{\"__type\":\"AccessDeniedException\"}"),
                     });
                 }
-                let max = body["MaxNumberOfMessages"].as_u64().unwrap_or(10) as usize;
-                let q = st.queues.entry(queue_url).or_default();
-                let mut out = Vec::new();
-                for _ in 0..max {
-                    if let Some(msg) = q.pop_front() {
-                        out.push(msg);
-                    } else {
-                        break;
-                    }
+                let max = body["MaxNumberOfMessages"].as_u64().unwrap_or(10) as u32;
+                let resp = self
+                    .engine
+                    .receive_message(&ReceiveMessageReq {
+                        queue_url: queue_url.clone(),
+                        max_number_of_messages: Some(max),
+                        visibility_timeout: Some(30),
+                        wait_time_seconds: Some(0),
+                        attribute_names: vec!["All".into()],
+                        message_system_attribute_names: vec!["All".into()],
+                        message_attribute_names: vec!["All".into()],
+                        receive_request_attempt_id: None,
+                    })
+                    .await
+                    .map_err(|e| FunctionError::Service(e.to_string()))?;
+                let mut st = self.state.lock();
+                let mut out = Vec::with_capacity(resp.messages.len());
+                for m in resp.messages {
+                    st.receipt_to_msg
+                        .insert(m.receipt_handle.clone(), m.message_id.clone());
+                    let msg_attrs: serde_json::Map<String, Value> = m
+                        .message_attributes
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let mut obj = serde_json::Map::new();
+                            obj.insert("DataType".into(), Value::String(v.data_type));
+                            if let Some(sv) = v.string_value {
+                                obj.insert("StringValue".into(), Value::String(sv));
+                            }
+                            (k, Value::Object(obj))
+                        })
+                        .collect();
+                    out.push(json!({
+                        "MessageId": m.message_id,
+                        "ReceiptHandle": m.receipt_handle,
+                        "Body": m.body,
+                        "MD5OfBody": m.md5_of_body,
+                        "Attributes": m.attributes,
+                        "MessageAttributes": msg_attrs,
+                    }));
                 }
                 Ok(InternalCallResponse {
                     status: StatusCode::OK,
@@ -205,7 +287,7 @@ impl InternalPlatformBridge for MockSqsBridge {
                 })
             }
             "AmazonSQS.DeleteMessageBatch" => {
-                if st.deny_delete {
+                if self.state.lock().deny_delete {
                     return Ok(InternalCallResponse {
                         status: StatusCode::FORBIDDEN,
                         headers: HeaderMap::new(),
@@ -217,11 +299,19 @@ impl InternalPlatformBridge for MockSqsBridge {
                     for entry in entries {
                         let id = entry["Id"].as_str().unwrap_or("").to_owned();
                         let rh = entry["ReceiptHandle"].as_str().unwrap_or("").to_owned();
-                        st.deleted.push((queue_url.clone(), rh));
+                        self.engine
+                            .delete_message(&DeleteMessageReq {
+                                queue_url: queue_url.clone(),
+                                receipt_handle: rh.clone(),
+                            })
+                            .await
+                            .map_err(|e| FunctionError::Service(e.to_string()))?;
+                        let mut st = self.state.lock();
+                        let msg_id = st.receipt_to_msg.get(&rh).cloned().unwrap_or(rh);
+                        st.deleted.push((queue_url.clone(), msg_id));
                         ok.push(json!({ "Id": id }));
                     }
                 }
-                drop(st);
                 self.notify_delete.notify_waiters();
                 Ok(InternalCallResponse {
                     status: StatusCode::OK,
@@ -231,14 +321,23 @@ impl InternalPlatformBridge for MockSqsBridge {
                     ),
                 })
             }
-            "AmazonSQS.GetQueueAttributes" => Ok(InternalCallResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from(
-                    serde_json::to_vec(&json!({ "Attributes": { "VisibilityTimeout": "30" } }))
-                        .unwrap(),
-                ),
-            }),
+            "AmazonSQS.GetQueueAttributes" => {
+                let attrs = self
+                    .engine
+                    .get_queue_attributes(&GetQueueAttributesReq {
+                        queue_url,
+                        attribute_names: vec!["All".into()],
+                    })
+                    .await
+                    .map_err(|e| FunctionError::Service(e.to_string()))?;
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({ "Attributes": attrs.attributes })).unwrap(),
+                    ),
+                })
+            }
             other => panic!("unexpected SQS target: {other}"),
         }
     }
@@ -337,6 +436,25 @@ impl SqsPollerRuntime for MockRuntime {
     }
 }
 
+async fn seed_service_function(service: &Arc<TestService>, name: &str) {
+    let (status, body) = http_call(
+        service,
+        Method::POST,
+        "/2015-03-31/functions",
+        "",
+        Some(json!({
+            "FunctionName": name,
+            "Runtime": "nodejs22.x",
+            "Role": ROLE,
+            "Handler": "index.handler",
+            "Timeout": 30,
+            "Code": { "ZipFile": "UEsDBA==" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "seed {name}: {body}");
+}
+
 async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
     store
         .create_function(FunctionRecord {
@@ -368,13 +486,15 @@ async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
         .unwrap();
 }
 
-type TestService = FunctionService<PlatformFunctionMetadataStore, NoopBundles, MockRuntime>;
+type TestService =
+    FunctionService<PlatformFunctionMetadataStore, ObjectCodeBundleStore, MockRuntime>;
 
 #[allow(clippy::type_complexity)]
-fn setup() -> (
+async fn setup() -> (
     Arc<MemTable>,
     PlatformFunctionMetadataStore,
-    Arc<Mutex<MockSqsState>>,
+    Arc<RealSqsBridge>,
+    Arc<Mutex<SqsFaultState>>,
     Arc<Notify>,
     Arc<TestService>,
 ) {
@@ -382,24 +502,24 @@ fn setup() -> (
     let store =
         PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(table.clone()))
             .unwrap();
-    let (bridge, sqs_state, notify_delete) = MockSqsBridge::new();
-    let runtime = MockRuntime::new(bridge);
+    let (bridge, sqs_state, notify_delete) = RealSqsBridge::new().await;
+    let runtime = MockRuntime::new(bridge.clone());
     let service = Arc::new(
         FunctionService::new(
             REGION,
             RuntimePolicyConfig::default(),
             store.clone(),
-            NoopBundles,
+            real_bundles(),
             runtime,
             Arc::new(TestAsyncQueue::default()),
         )
         .unwrap(),
     );
-    (table, store, sqs_state, notify_delete, service)
+    (table, store, bridge, sqs_state, notify_delete, service)
 }
 
 async fn http_call(
-    service: &Arc<FunctionService<PlatformFunctionMetadataStore, NoopBundles, MockRuntime>>,
+    service: &Arc<TestService>,
     method: Method,
     path: &str,
     query: &str,
@@ -424,32 +544,6 @@ async fn http_call(
     (resp.status, json)
 }
 
-fn sqs_msg(id: &str, receipt: &str, body: &str, group: Option<&str>) -> Value {
-    let mut attrs = json!({
-        "ApproximateReceiveCount": "1",
-        "SentTimestamp": "1700000000000",
-        "SenderId": "AIDAEXAMPLE",
-        "ApproximateFirstReceiveTimestamp": "1700000000100",
-    });
-    if let Some(g) = group {
-        attrs["MessageGroupId"] = Value::String(g.into());
-        attrs["SequenceNumber"] = Value::String("10000000000000000001".into());
-    }
-    json!({
-        "MessageId": id,
-        "ReceiptHandle": receipt,
-        "Body": body,
-        "MD5OfBody": "d41d8cd98f00b204e9800998ecf8427e",
-        "Attributes": attrs,
-        "MessageAttributes": {
-            "trace": {
-                "DataType": "String",
-                "StringValue": "t-123"
-            }
-        }
-    })
-}
-
 fn fast_supervisor_cfg(owner: &str, node_max_conc: usize) -> EsmSupervisorConfig {
     EsmSupervisorConfig {
         owner_id: owner.into(),
@@ -471,9 +565,9 @@ fn fast_poller_cfg() -> SqsPollerConfig {
 
 #[tokio::test]
 async fn ac1_esm_crud_cas_duplicate_conflict_and_zero_residual() {
-    let (table, store, _, _, service) = setup();
-    seed_function(&store, "worker").await;
-    seed_function(&store, "worker2").await;
+    let (table, store, _, _, _, service) = setup().await;
+    seed_service_function(&service, "worker").await;
+    seed_service_function(&service, "worker2").await;
 
     // Create (202 Accepted)
     let (status, created) = http_call(
@@ -613,19 +707,14 @@ async fn ac1_esm_crud_cas_duplicate_conflict_and_zero_residual() {
 
 #[tokio::test]
 async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
-    let (_, store, sqs_state, notify_delete, service) = setup();
-    seed_function(&store, "processor").await;
+    let (_, store, bridge, sqs_state, notify_delete, service) = setup().await;
+    seed_service_function(&service, "processor").await;
 
     for (arn, url, group) in [
         (STD_QUEUE_ARN, "/acme/orders", None),
         (FIFO_QUEUE_ARN, "/acme/orders.fifo", Some("group-1")),
     ] {
-        sqs_state
-            .lock()
-            .queues
-            .entry(url.into())
-            .or_default()
-            .push_back(sqs_msg("m-1", "rh-1", "{\"order\":42}", group));
+        let msg_id = bridge.send(url, "{\"order\":42}", group).await;
         let (st, created) = http_call(
             &service,
             Method::POST,
@@ -649,15 +738,16 @@ async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
 
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
+                let notified = notify_delete.notified();
                 if sqs_state
                     .lock()
                     .deleted
                     .iter()
-                    .any(|(q, rh)| q == url && rh == "rh-1")
+                    .any(|(q, id)| q == url && id == &msg_id)
                 {
                     break;
                 }
-                notify_delete.notified().await;
+                notified.await;
             }
         })
         .await
@@ -671,8 +761,8 @@ async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
             .find(|v| v["Records"][0]["eventSourceARN"] == arn)
             .expect("expected invocation for queue ARN");
         let rec = &ev["Records"][0];
-        assert_eq!(rec["messageId"], "m-1");
-        assert_eq!(rec["receiptHandle"], "rh-1");
+        assert_eq!(rec["messageId"], msg_id);
+        assert!(!rec["receiptHandle"].as_str().unwrap_or("").is_empty());
         assert_eq!(rec["body"], "{\"order\":42}");
         assert_eq!(rec["eventSource"], "aws:sqs");
         assert_eq!(rec["awsRegion"], REGION);
@@ -769,8 +859,8 @@ fn ac3_report_batch_item_failures_standard_fifo_and_invalid_json() {
 
 #[tokio::test]
 async fn ac4_missing_sqs_permission_backoff_and_last_processing_result() {
-    let (_, store, sqs_state, _, service) = setup();
-    seed_function(&store, "noperm").await;
+    let (_, store, _, sqs_state, _, service) = setup().await;
+    seed_service_function(&service, "noperm").await;
     sqs_state.lock().deny_receive = true;
 
     let (_, created) = http_call(
@@ -817,14 +907,9 @@ async fn ac4_missing_sqs_permission_backoff_and_last_processing_result() {
 
 #[tokio::test]
 async fn ac5_disable_stops_polling_and_shutdown_drains_in_flight_batch() {
-    let (_, store, sqs_state, _, service) = setup();
-    seed_function(&store, "drainer").await;
-    sqs_state
-        .lock()
-        .queues
-        .entry("/acme/orders".into())
-        .or_default()
-        .push_back(sqs_msg("m-drain", "rh-drain", "hi", None));
+    let (_, store, bridge, sqs_state, _, service) = setup().await;
+    seed_service_function(&service, "drainer").await;
+    let drain_id = bridge.send("/acme/orders", "hi", None).await;
     service.runtime().use_gate.store(true, Ordering::SeqCst);
 
     let (_, created) = http_call(
@@ -871,7 +956,7 @@ async fn ac5_disable_stops_polling_and_shutdown_drains_in_flight_batch() {
             .lock()
             .deleted
             .iter()
-            .any(|(_, rh)| rh == "rh-drain"),
+            .any(|(_, id)| id == &drain_id),
         "drained batch must settle DeleteMessageBatch"
     );
 
@@ -900,15 +985,13 @@ async fn ac5_disable_stops_polling_and_shutdown_drains_in_flight_batch() {
 
 #[tokio::test]
 async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
-    let (_, store, sqs_state, _, service) = setup();
-    seed_function(&store, "scaled").await;
+    let (_, store, bridge, sqs_state, notify_delete, service) = setup().await;
+    seed_service_function(&service, "scaled").await;
     *service.runtime().invoke_delay.lock() = Duration::from_millis(60);
-    {
-        let mut st = sqs_state.lock();
-        let q = st.queues.entry("/acme/orders".into()).or_default();
-        for i in 0..8 {
-            q.push_back(sqs_msg(&format!("m-{i}"), &format!("rh-{i}"), "work", None));
-        }
+    for i in 0..8 {
+        bridge
+            .send("/acme/orders", &format!("work-{i}"), None)
+            .await;
     }
 
     let (st, created) = http_call(
@@ -950,10 +1033,11 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
     // Wait for first 4 messages to be processed while both replicas are running
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
+            let notified = notify_delete.notified();
             if sqs_state.lock().deleted.len() >= 4 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            notified.await;
         }
     })
     .await
@@ -964,10 +1048,11 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
 
     tokio::time::timeout(Duration::from_secs(4), async {
         loop {
+            let notified = notify_delete.notified();
             if sqs_state.lock().deleted.len() == 8 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            notified.await;
         }
     })
     .await
@@ -988,25 +1073,34 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
 
 #[tokio::test]
 async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
-    let (_, store, sqs_state, notify_delete, service) = setup();
-    seed_function(&store, "partial").await;
+    let (_, store, bridge, sqs_state, notify_delete, service) = setup().await;
+    seed_service_function(&service, "partial").await;
 
     // Return batchItemFailures for m2 in FIFO group g1; expect m1 (g1) & m4 (g2) deleted,
     // while m2 (g1) & m3 (subsequent in g1) remain undeleted.
-    *service.runtime().handler.lock() = Arc::new(|_| InvocationOutcome {
-        payload: Bytes::from_static(br#"{"batchItemFailures":[{"itemIdentifier":"m2"}]}"#),
-        function_error: None,
-        log_tail: None,
-        executed_version: "$LATEST".into(),
+    let m1 = bridge.send("/acme/orders.fifo", "a", Some("g1")).await;
+    let m2 = bridge.send("/acme/orders.fifo", "b", Some("g1")).await;
+    let _m3 = bridge.send("/acme/orders.fifo", "c", Some("g1")).await;
+    let m4 = bridge.send("/acme/orders.fifo", "d", Some("g2")).await;
+    let fail_id = m2.clone();
+    *service.runtime().handler.lock() = Arc::new(move |ev| {
+        let has_m2 = ev["Records"]
+            .as_array()
+            .is_some_and(|rs| rs.iter().any(|r| r["messageId"].as_str() == Some(&fail_id)));
+        let failures = if has_m2 {
+            json!([{ "itemIdentifier": fail_id }])
+        } else {
+            json!([])
+        };
+        InvocationOutcome {
+            payload: Bytes::from(
+                serde_json::to_vec(&json!({ "batchItemFailures": failures })).unwrap(),
+            ),
+            function_error: None,
+            log_tail: None,
+            executed_version: "$LATEST".into(),
+        }
     });
-    {
-        let mut st = sqs_state.lock();
-        let q = st.queues.entry("/acme/orders.fifo".into()).or_default();
-        q.push_back(sqs_msg("m1", "rh-1", "a", Some("g1")));
-        q.push_back(sqs_msg("m2", "rh-2", "b", Some("g1")));
-        q.push_back(sqs_msg("m3", "rh-3", "c", Some("g1")));
-        q.push_back(sqs_msg("m4", "rh-4", "d", Some("g2")));
-    }
 
     let (st, created) = http_call(
         &service,
@@ -1036,22 +1130,26 @@ async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
+            let notified = notify_delete.notified();
             if sqs_state.lock().deleted.len() >= 2 {
                 break;
             }
-            notify_delete.notified().await;
+            notified.await;
         }
     })
     .await
     .expect("expected partial delete for m1 and m4");
 
-    let deleted: Vec<String> = sqs_state
+    let mut deleted: Vec<String> = sqs_state
         .lock()
         .deleted
         .iter()
-        .map(|(_, rh)| rh.clone())
+        .map(|(_, id)| id.clone())
         .collect();
-    assert_eq!(deleted, vec!["rh-1", "rh-4"]);
+    deleted.sort();
+    let mut expected = vec![m1, m4];
+    expected.sort();
+    assert_eq!(deleted, expected);
 
     // Now test DeleteMessageBatch 403 permission denial
     *service.runtime().handler.lock() = Arc::new(|_| InvocationOutcome {
@@ -1061,12 +1159,7 @@ async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
         executed_version: "$LATEST".into(),
     });
     sqs_state.lock().deny_delete = true;
-    sqs_state
-        .lock()
-        .queues
-        .entry("/acme/orders.fifo".into())
-        .or_default()
-        .push_back(sqs_msg("m5", "rh-5", "e", Some("g3")));
+    bridge.send("/acme/orders.fifo", "e", Some("g3")).await;
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -1139,8 +1232,8 @@ async fn corrupt_lease_never_grants_or_overwrites_ownership() {
         AttributeValue as A, GetItemReq, KeyScalar, PutItemReq, ReturnValues, TableKey,
         platform_specs::function_event_source_mappings_spec,
     };
-    let (table, store, _, _, service) = setup();
-    seed_function(&store, "leased").await;
+    let (table, store, _, _, _, service) = setup().await;
+    seed_service_function(&service, "leased").await;
     let (status, created) = http_call(
         &service,
         Method::POST,

@@ -3,7 +3,7 @@
 #[allow(dead_code)]
 use crate::common;
 
-use common::{InMemoryTablePort, MockClock};
+use common::{MockClock, RealKvTable};
 use contracts::table::TableId;
 use kvstore::{
     AWS_WIRE_ENGINE, CANONICAL_ENGINE, CLUSTER_STATUS_AVAILABLE, ClusterEndpoint,
@@ -13,8 +13,8 @@ use kvstore::{
 use model::ErrorKind;
 use std::{collections::BTreeMap, sync::Arc};
 
-fn make_store() -> model::Result<(KvstoreControlStore, Arc<InMemoryTablePort>)> {
-    let table = Arc::new(InMemoryTablePort::default());
+fn make_store() -> model::Result<(KvstoreControlStore, Arc<RealKvTable>)> {
+    let table = Arc::new(RealKvTable::default());
     let clock = Arc::new(MockClock::new(1_700_000_000_000));
     let store = KvstoreControlStore::new(
         TableId(42),
@@ -403,11 +403,7 @@ fn stale_update_cannot_overwrite_a_recreated_cluster() {
     );
 }
 
-fn contend_before_write(
-    table: Arc<InMemoryTablePort>,
-    peer: Arc<KvstoreControlStore>,
-    remaining: usize,
-) {
+fn contend_before_write(table: Arc<RealKvTable>, peer: Arc<KvstoreControlStore>, remaining: usize) {
     let next_table = table.clone();
     table.set_before_write_hook(Box::new(move || {
         assert!(

@@ -1,9 +1,7 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
-#![allow(clippy::disallowed_types)]
+#![allow(clippy::disallowed_types, clippy::expect_used, clippy::unwrap_used)]
 use contracts::{
-    files::{
-        DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
-    },
+    files::{DirPage, FileAttributes, FileKind, FileSetAttributes, FilesPort, WriteGroupError},
     table::{
         AttributeValue, MAX_QUERY_LIMIT, PlatformTableClient, PutItemReq, PutItemResp,
         ReturnValues, ScanReq, TablePort, TableScanPort, TransactWriteReq, TransactWriteResp,
@@ -14,6 +12,7 @@ use contracts::{
 use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
+    remote::RemoteExport,
     rpc,
     wire::{self, Encoder, NfsError, Result},
 };
@@ -131,47 +130,49 @@ contracts::delegate_table_metadata!(MemoryTableStore, inner);
 
 #[derive(Default)]
 pub struct WriteGate {
-    pub entered: AtomicBool,
-    pub released: Mutex<bool>,
-    pub changed: Condvar,
+    state: Mutex<(bool, bool)>,
+    changed: Condvar,
 }
 impl WriteGate {
     pub fn wait(&self) {
-        self.entered.store(true, Ordering::Release);
-        let mut r = self.released.lock().unwrap();
-        while !*r {
-            r = self.changed.wait(r).unwrap();
+        let mut s = self.state.lock().unwrap();
+        s.0 = true;
+        self.changed.notify_all();
+        while !s.1 {
+            s = self.changed.wait(s).unwrap();
         }
     }
     pub fn release(&self) {
-        *self.released.lock().unwrap() = true;
+        self.state.lock().unwrap().1 = true;
         self.changed.notify_all();
     }
-    #[allow(clippy::disallowed_methods)]
     pub fn wait_entered(&self) -> bool {
         let dl = Instant::now() + Duration::from_secs(2);
-        while !self.entered.load(Ordering::Acquire) && Instant::now() < dl {
-            std::thread::sleep(Duration::from_millis(1));
+        let mut s = self.state.lock().unwrap();
+        while !s.0 {
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let (next, res) = self.changed.wait_timeout(s, rem).unwrap();
+            s = next;
+            if res.timed_out() {
+                break;
+            }
         }
-        self.entered.load(Ordering::Acquire)
+        s.0
     }
 }
 
-#[derive(Clone)]
-pub struct Node {
-    pub attrs: FileAttributes,
-    pub parent: u64,
-    pub bytes: Vec<u8>,
-    pub children: BTreeMap<String, u64>,
-    pub target: String,
-    pub opens: usize,
-}
 pub type GetattrHook = Arc<dyn Fn(u64) + Send + Sync>;
 
-#[derive(Default)]
-pub struct MemoryFs {
-    export_id: [u8; 16],
-    pub nodes: Arc<Mutex<BTreeMap<u64, Node>>>,
+/// Thin fault-injection and observation wrapper over the real `pool::Files` engine via `RemoteExport`.
+pub struct RealNfsFs {
+    _dir: tempfile::TempDir,
+    _pool: pool::Pool,
+    inner: Arc<RemoteExport>,
+    export_id_override: Option<[u8; 16]>,
+    open_counts: Mutex<BTreeMap<u64, usize>>,
+    generation_overrides: Mutex<BTreeMap<u64, u64>>,
     pub prepare_enabled: AtomicBool,
     pub prepare_failure: AtomicBool,
     pub late_group_denial: AtomicUsize,
@@ -235,7 +236,7 @@ impl Drop for BufferLease {
     }
 }
 struct ReadyWrites {
-    nodes: Arc<Mutex<BTreeMap<u64, Node>>>,
+    inner: Arc<RemoteExport>,
     writes: Vec<(u64, u64, Vec<u8>)>,
     denied: usize,
     lost: bool,
@@ -257,13 +258,6 @@ fn dec_fail(cnt: &AtomicUsize) -> Result<()> {
     }
     Ok(())
 }
-fn apply_write(node: &mut Node, off: u64, data: &[u8]) {
-    let end = off as usize + data.len();
-    node.bytes.resize(node.bytes.len().max(end), 0);
-    node.bytes[off as usize..end].copy_from_slice(data);
-    node.attrs.size = node.bytes.len() as u64;
-    node.attrs.change += 1;
-}
 impl nfs::PreparedWriteBatch for ReadyWrites {
     fn publish(
         self: Box<Self>,
@@ -276,28 +270,26 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
         self: Box<Self>,
         check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> WriteGroupResult {
-        let mut ns = self.nodes.lock().unwrap();
         for &(inode, _, _) in &self.writes {
             let rej = |error| WriteGroupError::Rejected { inode, error };
-            let mut a = ns
-                .get(&inode)
-                .ok_or_else(|| rej(NfsError(wire::STALE)))?
-                .attrs
-                .clone();
+            let mut a = self
+                .inner
+                .getattr(inode)
+                .map_err(|_| rej(NfsError(wire::STALE)))?;
             if inode == self.denied as u64 {
                 a.mode = 0;
             }
             check(&a).map_err(rej)?;
         }
         self.publications.fetch_add(1, Ordering::Relaxed);
-        let counts = self
-            .writes
-            .iter()
-            .map(|(i, o, b)| {
-                apply_write(ns.get_mut(i).unwrap(), *o, b);
-                b.len()
-            })
-            .collect();
+        let mut counts = Vec::with_capacity(self.writes.len());
+        for (inode, off, bytes) in &self.writes {
+            let written = self
+                .inner
+                .write(*inode, *off, bytes)
+                .map_err(WriteGroupError::failed)?;
+            counts.push(written);
+        }
         if self.lost {
             Err(WriteGroupError::failed(NfsError(wire::IO)))
         } else {
@@ -306,43 +298,118 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
     }
 }
 
-impl MemoryFs {
+impl Default for RealNfsFs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RealNfsFs {
     pub fn new() -> Self {
-        let t = FileTime::default();
-        let root = Node {
-            attrs: FileAttributes {
-                inode: 1,
-                generation: 1,
-                kind: FileKind::Directory,
-                size: 0,
-                mode: 0o755,
-                uid: 1000,
-                gid: 1000,
-                nlink: 2,
-                change: 1,
-                atime: t,
-                mtime: t,
-                ctime: t,
-                exclusive_verifier: None,
+        let dir = tempfile::tempdir().expect("create nfs test dir");
+        let pool = pool::Pool::create_image(
+            dir.path().join("nfs.img"),
+            32 << 20,
+            volume::Limits::default(),
+        )
+        .expect("create nfs pool image");
+        let files = pool
+            .filesystem(model::DatasetId(1), true)
+            .expect("init real pool::Files");
+        let port: Arc<dyn FilesPort> = files;
+        port.setattr(
+            1,
+            &FileSetAttributes {
+                uid: Some(1000),
+                gid: Some(1000),
+                mode: Some(0o755),
+                ..Default::default()
             },
-            parent: 1,
-            bytes: vec![],
-            children: BTreeMap::new(),
-            target: String::new(),
-            opens: 0,
-        };
+        )
+        .expect("configure root attrs");
+        let inner = Arc::new(RemoteExport::new(port).expect("wrap RemoteExport"));
         Self {
-            export_id: [7; 16],
-            nodes: Arc::new(Mutex::new(BTreeMap::from([(1, root)]))),
-            ..Default::default()
+            _dir: dir,
+            _pool: pool,
+            inner,
+            export_id_override: None,
+            open_counts: Mutex::new(BTreeMap::new()),
+            generation_overrides: Mutex::new(BTreeMap::new()),
+            prepare_enabled: AtomicBool::new(false),
+            prepare_failure: AtomicBool::new(false),
+            late_group_denial: AtomicUsize::new(0),
+            prepare_calls: AtomicUsize::new(0),
+            prepared_publications: Arc::new(AtomicUsize::new(0)),
+            write_gate: Mutex::new(None),
+            read_gate: Mutex::new(None),
+            getattr_hook: Mutex::new(None),
+            read_calls: AtomicUsize::new(0),
+            read_pressure_at: AtomicUsize::new(0),
+            pinned_reads: AtomicBool::new(false),
+            open_calls: AtomicUsize::new(0),
+            fail_open_at: AtomicUsize::new(0),
+            pair_supported: AtomicBool::new(false),
+            pair_calls: AtomicUsize::new(0),
+            pair_lost_result: AtomicBool::new(false),
+            write_calls: AtomicUsize::new(0),
+            batch_limit: AtomicUsize::new(0),
+            batch_calls: AtomicUsize::new(0),
+            batch_lost_result: AtomicBool::new(false),
+            batch_invalid_counts: AtomicBool::new(false),
+            batch_decline: AtomicBool::new(false),
+            buffers: Arc::new(BufferBudget::default()),
+            getattr_calls: AtomicUsize::new(0),
+            fsid_calls: AtomicUsize::new(0),
+            export_calls: AtomicUsize::new(0),
+            getattr_failures: AtomicUsize::new(0),
+            fsid_failures: AtomicUsize::new(0),
+            post_getattr_failures: AtomicUsize::new(0),
         }
     }
     pub fn with_export_id(mut self, id: [u8; 16]) -> Self {
-        self.export_id = id;
+        self.export_id_override = Some(id);
         self
     }
     pub fn opens(&self, inode: u64) -> usize {
-        self.nodes.lock().unwrap()[&inode].opens
+        self.open_counts
+            .lock()
+            .unwrap()
+            .get(&inode)
+            .copied()
+            .unwrap_or(0)
+    }
+    pub fn exists(&self, inode: u64) -> bool {
+        self.inner.getattr(inode).is_ok()
+    }
+    #[allow(dead_code)]
+    pub fn export_id_raw(&self) -> [u8; 16] {
+        self.export_id_override
+            .unwrap_or_else(|| self.inner.export_id())
+    }
+    #[allow(dead_code)]
+    pub fn getattr_raw(&self, inode: u64) -> FileAttributes {
+        self.inner.getattr(inode).unwrap()
+    }
+    #[allow(dead_code)]
+    pub fn set_generation(&self, inode: u64, generation: u64) {
+        self.generation_overrides
+            .lock()
+            .unwrap()
+            .insert(inode, generation);
+    }
+    pub fn read_bytes(&self, inode: u64) -> Vec<u8> {
+        let size = self.inner.getattr(inode).unwrap().size as usize;
+        let mut buf = vec![0u8; size];
+        let mut pos = 0;
+        while pos < buf.len() {
+            let n = self.inner.read(inode, pos as u64, &mut buf[pos..]).unwrap();
+            if n == 0 {
+                break;
+            }
+            pos += n;
+        }
+        buf.truncate(pos);
+        buf
     }
     fn ready<'a>(
         &self,
@@ -352,7 +419,7 @@ impl MemoryFs {
         lease: Box<dyn Send>,
     ) -> Box<dyn nfs::PreparedWriteBatch + 'a> {
         Box::new(ReadyWrites {
-            nodes: self.nodes.clone(),
+            inner: self.inner.clone(),
             writes,
             denied,
             lost,
@@ -361,18 +428,21 @@ impl MemoryFs {
         })
     }
 }
-impl FileSystem for MemoryFs {
+impl FileSystem for RealNfsFs {
     fn export_id(&self) -> [u8; 16] {
         self.export_calls.fetch_add(1, Ordering::Relaxed);
-        self.export_id
+        self.export_id_override
+            .unwrap_or_else(|| self.inner.export_id())
     }
     fn fsid(&self, _: u64) -> Result<[u8; 16]> {
         self.fsid_calls.fetch_add(1, Ordering::Relaxed);
         dec_fail(&self.fsid_failures)?;
-        Ok(self.export_id)
+        Ok(self
+            .export_id_override
+            .unwrap_or_else(|| self.inner.export_id()))
     }
     fn root(&self) -> u64 {
-        1
+        self.inner.root()
     }
     fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         self.getattr_calls.fetch_add(1, Ordering::Relaxed);
@@ -381,51 +451,20 @@ impl FileSystem for MemoryFs {
             h(inode);
         }
         dec_fail(&self.getattr_failures)?;
-        Ok(self
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&inode)
-            .ok_or(NfsError(wire::NOENT))?
-            .attrs
-            .clone())
+        let mut attrs = self.inner.getattr(inode)?;
+        if let Some(&generation) = self.generation_overrides.lock().unwrap().get(&inode) {
+            attrs.generation = generation;
+        }
+        Ok(attrs)
     }
     fn lookup(&self, dir: u64, name: &str) -> Result<u64> {
-        self.nodes
-            .lock()
-            .unwrap()
-            .get(&dir)
-            .and_then(|n| n.children.get(name))
-            .copied()
-            .ok_or(NfsError(wire::NOENT))
+        self.inner.lookup(dir, name)
     }
     fn parent(&self, inode: u64) -> Result<u64> {
-        Ok(self
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&inode)
-            .ok_or(NfsError(wire::NOENT))?
-            .parent)
+        self.inner.parent(inode)
     }
     fn readdir(&self, dir: u64, after: u64, limit: usize) -> Result<DirPage> {
-        let ns = self.nodes.lock().unwrap();
-        let node = ns.get(&dir).ok_or(NfsError(wire::NOENT))?;
-        let entries: Vec<_> = node
-            .children
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| (*i as u64 + 1) > after)
-            .take(limit)
-            .map(|(i, (name, &inode))| DirEntry {
-                cookie: i as u64 + 1,
-                name: name.clone(),
-                inode,
-                attrs: None,
-            })
-            .collect();
-        let eof = entries.last().map_or(after, |e| e.cookie) >= node.children.len() as u64;
-        Ok(DirPage { entries, eof })
+        self.inner.readdir(dir, after, limit)
     }
     fn create(
         &self,
@@ -435,67 +474,29 @@ impl FileSystem for MemoryFs {
         set: &FileSetAttributes,
         ver: Option<[u8; 8]>,
     ) -> Result<u64> {
-        let mut ns = self.nodes.lock().unwrap();
-        if ns[&dir].children.contains_key(name) {
-            return Err(NfsError(wire::EXIST));
+        let mut attrs = set.clone();
+        attrs.uid.get_or_insert(1000);
+        attrs.gid.get_or_insert(1000);
+        attrs.mode.get_or_insert(0o600);
+        let inode = self.inner.create(dir, name, kind, &attrs, ver)?;
+        if let Some(sz) = set.size
+            && sz > 0
+        {
+            self.inner.setattr(
+                inode,
+                &FileSetAttributes {
+                    size: Some(sz),
+                    ..Default::default()
+                },
+            )?;
         }
-        let inode = ns.keys().next_back().copied().unwrap_or(1) + 1;
-        let bytes = vec![0; set.size.unwrap_or(0) as usize];
-        let mut a = ns[&1].attrs.clone();
-        (a.inode, a.kind, a.nlink, a.size, a.exclusive_verifier) =
-            (inode, kind, 1, bytes.len() as u64, ver);
-        a.mode = set.mode.unwrap_or(0o600);
-        a.uid = set.uid.unwrap_or(1000);
-        a.gid = set.gid.unwrap_or(1000);
-        let target = set.symlink_target.clone().unwrap_or_default();
-        ns.insert(
-            inode,
-            Node {
-                attrs: a,
-                parent: dir,
-                bytes,
-                children: BTreeMap::new(),
-                target,
-                opens: 0,
-            },
-        );
-        let p = ns.get_mut(&dir).unwrap();
-        p.children.insert(name.into(), inode);
-        p.attrs.change += 1;
         Ok(inode)
     }
     fn remove(&self, dir: u64, name: &str) -> Result<()> {
-        let mut ns = self.nodes.lock().unwrap();
-        let inode = ns
-            .get_mut(&dir)
-            .ok_or(NfsError(wire::NOENT))?
-            .children
-            .remove(name)
-            .ok_or(NfsError(wire::NOENT))?;
-        let n = ns.get_mut(&inode).unwrap();
-        if !n.children.is_empty() {
-            return Err(NfsError(wire::NOTEMPTY));
-        }
-        n.attrs.nlink -= 1;
-        if n.opens == 0 {
-            ns.remove(&inode);
-        }
-        ns.get_mut(&dir).unwrap().attrs.change += 1;
-        Ok(())
+        self.inner.remove(dir, name)
     }
     fn rename(&self, from: u64, src: &str, to: u64, dst: &str) -> Result<()> {
-        let mut ns = self.nodes.lock().unwrap();
-        let inode = ns
-            .get_mut(&from)
-            .ok_or(NfsError(wire::NOENT))?
-            .children
-            .remove(src)
-            .ok_or(NfsError(wire::NOENT))?;
-        ns.get_mut(&to).unwrap().children.insert(dst.into(), inode);
-        ns.get_mut(&inode).unwrap().parent = to;
-        ns.get_mut(&from).unwrap().attrs.change += 1;
-        ns.get_mut(&to).unwrap().attrs.change += 1;
-        Ok(())
+        self.inner.rename(from, src, to, dst)
     }
     fn read(&self, inode: u64, off: u64, out: &mut [u8]) -> Result<usize> {
         let call = 1 + self.read_calls.fetch_add(1, Ordering::AcqRel);
@@ -503,30 +504,32 @@ impl FileSystem for MemoryFs {
         if call == self.read_pressure_at.load(Ordering::Acquire) {
             return Err(NfsError(wire::DELAY));
         }
-        let ns = self.nodes.lock().unwrap();
-        let n = ns.get(&inode).ok_or(NfsError(wire::NOENT))?;
-        let s = (off as usize).min(n.bytes.len());
-        let len = out.len().min(n.bytes.len() - s);
-        out[..len].copy_from_slice(&n.bytes[s..s + len]);
-        Ok(len)
+        self.inner.read(inode, off, out)
     }
     fn prepare_read(&self, inode: u64) -> Option<Result<ReadPreparation>> {
         self.pinned_reads.load(Ordering::Acquire).then(|| {
-            let ns = self.nodes.lock().unwrap();
-            let n = ns.get(&inode).ok_or(NfsError(wire::NOENT))?;
+            let attributes = self.inner.getattr(inode)?;
+            let mut buf = vec![0u8; attributes.size as usize];
+            let mut pos = 0;
+            while pos < buf.len() {
+                let n = self.inner.read(inode, pos as u64, &mut buf[pos..])?;
+                if n == 0 {
+                    break;
+                }
+                pos += n;
+            }
+            buf.truncate(pos);
             let g = self.read_gate.lock().unwrap().clone();
             Ok(ReadPreparation {
-                attributes: n.attrs.clone(),
-                body: Some(Box::new(Pinned(n.bytes.clone(), g))),
+                attributes,
+                body: Some(Box::new(Pinned(buf, g))),
             })
         })
     }
     fn write(&self, inode: u64, off: u64, input: &[u8]) -> Result<usize> {
         self.write_calls.fetch_add(1, Ordering::Relaxed);
         wait_gate(&self.write_gate);
-        let mut ns = self.nodes.lock().unwrap();
-        apply_write(ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?, off, input);
-        Ok(input.len())
+        self.inner.write(inode, off, input)
     }
     fn write_pair(
         &self,
@@ -541,12 +544,12 @@ impl FileSystem for MemoryFs {
         }
         self.pair_calls.fetch_add(1, Ordering::Relaxed);
         wait_gate(&self.write_gate);
-        let mut ns = self.nodes.lock().unwrap();
-        let Some(n) = ns.get_mut(&inode) else {
-            return Some(Err(NfsError(wire::NOENT)));
-        };
-        apply_write(n, a, first);
-        apply_write(n, b, second);
+        if let Err(err) = self.inner.write(inode, a, first) {
+            return Some(Err(err));
+        }
+        if let Err(err) = self.inner.write(inode, b, second) {
+            return Some(Err(err));
+        }
         Some(if self.pair_lost_result.load(Ordering::Relaxed) {
             Err(NfsError(wire::IO))
         } else {
@@ -628,10 +631,10 @@ impl FileSystem for MemoryFs {
         }
         self.batch_calls.fetch_add(1, Ordering::Relaxed);
         wait_gate(&self.write_gate);
-        let mut ns = self.nodes.lock().unwrap();
-        let node = ns.get_mut(&inode)?;
         for (off, bytes) in writes {
-            apply_write(node, *off, bytes);
+            if let Err(err) = self.inner.write(inode, *off, bytes) {
+                return Some(Err(err));
+            }
         }
         self.getattr_failures.store(
             self.post_getattr_failures.load(Ordering::Relaxed),
@@ -646,42 +649,16 @@ impl FileSystem for MemoryFs {
         })
     }
     fn setattr(&self, inode: u64, set: &FileSetAttributes) -> Result<()> {
-        let mut ns = self.nodes.lock().unwrap();
-        let n = ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
-        if let Some(sz) = set.size {
-            n.bytes.resize(sz as usize, 0);
-            n.attrs.size = sz;
-        }
-        n.attrs.mode = set.mode.unwrap_or(n.attrs.mode);
-        n.attrs.uid = set.uid.unwrap_or(n.attrs.uid);
-        n.attrs.gid = set.gid.unwrap_or(n.attrs.gid);
-        n.attrs.change += 1;
-        Ok(())
+        self.inner.setattr(inode, set)
     }
-    fn commit(&self, _: u64, _: u64, _: u32) -> Result<()> {
-        Ok(())
+    fn commit(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
+        self.inner.commit(inode, offset, count)
     }
     fn readlink(&self, inode: u64) -> Result<String> {
-        Ok(self
-            .nodes
-            .lock()
-            .unwrap()
-            .get(&inode)
-            .ok_or(NfsError(wire::NOENT))?
-            .target
-            .clone())
+        self.inner.readlink(inode)
     }
     fn link(&self, inode: u64, dir: u64, name: &str) -> Result<()> {
-        let mut ns = self.nodes.lock().unwrap();
-        if ns[&dir].children.contains_key(name) {
-            return Err(NfsError(wire::EXIST));
-        }
-        ns.get_mut(&dir)
-            .unwrap()
-            .children
-            .insert(name.into(), inode);
-        ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?.attrs.nlink += 1;
-        Ok(())
+        self.inner.link(inode, dir, name)
     }
     fn open(&self, inode: u64) -> Result<()> {
         if self.open_calls.fetch_add(1, Ordering::SeqCst) + 1
@@ -689,20 +666,18 @@ impl FileSystem for MemoryFs {
         {
             return Err(NfsError(wire::RESOURCE));
         }
-        self.nodes
-            .lock()
-            .unwrap()
-            .get_mut(&inode)
-            .ok_or(NfsError(wire::NOENT))?
-            .opens += 1;
+        self.inner.open(inode)?;
+        *self.open_counts.lock().unwrap().entry(inode).or_default() += 1;
         Ok(())
     }
     fn close(&self, inode: u64) -> Result<()> {
-        let mut ns = self.nodes.lock().unwrap();
-        let n = ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
-        n.opens -= 1;
-        if n.opens == 0 && n.attrs.nlink == 0 {
-            ns.remove(&inode);
+        self.inner.close(inode)?;
+        let mut counts = self.open_counts.lock().unwrap();
+        if let Some(c) = counts.get_mut(&inode) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                counts.remove(&inode);
+            }
         }
         Ok(())
     }

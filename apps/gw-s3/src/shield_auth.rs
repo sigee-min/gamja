@@ -12,14 +12,14 @@ use gateway_kit::{
 use model::{Error, Result, time::now_ms};
 use std::sync::Arc;
 
-pub(crate) struct GatewayCredentialProvider {
+pub struct GatewayCredentialProvider {
     authority: Arc<auth::Authority>,
     quarantine: Arc<contracts::QuarantineSet>,
     sync_tracker: Arc<SecuritySyncTracker>,
 }
 
 impl GatewayCredentialProvider {
-    pub(crate) fn new(
+    pub fn new(
         authority: Arc<auth::Authority>,
         quarantine: Arc<contracts::QuarantineSet>,
         sync_tracker: Arc<SecuritySyncTracker>,

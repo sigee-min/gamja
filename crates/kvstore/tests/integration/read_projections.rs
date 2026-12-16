@@ -1,6 +1,6 @@
 use crate::common;
 
-use common::{InMemoryTablePort, MockClock, exec};
+use common::{MockClock, RealKvTable, exec};
 use contracts::table::{MAX_BATCH_GET_ITEMS, MAX_ITEM_BYTES, TableId, validated_item_bytes};
 use kvstore::{
     KvEngine, RespValue, SessionState,
@@ -11,13 +11,8 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering::SeqCst},
 };
 
-fn setup() -> (
-    KvEngine,
-    Arc<InMemoryTablePort>,
-    Arc<MockClock>,
-    SessionState,
-) {
-    let table = Arc::new(InMemoryTablePort::new());
+fn setup() -> (KvEngine, Arc<RealKvTable>, Arc<MockClock>, SessionState) {
+    let table = Arc::new(RealKvTable::new());
     let clock = Arc::new(MockClock::new(1000));
     let engine = KvEngine::new(TableId(7), table.clone(), clock.clone(), None);
     (

@@ -252,6 +252,6 @@ async fn denied_requests_never_execute() {
     .await;
     let message = assert_error(&response, 403, "AccessDeniedException", FUNCTIONS);
     assert_eq!(message, "not authorized");
-    assert!(h.metadata.0.lock().functions.is_empty());
-    assert!(h.bundles.0.lock().is_empty());
+    assert!(h.all_functions().await.is_empty());
+    assert!(h.bundles.is_empty());
 }

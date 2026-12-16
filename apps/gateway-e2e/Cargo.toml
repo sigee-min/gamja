@@ -16,10 +16,12 @@ contracts = { path = "../../crates/contracts", features = ["test-support", "file
 dashboard = { path = "../../crates/dashboard" }
 ed25519-dalek = { workspace = true, features = ["pkcs8", "alloc"] }
 flate2.workspace = true
+function = { path = "../../crates/function" }
 gamja-agent = { path = "../agent", features = ["test-support"] }
 gamja-console = { path = "../console" }
 gamja-controller = { path = "../controller" }
 gamja-edge = { path = "../edge", features = ["test-support"] }
+gamja-gw-function = { path = "../gw-function" }
 gamja-gw-kvstore = { path = "../gw-kvstore" }
 gamja-gw-rdb = { path = "../gw-rdb" }
 gamja-gw-s3 = { path = "../gw-s3" }
@@ -40,12 +42,14 @@ objects = { path = "../../crates/objects" }
 parking_lot.workspace = true
 pki = { path = "../../crates/pki" }
 pool = { path = "../../crates/pool" }
+rawzip.workspace = true
 ring.workspace = true
 rustls.workspace = true
 s3 = { path = "../../crates/s3", features = ["test-support"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+sqs = { path = "../../crates/sqs" }
 stack = { path = "../../crates/stack" }
 stack-client = { path = "../../crates/stack-client" }
 streaming = { path = "../../crates/streaming", features = ["http"] }
@@ -53,6 +57,7 @@ table = { path = "../../crates/table" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 tokio-rustls.workspace = true
+tokio-util.workspace = true
 toml.workspace = true
 transport = { path = "../../crates/transport" }
 url.workspace = true

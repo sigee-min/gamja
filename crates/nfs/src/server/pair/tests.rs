@@ -18,12 +18,12 @@ use std::{
 #[allow(dead_code)]
 #[path = "../../../tests/integration/support/mod.rs"]
 pub(crate) mod support;
-use support::{MemoryFs, MemoryTableStore};
+use support::{MemoryTableStore, RealNfsFs};
 
 const IO_BYTES: usize = 4096;
 pub(in crate::server) struct Fixture {
     pub(in crate::server) server: Server,
-    pub(in crate::server) fs: Arc<MemoryFs>,
+    pub(in crate::server) fs: Arc<RealNfsFs>,
     pub(in crate::server) inode: u64,
     pub(in crate::server) handle: Vec<u8>,
 }
@@ -32,7 +32,7 @@ impl Fixture {
         Self::with_io_bytes(supported, IO_BYTES)
     }
     pub(in crate::server) fn with_io_bytes(supported: bool, bytes: usize) -> Self {
-        let fs = Arc::new(MemoryFs::new());
+        let fs = Arc::new(RealNfsFs::new());
         fs.pair_supported.store(supported, Ordering::Relaxed);
         let inode = fs
             .create(
@@ -146,7 +146,7 @@ fn finish(c: TcpStream, w: thread::JoinHandle<std::io::Result<()>>) {
     c.shutdown(Shutdown::Both).unwrap();
     w.join().unwrap().unwrap();
 }
-fn writes(fs: &MemoryFs) -> (usize, usize) {
+fn writes(fs: &RealNfsFs) -> (usize, usize) {
     (
         fs.pair_calls.load(Ordering::Relaxed),
         fs.write_calls.load(Ordering::Relaxed),
@@ -187,7 +187,7 @@ fn complete_pair_is_atomic_file_sync_and_each_reply_is_replayed_exactly_once() {
         (OK, OK, (1, 0))
     );
     finish(c, w);
-    let bytes = &f.fs.nodes.lock().unwrap()[&f.inode].bytes;
+    let bytes = f.fs.read_bytes(f.inode);
     assert!(bytes[..IO_BYTES] == vec![10; IO_BYTES] && bytes[IO_BYTES..] == vec![11; IO_BYTES]);
 }
 
@@ -291,13 +291,7 @@ fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_a
                 ROFS
             }
             5 => {
-                f.fs.nodes
-                    .lock()
-                    .unwrap()
-                    .get_mut(&f.inode)
-                    .unwrap()
-                    .attrs
-                    .generation = 2;
+                f.fs.set_generation(f.inode, 2);
                 STALE
             }
             6 => {
