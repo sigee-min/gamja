@@ -34,6 +34,7 @@ pub async fn start_function_console(
             user_usage: None,
             uploads: None,
             user_registry: None,
+            registry_region: region.into(),
         }),
         user_ops: Arc::new(ops),
         cfg: RouterConfig {

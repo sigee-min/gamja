@@ -501,7 +501,17 @@ async fn ecr_policies_in_aws_canonical_and_legacy_arn_forms_authorize_consistent
             "arn:gamja:registry:us-east-1:root:repository/team/*",
             true,
         ),
-        ("legacy", "arn:gamja:registry:::repository/team/*", true),
+        ("legacy", "arn:gamja:registry:::repository/team/*", false),
+        (
+            "missing-region",
+            "arn:gamja:registry::root:repository/team/*",
+            false,
+        ),
+        (
+            "missing-namespace",
+            "arn:gamja:registry:us-east-1::repository/team/*",
+            false,
+        ),
         (
             "region",
             "arn:aws:ecr:eu-west-1:000000000000:repository/team/*",

@@ -61,6 +61,7 @@ pub struct ConsoleHttpHandler {
     pub user_usage: Option<Arc<dyn contracts::usage::StorageUsageProvider>>,
     pub uploads: Option<Arc<dyn Uploads>>,
     pub user_registry: Option<Arc<dyn Registry>>,
+    pub registry_region: String,
 }
 
 #[cfg(feature = "user")]

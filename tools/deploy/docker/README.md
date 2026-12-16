@@ -157,7 +157,7 @@ docker compose --env-file .env --profile nfs up -d gamja-gw-nfs
 ### 4.2 OCI Container Registry (`--profile registry`, `/v2/*`)
 
 ```sh
-# Repository access is governed by Pure Role-Only IAM (`registry:Pull` / `registry:Push` on `arn:gamja:registry:::repository/*`; seed roles with GAMJA_AUTHZ_BOOTSTRAP_FILE)
+# Repository access is governed by Pure Role-Only IAM (`registry:Pull` / `registry:Push` on `arn:gamja:registry:<region>:<namespace>:repository/*`; seed roles with GAMJA_AUTHZ_BOOTSTRAP_FILE)
 docker compose --env-file .env --profile registry up -d gamja-gw-registry
 ```
 

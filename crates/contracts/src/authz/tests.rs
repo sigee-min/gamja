@@ -134,7 +134,7 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gamja:s3:::my-bucket",
         "arn:aws:dynamodb:us-east-1:000000000000:table/orders",
         "arn:gamja:vector::acme:index/docs",
-        "arn:gamja:registry:::repository/team/app",
+        "arn:gamja:registry:us-east-1:root:repository/team/app",
         "arn:gamja:webdav:::share/docs/sub",
         "arn:gamja:volumes::root:volume/vol-1",
         "arn:gamja:platform-table:::service/idp/_gamja.idp.directory",
@@ -153,7 +153,11 @@ fn dual_aws_and_gamja_arn_parsing_and_formatting() {
         "arn:gcp:s3:::bucket",
         "arn:gamja:iam::acme:static/key",
         "arn:aws:s3:::bucket/../secret",
-        "arn:gamja:registry:::repository/../evil",
+        "arn:gamja:registry:us-east-1:root:repository/../evil",
+        "arn:gamja:registry:::repository/team/app",
+        "arn:gamja:registry:us-east-1::repository/team/app",
+        "arn:gamja:registry::root:repository/team/app",
+        "arn:gamja:registry:::catalog",
         "arn:gamja:platform-table:::service/idp",
         "arn:gamja:platform-table:::table/orders",
         "arn:aws:rds-db:us-east-1:000000000000:dbuser:prod-cluster",
@@ -1595,7 +1599,6 @@ fn structural_arn_validation_for_canonical_and_aws_aliased_services() {
         "arn:gamja:registry:us-east-1:root:repository/team/app",
         "arn:aws:ecr:us-east-1:000000000000:catalog",
         "arn:gamja:registry:us-east-1:root:catalog",
-        "arn:gamja:registry:::repository/app",
         "arn:aws:sqs:us-east-1:000000000000:orders",
         "arn:gamja:sqs:us-east-1:root:orders.fifo",
         "arn:gamja:sqs:us-east-1:acme:orders_v2.fifo",
@@ -1618,6 +1621,11 @@ fn structural_arn_validation_for_canonical_and_aws_aliased_services() {
         "arn:aws:ecr:us-east-1:000000000000:repository/",
         "arn:aws:ecr:us-east-1:000000000000:image/app",
         "arn:gamja:registry:us-east-1:root:repository/../evil",
+        "arn:gamja:registry:::repository/app",
+        "arn:gamja:registry:::catalog",
+        "arn:gamja:registry:us-east-1::repository/app",
+        "arn:gamja:registry::root:repository/app",
+        "arn:aws:ecr:::repository/app",
         "arn:aws:sqs:us-east-1:000000000000:",
         "arn:gamja:sqs:us-east-1:root:bad/queue",
         "arn:gamja:sqs:us-east-1:root:bad:queue",
@@ -1784,7 +1792,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         );
     }
 
-    // Legacy native Gamja policy with empty region & empty account matches regional/namespaced runtime ARNs.
+    // Legacy unscoped registry policy (`arn:gamja:registry:::repository/...`) must be rejected
+    // for both scoped and unscoped runtime ARNs without implicit upgrade.
     let legacy_eff = EffectiveSet::build(EffectiveSetInput {
         identity_docs: vec![doc(
             "legacy-reg",
@@ -1808,31 +1817,35 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         "arn:gamja:registry:us-east-1:root:repository/app",
         "arn:aws:ecr:us-west-2:acme:repository/app",
         "arn:gamja:registry:::repository/app",
+        "arn:gamja:registry:us-east-1::repository/app",
+        "arn:gamja:registry::root:repository/app",
     ] {
         let tags = BTreeMap::from([("source_arn".to_owned(), runtime_arn.to_owned())]);
         let req = RequestContext::new(&caller, "registry:Pull", runtime_arn, 1_700_000_000)
             .with_resource_tags(&tags);
         assert_eq!(
             eval_both(&legacy_eff, &req),
-            Decision::Allow,
-            "legacy registry policy must allow {runtime_arn}"
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
+            "legacy unscoped registry policy must reject {runtime_arn}"
         );
     }
-    let wrong_tags = BTreeMap::from([(
-        "source_arn".to_owned(),
-        "arn:gamja:registry:us-east-1:root:repository/other".to_owned(),
-    )]);
-    let wrong_repo = RequestContext::new(
-        &caller,
-        "ecr:BatchGetImage",
-        "arn:gamja:registry:us-east-1:root:repository/other",
-        1_700_000_000,
-    )
-    .with_resource_tags(&wrong_tags);
-    assert_eq!(
-        eval_both(&legacy_eff, &wrong_repo),
-        Decision::Deny(DenyReason::IMPLICIT_DENY)
-    );
+    // Unscoped candidates must never match even wildcard-scoped registry patterns.
+    for unscoped_cand in [
+        "arn:gamja:registry:::repository/app",
+        "arn:gamja:registry:us-east-1::repository/app",
+        "arn:gamja:registry::root:repository/app",
+        "arn:gamja:registry:::catalog",
+        "arn:aws:ecr:::repository/app",
+    ] {
+        assert!(
+            !match_arn("arn:gamja:registry:*:*:repository/app", unscoped_cand, true),
+            "wildcard-scoped registry pattern must reject unscoped candidate {unscoped_cand}"
+        );
+        assert!(
+            !match_arn("arn:gamja:registry:*:*:*", unscoped_cand, true),
+            "wildcard-scoped registry pattern must reject unscoped candidate {unscoped_cand}"
+        );
+    }
 
     // Partial-empty registry patterns must NOT bypass region/account isolation.
     assert!(!match_arn(
@@ -1846,9 +1859,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         true,
     ));
 
-    // Strict AWS ECR empty-scope boundary: only legacy `arn:gamja:registry:::...` widens across
-    // regions/namespaces; `arn:aws:ecr:::...`, `arn:aws:registry:::...`, and `arn:gamja:ecr:::...`
-    // must NOT bypass region/account isolation.
+    // Strict empty-scope boundary: `arn:aws:ecr:::...`, `arn:aws:registry:::...`, and
+    // `arn:gamja:ecr:::...` must NOT bypass region/account isolation.
     for non_legacy_pattern in [
         "arn:aws:ecr:::repository/app",
         "arn:aws:registry:::repository/app",
@@ -1916,10 +1928,31 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             );
         }
     }
-    // Legacy `repository/*` wildcard still matches scoped repository runtime ARNs.
-    assert!(match_arn(
+    // Legacy `repository/*` wildcard must NOT match scoped or unscoped repository ARNs;
+    // ordinary scoped matching allows only matching region + namespace.
+    assert!(!match_arn(
         "arn:gamja:registry:::repository/*",
         "arn:gamja:registry:us-east-1:root:repository/app",
+        true,
+    ));
+    assert!(!match_arn(
+        "arn:gamja:registry:::repository/*",
+        "arn:gamja:registry:::repository/app",
+        true,
+    ));
+    assert!(match_arn(
+        "arn:gamja:registry:us-east-1:root:repository/*",
+        "arn:gamja:registry:us-east-1:root:repository/app",
+        true,
+    ));
+    assert!(!match_arn(
+        "arn:gamja:registry:us-east-1:root:repository/*",
+        "arn:gamja:registry:us-west-2:root:repository/app",
+        true,
+    ));
+    assert!(!match_arn(
+        "arn:gamja:registry:us-east-1:root:repository/*",
+        "arn:gamja:registry:us-east-1:acme:repository/app",
         true,
     ));
     let unscoped_non_repo_eff = EffectiveSet::build(EffectiveSetInput {

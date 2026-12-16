@@ -27,6 +27,7 @@ impl ConsoleConfig {
             "invalid GAMJA_NFS_PORT",
         )?;
         env.set_opt_str("GAMJA_REGISTRY_ENDPOINT", &mut self.registry_endpoint);
+        env.set_str(gamja_env::REGISTRY_REGION, &mut self.registry_region);
         env.set_opt_str("GAMJA_RDB_ENDPOINT", &mut self.rdb_endpoint);
         env.set_opt_str(gamja_env::FUNCTION_ENDPOINT, &mut self.function_endpoint);
         env.set_opt_str(gamja_env::RDB_REGION, &mut self.rdb_region);

@@ -13,14 +13,16 @@ use crate::{
         codec::{RouterBoxBody as BoxBody, parse_query, query_param},
         sse,
     },
-    shared::auth_gate::{authorize_action, ensure_security_fresh, require_authorized},
+    shared::auth_gate::{
+        authorize_action, ensure_security_fresh, require_authorized, resolve_caller_namespace,
+    },
     user_ops::{ApiResult, UserApiError},
 };
 use auth::Authority;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use contracts::{
-    authz::{Arn, normalize_account_to_namespace, parse_arn},
+    authz::Arn,
     events::{LiveEventsCursor, LiveEventsPollRequest, LiveEventsPollResponse},
     iam_actions::lambda as lambda_actions,
 };
@@ -127,7 +129,7 @@ pub(crate) struct UserEventsStreamConfig {
 impl Default for UserEventsStreamConfig {
     fn default() -> Self {
         Self {
-            default_region: crate::config::default_function_region(),
+            default_region: crate::config::default_region(),
             poll_interval: DEFAULT_POLL_INTERVAL,
             heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
@@ -182,32 +184,6 @@ fn validate_query_opt(name: &str, value: Option<&str>) -> Result<Option<String>>
     Ok(Some(raw.to_owned()))
 }
 
-pub(super) async fn resolve_caller_scope(
-    authority: &Authority,
-    caller: &UserHttpAuth,
-) -> ApiResult<(String, String)> {
-    if let Some(principal) = &caller.authz_principal {
-        let ns = normalize_account_to_namespace(principal.namespace()).to_owned();
-        if ns.is_empty() {
-            return Err(Error::Unauthorized.into());
-        }
-        return Ok((ns.clone(), ns));
-    }
-    let session = authority.user_session(&caller.cookie).await?;
-    if let Some(role_arn) = session.role.as_deref() {
-        let parsed = parse_arn(role_arn).map_err(|_| Error::Unauthorized)?;
-        let ns = normalize_account_to_namespace(&parsed.namespace).to_owned();
-        if ns.is_empty() {
-            return Err(Error::Unauthorized.into());
-        }
-        return Ok((ns.clone(), ns));
-    }
-    if session.is_admin && session.principal == "admin" {
-        return Ok(("root".to_owned(), "root".to_owned()));
-    }
-    Err(Error::Unauthorized.into())
-}
-
 impl UserRouterState {
     pub(super) async fn handle_user_events_stream(
         &self,
@@ -230,10 +206,10 @@ impl UserRouterState {
             .into());
         }
         ensure_security_fresh(&self.cfg.security_sync)?;
-        let (account, namespace) = resolve_caller_scope(&self.authority, auth).await?;
+        let namespace = resolve_caller_namespace(&self.authority, auth).await?;
         let (types_glob, function_name) = parse_stream_query(query)?;
         let scope = StreamScope {
-            account,
+            account: namespace.clone(),
             namespace,
             types_glob,
             function_name,

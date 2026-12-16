@@ -173,7 +173,7 @@ impl Access {
         }
     }
 
-    pub fn allows_registry(&self, action: &str, repo: &str) -> bool {
+    pub fn allows_registry(&self, region: &str, action: &str, repo: &str) -> bool {
         let iam_action = match action {
             "catalog" => "registry:Catalog",
             "pull" => "registry:Pull",
@@ -181,10 +181,18 @@ impl Access {
             "delete" => "registry:Delete",
             _ => return false,
         };
+        if region.is_empty() {
+            return false;
+        }
+        let ns = match &self.authz_principal {
+            Some(p) if !p.namespace().is_empty() => p.namespace(),
+            None if self.is_admin => "root",
+            _ => return false,
+        };
         let resource = if action == "catalog" && repo == "*" {
-            "arn:gamja:registry:::catalog".to_owned()
+            Arn::registry_catalog(region, ns).to_gamja_arn()
         } else {
-            format!("arn:gamja:registry:::repository/{repo}")
+            Arn::registry_repo(region, ns, repo).to_gamja_arn()
         };
         self.allows(iam_action, &resource)
     }
@@ -241,7 +249,7 @@ mod tests {
     };
     use std::{collections::BTreeMap, sync::Arc};
 
-    async fn test_access_with_policy(policy_json: &str) -> Access {
+    async fn test_access_with_ns_and_policy(namespace: &str, policy_json: &str) -> Access {
         let mut cfg = Config::new("http://127.0.0.1:8080").unwrap();
         cfg.network.allow_insecure_loopback = true;
         let auth = Authority::new(
@@ -256,7 +264,7 @@ mod tests {
             .upsert_namespace(
                 &actor,
                 UpsertNamespaceInput {
-                    namespace: "root".into(),
+                    namespace: namespace.into(),
                     display_name: None,
                     description: None,
                     boundary_policy_json: None,
@@ -267,7 +275,7 @@ mod tests {
             .upsert_role(
                 &actor,
                 UpsertRoleInput {
-                    namespace: "root".into(),
+                    namespace: namespace.into(),
                     name: "move-test".into(),
                     description: None,
                     trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}]}"#.into(),
@@ -283,7 +291,7 @@ mod tests {
         let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
             kind: PrincipalKind::RoleSession,
             arn: role.arn(),
-            namespace: "root".into(),
+            namespace: namespace.into(),
             userid: "sess-1".into(),
             role_name: Some("move-test".into()),
             role_session_name: Some("sess-1".into()),
@@ -313,6 +321,10 @@ mod tests {
             registry_only: false,
             revision: None,
         }
+    }
+
+    async fn test_access_with_policy(policy_json: &str) -> Access {
+        test_access_with_ns_and_policy("root", policy_json).await
     }
 
     #[test]
@@ -405,5 +417,51 @@ mod tests {
         .await;
         assert!(explicit_read_deny.allows_share("delete", "s1", "private/secret.txt"));
         assert!(!explicit_read_deny.allows_file_move_source("s1", "private/secret.txt"));
+    }
+
+    #[tokio::test]
+    async fn allows_registry_emits_scoped_arns_and_rejects_unscoped_or_mismatched_scope() {
+        let scoped = test_access_with_ns_and_policy(
+            "acme",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:eu-west-1:acme:catalog"},
+                {"Effect":"Allow","Action":["registry:Pull","registry:Push"],"Resource":"arn:gamja:registry:eu-west-1:acme:repository/team/app"}
+            ]}"#,
+        )
+        .await;
+        assert!(scoped.allows_registry("eu-west-1", "catalog", "*"));
+        assert!(scoped.allows_registry("eu-west-1", "pull", "team/app"));
+        assert!(scoped.allows_registry("eu-west-1", "push", "team/app"));
+        assert!(!scoped.allows_registry("eu-west-1", "delete", "team/app"));
+        assert!(!scoped.allows_registry("eu-west-1", "pull", "team/other"));
+        assert!(!scoped.allows_registry("eu-west-1", "catalog", "team/app"));
+        assert!(!scoped.allows_registry("us-east-1", "catalog", "*"));
+        assert!(!scoped.allows_registry("us-east-1", "pull", "team/app"));
+        assert!(!scoped.allows_registry("", "catalog", "*"));
+        assert!(!scoped.allows_registry("", "pull", "team/app"));
+
+        let wrong_namespace = test_access_with_ns_and_policy(
+            "acme",
+            r#"{"Version":"2012-10-17","Statement":[
+                {"Effect":"Allow","Action":"registry:*","Resource":[
+                    "arn:gamja:registry:eu-west-1:root:catalog",
+                    "arn:gamja:registry:eu-west-1:root:repository/team/app"
+                ]}
+            ]}"#,
+        )
+        .await;
+        assert!(!wrong_namespace.allows_registry("eu-west-1", "catalog", "*"));
+        assert!(!wrong_namespace.allows_registry("eu-west-1", "pull", "team/app"));
+
+        for rejected_policy in [
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::repository/team/app","arn:gamja:registry:::repository/*"]}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":["arn:gamja:registry:eu-west-1::catalog","arn:gamja:registry:eu-west-1::repository/team/app"]}]}"#,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":["arn:gamja:registry::acme:catalog","arn:gamja:registry::acme:repository/team/app"]}]}"#,
+        ] {
+            let access = test_access_with_ns_and_policy("acme", rejected_policy).await;
+            assert!(!access.allows_registry("eu-west-1", "catalog", "*"));
+            assert!(!access.allows_registry("eu-west-1", "pull", "team/app"));
+            assert!(!access.allows_registry("", "pull", "team/app"));
+        }
     }
 }

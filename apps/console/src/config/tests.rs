@@ -46,6 +46,24 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
         def.autopilot_url.is_none()
             && env.autopilot_url.as_deref() == Some("https://127.0.0.1:8082/")
     );
+    let reg_env = ConsoleConfig::from_env_with(|k| match k {
+        gamja_env::REGISTRY_REGION => Some("eu-west-1".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(def.registry_region, "us-east-1");
+    assert_eq!(reg_env.registry_region, "eu-west-1");
+    for bad_region in ["", "eu_west_1", "bad region"] {
+        assert!(
+            ConsoleConfig {
+                registry_region: bad_region.into(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err(),
+            "{bad_region}"
+        );
+    }
     for u in [
         "not-a-url",
         "ftp://127.0.0.1:8082",

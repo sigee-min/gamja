@@ -68,7 +68,7 @@ impl UserOpsService {
                 repository,
                 reference: _,
             } => {
-                let repo_arn = format!("arn:gamja:registry:::repository/{repository}");
+                let repo_arn = self.registry_repo_arn(auth, repository).await?;
                 if write {
                     self.require_authz(
                         auth,
@@ -209,5 +209,178 @@ impl UserOpsService {
             },
             mounted.incarnation,
         )?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        shared::{
+            auth_gate::{AUTHORIZATION_TRACE, AuthorizationTrace},
+            error_mapper::UserApiError,
+            tests::test_tables,
+        },
+        user_ops::tests::test_user_ops_with_authority,
+    };
+    use auth::{
+        Authority, Config,
+        authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    };
+    use contracts::authz::{AuthMethod, AuthenticatedPrincipalSpec, Principal, PrincipalKind};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    fn seed_role(auth: &Authority, ns: &str, name: &str, policy_json: &str) -> UserHttpAuth {
+        let actor = ActorAuthority::root();
+        if auth.authz_store().get_namespace(ns).unwrap().is_none() {
+            auth.authz_store()
+                .upsert_namespace(
+                    &actor,
+                    UpsertNamespaceInput {
+                        namespace: ns.into(),
+                        display_name: None,
+                        description: None,
+                        boundary_policy_json: None,
+                    },
+                )
+                .unwrap();
+        }
+        auth.authz_store()
+            .upsert_role(
+                &actor,
+                UpsertRoleInput {
+                    namespace: ns.into(),
+                    name: name.into(),
+                    description: None,
+                    trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}]}"#.into(),
+                    attached_policies: Vec::new(),
+                    inline_policy_json: Some(policy_json.into()),
+                    permission_boundary: None,
+                    max_session_secs: 3600,
+                    allow_console_admin: false,
+                    enabled: true,
+                },
+            )
+            .unwrap();
+        let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+            kind: PrincipalKind::RoleSession,
+            arn: format!("arn:gamja:iam::{ns}:role/{name}"),
+            namespace: ns.into(),
+            userid: name.into(),
+            role_name: Some(name.into()),
+            role_session_name: Some(name.into()),
+            source_identity: None,
+            issuer: Some("https://idp".into()),
+            sub: Some(name.into()),
+            aud: Vec::new(),
+            tags: BTreeMap::new(),
+            transitive_tag_keys: Vec::new(),
+            claims: BTreeMap::new(),
+            auth_method: AuthMethod::OidcCookie,
+            expires_at: None,
+            revocation_epoch: None,
+            scim_active: true,
+            access_key_id: None,
+            service_account_id: None,
+            peer_node_id: None,
+        })
+        .unwrap();
+        UserHttpAuth {
+            principal: name.into(),
+            cookie: String::new(),
+            csrf_token: String::new(),
+            signing_access_key: None,
+            signing_credential: None,
+            authz_principal: Some(principal),
+        }
+    }
+
+    #[tokio::test]
+    async fn oci_projection_emits_scoped_registry_arn_and_rejects_unscoped_or_mismatched_scope() {
+        let mut cfg = Config::new("http://127.0.0.1:33336").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        let authority = Authority::new(test_tables(), cfg).await.unwrap();
+        let ops = test_user_ops_with_authority(authority.clone()).with_registry(None, "eu-west-1");
+        let source = ProjectionSource::OciRepositoryTag {
+            repository: "team/app".into(),
+            reference: "v1".into(),
+        };
+
+        let exact = seed_role(
+            &authority,
+            "acme",
+            "proj-exact",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:Pull","registry:Push"],"Resource":"arn:gamja:registry:eu-west-1:acme:repository/team/app"}]}"#,
+        );
+        let trace = Arc::new(parking_lot::Mutex::new(AuthorizationTrace::default()));
+        AUTHORIZATION_TRACE
+            .scope(trace.clone(), async {
+                ops.authorize_projection_source(&exact, &source, false)
+                    .await
+                    .unwrap();
+                ops.authorize_projection_source(&exact, &source, true)
+                    .await
+                    .unwrap();
+            })
+            .await;
+        assert_eq!(
+            trace.lock().checks,
+            vec![(
+                "registry:Push".to_owned(),
+                "arn:gamja:registry:eu-west-1:acme:repository/team/app".to_owned(),
+                None,
+            )]
+        );
+
+        for (role_name, resource) in [
+            (
+                "proj-other-region",
+                "arn:gamja:registry:us-east-1:acme:repository/team/app",
+            ),
+            (
+                "proj-other-ns",
+                "arn:gamja:registry:eu-west-1:root:repository/team/app",
+            ),
+            ("proj-legacy", "arn:gamja:registry:::repository/team/app"),
+            ("proj-legacy-wc", "arn:gamja:registry:::repository/*"),
+            (
+                "proj-no-ns",
+                "arn:gamja:registry:eu-west-1::repository/team/app",
+            ),
+            (
+                "proj-no-region",
+                "arn:gamja:registry::acme:repository/team/app",
+            ),
+        ] {
+            let pol = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["registry:Pull","registry:Push"],"Resource":"{resource}"}}]}}"#
+            );
+            let caller = seed_role(&authority, "acme", role_name, &pol);
+            for write in [false, true] {
+                let err = ops
+                    .authorize_projection_source(&caller, &source, write)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, UserApiError::Forbidden(_)),
+                    "{role_name} (write={write}) must be forbidden, got {err:?}"
+                );
+            }
+        }
+
+        let unscoped_ops = test_user_ops_with_authority(authority.clone()).with_registry(None, "");
+        let wc_caller = seed_role(
+            &authority,
+            "acme",
+            "proj-wc-scoped",
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:*","Resource":"arn:gamja:registry:*:*:repository/*"}]}"#,
+        );
+        assert!(matches!(
+            unscoped_ops
+                .authorize_projection_source(&wc_caller, &source, true)
+                .await
+                .unwrap_err(),
+            UserApiError::Forbidden(_)
+        ));
     }
 }

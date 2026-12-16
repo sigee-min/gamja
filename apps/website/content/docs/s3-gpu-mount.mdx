@@ -80,5 +80,5 @@ test "$result" = "206 65536"
 | OCI Range lazy-pull | `HTTP 206` / `416` | Streams only chunks intersecting the requested `Range` header |
 | Projection write isolation | `ro` or `cow` | `ro` blocks mutations; `cow` writes solely into the target `--branch` |
 | Unified IAM & CIDR gate | Fail-closed `403` / `EACCES` | `auth::authz::Authorizer` enforces Role IAM policies; NFS requires `GAMJA_NFS_ALLOWED_PEERS` |
-| OCI repository IAM | Deny-by-default | External-IdP Role policies grant `registry:Pull` / `registry:Push` on `arn:gamja:registry:::repository/*` |
+| OCI repository IAM | Deny-by-default | External-IdP Role policies grant `registry:Pull` / `registry:Push` on `arn:gamja:registry:<region>:<namespace>:repository/*` |
 | Online GC safety | Live receipt pinning | Chunks referenced by active projections are pinned against reclamation |

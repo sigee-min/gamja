@@ -922,7 +922,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             namespace: "root".into(),
             name: "tenant-repo-pol".into(),
             description: None,
-            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:Discover","registry:Pull","registry:Push"],"Resource":["arn:gamja:registry:::catalog","arn:gamja:registry:::repository/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
+            policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["registry:Discover","registry:Pull","registry:Push"],"Resource":["arn:gamja:registry:us-east-1:root:catalog","arn:gamja:registry:us-east-1:root:repository/${aws:PrincipalTag/tenant_id}/*"]}]}"#.into(),
         },
     )?;
     seed_store.upsert_role(

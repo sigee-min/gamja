@@ -42,6 +42,7 @@ pub struct ConsoleConfig {
     pub nfs_public_host: String,
     pub nfs_public_port: u16,
     pub registry_endpoint: Option<String>,
+    pub registry_region: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rdb_endpoint: Option<String>,
     /// One TLS gateway and the named clusters to probe with the caller's Connect.
@@ -90,13 +91,14 @@ impl Default for ConsoleConfig {
             trusted_proxy_ips: origin.trusted_proxy_ips,
             trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             s3_endpoint: endpoints.s3_endpoint,
-            function_region: default_function_region(),
-            id_vault_region: default_id_vault_region(),
+            function_region: default_region(),
+            id_vault_region: default_region(),
             table_endpoint: endpoints.table_endpoint,
             webdav_endpoint: endpoints.webdav_endpoint,
             nfs_public_host: endpoints.nfs_public_host,
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
+            registry_region: default_region(),
             rdb_endpoint: endpoints.rdb_endpoint,
             kvstore: None,
             function_endpoint: endpoints.function_endpoint,
@@ -248,6 +250,15 @@ impl ConsoleConfig {
         if self.function_region.is_empty() || self.function_region.len() > 64 {
             return Err(Error::InvalidArgument("invalid Lambda region".into()));
         }
+        if self.registry_region.is_empty()
+            || self.registry_region.len() > 64
+            || !self
+                .registry_region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::InvalidArgument("invalid Registry region".into()));
+        }
         if let Some(endpoint) = self
             .function_endpoint
             .as_deref()
@@ -277,10 +288,6 @@ impl ConsoleConfig {
     }
 }
 
-fn default_id_vault_region() -> String {
-    "us-east-1".to_owned()
-}
-
-pub(crate) fn default_function_region() -> String {
+pub(crate) fn default_region() -> String {
     "us-east-1".to_owned()
 }
