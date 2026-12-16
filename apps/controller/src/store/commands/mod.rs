@@ -148,7 +148,7 @@ mod tests {
             format!(r#"{{"cmd":"clear_agent_fence","record":{agent}}}"#),
             format!(r#"{{"cmd":"upsert_replica_group","record":{grp}}}"#),
             format!(r#"{{"cmd":"admin_audit_and_state","audit":{audit}}}"#),
-            r#"{"cmd":"commit_failover_update"}"#.into(),
+            r#"{"cmd":"commit_failover_update","agent_updates":[]}"#.into(),
             format!(
                 r#"{{"cmd":"restore_group_quorum","group_id":"{id16}","expected_term":1,"expected_leader":"{id16}","expected_members":["{id16}"],"audit":{audit}}}"#
             ),
@@ -167,12 +167,12 @@ mod tests {
             r#"{"cmd":"set_agents_state","updates":[]}"#.into(),
             // Tables (15)
             format!(r#"{{"cmd":"table_publication","step":{{"Activate":{{"id":42,"digest":{arr32}}}}}}}"#),
-            format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir}}}"#),
+            format!(r#"{{"cmd":"create_table","schema":{schema},"directory":{dir},"replica_groups":[]}}"#),
             r#"{"cmd":"update_table_schema","table_id":42,"expected_schema_version":0,"update":{"SetStreamSpecification":{"enabled":true,"view_type":"NEW_IMAGE","label_ms":1700000000000}}}"#.into(),
             r#"{"cmd":"complete_table_schema_publication","table_id":42,"schema_version":1,"expected_directory_epoch":1}"#.into(),
             r#"{"cmd":"delete_table","table_name":"docs"}"#.into(),
             format!(
-                r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
+                r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir},"replica_groups":[]}}"#
             ),
             // Ops (16)
             format!(r#"{{"cmd":"record_outbox_event","event":{cloud_evt},"created_at_ms":1}}"#),
@@ -228,14 +228,14 @@ mod tests {
             format!(
                 r#"{{"cmd":"unquarantine_principal","principal_id":"u1","now_ms":2,"audit":{audit}}}"#
             ),
-            r#"{"cmd":"begin_table_split","op":{"op_id":1,"owner_token":1,"table_id":1,"expected_epoch":1,"source_partition":{"id":1,"table_id":1,"start_key":[],"end_key":null,"group_id":"01010101010101010101010101010101","epoch":1},"source_group":{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"split_key":[109],"new_partition_id":2,"target_group":{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"phase":"Preparing","started_at_ms":1}}"#.into(),
+            r#"{"cmd":"begin_table_split","op":{"op_id":1,"owner_token":1,"table_id":1,"expected_epoch":1,"expected_schema_version":0,"source_partition":{"id":1,"table_id":1,"start_key":[],"end_key":null,"group_id":"01010101010101010101010101010101","epoch":1},"source_group":{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"split_key":[109],"new_partition_id":2,"target_group":{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},"phase":"Preparing","started_at_ms":1}}"#.into(),
             r#"{"cmd":"seal_table_split","table_id":1,"op_id":1,"groups":[{"group_id":"01010101010101010101010101010101","leader_replica":"01010101010101010101010101010101","term":1,"members":["01010101010101010101010101010101"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false},{"group_id":"02020202020202020202020202020202","leader_replica":"02020202020202020202020202020202","term":1,"members":["02020202020202020202020202020202"],"erasure":null,"last_promotion_ms":1,"sub_quorum_fail_closed":false}]}"#.into(),
             r#"{"cmd":"abort_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"complete_table_split","table_id":1,"op_id":1}"#.into(),
             r#"{"cmd":"create_platform_table","expected_revision":1,"record":{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}}"#.into(),
             r#"{"cmd":"reserve_platform_table_ids","records":[{"version":"1","name":"_gamja.sqs.queues","table_id":4,"service":"sqs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}]}"#.into(),
             format!(
-                r#"{{"cmd":"create_generation_table","schema":{schema},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{dir}}}"#
+                r#"{{"cmd":"create_generation_table","schema":{schema},"generation":{{"n":1,"provider_fingerprint":"fp-1"}},"directory":{dir},"replica_groups":[]}}"#
             ),
             r#"{"cmd":"swap_table_generation","table_name":"docs","expected_old_table_id":42,"new_table_id":43}"#.into(),
             format!(r#"{{"cmd":"drop_bound_rag_generation","policy_id":"bucket.docs","generation":1,"audit":{audit}}}"#),
@@ -265,6 +265,21 @@ mod tests {
             );
 
             let value = serde_json::to_value(&cmd).unwrap();
+            let mut incomplete = value.clone();
+            let (parent, field) = match meta.cmd_name {
+                "commit_failover_update" => (&mut incomplete, "agent_updates"),
+                "begin_table_split" => (&mut incomplete["op"], "expected_schema_version"),
+                "create_table" | "flip_partition_directory" | "create_generation_table" => {
+                    (&mut incomplete, "replica_groups")
+                }
+                _ => (&mut incomplete, "cmd"),
+            };
+            assert!(parent.as_object_mut().unwrap().remove(field).is_some());
+            assert!(
+                serde_json::from_value::<ControllerCommand>(incomplete).is_err(),
+                "{field} in {}",
+                meta.cmd_name
+            );
             assert_eq!(
                 value["cmd"].as_str(),
                 Some(meta.cmd_name),

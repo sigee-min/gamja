@@ -174,11 +174,8 @@ impl<M, B> FileSystem<M, B> {
             return Ok(());
         }
         let key = contracts::ops::quota_dataset_bytes_key(self.dataset);
-        tx.with_raw_kv(|raw| {
-            kv::stage_guarded_u64_delta(raw, &key, contracts::ops::QUOTA_BASELINE_READY_KEY, delta)
-                .map(drop)
-        })
-        .map_err(backend)
+        tx.with_raw_kv(|raw| kv::stage_guarded_u64_delta(raw, &key, delta).map(drop))
+            .map_err(backend)
     }
 
     /// Configure a stricter ceiling on concurrently open distinct inodes (capped by [`MAX_OPEN_INODES`]).

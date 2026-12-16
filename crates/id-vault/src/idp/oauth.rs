@@ -46,7 +46,7 @@ struct StoredAuthCode {
     code_challenge: String,
     nonce: Option<String>,
     session_tags: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     auth_time: Option<u64>,
     expires_at_sec: u64,
     used: bool,
@@ -68,7 +68,7 @@ struct StoredRefreshToken {
     user_id: String,
     scope: String,
     session_tags: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     auth_time: Option<u64>,
     used: bool,
     expires_at_sec: u64,

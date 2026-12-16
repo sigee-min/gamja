@@ -18,8 +18,7 @@ pub enum EmbeddingProviderKind {
     OpenAiCompatible {
         endpoint_url: String,
         model: String,
-        /// Required on creation. Only converted keyless endpoints lack a reference.
-        credentials: Option<SecretRef>,
+        credentials: SecretRef,
     },
     Deterministic {
         version: DeterministicVersion,
@@ -65,22 +64,12 @@ impl EmbeddingProviderSpec {
 
     pub fn credentials(&self) -> Option<&SecretRef> {
         match &self.kind {
-            EmbeddingProviderKind::OpenAiCompatible { credentials, .. } => credentials.as_ref(),
+            EmbeddingProviderKind::OpenAiCompatible { credentials, .. } => Some(credentials),
             _ => None,
         }
     }
 
     pub fn validate(&self, account: &str) -> Result<()> {
-        // Only previously keyless endpoints may be migrated without credentials.
-        if matches!(
-            self.kind,
-            EmbeddingProviderKind::OpenAiCompatible {
-                credentials: None,
-                ..
-            }
-        ) {
-            return Err(Error::Unauthorized);
-        }
         self.validate_endpoint(account, false)
     }
 
@@ -100,9 +89,7 @@ impl EmbeddingProviderSpec {
         {
             validate_embed_url(endpoint_url, allow_loopback)?;
             non_empty_text(model, 256, "invalid embed model name")?;
-            if let Some(reference) = credentials {
-                reference.verify_owner(account)?;
-            }
+            credentials.verify_owner(account)?;
         }
         Ok(())
     }
@@ -144,19 +131,28 @@ mod tests {
             kind: EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: "https://example.com/embed".into(),
                 model: "text".into(),
-                credentials: Some(SecretRef {
+                credentials: SecretRef {
                     role_arn: "arn:gamja:iam::team-a:role/embed".into(),
                     secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embedding".into(),
-                }),
+                },
             },
             ..EmbeddingProviderSpec::deterministic("remote", 4, 0)
         };
         assert!(spec.validate("team-a").is_ok());
         assert!(spec.validate("team-b").is_err());
         let mut value = serde_json::to_value(&spec).unwrap();
-        value["kind"]["OpenAiCompatible"]["credentials"] = serde_json::Value::Null;
-        let keyless = serde_json::from_value::<EmbeddingProviderSpec>(value.clone()).unwrap();
-        assert!(keyless.validate("team-a").is_err());
+        assert_eq!(
+            serde_json::from_value::<EmbeddingProviderSpec>(value.clone()).unwrap(),
+            spec
+        );
+        let mut invalid = value.clone();
+        invalid["kind"]["OpenAiCompatible"]["credentials"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<EmbeddingProviderSpec>(invalid.clone()).is_err());
+        invalid["kind"]["OpenAiCompatible"]
+            .as_object_mut()
+            .unwrap()
+            .remove("credentials");
+        assert!(serde_json::from_value::<EmbeddingProviderSpec>(invalid).is_err());
         value["kind"]["OpenAiCompatible"]["api_key"] = "inline".into();
         assert!(serde_json::from_value::<EmbeddingProviderSpec>(value).is_err());
     }

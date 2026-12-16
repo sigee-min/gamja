@@ -77,9 +77,9 @@ fn chunk_key(hash: [u8; 32], index: usize) -> String {
 #[derive(Serialize, Deserialize, Default)]
 struct Checkpoint {
     version: u8,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     approval_window: Option<crate::decision::review::ApprovalWindow>,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     outbox: Option<crate::engine::outbox::Event>,
     generation: u64,
     next_card_seq: u64,
@@ -593,6 +593,21 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn checkpoint_requires_nullable_fields() {
+        let value = serde_json::to_value(Checkpoint::default()).unwrap();
+        let restored: Checkpoint = serde_json::from_value(value.clone()).unwrap();
+        assert!(restored.approval_window.is_none() && restored.outbox.is_none());
+        for key in ["approval_window", "outbox"] {
+            let mut incomplete = value.clone();
+            assert_eq!(
+                incomplete.as_object_mut().unwrap().remove(key),
+                Some(serde_json::Value::Null)
+            );
+            assert!(serde_json::from_value::<Checkpoint>(incomplete).is_err());
+        }
+    }
+
     fn validate_row(key: &str, bytes: &[u8]) {
         let mut row = Item::from([
             (STATE_PK_ATTR.into(), AttributeValue::S(key.into())),

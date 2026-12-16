@@ -63,7 +63,6 @@ fn telemetry_ring_default_ceiling_and_pool_ops_namespace_coexist_with_objects_an
         encode_rollup_key(resolution, resolution.align_ts(120_000), "pool_ops_bytes")
     });
     let mut expected_ops_keys: Vec<Vec<u8>> = expected_buckets.into_iter().collect();
-    expected_ops_keys.push(contracts::ops::QUOTA_BASELINE_READY_KEY.to_vec());
     expected_ops_keys.push(contracts::ops::quota_dataset_bytes_key(DatasetId(1)).to_vec());
     // The parents own a baseline atomically initialized with each parent.
     for resolution in [RollupResolution::FiveMinutes, RollupResolution::OneHour] {

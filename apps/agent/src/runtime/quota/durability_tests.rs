@@ -407,6 +407,21 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
         .quota
         .wrap_files(share_ds, s_shard.files_port(share_ds, true)?);
 
+    // An interrupted first write must leave the key absent for the next writer.
+    assert!(b_shard.snapshot()?.get(&b_key)?.is_none());
+    assert!(s_shard.snapshot()?.get(&s_key)?.is_none());
+    pool::inject_next_guarded_counter_failure(b_shard.store_id(), &b_key);
+    assert!(
+        objects
+            .put_object_bytes(bucket_ds, "first", &[1], ObjectCondition::Any, &[])
+            .is_err()
+    );
+    assert!(matches!(
+        objects.head_object(bucket_ds, "first"),
+        Err(Error::NotFound)
+    ));
+    assert!(b_shard.snapshot()?.get(&b_key)?.is_none());
+
     // Seed one baseline object (100 bytes) and one baseline file (128 bytes).
     objects.put_object_bytes(bucket_ds, "seed", &[1u8; 100], ObjectCondition::Any, &[])?;
     assert_eq!(env.quota.tracked_dataset_bytes(bucket_ds), 100);
@@ -419,6 +434,10 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
             None,
         )
         .map_err(Error::from)?;
+    pool::inject_next_guarded_counter_failure(s_shard.store_id(), &s_key);
+    assert!(files.write(seed_inode, 0, &[1]).is_err());
+    assert_eq!(files.getattr(seed_inode).map_err(Error::from)?.size, 0);
+    assert!(s_shard.snapshot()?.get(&s_key)?.is_none());
     files
         .write(seed_inode, 0, &[2u8; 128])
         .map_err(Error::from)?;
@@ -544,6 +563,36 @@ fn injected_accounting_failure_commits_neither_payload_nor_counter() -> Result<(
     drop(s_shard);
     drop(b_shard);
     env.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn malformed_counter_blocks_publication_and_is_never_repaired() -> Result<()> {
+    let env = MultiShardEnv::create_owned(4)?;
+    let ds = env.create_bucket("corrupt-counter")?;
+    let shard = env.router.shard_for_dataset_healthy(ds)?;
+    let key = quota_dataset_bytes_key(ds);
+    contracts::storage::KvDurabilityPort::commit_replicated_batch(
+        shard.runtime().as_ref(),
+        ds.0,
+        &[contracts::storage::KvBatchOp::Put(&key, &[1])],
+        64,
+    )?;
+    assert!(matches!(
+        shard.durable_dataset_bytes(ds),
+        Err(Error::Corruption(_))
+    ));
+    let objects = shard.user_objects();
+    assert!(
+        objects
+            .put_object_bytes(ds, "first", &[1], ObjectCondition::Any, &[])
+            .is_err()
+    );
+    assert!(matches!(
+        objects.head_object(ds, "first"),
+        Err(Error::NotFound)
+    ));
+    assert_eq!(shard.snapshot()?.get(&key)?.unwrap().as_slice(), &[1]);
     Ok(())
 }
 
@@ -843,107 +892,6 @@ fn retirement_deletes_counter_and_counts_residual_on_failure_across_four_shards(
     assert_eq!(reopened.quota.tracked_dataset_bytes(sk_ds), 0);
 
     drop(sk_shard);
-    reopened.shutdown()?;
-    drop(dir);
-    Ok(())
-}
-
-#[test]
-fn legacy_store_without_baseline_marker_initializes_counters_once_at_pool_open() -> Result<()> {
-    let (env, dir) = MultiShardEnv::create(4)?;
-    let bucket_ds = env.create_bucket("preexisting-bucket")?;
-    let share_ds = env.create_share("preexisting-share")?;
-
-    let b_shard = env.router.shard_for_dataset_healthy(bucket_ds)?;
-    let s_shard = env.router.shard_for_dataset_healthy(share_ds)?;
-    b_shard.user_objects().put_object_bytes(
-        bucket_ds,
-        "a",
-        &vec![1u8; 400],
-        ObjectCondition::Any,
-        &[],
-    )?;
-    b_shard.user_objects().put_object_bytes(
-        bucket_ds,
-        "b",
-        &vec![2u8; 250],
-        ObjectCondition::Any,
-        &[],
-    )?;
-
-    let files = s_shard.filesystem(share_ds, true)?;
-    let inode = files
-        .create(
-            ROOT_INODE,
-            "file1",
-            FileKind::File,
-            &FileSetAttributes::default(),
-            None,
-        )
-        .map_err(Error::from)?;
-    files
-        .write(inode, 0, &vec![3u8; 512])
-        .map_err(Error::from)?;
-    // Hard link to the same inode must NOT be double-counted during share bootstrap!
-    files
-        .link(inode, ROOT_INODE, "file1-link")
-        .map_err(Error::from)?;
-    drop(files);
-    env.checkpoint_all()?;
-
-    // Simulate pre-#1014 stores: no counters and no baseline-ready marker.
-    b_shard.runtime().delete_dataset_quota_counter(bucket_ds)?;
-    s_shard.runtime().delete_dataset_quota_counter(share_ds)?;
-    for (shard, ds) in [(&b_shard, bucket_ds), (&s_shard, share_ds)] {
-        contracts::storage::KvDurabilityPort::commit_replicated_batch(
-            shard.runtime().as_ref(),
-            ds.0,
-            &[contracts::storage::KvBatchOp::Delete(
-                contracts::ops::QUOTA_BASELINE_READY_KEY,
-            )],
-            64,
-        )?;
-    }
-    assert!(b_shard.durable_dataset_bytes(bucket_ds)?.is_none());
-    assert!(s_shard.durable_dataset_bytes(share_ds)?.is_none());
-    // Fail closed: an absent counter without the marker is never treated as a zero baseline.
-    assert!(matches!(
-        b_shard.user_objects().put_object_bytes(
-            bucket_ds,
-            "gated",
-            &[7u8; 10],
-            ObjectCondition::Any,
-            &[],
-        ),
-        Err(Error::Corruption(_))
-    ));
-
-    drop(b_shard);
-    drop(s_shard);
-    env.shutdown()?;
-
-    // Reopen: Pool open writes both baselines from checkpointed state, then the marker.
-    let reopened = MultiShardEnv::open_in(dir.path(), 4, false)?;
-    assert_eq!(reopened.quota.tracked_dataset_bytes(bucket_ds), 650);
-    assert_eq!(reopened.quota.tracked_dataset_bytes(share_ds), 512);
-    let b_shard = reopened.router.shard_for_dataset_healthy(bucket_ds)?;
-    let s_shard = reopened.router.shard_for_dataset_healthy(share_ds)?;
-    assert_eq!(b_shard.durable_dataset_bytes(bucket_ds)?, Some(650));
-    assert_eq!(s_shard.durable_dataset_bytes(share_ds)?, Some(512));
-    assert!(
-        b_shard
-            .snapshot()?
-            .get(&quota_dataset_bytes_key(bucket_ds))?
-            .is_some()
-    );
-    assert!(
-        s_shard
-            .snapshot()?
-            .get(&quota_dataset_bytes_key(share_ds))?
-            .is_some()
-    );
-    drop(b_shard);
-    drop(s_shard);
     reopened.shutdown()?;
     drop(dir);
     Ok(())
@@ -1449,7 +1397,7 @@ fn failed_colocated_finalize_keeps_the_route_pin_until_the_counter_is_deleted() 
 }
 
 #[test]
-fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Result<()> {
+fn retirement_resumes_fenced_share_after_namespace_purge() -> Result<()> {
     let (env, dir) = MultiShardEnv::create(4)?;
     let mut retiring = None;
     let mut live = None;
@@ -1533,7 +1481,7 @@ fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Res
         .revision;
     env.checkpoint_all()?;
     env.catalog.delete(ContainerKind::Share, &name, rev)?;
-    // Interrupt the legacy drain after removing a retired child inode while its
+    // Interrupt the drain after removing a retired child inode while its
     // directory entries and the filesystem registration still exist.
     for _ in 0..16 {
         assert!(files.drain_for_retirement_batch(1)? > 0);
@@ -1544,20 +1492,6 @@ fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Res
     assert!(files.getattr(inode).is_err());
     assert!(shard.pool().contains_filesystem(ds)?);
     drop(files);
-    let clear_baseline = |shard: &MicroStoreShard| -> Result<()> {
-        for dataset in [ds, live] {
-            shard.runtime().delete_dataset_quota_counter(dataset)?;
-        }
-        contracts::storage::KvDurabilityPort::commit_replicated_batch(
-            shard.runtime().as_ref(),
-            ds.0,
-            &[contracts::storage::KvBatchOp::Delete(
-                contracts::ops::QUOTA_BASELINE_READY_KEY,
-            )],
-            64,
-        )
-    };
-    clear_baseline(&shard)?;
     drop(shard);
     env.shutdown()?;
     let env = MultiShardEnv::open_in(dir.path(), 4, false)?;
@@ -1576,7 +1510,6 @@ fn legacy_baseline_migration_resumes_fenced_share_after_namespace_purge() -> Res
     let residual = shard.pool().dataset_residual_counts(ds)?;
     assert_eq!(residual.filesystem_keys, 0);
     assert!(residual.catalogue_present);
-    clear_baseline(&shard)?;
     drop(shard);
     env.shutdown()?;
 

@@ -1,10 +1,6 @@
 //! Disk validation and live micro-store topology expansion.
 
-use super::{
-    DiskSpec, MicroStoreRouter, MicroStoreShard,
-    provision::{OpenDiskMode, open_disk_shards},
-    routing,
-};
+use super::{DiskSpec, MicroStoreRouter, MicroStoreShard, provision::open_disk_shards, routing};
 use model::{Error, Result};
 use std::{
     collections::BTreeSet,
@@ -56,7 +52,7 @@ impl MicroStoreRouter {
             self.shared_fabric.as_ref(),
             &self.memory_budget,
             &mut candidate_next_id,
-            OpenDiskMode::anchored(&self.primary_shard().store, false),
+            false,
         )?
         .into_iter()
         .map(Arc::new)

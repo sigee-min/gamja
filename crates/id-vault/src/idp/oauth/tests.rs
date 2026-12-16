@@ -730,3 +730,64 @@ async fn device_approval_age_survives_restart_poll_and_refresh() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn persisted_identity_fields_must_be_present_even_when_null() {
+    fn check<T: Serialize + serde::de::DeserializeOwned>(record: T, fields: &[&str]) {
+        let value = serde_json::to_value(record).unwrap();
+        let decoded: T = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
+        for field in fields {
+            let mut incomplete = value.clone();
+            assert!(incomplete.as_object_mut().unwrap().remove(*field).is_some());
+            assert!(serde_json::from_value::<T>(incomplete).is_err(), "{field}");
+        }
+    }
+    check(
+        crate::idp::types::TenantRecord {
+            tenant: "acme".into(),
+            display_name: None,
+            email_policy: Default::default(),
+            created_at_ms: 1,
+        },
+        &["display_name", "email_policy"],
+    );
+    check(
+        registration("client", &["openid"]),
+        &[
+            "principal_tags",
+            "transitive_tag_keys",
+            "revocation_webhook_url",
+        ],
+    );
+    check(
+        StoredAuthCode {
+            tenant: "acme".into(),
+            client_id: "client".into(),
+            user_id: "alice".into(),
+            redirect_uri: "https://example.org/cb".into(),
+            scope: "openid".into(),
+            code_challenge: "challenge".into(),
+            nonce: None,
+            session_tags: BTreeMap::new(),
+            auth_time: Some(1),
+            expires_at_sec: 2,
+            used: false,
+        },
+        &["auth_time"],
+    );
+    check(
+        StoredRefreshToken {
+            tenant: "acme".into(),
+            family_id: "family".into(),
+            client_id: "client".into(),
+            user_id: "alice".into(),
+            scope: "openid".into(),
+            session_tags: BTreeMap::new(),
+            auth_time: None,
+            expires_at_sec: 2,
+            used: false,
+        },
+        &["auth_time"],
+    );
+}

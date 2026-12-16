@@ -3,24 +3,22 @@
 
 use crate::{
     IdVaultConfig, IdVaultService,
-    audit::{AuditEvent, AuditInput, AuditLog, compute_entry_hash},
+    audit::{AuditInput, AuditLog},
     crypto::StaticAutoUnseal,
     tables::VaultStore,
     tests::{TestVaultHandle, open_test_vault_with_auth},
     tests_peer_rpc::{assume_request, seed_lambda_exec_role},
 };
 use contracts::{
-    audit::HashChain,
     authz::LAMBDA_SERVICE_PRINCIPAL,
     table::{
         AttributeValue, DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, QueryReq,
         QueryResp, TableId, TablePort, UpdateItemReq, UpdateItemResp,
     },
 };
-use model::{Error, Result, hex::encode as hex_encode, time::now_ms};
+use model::{Error, Result};
 use parking_lot::Mutex;
 use pki::{PeerPrincipal, PeerRole};
-use serde::{Deserialize, Serialize};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -203,76 +201,6 @@ async fn audit_failure_mints_nothing_and_charges_no_quota() {
     assert!(r.b.audit.verify_chain().unwrap() >= 2);
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct LegacyAuditHead {
-    seq: u64,
-    head_hash: [u8; 32],
-}
-
-/// Exact pre-upgrade `AuditLog` writer behavior: reads only `AUDIT_HEAD` once on startup, inserts
-/// `AUDIT_LOG` with `put_json_if_absent` (no conflict retry), and writes `AUDIT_HEAD` without a
-/// top-level `seq` attribute.
-struct LegacyAuditWriter {
-    store: VaultStore,
-    state: Mutex<(bool, HashChain)>,
-}
-
-impl LegacyAuditWriter {
-    fn open(store: VaultStore) -> Self {
-        Self {
-            store,
-            state: Mutex::new((false, HashChain::new())),
-        }
-    }
-
-    fn record(&self, input: AuditInput<'_>, after_insert: impl FnOnce()) -> Result<AuditEvent> {
-        let mut guard = self.state.lock();
-        if !guard.0 {
-            if let Some(head) = self.store.get_json::<LegacyAuditHead>(
-                self.store.ids.vault_kms_audit,
-                "AUDIT_HEAD",
-                "HEAD",
-            )? {
-                guard.1 = HashChain::from_head(head.seq, head.head_hash);
-            }
-            guard.0 = true;
-        }
-        let (next_seq, prev_hash) = guard.1.checked_next()?;
-        let ts_ms = now_ms();
-        let entry_hash = compute_entry_hash(&prev_hash, next_seq, ts_ms, &input);
-        let event = AuditEvent {
-            seq: next_seq,
-            timestamp_ms: ts_ms,
-            tenant: input.tenant.to_owned(),
-            actor: input.actor.to_owned(),
-            action: input.action.to_owned(),
-            target: input.target.to_owned(),
-            outcome: input.outcome.to_owned(),
-            prev_hash_hex: hex_encode(&prev_hash),
-            entry_hash_hex: hex_encode(&entry_hash),
-        };
-        let sk = format!("{next_seq:020}");
-        let tbl = self.store.ids.vault_kms_audit;
-        self.store
-            .put_json_if_absent(tbl, "AUDIT_LOG", &sk, &event, |item| {
-                item.insert("seq".to_owned(), AttributeValue::N(next_seq.to_string()));
-            })?;
-        after_insert();
-        self.store.put_json(
-            tbl,
-            "AUDIT_HEAD",
-            "HEAD",
-            &LegacyAuditHead {
-                seq: next_seq,
-                head_hash: entry_hash,
-            },
-            |_| {},
-        )?;
-        guard.1.commit(next_seq, entry_hash);
-        Ok(event)
-    }
-}
-
 fn kms_encrypt_input(actor: &str) -> AuditInput<'_> {
     AuditInput {
         tenant: "acme",
@@ -280,98 +208,6 @@ fn kms_encrypt_input(actor: &str) -> AuditInput<'_> {
         action: "kms.encrypt",
         target: "key/k1",
         outcome: "ok",
-    }
-}
-
-/// Initialize the legacy pointer as it would exist after the fixture's setup operations.
-fn seed_legacy_head(r: &Replicas) -> u64 {
-    let tail = r.a.svc.audit.list(0, 1024).unwrap().pop();
-    let (seq, head_hash) = tail.map_or((0, contracts::audit::GENESIS_HASH), |event| {
-        (
-            event.seq,
-            model::hex::decode_array_lower(&event.entry_hash_hex, "hash").unwrap(),
-        )
-    });
-    let store = &r.a.svc.store;
-    store
-        .put_json(
-            store.ids.vault_kms_audit,
-            "AUDIT_HEAD",
-            "HEAD",
-            &LegacyAuditHead { seq, head_hash },
-            |_| {},
-        )
-        .unwrap();
-    seq
-}
-
-#[tokio::test]
-async fn delayed_legacy_head_write_between_replica_appends_preserves_chain() {
-    let r = replicas(64).await;
-    let baseline = seed_legacy_head(&r);
-    let store = &r.a.svc.store;
-    let legacy = LegacyAuditWriter::open(store.clone());
-    let first = legacy
-        .record(kms_encrypt_input("legacy"), || {
-            let second = r.a.svc.audit.record(kms_encrypt_input("new-a")).unwrap();
-            assert_eq!(second.seq, baseline + 2);
-        })
-        .unwrap();
-    assert_eq!(first.seq, baseline + 1);
-    let third = r.b.audit.record(kms_encrypt_input("new-b")).unwrap();
-    let fourth = r.a.svc.audit.record(kms_encrypt_input("new-a")).unwrap();
-    assert_eq!((third.seq, fourth.seq), (baseline + 3, baseline + 4));
-    assert_eq!(r.a.svc.audit.verify_chain().unwrap(), fourth.seq);
-    let head: LegacyAuditHead = store
-        .get_json(store.ids.vault_kms_audit, "AUDIT_HEAD", "HEAD")
-        .unwrap()
-        .unwrap();
-    assert_eq!(head.seq, first.seq);
-}
-
-#[tokio::test]
-async fn stale_cached_and_restarted_legacy_writers_fail_without_overwriting() {
-    let r = replicas(64).await;
-    seed_legacy_head(&r);
-    let store = &r.a.svc.store;
-    let legacy = LegacyAuditWriter::open(store.clone());
-    legacy.record(kms_encrypt_input("legacy"), || {}).unwrap();
-    let winner = r.b.audit.record(kms_encrypt_input("new")).unwrap();
-    let before = r.b.audit.list(0, 1024).unwrap();
-    for writer in [legacy, LegacyAuditWriter::open(store.clone())] {
-        let err = writer
-            .record(kms_encrypt_input("stale"), || {})
-            .unwrap_err();
-        assert!(matches!(err, Error::Conflict(_)), "{err:?}");
-    }
-    assert_eq!(r.b.audit.list(0, 1024).unwrap(), before);
-    assert_eq!(r.b.audit.verify_chain().unwrap(), winner.seq);
-}
-
-#[tokio::test]
-async fn new_writer_uses_log_tail_with_legacy_head_ahead_or_behind() {
-    let r = replicas(64).await;
-    let store = &r.a.svc.store;
-    let mut tail = r.a.svc.audit.record(kms_encrypt_input("first")).unwrap();
-    for seq in [tail.seq + 100, 0] {
-        store
-            .put_json(
-                store.ids.vault_kms_audit,
-                "AUDIT_HEAD",
-                "HEAD",
-                &LegacyAuditHead {
-                    seq,
-                    head_hash: [0xee; 32],
-                },
-                |_| {},
-            )
-            .unwrap();
-        let fresh = AuditLog::new(store.clone());
-        let next = fresh.record(kms_encrypt_input("fresh")).unwrap();
-        assert_eq!(next.seq, tail.seq + 1);
-        assert_eq!(next.prev_hash_hex, tail.entry_hash_hex);
-        assert_eq!(fresh.verify_chain().unwrap(), next.seq);
-        tail = next;
     }
 }
 

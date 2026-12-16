@@ -73,7 +73,6 @@ pub struct EventSourceMappingRecord {
     pub namespace: String,
     /// Canonical internal event source ARN.
     pub event_source_arn: String,
-    #[serde(default)]
     pub source: EventSource,
     /// Unqualified target function name.
     pub function_name: String,
@@ -87,7 +86,6 @@ pub struct EventSourceMappingRecord {
     pub enabled: bool,
     pub batch_size: u32,
     pub maximum_batching_window_in_seconds: u32,
-    #[serde(default)]
     pub function_response_types: Vec<FunctionResponseType>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub maximum_concurrency: Option<u32>,

@@ -232,7 +232,6 @@ impl Mutation {
         kv::check_guarded_u64_delta_preflight(
             &pool.store,
             &contracts::ops::quota_dataset_bytes_key(request.dataset),
-            contracts::ops::QUOTA_BASELINE_READY_KEY,
             delta,
         )?;
         let fragments = range::count(request.offset, request.bytes);

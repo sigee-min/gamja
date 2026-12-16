@@ -34,8 +34,6 @@ mod ops_engines;
 mod owner;
 #[path = "integration/pinned_reads.rs"]
 mod pinned_reads;
-#[path = "integration/quota_baseline.rs"]
-mod quota_baseline;
 #[path = "integration/replication.rs"]
 mod replication_integration;
 #[path = "integration/replication_support.rs"]

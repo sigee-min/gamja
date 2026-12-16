@@ -34,7 +34,7 @@ fn read_req(s: &mut std::net::TcpStream) -> Option<String> {
     end.map(|_| String::from_utf8_lossy(&raw).into_owned())
 }
 
-pub(super) fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbeddingProviderSpec {
+pub(super) fn ecfg(url: String, dim: usize) -> EmbeddingProviderSpec {
     EmbeddingProviderSpec {
         provider_id: "http".into(),
         created_at_ms: 0,
@@ -44,14 +44,35 @@ pub(super) fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbeddingProvi
         kind: EmbeddingProviderKind::OpenAiCompatible {
             endpoint_url: url,
             model: "nomic-embed-text".into(),
-            credentials: key.map(|_| contracts::auto_rag::SecretRef {
+            credentials: contracts::auto_rag::SecretRef {
                 secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed".into(),
                 role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-            }),
+            },
         },
     }
 }
 
+pub(super) fn client(
+    spec: EmbeddingProviderSpec,
+    runtime: tokio::runtime::Handle,
+) -> Result<OpenAiCompatible> {
+    OpenAiCompatible::from_spec(
+        spec,
+        runtime,
+        EmbeddingSecrets::fixture(|_| {
+            Ok(transport::id_vault_rpc::ResolvedServiceSecret {
+                value: Zeroizing::new(br#"{"api_key":"sk-test-9876"}"#.to_vec()),
+            })
+        }),
+        "bucket",
+        contracts::auto_rag::SourceOwner {
+            account_id: "team-a".into(),
+            dataset: 1,
+            revision: 1,
+            owner_generation: 2,
+        },
+    )
+}
 fn reply_json(s: &mut std::net::TcpStream, json: &str, close: bool) {
     let c = if close { "Connection: close\r\n" } else { "" };
     let _ = write!(
@@ -92,8 +113,8 @@ fn openai_embedder_checks_response_size_and_json() -> Result<()> {
         )
         .unwrap();
     });
-    let embedder = OpenAiCompatible::from_spec(
-        ecfg(format!("http://{addr}/v1/embeddings"), None, 2),
+    let embedder = client(
+        ecfg(format!("http://{addr}/v1/embeddings"), 2),
         rt.handle().clone(),
     )?;
 
@@ -117,28 +138,21 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
         .unwrap();
     let handle = rt.handle().clone();
     assert!(
-        OpenAiCompatible::from_spec(
-            ecfg(
-                "http://169.254.169.254/meta".into(),
-                Some("sk-secret-1234"),
-                4
-            ),
+        client(
+            ecfg("http://169.254.169.254/meta".into(), 4),
             handle.clone(),
         )
         .is_err()
     );
-    let emb = OpenAiCompatible::from_spec(
-        ecfg(
-            "http://127.0.0.1:8080/v1/embeddings".into(),
-            Some("sk-secret-1234"),
-            4,
-        ),
+    let mut emb = client(
+        ecfg("http://127.0.0.1:8080/v1/embeddings".into(), 4),
         handle.clone(),
     )?;
+    emb.secrets = EmbeddingSecrets::fixture(|_| Err(Error::Unauthorized));
     let dbg = format!("{emb:?}");
-    assert!(!dbg.contains("sk-secret-1234") && dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains("sk-test-9876") && dbg.contains("[REDACTED]"));
     assert!(
-        emb.embed(&["missing resolver"])
+        emb.embed(&["denied secret"])
             .unwrap_err()
             .to_string()
             .contains("CredentialError")
@@ -196,12 +210,8 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
             true,
         );
     });
-    let pinned = OpenAiCompatible::from_spec(
-        ecfg(
-            format!("http://localhost:{}/v1/embeddings", addr.port()),
-            None,
-            2,
-        ),
+    let pinned = client(
+        ecfg(format!("http://localhost:{}/v1/embeddings", addr.port()), 2),
         handle,
     )?
     .with_dns_override(vec![addr])?;
@@ -241,28 +251,10 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream error sk-test-9876"
         );
     });
-    let emb = OpenAiCompatible::from_spec(
-        ecfg(
-            format!("http://{a1}/v1/embeddings"),
-            Some("sk-test-9876"),
-            4,
-        ),
+    let emb = client(
+        ecfg(format!("http://{a1}/v1/embeddings"), 4),
         handle.clone(),
-    )?
-    .with_credentials(
-        EmbeddingSecrets::fixture(|_| {
-            Ok(transport::id_vault_rpc::ResolvedServiceSecret {
-                value: Zeroizing::new(br#"{"api_key":"sk-test-9876"}"#.to_vec()),
-            })
-        }),
-        "bucket",
-        contracts::auto_rag::SourceOwner {
-            account_id: "team-a".into(),
-            dataset: 1,
-            revision: 1,
-            owner_generation: 2,
-        },
-    );
+    )?;
     assert_eq!(
         emb.embed(&["a", "b"])?,
         vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
@@ -293,8 +285,8 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             );
         }
     });
-    let ka = OpenAiCompatible::from_spec(
-        ecfg(format!("http://{a2}/v1/embeddings"), None, 2),
+    let ka = client(
+        ecfg(format!("http://{a2}/v1/embeddings"), 2),
         handle.clone(),
     )?;
     assert_eq!(
@@ -344,8 +336,8 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         let _ = read_req(&mut st);
         let _ = release_timeout_rx.recv();
     });
-    let le = OpenAiCompatible::from_spec(
-        ecfg(format!("http://{a3}/v1/embeddings"), None, 2),
+    let le = client(
+        ecfg(format!("http://{a3}/v1/embeddings"), 2),
         handle.clone(),
     )?;
     let r_err = le.embed(&["r"]).unwrap_err();
@@ -363,9 +355,8 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         le.embed(&["a", "b"]),
         Err(Error::InvalidArgument(_))
     ));
-    let te =
-        OpenAiCompatible::from_spec(ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
-            .with_timeout(Duration::from_millis(80));
+    let te = client(ecfg(format!("http://{a3}/v1/embeddings"), 2), handle)?
+        .with_timeout(Duration::from_millis(80));
     let t_err = te.embed(&["t"]).unwrap_err();
     drop(release_timeout_tx);
     assert!(matches!(t_err, Error::Backend(_)) && t_err.to_string().contains("timed out"));

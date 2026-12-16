@@ -338,7 +338,6 @@ pub struct AsyncInvocationEnvelope {
     pub payload: String,
     pub enqueued_at_ms: u64,
     /// Durable execution admissions in this lifecycle. Zero until the first claim.
-    #[serde(default)]
     pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_attempt_ms: Option<u64>,

@@ -62,7 +62,12 @@ impl EmbeddingSecrets {
         }
     }
 
-    fn token(&self, bucket: &str, source: &SourceOwner, reference: &SecretRef) -> Result<Token> {
+    pub(super) fn token(
+        &self,
+        bucket: &str,
+        source: &SourceOwner,
+        reference: &SecretRef,
+    ) -> Result<Token> {
         reference
             .verify_owner(&source.account_id)
             .map_err(|_| denied())?;
@@ -106,18 +111,6 @@ impl EmbeddingSecrets {
             fetch: Box::new(fetch),
             verify: Box::new(|_, _| Ok(())),
         })
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct Credential {
-    pub reference: SecretRef,
-    pub scope: Option<(Arc<EmbeddingSecrets>, String, SourceOwner)>,
-}
-impl Credential {
-    pub fn resolve(&self) -> Result<Token> {
-        let (client, bucket, source) = self.scope.as_ref().ok_or_else(denied)?;
-        client.token(bucket, source, &self.reference)
     }
 }
 

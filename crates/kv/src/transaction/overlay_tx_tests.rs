@@ -476,3 +476,33 @@ fn multi_writer_group_commit_releases_staging_and_survives_reopen() {
         assert!(snap.get(del_key.as_bytes()).unwrap().is_none());
     }
 }
+
+#[test]
+fn counter_races_reject_the_stale_payload_and_retry_from_committed_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = test_store(dir.path().join("counter.img"), 4 << 20);
+    let stage = |key: &[u8], delta| {
+        let guard = store.begin_overlay_write_wait(COMMIT_TIMEOUT).unwrap();
+        let mut writer = OverlayWriter::new(&store, store.snapshot().unwrap(), guard).unwrap();
+        writer.put(key, b"payload").unwrap();
+        crate::stage_guarded_u64_delta(&mut writer, b"counter", delta).unwrap();
+        writer
+    };
+    for (winner, loser, total) in [(b"a", b"b", 7u64), (b"c", b"d", 17)] {
+        let first = stage(winner, 7);
+        let stale = stage(loser, 3);
+        assert!(first.commit().unwrap());
+        assert!(!stale.commit().unwrap());
+        assert_eq!(
+            store.get(b"counter").unwrap().unwrap().as_slice(),
+            total.to_be_bytes()
+        );
+        assert!(store.get(loser).unwrap().is_none());
+        assert!(stage(loser, 3).commit().unwrap());
+        assert_eq!(
+            store.get(b"counter").unwrap().unwrap().as_slice(),
+            (total + 3).to_be_bytes()
+        );
+        assert_eq!(store.get(loser).unwrap().unwrap().as_slice(), b"payload");
+    }
+}

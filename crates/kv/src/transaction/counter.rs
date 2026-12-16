@@ -69,63 +69,42 @@ fn apply_delta(current: u64, delta: i64) -> u64 {
     }
 }
 
-fn baseline_missing() -> Error {
-    Error::Corruption("durable counter baseline is not initialized".into())
-}
-
-/// Preflight validation for approval-journal mutations whose durable counter update materializes
-/// at checkpoint time: checks any injected accounting fault, verifies the existing counter bytes,
-/// and requires the baseline marker for an absent counter before any journal record is published.
+/// Validate an existing counter and consume injected faults before journal publication.
 pub fn check_guarded_u64_delta_preflight(
     store: &volume::Store,
     key: &[u8],
-    baseline_ready_key: &[u8],
     delta: i64,
 ) -> Result<()> {
     if delta == 0 {
         return Ok(());
     }
     consume_injected_failure(store.id(), key)?;
-    match store.get(key)? {
-        Some(existing) => {
-            let _ = decode_u64_counter(existing.as_slice())?;
-        }
-        None if store.get(baseline_ready_key)?.is_none() => return Err(baseline_missing()),
-        None => {}
+    if let Some(existing) = store.get(key)? {
+        decode_u64_counter(existing.as_slice())?;
     }
     Ok(())
 }
 
 /// Stage a CAS-guarded `u64` big-endian counter delta (`AssertEq(old) + Put(new)`, or
 /// `AssertAbsent + Put(new)` for a first write) inside the same KV transaction as the owning
-/// mutation. An absent counter is a zero baseline only when `baseline_ready_key` exists; the
-/// delta is rejected otherwise so it can never become a delta-only total.
-pub fn stage_guarded_u64_delta(
-    raw: &mut dyn RawKv,
-    key: &[u8],
-    baseline_ready_key: &[u8],
-    delta: i64,
-) -> Result<Option<u64>> {
+/// mutation.
+pub fn stage_guarded_u64_delta(raw: &mut dyn RawKv, key: &[u8], delta: i64) -> Result<Option<u64>> {
     if delta == 0 {
         return Ok(None);
     }
     consume_injected_failure(raw.store_id(), key)?;
-    let new_value = match raw.get(key)? {
+    let current = match raw.get(key)? {
         Some(existing) => {
             let old = decode_u64_counter(existing.as_slice())?;
-            let new = apply_delta(old, delta);
-            raw.assert_eq(key, &old.to_be_bytes())?;
-            new
+            raw.assert_eq(key, existing.as_slice())?;
+            old
         }
         None => {
-            if raw.get(baseline_ready_key)?.is_none() {
-                return Err(baseline_missing());
-            }
-            let new = apply_delta(0, delta);
             raw.assert_absent(key)?;
-            new
+            0
         }
     };
+    let new_value = apply_delta(current, delta);
     raw.put(key, &new_value.to_be_bytes())?;
     Ok(Some(new_value))
 }

@@ -1363,6 +1363,13 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
         first_attempt_ms: Some(1),
         failure: None,
     };
+    let mut value = serde_json::to_value(&queued).unwrap();
+    assert_eq!(
+        serde_json::from_value::<function::record::AsyncInvocationEnvelope>(value.clone()).unwrap(),
+        queued
+    );
+    value.as_object_mut().unwrap().remove("attempt");
+    assert!(serde_json::from_value::<function::record::AsyncInvocationEnvelope>(value).is_err());
     assert!(matches!(
         replica_a.resolve_async_target(&queued).await,
         Err(FunctionError::ResourceNotFound(_))

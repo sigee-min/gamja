@@ -104,7 +104,6 @@ impl Runtime {
             kv::check_guarded_u64_delta_preflight(
                 &self.bound.pool.store,
                 &contracts::ops::quota_dataset_bytes_key(dataset),
-                contracts::ops::QUOTA_BASELINE_READY_KEY,
                 contracts::ops::signed_usage_delta(new_size, old_size),
             )?;
         }

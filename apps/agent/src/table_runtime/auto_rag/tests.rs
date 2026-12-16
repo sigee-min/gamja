@@ -297,6 +297,37 @@ fn open_test_runtime() -> Result<(
     Ok((dir, owner, tr))
 }
 
+fn test_reference() -> contracts::auto_rag::SecretRef {
+    contracts::auto_rag::SecretRef {
+        secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed".into(),
+        role_arn: "arn:gamja:iam::team-a:role/embed".into(),
+    }
+}
+
+fn attach_embedding_fixture(rag: &AutoRagRuntime) {
+    rag.attach_object_reader(Arc::new(CountingObjectReader::new(b"")));
+    rag.secrets
+        .store(Some(crate::table_runtime::EmbeddingSecrets::fixture(
+            |_| {
+                Ok(transport::id_vault_rpc::ResolvedServiceSecret {
+                    value: zeroize::Zeroizing::new(br#"{"api_key":"test"}"#.to_vec()),
+                })
+            },
+        )));
+}
+
+fn publish_dense(rag: &AutoRagRuntime, policy: &AutoRagPolicy) -> Result<()> {
+    let etag = rag
+        .provider("team-a", policy.provider_id.as_deref().unwrap())?
+        .row_etag;
+    rag.publish_policy(
+        policy,
+        UpsertPrecondition::Any,
+        Some(("alice".into(), None, Some(etag))),
+    )?;
+    Ok(())
+}
+
 fn mk_policy(
     id: &str,
     prefix: &str,
@@ -307,6 +338,9 @@ fn mk_policy(
         contracts::embedding::EmbeddingProviderKind,
     )>,
 ) -> AutoRagPolicy {
+    let owner = dense
+        .as_ref()
+        .map(|(rt, _, _)| rt.live_owner("kb").unwrap());
     let spec = dense.map(|(rt, dims, kind)| {
         let spec = contracts::embedding::EmbeddingProviderSpec {
             kind,
@@ -316,15 +350,7 @@ fn mk_policy(
             created_at_ms: 0,
             row_etag: String::new(),
         };
-        rt.install_provider(
-            if spec.credentials().is_some() {
-                "team-a"
-            } else {
-                "local"
-            },
-            spec,
-        )
-        .unwrap()
+        rt.install_provider("team-a", spec).unwrap()
     });
     let mut policy = CreateAutoRagPolicyReq {
         policy_id: id.into(),
@@ -342,6 +368,7 @@ fn mk_policy(
     }
     .into_policy(1_700_000_000_000)
     .expect("valid policy");
+    policy.source_owner = owner;
     policy.provider_dims = spec.map(|s| s.dims);
     policy
 }
@@ -533,6 +560,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
         .expect("tokio runtime");
     let (owner, tr) = open_test_runtime_at(&img)?;
     let rag = tr.auto_rag();
+    attach_embedding_fixture(rag);
     rag.attach_tokio_handle(rt.handle().clone());
 
     let mock = MockEmbedServer::start(vec![0.25, 0.5, 0.75, 1.0], true);
@@ -546,13 +574,13 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: mock.url(),
                 model: "test-embed".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
     let dense_table_id = TableId(9114);
     rag.ensure_table(dense_table_id, &dense_policy)?;
-    rag.upsert_policy(&dense_policy, UpsertPrecondition::Any)?;
+    publish_dense(rag, &dense_policy)?;
 
     let bm25_policy = mk_policy("pol-dlq-bm25", "docs/good", "rag_dlq_bm25", None);
     let bm25_table_id = TableId(9116);
@@ -603,6 +631,7 @@ fn batch_persists_bounded_dlq_for_oversized_metadata_and_recovers_after_reopen()
     drop(owner);
     let (_owner_reopened, tr_reopened) = open_test_runtime_at(&img)?;
     let rag_reopened = tr_reopened.auto_rag();
+    attach_embedding_fixture(rag_reopened);
     rag_reopened.attach_tokio_handle(rt.handle().clone());
 
     let dlq_after_reopen = rag_reopened.list_dlq(None, DLQ_PAGE_SIZE, None)?.entries;
@@ -785,10 +814,10 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_a.url(),
                 model: "embed-model-a".into(),
-                credentials: Some(contracts::auto_rag::SecretRef {
+                credentials: contracts::auto_rag::SecretRef {
                     secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-a".into(),
                     role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                }),
+                },
             },
         )),
     );
@@ -802,10 +831,10 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_b.url(),
                 model: "embed-model-b".into(),
-                credentials: Some(contracts::auto_rag::SecretRef {
+                credentials: contracts::auto_rag::SecretRef {
                     secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-b".into(),
                     role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                }),
+                },
             },
         )),
     );
@@ -820,11 +849,11 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_a.url(),
                 model: "embed-model-unmatched".into(),
-                credentials: Some(contracts::auto_rag::SecretRef {
+                credentials: contracts::auto_rag::SecretRef {
                     secret_arn: "arn:gamja:secretsmanager:us-east-1:team-a:secret:embed-other"
                         .into(),
                     role_arn: "arn:gamja:iam::team-a:role/embed".into(),
-                }),
+                },
             },
         )),
     );
@@ -840,10 +869,16 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
                 })
             },
         )));
-    let (mut pol_a, mut pol_b, mut pol_other) = (pol_a, pol_b, pol_other);
-    for policy in [&mut pol_a, &mut pol_b, &mut pol_other] {
-        policy.source_owner = Some(rag.live_owner(&policy.source_bucket)?);
-    }
+    let secrets = rag.secrets.swap(None);
+    let registry = super::registry::EmbedderRegistry {
+        runtime: rag,
+        policy: &pol_a,
+    };
+    assert!(matches!(
+        registry.resolve("team-a", "pol-dense-a"),
+        Err(Error::Unauthorized)
+    ));
+    rag.secrets.store(secrets);
     let tid_a = TableId(9101);
     let tid_b = TableId(9102);
     let tid_zero = TableId(9103);
@@ -857,14 +892,7 @@ fn multi_policy_event_honors_per_policy_embedder_and_zero_egress_isolation() -> 
             rag.upsert_policy(policy, UpsertPrecondition::Any),
             Err(Error::Unauthorized)
         ));
-        let etag = rag
-            .provider("team-a", policy.provider_id.as_deref().unwrap())?
-            .row_etag;
-        rag.publish_policy(
-            policy,
-            UpsertPrecondition::Any,
-            Some(("alice".into(), None, Some(etag))),
-        )?;
+        publish_dense(rag, policy)?;
     }
     rag.upsert_policy(&pol_zero, UpsertPrecondition::Any)?;
 
@@ -971,6 +999,7 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
         .build()
         .expect("tokio runtime");
     let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    attach_embedding_fixture(rag);
 
     let vec_ok = vec![1.0, 0.0];
     let srv_flaky = MockEmbedServer::start(vec_ok.clone(), true);
@@ -985,7 +1014,7 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_flaky.url(),
                 model: "embed-flaky".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -995,7 +1024,7 @@ fn multi_policy_partial_embedder_failure_isolates_dlq_and_preserves_other_polici
     let tid_zero = TableId(9112);
     rag.ensure_table(tid_dense, &pol_dense)?;
     rag.ensure_table(tid_zero, &pol_zero)?;
-    rag.upsert_policy(&pol_dense, UpsertPrecondition::Any)?;
+    publish_dense(rag, &pol_dense)?;
     rag.upsert_policy(&pol_zero, UpsertPrecondition::Any)?;
 
     // 1. Even with Tokio handle detached (worker_for_policy fails for dense policy),
@@ -1049,6 +1078,12 @@ struct HookedObjectReader {
 }
 
 impl AutoRagObjectReader for HookedObjectReader {
+    fn verified_owner(
+        &self,
+        bucket: &str,
+    ) -> Result<Option<(String, contracts::containers::BucketInstance)>> {
+        CountingObjectReader::new(b"").verified_owner(bucket)
+    }
     fn read_object(
         &self,
         _bucket: &str,
@@ -1071,6 +1106,7 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
         .build()
         .expect("tokio runtime");
     let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    attach_embedding_fixture(rag);
     rag.attach_tokio_handle(rt.handle().clone());
 
     let vec_stay = vec![0.6, 0.8];
@@ -1088,7 +1124,7 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_stay.url(),
                 model: "embed-stay".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1102,7 +1138,7 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_zero.url(),
                 model: "embed-stale-zero".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1116,7 +1152,7 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_del.url(),
                 model: "embed-stale-del".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1127,12 +1163,13 @@ fn policy_updated_to_zero_egress_or_deleted_during_shared_fetch_blocks_stale_egr
     rag.ensure_table(tid_stay, &pol_stay)?;
     rag.ensure_table(tid_zero, &pol_to_zero)?;
     rag.ensure_table(tid_del, &pol_to_del)?;
-    rag.upsert_policy(&pol_stay, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_to_zero, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_to_del, UpsertPrecondition::Any)?;
+    publish_dense(rag, &pol_stay)?;
+    publish_dense(rag, &pol_to_zero)?;
+    publish_dense(rag, &pol_to_del)?;
 
     let rag_hook = Arc::clone(rag);
-    let updated_zero = mk_policy("pol-2-to-zero", "docs/", "rag_fetch_zero", None);
+    let mut updated_zero = mk_policy("pol-2-to-zero", "docs/", "rag_fetch_zero", None);
+    updated_zero.source_owner = Some(rag.live_owner("kb")?);
     rag.attach_object_reader(Arc::new(HookedObjectReader {
         payload: b"# Fetch Race\nPolicy switched to zero-egress or deleted during fetch.".to_vec(),
         on_read: Box::new(move || {
@@ -1208,6 +1245,7 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
         .build()
         .expect("tokio runtime");
     let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    attach_embedding_fixture(rag);
     rag.attach_tokio_handle(rt.handle().clone());
 
     let vec_first = vec![0.8, 0.6];
@@ -1234,7 +1272,7 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_a.url(),
                 model: "embed-first".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1248,7 +1286,7 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_b.url(),
                 model: "embed-stale-b".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1257,8 +1295,8 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
     let tid_b = TableId(9132);
     rag.ensure_table(tid_a, &pol_a)?;
     rag.ensure_table(tid_b, &pol_b)?;
-    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_b, UpsertPrecondition::Any)?;
+    publish_dense(rag, &pol_a)?;
+    publish_dense(rag, &pol_b)?;
 
     assert!(
         rag.enqueue_cloud_event(
@@ -1289,7 +1327,8 @@ fn policy_updated_to_zero_egress_at_dispatch_boundary_blocks_stale_egress() -> R
 
     let (mut_done_tx, mut_done_rx) = std::sync::mpsc::channel::<()>();
     let rag_mut = Arc::clone(rag);
-    let updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
+    let mut updated_b_zero = mk_policy("pol-b-to-zero", "docs/", "rag_mid_b", None);
+    updated_b_zero.source_owner = Some(rag.live_owner("kb")?);
     let mut_thread = std::thread::spawn(move || {
         rag_mut
             .upsert_policy(&updated_b_zero, UpsertPrecondition::Any)
@@ -1340,6 +1379,7 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
         .build()
         .expect("tokio runtime");
     let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    attach_embedding_fixture(rag);
     rag.attach_tokio_handle(rt.handle().clone());
 
     let vec_first = vec![0.8, 0.6];
@@ -1366,7 +1406,7 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_a.url(),
                 model: "embed-first".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1380,7 +1420,7 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv_c.url(),
                 model: "embed-stale-c".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
@@ -1389,8 +1429,8 @@ fn policy_deleted_at_dispatch_boundary_blocks_stale_egress() -> Result<()> {
     let tid_c = TableId(9136);
     rag.ensure_table(tid_a, &pol_a)?;
     rag.ensure_table(tid_c, &pol_c)?;
-    rag.upsert_policy(&pol_a, UpsertPrecondition::Any)?;
-    rag.upsert_policy(&pol_c, UpsertPrecondition::Any)?;
+    publish_dense(rag, &pol_a)?;
+    publish_dense(rag, &pol_c)?;
 
     assert!(
         rag.enqueue_cloud_event(
@@ -1470,6 +1510,7 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
         .build()
         .expect("tokio runtime");
     let rag: &Arc<AutoRagRuntime> = tr.auto_rag();
+    attach_embedding_fixture(rag);
     rag.attach_tokio_handle(rt.handle().clone());
 
     let srv = MockEmbedServer::start(vec![1.0, 0.0], false);
@@ -1483,22 +1524,21 @@ fn revision_fence_blocks_superseded_embedder_before_egress() -> Result<()> {
             contracts::embedding::EmbeddingProviderKind::OpenAiCompatible {
                 endpoint_url: srv.url(),
                 model: "embed-fenced".into(),
-                credentials: None,
+                credentials: test_reference(),
             },
         )),
     );
     let tid = TableId(9141);
     rag.ensure_table(tid, &pol)?;
-    rag.upsert_policy(&pol, UpsertPrecondition::Any)?;
+    publish_dense(rag, &pol)?;
     let pol = rag.get_policy(&pol.policy_id)?.ok_or(Error::NotFound)?;
 
     // Build a worker pinned to the pre-mutation epoch, then mutate the policy to zero-egress.
     let stale_epoch = rag.policy_epoch();
     let stale_worker = rag.worker_for_policy(&pol, stale_epoch)?;
-    rag.upsert_policy(
-        &mk_policy("pol-fenced", "docs/", "rag_fenced", None),
-        UpsertPrecondition::Any,
-    )?;
+    let mut zero = mk_policy("pol-fenced", "docs/", "rag_fenced", None);
+    zero.source_owner = pol.source_owner.clone();
+    rag.upsert_policy(&zero, UpsertPrecondition::Any)?;
 
     let evt = contracts::auto_rag::AutoRagObjectEvent::from_cloud_event(
         &mk_event(

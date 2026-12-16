@@ -28,10 +28,6 @@ fn open_accounted(path: &std::path::Path, create: bool) -> Accounted {
     let fs_db = kv::Database::raw(store.clone(), b"filesystem").unwrap();
     let blob = Arc::new(blob::TestBlob::new(path));
     let fs = if create {
-        // The Pool marks a fresh store's (zero) counter baselines as initialized.
-        store
-            .transaction(|tx| tx.put(contracts::ops::QUOTA_BASELINE_READY_KEY, &[1]))
-            .unwrap();
         let meta = Arc::new(MetadataStore::initialize(meta_db).unwrap());
         FileSystem::initialize(fs_db, DATASET, meta, blob).unwrap()
     } else {

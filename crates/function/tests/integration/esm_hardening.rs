@@ -190,6 +190,21 @@ fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
 }
 
 #[test]
+fn mapping_requires_source_and_response_types() {
+    let mapping = sample_esm("id", "target");
+    let value = serde_json::to_value(&mapping).unwrap();
+    assert_eq!(
+        serde_json::from_value::<EventSourceMappingRecord>(value.clone()).unwrap(),
+        mapping
+    );
+    for key in ["source", "function_response_types"] {
+        let mut incomplete = value.clone();
+        incomplete.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<EventSourceMappingRecord>(incomplete).is_err());
+    }
+}
+
+#[test]
 fn esm_renderer_rejects_wrong_resource_and_inconsistent_stored_scope() {
     let valid = sample_esm("mapping", "fn-a");
     assert!(EventSourceMappingConfiguration::from_record(REGION, valid.clone()).is_ok());
