@@ -40,6 +40,20 @@ pub(super) struct IndexOwner {
 }
 
 impl IndexOwner {
+    pub(super) fn verify_adoption(&self, d: &Descriptor, c: &Container) -> Result<()> {
+        let tables = &self.tables;
+        let instance = c.bucket_instance();
+        if d.intent.mutation != Mutation::Create
+            || owner_source(tables).verified_owner(&c.name, instance)?
+                != Some((d.intent.target.account.clone(), instance))
+        {
+            return Err(Error::Unauthorized);
+        }
+        Publications::new(tables.clone())
+            .verify_adoption(d)
+            .map_err(|_| Error::Unauthorized)
+    }
+
     pub(super) fn runtime(&self) -> Result<Arc<AutoRagRuntime>> {
         if !self.tables.owns_local_ddl() {
             return Err(contracts::auto_rag::auto_index_unsupported_topology());
@@ -215,7 +229,10 @@ impl<'a> Buckets<'a> {
             .dependencies
             .get("bucket")
             .ok_or(Error::Unauthorized)?;
-        let (epoch, record) = self.catalog.bound_parent(scope, intent, id)?;
+        let (epoch, record, bound) = self.catalog.parent(scope, intent, id)?;
+        if !bound && intent.mutation != Mutation::Create {
+            return Err(Error::Unauthorized);
+        }
         let instance = record.container.bucket_instance();
         context.check_bucket_binding(instance)?;
         let index = self.index.as_mut().ok_or_else(changed)?;

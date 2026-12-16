@@ -1,6 +1,7 @@
 //! Signed operations through the ordinary gateway and agent constructors.
 #![cfg(test)]
 
+mod adopted;
 mod kv;
 use crate::cluster;
 use gamja_agent::test_support::replicated_pair;
@@ -155,7 +156,7 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
-    Box::pin(exercise(None)).await
+    Box::pin(exercise(None, false)).await
 }
 
 const CHILD: &str = "STACK_TEST_REPLICA_ROOT";
@@ -164,7 +165,7 @@ const LOST: i32 = 73;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
     if let Some(root) = std::env::var_os(CHILD) {
-        return Box::pin(exercise(Some((root.as_ref(), false)))).await;
+        return Box::pin(exercise(Some((root.as_ref(), false)), false)).await;
     }
     let dir = tempfile::tempdir()?;
     let status = std::process::Command::new(std::env::current_exe()?)
@@ -177,7 +178,7 @@ async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
         .env("TMPDIR", dir.path())
         .status()?;
     assert_eq!(status.code(), Some(LOST));
-    Box::pin(exercise(Some((dir.path(), true)))).await
+    Box::pin(exercise(Some((dir.path(), true)), false)).await
 }
 
 fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
@@ -194,7 +195,7 @@ fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
     Ok(())
 }
 
-async fn exercise(restart: Option<(&std::path::Path, bool)>) -> TestResult {
+async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -> TestResult {
     // Simulate setup taking a full lease term even with fast sync.
     let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
     let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
@@ -231,6 +232,10 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>) -> TestResult {
         "controller_seeds=[{seed:?}]
 pki_dir={pki:?}"
     ))?);
+    if standalone {
+        cfg.cluster = None;
+        cfg.security.tls_dir = Some(pki.clone());
+    }
     let mut single = None;
     let mut pair = None;
     let addr = if let Some((root, promoted)) = restart {
@@ -466,7 +471,7 @@ pki_dir={pki:?}"
         },
     ));
     let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
-    if restart.is_none() {
+    if restart.is_none() && !standalone {
         let (cert, key) = material(PeerRole::Edge, "edge-control")?;
         let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
         let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
@@ -520,6 +525,10 @@ pki_dir={pki:?}"
         .await??;
         Ok(())
     };
+    if standalone {
+        Box::pin(adopted::lifecycle(&api, &state, &drivers, &target)).await?;
+        return shutdown(pair).await;
+    }
     if let Some((root, _)) = restart {
         let graph = lost_graph();
         let node = graph.nodes().values().next().unwrap();

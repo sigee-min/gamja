@@ -125,42 +125,51 @@ impl Catalog {
         intent: &Intent,
         parent_id: &str,
     ) -> Result<(u64, ContainerRecord)> {
+        let (epoch, record, bound) = self.parent(scope, intent, parent_id)?;
+        if !bound {
+            return Err(Error::Unauthorized);
+        }
+        Ok((epoch, record))
+    }
+
+    pub(super) fn parent(
+        &self,
+        scope: &Scope<'_>,
+        intent: &Intent,
+        parent_id: &str,
+    ) -> Result<(u64, ContainerRecord, bool)> {
         intent.validate(scope)?;
         if self.is_follower() {
             return Err(Error::Unauthorized);
         }
         let name = intent.name.as_str();
         contracts::validation::validate_bucket_name(name)?;
-        let (epoch, record) = {
-            let _guard = self.mutation.lock();
-            self.refresh_from_store_locked()?;
-            let control: ControlRecord =
-                decode(&self.records.load(CONTROL_KEY)?.ok_or_else(changed)?)?;
-            let mut record: ContainerRecord = decode(
-                &self
-                    .records
-                    .load(&container_key(Kind::Bucket, name))?
-                    .ok_or_else(changed)?,
-            )?;
-            let c = &record.container;
-            record.phase = Reservation::Policy
-                .reserve(Some(record.phase))
-                .ok_or(Error::Unauthorized)?;
-            if !record.matches_identity(Kind::Bucket, name)
-                || c.bucket_instance_id() != parent_id
-                || c.creation_token.as_deref().is_none_or(str::is_empty)
-                || self.records.load(&binding_key(name))?
-                    != Some(encode(&(
-                        &intent.target.account,
-                        scope.region,
-                        PhysicalId(parent_id.to_owned()),
-                    ))?)
-            {
-                return Err(Error::Unauthorized);
-            }
-            (control.epoch, record)
-        };
-        Ok((epoch, record))
+        let _guard = self.mutation.lock();
+        self.refresh_from_store_locked()?;
+        let control: ControlRecord = decode(&self.records.load(CONTROL_KEY)?.ok_or_else(changed)?)?;
+        let mut record: ContainerRecord = decode(
+            &self
+                .records
+                .load(&container_key(Kind::Bucket, name))?
+                .ok_or_else(changed)?,
+        )?;
+        let c = &record.container;
+        record.phase = Reservation::Policy
+            .reserve(Some(record.phase))
+            .ok_or(Error::Unauthorized)?;
+        if !record.matches_identity(Kind::Bucket, name)
+            || c.bucket_instance_id() != parent_id
+            || c.creation_token.as_deref().is_none_or(str::is_empty)
+        {
+            return Err(Error::Unauthorized);
+        }
+        let binding = self.records.load(&binding_key(name))?;
+        if let Some(raw) = &binding
+            && *raw != encode_binding(intent, scope.region, parent_id)?
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok((control.epoch, record, binding.is_some()))
     }
 }
 

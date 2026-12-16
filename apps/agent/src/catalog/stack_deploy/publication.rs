@@ -90,7 +90,7 @@ fn receipt_key(intent: &Intent, region: &str) -> String {
 #[derive(Debug)]
 pub(crate) enum PublicationFailure {
     FunctionRejected,
-    Expired,
+    Denied,
     Unconfirmed(StateError),
 }
 
@@ -153,6 +153,32 @@ impl Publications {
             id: schema.id,
             t: target,
         })
+    }
+
+    // Called from the participant vote with the deployment header already
+    // reserved. Every journal change, including orphaning, needs that header.
+    pub(in crate::catalog) fn verify_adoption(&self, d: &Descriptor) -> Result<()> {
+        use stack::engine::{DeletionPolicy, ResourceAddr, ResourceKind};
+        let target = &d.intent.target;
+        let db = self.target_db(target)?;
+        let addr = ResourceAddr::new(ResourceKind::Bucket, &d.intent.address.logical);
+        let inventory = Key::Inventory(addr.clone()).sk(target);
+        let (owner, compact) =
+            Key::Owner(ResourceKind::Bucket, d.incarnation.clone()).encode_key(target);
+        let denied = || storage("missing retained bucket adoption");
+        let row = self.settled(&db, &inventory)?.ok_or_else(denied)?;
+        if !matches!(unpack::<Row>(&row)?, Row::Inventory(a, item)
+            if a == addr && item.adopted && item.deletion == DeletionPolicy::Retain
+                && item.id == d.incarnation && item.physical == d.intent.name)
+            || self
+                .settled(&db, &Key::Pending(addr.clone()).sk(target))?
+                .is_some()
+            || self.settled(&db, &owner)?
+                != Some(pack(&db.owner(addr, compact.then_some(&d.incarnation)))?)
+        {
+            return Err(denied());
+        }
+        Ok(())
     }
 
     fn settled(&self, db: &Db<'_>, key: &str) -> Result<Option<Vec<u8>>> {
@@ -421,7 +447,7 @@ impl Publications {
         self.attempt(scope, lease, descriptor, owner)
             .map_err(|failure| match failure {
                 PublicationFailure::FunctionRejected => storage("function publication rejected"),
-                PublicationFailure::Expired => storage("publication authorization expired"),
+                PublicationFailure::Denied => storage("publication authorization denied"),
                 PublicationFailure::Unconfirmed(error) => error,
             })
     }
@@ -532,7 +558,7 @@ impl Publications {
         debug_assert_eq!(req.items.len(), publication_items);
         req.client_request_token = Some(attempt.0);
         let mut voted = None;
-        let mut rejected_expired = false;
+        let mut denied = false;
         #[cfg(test)]
         super::tests::pause(super::tests::Stage::Publication);
         let result = Table2pcCoordinator::publish_before(
@@ -547,7 +573,11 @@ impl Publications {
                     revision_digest: revision_digest.clone(),
                     transaction_digest: reservation.digest,
                 };
-                owner.prepare(voted.insert(p))?;
+                if let Err(error) = owner.prepare(voted.insert(p)) {
+                    denied = intent.address.kind == stack::engine::ResourceKind::AutoIndex
+                        && matches!(error, model::Error::Unauthorized);
+                    return Err(error);
+                }
                 // The header, receipt and all epoch predicates are reserved.
                 // A negative owner vote here is direct evidence of the cause.
                 // The volume still checks validity under its writer lock.
@@ -558,7 +588,7 @@ impl Publications {
                     ));
                 }
                 if now >= deadline {
-                    rejected_expired = true;
+                    denied = true;
                     return Err(model::Error::Unauthorized);
                 }
                 Ok(())
@@ -573,10 +603,10 @@ impl Publications {
                 .ok_or_else(|| storage("publication decision unknown"))?;
             owner.finalize(&p, outcome).map_err(storage)?;
             // A rejected volume stamp, a failed predicate or an ambiguous
-            // delivery alone never proves expiry. Check for a racing publication
+            // delivery alone never proves denial. Check for a racing publication
             // under the original deployment revision after all locks settle.
             if outcome == Outcome::Abort
-                && rejected_expired
+                && denied
                 && evidence.settled()
                 && evidence.reservation.commit_before_ms == Some(deadline)
                 && self.receipt(&db, &h, scope.region, intent)?.is_none()
@@ -585,7 +615,7 @@ impl Publications {
                     current.deployment == h.deployment && current.etag == previous
                 }
             {
-                return Err(PublicationFailure::Expired);
+                return Err(PublicationFailure::Denied);
             }
             if outcome != Outcome::Commit {
                 if function && evidence.settled() {
