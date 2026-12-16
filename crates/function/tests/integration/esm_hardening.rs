@@ -169,6 +169,7 @@ fn sample_fn_record(name: &str, role_arn: &str, timeout_secs: u32) -> FunctionRe
 fn sample_esm(uuid: &str, fn_name: &str) -> EventSourceMappingRecord {
     let now = now_ms();
     EventSourceMappingRecord {
+        destination_config: None,
         namespace: NS.into(),
         uuid: uuid.into(),
         event_source_arn: QUEUE_ARN.into(),

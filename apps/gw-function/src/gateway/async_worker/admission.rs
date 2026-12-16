@@ -77,8 +77,10 @@ pub(super) async fn admit<M: FunctionMetadataStore, C: CodeBundleStore>(
             last_attempt_ms: delivery.last_attempt_ms.unwrap_or_default(),
             source: FailureSource::Async,
         };
-        let on_failure = effective
-            .destination_config
+        let on_failure = envelope
+            .schedule_destination
+            .as_ref()
+            .unwrap_or(&effective.destination_config)
             .on_failure
             .as_ref()
             .map(|dest| {

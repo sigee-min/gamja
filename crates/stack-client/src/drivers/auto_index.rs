@@ -12,6 +12,20 @@ pub(crate) fn check_destroy(record: &DeploymentRecord) -> std::result::Result<()
     {
         return Err(StateError::Storage("Remove autoIndex from the spec and apply before destroying this stack. Destroy cannot disable indexing safely.".into()));
     }
+    let has_s3_trigger = record
+        .inventory()
+        .iter()
+        .any(|(a, item)| a.kind == ResourceKind::Trigger && item.context["kind"] == "s3")
+        || record.pending().iter().any(|(a, p)| {
+            a.kind == ResourceKind::Trigger && p.desired["source"].get("s3").is_some()
+        })
+        || record
+            .retiring()
+            .iter()
+            .any(|((a, _), r)| a.kind == ResourceKind::Trigger && r.old.context["kind"] == "s3");
+    if has_s3_trigger {
+        return Err(StateError::Storage("Remove S3 triggers from the spec and apply before destroying this stack. Notification updates are rejected under destroy.".into()));
+    }
     Ok(())
 }
 fn path(node: &ResourceNode) -> String {

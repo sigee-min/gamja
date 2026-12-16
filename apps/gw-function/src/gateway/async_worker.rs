@@ -536,8 +536,10 @@ async fn handle_failure<M, C>(
         last_attempt_ms: failure.started_ms,
         source: FailureSource::Async,
     };
-    let on_failure = effective
-        .destination_config
+    let on_failure = envelope
+        .schedule_destination
+        .as_ref()
+        .unwrap_or(&effective.destination_config)
         .on_failure
         .as_ref()
         .map(|dest| {

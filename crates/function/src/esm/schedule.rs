@@ -268,7 +268,9 @@ impl ScheduleEventSourcePoller {
         };
         let id = format!("{}-{slot_ms}", mapping.uuid);
         let payload = schedule.wrapped_event(&mapping.event_source_arn, &id, slot_ms)?;
-        let envelope = self.runtime.prepare(mapping, id, payload).await?;
+        let mut envelope = self.runtime.prepare(mapping, id, payload).await?;
+        envelope.schedule_destination =
+            Some(mapping.destination_config.clone().unwrap_or_default());
         let pending = PendingScheduleDispatch {
             slot_ms,
             claimed_at_ms: self.clock.now_ms(),

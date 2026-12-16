@@ -119,6 +119,7 @@ mod tests {
 
     fn record(request: &str, response: &[u8], error: Option<&str>) -> Option<String> {
         let envelope = AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: "id".into(),
             namespace: "root".into(),
             function_name: "test".into(),

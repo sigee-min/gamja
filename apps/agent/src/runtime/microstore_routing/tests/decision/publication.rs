@@ -777,7 +777,9 @@ fn forward_on(
         | wire::Kind::Trigger
         | wire::Kind::AutoIndex => PeerRole::GatewayS3,
         wire::Kind::IamPolicy | wire::Kind::IamRole => PeerRole::Console,
-        wire::Kind::Function | wire::Kind::FunctionCode => PeerRole::GatewayFunction,
+        wire::Kind::Function | wire::Kind::FunctionCode | wire::Kind::EventSourceMapping => {
+            PeerRole::GatewayFunction
+        }
         wire::Kind::KvCluster => PeerRole::GatewayKvstore,
         wire::Kind::RdbDatabase | wire::Kind::RdbRole => PeerRole::GatewayRdb,
         wire::Kind::Table => PeerRole::GatewayTable,

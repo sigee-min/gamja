@@ -282,6 +282,7 @@ async fn expired_fixture(destination: Option<&str>, payload: &str) -> Fixture {
     fixture
         .async_queue
         .enqueue(AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: "expired-req-1".into(),
             namespace: "root".into(),
             function_name: "async-expired".into(),
@@ -705,6 +706,7 @@ async fn filtered_redrive_only_moves_matching_function_and_leaves_others_in_dlq(
     let now = model::time::now_ms();
     for name in ["fn-alpha", "fn-beta"] {
         let env = AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: format!("req-{name}"),
             namespace: "root".into(),
             function_name: name.into(),
@@ -778,6 +780,7 @@ async fn async_invoke_resource_not_found_routes_immediately_to_dlq_without_retry
     fixture
         .async_queue
         .enqueue(AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: "req-missing-fn".into(),
             namespace: "root".into(),
             function_name: "deleted-before-delivery".into(),
@@ -839,6 +842,7 @@ async fn async_invoke_preserves_first_attempt_ms_across_retries_and_resets_on_re
     fixture
         .async_queue
         .enqueue(AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: "req-first-attempt".into(),
             namespace: "root".into(),
             function_name: "fn-first-attempt".into(),
@@ -958,6 +962,7 @@ async fn enqueue_admission(fixture: &Fixture) {
     fixture
         .async_queue
         .enqueue(AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: "admission-test".into(),
             namespace: "root".into(),
             function_name: "admission".into(),
@@ -1235,6 +1240,7 @@ async fn paused_events_cannot_cross_a_function_recreation() {
     for (id, age) in [("retry", 0), ("paused", 0), ("expired", 86_400_000)] {
         queue
             .enqueue(AsyncInvocationEnvelope {
+                schedule_destination: None,
                 request_id: id.into(),
                 namespace: "root".into(),
                 function_name: "admission".into(),

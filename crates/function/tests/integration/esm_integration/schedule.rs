@@ -562,6 +562,7 @@ fn dispatch_for(uuid: &str, slot: u64) -> PendingScheduleDispatch {
         slot_ms: slot,
         claimed_at_ms: slot,
         envelope: AsyncInvocationEnvelope {
+            schedule_destination: None,
             request_id: format!("{uuid}-{slot}"),
             namespace: NS.into(),
             function_name: "scheduled".into(),

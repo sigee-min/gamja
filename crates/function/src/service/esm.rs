@@ -21,6 +21,23 @@ use crate::{
 };
 use model::time::now_ms;
 
+fn destination(
+    config: Option<&crate::record::DestinationConfig>,
+    region: &str,
+    ns: &str,
+) -> FunctionResult<Option<Option<crate::record::DestinationConfig>>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+    if config.on_success.is_some() {
+        return Err(FunctionError::invalid(
+            "Only OnFailure is supported for event source mappings",
+        ));
+    }
+    let validated = crate::aws::validation::validate_destination_config(config, region, ns)?;
+    Ok(Some(validated.on_failure.is_some().then_some(validated)))
+}
+
 impl<M, C, R> FunctionService<M, C, R>
 where
     M: FunctionMetadataStore,
@@ -31,13 +48,13 @@ where
         &self.metadata
     }
 
-    pub(crate) async fn create_event_source_mapping(
+    fn build_esm_create_record(
         &self,
         ns: &str,
         source_arn: String,
         target: FunctionTarget,
         request: CreateEventSourceMappingRequest,
-    ) -> FunctionResult<EventSourceMappingConfiguration> {
+    ) -> FunctionResult<EventSourceMappingRecord> {
         let now = now_ms();
         let is_schedule = source_arn.starts_with("arn:gamja:scheduler:");
         let is_stream = source_arn.starts_with("arn:gamja:table:");
@@ -46,9 +63,8 @@ where
             request.starting_position,
             request.maximum_retry_attempts,
             request.bisect_batch_on_function_error,
-            request.destination_config.as_ref(),
             request.scaling_config.is_some(),
-            is_stream.then_some((&self.region, ns)),
+            is_stream,
         )?;
         let source = if is_schedule {
             if request.batch_size.is_some()
@@ -96,10 +112,6 @@ where
             .and_then(|cfg| cfg.maximum_concurrency);
         validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
         let response_types = normalize_response_types(request.function_response_types);
-
-        // Verify target function (and qualifier, if any) exists.
-        self.resolve(ns, &target).await?;
-
         let fn_arn = function_arn(
             &self.region,
             ns,
@@ -116,6 +128,8 @@ where
             EventSourceMappingState::Disabled
         };
         let record = EventSourceMappingRecord {
+            destination_config: destination(request.destination_config.as_ref(), &self.region, ns)?
+                .flatten(),
             uuid: crate::new_uuid_v4()?,
             namespace: ns.to_owned(),
             event_source_arn: source_arn,
@@ -141,6 +155,19 @@ where
                 self.async_payload_limit(),
             )?;
         }
+        Ok(record)
+    }
+
+    pub(crate) async fn create_event_source_mapping(
+        &self,
+        ns: &str,
+        source_arn: String,
+        target: FunctionTarget,
+        request: CreateEventSourceMappingRequest,
+    ) -> FunctionResult<EventSourceMappingConfiguration> {
+        let record = self.build_esm_create_record(ns, source_arn, target.clone(), request)?;
+        // Verify target function (and qualifier, if any) exists.
+        self.resolve(ns, &target).await?;
         let saved = self.metadata.create_event_source_mapping(record).await?;
         EventSourceMappingConfiguration::from_record(&self.region, saved)
     }
@@ -156,6 +183,138 @@ where
             .await?
             .ok_or_else(|| esm_not_found(uuid))?;
         EventSourceMappingConfiguration::from_record(&self.region, record)
+    }
+
+    fn build_esm_update_record(
+        region: &str,
+        async_payload_limit: usize,
+        ns: &str,
+        current: EventSourceMappingRecord,
+        target: Option<&FunctionTarget>,
+        request: &UpdateEventSourceMappingRequest,
+    ) -> FunctionResult<EventSourceMappingRecord> {
+        let (source_arn, current_target) = current.parsed_arns()?;
+        if current_target.region != region {
+            return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
+        }
+        if matches!(current.source, EventSource::Schedule(_))
+            && (request.batch_size.is_some()
+                || request.maximum_batching_window_in_seconds.is_some()
+                || request.scaling_config.is_some()
+                || request.function_response_types.is_some())
+        {
+            return Err(FunctionError::invalid(
+                "SQS batching and scaling options do not apply to schedules",
+            ));
+        }
+        let old_stream = match &current.source {
+            EventSource::TableStream(s) => Some(s),
+            _ => None,
+        };
+        let is_stream = old_stream.is_some();
+        let stream = crate::aws::esm_types::stream_options(
+            old_stream,
+            request.starting_position,
+            request.maximum_retry_attempts,
+            request.bisect_batch_on_function_error,
+            request.scaling_config.is_some(),
+            is_stream,
+        )?;
+        let enabled = request.enabled.unwrap_or(current.enabled);
+        let batch_size = request.batch_size.unwrap_or(current.batch_size);
+        let batching_window = request
+            .maximum_batching_window_in_seconds
+            .unwrap_or(current.maximum_batching_window_in_seconds);
+        let max_concurrency = match &request.scaling_config {
+            Some(cfg) => cfg.maximum_concurrency,
+            None => current.maximum_concurrency,
+        };
+        validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
+        let response_types = match &request.function_response_types {
+            Some(types) => normalize_response_types(Some(types.clone())),
+            None => current.function_response_types.clone(),
+        };
+        let (function_name, qualifier, fn_arn) = match target {
+            Some(t) => (
+                t.name.clone(),
+                t.qualifier.as_ref().map(ToString::to_string),
+                function_arn(
+                    region,
+                    ns,
+                    &t.name,
+                    t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
+                )
+                .to_gamja_arn(),
+            ),
+            None => (
+                current.function_name.clone(),
+                current.qualifier.clone(),
+                current_target.to_gamja_arn(),
+            ),
+        };
+        let (state, reason) = if enabled {
+            (
+                EventSourceMappingState::Enabled,
+                ESM_STATE_REASON_USER.to_owned(),
+            )
+        } else {
+            (
+                EventSourceMappingState::Disabled,
+                ESM_STATE_REASON_USER.to_owned(),
+            )
+        };
+        let source_arn = source_arn.to_gamja_arn();
+        let mut source = stream.map_or_else(|| current.source.clone(), EventSource::TableStream);
+        match &mut source {
+            EventSource::Schedule(schedule) => {
+                if let Some(input) = &request.input {
+                    schedule.input = input.clone();
+                }
+                if let Some(expr) = &request.schedule_expression
+                    && expr != &schedule.expression
+                {
+                    *schedule = Schedule::new(
+                        expr.clone(),
+                        Some(schedule.timezone.clone()),
+                        Some(schedule.input.clone()),
+                        Some(schedule.flexible_time_window_minutes),
+                        now_ms(),
+                    )?;
+                }
+                schedule.validate_payload(&current.uuid, &source_arn, async_payload_limit)?;
+            }
+            _ if request.input.is_some() || request.schedule_expression.is_some() => {
+                return Err(FunctionError::invalid(
+                    "Schedule options require a schedule EventSourceArn",
+                ));
+            }
+            _ => {}
+        }
+        let destination_config = match destination(request.destination_config.as_ref(), region, ns)?
+        {
+            Some(next) => next,
+            None => current.destination_config,
+        };
+        Ok(EventSourceMappingRecord {
+            destination_config,
+            uuid: current.uuid,
+            namespace: current.namespace,
+            event_source_arn: source_arn,
+            source,
+            function_name,
+            qualifier,
+            function_arn: fn_arn,
+            enabled,
+            batch_size,
+            maximum_batching_window_in_seconds: batching_window,
+            function_response_types: response_types,
+            maximum_concurrency: max_concurrency,
+            state,
+            state_transition_reason: reason,
+            last_processing_result: current.last_processing_result,
+            last_modified_ms: now_ms(),
+            revision_id: crate::new_uuid_v4()?,
+        })
     }
 
     pub(crate) async fn update_event_source_mapping(
@@ -174,120 +333,18 @@ where
                 .get_event_source_mapping(ns, uuid)
                 .await?
                 .ok_or_else(|| esm_not_found(uuid))?;
-            let (source_arn, current_target) = current.parsed_arns()?;
-            if current_target.region != self.region {
-                return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
-            }
-            if matches!(current.source, EventSource::Schedule(_))
-                && (request.batch_size.is_some()
-                    || request.maximum_batching_window_in_seconds.is_some()
-                    || request.scaling_config.is_some()
-                    || request.function_response_types.is_some())
-            {
-                return Err(FunctionError::invalid(
-                    "SQS batching and scaling options do not apply to schedules",
-                ));
-            }
-            let old_stream = match &current.source {
-                EventSource::TableStream(s) => Some(s),
-                _ => None,
-            };
-            let is_stream = old_stream.is_some();
-            let stream = crate::aws::esm_types::stream_options(
-                old_stream,
-                request.starting_position,
-                request.maximum_retry_attempts,
-                request.bisect_batch_on_function_error,
-                request.destination_config.as_ref(),
-                request.scaling_config.is_some(),
-                is_stream.then_some((&self.region, ns)),
+            let current_rev = current.revision_id.clone();
+            let next = Self::build_esm_update_record(
+                &self.region,
+                self.async_payload_limit(),
+                ns,
+                current,
+                target.as_ref(),
+                &request,
             )?;
-            let enabled = request.enabled.unwrap_or(current.enabled);
-            let batch_size = request.batch_size.unwrap_or(current.batch_size);
-            let batching_window = request
-                .maximum_batching_window_in_seconds
-                .unwrap_or(current.maximum_batching_window_in_seconds);
-            let max_concurrency = match &request.scaling_config {
-                Some(cfg) => cfg.maximum_concurrency,
-                None => current.maximum_concurrency,
-            };
-            validate_esm_bounds(batch_size, batching_window, max_concurrency, is_stream)?;
-            let response_types = match &request.function_response_types {
-                Some(types) => normalize_response_types(Some(types.clone())),
-                None => current.function_response_types.clone(),
-            };
-            let (function_name, qualifier, fn_arn) = match &target {
-                Some(t) => (
-                    t.name.clone(),
-                    t.qualifier.as_ref().map(ToString::to_string),
-                    function_arn(
-                        &self.region,
-                        ns,
-                        &t.name,
-                        t.qualifier.as_ref().map(|q| q as &dyn std::fmt::Display),
-                    )
-                    .to_gamja_arn(),
-                ),
-                None => (
-                    current.function_name.clone(),
-                    current.qualifier.clone(),
-                    current_target.to_gamja_arn(),
-                ),
-            };
-            let (state, reason) = if enabled {
-                (
-                    EventSourceMappingState::Enabled,
-                    ESM_STATE_REASON_USER.to_owned(),
-                )
-            } else {
-                (
-                    EventSourceMappingState::Disabled,
-                    ESM_STATE_REASON_USER.to_owned(),
-                )
-            };
-            let source_arn = source_arn.to_gamja_arn();
-            let mut source =
-                stream.map_or_else(|| current.source.clone(), EventSource::TableStream);
-            match &mut source {
-                EventSource::Schedule(schedule) => {
-                    if let Some(input) = &request.input {
-                        schedule.input = input.clone();
-                    }
-                    schedule.validate_payload(
-                        &current.uuid,
-                        &source_arn,
-                        self.async_payload_limit(),
-                    )?;
-                }
-                _ if request.input.is_some() => {
-                    return Err(FunctionError::invalid(
-                        "Input requires a schedule EventSourceArn",
-                    ));
-                }
-                _ => {}
-            }
-            let next = EventSourceMappingRecord {
-                uuid: current.uuid.clone(),
-                namespace: current.namespace.clone(),
-                event_source_arn: source_arn,
-                source,
-                function_name,
-                qualifier,
-                function_arn: fn_arn,
-                enabled,
-                batch_size,
-                maximum_batching_window_in_seconds: batching_window,
-                function_response_types: response_types,
-                maximum_concurrency: max_concurrency,
-                state,
-                state_transition_reason: reason,
-                last_processing_result: current.last_processing_result.clone(),
-                last_modified_ms: now_ms(),
-                revision_id: crate::new_uuid_v4()?,
-            };
             match self
                 .metadata
-                .update_event_source_mapping(next, &current.revision_id)
+                .update_event_source_mapping(next, &current_rev)
                 .await
             {
                 Ok(saved) => {
@@ -417,4 +474,106 @@ where
 
 fn esm_not_found(uuid: &str) -> FunctionError {
     FunctionError::ResourceNotFound(format!("The resource you requested does not exist: {uuid}"))
+}
+
+impl<C: CodeBundleStore, R: FunctionRuntime>
+    FunctionService<crate::store::PlatformFunctionMetadataStore, C, R>
+{
+    /// Plan a signed stack Event Source Mapping mutation using the same request
+    /// validators as ordinary Lambda ESM CRUD, then hand the projection to the
+    /// lease-fenced Agent publication commit.
+    pub async fn publish_stack_esm<F, Fut>(
+        &self,
+        request: crate::aws::router::ClassifiedLambdaRequest,
+        context: &contracts::stack_rpc::mutation::MutationContext,
+        publish: F,
+    ) -> FunctionResult<String>
+    where
+        F: FnOnce(contracts::stack_rpc::function::EsmProjection) -> Fut,
+        Fut: Future<Output = FunctionResult<String>>,
+    {
+        use crate::aws::{esm_router::EsmRoute, router::LambdaRoute};
+        use contracts::stack_rpc::mutation::{Action, Kind};
+        if context.kind != Kind::EventSourceMapping {
+            return Err(FunctionError::invalid("expected EventSourceMapping kind"));
+        }
+        let ns = &context.target.account;
+        let fn_name = &context.name;
+        let expected_source_arn = context
+            .dependencies
+            .get("sourceArn")
+            .ok_or_else(|| FunctionError::invalid("missing sourceArn dependency"))?;
+        let route = request.into_stack_route(self.policy(), context)?;
+        let image = match (route, &context.action) {
+            (
+                LambdaRoute::EventSourceMapping(EsmRoute::Create {
+                    source_arn,
+                    target,
+                    request,
+                }),
+                Action::Create,
+            ) => {
+                if source_arn != *expected_source_arn
+                    || target.name != *fn_name
+                    || target.qualifier.is_some()
+                {
+                    return Err(FunctionError::invalid(
+                        "signed ESM create does not match bound source or function",
+                    ));
+                }
+                let expected_fn_id = context
+                    .dependencies
+                    .get("functionId")
+                    .ok_or_else(|| FunctionError::invalid("missing functionId dependency"))?;
+                let record = self.build_esm_create_record(ns, source_arn, target, request)?;
+                self.metadata
+                    .stack_plan_esm_create(record, expected_fn_id.clone())
+                    .await?
+            }
+            (
+                LambdaRoute::EventSourceMapping(EsmRoute::Update {
+                    uuid,
+                    target: None,
+                    request,
+                }),
+                Action::Update(expected_uuid),
+            ) if uuid == *expected_uuid => {
+                let expected_fn_id = context
+                    .dependencies
+                    .get("functionId")
+                    .ok_or_else(|| FunctionError::invalid("missing functionId dependency"))?;
+                let region = self.region.clone();
+                let limit = self.async_payload_limit();
+                let ns_owned = ns.clone();
+                self.metadata
+                    .stack_plan_esm_update(
+                        ns,
+                        &uuid,
+                        expected_source_arn,
+                        fn_name,
+                        expected_fn_id,
+                        move |current| {
+                            Self::build_esm_update_record(
+                                &region, limit, &ns_owned, current, None, &request,
+                            )
+                        },
+                    )
+                    .await?
+            }
+            (
+                LambdaRoute::EventSourceMapping(EsmRoute::Delete(uuid)),
+                Action::Delete(expected_uuid),
+            ) if uuid == *expected_uuid => {
+                self.metadata
+                    .stack_plan_esm_delete(ns, &uuid, expected_source_arn, fn_name)
+                    .await?
+            }
+            _ => {
+                return Err(FunctionError::invalid(
+                    "unsupported signed EventSourceMapping operation",
+                ));
+            }
+        };
+        publish(image).await
+    }
 }

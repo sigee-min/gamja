@@ -18,6 +18,7 @@ serde_json.workspace = true
 stack = { path = "../stack" }
 tokio = { workspace = true, features = ["rt"] }
 transport = { path = "../transport" }
+xmltree.workspace = true
 
 [dev-dependencies]
 auth = { path = "../auth" }

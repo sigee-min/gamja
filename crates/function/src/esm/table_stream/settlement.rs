@@ -113,19 +113,23 @@ impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
                 mapping_id: m.uuid.clone(),
             },
         };
-        let send = self.stream.destination.as_ref().map(|dest| {
-            || {
-                crate::esm::dispatch_sqs_destination(
-                    self.service.runtime(),
-                    &envelope,
-                    &self.snapshot.settings.role_arn,
-                    30,
-                    dest,
-                    &envelope.payload,
-                    Some(discard.shard),
-                )
-            }
-        });
+        let send = m
+            .destination_config
+            .as_ref()
+            .and_then(|c| c.on_failure.as_ref())
+            .map(|dest| {
+                || {
+                    crate::esm::dispatch_sqs_destination(
+                        self.service.runtime(),
+                        &envelope,
+                        &self.snapshot.settings.role_arn,
+                        30,
+                        &dest.destination,
+                        &envelope.payload,
+                        Some(discard.shard),
+                    )
+                }
+            });
         if matches!(
             self.service
                 .route_failed_event(&envelope, failure, send)

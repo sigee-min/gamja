@@ -74,6 +74,8 @@ pub struct EventSourceMappingRecord {
     /// Canonical internal event source ARN.
     pub event_source_arn: String,
     pub source: EventSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_config: Option<crate::record::DestinationConfig>,
     /// Unqualified target function name.
     pub function_name: String,
     /// Optional qualifier (`"$LATEST"`, published version number, or alias name).
@@ -220,6 +222,5 @@ pub struct TableStream {
     pub positions_initialized: bool,
     pub maximum_retry_attempts: i32,
     pub bisect_batch_on_function_error: bool,
-    pub destination: Option<String>,
     pub drained_shards: std::collections::BTreeSet<String>,
 }

@@ -247,6 +247,66 @@ pub fn lower(
                     resolve(p, &arns)?
                 }
             }
+            K::Trigger => {
+                let fn_logical = desired["function"]
+                    .as_str()
+                    .ok_or_else(|| invalid(path))?
+                    .to_owned();
+                let fn_physical = names[&format!("/functions/{fn_logical}")].1.clone();
+                let fn_arn = arns[&format!("function.{fn_logical}")].clone();
+                desired["function"] = json!(fn_physical);
+                desired["functionArn"] = json!(fn_arn);
+                let is_s3 = desired["source"].get("s3").is_some();
+                if let Some(q) = desired.get("onFailure").and_then(Value::as_str) {
+                    desired["onFailure"] = json!(arns[&format!("queue.{q}")]);
+                } else if !is_s3 {
+                    desired["onFailure"] = json!("default-dlq");
+                }
+                if let Some(sqs) = desired
+                    .pointer_mut("/source/sqs")
+                    .and_then(Value::as_object_mut)
+                {
+                    let q = sqs
+                        .get("queue")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid(path))?
+                        .to_owned();
+                    sqs.insert("queue".into(), json!(names[&format!("/queues/{q}")].1));
+                    sqs.insert("arn".into(), json!(arns[&format!("queue.{q}")]));
+                } else if let Some(s3) = desired
+                    .pointer_mut("/source/s3")
+                    .and_then(Value::as_object_mut)
+                {
+                    let b = s3
+                        .get("bucket")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid(path))?
+                        .to_owned();
+                    s3.insert("bucket".into(), json!(names[&format!("/buckets/{b}")].1));
+                } else if let Some(stream) = desired
+                    .pointer_mut("/source/tableStream")
+                    .and_then(Value::as_object_mut)
+                {
+                    let t = stream
+                        .get("table")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| invalid(path))?
+                        .to_owned();
+                    stream.insert("table".into(), json!(names[&format!("/tables/{t}")].1));
+                } else if let Some(sched) = desired
+                    .pointer_mut("/source/schedule")
+                    .and_then(Value::as_object_mut)
+                {
+                    let parsed = contracts::authz::parse_arn(&fn_arn).map_err(|_| invalid(path))?;
+                    sched.insert(
+                        "arn".into(),
+                        json!(format!(
+                            "arn:gamja:scheduler:{}:{}:schedule/{physical}",
+                            parsed.region, parsed.namespace
+                        )),
+                    );
+                }
+            }
             _ => {}
         }
         let deletion = match desired.get("deletionPolicy").and_then(Value::as_str) {

@@ -1352,6 +1352,7 @@ async fn cross_replica_delete_recreate_fences_stale_invocation_records() {
     );
 
     let mut queued = function::record::AsyncInvocationEnvelope {
+        schedule_destination: None,
         namespace: NS.into(),
         function_name: "recreated-fn".into(),
         function_instance_id: Some(gen1_id.clone()),

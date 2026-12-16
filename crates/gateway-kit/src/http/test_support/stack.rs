@@ -248,7 +248,11 @@ impl ServiceOwner for Boundary {
         assert_eq!(e.account, "root");
         if matches!(
             c.kind,
-            Kind::IamPolicy | Kind::IamRole | Kind::Function | Kind::FunctionCode
+            Kind::IamPolicy
+                | Kind::IamRole
+                | Kind::Function
+                | Kind::FunctionCode
+                | Kind::EventSourceMapping
         ) {
             assert_eq!(
                 e.region,
@@ -265,10 +269,45 @@ impl ServiceOwner for Boundary {
                 {
                     return Ok(ServiceReply::Missing);
                 }
-                Effect::InspectReceipt if matches!(c.kind, Kind::Function | Kind::FunctionCode) => {
+                Effect::InspectReceipt
+                    if matches!(
+                        c.kind,
+                        Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping
+                    ) =>
+                {
                     return match self.functions.lock().get(&c.operation_id) {
                         Some((digest, id)) if digest == &c.intent_digest()? => {
                             Ok(ServiceReply::Published(id.clone()))
+                        }
+                        Some(_) => Err(Error::conflict("operation changed")),
+                        None => Ok(ServiceReply::Missing),
+                    };
+                }
+                Effect::RecoverEsm(uuid)
+                    if c.action == Action::Recover && c.kind == Kind::EventSourceMapping =>
+                {
+                    return match self.functions.lock().get(&c.operation_id) {
+                        Some((digest, id))
+                            if digest == &c.intent_digest()? && id == &uuid =>
+                        {
+                            Ok(ServiceReply::Recovered {
+                                incarnation: id.clone(),
+                                revision: 1,
+                                binding: contracts::stack_rpc::mutation::LiveBinding::EventSourceMapping {
+                                    source_arn: c
+                                        .dependencies
+                                        .get("sourceArn")
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                    function_arn: contracts::authz::Arn::function(
+                                        &e.region,
+                                        &c.target.account,
+                                        &c.name,
+                                        None,
+                                    )
+                                    .to_gamja_arn(),
+                                },
+                            })
                         }
                         Some(_) => Err(Error::conflict("operation changed")),
                         None => Ok(ServiceReply::Missing),
@@ -284,10 +323,17 @@ impl ServiceOwner for Boundary {
                     image.instance.clone(),
                     image.publication(&c, |spec| self.tables.ensure_table(&spec))?,
                 ),
+                Effect::EventSourceMapping(image) => (
+                    image.uuid.clone(),
+                    image.publication(&c, &e.region, |spec| self.tables.ensure_table(&spec))?,
+                ),
                 _ => return Err(Error::Unauthorized),
             };
             self.commit(&e.guards, c.lease.expires_at_ms, actions)?;
-            if matches!(c.kind, Kind::Function | Kind::FunctionCode) {
+            if matches!(
+                c.kind,
+                Kind::Function | Kind::FunctionCode | Kind::EventSourceMapping
+            ) {
                 self.functions
                     .lock()
                     .insert(c.operation_id.clone(), (c.intent_digest()?, id.clone()));

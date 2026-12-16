@@ -327,6 +327,9 @@ pub struct InvocationRecord {
 /// and (with `failure` populated) into `_gamja.function.dlq.<account>` on terminal failure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AsyncInvocationEnvelope {
+    /// Pinned when the scheduler claims a slot, including an explicit default DLQ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_destination: Option<DestinationConfig>,
     pub request_id: String,
     pub namespace: String,
     pub function_name: String,

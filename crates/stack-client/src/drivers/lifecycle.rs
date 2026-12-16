@@ -585,3 +585,66 @@ async fn signed_policy_drift_uses_live_epoch_and_rejects_replacement() {
     deploy(&empty, &state, &drivers).await;
     assert!(live.lock().is_none());
 }
+
+#[tokio::test]
+async fn check_destroy_rejects_s3_triggers_and_allows_esm_triggers() {
+    let state = InMemoryStackState::new();
+    let t = target();
+    let lease = state
+        .acquire_lease(&t, "h", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    // ESM trigger in inventory is allowed under destroy.
+    state
+        .journal(
+            &t,
+            &lease,
+            JournalEntry::Committed {
+                context: json!({"kind": "esm", "function": "worker"}),
+                adopted: false,
+                addr: ResourceAddr::new(ResourceKind::Trigger, "on-sqs"),
+                id: "11111111-1111-4111-8111-111111111111".into(),
+                digest: Digest("d1".into()),
+                physical: "on-sqs".into(),
+                deletion: DeletionPolicy::Delete,
+                deps: vec![],
+                bindings: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let rec = state
+        .commit(&t, &lease, 1, &Digest("s1".into()))
+        .await
+        .unwrap();
+    assert!(check_destroy(&rec).is_ok());
+
+    // S3 trigger in inventory blocks destroy with actionable message.
+    state
+        .journal(
+            &t,
+            &lease,
+            JournalEntry::Committed {
+                context: json!({"kind": "s3", "bucket": "shop-events", "bucketId": "b1"}),
+                adopted: false,
+                addr: ResourceAddr::new(ResourceKind::Trigger, "on-s3"),
+                id: "b1/stack:shop:on-s3".into(),
+                digest: Digest("d2".into()),
+                physical: "on-s3".into(),
+                deletion: DeletionPolicy::Delete,
+                deps: vec![],
+                bindings: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    let rec = state
+        .commit(&t, &lease, 2, &Digest("s2".into()))
+        .await
+        .unwrap();
+    let err = check_destroy(&rec).unwrap_err();
+    assert!(
+        err.to_string().contains("Remove S3 triggers"),
+        "unexpected destroy error: {err}"
+    );
+}
