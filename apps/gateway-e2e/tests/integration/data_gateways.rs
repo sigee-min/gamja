@@ -151,6 +151,20 @@ async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
     Box::pin(exercise(Some((dir.path(), true)))).await
 }
 
+fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
+    let follower = pair.follower().microstore_router();
+    let replicas = follower.shards();
+    for shard in pair.primary().microstore_router().shards().iter() {
+        let runtime = shard.runtime();
+        let committed = runtime.quorum().unwrap().committed_order();
+        runtime.read_fence()?;
+        let replica = &replicas[runtime.shard_id() as usize];
+        assert_eq!(replica.runtime().shard_id(), runtime.shard_id());
+        assert!(replica.runtime().projected_order() >= committed);
+    }
+    Ok(())
+}
+
 async fn exercise(restart: Option<(&std::path::Path, bool)>) -> TestResult {
     let start = now_ms() / 1000 * 1000;
     let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
@@ -290,41 +304,49 @@ pki_dir={pki:?}"
     let log = Arc::new(Log::default());
     use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
     let actor = ActorAuthority::root();
+    let store = authority.authz_store();
     let promoted = matches!(restart, Some((_, true)));
-    let seed_role = |name: &str, actions: &str| -> TestResult {
-        authority.authz_store().upsert_role(&actor,UpsertRoleInput{
-            namespace:"root".into(),name:name.into(),description:None,
-            trust_policy_json:serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":contracts::iam_actions::sts::ASSUME_ROLE}]}).to_string(),
-            inline_policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions,"Resource":"*"}]}).to_string()),
-            attached_policies:vec![],permission_boundary:None,max_session_secs:3600,allow_console_admin:false,enabled:true,
-        })?;
-        Ok(())
-    };
     if promoted {
-        assert!(authority.authz_store().get_namespace("root")?.is_some());
-    } else {
-        authority.authz_store().upsert_namespace(
-            &actor,
-            UpsertNamespaceInput {
-                namespace: "root".into(),
-                display_name: None,
-                description: None,
-                boundary_policy_json: None,
-            },
-        )?;
-        seed_role("driver", "*")?;
-        if restart.is_some() {
-            seed_role("successor", "*")?;
-        }
+        assert!(store.get_namespace("root")?.unwrap().display_name.is_none());
     }
+    let before = store.epoch_pair()?.0;
+    let (namespace, epoch) = store.upsert_namespace(
+        &actor,
+        UpsertNamespaceInput {
+            namespace: "root".into(),
+            display_name: promoted.then(|| "Promoted".into()),
+            description: None,
+            boundary_policy_json: None,
+        },
+    )?;
+    assert_eq!(epoch, before + 1);
+    assert_eq!(store.epoch_pair()?.0, epoch);
+    assert_eq!(
+        namespace.display_name.as_deref(),
+        promoted.then_some("Promoted")
+    );
+    assert_eq!(store.get_namespace("root")?, Some(namespace));
     let edge_addr = edge.addr;
-    let client = async |name: &str| -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
+    let client = async |name: &str,
+                        actions: &str|
+           -> TestResult<(Arc<PublicClient>, Arc<Caller>)> {
         let key=authority.create_static_key(&admin.cookie,&admin.csrf_token,auth::static_key::CreateStaticKeyRequest{
             name:name.into(),description:"driver tests".into(),namespace:None,role_arn:None,
             policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":contracts::iam_actions::sts::ASSUME_ROLE,"Resource":"*"}]}).to_string()),
             expires_at:None,
         }).await?;
         let role = contracts::authz::Arn::iam_role("root", name).to_gamja_arn();
+        assert!(store.get_role("root", name)?.is_none());
+        let before = store.epoch_pair()?.0;
+        let (created, epoch) = store.upsert_role(&actor,UpsertRoleInput{
+            namespace:"root".into(),name:name.into(),description:None,
+            trust_policy_json:serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":contracts::iam_actions::sts::ASSUME_ROLE}]}).to_string(),
+            inline_policy_json:Some(serde_json::json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":actions,"Resource":"*"}]}).to_string()),
+            attached_policies:vec![],permission_boundary:None,max_session_secs:3600,allow_console_admin:false,enabled:true,
+        })?;
+        assert_eq!(epoch, before + 1);
+        assert_eq!(store.epoch_pair()?.0, epoch);
+        assert_eq!(store.get_role("root", name)?, Some(created));
         let session = authority.signing_session(&key.access_key).await?.unwrap();
         let sts = authority
             .assume_role_with_session(
@@ -357,7 +379,7 @@ pki_dir={pki:?}"
             caller,
         ))
     };
-    let (api, caller) = client(if promoted { "successor" } else { "driver" }).await?;
+    let (api, caller) = client(if promoted { "successor" } else { "driver" }, "*").await?;
     let drivers = DriverSet::standard(api.clone());
     let (cert, key) = material(PeerRole::IdVault, "vault-1")?;
     let pool = AgentPool::direct(
@@ -434,7 +456,7 @@ pki_dir={pki:?}"
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
-    let shutdown = async move || -> TestResult {
+    let shutdown = async move |pair: Option<K4ReplicatedAgentPair>| -> TestResult {
         stop.send(true)?;
         http.await??;
         edge.stop().await;
@@ -444,9 +466,7 @@ pki_dir={pki:?}"
         tokio::task::spawn_blocking(move || -> model::Result<()> {
             if let Some(pair) = pair {
                 pair.primary().retire_pending_datasets(256)?;
-                for shard in pair.primary().microstore_router().shards().iter() {
-                    shard.runtime().read_fence()?;
-                }
+                sync_follower(&pair)?;
                 for agent in [pair.primary(), pair.follower()] {
                     k4_storage::assert_zero_residual_storage(
                         agent,
@@ -467,13 +487,17 @@ pki_dir={pki:?}"
         .await??;
         Ok(())
     };
-    if let Some((root, promoted)) = restart {
+    if let Some((root, _)) = restart {
         let graph = lost_graph();
         let node = graph.nodes().values().next().unwrap();
         let idfile = root.join("incarnation");
         if !promoted {
             let (id, _) = publish_lost(&target, &state, &drivers, &log, node).await?;
             model::fs::atomic_write(&idfile, id.as_str().as_bytes(), None)?;
+            // The configured successor boots before its peer can vote on a new-term
+            // barrier. Propagate every commit index so the follower has applied
+            // the publication's 2PC lock releases before the abrupt exit.
+            sync_follower(pair.as_ref().unwrap())?;
             std::process::exit(LOST)
         }
         let id = model::fs::read_text(&idfile, 1024)?;
@@ -502,7 +526,7 @@ pki_dir={pki:?}"
         let delete = apply(&target, &empty, &state, &drivers, &opts).await?;
         assert!(delete.is_success(), "{delete:?}");
         assert!(state.load(&target).await?.inventory().is_empty());
-        return shutdown().await;
+        return shutdown(pair).await;
     }
     let first = apply(&target, &shop, &state, &drivers, &opts).await?;
     assert!(first.is_success(), "{first:?}");
@@ -854,8 +878,11 @@ name="shop-race"
         .await?;
     }
 
-    seed_role("reader", contracts::iam_actions::s3::LIST_BUCKET)?;
-    let reader = DriverSet::standard(client("reader").await?.0);
+    let reader = DriverSet::standard(
+        client("reader", contracts::iam_actions::s3::LIST_BUCKET)
+            .await?
+            .0,
+    );
     let denied = graph(
         r#"apiVersion="stack.gamja.io/v1alpha1"
 name="shop"
@@ -890,7 +917,7 @@ name="shop-second"
     let pending = state.load(&target).await?;
     assert_eq!(pending.pending().len(), 1);
     assert_eq!(pending.pending().keys().next().unwrap().logical, "first");
-    shutdown().await
+    shutdown(pair).await
 }
 
 struct Holder<'a>(&'a StackTarget, Lease, &'a StackRegistryClient);
