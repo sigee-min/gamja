@@ -688,4 +688,238 @@ mod tests {
         }
         Ok(())
     }
+
+    #[cfg(feature = "sigv4")]
+    #[tokio::test]
+    async fn run_authorizer_blocking_maps_eval_and_worker_failures_to_backend_without_running_work()
+    -> Result<()> {
+        use crate::sigv4::{
+            GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
+            VerificationFreshness,
+        };
+        use auth::{
+            sigv4::{SigV4Credentials, SigV4Request, sha256_hex, sign_v4},
+            static_key::CreateStaticKeyRequest,
+        };
+        use contracts::authz::ContextNeeds;
+        use http::{HeaderMap, HeaderValue};
+
+        let fx = setup_fixture().await?;
+        let mut seed_cfg = auth::Config::new("http://127.0.0.1:8080")?;
+        seed_cfg.network.allow_insecure_loopback = true;
+        let seeder = Authority::new(
+            PlatformTableClient::from_unified(Arc::clone(&fx.shield_table)),
+            seed_cfg,
+        )
+        .await?;
+        let allow_policy = r#"{
+            "Version": "2012-10-17",
+            "Statement": [
+                {"Effect": "Allow", "Action": "sqs:GetQueueUrl", "Resource": "arn:aws:sqs:us-east-1:root:orders"},
+                {"Effect": "Allow", "Action": "dynamodb:GetItem", "Resource": "arn:aws:dynamodb:us-east-1:root:table/orders", "Condition": {"StringEquals": {"dynamodb:LeadingKeys": ["k1"]}}}
+            ]
+        }"#;
+        let created = seeder
+            .create_static_key_as_root(CreateStaticKeyRequest {
+                name: "sigv4-eval-backend-test".into(),
+                description: "test".into(),
+                namespace: Some("root".into()),
+                role_arn: None,
+                policy_json: Some(allow_policy.into()),
+                expires_at: None,
+            })
+            .await?;
+        let ak = created.access_key;
+        let sk = created.secret_access_key.expose_secret().to_owned();
+
+        let tracker = Arc::new(SecuritySyncTracker::new(
+            0,
+            super::super::DEFAULT_SECURITY_MAX_STALENESS_MS,
+        ));
+        let (status, sync_res) =
+            sync_authority_security_state(&tracker, &fx.pool, &fx.authority, |records| {
+                fx.authority.replace_quarantine_list(records)
+            });
+        sync_res?;
+        assert!(status.all_ok());
+
+        let authorizer = GatewaySigV4Authorizer::new(
+            "us-east-1",
+            &["sqs"],
+            300,
+            Some(Arc::clone(&fx.authority)),
+        )
+        .with_sync_tracker(tracker);
+
+        let now_secs = 1_700_000_000u64;
+        let amz_date = "20231114T221320Z";
+        let body = b"{}";
+        let payload_hash = sha256_hex(body);
+        let auth_hdr = sign_v4(
+            SigV4Credentials {
+                access_key: &ak,
+                secret_key: &sk,
+                region: "us-east-1",
+                service: "sqs",
+            },
+            "POST",
+            "/",
+            "",
+            &[
+                ("host", "localhost"),
+                (contracts::headers::amz::CONTENT_SHA256, &payload_hash),
+                (contracts::headers::amz::DATE, amz_date),
+            ],
+            amz_date,
+            &payload_hash,
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_static("localhost"));
+        headers.insert(
+            contracts::headers::amz::CONTENT_SHA256,
+            HeaderValue::from_str(&payload_hash).unwrap(),
+        );
+        headers.insert(
+            contracts::headers::amz::DATE,
+            HeaderValue::from_static(amz_date),
+        );
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&auth_hdr).unwrap(),
+        );
+        let verified = authorizer
+            .verify_session_at(
+                SigV4Request {
+                    method: "POST",
+                    path: "/",
+                    query: "",
+                    headers: &headers,
+                    body,
+                },
+                QuarantineMode::AlwaysBlock,
+                now_secs,
+            )
+            .await
+            .expect("valid signed request must authenticate");
+
+        let protected_runs = AtomicUsize::new(0);
+        let run_protected = |res: std::result::Result<(), GatewaySigV4Error>| {
+            if res.is_ok() {
+                protected_runs.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        };
+        let input = |action: &str, resource: &str| SigV4AuthzInput {
+            action: action.to_owned(),
+            resource_arn: resource.to_owned(),
+            deny_message: "caller policy denies operation",
+            ..Default::default()
+        };
+
+        // 1. Healthy allow runs protected work; genuine policy denial returns AccessDenied without work.
+        run_protected(
+            authorizer
+                .authorize_session(
+                    &verified,
+                    input("sqs:GetQueueUrl", "arn:aws:sqs:us-east-1:root:orders"),
+                )
+                .await,
+        )
+        .expect("allowed action must succeed");
+        assert_eq!(protected_runs.load(Ordering::Acquire), 1);
+
+        let denied = run_protected(
+            authorizer
+                .authorize_session(
+                    &verified,
+                    input("sqs:DeleteQueue", "arn:aws:sqs:us-east-1:root:orders"),
+                )
+                .await,
+        )
+        .expect_err("ungranted action must be denied");
+        assert!(
+            matches!(denied, GatewaySigV4Error::AccessDenied(ref m) if m == "caller policy denies operation"),
+            "expected AccessDenied, got {denied:?}"
+        );
+        assert_eq!(protected_runs.load(Ordering::Acquire), 1);
+
+        // 2. Transient evaluation errors (backend failure + saturation) on both CachedDataPlane and
+        //    LiveControlPlane return Backend and never execute protected work.
+        for (mode, expected_substr) in [
+            (1u8, "remote internal service error"),
+            (3u8, "authority backend unavailable"),
+        ] {
+            fx.shield_table
+                .get_item_error_mode
+                .store(mode, Ordering::Release);
+            for freshness in [
+                VerificationFreshness::CachedDataPlane,
+                VerificationFreshness::LiveControlPlane,
+            ] {
+                fx.authority.authorizer().invalidate_cache();
+                let err = run_protected(
+                    authorizer
+                        .authorize_session_with_freshness(
+                            &verified,
+                            input("sqs:GetQueueUrl", "arn:aws:sqs:us-east-1:root:orders"),
+                            freshness,
+                        )
+                        .await,
+                )
+                .expect_err("transient evaluation error must fail closed");
+                assert!(
+                    matches!(err, GatewaySigV4Error::Backend(ref msg) if msg.contains(expected_substr)),
+                    "mode={mode} freshness={freshness:?}: expected Backend containing '{expected_substr}', got {err:?}"
+                );
+            }
+        }
+        assert_eq!(
+            protected_runs.load(Ordering::Acquire),
+            1,
+            "protected work must not run after evaluation failures"
+        );
+
+        // 3. A failed authorization worker (panic inside spawn_blocking) returns Backend without work.
+        fx.shield_table
+            .get_item_error_mode
+            .store(0, Ordering::Release);
+        let worker_err = run_protected(
+            authorizer
+                .authorize_session_with_loader(
+                    &verified,
+                    input(
+                        "dynamodb:GetItem",
+                        "arn:aws:dynamodb:us-east-1:root:table/orders",
+                    ),
+                    Some(
+                        |_: &ContextNeeds| -> std::result::Result<
+                            auth::authz::LazyResourceContext,
+                            GatewaySigV4Error,
+                        > {
+                            panic!("simulated authorization worker crash");
+                        },
+                    ),
+                )
+                .await,
+        )
+        .expect_err("failed authorization worker must fail closed");
+        assert!(
+            matches!(worker_err, GatewaySigV4Error::Backend(ref msg) if msg == "authorization worker failed"),
+            "expected Backend worker failure, got {worker_err:?}"
+        );
+        assert_eq!(protected_runs.load(Ordering::Acquire), 1);
+
+        // 4. Clearing the fault restores normal allow behavior.
+        run_protected(
+            authorizer
+                .authorize_session(
+                    &verified,
+                    input("sqs:GetQueueUrl", "arn:aws:sqs:us-east-1:root:orders"),
+                )
+                .await,
+        )
+        .expect("allowed action must succeed once backend recovers");
+        assert_eq!(protected_runs.load(Ordering::Acquire), 2);
+        Ok(())
+    }
 }

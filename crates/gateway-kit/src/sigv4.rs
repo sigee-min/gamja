@@ -35,6 +35,8 @@ pub enum GatewaySigV4Error {
     Backend(String),
 }
 
+type NoTagLoader = fn(&ContextNeeds) -> Result<LazyResourceContext, GatewaySigV4Error>;
+
 /// Verified SigV4 caller session ready for one or more IAM `Authorizer` checks.
 pub struct VerifiedSigV4Session {
     freshness: VerificationFreshness,
@@ -231,7 +233,7 @@ impl GatewaySigV4Authorizer {
             principal,
             (input, &[], None),
             (None, None),
-            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            None::<NoTagLoader>,
             VerificationFreshness::CachedDataPlane,
         )
         .await
@@ -411,15 +413,7 @@ impl GatewaySigV4Authorizer {
         input: SigV4AuthzInput,
         freshness: VerificationFreshness,
     ) -> Result<(), GatewaySigV4Error> {
-        Self::authorize_actions(
-            verified,
-            input,
-            &[],
-            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
-            freshness,
-            None,
-        )
-        .await
+        Self::authorize_actions(verified, input, &[], None::<NoTagLoader>, freshness, None).await
     }
 
     /// Authorize an already-verified SigV4 session with an optional lazy context loader
@@ -431,7 +425,10 @@ impl GatewaySigV4Authorizer {
         tag_loader: Option<F>,
     ) -> Result<(), GatewaySigV4Error>
     where
-        F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+        F: Fn(&ContextNeeds) -> Result<LazyResourceContext, GatewaySigV4Error>
+            + Send
+            + Sync
+            + 'static,
     {
         self.authorize_session_with_loader_freshness(
             verified,
@@ -452,7 +449,10 @@ impl GatewaySigV4Authorizer {
         freshness: VerificationFreshness,
     ) -> Result<(), GatewaySigV4Error>
     where
-        F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+        F: Fn(&ContextNeeds) -> Result<LazyResourceContext, GatewaySigV4Error>
+            + Send
+            + Sync
+            + 'static,
     {
         Self::authorize_actions(verified, input, &[], tag_loader, freshness, None).await
     }
@@ -473,7 +473,7 @@ impl GatewaySigV4Authorizer {
             verified,
             input,
             equivalent_actions,
-            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            None::<NoTagLoader>,
             verified.freshness,
             None,
         )
@@ -514,7 +514,7 @@ impl GatewaySigV4Authorizer {
             verified,
             input,
             &[],
-            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            None::<NoTagLoader>,
             freshness,
             Some(instance),
         )
@@ -530,7 +530,10 @@ impl GatewaySigV4Authorizer {
         bucket_instance: Option<contracts::containers::BucketInstance>,
     ) -> Result<(), GatewaySigV4Error>
     where
-        F: Fn(&ContextNeeds) -> model::Result<LazyResourceContext> + Send + Sync + 'static,
+        F: Fn(&ContextNeeds) -> Result<LazyResourceContext, GatewaySigV4Error>
+            + Send
+            + Sync
+            + 'static,
     {
         if let Some(principal) = verified.session.authz_principal().cloned() {
             let authorizer = Arc::clone(verified.authority.authorizer());
@@ -581,7 +584,7 @@ impl GatewaySigV4Authorizer {
             Principal::anonymous(),
             (input, &[], None),
             (None, None),
-            None::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>,
+            None::<NoTagLoader>,
             VerificationFreshness::CachedDataPlane,
         )
         .await

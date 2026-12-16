@@ -591,12 +591,19 @@ fn auth_error_response(err: ControlAuthError, req_id: &str) -> Response<Full<Byt
             &msg,
             req_id,
         ),
-        ControlAuthError::Backend(msg) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "InternalError",
-            &msg,
-            req_id,
-        ),
+        ControlAuthError::Backend(msg) => {
+            model::log::error(
+                "gw-kvstore",
+                "authorization backend failure",
+                &[model::log::Field::str("error", &msg)],
+            );
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "InternalError",
+                super::AUTHZ_BACKEND_ERROR_MSG,
+                req_id,
+            )
+        }
     }
 }
 
@@ -654,5 +661,25 @@ mod request_id_tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(parsed["RequestId"], req_id);
+    }
+
+    #[tokio::test]
+    async fn backend_auth_error_returns_500_with_safe_message_and_logs_internal_detail() {
+        let req_id = contracts::RequestId::try_new().unwrap().to_string();
+        let secret = "internal-kvstore-authz-rpc-detail";
+        let capture = model::log::LogCapture::new(model::log::LogLevel::Error);
+        let resp = auth_error_response(ControlAuthError::Backend(secret.into()), &req_id);
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(
+            body.contains(super::super::AUTHZ_BACKEND_ERROR_MSG),
+            "body={body}"
+        );
+        assert!(!body.contains(secret), "body must not leak internal detail");
+        assert!(
+            capture.snapshot().contains(secret),
+            "internal backend error detail must be logged"
+        );
     }
 }
