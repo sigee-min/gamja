@@ -152,6 +152,9 @@ where
         mapping: &EventSourceMappingRecord,
         cancel: &CancellationToken,
     ) -> PollOutcome {
+        if cancel.is_cancelled() {
+            return PollOutcome::Idle;
+        }
         let (region, queue_ns, queue_name) = match parse_queue_arn(&mapping.event_source_arn) {
             Ok(parts) => parts,
             Err(_) => {
@@ -222,6 +225,9 @@ where
         let queue_visibility_secs = self
             .fetch_queue_visibility_timeout(&queue_url, &mapping.event_source_arn, &creds, cancel)
             .await;
+        if cancel.is_cancelled() {
+            return PollOutcome::Idle;
+        }
         let visibility_timeout_secs = queue_visibility_secs
             .unwrap_or(0)
             .max(required_visibility_secs);
@@ -447,6 +453,9 @@ where
         req: ReceiveOnceReq<'_>,
         cancel: &CancellationToken,
     ) -> Result<Vec<SqsWireMessage>, String> {
+        if cancel.is_cancelled() {
+            return Ok(Vec::new());
+        }
         let body = serde_json::to_vec(&json!({
             "QueueUrl": req.queue_url,
             "AttributeNames": ["All"],
@@ -460,6 +469,16 @@ where
 
         let timeout =
             Duration::from_secs(u64::from(req.wait_secs)) + self.config.http_timeout_buffer;
+        // A short-poll ReceiveMessage (`wait_secs == 0`) is a non-blocking stateful lease on SQS:
+        // dropping the future mid-flight after SQS locks messages strands them until
+        // VisibilityTimeout expires. Let an already-dispatched short poll finish and settle its
+        // batch during graceful drain (`force_abort` still aborts the task on hard deadline).
+        let never_cancel = CancellationToken::new();
+        let call_cancel = if req.wait_secs == 0 {
+            &never_cancel
+        } else {
+            cancel
+        };
         let resp = self
             .call_sqs(
                 SqsCall {
@@ -470,7 +489,7 @@ where
                     creds: req.creds,
                     timeout,
                 },
-                cancel,
+                call_cancel,
             )
             .await?;
         let Some(resp) = resp else {
@@ -549,13 +568,18 @@ where
             cancel,
         )
         .await;
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
         let op_name = call.op_name;
         let queue_arn = call.queue_arn;
-        let resp =
-            res.map_err(|e| format!("PROBLEM: SQS {op_name} transport error: {}", e.detail()))?;
+        let resp = match res {
+            Ok(resp) => resp,
+            Err(_) if cancel.is_cancelled() => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "PROBLEM: SQS {op_name} transport error: {}",
+                    e.detail()
+                ));
+            }
+        };
         if resp.status.is_success() {
             return Ok(Some(resp));
         }

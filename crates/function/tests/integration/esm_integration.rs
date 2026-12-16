@@ -563,6 +563,27 @@ fn fast_poller_cfg() -> SqsPollerConfig {
     }
 }
 
+async fn wait_for_delete(
+    notify: &Notify,
+    timeout: Duration,
+    mut ready: impl FnMut() -> bool,
+    msg: &str,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if ready() {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect(msg);
+}
+
 #[tokio::test]
 async fn ac1_esm_crud_cas_duplicate_conflict_and_zero_residual() {
     let (table, store, _, _, _, service) = setup().await;
@@ -736,22 +757,19 @@ async fn ac2_standard_and_fifo_sqs_trigger_and_delete_on_success() {
             fast_supervisor_cfg("replica-1", 4),
         );
 
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let notified = notify_delete.notified();
-                if sqs_state
+        wait_for_delete(
+            &notify_delete,
+            Duration::from_secs(3),
+            || {
+                sqs_state
                     .lock()
                     .deleted
                     .iter()
                     .any(|(q, id)| q == url && id == &msg_id)
-                {
-                    break;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .expect("SQS message should be processed and deleted");
+            },
+            "SQS message should be processed and deleted",
+        )
+        .await;
 
         sup.shutdown(Duration::from_secs(2)).await;
 
@@ -1024,6 +1042,16 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
         vec![poller_a],
         fast_supervisor_cfg("replica-a", 8),
     );
+    // Let replica-a acquire the lease and process at least one message before starting replica-b,
+    // so shutting down replica-a always exercises lease failover rather than stopping the standby.
+    wait_for_delete(
+        &notify_delete,
+        Duration::from_secs(4),
+        || !sqs_state.lock().deleted.is_empty(),
+        "replica-a should acquire lease and process first message",
+    )
+    .await;
+
     let sup_b = EsmSupervisor::spawn(
         Arc::new(store.clone()),
         vec![poller_b],
@@ -1031,32 +1059,24 @@ async fn ac6_multi_replica_lease_caps_concurrency_and_fails_over() {
     );
 
     // Wait for first 4 messages to be processed while both replicas are running
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            let notified = notify_delete.notified();
-            if sqs_state.lock().deleted.len() >= 4 {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("first 4 messages should process");
+    wait_for_delete(
+        &notify_delete,
+        Duration::from_secs(4),
+        || sqs_state.lock().deleted.len() >= 4,
+        "first 4 messages should process",
+    )
+    .await;
 
     // Shut down replica-a; replica-b must take over lease and finish remaining messages
     sup_a.shutdown(Duration::from_secs(2)).await;
 
-    tokio::time::timeout(Duration::from_secs(4), async {
-        loop {
-            let notified = notify_delete.notified();
-            if sqs_state.lock().deleted.len() == 8 {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("replica-b should acquire lease and finish remaining messages");
+    wait_for_delete(
+        &notify_delete,
+        Duration::from_secs(4),
+        || sqs_state.lock().deleted.len() == 8,
+        "replica-b should acquire lease and finish remaining messages",
+    )
+    .await;
 
     sup_b.shutdown(Duration::from_secs(2)).await;
 
@@ -1128,17 +1148,13 @@ async fn ac3_end_to_end_fifo_partial_failure_and_delete_permission_denied() {
         fast_supervisor_cfg("replica-fifo", 2),
     );
 
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            let notified = notify_delete.notified();
-            if sqs_state.lock().deleted.len() >= 2 {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("expected partial delete for m1 and m4");
+    wait_for_delete(
+        &notify_delete,
+        Duration::from_secs(3),
+        || sqs_state.lock().deleted.len() >= 2,
+        "expected partial delete for m1 and m4",
+    )
+    .await;
 
     let mut deleted: Vec<String> = sqs_state
         .lock()

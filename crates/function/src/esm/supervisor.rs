@@ -9,7 +9,10 @@ use crate::ports::{EsmLeaseRequest, EventSourceMappingStore};
 use model::time::{Clock, SystemClock};
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
+    pin::Pin,
     sync::Arc,
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
@@ -67,6 +70,17 @@ impl AbortOnDrop {
 
     fn is_finished(&self) -> bool {
         self.0.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    fn poll_join(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let Some(handle) = self.0.as_mut() else {
+            return Poll::Ready(());
+        };
+        if Pin::new(handle).poll(cx).is_ready() {
+            self.0 = None;
+            return Poll::Ready(());
+        }
+        Poll::Pending
     }
 
     async fn join(mut self) {
@@ -201,18 +215,105 @@ async fn supervise_loop<S>(
         start_draining(key, worker, true, &mut state.draining);
     }
 
+    shutdown_drain(&store, &config, &mut state, &clock, timeout).await;
+}
+
+async fn wait_any_worker(workers: &mut [DrainingWorker]) -> usize {
+    std::future::poll_fn(|cx| {
+        for (idx, worker) in workers.iter_mut().enumerate() {
+            if worker.handle.poll_join(cx).is_ready() {
+                return Poll::Ready(idx);
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+async fn renew_draining_worker<S: EventSourceMappingStore>(
+    store: &Arc<S>,
+    owner_id: &str,
+    lease_ttl_ms: u64,
+    clock: &Arc<dyn Clock>,
+    worker: &mut DrainingWorker,
+) {
+    let now = clock.now_ms();
+    if !worker.release_lease || now >= worker.lease_expires_at_ms {
+        return;
+    }
+    match store
+        .acquire_or_renew_esm_lease(EsmLeaseRequest {
+            namespace: &worker.namespace,
+            uuid: &worker.uuid,
+            owner: owner_id,
+            now_ms: now,
+            ttl_ms: lease_ttl_ms,
+        })
+        .await
+    {
+        Ok(Some(fresh)) => {
+            let expires_at = now.saturating_add(lease_ttl_ms);
+            worker.lease_expires_at_ms = expires_at;
+            let _ = worker.config_tx.send(WorkerState {
+                record: fresh,
+                lease_expires_at_ms: expires_at,
+            });
+        }
+        Ok(None) => {
+            worker.release_lease = false;
+        }
+        Err(err) => {
+            model::log::warn(
+                COMPONENT,
+                "failed to renew draining ESM lease",
+                &[
+                    model::log::Field::str("uuid", &worker.uuid),
+                    model::log::Field::str("error", err.detail()),
+                ],
+            );
+            if clock.now_ms() >= worker.lease_expires_at_ms {
+                worker.release_lease = false;
+            }
+        }
+    }
+}
+
+async fn shutdown_drain<S: EventSourceMappingStore>(
+    store: &Arc<S>,
+    config: &EsmSupervisorConfig,
+    state: &mut SupervisorState,
+    clock: &Arc<dyn Clock>,
+    timeout: Duration,
+) {
     let deadline = Instant::now() + timeout;
-    let mut remaining_workers: Vec<DrainingWorker> = state.draining.into_values().collect();
-    remaining_workers.sort_by(|a, b| (&a.namespace, &a.uuid).cmp(&(&b.namespace, &b.uuid)));
-    let mut forced = false;
-    for mut worker in remaining_workers.drain(..) {
-        if !forced
-            && Instant::now() < deadline
-            && tokio::time::timeout_at(deadline, worker.handle.join_mut())
-                .await
-                .is_ok()
-        {
-            if worker.release_lease && Instant::now() < deadline {
+    let mut remaining: Vec<DrainingWorker> = state.draining.drain().map(|(_, w)| w).collect();
+    remaining.sort_by(|a, b| (&a.namespace, &a.uuid).cmp(&(&b.namespace, &b.uuid)));
+    let half_ttl = state.lease_ttl_ms / 2;
+    let now_ms = clock.now_ms();
+    let needs_immediate_renew = remaining
+        .iter()
+        .any(|w| w.release_lease && now_ms.saturating_add(half_ttl) >= w.lease_expires_at_ms);
+    let mut next_renew = if needs_immediate_renew {
+        Instant::now()
+    } else {
+        Instant::now() + config.reconcile_interval
+    };
+
+    'drain: while !remaining.is_empty() && Instant::now() < deadline {
+        let tick = next_renew.min(deadline);
+        let finished_idx = tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(deadline) => break 'drain,
+            idx = wait_any_worker(&mut remaining) => Some(idx),
+            () = tokio::time::sleep_until(tick) => None,
+        };
+
+        if let Some(idx) = finished_idx {
+            let worker = remaining.remove(idx);
+            if worker.release_lease {
+                if Instant::now() >= deadline {
+                    break 'drain;
+                }
                 let release_fut =
                     store.release_esm_lease(&worker.namespace, &worker.uuid, &config.owner_id);
                 if tokio::time::timeout_at(deadline, release_fut)
@@ -224,21 +325,40 @@ async fn supervise_loop<S>(
                         "timed out releasing ESM lease during shutdown",
                         &[model::log::Field::str("uuid", &worker.uuid)],
                     );
-                    forced = true;
-                    state.force_abort.cancel();
+                    break 'drain;
                 }
             }
-            continue;
+        } else {
+            for worker in &mut remaining {
+                if tokio::time::timeout_at(
+                    deadline,
+                    renew_draining_worker(
+                        store,
+                        &config.owner_id,
+                        state.lease_ttl_ms,
+                        clock,
+                        worker,
+                    ),
+                )
+                .await
+                .is_err()
+                {
+                    break 'drain;
+                }
+            }
+            next_renew = Instant::now() + config.reconcile_interval;
         }
-        if !forced {
-            forced = true;
-            state.force_abort.cancel();
-        }
-        if tokio::time::timeout(FORCE_ABORT_GRACE, worker.handle.join_mut())
-            .await
-            .is_err()
-        {
-            worker.handle.abort_and_join().await;
+    }
+
+    if !remaining.is_empty() {
+        state.force_abort.cancel();
+        for mut worker in remaining {
+            if tokio::time::timeout(FORCE_ABORT_GRACE, worker.handle.join_mut())
+                .await
+                .is_err()
+            {
+                worker.handle.abort_and_join().await;
+            }
         }
     }
 }
@@ -403,43 +523,7 @@ async fn reconcile_once<S>(
         }
 
         if let Some(worker) = draining.get_mut(&key) {
-            if worker.release_lease && now < worker.lease_expires_at_ms {
-                match store
-                    .acquire_or_renew_esm_lease(EsmLeaseRequest {
-                        namespace: &ns,
-                        uuid: &uuid,
-                        owner: &config.owner_id,
-                        now_ms: now,
-                        ttl_ms: lease_ttl_ms,
-                    })
-                    .await
-                {
-                    Ok(Some(fresh)) => {
-                        let expires_at = now.saturating_add(lease_ttl_ms);
-                        worker.lease_expires_at_ms = expires_at;
-                        let _ = worker.config_tx.send(WorkerState {
-                            record: fresh,
-                            lease_expires_at_ms: expires_at,
-                        });
-                    }
-                    Ok(None) => {
-                        worker.release_lease = false;
-                    }
-                    Err(err) => {
-                        model::log::warn(
-                            COMPONENT,
-                            "failed to renew draining ESM lease",
-                            &[
-                                model::log::Field::str("uuid", &uuid),
-                                model::log::Field::str("error", err.detail()),
-                            ],
-                        );
-                        if clock.now_ms() >= worker.lease_expires_at_ms {
-                            worker.release_lease = false;
-                        }
-                    }
-                }
-            }
+            renew_draining_worker(store, &config.owner_id, lease_ttl_ms, clock, worker).await;
             continue;
         }
 
