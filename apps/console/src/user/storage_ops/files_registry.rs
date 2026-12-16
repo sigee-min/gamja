@@ -114,13 +114,9 @@ impl UserOpsService {
         req: CreateRepositoryRequest,
     ) -> ApiResult<Value> {
         oci_repo(&req.repository)?;
-        self.require_authz(
-            auth,
-            "registry:Push",
-            &format!("arn:gamja:registry:::repository/{}", req.repository),
-            "registry push denied",
-        )
-        .await?;
+        let repo_arn = self.registry_repo_arn(auth, &req.repository).await?;
+        self.require_authz(auth, "registry:Push", &repo_arn, "registry push denied")
+            .await?;
         let Some(port) = self.user_registry.clone() else {
             return Ok(serde_json::json!({
                 "configured": false,
@@ -434,5 +430,163 @@ mod tests {
             )
             .unwrap();
         assert_eq!(moved_bytes, b"classified");
+    }
+
+    #[tokio::test]
+    async fn create_repository_emits_scoped_registry_arn_and_rejects_unscoped_or_mismatched_scope()
+    {
+        use crate::shared::auth_gate::{AUTHORIZATION_TRACE, AuthorizationTrace};
+        use crate::user_ops::tests::test_user_ops_with_authority;
+
+        let mut cfg = Config::new("http://127.0.0.1:33337").unwrap();
+        cfg.network.allow_insecure_loopback = true;
+        let authority = Authority::new(test_tables(), cfg).await.unwrap();
+        let ops = test_user_ops_with_authority(authority.clone()).with_registry(None, "eu-west-1");
+        let actor = ActorAuthority::root();
+        authority
+            .authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: "acme".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+
+        let make_caller = |role_name: &str, resource: &str| {
+            let policy_json = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"registry:Push","Resource":"{resource}"}}]}}"#
+            );
+            authority
+                .authz_store()
+                .upsert_role(
+                    &actor,
+                    UpsertRoleInput {
+                        namespace: "acme".into(),
+                        name: role_name.into(),
+                        description: None,
+                        trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Principal":"*","Action":"sts:AssumeRole"}]}"#.into(),
+                        attached_policies: Vec::new(),
+                        inline_policy_json: Some(policy_json),
+                        permission_boundary: None,
+                        max_session_secs: 3600,
+                        allow_console_admin: false,
+                        enabled: true,
+                    },
+                )
+                .unwrap();
+            let principal = Principal::authenticated(AuthenticatedPrincipalSpec {
+                kind: PrincipalKind::RoleSession,
+                arn: format!("arn:gamja:iam::acme:role/{role_name}"),
+                namespace: "acme".into(),
+                userid: role_name.into(),
+                role_name: Some(role_name.into()),
+                role_session_name: Some(role_name.into()),
+                source_identity: None,
+                issuer: Some("https://idp".into()),
+                sub: Some(role_name.into()),
+                aud: Vec::new(),
+                tags: BTreeMap::new(),
+                transitive_tag_keys: Vec::new(),
+                claims: BTreeMap::new(),
+                auth_method: AuthMethod::OidcCookie,
+                expires_at: None,
+                revocation_epoch: None,
+                scim_active: true,
+                access_key_id: None,
+                service_account_id: None,
+                peer_node_id: None,
+            })
+            .unwrap();
+            UserHttpAuth {
+                principal: role_name.into(),
+                cookie: String::new(),
+                csrf_token: String::new(),
+                signing_access_key: None,
+                signing_credential: None,
+                authz_principal: Some(principal),
+            }
+        };
+
+        let exact = make_caller(
+            "repo-exact",
+            "arn:gamja:registry:eu-west-1:acme:repository/team/app",
+        );
+        let trace = Arc::new(parking_lot::Mutex::new(AuthorizationTrace::default()));
+        let res = AUTHORIZATION_TRACE
+            .scope(trace.clone(), async {
+                ops.create_repository(
+                    &exact,
+                    CreateRepositoryRequest {
+                        repository: "team/app".into(),
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(res["configured"], false);
+        assert_eq!(
+            trace.lock().checks,
+            vec![(
+                "registry:Push".to_owned(),
+                "arn:gamja:registry:eu-west-1:acme:repository/team/app".to_owned(),
+                None,
+            )]
+        );
+
+        for (role_name, resource) in [
+            (
+                "repo-other-region",
+                "arn:gamja:registry:us-east-1:acme:repository/team/app",
+            ),
+            (
+                "repo-other-ns",
+                "arn:gamja:registry:eu-west-1:root:repository/team/app",
+            ),
+            ("repo-legacy", "arn:gamja:registry:::repository/team/app"),
+            ("repo-legacy-wc", "arn:gamja:registry:::repository/*"),
+            (
+                "repo-no-ns",
+                "arn:gamja:registry:eu-west-1::repository/team/app",
+            ),
+            (
+                "repo-no-region",
+                "arn:gamja:registry::acme:repository/team/app",
+            ),
+        ] {
+            let caller = make_caller(role_name, resource);
+            let err = ops
+                .create_repository(
+                    &caller,
+                    CreateRepositoryRequest {
+                        repository: "team/app".into(),
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, UserApiError::Forbidden("registry push denied")),
+                "{role_name} must be denied, got {err:?}"
+            );
+        }
+
+        let unscoped_ops = test_user_ops_with_authority(authority.clone()).with_registry(None, "");
+        let wc = make_caller("repo-wc", "arn:gamja:registry:*:*:repository/*");
+        assert!(matches!(
+            unscoped_ops
+                .create_repository(
+                    &wc,
+                    CreateRepositoryRequest {
+                        repository: "team/app".into(),
+                    },
+                )
+                .await
+                .unwrap_err(),
+            UserApiError::Forbidden("registry push denied")
+        ));
     }
 }

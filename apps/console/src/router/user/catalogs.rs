@@ -102,8 +102,9 @@ impl UserRouterState {
                 if action != rag::LIST {
                     validate_provider_id(id)?;
                 }
-                let (account, _) =
-                    super::events_stream::resolve_caller_scope(&self.authority, auth).await?;
+                let account =
+                    crate::shared::auth_gate::resolve_caller_namespace(&self.authority, auth)
+                        .await?;
                 let arn = contracts::authz::Arn::rag_provider(&self.function_region, &account, id)
                     .to_gamja_arn();
                 crate::shared::auth_gate::require_authorized(

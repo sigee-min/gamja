@@ -186,8 +186,8 @@ impl FunctionClient<'_> {
                 ensure_security_fresh(&self.router.cfg.security_sync)?;
                 let authority = &self.router.authority;
                 let auth = self.ctx.auth;
-                let (_, namespace) =
-                    super::events_stream::resolve_caller_scope(authority, auth).await?;
+                let namespace =
+                    crate::shared::auth_gate::resolve_caller_namespace(authority, auth).await?;
                 let filter: ListDeadLettersRequest = parse_json(body)?;
                 let name = filter.function.as_deref().unwrap_or("*");
                 let resource = Arn::function(self.region, &namespace, name, None).to_gamja_arn();

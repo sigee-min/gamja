@@ -55,6 +55,7 @@ pub struct UserOpsService {
     pub(crate) endpoints: UserEndpointsResponse,
     pub(crate) function_http: transport::http_client::HttpClient,
     pub(crate) kv: Option<crate::user::kv::Gateway>,
+    pub(crate) registry_region: String,
     pub(crate) rdb_region: String,
     pub(crate) rdb_allow_insecure_http: bool,
     pub(crate) public_origin: String,
@@ -114,6 +115,7 @@ impl UserOpsService {
             )?,
             endpoints,
             kv: None,
+            registry_region: crate::config::default_region(),
             rdb_region: "us-east-1".to_owned(),
             rdb_allow_insecure_http: false,
             public_origin,
@@ -179,9 +181,20 @@ impl UserOpsService {
     pub fn with_registry(
         mut self,
         registry: Option<Arc<dyn crate::user_storage::registry::Registry>>,
+        region: impl Into<String>,
     ) -> Self {
         self.user_registry = registry;
+        self.registry_region = region.into();
         self
+    }
+
+    pub(crate) async fn registry_repo_arn(
+        &self,
+        auth: &crate::router::user::UserHttpAuth,
+        repo: &str,
+    ) -> ApiResult<String> {
+        let ns = crate::shared::auth_gate::resolve_caller_namespace(&self.authority, auth).await?;
+        Ok(contracts::authz::Arn::registry_repo(&self.registry_region, &ns, repo).to_gamja_arn())
     }
 
     pub fn endpoints(&self) -> &UserEndpointsResponse {

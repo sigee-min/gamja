@@ -28,6 +28,7 @@ pub fn validate_sts_session_name(session_name: &str) -> Result<()> {
 /// Validate the resource segment of an ARN according to its canonical service.
 pub(super) fn validate_resource_by_service(
     service: &str,
+    region: &str,
     namespace: &str,
     resource: &str,
 ) -> Result<()> {
@@ -164,6 +165,11 @@ pub(super) fn validate_resource_by_service(
             }
         }
         "registry" => {
+            if region.is_empty() || namespace.is_empty() {
+                return Err(Error::InvalidArgument(
+                    "Registry/ECR ARN requires region and namespace".into(),
+                ));
+            }
             if resource == "catalog" {
                 return Ok(());
             }

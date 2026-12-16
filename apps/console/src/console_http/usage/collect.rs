@@ -22,6 +22,7 @@ pub(super) struct UsageCollectContext<'a> {
     pub(super) user_catalog: Option<&'a dyn UserCatalog>,
     pub(super) user_files: Option<&'a dyn UserStorage>,
     pub(super) user_registry: Option<&'a dyn UserRegistry>,
+    pub(super) registry_region: &'a str,
     pub(super) access: &'a Access,
     pub(super) identity: Option<&'a Identity>,
     pub(super) can_catalog_registry: bool,
@@ -186,8 +187,7 @@ fn filter_registry_space(space: &mut StorageSpaceUsage, ctx: &UsageCollectContex
         return false;
     }
     let repo_name = non_empty_name_or_id(space);
-    let (can_pull, can_write) =
-        registry_repo_access(ctx.user_registry, ctx.access, ctx.identity, repo_name);
+    let (can_pull, can_write) = registry_repo_access(ctx, repo_name);
     if !can_pull {
         return false;
     }
@@ -224,27 +224,22 @@ fn has_full_share_read(access: &Access, share_id: &str) -> bool {
     access.covers_share_read(share_id)
 }
 
-fn registry_repo_access(
-    registry: Option<&dyn UserRegistry>,
-    access: &Access,
-    identity: Option<&Identity>,
-    repo: &str,
-) -> (bool, bool) {
-    if let Some(port) = registry {
-        let grants = identity.map_or_else(all_registry_grants, |id| port.grants(id, Some(repo)));
-        let role_allows = |action: &str| {
-            identity.is_none() || access.registry_only || access.allows_registry(action, repo)
-        };
-        let can_pull = grants.pull && role_allows("pull");
-        let can_push = grants.push && role_allows("push");
-        let can_delete = grants.delete && role_allows("delete");
-        (can_pull, can_push || can_delete)
-    } else {
-        let can_pull = access.allows_registry("pull", repo);
-        let can_write =
-            access.allows_registry("push", repo) || access.allows_registry("delete", repo);
-        (can_pull, can_write)
-    }
+fn registry_repo_access(ctx: &UsageCollectContext<'_>, repo: &str) -> (bool, bool) {
+    let allows = |action| {
+        ctx.access
+            .allows_registry(ctx.registry_region, action, repo)
+    };
+    let Some(port) = ctx.user_registry else {
+        return (allows("pull"), allows("push") || allows("delete"));
+    };
+    let grants = ctx
+        .identity
+        .map_or_else(all_registry_grants, |id| port.grants(id, Some(repo)));
+    let role = |action| ctx.identity.is_none() || ctx.access.registry_only || allows(action);
+    (
+        grants.pull && role("pull"),
+        (grants.push && role("push")) || (grants.delete && role("delete")),
+    )
 }
 
 #[cfg(test)]
@@ -338,6 +333,7 @@ mod tests {
             user_catalog: Some(&catalog),
             user_files: None,
             user_registry: None,
+            registry_region: "us-east-1",
             access: &access,
             identity: None,
             can_catalog_registry: true,
@@ -387,6 +383,7 @@ mod tests {
             user_catalog: None,
             user_files: None,
             user_registry: None,
+            registry_region: "us-east-1",
             access: &access,
             identity: None,
             can_catalog_registry: true,

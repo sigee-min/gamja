@@ -62,15 +62,13 @@ impl ConsoleHttpHandler {
             None => BTreeMap::new(),
         };
 
-        let can_catalog_registry = if let Some(reg) = &self.user_registry {
-            let role_allows = access.registry_only || access.allows_registry("catalog", "*");
-            let grants_allow = identity
-                .as_ref()
-                .is_none_or(|id| reg.grants(id, None).catalog);
-            role_allows && grants_allow
-        } else {
-            access.allows_registry("catalog", "*")
-        };
+        let role_catalog = access.allows_registry(&self.registry_region, "catalog", "*");
+        let can_catalog_registry = self.user_registry.as_ref().map_or(role_catalog, |reg| {
+            (access.registry_only || role_catalog)
+                && identity
+                    .as_ref()
+                    .is_none_or(|id| reg.grants(id, None).catalog)
+        });
 
         // Pass only target names (never identity claims) so providers avoid scanning
         // unauthorized buckets/shares when catalog/files ports are wired.
@@ -98,6 +96,7 @@ impl ConsoleHttpHandler {
         let user_catalog = self.user_catalog.clone();
         let user_files = self.user_files.clone();
         let user_registry = self.user_registry.clone();
+        let registry_region = self.registry_region.clone();
 
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
             let _permit = permit;
@@ -106,6 +105,7 @@ impl ConsoleHttpHandler {
                 user_catalog: user_catalog.as_deref(),
                 user_files: user_files.as_deref(),
                 user_registry: user_registry.as_deref(),
+                registry_region: &registry_region,
                 access: &access,
                 identity: identity.as_ref(),
                 can_catalog_registry,

@@ -163,6 +163,7 @@ fn build_handler(auth: Arc<Authority>, storage: Arc<MemFileStorage>) -> ConsoleH
         user_usage: None,
         uploads: None,
         user_registry: None,
+        registry_region: "us-east-1".into(),
     }
 }
 

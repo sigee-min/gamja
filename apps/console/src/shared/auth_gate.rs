@@ -9,6 +9,8 @@ use auth::{
     http::front_door::{CsrfOriginGuard, ParsedAuthorization},
 };
 use contracts::authz::Principal;
+#[cfg(feature = "user")]
+use contracts::authz::{normalize_account_to_namespace, parse_arn};
 use gateway_kit::security::SecuritySyncTracker;
 use http::{HeaderMap, Method};
 pub(crate) use model::crypto::ct_eq;
@@ -177,6 +179,30 @@ pub async fn authorize_http_caller(
         signing_credential: None,
         authz_principal: None,
     })
+}
+
+/// Resolve the caller's authoritative normalized namespace from the verified principal or session.
+#[cfg(feature = "user")]
+pub(crate) async fn resolve_caller_namespace(
+    authority: &Authority,
+    caller: &ConsoleHttpAuth,
+) -> ApiResult<String> {
+    let ns = if let Some(principal) = &caller.authz_principal {
+        normalize_account_to_namespace(principal.namespace()).to_owned()
+    } else {
+        let session = authority.user_session(&caller.cookie).await?;
+        match session.role.as_deref() {
+            Some(role_arn) => {
+                let parsed = parse_arn(role_arn).map_err(|_| Error::Unauthorized)?;
+                normalize_account_to_namespace(&parsed.namespace).to_owned()
+            }
+            None if session.is_admin && session.principal == "admin" => "root".to_owned(),
+            None => return Err(Error::Unauthorized.into()),
+        }
+    };
+    (!ns.is_empty())
+        .then_some(ns)
+        .ok_or_else(|| Error::Unauthorized.into())
 }
 
 /// Evaluate one `(action, resource)` check through `auth::authz::Authorizer`.

@@ -373,6 +373,7 @@ fn base_handler(authority: Arc<Authority>) -> ConsoleHttpHandler {
         user_usage: None,
         uploads: None,
         user_registry: None,
+        registry_region: "us-east-1".into(),
     }
 }
 
@@ -1233,7 +1234,7 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
         "root",
         "reg-reader",
         &oidc_trust(&idp.issuer, "operators"),
-        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:::catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/team/*"},{"Effect":"Deny","Action":"registry:Delete","Resource":"*"}]}"#,
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:us-east-1:root:catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:us-east-1:root:repository/team/*"},{"Effect":"Deny","Action":"registry:Delete","Resource":"*"}]}"#,
         false,
     );
     let sess = idp.login(&auth).await;
@@ -1275,6 +1276,38 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
         h.post_st(q, sc, json!({"repository":"private","is_admin":true}))
             .await,
         400
+    );
+
+    // Unscoped legacy registry policies must be rejected by the console registry HTTP handler.
+    let legacy_idp = MockIdp::start_with("person-legacy", &["legacy-ops"], "console").await;
+    let legacy_auth = Authority::new(mem_tables(), legacy_idp.config("console", None))
+        .await
+        .unwrap();
+    seed_role(
+        &legacy_auth,
+        "root",
+        "reg-legacy",
+        &oidc_trust(&legacy_idp.issuer, "legacy-ops"),
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:::catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/team/*"}]}"#,
+        false,
+    );
+    let legacy_sess = legacy_idp.login(&legacy_auth).await;
+    let legacy_sc = Some((legacy_sess.cookie.as_str(), legacy_sess.csrf_token.as_str()));
+    let mut legacy_handler = base_handler(legacy_auth);
+    legacy_handler.user_registry = Some(reg.clone());
+    let (_legacy_srv, legacy_h) = serve_console(Arc::new(legacy_handler)).await;
+    let denied_page = legacy_h.post_json(q, legacy_sc, json!({})).await;
+    assert_eq!(denied_page["can_catalog"], false);
+    assert_eq!(denied_page["items"], json!([]));
+    assert_eq!(
+        legacy_h
+            .post_st(
+                q,
+                legacy_sc,
+                json!({"repository":"team/app","reference":"latest"})
+            )
+            .await,
+        401
     );
 }
 

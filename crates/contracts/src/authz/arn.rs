@@ -380,7 +380,7 @@ pub fn parse_arn(raw: &str) -> Result<Arn> {
     if !namespace.is_empty() {
         validate_namespace(namespace)?;
     }
-    validate_resource_by_service(&service, namespace, resource)?;
+    validate_resource_by_service(&service, region, namespace, resource)?;
 
     Ok(Arn {
         partition,
@@ -503,47 +503,34 @@ fn service_matches(pat: &str, cand: &str, allow_wildcards: bool) -> bool {
     wire_cand != svc_cand && glob_match(svc_pat, wire_cand)
 }
 
-pub(super) const LEGACY_REGISTRY_RESOURCE_PREFIX: &str = "repository/";
-
 /// Match the 5-section ARN header (`arn:partition:service:region:account`) with:
 /// - dual `aws`/`gamja` partition equivalence,
 /// - canonical service-alias normalization (`canonical_service`) and dual canonical/AWS-wire glob matching,
-/// - `000000000000`/`root` namespace normalization,
-/// - legacy empty-region & empty-account native Gamja registry interoperability
-///   (`arn:gamja:registry:::repository/<repo>` matching regional/namespaced runtime ARNs;
-///   strictly requires the `repository/` resource prefix so unscoped catalog or `*` patterns
-///   cannot bypass region/namespace isolation).
+/// - `000000000000`/`root` namespace normalization.
 pub(super) fn match_arn_header(
     pat_sections: [&str; 5],
     cand_sections: [&str; 5],
-    pat_is_legacy_registry_repo: bool,
     allow_wildcards: bool,
 ) -> bool {
     if pat_sections[0] != "arn" || cand_sections[0] != "arn" {
         return false;
     }
-    if !partition_matches(pat_sections[1], cand_sections[1], allow_wildcards) {
+    if !partition_matches(pat_sections[1], cand_sections[1], allow_wildcards)
+        || !service_matches(pat_sections[2], cand_sections[2], allow_wildcards)
+    {
         return false;
     }
-    if !service_matches(pat_sections[2], cand_sections[2], allow_wildcards) {
+    if canonical_service(cand_sections[2]) == "registry"
+        && (cand_sections[3].is_empty() || cand_sections[4].is_empty())
+    {
         return false;
-    }
-    let legacy_registry_unscoped = pat_is_legacy_registry_repo
-        && pat_sections[1] == "gamja"
-        && pat_sections[2] == "registry"
-        && canonical_service(cand_sections[2]) == "registry"
-        && pat_sections[3].is_empty()
-        && pat_sections[4].is_empty();
-    if legacy_registry_unscoped {
-        return true;
     }
     section_matches(pat_sections[3], cand_sections[3], allow_wildcards)
         && account_matches(pat_sections[4], cand_sections[4], allow_wildcards)
 }
 
 /// Match an ARN pattern against a candidate ARN with dual `aws`/`gamja` partition,
-/// `000000000000`/`root` namespace, canonical service-alias normalization, and
-/// legacy empty-region/account registry interoperability.
+/// `000000000000`/`root` namespace, and canonical service-alias normalization.
 ///
 /// When `allow_wildcards` is `false` (`ArnEquals`/`ArnNotEquals`), `*` and `?` match literally.
 pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool {
@@ -553,11 +540,9 @@ pub fn match_arn(pattern: &str, candidate: &str, allow_wildcards: bool) -> bool 
     let (Some(p), Some(c)) = (split_arn_parts(pattern), split_arn_parts(candidate)) else {
         return section_matches(pattern, candidate, allow_wildcards);
     };
-    let pat_is_legacy_registry_repo = p[5].starts_with(LEGACY_REGISTRY_RESOURCE_PREFIX);
     match_arn_header(
         [p[0], p[1], p[2], p[3], p[4]],
         [c[0], c[1], c[2], c[3], c[4]],
-        pat_is_legacy_registry_repo,
         allow_wildcards,
     ) && section_matches(p[5], c[5], allow_wildcards)
 }
@@ -580,7 +565,6 @@ pub fn arn_pattern_may_overlap_prefix(pattern: &str, prefix_arn: &str) -> bool {
     if !match_arn_header(
         [p[0], p[1], p[2], p[3], p[4]],
         [c[0], c[1], c[2], c[3], c[4]],
-        p[5].starts_with(LEGACY_REGISTRY_RESOURCE_PREFIX),
         true,
     ) {
         return false;

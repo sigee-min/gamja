@@ -24,6 +24,7 @@ struct Access {
     policy: auth::user::Access,
     identity: Option<auth::identity::Identity>,
     port: Arc<dyn Registry>,
+    region: String,
 }
 impl Access {
     fn grants(&self, repo: Option<&str>) -> Grants {
@@ -45,7 +46,7 @@ impl Access {
         enabled
             && (self.identity.is_none()
                 || self.policy.registry_only
-                || self.policy.allows_registry(action, repo))
+                || self.policy.allows_registry(&self.region, action, repo))
     }
 }
 impl ConsoleHttpHandler {
@@ -87,6 +88,7 @@ impl ConsoleHttpHandler {
             policy,
             identity,
             port: port.clone(),
+            region: self.registry_region.clone(),
         };
         if request.uri().path() == "/console/api/user/registry/command" {
             return self.registry_command_response(request, &access).await;

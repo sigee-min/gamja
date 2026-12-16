@@ -76,6 +76,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
             .registry_view
             .as_ref()
             .map(|v| Arc::clone(v) as _),
+        config.registry_region.clone(),
     )
     .with_rdb_config(
         config.rdb_endpoint.clone(),
@@ -116,6 +117,7 @@ impl ConsoleUserNode {
                 .registry_view
                 .as_ref()
                 .map(|v| Arc::clone(v) as _),
+            registry_region: config.registry_region.clone(),
         });
         let router = start_user_router(UserRouterParams {
             bind: config.base.bind,

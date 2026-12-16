@@ -98,8 +98,8 @@ fn tenant_template_policy(volume_actions: serde_json::Value) -> String {
                 "Effect": "Allow",
                 "Action": "registry:*",
                 "Resource": [
-                    "arn:gamja:registry:::repository/team-${aws:PrincipalTag/tenant_suffix}",
-                    "arn:gamja:registry:::repository/team-${aws:PrincipalTag/tenant_suffix}/*"
+                    "arn:gamja:registry:us-east-1:root:repository/team-${aws:PrincipalTag/tenant_suffix}",
+                    "arn:gamja:registry:us-east-1:root:repository/team-${aws:PrincipalTag/tenant_suffix}/*"
                 ]
             },
             {
