@@ -1360,6 +1360,8 @@ paths:
       responses:
         '200':
           description: Telemetry rollup series
+        '503':
+          description: Cluster controller is unavailable or unconfigured
   /console/api/ops/doctor:
     get:
       tags: [Admin Cluster & Guarded Ops]
@@ -1369,6 +1371,8 @@ paths:
       responses:
         '200':
           description: Doctor diagnostics report
+        '503':
+          description: Cluster controller is unavailable or unconfigured
   /console/api/ops/preflight:
     get:
       tags: [Admin Cluster & Guarded Ops]
@@ -1378,6 +1382,8 @@ paths:
       responses:
         '200':
           description: Preflight report
+        '503':
+          description: Cluster controller is unavailable or unconfigured
   /console/api/ops/quotas:
     get:
       tags: [Admin Cluster & Guarded Ops]
@@ -1459,6 +1465,8 @@ paths:
       responses:
         '200':
           description: Erasure policy and stripe health summary
+        '503':
+          description: Cluster controller is unavailable or unconfigured
 
   # ---------------------------------------------------------------------------
   # Admin Auth Config & Ransomware Shield / WORM

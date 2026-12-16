@@ -1,15 +1,15 @@
 import { t } from '@/lib/i18n';
 import { Recycle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
-import type { ExtendedErasureStatus } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { byteText, number, percent } from '@/lib/format';
-import type { AgentCardView, ConsoleAdminOp, PreflightReport } from '@/lib/types';
+import type { AgentCardView, ConsoleAdminOp, ErasureStatus, PreflightReport } from '@/lib/types';
 
 export interface ErasureAndTiersSectionProps {
   agents: AgentCardView[];
-  resolvedErasure: ExtendedErasureStatus;
+  resolvedErasure: ErasureStatus | undefined;
+  canOperate: boolean;
   preflight: PreflightReport | null;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
 }
@@ -17,10 +17,13 @@ export interface ErasureAndTiersSectionProps {
 export function ErasureAndTiersSection({
   agents,
   resolvedErasure,
+  canOperate,
   preflight,
   onTriggerAdminOp,
 }: ErasureAndTiersSectionProps) {
-  const primaryNodeId = agents[0]?.node_id ?? 'node-1';
+  const primaryNodeId = agents[0]?.node_id;
+  const hint = resolvedErasure?.resolution.upgrade_blocked_reason ||
+    resolvedErasure?.resolution.next_upgrade_hint;
 
   const hotTotalBytes = agents.reduce(
     (acc, a) => acc + (a.replication?.local_shard_bytes ?? 0),
@@ -49,32 +52,36 @@ export function ErasureAndTiersSection({
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>ErasurePolicy::Auto</CardTitle>
-          <StatusLabel state={typeof resolvedErasure.policy === 'string' ? 'auto' : 'manual'} />
+          <CardTitle>{t('topology.col_erasure_scheme')}</CardTitle>
+          {resolvedErasure && (
+            <StatusLabel state={resolvedErasure.policy === 'auto' ? 'auto' : 'manual'} />
+          )}
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
-          <div className="grid grid-cols-2 gap-3">
-            <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">{t('topology.parity_layout')}</div>
-              <div className="mt-1 font-code text-sm font-semibold text-ink">
-                {resolvedErasure.parity_layout}
+          {resolvedErasure && (
+            <div className="grid grid-cols-2 gap-3">
+              <div className="rounded-lg border border-line-soft bg-canvas p-3">
+                <div className="text-muted">{t('topology.parity_layout')}</div>
+                <div className="mt-1 font-code text-sm font-semibold text-ink">
+                  {resolvedErasure.parity_layout}
+                </div>
+              </div>
+              <div className="rounded-lg border border-line-soft bg-canvas p-3">
+                <div className="text-muted">{t('topology.fault_tolerance')}</div>
+                <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
+                  {t('topology.fault_tolerance_value', {
+                    nodes: number(resolvedErasure.node_tolerance),
+                    replicas: number(resolvedErasure.resolution.tier1_replicas),
+                  })}
+                </div>
               </div>
             </div>
-            <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">{t('topology.fault_tolerance')}</div>
-              <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
-                {t('topology.fault_tolerance_value', {
-                  nodes: number(resolvedErasure.node_tolerance),
-                  replicas: number(resolvedErasure.resolution.tier1_replicas),
-                })}
-              </div>
+          )}
+          {hint && (
+            <div className="rounded-lg border border-line bg-surface px-3 py-2 text-muted">
+              {hint}
             </div>
-          </div>
-          <div className="rounded-lg border border-line bg-surface px-3 py-2 text-muted">
-            {resolvedErasure.resolution.upgrade_blocked_reason ||
-              resolvedErasure.resolution.next_upgrade_hint ||
-              t('topology.zero_knob_default')}
-          </div>
+          )}
           {preflight && (
             <div className="flex items-center justify-between border-t border-line-soft pt-2.5">
               <span className="text-muted">{t('topology.zero_knob_preflight')}</span>
@@ -90,8 +97,9 @@ export function ErasureAndTiersSection({
           <Button
             size="sm"
             variant="secondary"
-            disabled={agents.length === 0}
+            disabled={!canOperate || !primaryNodeId}
             onClick={() =>
+              primaryNodeId &&
               onTriggerAdminOp({
                 action: 'repl_reconcile',
                 target_node_id: primaryNodeId,
@@ -145,8 +153,9 @@ export function ErasureAndTiersSection({
             <Button
               size="sm"
               variant="outline"
-              disabled={agents.length === 0}
+              disabled={!canOperate || !primaryNodeId}
               onClick={() =>
+                primaryNodeId &&
                 onTriggerAdminOp({
                   action: 'gc_trigger',
                   target_node_id: primaryNodeId,

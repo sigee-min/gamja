@@ -44,8 +44,8 @@ impl OpsProxyService {
         hooks: Arc<HooksClient>,
     ) -> Self {
         let backend: Arc<dyn OpsBackend> = match controller {
-            Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl, Arc::clone(&provider))),
-            None => Arc::new(UnavailableOpsBackend::new(Arc::clone(&provider))),
+            Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl)),
+            None => Arc::new(UnavailableOpsBackend),
         };
         Self::with_backend(provider, hooks, backend)
     }

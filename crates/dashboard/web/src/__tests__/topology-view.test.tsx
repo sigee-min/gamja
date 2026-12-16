@@ -1,23 +1,13 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
-import type { ErasureStatus, PreflightReport } from '@/lib/types';
+import wire from './rust_wire_contracts.json';
 import { TopologyView } from '@/views/admin/TopologyView';
 import { ErasureAndTiersSection } from '@/views/admin/topology/ErasureAndTiersSection';
 import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
-const ERASURE: ErasureStatus = {
-  policy: 'auto',
-  healthy_nodes: 10,
-  parity_layout: 'RS(8+2)',
-  node_tolerance: 2,
-  resolution: {
-    tier1_replicas: 3,
-    single_node_disk_ec: false,
-    next_upgrade_hint: null,
-  },
-};
-const PREFLIGHT: PreflightReport = { generated_at_ms: 1, ready: true, checks: [] };
+const ERASURE = wire.erasure_summary_reply;
+const PREFLIGHT = wire.preflight_report;
 
 const SOURCES = {
   erasure: { subject: 'Parity Layout', report: ERASURE, text: ERASURE.parity_layout },
@@ -26,7 +16,7 @@ const SOURCES = {
 
 interface PendingRequest {
   signal: AbortSignal;
-  respond: (body: ErasureStatus | PreflightReport) => void;
+  respond: (body: unknown) => void;
   respondStatus: (status: number) => void;
 }
 
@@ -97,6 +87,46 @@ describe('Topology secondary resources', () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it.each([204, 403, 503, 200])('blocks operations without valid evidence (HTTP %i)', async (status) => {
+    const requests = trackRequests();
+    renderTopology();
+    await act(async () => {
+      if (status === 200) {
+        requests.erasure[0].respond({ ...ERASURE, resolution: {} });
+        requests.preflight[0].respond({ ...PREFLIGHT, ready: 'true' });
+      } else {
+        requests.erasure[0].respondStatus(status);
+        requests.preflight[0].respondStatus(status);
+      }
+    });
+    expect(screen.getByText('Parity Layout is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText('Zero-Knob Preflight is unavailable.')).toBeInTheDocument();
+    expect(screen.queryByText(/node\(s\) · Tier 1/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Ready')).not.toBeInTheDocument();
+    for (const name of ['Trigger Scrub & Reconcile', 'Trigger GC', 'Step Down']) {
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+    }
+  });
+
+  it('renders controller zeros and requires fresh readiness for actions', async () => {
+    const requests = trackRequests();
+    renderTopology();
+    const scrub = screen.getByRole('button', { name: 'Trigger Scrub & Reconcile' });
+    expect(scrub).toBeDisabled();
+    await act(async () => {
+      requests.erasure[0].respond(wire.zero_node_erasure);
+      requests.preflight[0].respond({ generated_at_ms: 0, ready: false, checks: [] });
+    });
+    expect(screen.getByText('0 replicas (no parity)')).toBeInTheDocument();
+    expect(screen.getByText('0 node(s) · Tier 1 0x')).toBeInTheDocument();
+    expect(scrub).toBeDisabled();
+    await advance(5000);
+    await act(async () => requests.preflight[1].respond(PREFLIGHT));
+    expect(scrub).toBeEnabled();
+    await act(async () => requests.erasure[1].respondStatus(403));
+    expect(scrub).toBeDisabled();
   });
 
   it.each([
@@ -242,8 +272,9 @@ describe('ErasureAndTiersSection tier capacity distribution', () => {
     const { container } = render(
       <ErasureAndTiersSection
         agents={[emptyAgent]}
-        resolvedErasure={ERASURE}
-        preflight={PREFLIGHT}
+        canOperate
+        resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
+        preflight={{ ...PREFLIGHT, checks: [] }}
         onTriggerAdminOp={vi.fn()}
       />,
     );
@@ -266,8 +297,9 @@ describe('ErasureAndTiersSection tier capacity distribution', () => {
     const { container } = render(
       <ErasureAndTiersSection
         agents={[populatedAgent]}
-        resolvedErasure={ERASURE}
-        preflight={PREFLIGHT}
+        canOperate
+        resolvedErasure={{ ...wire.zero_node_erasure, policy: 'auto' }}
+        preflight={{ ...PREFLIGHT, checks: [] }}
         onTriggerAdminOp={vi.fn()}
       />,
     );

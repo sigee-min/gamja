@@ -4,7 +4,9 @@ import type {
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
+  DoctorCheckItem,
   DoctorReport,
+  ErasureScheme,
   ErasureStatus,
   HookConfig,
   HookDlqEntry,
@@ -44,20 +46,69 @@ export const executeAdminOp = (
   );
 
 // Ops Telemetry, Erasure, Doctor & Preflight
-export const getErasureStatus = (options?: RequestOptions) =>
-  fetchJson<ErasureStatus>('/console/api/ops/erasure', options);
+function isCount(value: number) {
+  return Number.isInteger(value) && value >= 0;
+}
 
-export const getOpsTelemetry = (window: RollupWindow = '1m', options?: RequestOptions) =>
-  fetchJson<ClusterTelemetrySummary>(
+function validScheme(scheme: ErasureScheme) {
+  return isCount(scheme?.data_shards) && (
+    (scheme.kind === 'rs' && isCount(scheme.parity_shards)) ||
+    (scheme.kind === 'lrc' && isCount(scheme.local_parities) && isCount(scheme.global_parities))
+  );
+}
+
+function validChecks(checks: DoctorCheckItem[]) {
+  return Array.isArray(checks) && checks.every((check) =>
+    typeof check?.id === 'string' && typeof check.category === 'string' &&
+    ['pass', 'warn', 'fail'].includes(check.status) && typeof check.summary === 'string' &&
+    (check.remediation == null || typeof check.remediation === 'string')
+  );
+}
+
+export async function getErasureStatus(options?: RequestOptions) {
+  const status = await fetchJson<ErasureStatus>('/console/api/ops/erasure', options);
+  const resolution = status?.resolution;
+  if (
+    !resolution || (status.policy !== 'auto' && !validScheme(status.policy?.manual)) ||
+    (resolution.tier2_scheme !== undefined && !validScheme(resolution.tier2_scheme)) ||
+    typeof status.active_policy_id !== 'string' ||
+    typeof status.parity_layout !== 'string' || !status.parity_layout.trim() ||
+    !isCount(status.healthy_nodes) || !isCount(status.node_tolerance) ||
+    !isCount(resolution.tier1_replicas) || typeof resolution.single_node_disk_ec !== 'boolean' ||
+    (resolution.upgrade_blocked_reason != null && typeof resolution.upgrade_blocked_reason !== 'string') ||
+    typeof resolution.next_upgrade_hint !== 'string'
+  ) throw new Error('Invalid erasure status');
+  return status;
+}
+
+export async function getOpsTelemetry(window: RollupWindow = '1m', options?: RequestOptions) {
+  const report = await fetchJson<ClusterTelemetrySummary>(
     `/console/api/ops/telemetry?${new URLSearchParams({ window })}`,
     options,
   );
+  if (!Array.isArray(report?.nodes) || !['one_min', 'five_min', 'one_hour'].includes(report.window) || ![
+    report.captured_at_ms, report.total_nodes, report.healthy_nodes, report.degraded_nodes,
+    report.total_capacity_bytes, report.used_capacity_bytes, report.total_iops,
+    report.total_bandwidth_bps, report.p99_latency_us,
+  ].every(isCount)) throw new Error('Invalid telemetry summary');
+  return report;
+}
 
-export const getOpsDoctor = (options?: RequestOptions) =>
-  fetchJson<DoctorReport>('/console/api/ops/doctor', options);
+export async function getOpsDoctor(options?: RequestOptions) {
+  const report = await fetchJson<DoctorReport>('/console/api/ops/doctor', options);
+  if (!validChecks(report?.checks) || !['pass', 'warn', 'fail'].includes(report.overall) ||
+    ![report.generated_at_ms, report.passed, report.warned, report.failed].every(isCount)
+  ) throw new Error('Invalid doctor report');
+  return report;
+}
 
-export const getOpsPreflight = (options?: RequestOptions) =>
-  fetchJson<PreflightReport>('/console/api/ops/preflight', options);
+export async function getOpsPreflight(options?: RequestOptions) {
+  const report = await fetchJson<PreflightReport>('/console/api/ops/preflight', options);
+  if (typeof report?.ready !== 'boolean' || !isCount(report.generated_at_ms) ||
+    !validChecks(report.checks)
+  ) throw new Error('Invalid preflight report');
+  return report;
+}
 
 // Outbox Events & Alert Hooks + DLQ
 export const getOutboxEvents = (

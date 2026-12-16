@@ -1,19 +1,12 @@
 //! Telemetry rollup, doctor, preflight, and erasure-policy summary proxies.
 
 use super::{ErasureSummaryReply, OpsProxyService};
-use crate::{
-    provider::{ClusterProvider, ClusterView},
-    shared::now_ms,
-};
 use contracts::{
-    agent::NodeState,
-    ops::{
-        ClusterTelemetrySummary, DoctorCheckItem, DoctorCheckStatus, DoctorReport,
-        NodeTelemetrySnapshot, PreflightReport, RollupWindow, compute_zero_knob_limits,
-    },
-    replication::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme},
+    ops::{ClusterTelemetrySummary, DoctorReport, PreflightReport, RollupWindow},
+    replication::ErasureScheme,
 };
 use model::Result;
+use transport::control::ErasureStatusReply;
 
 impl OpsProxyService {
     pub fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
@@ -33,160 +26,29 @@ impl OpsProxyService {
     }
 }
 
-pub(super) fn derive_telemetry_from_provider(
-    provider: &ClusterProvider,
-    window: RollupWindow,
-    cached_view: Option<ClusterView>,
-) -> Result<ClusterTelemetrySummary> {
-    let view = match cached_view {
-        Some(v) => v,
-        None => provider.cluster_view()?,
-    };
-    let now = now_ms();
-    let mut total_cap = 0u64;
-    let mut used_cap = 0u64;
-    let mut healthy = 0usize;
-    let mut degraded = 0usize;
-    let mut nodes = Vec::with_capacity(view.agents.len());
-    for a in &view.agents {
-        total_cap = total_cap.saturating_add(a.disk.capacity_bytes);
-        used_cap = used_cap.saturating_add(a.disk.committed_bytes);
-        if matches!(a.node_state, NodeState::Active | NodeState::Cordoned) {
-            healthy += 1;
-        } else {
-            degraded += 1;
+impl From<ErasureStatusReply> for ErasureSummaryReply {
+    fn from(status: ErasureStatusReply) -> Self {
+        let resolution = status.resolution;
+        let (parity_layout, node_tolerance) = match resolution.tier2_scheme {
+            Some(scheme) => (format_scheme(scheme), scheme.guaranteed_tolerable_losses()),
+            None => {
+                let tol = resolution.tier1_replicas.saturating_sub(1) / 2;
+                let layout = match resolution.tier1_replicas {
+                    0 => "0 replicas (no parity)".to_owned(),
+                    1 => "1-way single-node (no parity)".to_owned(),
+                    replicas => format!("{replicas}-way synchronous mirror"),
+                };
+                (layout, tol)
+            }
+        };
+        Self {
+            policy: status.policy,
+            healthy_nodes: status.healthy_nodes,
+            resolution,
+            active_policy_id: status.active_policy_id,
+            parity_layout,
+            node_tolerance,
         }
-        nodes.push(NodeTelemetrySnapshot {
-            node_id: a.node_id.clone(),
-            captured_at_ms: now,
-            window,
-            cpu_usage_pct: 0.0,
-            memory_used_bytes: a.memory.used_bytes,
-            memory_total_bytes: a.memory.budget_bytes,
-            disk_used_bytes: a.disk.committed_bytes,
-            disk_total_bytes: a.disk.capacity_bytes,
-            iops_read: 0,
-            iops_write: 0,
-            throughput_read_bps: 0,
-            throughput_write_bps: 0,
-            p99_latency_us: 0,
-            samples: Vec::new(),
-        });
-    }
-    let mut summary = ClusterTelemetrySummary {
-        captured_at_ms: now,
-        window,
-        total_nodes: view.agents.len(),
-        healthy_nodes: healthy,
-        degraded_nodes: degraded,
-        total_capacity_bytes: total_cap,
-        used_capacity_bytes: used_cap,
-        total_iops: 0,
-        total_bandwidth_bps: 0,
-        p99_latency_us: (view.telemetry_bands.p99_ms * 1000.0) as u64,
-        nodes,
-        ..ClusterTelemetrySummary::default()
-    };
-    summary.apply_overview_bands(view.telemetry_bands);
-    Ok(summary)
-}
-
-pub(super) fn derive_doctor_from_provider(provider: &ClusterProvider) -> Result<DoctorReport> {
-    let view = provider.cluster_view()?;
-    let checks = vec![
-        DoctorCheckItem {
-            id: "nodes.reachable".into(),
-            category: "cluster".into(),
-            status: if view.agents.is_empty() {
-                DoctorCheckStatus::Warn
-            } else {
-                DoctorCheckStatus::Pass
-            },
-            summary: format!("{} storage agent(s) visible", view.agents.len()),
-            remediation: None,
-        },
-        DoctorCheckItem {
-            id: "quorum.safety".into(),
-            category: "replication".into(),
-            status: if view.replica_groups.iter().any(|g| g.sub_quorum_fail_closed) {
-                DoctorCheckStatus::Fail
-            } else {
-                DoctorCheckStatus::Pass
-            },
-            summary: format!("{} replica group(s) checked", view.replica_groups.len()),
-            remediation: None,
-        },
-    ];
-    Ok(DoctorReport::from_checks(now_ms(), checks))
-}
-
-pub(super) fn derive_preflight_from_provider(
-    provider: &ClusterProvider,
-) -> Result<PreflightReport> {
-    let view = provider.cluster_view()?;
-    let total_ram = view.agents.first().map_or(4 * 1024 * 1024 * 1024, |a| {
-        a.memory.budget_bytes.max(1024 * 1024)
-    });
-    let disks = view.agents.first().map_or(1, |a| a.devices.len().max(1));
-    let limits = compute_zero_knob_limits(total_ram, 4, disks, None);
-    Ok(PreflightReport {
-        generated_at_ms: now_ms(),
-        ready: !view.agents.is_empty(),
-        checks: derive_doctor_from_provider(provider)?.checks,
-        limits: Some(limits),
-    })
-}
-
-pub(super) fn derive_erasure_from_provider(
-    provider: &ClusterProvider,
-) -> Result<ErasureSummaryReply> {
-    let view = provider.cluster_view()?;
-    let healthy_nodes = view
-        .agents
-        .iter()
-        .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-        .count();
-    let single_devices = view.agents.first().map_or(0, |a| a.devices.len());
-    let resolution = resolve_scheme(
-        ErasurePolicy::Auto,
-        healthy_nodes,
-        single_devices,
-        single_devices >= 4,
-        None,
-    );
-    Ok(build_erasure_reply(
-        ErasurePolicy::Auto,
-        healthy_nodes,
-        resolution,
-        "default".to_owned(),
-    ))
-}
-
-pub(super) fn build_erasure_reply(
-    policy: ErasurePolicy,
-    healthy_nodes: usize,
-    resolution: AutoSchemeResolution,
-    active_policy_id: String,
-) -> ErasureSummaryReply {
-    let (parity_layout, node_tolerance) = match resolution.tier2_scheme {
-        Some(scheme) => (format_scheme(scheme), scheme.guaranteed_tolerable_losses()),
-        None => {
-            let tol = resolution.tier1_replicas.saturating_sub(1) / 2;
-            let layout = if resolution.tier1_replicas <= 1 {
-                "1-way single-node (no parity)".to_owned()
-            } else {
-                format!("{}-way synchronous mirror", resolution.tier1_replicas)
-            };
-            (layout, tol)
-        }
-    };
-    ErasureSummaryReply {
-        policy,
-        healthy_nodes,
-        resolution,
-        active_policy_id,
-        parity_layout,
-        node_tolerance,
     }
 }
 
