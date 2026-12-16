@@ -72,7 +72,7 @@ pub use http_server::{
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,
     PROMETHEUS_CONTENT_TYPE, PrometheusEncoder, RpcMetrics, RpcMetricsSnapshot, RpcRouteSnapshot,
-    TableRpcMetrics, TableTelemetryMetrics, probe_loopback, render_prometheus,
+    TableRpcMetrics, TableTelemetrySummary, probe_loopback, render_prometheus,
     start_metrics_server,
 };
 pub use replication::{ReplicationClient, start_replication, start_replication_tls};

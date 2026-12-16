@@ -5,9 +5,6 @@ pub use contracts::table::TableTelemetrySummary;
 use model::histogram::latency_bucket_index;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Backwards-compatible alias for [`contracts::table::TableTelemetrySummary`].
-pub type TableTelemetryMetrics = TableTelemetrySummary;
-
 /// Atomic Table & Vector counters updated lock-free by `:7000` `/v1/table/*` handlers.
 pub struct TableRpcMetrics {
     read_ops_total: AtomicU64,

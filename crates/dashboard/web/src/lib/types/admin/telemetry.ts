@@ -60,8 +60,7 @@ export interface OverviewTelemetryBands {
   workload_mix: WorkloadMix;
 }
 
-export type RollupWindowQuery = '1m' | '5m' | '1h';
-export type RollupWindow = RollupWindowQuery | 'one_min' | 'five_min' | 'one_hour';
+export type RollupWindow = '1m' | '5m' | '1h';
 
 export interface MetricSample {
   name: string;

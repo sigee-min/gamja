@@ -145,14 +145,7 @@ const NODE_STATES: readonly NodeState[] = [
   'maintenance',
   'fenced',
 ];
-const ROLLUP_WINDOWS: readonly RollupWindow[] = [
-  '1m',
-  '5m',
-  '1h',
-  'one_min',
-  'five_min',
-  'one_hour',
-];
+const ROLLUP_WINDOWS: readonly RollupWindow[] = ['1m', '5m', '1h'];
 const BRANCH_SCOPE_KINDS: readonly BranchScopeKind[] = ['bucket', 'table', 'volume', 'namespace'];
 const BRANCH_STATUSES: readonly BranchStatus[] = ['active', 'merging', 'merged', 'deleted'];
 const BRANCH_DIFF_KINDS: readonly BranchDiffKind[] = ['added', 'modified', 'deleted'];
@@ -305,10 +298,8 @@ describe('Rust <-> TypeScript Serde Wire-Contract Parity', () => {
   });
 
   it('verifies ClusterTelemetrySummary and standalone AutopilotProxy unconfigured status', () => {
-    expect(assertEnumMember(clusterTelemetrySummary.window, ROLLUP_WINDOWS)).toBe('one_min');
-    expect(assertEnumMember(clusterTelemetrySummary.nodes[0].window, ROLLUP_WINDOWS)).toBe(
-      'one_min',
-    );
+    expect(assertEnumMember(clusterTelemetrySummary.window, ROLLUP_WINDOWS)).toBe('1m');
+    expect(assertEnumMember(clusterTelemetrySummary.nodes[0].window, ROLLUP_WINDOWS)).toBe('1m');
     expect(clusterTelemetrySummary.nodes[0].samples[0].labels).toEqual({ rack: 'rack-a' });
     expect(clusterTelemetrySummary.latency_histogram).toHaveLength(64);
     expect(clusterTelemetrySummary.qos_pipe).toEqual({

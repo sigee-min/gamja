@@ -42,14 +42,16 @@ function region() {
 }
 
 describe('NotificationProvider', () => {
-  it('keeps the toast() shorthand: title-only, default tone maps to info', () => {
+  it('keeps the toast() shorthand: title-only with canonical NotifyTone defaulting to info', () => {
     const { api } = renderWithApi();
     act(() => api().toast('Saved bucket policy', 'success'));
+    act(() => api().toast('Cluster healthy', 'info'));
     act(() => api().toast('Heads up'));
 
     const cards = within(region()).getAllByRole('status');
     expect(cards.map((c) => c.textContent)).toEqual([
       expect.stringContaining('Saved bucket policy'),
+      expect.stringContaining('Cluster healthy'),
       expect.stringContaining('Heads up'),
     ]);
   });

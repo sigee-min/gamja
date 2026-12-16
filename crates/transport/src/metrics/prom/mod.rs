@@ -249,7 +249,7 @@ fn render_rpc_metrics(enc: &mut PrometheusEncoder, rpc: &RpcMetricsSnapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RpcRouteSnapshot, TableTelemetryMetrics};
+    use crate::{RpcRouteSnapshot, TableTelemetrySummary};
     use contracts::{
         agent::{AgentStatus, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, StoreActivity},
         replication::{
@@ -346,7 +346,7 @@ mod tests {
                     inflight: 2,
                 }],
             }),
-            table: Some(TableTelemetryMetrics {
+            table: Some(TableTelemetrySummary {
                 read_ops_total: 10,
                 write_ops_total: 5,
                 vector_recall_ratio: 0.95,

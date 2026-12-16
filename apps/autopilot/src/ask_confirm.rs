@@ -456,8 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn cloud_event_scope_controls_coalescing() {
-        use crate::service::TicketIngestPayload;
+    fn cloud_event_scope_controls_coalescing_and_retires_untagged_ticket_payloads() {
+        use crate::service::{DecideRequest, alert_from_cloud_event};
         use serde_json::json;
         let event = contracts::events::CloudEvent::new(
             "evt",
@@ -468,32 +468,52 @@ mod tests {
             EventSeverity::Critical,
             json!({"cluster":"c","zone":"z"}),
         );
-        let ingest = |value| {
-            serde_json::from_value::<TicketIngestPayload>(value)
-                .unwrap()
-                .into_alert()
-        };
-        let direct = ingest(json!(event));
-        let wrapped = ingest(json!({"event":event}));
-        assert_eq!(direct, wrapped);
-        assert_eq!((&*wrapped.cluster, &*wrapped.zone), ("c", "z"));
-        let cluster = ingest(json!({"event":event,"cluster":"default"}));
-        let zone = ingest(json!({"event":event,"zone":"other"}));
-        assert_eq!((&*cluster.cluster, &*cluster.zone), ("default", "z"));
-        assert_eq!((&*zone.cluster, &*zone.zone), ("c", "other"));
-        let mut coalescer = autopilot::IncidentCoalescer::new(60);
-        for input in [direct, wrapped, cluster, zone] {
-            coalescer.ingest(&input);
-        }
-        assert_eq!(coalescer.active_incidents().len(), 3);
-        let mut bare = json!(event);
-        bare["data"] = json!({});
-        let defaults = ingest(json!({"event":bare}));
-        assert_eq!(defaults, ingest(bare));
+        let direct = alert_from_cloud_event(&event);
+        assert_eq!((&*direct.cluster, &*direct.zone), ("c", "z"));
+
+        let mut bare_event = event.clone();
+        bare_event.data = json!({});
+        let defaults = alert_from_cloud_event(&bare_event);
         assert_eq!(
             (&*defaults.cluster, &*defaults.zone),
             ("default", "default")
         );
+
+        let mut coalescer = autopilot::IncidentCoalescer::new(60);
+        coalescer.ingest(&direct);
+        coalescer.ingest(&direct);
+        coalescer.ingest(&defaults);
+        assert_eq!(coalescer.active_incidents().len(), 2);
+
+        // Canonical AlertEvent round-trips cleanly.
+        let encoded = serde_json::to_value(&direct).unwrap();
+        assert_eq!(
+            serde_json::from_value::<AlertEvent>(encoded.clone()).unwrap(),
+            direct
+        );
+        assert_eq!(
+            serde_json::from_value::<DecideRequest>(json!({"alert": encoded}))
+                .unwrap()
+                .alert,
+            Some(direct)
+        );
+
+        // Retired TicketIngestPayload variants (CloudEventDirect, CloudEventWrapper, Simplified) fail.
+        for retired in [
+            json!(event),
+            json!({"event": event, "cluster": "c", "zone": "z"}),
+            json!({
+                "cluster": "c",
+                "zone": "z",
+                "subject": "node-01",
+                "event_type": "test.alert",
+                "severity": "critical",
+                "summary": "simplified"
+            }),
+        ] {
+            assert!(serde_json::from_value::<AlertEvent>(retired.clone()).is_err());
+            assert!(serde_json::from_value::<DecideRequest>(json!({"alert": retired})).is_err());
+        }
     }
 
     #[tokio::test]

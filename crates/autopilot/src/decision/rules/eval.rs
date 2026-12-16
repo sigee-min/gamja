@@ -50,15 +50,10 @@ impl FeatureMetric {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareOp {
-    #[serde(alias = ">=")]
     Gte,
-    #[serde(alias = ">")]
     Gt,
-    #[serde(alias = "<=")]
     Lte,
-    #[serde(alias = "<")]
     Lt,
-    #[serde(alias = "==")]
     Eq,
 }
 
@@ -366,6 +361,26 @@ mod tests {
             };
             assert_eq!(condition.validate().is_ok(), !value.trim().is_empty());
             assert_eq!(condition.matches(&features), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn compare_op_accepts_snake_case_and_rejects_symbol_aliases() {
+        for (op, wire) in [
+            (CompareOp::Gte, "\"gte\""),
+            (CompareOp::Gt, "\"gt\""),
+            (CompareOp::Lte, "\"lte\""),
+            (CompareOp::Lt, "\"lt\""),
+            (CompareOp::Eq, "\"eq\""),
+        ] {
+            assert_eq!(serde_json::to_string(&op).unwrap(), wire);
+            assert_eq!(serde_json::from_str::<CompareOp>(wire).unwrap(), op);
+        }
+        for retired in ["\">=\"", "\">\"", "\"<=\"", "\"<\"", "\"==\""] {
+            assert!(
+                serde_json::from_str::<CompareOp>(retired).is_err(),
+                "retired CompareOp alias {retired} must fail decode"
+            );
         }
     }
 }

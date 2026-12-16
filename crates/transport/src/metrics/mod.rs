@@ -13,7 +13,7 @@ pub use encoder::{
 };
 pub use prom::render_prometheus;
 pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
-pub use table::{TableRpcMetrics, TableTelemetryMetrics, TableTelemetrySummary};
+pub use table::{TableRpcMetrics, TableTelemetrySummary};
 
 use crate::server::routes::{
     AgentRoute, BlockRoute, DispatchTarget, ROUTE_TABLE, RpcRoute as ServerRpcRoute, TableRoute,

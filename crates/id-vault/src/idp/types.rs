@@ -38,7 +38,6 @@ pub fn validate_principal_tags(tags: &BTreeMap<String, String>) -> Result<()> {
 /// Email domain allowlist policy; empty `allowed_email_domains` allows all valid domains (`*`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmailDomainPolicy {
-    #[serde(default)]
     pub allowed_email_domains: Vec<String>,
 }
 
@@ -269,5 +268,23 @@ mod tests {
                 assert_eq!(policy.allowed_email_domains, expected);
             }
         }
+    }
+
+    #[test]
+    fn email_domain_policy_round_trips_and_rejects_omitted_or_null_domains() {
+        for policy in [
+            EmailDomainPolicy::default(),
+            EmailDomainPolicy {
+                allowed_email_domains: vec!["acme.example".into()],
+            },
+        ] {
+            let encoded = serde_json::to_vec(&policy).unwrap();
+            let decoded: EmailDomainPolicy = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(decoded, policy);
+        }
+        assert!(serde_json::from_str::<EmailDomainPolicy>("{}").is_err());
+        assert!(
+            serde_json::from_str::<EmailDomainPolicy>(r#"{"allowed_email_domains":null}"#).is_err()
+        );
     }
 }

@@ -1,8 +1,5 @@
 export type NotifyTone = 'info' | 'success' | 'warning' | 'error';
 
-/** Legacy `toast()` tones; `default` maps to `info`. */
-export type ToastTone = 'default' | 'success' | 'error' | 'warning';
-
 export interface NotifyAction {
   label: string;
   onClick: () => void;
@@ -33,10 +30,6 @@ export interface NotificationItem extends NotifyInput {
 }
 
 export const MAX_VISIBLE_NOTIFICATIONS = 4;
-
-export function toneFromToast(tone: ToastTone): NotifyTone {
-  return tone === 'default' ? 'info' : tone;
-}
 
 /** Pure stack update for a new notification: dedup by key, then cap the visible count. */
 export function pushNotification(

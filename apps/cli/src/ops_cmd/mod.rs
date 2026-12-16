@@ -105,9 +105,9 @@ pub(super) fn poll_repeat(
 
 fn parse_window(raw: &str) -> Result<RollupWindow> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "1m" | "one_min" => Ok(RollupWindow::OneMin),
-        "5m" | "five_min" => Ok(RollupWindow::FiveMin),
-        "1h" | "one_hour" => Ok(RollupWindow::OneHour),
+        "1m" => Ok(RollupWindow::OneMin),
+        "5m" => Ok(RollupWindow::FiveMin),
+        "1h" => Ok(RollupWindow::OneHour),
         _ => Err(Error::InvalidArgument(
             "invalid rollup window (expected 1m, 5m, or 1h)".into(),
         )),
@@ -122,5 +122,23 @@ pub(super) fn parse_severity(raw: &str) -> Result<EventSeverity> {
         _ => Err(Error::InvalidArgument(
             "invalid severity (expected info, warning, or critical)".into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_window_accepts_canonical_values_and_rejects_retired_aliases() {
+        assert_eq!(parse_window("1m").unwrap(), RollupWindow::OneMin);
+        assert_eq!(parse_window(" 5M ").unwrap(), RollupWindow::FiveMin);
+        assert_eq!(parse_window("1h").unwrap(), RollupWindow::OneHour);
+        for retired in ["one_min", "five_min", "one_hour", ""] {
+            assert!(
+                parse_window(retired).is_err(),
+                "retired window {retired:?} must fail"
+            );
+        }
     }
 }

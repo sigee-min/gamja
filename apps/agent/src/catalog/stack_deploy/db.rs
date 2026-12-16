@@ -139,15 +139,7 @@ impl Db<'_> {
         }
     }
     pub fn header(&self) -> Result<Option<Header>> {
-        let Some(bytes) = self.get(&self.dep())? else {
-            return Ok(None);
-        };
-        let mut h: Header = unpack(&bytes)?;
-        if h.revision.is_empty() {
-            h.revision.clone_from(&h.etag);
-            h.destroy = h.summary.state == Status::Destroying;
-        }
-        Ok(Some(h))
+        self.get(&self.dep())?.map(|b| unpack(&b)).transpose()
     }
     pub fn prepare(
         &self,
