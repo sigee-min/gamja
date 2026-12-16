@@ -1255,6 +1255,7 @@ struct Round2EsmStore {
     error_write_started: Arc<Notify>,
     release_error_write: Arc<Notify>,
     last_lease_expires_at_ms: Arc<AtomicU64>,
+    lease_renewed: Arc<Notify>,
 }
 
 impl Round2EsmStore {
@@ -1274,6 +1275,7 @@ impl Round2EsmStore {
             error_write_started: Arc::new(Notify::new()),
             release_error_write: Arc::new(Notify::new()),
             last_lease_expires_at_ms: Arc::new(AtomicU64::new(0)),
+            lease_renewed: Arc::new(Notify::new()),
         }
     }
 }
@@ -1340,6 +1342,7 @@ impl EventSourceMappingStore for Round2EsmStore {
         if res.is_some() {
             self.last_lease_expires_at_ms
                 .store(expires_at_ms, Ordering::SeqCst);
+            self.lease_renewed.notify_waiters();
         }
         Ok(res)
     }
@@ -2036,4 +2039,272 @@ async fn round4_finding1_delayed_error_write_does_not_overwrite_newer_ok_outcome
     assert_eq!(persisted.last_processing_result, "OK");
 
     sup.shutdown(Duration::from_secs(1)).await;
+}
+
+struct GatedReceiveBridge {
+    receive_calls: AtomicUsize,
+    receive_entered: Arc<Notify>,
+    receive_release: Arc<Notify>,
+    deleted: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl InternalPlatformBridge for GatedReceiveBridge {
+    async fn call(&self, req: InternalCallRequest) -> FunctionResult<InternalCallResponse> {
+        let target = req
+            .headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        match target {
+            "AmazonSQS.GetQueueAttributes" => Ok(InternalCallResponse {
+                status: StatusCode::OK,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"Attributes":{"VisibilityTimeout":"30"}}"#),
+            }),
+            "AmazonSQS.ReceiveMessage" => {
+                self.receive_calls.fetch_add(1, Ordering::SeqCst);
+                self.receive_entered.notify_one();
+                self.receive_release.notified().await;
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({
+                            "Messages": [{
+                                "MessageId": "m-inflight",
+                                "ReceiptHandle": "rh-inflight",
+                                "Body": "payload",
+                                "MD5OfBody": "md5",
+                            }]
+                        }))
+                        .unwrap(),
+                    ),
+                })
+            }
+            "AmazonSQS.DeleteMessageBatch" => {
+                let mut ok = Vec::new();
+                if let Some(entries) = body["Entries"].as_array() {
+                    let mut del = self.deleted.lock();
+                    for entry in entries {
+                        let id = entry["Id"].as_str().unwrap_or("").to_owned();
+                        let rh = entry["ReceiptHandle"].as_str().unwrap_or("").to_owned();
+                        del.push(rh);
+                        ok.push(json!({ "Id": id }));
+                    }
+                }
+                Ok(InternalCallResponse {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    body: Bytes::from(
+                        serde_json::to_vec(&json!({ "Successful": ok, "Failed": [] })).unwrap(),
+                    ),
+                })
+            }
+            other => panic!("unexpected target: {other}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn sqs_short_poll_in_flight_at_cancel_settles_received_message() {
+    let mem = Arc::new(MemTable::new());
+    let store = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    store
+        .create_function(sample_fn_record("short-poll", ROLE_V1, 3))
+        .await
+        .unwrap();
+
+    let receive_entered = Arc::new(Notify::new());
+    let receive_release = Arc::new(Notify::new());
+    let bridge = Arc::new(GatedReceiveBridge {
+        receive_calls: AtomicUsize::new(0),
+        receive_entered: Arc::clone(&receive_entered),
+        receive_release: Arc::clone(&receive_release),
+        deleted: Mutex::new(Vec::new()),
+    });
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let runtime = RecordingRuntime {
+        bridge: Arc::clone(&bridge) as Arc<dyn InternalPlatformBridge>,
+        delay: Duration::ZERO,
+        observed: Arc::clone(&observed),
+    };
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            store,
+            MemBundles,
+            runtime,
+            Arc::new(NoopAsyncQueue),
+        )
+        .unwrap(),
+    );
+    let poller = Arc::new(SqsEventSourcePoller::new(
+        service,
+        SqsPollerConfig {
+            max_wait_time_secs: 0,
+            http_timeout_buffer: Duration::from_secs(2),
+            delete_timeout: Duration::from_secs(2),
+        },
+    ));
+    let mapping = sample_esm("96666666-6666-4666-8666-666666666666", "short-poll");
+
+    // Pre-cancelled poll must not issue ReceiveMessage at all.
+    let pre_cancel = CancellationToken::new();
+    pre_cancel.cancel();
+    assert_eq!(
+        poller.poll_once(&mapping, &pre_cancel).await,
+        PollOutcome::Idle
+    );
+    assert_eq!(bridge.receive_calls.load(Ordering::SeqCst), 0);
+
+    // Cancelling while an already-dispatched short-poll ReceiveMessage is in flight must let it
+    // finish, invoke the target function, and delete the message instead of stranding it in SQS.
+    let cancel = CancellationToken::new();
+    let poll_poller = Arc::clone(&poller);
+    let poll_mapping = mapping.clone();
+    let poll_cancel = cancel.clone();
+    let poll_task =
+        tokio::spawn(async move { poll_poller.poll_once(&poll_mapping, &poll_cancel).await });
+
+    tokio::time::timeout(Duration::from_secs(2), receive_entered.notified())
+        .await
+        .expect("short-poll ReceiveMessage must start");
+    cancel.cancel();
+    receive_release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), poll_task)
+        .await
+        .expect("in-flight short-poll must settle cleanly")
+        .unwrap();
+    assert!(matches!(outcome, PollOutcome::Processed { .. }));
+    assert_eq!(observed.lock().len(), 1);
+    assert_eq!(*bridge.deleted.lock(), vec!["rh-inflight".to_owned()]);
+}
+
+#[tokio::test]
+async fn shutdown_renews_lease_while_draining_in_flight_batch() {
+    let mem = Arc::new(MemTable::new());
+    let base = PlatformFunctionMetadataStore::new(PlatformTableClient::from_unified(mem)).unwrap();
+    base.create_function(sample_fn_record("f-shut-renew", ROLE_V1, 3))
+        .await
+        .unwrap();
+    base.create_event_source_mapping(sample_esm(
+        "97777777-7777-4777-8777-777777777777",
+        "f-shut-renew",
+    ))
+    .await
+    .unwrap();
+    let store = Arc::new(Round2EsmStore::new(base));
+
+    let cfg = |owner: &str| EsmSupervisorConfig {
+        owner_id: owner.into(),
+        reconcile_interval: Duration::from_millis(25),
+        lease_ttl: Duration::from_millis(160),
+        node_max_concurrency: 1,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(100),
+    };
+
+    let started_a = Arc::new(Notify::new());
+    let release_a = Arc::new(Notify::new());
+    let block_a = Arc::new(AtomicBool::new(true));
+    let running_a = Arc::new(AtomicUsize::new(0));
+    let started_b = Arc::new(Notify::new());
+    let polls_b = Arc::new(AtomicUsize::new(0));
+
+    let poller_a: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-a".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::clone(&started_a),
+        release: Arc::clone(&release_a),
+        block: Arc::clone(&block_a),
+        polls: Arc::new(AtomicUsize::new(0)),
+        running_children: Arc::clone(&running_a),
+    });
+    let poller_b: Arc<dyn EventSourcePoller> = Arc::new(GatePoller {
+        owner: "owner-b".into(),
+        active_owners: Arc::new(Mutex::new(Vec::new())),
+        started: Arc::clone(&started_b),
+        release: Arc::new(Notify::new()),
+        block: Arc::new(AtomicBool::new(false)),
+        polls: Arc::clone(&polls_b),
+        running_children: Arc::new(AtomicUsize::new(0)),
+    });
+
+    let sup_a = EsmSupervisor::spawn(Arc::clone(&store), vec![poller_a], cfg("owner-a"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = started_a.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if running_a.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("owner-a must start batch");
+    let sup_b = EsmSupervisor::spawn(Arc::clone(&store), vec![poller_b], cfg("owner-b"));
+
+    let initial_expiry = store.last_lease_expires_at_ms.load(Ordering::SeqCst);
+    assert!(initial_expiry > 0, "owner-a lease must be recorded");
+
+    // Shut down owner-a while its batch is still blocked; owner-a must keep renewing its lease
+    // past the original lease_ttl until the batch completes instead of prematurely self-fencing.
+    let shutdown_a = tokio::spawn(sup_a.shutdown(Duration::from_secs(2)));
+    let target_expiry = initial_expiry.saturating_add(200);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = store.lease_renewed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if store.last_lease_expires_at_ms.load(Ordering::SeqCst) >= target_expiry {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("shutdown drain must keep renewing the lease past initial expiry");
+
+    assert_eq!(
+        running_a.load(Ordering::SeqCst),
+        1,
+        "draining batch must remain active while shutdown renews its lease"
+    );
+    assert_eq!(
+        polls_b.load(Ordering::SeqCst),
+        0,
+        "owner-b must not take over while owner-a is draining under its renewed lease"
+    );
+    assert!(
+        !shutdown_a.is_finished(),
+        "shutdown must wait for draining batch"
+    );
+
+    block_a.store(false, Ordering::SeqCst);
+    release_a.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(2), shutdown_a)
+        .await
+        .expect("owner-a shutdown must complete once batch finishes")
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = started_b.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if polls_b.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("owner-b must acquire lease after owner-a releases it");
+    sup_b.shutdown(Duration::from_secs(1)).await;
 }

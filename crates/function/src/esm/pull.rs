@@ -22,6 +22,9 @@ pub(super) async fn json_call(
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> FunctionResult<InternalCallResponse> {
+    if cancel.is_cancelled() {
+        return Err(FunctionError::Service("Poll cancelled".into()));
+    }
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, JSON_CONTENT_TYPE);
     headers.insert(contracts::headers::amz::TARGET, target);
@@ -38,8 +41,8 @@ pub(super) async fn json_call(
 
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(FunctionError::Service("Poll cancelled".into())),
         res = bridge.call(req) => res,
+        () = cancel.cancelled() => Err(FunctionError::Service("Poll cancelled".into())),
     }
 }
 pub(super) fn batch_failures<'a>(
