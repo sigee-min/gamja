@@ -837,7 +837,7 @@
   },
   "cluster_telemetry_summary": {
     "captured_at_ms": 1794582000000,
-    "window": "one_min",
+    "window": "1m",
     "total_nodes": 3,
     "healthy_nodes": 3,
     "degraded_nodes": 0,
@@ -850,7 +850,7 @@
       {
         "node_id": "node-01",
         "captured_at_ms": 1794582000000,
-        "window": "one_min",
+        "window": "1m",
         "cpu_usage_pct": 32.5,
         "memory_used_bytes": 2147483648,
         "memory_total_bytes": 8589934592,

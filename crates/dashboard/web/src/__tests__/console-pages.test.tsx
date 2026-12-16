@@ -98,12 +98,14 @@ describe('hash routes derive page membership from metadata', () => {
     }
   });
 
-  it('keeps user boundary semantics for home, account aliases and unknown hashes', () => {
+  it('keeps user boundary semantics for home, retired account alias and unknown hashes', () => {
     expect(parseUserHashRoute('')).toBe(USER_HOME_PAGE);
     expect(parseUserHashRoute('#/user')).toBe(USER_HOME_PAGE);
     expect(parseUserHashRoute('#/user/')).toBe(USER_HOME_PAGE);
-    expect(parseUserHashRoute('#/account')).toBe('credentials');
-    expect(parseUserHashRoute('#/user/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/credentials')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/credentials')).toBe('credentials');
+    expect(parseUserHashRoute('#/account')).toBe(USER_HOME_PAGE);
+    expect(parseUserHashRoute('#/user/account')).toBe(USER_HOME_PAGE);
     expect(parseUserHashRoute('#/user/unknown')).toBe(USER_HOME_PAGE);
     expect(parseUserHashRoute('#/overview')).toBe(USER_HOME_PAGE);
     expect(parseUserHashRoute('#/admin/topology')).toBe(USER_HOME_PAGE);

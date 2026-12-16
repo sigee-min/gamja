@@ -86,7 +86,7 @@ export async function getOpsTelemetry(window: RollupWindow = '1m', options?: Req
     `/console/api/ops/telemetry?${new URLSearchParams({ window })}`,
     options,
   );
-  if (!Array.isArray(report?.nodes) || !['one_min', 'five_min', 'one_hour'].includes(report.window) || ![
+  if (!Array.isArray(report?.nodes) || !['1m', '5m', '1h'].includes(report.window) || ![
     report.captured_at_ms, report.total_nodes, report.healthy_nodes, report.degraded_nodes,
     report.total_capacity_bytes, report.used_capacity_bytes, report.total_iops,
     report.total_bandwidth_bps, report.p99_latency_us,

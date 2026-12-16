@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
-import type { ToastTone } from '@/components/shared/notifications';
+import type { NotifyTone } from '@/components/shared/notifications';
 import { ApiError, previewAdminOp } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type {
@@ -39,7 +39,7 @@ export function useAdminOverlays({
 }: {
   session: Session | null;
   signal: AbortSignal;
-  onToast: (message: string, tone?: ToastTone) => void;
+  onToast: (message: string, tone?: NotifyTone) => void;
 }): AdminOverlayController {
   const [quickOpen, setQuickOpen] = React.useState(false);
   const [doctorOpen, setDoctorOpen] = React.useState(false);

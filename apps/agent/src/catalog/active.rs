@@ -83,17 +83,17 @@ pub enum RetirePhase {
     ReleaseRoute,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RetiredRecord {
     pub(super) kind: RetireKind,
     pub(super) dataset: u64,
     pub(super) container_key: Option<String>,
     pub(super) phase: RetirePhase,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) owner_shard: Option<u32>,
     /// Stable ID of the next shard to drain, independent of mount order.
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub(super) history_shard: Option<u32>,
 }
 
@@ -284,5 +284,51 @@ pub(super) fn capacity_error(e: &Error) -> bool {
         Error::ResourceExhausted(_) => true,
         Error::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_record_round_trips_explicit_nulls_and_rejects_omitted_shard_keys() {
+        for (owner_shard, history_shard) in [(None, None), (Some(2), Some(3))] {
+            let record = RetiredRecord {
+                kind: RetireKind::Bucket,
+                dataset: 7,
+                container_key: Some("bucket/demo".into()),
+                phase: RetirePhase::DrainPayload,
+                owner_shard,
+                history_shard,
+            };
+            let bytes = encode(&record).unwrap();
+            let decoded: RetiredRecord = decode(&bytes).unwrap();
+            assert_eq!(decoded, record);
+        }
+
+        let explicit_null = serde_json::json!({
+            "kind": "Bucket",
+            "dataset": 7,
+            "container_key": null,
+            "phase": "FenceHistory",
+            "owner_shard": null,
+            "history_shard": null,
+        });
+        let decoded: RetiredRecord = decode(&encode(&explicit_null).unwrap()).unwrap();
+        assert_eq!(decoded.owner_shard, None);
+        assert_eq!(decoded.history_shard, None);
+
+        for missing in ["owner_shard", "history_shard"] {
+            let mut omitted = explicit_null.clone();
+            omitted.as_object_mut().unwrap().remove(missing);
+            assert!(
+                matches!(
+                    decode::<RetiredRecord>(&encode(&omitted).unwrap()),
+                    Err(Error::Corruption(_))
+                ),
+                "omitted {missing} must fail decode"
+            );
+        }
     }
 }

@@ -67,7 +67,6 @@ pub struct EmailSettings {
     pub webhook_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_token_sealed_b64: Option<String>,
-    #[serde(default)]
     pub allow_loopback: bool,
     pub updated_at_ms: u64,
 }

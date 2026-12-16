@@ -46,8 +46,8 @@ use contracts::{
         MultiVectorQueryReq, MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
         ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot, TableName, TablePort,
-        TableScanPort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
-        UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+        TableScanPort, TableSchema, TableTelemetrySummary, TransactWriteReq, TransactWriteResp,
+        UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
 };
 use model::Result;
@@ -57,7 +57,6 @@ use std::{
     time::{Duration, Instant},
 };
 use table::engine::{TableEngine, codec::SplitFenceState};
-use transport::TableTelemetryMetrics;
 use volume::Store;
 
 /// Scheduling and batching parameters for agent-hosted table background workers.
@@ -335,9 +334,9 @@ impl TableRuntime {
         self.metrics.snapshot()
     }
 
-    /// Builds a `:9090` [`TableTelemetryMetrics`] snapshot combining `:7000` RPC counters,
+    /// Builds a `:9090` [`TableTelemetrySummary`] snapshot combining `:7000` RPC counters,
     /// background worker counters, and lock-free MVCC snapshot inventory.
-    pub fn telemetry_snapshot(&self, rpc_table: TableTelemetryMetrics) -> TableTelemetryMetrics {
+    pub fn telemetry_snapshot(&self, rpc_table: TableTelemetrySummary) -> TableTelemetrySummary {
         self.metrics.build_telemetry(&self.engine, rpc_table)
     }
 

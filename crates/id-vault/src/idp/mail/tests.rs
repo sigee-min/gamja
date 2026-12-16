@@ -361,3 +361,31 @@ async fn delivery_deadline_covers_connection_handshake_and_blocked_data_in_both_
         }
     }
 }
+
+#[test]
+fn email_settings_round_trips_and_rejects_missing_or_null_allow_loopback() {
+    let rec = super::EmailSettings {
+        tenant: "acme".into(),
+        mode: EmailTransportMode::Disabled,
+        from_address: "noreply@acme.example".into(),
+        smtp_host: None,
+        smtp_port: None,
+        smtp_username: None,
+        smtp_password_sealed_b64: None,
+        webhook_url: None,
+        webhook_token_sealed_b64: None,
+        allow_loopback: false,
+        updated_at_ms: 42,
+    };
+    let encoded = serde_json::to_vec(&rec).unwrap();
+    let decoded: super::EmailSettings = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, rec);
+
+    let mut omitted: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    omitted.as_object_mut().unwrap().remove("allow_loopback");
+    assert!(serde_json::from_value::<super::EmailSettings>(omitted).is_err());
+
+    let mut null_val: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+    null_val["allow_loopback"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<super::EmailSettings>(null_val).is_err());
+}

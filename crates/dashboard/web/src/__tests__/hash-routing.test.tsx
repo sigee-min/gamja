@@ -39,7 +39,7 @@ function nonEmptyHeadStyles(): HTMLStyleElement[] {
   );
 }
 
-describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => {
+describe('Hash routing (#/user/*, #/credentials) & User/Admin app isolation', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     window.location.hash = '#/admin/overview';
@@ -78,21 +78,23 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
 
   it('parses workspace-isolated admin and user hash routes accurately', () => {
     expect(parseUserHashRoute('#/user/browser')).toBe('browser');
-    expect(parseUserHashRoute('#/user/account')).toBe('credentials');
-    expect(parseUserHashRoute('#/account')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/credentials')).toBe('credentials');
+    expect(parseUserHashRoute('#/credentials')).toBe('credentials');
+    expect(parseUserHashRoute('#/user/account')).toBe('browser');
+    expect(parseUserHashRoute('#/account')).toBe('browser');
     expect(parseUserHashRoute('#/user/webhooks')).toBe('webhooks');
     expect(formatUserHashRoute('credentials')).toBe('#/credentials');
 
     expect(parseAdminHashRoute('')).toBe('overview');
     expect(parseAdminHashRoute('#/admin/topology')).toBe('topology');
     expect(parseAdminHashRoute('#/security')).toBe('security');
-    expect(parseAdminHashRoute('#/account')).toBeNull();
+    expect(parseAdminHashRoute('#/credentials')).toBeNull();
     expect(parseAdminHashRoute('#/user/browser')).toBeNull();
     expect(formatAdminHashRoute('topology')).toBe('#/admin/topology');
   });
 
   it('redirects non-admin sessions on AdminApp entry to /console/user/ preserving deep links', async () => {
-    window.location.hash = '#/account';
+    window.location.hash = '#/credentials';
     vi.mocked(api.getSession).mockResolvedValue({
       ...ADMIN_SESSION,
       principal: 'alice',
@@ -103,22 +105,22 @@ describe('Hash routing (#/user/*, #/account) & User/Admin app isolation', () => 
     render(<AdminApp onPortalRedirect={onPortalRedirect} />);
 
     await waitFor(() => {
-      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/account');
+      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/credentials');
     });
   });
 
-  it('redirects admin sessions opening legacy user deep links like #/account to /console/user/', async () => {
-    window.location.hash = '#/account';
+  it('redirects admin sessions opening user deep links like #/credentials to /console/user/', async () => {
+    window.location.hash = '#/credentials';
     const onPortalRedirect = vi.fn();
     render(<AdminApp onPortalRedirect={onPortalRedirect} />);
 
     await waitFor(() => {
-      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/account');
+      expect(onPortalRedirect).toHaveBeenCalledWith('/console/user/#/credentials');
     });
   });
 
-  it('renders CredentialsView in UserApp for #/account deep link', async () => {
-    window.location.hash = '#/account';
+  it('renders CredentialsView in UserApp for #/credentials deep link', async () => {
+    window.location.hash = '#/credentials';
     vi.mocked(api.getSession).mockResolvedValue({
       ...ADMIN_SESSION,
       principal: 'alice',

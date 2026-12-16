@@ -2,7 +2,7 @@
 
 use autopilot::{
     AlertEvent, AuditChainSummary, AuditEntry, CircuitBreakerStatus, CoalescedIncident,
-    DecisionPrescription, HumanApprovalCard, LlmProvider, Tier2ApprovalMode, now_ms,
+    DecisionPrescription, HumanApprovalCard, LlmProvider, Tier2ApprovalMode,
 };
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
@@ -115,93 +115,7 @@ impl transport::MetricsSource for AutopilotMetrics {
     }
 }
 
-/// Supported ticket ingestion payloads on `POST /v1/autopilot/tickets`.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-pub enum TicketIngestPayload {
-    Alert(AlertEvent),
-    CloudEventWrapper {
-        event: CloudEvent,
-        cluster: Option<String>,
-        zone: Option<String>,
-    },
-    CloudEventDirect(CloudEvent),
-    Simplified {
-        #[serde(default = "default_cluster")]
-        cluster: String,
-        #[serde(default = "default_zone")]
-        zone: String,
-        subject: String,
-        event_type: String,
-        #[serde(default)]
-        severity: EventSeverity,
-        #[serde(default)]
-        timestamp_ms: Option<u64>,
-        summary: String,
-        #[serde(default)]
-        details: serde_json::Value,
-    },
-}
-
-fn default_cluster() -> String {
-    "default".to_owned()
-}
-
-fn default_zone() -> String {
-    "default".to_owned()
-}
-
-impl TicketIngestPayload {
-    pub fn into_alert(self) -> AlertEvent {
-        match self {
-            Self::Alert(mut a) => {
-                if a.timestamp_ms == 0 {
-                    a.timestamp_ms = now_ms();
-                }
-                a
-            }
-            Self::CloudEventWrapper {
-                event,
-                cluster,
-                zone,
-            } => normalize_cloud_event(&event, cluster, zone),
-            Self::CloudEventDirect(event) => alert_from_cloud_event(&event),
-            Self::Simplified {
-                cluster,
-                zone,
-                subject,
-                event_type,
-                severity,
-                timestamp_ms,
-                summary,
-                details,
-            } => {
-                let ts = timestamp_ms.unwrap_or_else(now_ms);
-                AlertEvent {
-                    event_id: format!("evt-{ts}"),
-                    cluster,
-                    zone,
-                    subject,
-                    event_type,
-                    severity,
-                    timestamp_ms: ts,
-                    summary,
-                    details,
-                }
-            }
-        }
-    }
-}
-
 pub fn alert_from_cloud_event(event: &CloudEvent) -> AlertEvent {
-    normalize_cloud_event(event, None, None)
-}
-
-fn normalize_cloud_event(
-    event: &CloudEvent,
-    cluster: Option<String>,
-    zone: Option<String>,
-) -> AlertEvent {
     let embedded = |key: &str| {
         event
             .data
@@ -209,14 +123,9 @@ fn normalize_cloud_event(
             .and_then(serde_json::Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
+            .unwrap_or_else(|| "default".to_owned())
     };
-    let cluster = cluster
-        .or_else(|| embedded("cluster"))
-        .unwrap_or_else(default_cluster);
-    let zone = zone
-        .or_else(|| embedded("zone"))
-        .unwrap_or_else(default_zone);
-    AlertEvent::from_cloud_event(event, cluster, zone)
+    AlertEvent::from_cloud_event(event, embedded("cluster"), embedded("zone"))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -247,7 +156,7 @@ pub struct RejectRequest {
 #[serde(deny_unknown_fields)]
 pub struct DecideRequest {
     #[serde(default)]
-    pub alert: Option<TicketIngestPayload>,
+    pub alert: Option<AlertEvent>,
     #[serde(default)]
     pub cluster: Option<String>,
     #[serde(default)]

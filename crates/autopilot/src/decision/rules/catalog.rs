@@ -389,7 +389,7 @@ mod tests {
                     "root_cause": "scrub lag",
                     "priority": 90,
                     "confidence_pct": 95,
-                    "condition": { "op": "metric_threshold", "metric": "scrub_lag_pct", "cmp": ">=", "value": 20 },
+                    "condition": { "op": "metric_threshold", "metric": "scrub_lag_pct", "cmp": "gte", "value": 20 },
                     "action": {
                         "tier": "tier1",
                         "action": { "kind": "adjust_scrub_iops", "iops_limit": 1 },

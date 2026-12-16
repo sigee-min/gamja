@@ -1081,10 +1081,29 @@ POST /v1/autopilot/ask | 200 | {"question":"why slow?"} | {"model_used":"native-
         &st.admin_http,
         api,
         r#"
-POST /v1/autopilot/tickets | 200 | {"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.disk.io_slow","severity":"warning","summary":"p99"} | {"outcome":{"Completed":{"model_used":"native-decision-engine"}}}
+POST /v1/autopilot/tickets | 200 | {"event_id":"evt-1","cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.disk.io_slow","severity":"warning","timestamp_ms":1700000000000,"summary":"p99"} | {"outcome":{"Completed":{"model_used":"native-decision-engine"}}}
 "#,
     )
     .await;
+    for retired in [
+        r#"{"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.disk.io_slow","severity":"warning","summary":"p99"}"#,
+        r#"{"specversion":"1.0","id":"e1","source":"test","type":"io.gamja.disk.io_slow","subject":"node-01","time_ms":1,"severity":"warning","data":{}}"#,
+        r#"{"event":{"specversion":"1.0","id":"e1","source":"test","type":"io.gamja.disk.io_slow","subject":"node-01","time_ms":1,"severity":"warning","data":{}}}"#,
+    ] {
+        assert_eq!(
+            api_raw(
+                &st.admin_http,
+                api,
+                Method::POST,
+                "/v1/autopilot/tickets",
+                Some(retired),
+            )
+            .await
+            .0,
+            400,
+            "retired ticket payload must return 400: {retired}"
+        );
+    }
     let (_, m) = ops_get(ops, "/metrics").await;
     assert!(
         env_cfg.base.bind.port() == 18082
@@ -1140,7 +1159,7 @@ async fn decision_ai_auto_approve_fallbacks_circuit_breaker_and_rpcs() -> Result
 GET /v1/autopilot/status | 200 | - | {{"tier2_approval_mode":"auto_approve"}}
 POST /v1/autopilot/decide | 200 | {{"subject":"{gid}","kind":"io.gamja.quorum.degraded","severity":"critical","summary":"Authorization: Bearer super-secret-wire","details":{{"sub_quorum_groups":1,"group_id":"{gid}","target_replica_id":"{standby}","api_key":"sk-or-v1-leaked"}}}} | {{"prescription":{{"status":"approved"}},"blocked_cards":[{{"decided_by":"decision-ai:openrouter:anthropic/claude-sonnet-4"}}]}}
 POST /v1/autopilot/decide | 200 | {{"cluster":"prod-kr","zone":"az-a","subject":"rack-a","kind":"io.gamja.rack.power_fault","severity":"critical","summary":"pdu"}} | {{"circuit_breaker":{{"count":2}}}}
-POST /v1/autopilot/tickets | 200 | {{"subject":"node-03","event_type":"io.gamja.node_degraded","severity":"critical","summary":"deg"}} | {{"circuit_breaker":{{"count":3}}}}
+POST /v1/autopilot/tickets | 200 | {{"event_id":"evt-3","cluster":"prod-kr","zone":"az-a","subject":"node-03","event_type":"io.gamja.node_degraded","severity":"critical","timestamp_ms":1700000003000,"summary":"deg"}} | {{"circuit_breaker":{{"count":3}}}}
 GET /v1/autopilot/status | 200 | - | {{"chain_valid":true}}
 "#)).await;
     let (wire, ops) = (
@@ -1850,7 +1869,7 @@ async fn autopilot_enforces_mtls_peer_roles_and_rejects_actor_spoofing() -> Resu
     let node = start_ctrl_node(&ctrl_origin, &st, AutopilotConfig::default()).await?;
     let api = node.http_addr();
 
-    let ticket_body = r#"{"cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","summary":"down"}"#;
+    let ticket_body = r#"{"event_id":"evt-auth-1","cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","timestamp_ms":0,"summary":"down"}"#;
 
     // 1. PeerRole boundary: unauthorized Agent certificate is rejected with 403 across all routes.
     for (m, path, body) in [
@@ -1946,7 +1965,7 @@ async fn autopilot_enforces_mtls_peer_roles_and_rejects_actor_spoofing() -> Resu
         ("/v1/autopilot/decide", r#"{"actor":"spoofed-admin"}"#),
         (
             "/v1/autopilot/tickets",
-            r#"{"actor":"spoofed-admin","cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","summary":"down"}"#,
+            r#"{"actor":"spoofed-admin","event_id":"evt-spoof","cluster":"p","zone":"a","subject":"node-01","event_type":"io.gamja.node_degraded","severity":"critical","timestamp_ms":0,"summary":"down"}"#,
         ),
     ] {
         assert_eq!(

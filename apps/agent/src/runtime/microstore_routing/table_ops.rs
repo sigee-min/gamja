@@ -18,7 +18,6 @@ use contracts::{
 use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
-use transport::TableTelemetryMetrics;
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
 
@@ -620,8 +619,8 @@ impl MicroStoreTableRouter {
         Ok(total)
     }
 
-    /// Aggregate `:9090` / `/v1/agent/telemetry` [`TableTelemetryMetrics`] across all healthy shards.
-    pub fn telemetry_snapshot(&self, rpc_table: TableTelemetryMetrics) -> TableTelemetryMetrics {
+    /// Aggregate `:9090` / `/v1/agent/telemetry` [`TableTelemetrySummary`] across all healthy shards.
+    pub fn telemetry_snapshot(&self, rpc_table: TableTelemetrySummary) -> TableTelemetrySummary {
         let mut iter = self.all_shard_engines().unwrap_or_default().into_iter();
         let Some(first) = iter.next() else {
             let mut rpc_table = rpc_table;

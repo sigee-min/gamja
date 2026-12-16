@@ -422,7 +422,7 @@ async fn plane1_zero_llm_coalescer_maintenance_rollback_and_human_approval() {
     // 2. Offline engine + hot-reload custom rule clamping iops_limit to MIN_SCRUB_IOPS.
     let mut off = AutopilotEngine::new(AutopilotConfig::default(), backend.clone()).unwrap();
     assert!(!off.is_llm_enabled());
-    let custom = r#"{"version":1,"rules":[{"rule_id":"c1","title":"t","root_cause":"r","priority":99,"confidence_pct":95,"condition":{"op":"metric_threshold","metric":"scrub_lag_pct","cmp":">=","value":10},"action":{"tier":"tier1","action":{"kind":"adjust_scrub_iops","iops_limit":1},"verify_after_exec":true}}]}"#;
+    let custom = r#"{"version":1,"rules":[{"rule_id":"c1","title":"t","root_cause":"r","priority":99,"confidence_pct":95,"condition":{"op":"metric_threshold","metric":"scrub_lag_pct","cmp":"gte","value":10},"action":{"tier":"tier1","action":{"kind":"adjust_scrub_iops","iops_limit":1},"verify_after_exec":true}}]}"#;
     assert_eq!(
         off.reload_rules(autopilot::RuleSet::from_json_str(custom).unwrap())
             .unwrap(),

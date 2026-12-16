@@ -207,13 +207,7 @@ impl Publications {
         let bytes = self
             .settled(db, &db.dep())?
             .ok_or_else(|| storage("missing deployment"))?;
-        let mut h: Header = unpack(&bytes)?;
-        // A header written before deployment IDs existed already has a unique
-        // revision. Pin that revision on its first publication.
-        if h.deployment.is_empty() {
-            h.deployment = h.etag.clone();
-        }
-        Ok(h)
+        unpack(&bytes)
     }
 
     fn receipt(

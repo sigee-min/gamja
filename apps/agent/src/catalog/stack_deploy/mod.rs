@@ -97,13 +97,10 @@ impl Handler for Service {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Header {
-    #[serde(default)]
     deployment: String,
     etag: String,
     // Renewal rotates the writer CAS but leaves this snapshot intact.
-    #[serde(default)]
     revision: String,
-    #[serde(default)]
     destroy: bool,
     blockers: usize,
     last_journal: Option<stack::engine::Digest>,

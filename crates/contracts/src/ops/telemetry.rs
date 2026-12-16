@@ -19,14 +19,13 @@ pub fn default_latency_histogram() -> Vec<u64> {
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
-#[serde(rename_all = "snake_case")]
 pub enum RollupWindow {
     #[default]
-    #[serde(alias = "1m")]
+    #[serde(rename = "1m")]
     OneMin,
-    #[serde(alias = "5m")]
+    #[serde(rename = "5m")]
     FiveMin,
-    #[serde(alias = "1h")]
+    #[serde(rename = "1h")]
     OneHour,
 }
 
@@ -450,6 +449,27 @@ mod tests {
             assert_eq!(
                 super::latency_histogram_serde::deserialize(bins).is_ok(),
                 width == 64
+            );
+        }
+    }
+
+    #[test]
+    fn rollup_window_uses_canonical_short_names_and_rejects_retired_aliases() {
+        for (window, wire) in [
+            (super::RollupWindow::OneMin, "\"1m\""),
+            (super::RollupWindow::FiveMin, "\"5m\""),
+            (super::RollupWindow::OneHour, "\"1h\""),
+        ] {
+            assert_eq!(serde_json::to_string(&window).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_str::<super::RollupWindow>(wire).unwrap(),
+                window
+            );
+        }
+        for retired in ["\"one_min\"", "\"five_min\"", "\"one_hour\"", "null"] {
+            assert!(
+                serde_json::from_str::<super::RollupWindow>(retired).is_err(),
+                "retired rollup window {retired} must fail decode"
             );
         }
     }

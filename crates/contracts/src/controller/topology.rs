@@ -303,25 +303,14 @@ pub struct TopologyDelta {
     pub from_revision: u64,
     pub to_revision: u64,
     pub epoch: u64,
-    #[serde(default)]
     pub upserted_agents: Vec<AgentRecord>,
-    #[serde(default)]
     pub removed_agents: Vec<ReplicaId>,
-    #[serde(default)]
     pub upserted_groups: Vec<ReplicaGroupRecord>,
-    #[serde(default)]
     pub removed_groups: Vec<ReplicaGroupId>,
-    #[serde(default)]
     pub unavailable_replicas: Vec<ReplicaId>,
-    #[serde(default)]
     pub requires_full_resync: bool,
     /// Deterministic BLAKE3 digest over the canonical binary-encoded delta payload.
-    /// Kept out of legacy JSON responses until the binary wire cutover.
-    #[serde(
-        default,
-        skip_serializing,
-        deserialize_with = "hex32_serde::deserialize"
-    )]
+    #[serde(with = "hex32_serde")]
     pub delta_hash: [u8; 32],
 }
 

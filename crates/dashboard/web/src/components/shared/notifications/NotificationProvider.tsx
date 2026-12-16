@@ -11,10 +11,9 @@ import {
 import {
   type NotificationItem,
   type NotifyInput,
+  type NotifyTone,
   pushNotification,
   removeNotification,
-  type ToastTone,
-  toneFromToast,
 } from './model';
 import { NotificationCard } from './NotificationCard';
 
@@ -22,7 +21,7 @@ interface NotificationContextValue {
   /** Structured notification for user-action results and system events. */
   notify: (input: NotifyInput) => void;
   /** Shorthand for a title-only notification. */
-  toast: (message: string, tone?: ToastTone, id?: string) => void;
+  toast: (message: string, tone?: NotifyTone, id?: string) => void;
   /** Remove by notification id or dedup key. */
   dismiss: (idOrKey: string) => void;
   dismissAll: () => void;
@@ -74,10 +73,10 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
     setItems((prev) => pushNotification(prev, input, newId));
   }, []);
   const toast = React.useCallback(
-    (message: string, tone: ToastTone = 'default', id?: string) => {
+    (message: string, tone: NotifyTone = 'info', id?: string) => {
       notify({
         title: message,
-        tone: toneFromToast(tone),
+        tone,
         ...(id && {
           detail: `Request ID: ${id}`,
           action: { label: t('nav.denials'), onClick: () => { window.location.hash = denialRoute(id); } },

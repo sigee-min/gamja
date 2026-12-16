@@ -1358,8 +1358,11 @@ async fn state_only_load_skips_missing_spec_chunks() {
         id,
         t: &t,
     };
+    let id_tok = token().unwrap();
     let mut h = Header {
-        etag: token().unwrap(),
+        deployment: id_tok.clone(),
+        etag: id_tok.clone(),
+        revision: id_tok,
         ..Header::default()
     };
     let gz = gzip(MAX_SPEC_BYTES);
@@ -1503,4 +1506,38 @@ async fn observation_fences_writes_and_expiry_preserves_the_settled_summary() {
     drop(drivers);
     drop(state);
     server.shutdown().unwrap();
+}
+
+#[test]
+fn header_round_trips_and_rejects_omitted_or_null_required_fields() {
+    let header = Header {
+        deployment: "dep-1".into(),
+        etag: "etag-1".into(),
+        revision: "rev-1".into(),
+        destroy: true,
+        ..Header::default()
+    };
+    let raw = pack(&header).unwrap();
+    let decoded: Header = unpack(&raw).unwrap();
+    assert_eq!(decoded.deployment, "dep-1");
+    assert_eq!(decoded.etag, "etag-1");
+    assert_eq!(decoded.revision, "rev-1");
+    assert!(decoded.destroy);
+
+    let json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    for field in ["deployment", "revision", "destroy"] {
+        let mut omitted = json.clone();
+        omitted.as_object_mut().unwrap().remove(field);
+        assert!(
+            unpack::<Header>(&serde_json::to_vec(&omitted).unwrap()).is_err(),
+            "omitted {field} must fail decode"
+        );
+
+        let mut null_val = json.clone();
+        null_val[field] = serde_json::Value::Null;
+        assert!(
+            unpack::<Header>(&serde_json::to_vec(&null_val).unwrap()).is_err(),
+            "explicit null {field} must fail decode"
+        );
+    }
 }

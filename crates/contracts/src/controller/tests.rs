@@ -205,8 +205,10 @@ fn controller_and_scale_dtos_validate_and_roundtrip() -> Result<()> {
         unavailable_replicas: vec![],
         requires_full_resync: false,
         delta_hash: [0u8; 32],
-    };
+    }
+    .with_computed_hash()?;
     delta.validate()?;
+    delta.verify_delta_hash()?;
     WatchTopologyDeltaRequest {
         since_revision: 98,
         wait_timeout_ms: 5_000,
@@ -548,10 +550,52 @@ fn base_version_json_dto_compatibility() {
 
     let reply_json = serde_json::to_string(&reply).unwrap();
     assert!(!reply_json.contains("replica_groups"));
-    assert!(!reply_json.contains("delta_hash"));
+    assert!(reply_json.contains("\"delta_hash\""));
     assert!(!reply_json.contains("next_snapshot_cursor"));
-    let base_reply: BaseWatchTopologyDeltaReply = serde_json::from_str(&reply_json).unwrap();
-    assert_eq!(base_reply.revision, 42);
-    assert!(base_reply.delta.is_some());
-    assert!(base_reply.full_snapshot.is_some());
+    // Legacy TopologyDelta JSON decoders without `delta_hash` are retired.
+    assert!(serde_json::from_str::<BaseWatchTopologyDeltaReply>(&reply_json).is_err());
+
+    let delta_ref = reply.delta.as_ref().unwrap();
+    let delta_json = serde_json::to_string(delta_ref).unwrap();
+    let decoded_delta: TopologyDelta = serde_json::from_str(&delta_json).unwrap();
+    assert_eq!(&decoded_delta, delta_ref);
+    decoded_delta.verify_delta_hash().unwrap();
+
+    // Binary wire round-trip preserves delta_hash and validates integrity.
+    let bin = binary_codec::encode_watch_topology_delta_reply(&reply).unwrap();
+    let decoded_reply = binary_codec::decode_watch_topology_delta_reply(&bin).unwrap();
+    assert_eq!(decoded_reply.delta.as_ref(), Some(delta_ref));
+
+    // Omission, explicit null, malformed hex hashes and omitted collection fields must fail.
+    let delta_val: serde_json::Value = serde_json::from_str(&delta_json).unwrap();
+    for missing in [
+        "delta_hash",
+        "upserted_agents",
+        "removed_agents",
+        "upserted_groups",
+        "removed_groups",
+        "unavailable_replicas",
+        "requires_full_resync",
+    ] {
+        let mut omitted = delta_val.clone();
+        omitted.as_object_mut().unwrap().remove(missing);
+        assert!(
+            serde_json::from_value::<TopologyDelta>(omitted).is_err(),
+            "omitted {missing} must fail decode"
+        );
+    }
+    for bad_hash in [
+        serde_json::Value::Null,
+        serde_json::json!(""),
+        serde_json::json!("abcd"),
+        serde_json::json!("A".repeat(64)),
+        serde_json::json!("z".repeat(64)),
+    ] {
+        let mut malformed = delta_val.clone();
+        malformed["delta_hash"] = bad_hash.clone();
+        assert!(
+            serde_json::from_value::<TopologyDelta>(malformed).is_err(),
+            "malformed delta_hash {bad_hash:?} must fail decode"
+        );
+    }
 }

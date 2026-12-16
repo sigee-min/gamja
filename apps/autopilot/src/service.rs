@@ -22,8 +22,7 @@ use tokio::sync::Mutex;
 
 pub use crate::dto::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotStatusReply, DecideRequest,
-    PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest, TicketIngestPayload,
-    alert_from_cloud_event,
+    PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest, alert_from_cloud_event,
 };
 
 pub(crate) fn validate_alert_record(alert: &AlertEvent) -> std::result::Result<(), &'static str> {
@@ -166,8 +165,11 @@ impl AutopilotService {
         })
     }
 
-    pub async fn ingest_ticket(&self, payload: TicketIngestPayload) -> Result<serde_json::Value> {
-        self.ingest_alert(payload.into_alert()).await
+    pub async fn ingest_ticket(&self, mut alert: AlertEvent) -> Result<serde_json::Value> {
+        if alert.timestamp_ms == 0 {
+            alert.timestamp_ms = now_ms();
+        }
+        self.ingest_alert(alert).await
     }
 
     async fn sync_maintenance_for(
@@ -341,8 +343,10 @@ impl AutopilotService {
     }
 
     async fn build_decide_alert(&self, req: DecideRequest) -> Result<AlertEvent> {
-        if let Some(payload) = req.alert {
-            let alert = payload.into_alert();
+        if let Some(mut alert) = req.alert {
+            if alert.timestamp_ms == 0 {
+                alert.timestamp_ms = now_ms();
+            }
             if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
                 return Err(Error::InvalidArgument(
                     "autopilot decide alert requires non-empty subject and event_type".into(),

@@ -2,8 +2,9 @@
 
 use crate::service::{
     ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, DecideRequest, RejectRequest,
-    SetModeRequest, TicketIngestPayload,
+    SetModeRequest,
 };
+use autopilot::AlertEvent;
 use bytes::Bytes;
 use contracts::{controller::PeerRole, validation::validate_segment_id};
 use gateway_kit::http::{HttpServerConfig, serve_http_mtls};
@@ -123,8 +124,8 @@ impl ApiState {
 
         let value = match (is_get, is_post, path.as_str()) {
             (false, true, "/v1/autopilot/tickets") => {
-                let payload: TicketIngestPayload = parse_json_body(&body_bytes)?;
-                self.service.ingest_ticket(payload).await
+                let alert: AlertEvent = parse_json_body(&body_bytes)?;
+                self.service.ingest_ticket(alert).await
             }
             (false, true, "/v1/autopilot/decide") => {
                 let req: DecideRequest = parse_optional_json_body(&body_bytes)?;
