@@ -73,6 +73,35 @@ impl CredentialProvider for Caller {
     }
 }
 
+struct RegistrySigner {
+    gateway: Arc<FixtureTime>,
+    storage: Arc<FixtureTime>,
+}
+
+impl RequestSigner for RegistrySigner {
+    fn sign(
+        &self,
+        req: &mut http::Request<Bytes>,
+        creds: &Credentials,
+        region: &str,
+        service: &str,
+        seconds: u64,
+    ) -> Result<(), PublicApiError> {
+        use contracts::stack_rpc::{Call, Operation::AcquireLease};
+        let call: Call<stack::registry::Registry> =
+            contracts::stack_rpc::decode(req.body()).unwrap();
+        // The agent issues leases on storage time, but ID Vault checks them
+        // against wall time. Rebase at acquisition, before any fenced work.
+        // Keep both clocks fixed during publication and the deadline probes.
+        if matches!(call.op, AcquireLease { .. }) {
+            let now = seconds * 1000;
+            self.gateway.0.fetch_max(now, SeqCst);
+            self.storage.0.fetch_max(now, SeqCst);
+        }
+        auth::sigv4::SigV4Signer.sign(req, creds, region, service, seconds)
+    }
+}
+
 #[derive(Default)]
 struct Log(
     Mutex<Vec<(String, Option<MutationContext>)>>,
@@ -166,7 +195,8 @@ fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
 }
 
 async fn exercise(restart: Option<(&std::path::Path, bool)>) -> TestResult {
-    let start = now_ms() / 1000 * 1000;
+    // Simulate setup taking a full lease term even with fast sync.
+    let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
     let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
     let storage = Arc::new(FixtureTime(AtomicU64::new(start)));
     let dir = tempfile::tempdir()?;
@@ -410,7 +440,10 @@ pki_dir={pki:?}"
         &format!("http://{}", listener.local_addr()?),
         REGION,
         caller.clone(),
-        Arc::new(auth::sigv4::SigV4Signer),
+        Arc::new(RegistrySigner {
+            gateway: gateway.clone(),
+            storage: storage.clone(),
+        }),
         HttpClient::new(HttpClientConfig::default())?,
     )?;
     let (stop, rx) = tokio::sync::watch::channel(false);
