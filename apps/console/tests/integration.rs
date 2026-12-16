@@ -449,8 +449,8 @@ async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()
     adm.run_cases(
         r#"
 GET /console/api/user/catalog | 200 | - | {"buckets":["photos"]}
-GET /console/api/ops/erasure | 200 | - | {"policy":"auto"}
-GET /console/api/ops/telemetry?window=5m | 200 | - | {"window":"five_min"}
+GET /console/api/ops/erasure | 503
+GET /console/api/ops/telemetry?window=5m | 503
 "#,
     )
     .await;
@@ -596,10 +596,10 @@ async fn console_direct_mode_fails_closed_503_on_control_plane_without_controlle
     let adm = Session::login_local(&h.origin, "pw-direct-503").await;
     adm.run_cases(
         r#"
-GET /console/api/ops/telemetry?window=5m | 200 | - | {"window":"five_min"}
-GET /console/api/ops/doctor | 200
-GET /console/api/ops/preflight | 200
-GET /console/api/ops/erasure | 200 | - | {"policy":"auto"}
+GET /console/api/ops/telemetry?window=5m | 503
+GET /console/api/ops/doctor | 503
+GET /console/api/ops/preflight | 503
+GET /console/api/ops/erasure | 503
 GET /console/api/admin/shield/status | 503
 POST /console/api/admin/shield/policy | 503 | {"expected_policy_revision":0,"policy":{"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}}
 POST /console/api/admin/shield/worm/seal | 503 | {"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}
@@ -653,11 +653,9 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
             && cap.lock().unwrap().iter().all(|(_, _, a, _)| a.is_none())
     );
 
-    for p in [
-        "/console/api/cluster/snapshot",
-        "/console/api/ops/telemetry",
-    ] {
-        let b = adm.get_j(p).await;
+    adm.run_cases("GET /console/api/ops/telemetry | 503").await;
+    {
+        let b = adm.get_j("/console/api/cluster/snapshot").await;
         assert!(
             b["latency_histogram"].as_array().unwrap().len() == 64
                 && [

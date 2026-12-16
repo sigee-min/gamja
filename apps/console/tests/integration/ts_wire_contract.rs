@@ -35,9 +35,8 @@ use contracts::{
         ZeroKnobLimits,
     },
     replication::{
-        AuthorityTerm, AutoSchemeResolution, AutoSealStats, BrakeReason, ErasurePolicy,
-        ErasureScheme, OrphanShardGcStats, PeerStatus, ReconcileReport, ReplicaGroupId, ReplicaId,
-        ReplicaRole, ReplicationStatus,
+        AuthorityTerm, AutoSealStats, BrakeReason, ErasurePolicy, OrphanShardGcStats, PeerStatus,
+        ReconcileReport, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus, resolve_scheme,
     },
     shield::{
         QuarantineTarget, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord,
@@ -107,6 +106,7 @@ struct WireContractsFixture {
     doctor_report: DoctorReport,
     preflight_report: PreflightReport,
     erasure_summary_reply: ErasureSummaryReply,
+    zero_node_erasure: ErasureSummaryReply,
     admin_op_preview_reply: AdminOpPreviewReply,
     admin_op_execute_reply: AdminOpReply,
     audit_log_reply: AuditListReply,
@@ -740,6 +740,17 @@ fn sample_shield_contracts() -> Result<(ShieldStatusReply, RestoreWormReply, Unq
     Ok((status, restore, unquarantine))
 }
 
+fn sample_erasure(healthy_nodes: usize) -> ErasureSummaryReply {
+    let policy = ErasurePolicy::Auto;
+    transport::control::ErasureStatusReply {
+        policy,
+        healthy_nodes,
+        resolution: resolve_scheme(policy, healthy_nodes, 0, false, None),
+        active_policy_id: "default".to_owned(),
+    }
+    .into()
+}
+
 fn sample_ops_contracts() -> (
     DoctorReport,
     PreflightReport,
@@ -781,21 +792,7 @@ fn sample_ops_contracts() -> (
             max_open_files: 65_536,
         }),
     };
-    let erasure = ErasureSummaryReply {
-        policy: ErasurePolicy::Auto,
-        healthy_nodes: 3,
-        resolution: AutoSchemeResolution {
-            tier1_replicas: 3,
-            tier2_scheme: Some(ErasureScheme::RS_2_1),
-            single_node_disk_ec: false,
-            upgrade_blocked_reason: None,
-            next_upgrade_hint: "add 3 more healthy node(s) (need 6) to upgrade to RS(4,2)"
-                .to_owned(),
-        },
-        active_policy_id: "default".to_owned(),
-        parity_layout: "RS(2+1)".to_owned(),
-        node_tolerance: 1,
-    };
+    let erasure = sample_erasure(3);
     let preview = AdminOpPreviewReply {
         action: "node_cordon".to_owned(),
         target: "node-02".to_owned(),
@@ -1159,6 +1156,7 @@ async fn build_fixture() -> Result<WireContractsFixture> {
         unquarantine_reply,
         doctor_report,
         preflight_report,
+        zero_node_erasure: sample_erasure(0),
         erasure_summary_reply,
         admin_op_preview_reply,
         admin_op_execute_reply,

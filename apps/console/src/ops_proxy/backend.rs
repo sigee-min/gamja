@@ -2,14 +2,8 @@
 
 use super::ports::{OpsEventsBackend, OpsPolicyBackend, OpsTelemetryBackend};
 
-use super::{
-    ErasureSummaryReply,
-    telemetry::{
-        build_erasure_reply, derive_doctor_from_provider, derive_erasure_from_provider,
-        derive_preflight_from_provider, derive_telemetry_from_provider,
-    },
-};
-use crate::{provider::ClusterProvider, shared::controller_unavailable};
+use super::ErasureSummaryReply;
+use crate::shared::controller_unavailable;
 use contracts::{
     events::OutboxEventRecord,
     ops::{
@@ -18,21 +12,18 @@ use contracts::{
     },
 };
 use model::Result;
+#[cfg(test)]
 use std::sync::Arc;
 use transport::ControllerClient;
 
 /// Controller-backed ops strategy forwarding control-plane ops to `ControllerClient`.
 pub struct ControllerOpsBackend {
     controller: ControllerClient,
-    provider: Arc<ClusterProvider>,
 }
 
 impl ControllerOpsBackend {
-    pub fn new(controller: ControllerClient, provider: Arc<ClusterProvider>) -> Self {
-        Self {
-            controller,
-            provider,
-        }
+    pub fn new(controller: ControllerClient) -> Self {
+        Self { controller }
     }
 }
 
@@ -70,56 +61,24 @@ impl OpsEventsBackend for ControllerOpsBackend {
 
 impl OpsTelemetryBackend for ControllerOpsBackend {
     fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        let view = self.provider.cluster_view().ok();
-        if let Ok(mut summary) = self.controller.cluster_telemetry(window) {
-            if let Some(v) = view {
-                summary.apply_overview_bands(v.telemetry_bands);
-            }
-            return Ok(summary);
-        }
-        derive_telemetry_from_provider(&self.provider, window, view)
+        self.controller.cluster_telemetry(window)
     }
 
     fn doctor(&self) -> Result<DoctorReport> {
-        if let Ok(rep) = self.controller.doctor_report() {
-            return Ok(rep);
-        }
-        derive_doctor_from_provider(&self.provider)
+        self.controller.doctor_report()
     }
 
     fn preflight(&self) -> Result<PreflightReport> {
-        if let Ok(rep) = self.controller.preflight_report() {
-            return Ok(rep);
-        }
-        derive_preflight_from_provider(&self.provider)
+        self.controller.preflight_report()
     }
 
     fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        if let Ok(status) = self.controller.get_erasure_status() {
-            return Ok(build_erasure_reply(
-                status.policy,
-                status.healthy_nodes,
-                status.resolution,
-                status.active_policy_id,
-            ));
-        }
-        derive_erasure_from_provider(&self.provider)
+        self.controller.get_erasure_status().map(Into::into)
     }
 }
 
 /// Fail-closed ops backend used when no cluster controller is configured.
-///
-/// Control-plane policy, outbox, and webhook operations fail closed with `503 Service Unavailable`;
-/// read-only diagnostics still derive live snapshots from `ClusterProvider`.
-pub struct UnavailableOpsBackend {
-    provider: Arc<ClusterProvider>,
-}
-
-impl UnavailableOpsBackend {
-    pub fn new(provider: Arc<ClusterProvider>) -> Self {
-        Self { provider }
-    }
-}
+pub struct UnavailableOpsBackend;
 
 impl OpsPolicyBackend for UnavailableOpsBackend {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
@@ -154,20 +113,20 @@ impl OpsEventsBackend for UnavailableOpsBackend {
 }
 
 impl OpsTelemetryBackend for UnavailableOpsBackend {
-    fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        derive_telemetry_from_provider(&self.provider, window, None)
+    fn telemetry(&self, _window: RollupWindow) -> Result<ClusterTelemetrySummary> {
+        Err(controller_unavailable())
     }
 
     fn doctor(&self) -> Result<DoctorReport> {
-        derive_doctor_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 
     fn preflight(&self) -> Result<PreflightReport> {
-        derive_preflight_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 
     fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        derive_erasure_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 }
 
@@ -180,21 +139,11 @@ struct InMemoryOpsState {
     schedules: std::collections::BTreeMap<String, SnapshotSchedule>,
 }
 
-/// Test-only in-memory ops strategy backed by `ClusterProvider`.
+/// Test-only in-memory policy and event store.
 #[cfg(test)]
+#[derive(Default)]
 pub struct InMemoryOpsBackend {
-    provider: Arc<ClusterProvider>,
     state: parking_lot::Mutex<InMemoryOpsState>,
-}
-
-#[cfg(test)]
-impl InMemoryOpsBackend {
-    pub fn new(provider: Arc<ClusterProvider>) -> Self {
-        Self {
-            provider,
-            state: parking_lot::Mutex::new(InMemoryOpsState::default()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -252,20 +201,20 @@ impl OpsEventsBackend for InMemoryOpsBackend {
 
 #[cfg(test)]
 impl OpsTelemetryBackend for InMemoryOpsBackend {
-    fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
-        derive_telemetry_from_provider(&self.provider, window, None)
+    fn telemetry(&self, _window: RollupWindow) -> Result<ClusterTelemetrySummary> {
+        Err(controller_unavailable())
     }
 
     fn doctor(&self) -> Result<DoctorReport> {
-        derive_doctor_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 
     fn preflight(&self) -> Result<PreflightReport> {
-        derive_preflight_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 
     fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
-        derive_erasure_from_provider(&self.provider)
+        Err(controller_unavailable())
     }
 }
 
@@ -274,6 +223,7 @@ mod tests {
     use super::*;
     use crate::{
         ops_proxy::OpsProxyService,
+        provider::ClusterProvider,
         shared::{error_mapper::ConsoleErrorMapper, hooks_client::HooksClient},
     };
     use http::StatusCode;
@@ -288,6 +238,106 @@ mod tests {
         )
         .unwrap();
         Arc::new(ClusterProvider::new(pool, None))
+    }
+
+    #[test]
+    fn controller_diagnostics_preserve_reports_and_typed_errors() -> Result<()> {
+        use serde_json::{json, to_value};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use transport::{
+            ControllerHandler, ControllerHttpResponse, MultiplexServices, ServerConfig,
+            start_controller_tls,
+        };
+
+        let telemetry = ClusterTelemetrySummary {
+            window: RollupWindow::FiveMin,
+            p99_ms: 3.5,
+            ..Default::default()
+        };
+        let expected = to_value(&telemetry).unwrap();
+        let failing = Arc::new(AtomicBool::new(false));
+        let failure = Arc::clone(&failing);
+        let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+            let failed = failure.load(Ordering::SeqCst);
+            let telemetry = telemetry.clone();
+            Box::pin(async move {
+                let report = match (failed, req.path.as_str()) {
+                    (false, "/v1/ctrl/ops/telemetry") => json!(telemetry),
+                    (false, "/v1/ctrl/ops/doctor") => json!({
+                        "generated_at_ms":0, "overall":"fail", "passed":0, "warned":0,
+                        "failed":1, "checks":[{"id":"disk","category":"storage",
+                        "status":"fail","summary":"offline"}]
+                    }),
+                    (false, "/v1/ctrl/ops/preflight") => json!({
+                        "generated_at_ms":0, "ready":false, "checks":[]
+                    }),
+                    (false, "/v1/ctrl/erasure-status") => json!({
+                        "policy":"auto", "healthy_nodes":0, "active_policy_id":"p0",
+                        "resolution":{"tier1_replicas":0, "single_node_disk_ec":false,
+                                      "next_upgrade_hint":""}
+                    }),
+                    (true, "/v1/ctrl/ops/preflight") => json!({"ready":"true"}),
+                    (true, "/v1/ctrl/erasure-status") => json!(null),
+                    (_, path) => {
+                        let status = if path == "/v1/ctrl/ops/doctor" {
+                            403
+                        } else {
+                            503
+                        };
+                        return ControllerHttpResponse::json(
+                            status,
+                            transport::http_json::encode_status_error_body(status, "unavailable"),
+                        );
+                    }
+                };
+                ControllerHttpResponse::json(200, serde_json::to_vec(&report).unwrap())
+            })
+        });
+        let mtls = crate::test_mtls::get();
+        let server = start_controller_tls(
+            ServerConfig::mtls((Ipv4Addr::LOCALHOST, 0).into()),
+            MultiplexServices::default().with_controller_api(handler),
+            &mtls.srv_cert,
+            &mtls.srv_key,
+            &mtls.ca,
+        )?;
+        let client = ControllerClient::connect_mtls(
+            vec![format!("https://{}", server.address())],
+            &mtls.ca,
+            &mtls.cli_cert,
+            &mtls.cli_key,
+        )?;
+        let ops = ControllerOpsBackend::new(client);
+        assert_eq!(
+            to_value(ops.telemetry(RollupWindow::FiveMin)?).unwrap(),
+            expected
+        );
+        assert_eq!(ops.doctor()?.checks[0].summary, "offline");
+        assert_eq!(
+            to_value(ops.preflight()?).unwrap(),
+            json!({"generated_at_ms":0,"ready":false,"checks":[]})
+        );
+        assert_eq!(
+            to_value(ops.erasure_summary()?).unwrap(),
+            json!({
+                "policy":"auto", "healthy_nodes":0, "active_policy_id":"p0",
+                "parity_layout":"0 replicas (no parity)", "node_tolerance":0,
+                "resolution":{"tier1_replicas":0,"single_node_disk_ec":false,"next_upgrade_hint":""}
+            })
+        );
+
+        failing.store(true, Ordering::SeqCst);
+        assert!(matches!(ops.preflight(), Err(model::Error::Corruption(_))));
+        assert!(matches!(
+            ops.erasure_summary(),
+            Err(model::Error::Corruption(_))
+        ));
+        assert!(matches!(ops.doctor(), Err(model::Error::Unauthorized)));
+        assert!(matches!(
+            ops.telemetry(RollupWindow::FiveMin),
+            Err(model::Error::ResourceExhausted(_))
+        ));
+        server.shutdown()
     }
 
     #[tokio::test]
@@ -325,7 +375,7 @@ mod tests {
         ));
 
         // Test-only InMemoryOpsBackend round-trips cleanly when wired explicitly.
-        let mem = Arc::new(InMemoryOpsBackend::new(test_provider()));
+        let mem = Arc::new(InMemoryOpsBackend::default());
         let mem_svc = OpsProxyService::with_backend(test_provider(), hooks, mem);
         mem_svc.upsert_quota(quota)?;
         mem_svc.upsert_ilm(ilm)?;

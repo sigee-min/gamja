@@ -6,7 +6,6 @@ import type {
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
-  ErasureStatus,
   ExternalAuthConfig,
   MicroStoreCell,
   OidcDiscoveryTestResp,
@@ -86,5 +85,3 @@ export interface SnapshotSchedule {
   enabled: boolean;
   last_run_ms?: number | null;
 }
-
-export type ExtendedErasureStatus = ErasureStatus;

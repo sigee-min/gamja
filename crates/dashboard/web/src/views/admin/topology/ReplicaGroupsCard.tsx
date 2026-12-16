@@ -19,13 +19,13 @@ import type { ConsoleAdminOp, ReplicaGroupView } from '@/lib/types';
 
 export interface ReplicaGroupsCardProps {
   groups: ReplicaGroupView[];
-  defaultErasureLayout: string;
+  canOperate: boolean;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
 }
 
 export function ReplicaGroupsCard({
   groups,
-  defaultErasureLayout,
+  canOperate,
   onTriggerAdminOp,
 }: ReplicaGroupsCardProps) {
   const [page, setPage] = React.useState(1);
@@ -67,7 +67,7 @@ export function ReplicaGroupsCard({
                     {grp.members.filter((m) => m.reachable).length} / {number(grp.quorum_size)}
                   </TableCell>
                   <TableCell className="font-code text-xs">
-                    {grp.erasure || defaultErasureLayout}
+                    {grp.erasure || t('state.unavailable', { subject: t('topology.col_erasure_scheme') })}
                   </TableCell>
                   <TableCell>
                     <StatusLabel
@@ -78,7 +78,7 @@ export function ReplicaGroupsCard({
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={!grp.leader_node_id}
+                      disabled={!canOperate || !grp.leader_node_id}
                       onClick={() =>
                         grp.leader_node_id &&
                         onTriggerAdminOp({

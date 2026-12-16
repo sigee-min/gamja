@@ -14,7 +14,6 @@ import { ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
 import { JoinTokensCard } from './topology/JoinTokensCard';
 import { NodesTableCard } from './topology/NodesTableCard';
 import { ReplicaGroupsCard } from './topology/ReplicaGroupsCard';
-import { deriveFallbackErasure } from './topology/erasureFallback';
 
 const TOPOLOGY_REFRESH_MS = 5000;
 
@@ -31,11 +30,7 @@ function createTopologySource<T>(
   setSource: React.Dispatch<React.SetStateAction<SourceState<T>>>,
 ) {
   return createPollingController({
-    fetcher: async (signal) => {
-      const data = await fetcher(signal);
-      if (data == null) throw new Error('Topology source returned no data');
-      return data;
-    },
+    fetcher,
     onSuccess: (data) => setSource({ data, error: null, updatedAt: Date.now() }),
     onError: (err) => setSource((prev) => ({ ...prev, error: toError(err) })),
   });
@@ -84,7 +79,9 @@ export function TopologyView({
     };
   }, []);
 
-  const resolvedErasure = erasure.data ?? deriveFallbackErasure(snapshot.agents);
+  const canOperate = Boolean(
+    erasure.data && !erasure.error && preflight.data?.ready && !preflight.error,
+  );
   return (
     <PageTabs
       value={tab}
@@ -130,13 +127,14 @@ export function TopologyView({
         <SourceStatus subject={t('topology.zero_knob_preflight')} source={preflight} />
         <ErasureAndTiersSection
           agents={snapshot.agents}
-          resolvedErasure={resolvedErasure}
+          resolvedErasure={erasure.data}
+          canOperate={canOperate}
           preflight={preflight.data ?? null}
           onTriggerAdminOp={onTriggerAdminOp}
         />
         <ReplicaGroupsCard
           groups={snapshot.replica_groups}
-          defaultErasureLayout={resolvedErasure.parity_layout}
+          canOperate={canOperate}
           onTriggerAdminOp={onTriggerAdminOp}
         />
       </TabsContent>

@@ -1397,11 +1397,23 @@
         "parity_shards": 1
       },
       "single_node_disk_ec": false,
-      "next_upgrade_hint": "add 3 more healthy node(s) (need 6) to upgrade to RS(4,2)"
+      "next_upgrade_hint": "add 3 more healthy node(s) (need 6) to upgrade from RS(2,1) to RS(4,2)"
     },
     "active_policy_id": "default",
-    "parity_layout": "RS(2+1)",
+    "parity_layout": "RS(2+1) · 2 data + 1 parity",
     "node_tolerance": 1
+  },
+  "zero_node_erasure": {
+    "policy": "auto",
+    "healthy_nodes": 0,
+    "resolution": {
+      "tier1_replicas": 0,
+      "single_node_disk_ec": false,
+      "next_upgrade_hint": "add 3 more healthy node(s) (need 3) to enable RS(2,1) Tier 2 erasure coding"
+    },
+    "active_policy_id": "default",
+    "parity_layout": "0 replicas (no parity)",
+    "node_tolerance": 0
   },
   "admin_op_preview_reply": {
     "action": "node_cordon",

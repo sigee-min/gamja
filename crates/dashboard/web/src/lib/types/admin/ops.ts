@@ -4,16 +4,16 @@ export type ErasureScheme =
 
 export interface ErasureResolution {
   tier1_replicas: number;
-  tier2_scheme?: ErasureScheme | string | null;
+  tier2_scheme?: ErasureScheme;
   single_node_disk_ec: boolean;
   upgrade_blocked_reason?: string | null;
-  next_upgrade_hint: string | null;
+  next_upgrade_hint: string;
 }
 
 export interface ErasureStatus {
-  policy: 'auto' | { manual: ErasureScheme | unknown };
+  policy: 'auto' | { manual: ErasureScheme };
   healthy_nodes: number;
-  active_policy_id?: string;
+  active_policy_id: string;
   parity_layout: string;
   node_tolerance: number;
   resolution: ErasureResolution;

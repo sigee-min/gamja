@@ -11,6 +11,8 @@ import {
   getAuditLog,
   getCatalog,
   getOutboxEvents,
+  getOpsDoctor,
+  getOpsTelemetry,
   jsonPost,
   jsonPut,
   listAdminAutoRag,
@@ -54,6 +56,26 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  });
+
+  it('keeps zero telemetry and failed checks and rejects incomplete operations reports', async () => {
+    const telemetry = {
+      captured_at_ms: 0, window: 'five_min', total_nodes: 0, healthy_nodes: 0,
+      degraded_nodes: 0, total_capacity_bytes: 0, used_capacity_bytes: 0,
+      total_iops: 0, total_bandwidth_bps: 0, p99_latency_us: 0, nodes: [], p99_ms: 3.5,
+    };
+    const doctor = {
+      generated_at_ms: 0, overall: 'fail', passed: 0, warned: 0, failed: 1,
+      checks: [{ id: 'disk', category: 'storage', status: 'fail', summary: 'offline' }],
+    };
+    fetchMock.mockResolvedValueOnce(makeJsonResponse(telemetry))
+      .mockResolvedValueOnce(makeJsonResponse(doctor))
+      .mockResolvedValueOnce(makeJsonResponse({ nodes: [] }))
+      .mockResolvedValueOnce(makeJsonResponse({ overall: 'pass' }));
+    await expect(getOpsTelemetry('5m')).resolves.toEqual(telemetry);
+    await expect(getOpsDoctor()).resolves.toEqual(doctor);
+    await expect(getOpsTelemetry()).rejects.toThrow('Invalid telemetry summary');
+    await expect(getOpsDoctor()).rejects.toThrow('Invalid doctor report');
   });
 
   it('constructs ApiError with default and custom messages', () => {

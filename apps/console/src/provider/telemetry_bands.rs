@@ -1,5 +1,4 @@
-//! Overview 3-band telemetry builder shared by `/console/api/cluster/snapshot`
-//! and `/console/api/ops/telemetry`, with zero-panic defaults when metrics have not arrived yet.
+//! Overview telemetry bands for `/console/api/cluster/snapshot`.
 
 use crate::provider::AgentCardView;
 use crate::table_view::TableClusterTelemetry;
