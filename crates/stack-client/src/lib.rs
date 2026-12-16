@@ -286,7 +286,11 @@ impl StackStatePort for StackRegistryClient {
         Some(&self.writes)
     }
     async fn load(&self, t: &StackTarget) -> Result<DeploymentRecord> {
-        Ok(self.read(t, true).await?.1)
+        let record = self.read(t, true).await?.1;
+        if self.destroy {
+            drivers::check_destroy(&record)?;
+        }
+        Ok(record)
     }
     async fn acquire_lease(
         &self,

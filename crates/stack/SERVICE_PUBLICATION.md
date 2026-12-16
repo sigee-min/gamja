@@ -16,7 +16,17 @@ Console applies `CsrfOriginGuard::verify_mutation_origin` to IAM POST, PUT and D
 Send an `Origin` matching the Console `public_origin` on these requests.
 PUT the IAM item to update. For Lambda, PUT the item with suffix `/configuration`
 or use kind `FunctionCode` with suffix `/code` and `lambda:UpdateFunctionCode`.
-Use unqualified names, no query, inline ZIP code and no version publication.
+Use unqualified names without queries or version publication. The stack driver sends
+S3 bucket and key references. For direct S3 sources the gateway resolves the ZIP digest
+with the read-only `CodeSha256=Inspect` request. A packaged ZIP uses the supplied
+digest and `stack-code/{stack}/{logical}/{sha256}.zip` in the configured code bucket.
+Pin the base64 SHA-256 in the signed dependencies and preserve it for create recovery.
+Only change code when the live ZIP digest differs.
+
+Use signed IAM and Function observation GETs to plan and detect drift. Function
+observations require a matching inventory entry for a live instance. After a lost
+create reply, apply commits the recovered instance ID before requesting live state.
+Keep the original request and code pin in the pending journal only.
 Passing a role still requires `iam:PassRole`. Remove event source mappings before stack deletion.
 
 Use the returned physical ID in update and delete actions. Supply the IAM row epoch
@@ -109,8 +119,9 @@ and incarnation. For updates and deletes, set `expected_revision` to that
 revision and include the configuration's `incarnation` in the dependencies.
 Filter edits and disabling also advance the revision.
 
-For stack removal, PUT `enabled=false` before orphaning to retain indexed
-data. An explicit empty DELETE removes exclusively owned toggle resources.
+Remove Auto-Index from the spec and apply before destroying a stack. Apply sends
+a signed Update PUT with `enabled=false` before orphaning to retain indexed data.
+Destroy leases cannot authorize this update. An explicit empty DELETE removes exclusively owned toggle resources.
 Enrolled clusters support reads only on this signed route.
 
 Use an empty GET with `Recover` only for a lost create reply. For a lost

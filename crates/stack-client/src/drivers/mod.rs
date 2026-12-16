@@ -1,14 +1,20 @@
 //! Data drivers share signed dispatch and receipt validation. Each protocol owns
 //! its request encoding, observation and explicit field comparison set.
+mod auto_index;
 mod bucket;
 mod bucket_policy;
+mod function;
+mod iam;
 mod kv;
+#[cfg(test)]
+mod lifecycle;
 mod queue;
 mod rdb;
 mod table;
 #[cfg(test)]
 mod tests;
 use async_trait::async_trait;
+pub(crate) use auto_index::check_destroy;
 use contracts::{
     authz::Arn,
     headers, iam_actions,
@@ -37,6 +43,10 @@ impl DriverSet {
     pub fn standard(client: Arc<PublicClient>) -> DriverRegistry {
         let mut registry = DriverRegistry::new();
         for kind in [
+            Kind::AutoIndex,
+            Kind::IamRole,
+            Kind::IamPolicy,
+            Kind::Function,
             Kind::Bucket,
             Kind::BucketPolicy,
             Kind::Table,
@@ -134,6 +144,20 @@ fn change(path: String, before: &Value, after: &Value, immutable: bool) -> Optio
     })
 }
 
+fn observation_request(path: String, encoded: String) -> Result<Wire> {
+    // A read carries a live lease just like a publication.
+    let mut value = http::HeaderValue::from_str(&encoded).map_err(failed)?;
+    value.set_sensitive(true);
+    Request::get(path)
+        .header(headers::STACK_MUTATION, value)
+        .body(Bytes::new())
+        .map_err(failed)
+}
+
+fn text(v: &Value) -> Result<&str> {
+    v.as_str().filter(|s| !s.is_empty()).ok_or_else(invalid)
+}
+type Dependencies = std::collections::BTreeMap<String, String>;
 impl Data {
     fn is_rdb(&self) -> bool {
         matches!(self.kind, Kind::RdbRole | Kind::RdbDatabase)
@@ -191,6 +215,9 @@ impl Data {
     }
     fn request(&self, node: &ResourceNode, action: &Action, account: &str) -> Result<Wire> {
         match self.kind {
+            Kind::AutoIndex => auto_index::request(node, action),
+            Kind::IamRole | Kind::IamPolicy => iam::request(self, node, action, account),
+            Kind::Function | Kind::FunctionCode => function::request(self.kind, node, action),
             Kind::Bucket => bucket::request(node, action),
             Kind::BucketPolicy => bucket_policy::request(node, action),
             Kind::Table => table::request(node, action),
@@ -255,7 +282,18 @@ impl Data {
         } else {
             request.body()
         };
-        let dependencies = if self.is_rdb() {
+        let dependencies = if self.kind == Kind::AutoIndex {
+            auto_index::dependencies(self, node, bindings, &action).await?
+        } else if matches!(
+            self.kind,
+            Kind::IamRole | Kind::IamPolicy | Kind::Function | Kind::FunctionCode
+        ) {
+            let mut deps = iam::dependencies(self.kind, bindings, &action)?;
+            if matches!(self.kind, Kind::Function | Kind::FunctionCode) {
+                function::bind(self.kind, node, &action, &mut deps)?;
+            }
+            deps
+        } else if self.is_rdb() {
             [("cluster".into(), rdb::cluster(node)?.into())].into()
         } else {
             bindings
@@ -322,7 +360,20 @@ impl Data {
         fence: &dyn MutationFence,
     ) -> Result<()> {
         let live;
-        let (revision, bindings) = if self.replay_pending_delete() {
+        let (revision, bindings) = if matches!(self.kind, Kind::IamPolicy | Kind::IamRole) {
+            let Some(found) = iam::observe(self, self.kind, node.physical.as_str(), fence).await?
+            else {
+                return if update.is_none() {
+                    Ok(())
+                } else {
+                    Err(DriverError::Conflict)
+                };
+            };
+            if &found.id != id {
+                return Err(DriverError::Conflict);
+            }
+            (Some(found.revision), update.unwrap_or_default())
+        } else if self.replay_pending_delete() {
             let revision = node.desired["publication"]["revision"]
                 .as_u64()
                 .filter(|v| *v > 0)
@@ -342,7 +393,19 @@ impl Data {
                 update.unwrap_or(&live.bindings),
             )
         };
-        let action = if update.is_some() {
+        let removal;
+        let parent;
+        let (node, bindings) = if self.kind == Kind::AutoIndex && update.is_none() {
+            removal = auto_index::disable(node)?;
+            parent = [DependencyBinding {
+                addr: auto_index::parent(node),
+                id: id.clone(),
+            }];
+            (&removal, parent.as_slice())
+        } else {
+            (node, bindings)
+        };
+        let action = if update.is_some() || self.kind == Kind::AutoIndex {
             Action::Update(id.0.clone())
         } else {
             Action::Delete(id.0.clone())
@@ -410,10 +473,13 @@ impl Driver for Data {
     }
 
     fn observation_requires_lease(&self) -> bool {
-        self.is_rdb()
+        self.is_rdb() || matches!(self.kind, Kind::IamPolicy | Kind::IamRole | Kind::Function)
+    }
+    fn commit_create_before_observation(&self) -> bool {
+        self.kind == Kind::Function
     }
     fn replay_pending_delete(&self) -> bool {
-        self.is_rdb() || self.kind == Kind::KvCluster
+        self.is_rdb() || matches!(self.kind, Kind::KvCluster | Kind::AutoIndex)
     }
 
     async fn describe(
@@ -422,6 +488,12 @@ impl Driver for Data {
         id: Option<&PhysicalId>,
         review: &mut Review<'_>,
     ) -> Result<Live> {
+        match self.kind {
+            Kind::AutoIndex => return auto_index::review(self, node, id, review).await,
+            Kind::Function => return function::review(self, node, id, review).await,
+            Kind::IamPolicy | Kind::IamRole => return iam::review(self, node, id, review).await,
+            _ => {}
+        }
         if self.is_rdb() {
             return rdb::describe(self, node, id, review).await;
         }
@@ -436,6 +508,9 @@ impl Driver for Data {
     }
     fn diff(&self, node: &ResourceNode, live: &Value) -> FieldDiff {
         let fields = match self.kind {
+            Kind::AutoIndex => auto_index::diff(node, live),
+            Kind::IamRole | Kind::IamPolicy => iam::diff(node, live),
+            Kind::Function => function::diff(node, live),
             Kind::Bucket => bucket::diff(node, live),
             Kind::BucketPolicy => bucket_policy::diff(node, live),
             Kind::Table => table::diff(node, live),
@@ -461,6 +536,37 @@ impl Driver for Data {
             .await?
         {
             ServiceReply::Missing => Ok(Live::Absent),
+            ServiceReply::RecoveredFunction {
+                incarnation,
+                arn,
+                revision_id,
+                code_sha256: Some(pin),
+            } if self.kind == Kind::Function
+                && !incarnation.is_empty()
+                && !revision_id.is_empty()
+                && arn == function::arn(self, node, fence).to_gamja_arn()
+                && pin == node.desired["pin"] =>
+            {
+                Ok(recovered(incarnation, bindings))
+            }
+            ServiceReply::Recovered {
+                incarnation,
+                revision,
+                binding: LiveBinding::Iam { arn },
+            } if matches!(self.kind, Kind::IamPolicy | Kind::IamRole)
+                && revision > 0
+                && arn == iam::arn(self.kind, &fence.target().account, node.physical.as_str())?
+                && iam::owner(&incarnation)? == arn =>
+            {
+                Ok(recovered(incarnation, bindings))
+            }
+            ServiceReply::Recovered {
+                incarnation,
+                revision: 1,
+                binding: LiveBinding::Bucket { generation },
+            } if self.kind == Kind::AutoIndex => {
+                auto_index::recover(self, node, bindings, incarnation, generation).await
+            }
             ServiceReply::Published(id) if self.is_rdb() => Ok(Live::Present {
                 id: id.into(),
                 bindings: bindings.to_vec(),
@@ -477,8 +583,9 @@ impl Driver for Data {
                     return Err(DriverError::Conflict);
                 }
                 match (self.kind, binding) {
-                    (Kind::Bucket | Kind::BucketPolicy, LiveBinding::Bucket { generation })
-                        if generation > 0 => {}
+                    (Kind::Bucket, LiveBinding::Bucket { generation })
+                        if live.fields["ownerGeneration"] == generation => {}
+                    (Kind::BucketPolicy, LiveBinding::Bucket { generation }) if generation > 0 => {}
                     (Kind::KvCluster, LiveBinding::KvCluster { arn })
                         if arn
                             == Arn::kvstore_cluster(
@@ -513,7 +620,32 @@ impl Driver for Data {
             .publish(node, bindings, operation, Action::Create, None, fence)
             .await?
         {
-            ServiceReply::Published(id) if !id.is_empty() => Ok(id.into()),
+            ServiceReply::PublishedFunction {
+                incarnation,
+                code_sha256,
+            } if self.kind == Kind::Function
+                && !incarnation.is_empty()
+                && node.desired["pin"] == code_sha256 =>
+            {
+                Ok(incarnation.into())
+            }
+            ServiceReply::Published(id) if matches!(self.kind, Kind::IamRole | Kind::IamPolicy) => {
+                if iam::owner(&id)?
+                    != iam::arn(self.kind, &fence.target().account, node.physical.as_str())?
+                {
+                    return Err(invalid());
+                }
+                Ok(id.into())
+            }
+            ServiceReply::Published(id) if self.kind == Kind::AutoIndex => {
+                if !matches!(bindings,[b] if b.id.0==id) {
+                    return Err(invalid());
+                }
+                Ok(id.into())
+            }
+            ServiceReply::Published(id) if self.kind != Kind::Function && !id.is_empty() => {
+                Ok(id.into())
+            }
             _ => Err(invalid()),
         }
     }
@@ -526,6 +658,9 @@ impl Driver for Data {
         bindings: &[DependencyBinding],
         fence: &dyn MutationFence,
     ) -> Result<()> {
+        if self.kind == Kind::Function {
+            return function::update(self, node, id, operation, bindings, fence).await;
+        }
         self.existing(node, id, Some(bindings), Some(operation), fence)
             .await
     }
@@ -536,6 +671,18 @@ impl Driver for Data {
         operation: Option<&Digest>,
         fence: &dyn MutationFence,
     ) -> Result<()> {
+        if self.kind == Kind::Function {
+            return function::delete(self, node, id, operation, fence).await;
+        }
         self.existing(node, id, None, operation, fence).await
+    }
+}
+
+fn recovered(id: String, bindings: &[DependencyBinding]) -> Live {
+    Live::Present {
+        id: id.into(),
+        bindings: bindings.to_vec(),
+        observed: Value::Null,
+        owned_marker: None,
     }
 }

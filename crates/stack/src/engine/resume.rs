@@ -89,7 +89,7 @@ async fn describe(
     Ok(live)
 }
 
-async fn resolve_one(
+pub(super) async fn resolve_one(
     pending: &Pending,
     record: &DeploymentRecord,
     drivers: &DriverRegistry,

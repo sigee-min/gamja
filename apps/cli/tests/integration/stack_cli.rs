@@ -41,6 +41,7 @@ impl Traffic {
             if let Some((id, _)) = buckets.get(name) {
                 reply = reply
                     .header(RESOURCE_INCARNATION, id)
+                    .header(contracts::headers::BUCKET_OWNER_GENERATION, "1")
                     .header(RESOURCE_REVISION, "1");
             } else {
                 reply = reply.status(404);

@@ -87,6 +87,10 @@ impl PublicClient {
         })
     }
 
+    pub fn origin(&self) -> &str {
+        &self.endpoint
+    }
+
     pub fn region(&self) -> &str {
         &self.region
     }

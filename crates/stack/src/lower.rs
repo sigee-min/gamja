@@ -211,7 +211,25 @@ pub fn lower(
                 desired["cluster"] = parent["cluster"].clone();
             }
             K::BucketPolicy | K::IamPolicy => resolve(&mut desired, &arns)?,
+            K::Function => {
+                if let Some(role) = desired["role"].as_str()
+                    && let Some(arn) = arns.get(&format!("role.{role}"))
+                {
+                    desired["role"] = json!(arn);
+                }
+                if desired["code"]["sha256"].is_string() {
+                    desired["codeBucket"] = json!(stack.as_spec().code_bucket);
+                }
+            }
             K::IamRole => {
+                if let Some(policies) = desired["policies"].as_array_mut() {
+                    for policy in policies.iter_mut() {
+                        let name = policy.as_str().ok_or_else(|| invalid(path))?;
+                        *policy = json!(names[&format!("/iam/policies/{name}")].1);
+                    }
+                    policies.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                    policies.dedup();
+                }
                 if let Trust::KubernetesServiceAccount { namespace, name } =
                     &stack.as_spec().iam.roles[&addr.logical].trust
                 {

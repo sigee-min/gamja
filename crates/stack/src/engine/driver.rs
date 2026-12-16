@@ -59,6 +59,11 @@ pub trait Driver: Send + Sync {
     fn observation_requires_lease(&self) -> bool {
         false
     }
+    /// Some services release live observations only after recovered ownership
+    /// has been persisted in inventory.
+    fn commit_create_before_observation(&self) -> bool {
+        false
+    }
     /// Only a terminal owner receipt can settle an interrupted delete.
     fn replay_pending_delete(&self) -> bool {
         false

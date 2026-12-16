@@ -62,6 +62,15 @@ pub async fn plan<S: StackStatePort + Clone + 'static>(
     opts: &PlanOptions,
 ) -> Result<Plan, EngineError> {
     let record = state.load(target).await?;
+    for pending in record.pending().values() {
+        if pending.op == super::PendingOp::Create
+            && drivers
+                .get(pending.addr.kind)?
+                .commit_create_before_observation()
+        {
+            return Err(EngineError::ApplyRequired(pending.addr.clone()));
+        }
+    }
     if graph
         .nodes()
         .keys()
