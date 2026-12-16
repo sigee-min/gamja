@@ -3,6 +3,7 @@
 
 mod adopted;
 mod kv;
+mod notification;
 use crate::cluster;
 use gamja_agent::test_support::replicated_pair;
 use replicated_pair::{K4ReplicatedAgentPair, k4_storage};
@@ -156,7 +157,7 @@ pub(crate) fn graph(text: &str) -> ResourceGraph {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_data_lifecycle() -> TestResult {
-    Box::pin(exercise(None, false)).await
+    Box::pin(exercise(None, None)).await
 }
 
 const CHILD: &str = "STACK_TEST_REPLICA_ROOT";
@@ -165,7 +166,7 @@ const LOST: i32 = 73;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
     if let Some(root) = std::env::var_os(CHILD) {
-        return Box::pin(exercise(Some((root.as_ref(), false)), false)).await;
+        return Box::pin(exercise(Some((root.as_ref(), false)), None)).await;
     }
     let dir = tempfile::tempdir()?;
     let status = std::process::Command::new(std::env::current_exe()?)
@@ -178,7 +179,7 @@ async fn signed_recovery_after_process_exit_and_promotion() -> TestResult {
         .env("TMPDIR", dir.path())
         .status()?;
     assert_eq!(status.code(), Some(LOST));
-    Box::pin(exercise(Some((dir.path(), true)), false)).await
+    Box::pin(exercise(Some((dir.path(), true)), None)).await
 }
 
 fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
@@ -195,7 +196,15 @@ fn sync_follower(pair: &K4ReplicatedAgentPair) -> model::Result<()> {
     Ok(())
 }
 
-async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -> TestResult {
+enum Standalone {
+    Adopted,
+    Notification,
+}
+
+async fn exercise(
+    restart: Option<(&std::path::Path, bool)>,
+    standalone: Option<Standalone>,
+) -> TestResult {
     // Simulate setup taking a full lease term even with fast sync.
     let start = now_ms() / 1000 * 1000 - DEFAULT_LEASE_TTL.as_secs() * 1000;
     let gateway = Arc::new(FixtureTime(AtomicU64::new(start)));
@@ -232,7 +241,7 @@ async fn exercise(restart: Option<(&std::path::Path, bool)>, standalone: bool) -
         "controller_seeds=[{seed:?}]
 pki_dir={pki:?}"
     ))?);
-    if standalone {
+    if standalone.is_some() {
         cfg.cluster = None;
         cfg.security.tls_dir = Some(pki.clone());
     }
@@ -320,6 +329,27 @@ pki_dir={pki:?}"
         auth.public_origin = origin.into();
         auth.allow_insecure_loopback = true;
     }
+    let (dry_stop, dry_rx) = tokio::sync::watch::channel(false);
+    let validation = if matches!(standalone, Some(Standalone::Notification)) {
+        let (cert, key) = material(PeerRole::GatewayFunction, "gw-function-1")?;
+        let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
+        let listener = tokio::net::TcpListener::bind(bind).await?;
+        s3.function_endpoint = Some(format!("https://{}", listener.local_addr()?));
+        let auth = authority.clone();
+        Some(tokio::spawn(gateway_kit::http::serve_api_http(
+            listener,
+            Some(tls),
+            gateway_kit::http::HttpServerConfig::api(
+                8,
+                Duration::from_secs(5),
+                Duration::from_millis(200),
+            ),
+            dry_rx,
+            move |req, _| notification::dry_run(auth.clone(), req),
+        )))
+    } else {
+        None
+    };
     let s3 = S3GatewayNode::start_with_clock(s3, gateway.clone()).await?;
     let table = TableGatewayNode::start_with_clock(table, gateway.clone()).await?;
     let sqs = SqsGatewayNode::start_with_clock(sqs, gateway.clone()).await?;
@@ -471,7 +501,7 @@ pki_dir={pki:?}"
         },
     ));
     let state = StackRegistryClient::public(Arc::new(registry), gzip.finish()?);
-    if restart.is_none() && !standalone {
+    if restart.is_none() && standalone.is_none() {
         let (cert, key) = material(PeerRole::Edge, "edge-control")?;
         let tls = ClusterTlsReloader::new().install_material(&cert, &key, ca)?;
         let mut cfg = gamja_gw_kvstore::KvGatewayConfig {
@@ -494,6 +524,18 @@ pki_dir={pki:?}"
     let target = StackTarget::new("root", "shop", "main");
     let shop = graph(&spec);
     let opts = ApplyOptions::default();
+    if let Some(server) = validation {
+        Box::pin(notification::lifecycle(
+            &api,
+            &state,
+            &drivers,
+            &target,
+            single.as_ref().unwrap(),
+        ))
+        .await?;
+        dry_stop.send(true)?;
+        server.await??;
+    }
     let shutdown = async move |pair: Option<K4ReplicatedAgentPair>| -> TestResult {
         stop.send(true)?;
         http.await??;
@@ -525,8 +567,10 @@ pki_dir={pki:?}"
         .await??;
         Ok(())
     };
-    if standalone {
-        Box::pin(adopted::lifecycle(&api, &state, &drivers, &target)).await?;
+    if let Some(case) = standalone {
+        if matches!(case, Standalone::Adopted) {
+            Box::pin(adopted::lifecycle(&api, &state, &drivers, &target)).await?;
+        }
         return shutdown(pair).await;
     }
     if let Some((root, _)) = restart {

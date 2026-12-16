@@ -32,13 +32,16 @@ use std::sync::Arc;
 mod index;
 #[cfg(test)]
 pub(crate) use index::{CUT, Cut};
+mod notification;
 mod policy;
 pub(crate) use policy::owner_source;
 const PENDING: &str = "bucket-publication/";
 
 fn reservation(intent: &Intent) -> Result<Reservation> {
     match (&intent.address.kind, &intent.mutation) {
-        (ResourceKind::BucketPolicy | ResourceKind::AutoIndex, _) => Ok(Reservation::Policy),
+        (ResourceKind::BucketPolicy | ResourceKind::Trigger | ResourceKind::AutoIndex, _) => {
+            Ok(Reservation::Policy)
+        }
         (ResourceKind::Bucket, Mutation::Create) => Ok(Reservation::Create),
         (ResourceKind::Bucket, Mutation::Delete(_)) => Ok(Reservation::Delete),
         _ => Err(changed()),
@@ -93,10 +96,15 @@ struct Plan {
     actions: Vec<Action>,
 }
 
+struct BucketServices {
+    tables: Arc<MicroStoreTableRouter>,
+    image: Option<table::auto_rag::IndexImage>,
+}
+
 pub(crate) struct Buckets<'a> {
     catalog: &'a Catalog,
     plan: Option<Plan>,
-    index: Option<index::IndexOwner>,
+    services: Option<BucketServices>,
 }
 
 impl Catalog {
@@ -205,7 +213,7 @@ impl<'a> Buckets<'a> {
     ) -> Self {
         Self {
             catalog,
-            index: None,
+            services: None,
             plan: Some(Plan {
                 descriptor,
                 record,
@@ -215,10 +223,18 @@ impl<'a> Buckets<'a> {
         }
     }
 
+    pub(crate) fn with_services(mut self, tables: Arc<MicroStoreTableRouter>) -> Self {
+        self.services = Some(BucketServices {
+            tables,
+            image: None,
+        });
+        self
+    }
+
     pub(crate) fn recovery(catalog: &'a Catalog) -> Self {
         Self {
             catalog,
-            index: None,
+            services: None,
             plan: None,
         }
     }
@@ -300,7 +316,7 @@ impl<'a> Buckets<'a> {
         };
         Ok(Self {
             catalog,
-            index: None,
+            services: None,
             plan: Some(Plan {
                 descriptor,
                 record,
@@ -340,7 +356,7 @@ impl PublicationParticipant for Buckets<'_> {
     fn prepare(&self, p: &Preparation) -> Result<()> {
         if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
             return self
-                .index
+                .services
                 .as_ref()
                 .ok_or_else(changed)?
                 .runtime()?
@@ -354,13 +370,21 @@ impl PublicationParticipant for Buckets<'_> {
     fn finalize(&self, p: &Preparation, outcome: Outcome) -> Result<()> {
         if p.descriptor.intent.address.kind == ResourceKind::AutoIndex {
             return self
-                .index
+                .services
                 .as_ref()
                 .ok_or_else(changed)?
                 .runtime()?
                 .with_index_owner(true, |w| self.settle(p, outcome, Some(w)));
         }
-        self.settle(p, outcome, None)
+        self.settle(p, outcome, None)?;
+        if p.descriptor.intent.address.kind == ResourceKind::Trigger && outcome == Outcome::Commit {
+            self.services
+                .as_ref()
+                .ok_or_else(changed)?
+                .tables
+                .refresh_notifications();
+        }
+        Ok(())
     }
 
     fn pending(&self, after: Option<&[u8]>, limit: usize) -> Result<PendingPage> {
@@ -437,7 +461,7 @@ impl Buckets<'_> {
                 return Err(changed());
             }
             if worker.is_some() && cat.records.load(&binding_key(&c.name))?.is_none() {
-                self.index
+                self.services
                     .as_ref()
                     .ok_or_else(changed)?
                     .verify_adoption(&p.descriptor, c)?;
@@ -469,7 +493,10 @@ impl Buckets<'_> {
         }
         cat.observe_commit(&result?);
         if let Some(worker) = worker {
-            self.index.as_ref().ok_or_else(changed)?.stage(worker, p)?;
+            self.services
+                .as_ref()
+                .ok_or_else(changed)?
+                .stage(worker, p)?;
         }
         if creating {
             // Bucket initialization has no writes. Validate placement here,
@@ -520,7 +547,7 @@ impl Buckets<'_> {
             }
         }
         if let Some(worker) = worker {
-            self.index
+            self.services
                 .as_ref()
                 .ok_or_else(changed)?
                 .settle(worker, p, outcome)?;

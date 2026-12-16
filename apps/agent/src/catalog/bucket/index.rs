@@ -34,12 +34,7 @@ use contracts::{
     },
 };
 
-pub(super) struct IndexOwner {
-    tables: Arc<MicroStoreTableRouter>,
-    image: Option<IndexImage>,
-}
-
-impl IndexOwner {
+impl BucketServices {
     pub(super) fn verify_adoption(&self, d: &Descriptor, c: &Container) -> Result<()> {
         let tables = &self.tables;
         let instance = c.bucket_instance();
@@ -210,14 +205,6 @@ impl IndexOwner {
 }
 
 impl<'a> Buckets<'a> {
-    pub(crate) fn with_indexes(mut self, tables: Arc<MicroStoreTableRouter>) -> Self {
-        self.index = Some(IndexOwner {
-            tables,
-            image: None,
-        });
-        self
-    }
-
     pub(crate) fn index_plan(
         mut self,
         scope: &Scope<'_>,
@@ -235,7 +222,7 @@ impl<'a> Buckets<'a> {
         }
         let instance = record.container.bucket_instance();
         context.check_bucket_binding(instance)?;
-        let index = self.index.as_mut().ok_or_else(changed)?;
+        let index = self.services.as_mut().ok_or_else(changed)?;
         let runtime = index.runtime()?;
         let owner = ChunkId::from_bytes(&encode(&(
             &intent.target,

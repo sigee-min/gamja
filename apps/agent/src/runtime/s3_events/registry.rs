@@ -13,16 +13,14 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use contracts::{
     containers::{Directory, Kind},
-    s3_events::{BucketNotificationConfig, FunctionNotificationRule, S3EventSubscriberLookup},
-    table::{
-        AttributeValue, GetItemReq, KeyScalar, PlatformTableClient, TableId, TableKey,
-        platform_specs::S3_NOTIFICATIONS_TABLE,
-    },
+    notification::Document,
+    s3_events::{FunctionNotificationRule, S3EventSubscriberLookup},
+    table::{PlatformTableClient, TableId, platform_specs::S3_NOTIFICATIONS_TABLE},
 };
 use model::{DatasetId, Error, Result};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     sync::{Arc, Weak},
 };
 
@@ -248,29 +246,11 @@ impl S3EventSubscriberRegistry {
         table_id: TableId,
         bucket: &str,
     ) -> Result<Vec<FunctionNotificationRule>> {
-        let resp = self.tables.tables().get_item(&GetItemReq {
-            table_id,
-            key: TableKey {
-                pk: KeyScalar::String(bucket.to_owned()),
-                sk: None,
-            },
-            consistent_read: true,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-        })?;
-        let Some(item) = resp.item else {
-            return Ok(Vec::new());
-        };
-        let Some(AttributeValue::S(json)) = item.get("config_json") else {
-            return Err(Error::corruption(
-                "S3 notification row has no configuration",
-            ));
-        };
-        serde_json::from_str::<BucketNotificationConfig>(json)
-            .map(|cfg| cfg.function_configurations)
-            .map_err(|err| {
-                Error::corruption(format!("invalid S3 notification configuration: {err}"))
-            })
+        let row = self
+            .tables
+            .tables()
+            .get_item(&Document::read(table_id, bucket))?;
+        Ok(Document::decode(row.item)?.config.function_configurations)
     }
 
     fn load_enabled_auto_rag_filters(&self) -> Result<HashMap<String, Vec<PolicyKeyFilter>>> {

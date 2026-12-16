@@ -3,11 +3,13 @@
 #![forbid(unsafe_code)]
 
 use crate::authz::Arn;
+pub use crate::notification::{
+    BucketNotificationConfig, BucketNotificationRule, FunctionNotificationRule,
+};
 use model::{
     encoding::uri_encode,
     time::{format_rfc3339_utc, now_ms, now_secs},
 };
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -37,47 +39,6 @@ impl EventRequestContext {
     pub fn next_seq() -> u64 {
         PAYLOAD_EVENT_SEQ.fetch_add(1, Ordering::Relaxed)
     }
-}
-
-/// Single S3 -> SQS bucket notification rule.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketNotificationRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub queue_arn: String,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-}
-
-/// Single S3 -> Function bucket notification rule (mapped at the AWS S3 wire boundary to/from
-/// `LambdaFunctionConfigurations`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FunctionNotificationRule {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub id: Option<String>,
-    pub function_arn: String,
-    #[serde(default)]
-    pub events: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prefix: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub suffix: Option<String>,
-    /// Internal bucket instance generation binding (never accepted from or serialized to S3 XML).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bucket_generation: Option<String>,
-}
-
-/// Persisted bucket notification configuration (`SQS` queue rules and `Function` trigger rules).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketNotificationConfig {
-    #[serde(default)]
-    pub queue_configurations: Vec<BucketNotificationRule>,
-    #[serde(default)]
-    pub function_configurations: Vec<FunctionNotificationRule>,
 }
 
 /// Match an S3 event (`s3:ObjectCreated:Put`, etc.) and key against an SQS rule.

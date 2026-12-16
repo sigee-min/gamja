@@ -442,6 +442,7 @@ impl Driver for Data {
             Kind::Bucket => ResourceKind::Bucket,
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
             Kind::AutoIndex => ResourceKind::AutoIndex,
+            Kind::Trigger => ResourceKind::Trigger,
             Kind::Table => ResourceKind::Table,
             Kind::Queue => ResourceKind::Queue,
             Kind::KvCluster => ResourceKind::KvCluster,

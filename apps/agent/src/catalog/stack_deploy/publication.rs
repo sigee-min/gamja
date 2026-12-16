@@ -127,7 +127,7 @@ impl Publications {
         &self,
         catalog: &'a crate::catalog::Catalog,
     ) -> crate::catalog::bucket::Buckets<'a> {
-        crate::catalog::bucket::Buckets::recovery(catalog).with_indexes(self.0.router.clone())
+        crate::catalog::bucket::Buckets::recovery(catalog).with_services(self.0.router.clone())
     }
 
     fn db<'a>(&'a self, scope: &Scope<'_>, intent: &'a Intent) -> Result<Db<'a>> {

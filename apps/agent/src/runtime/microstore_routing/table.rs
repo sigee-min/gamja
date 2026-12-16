@@ -136,6 +136,12 @@ impl MicroStoreTableRouter {
         self.s3_notifications_hook.store(Some(Arc::new(hook)));
     }
 
+    pub(crate) fn refresh_notifications(&self) {
+        if let Some(hook) = self.s3_notifications_hook.load_full() {
+            hook();
+        }
+    }
+
     fn maybe_notify_s3_notifications(&self, table_id: TableId) {
         let Some(hook) = self.s3_notifications_hook.load_full() else {
             return;

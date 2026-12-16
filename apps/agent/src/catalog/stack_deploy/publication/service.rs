@@ -241,6 +241,7 @@ impl ServiceOwner for Owners {
                 return Err(contracts::auto_rag::auto_index_unsupported_topology());
             }
             Kind::AutoIndex => ResourceKind::AutoIndex,
+            Kind::Trigger => ResourceKind::Trigger,
             Kind::Bucket => ResourceKind::Bucket,
             Kind::BucketPolicy => ResourceKind::BucketPolicy,
             _ => return Err(Error::Unauthorized),
@@ -266,6 +267,28 @@ impl ServiceOwner for Owners {
         scope
             .guards
             .check_deadline(self.registry.0.router.decision_clock.as_ref())?;
+        if c.kind == Kind::Trigger {
+            let Effect::Notification(config) = request.effect else {
+                return Err(Error::Unauthorized);
+            };
+            if model::ChunkId::from_bytes(&serde_json::to_vec(&config).map_err(Error::backend)?).0
+                != c.payload
+            {
+                return Err(Error::Unauthorized);
+            }
+            if let Some(receipt) = prior {
+                let id = receipt.incarnation.0;
+                let (_, parent) = self.catalog.bound_parent(&scope, &intent, &id)?;
+                c.check_bucket_binding(parent.container.bucket_instance())?;
+                svc.0.router.refresh_notifications();
+                return Ok(ServiceReply::Published(id));
+            }
+            let owner = svc
+                .bucket_owner(&self.catalog)
+                .notification_plan(&scope, &intent, &c, *config)?;
+            let id = svc.attempt(&scope, &lease, owner.descriptor()?, &owner)?;
+            return Ok(ServiceReply::Published(id.0));
+        }
         if c.kind == Kind::AutoIndex {
             return self.auto_index(&scope, &lease, &c, &intent, request.effect, prior);
         }

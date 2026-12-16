@@ -27,6 +27,7 @@ pub enum Kind {
     RdbRole,
     KvCluster,
     AutoIndex,
+    Trigger,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +72,7 @@ impl MutationContext {
         if instance.owner_generation == 0
             || instance.revision == 0
             || self.dependencies.get("bucket") != Some(&id)
-            || (self.kind == Kind::AutoIndex
+            || (matches!(self.kind, Kind::AutoIndex | Kind::Trigger)
                 && self.dependencies.get("bucketGeneration")
                     != Some(&instance.owner_generation.to_string()))
             || matches!(&self.action, Action::Delete(other) | Action::Update(other) if other != &id)
@@ -83,7 +84,7 @@ impl MutationContext {
 
     pub fn service(&self) -> ServiceId {
         match self.kind {
-            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => ServiceId::S3,
+            Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex | Kind::Trigger => ServiceId::S3,
             Kind::Table => ServiceId::DynamoDb,
             Kind::Queue => ServiceId::Sqs,
             Kind::Function | Kind::FunctionCode => ServiceId::Lambda,
@@ -108,6 +109,8 @@ impl MutationContext {
             (Kind::BucketPolicy, Create | Update(_)) => s3::PUT_BUCKET_POLICY,
             (Kind::BucketPolicy, Delete(_)) => s3::DELETE_BUCKET_POLICY,
             (Kind::BucketPolicy, Recover) => s3::GET_BUCKET_POLICY,
+            (Kind::Trigger, Create | Update(_)) => s3::PUT_BUCKET_NOTIFICATION,
+            (Kind::Trigger, _) => return Err(Error::Unauthorized),
             (Kind::AutoIndex, Recover) => s3::GET_BUCKET_AUTO_INDEX,
             (Kind::AutoIndex, Create | Update(_) | Delete(_)) => s3::PUT_BUCKET_AUTO_INDEX,
             (Kind::Table, Create) => dynamodb::CREATE_TABLE,
@@ -168,11 +171,13 @@ impl MutationContext {
         {
             return Err(Error::Unauthorized);
         }
-        let needs_revision = !function
-            && self.kind != Kind::Bucket
-            && matches!(self.action, Action::Update(_) | Action::Delete(_));
+        let needs_revision = self.kind == Kind::Trigger
+            || !function
+                && self.kind != Kind::Bucket
+                && matches!(self.action, Action::Update(_) | Action::Delete(_));
         if needs_revision != self.expected_revision.is_some()
-            || (self.kind != Kind::Table && self.expected_revision == Some(0))
+            || (!matches!(self.kind, Kind::Table | Kind::Trigger)
+                && self.expected_revision == Some(0))
             || self.lease.token.trim().is_empty()
             || self.lease.holder.trim().is_empty()
             || self.lease.expires_at_ms == 0
@@ -534,6 +539,7 @@ pub enum Effect {
         admin: String,
     },
     Rdb(Box<super::rdb::Admission>),
+    Notification(Box<crate::notification::BucketNotificationConfig>),
     AutoIndex(Box<crate::auto_rag::PutBucketAutoIndexReq>),
 }
 

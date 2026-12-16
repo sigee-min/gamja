@@ -14,9 +14,14 @@ impl NotificationConfigStore for MemNotifStore {
     fn get_bucket_notification<'a>(
         &'a self,
         bucket: &'a str,
-    ) -> NotificationFuture<'a, Option<BucketNotificationConfig>> {
+    ) -> NotificationFuture<'a, contracts::notification::Document> {
         let val = self.0.lock().get(bucket).cloned();
-        Box::pin(async move { Ok(val) })
+        Box::pin(async move {
+            Ok(contracts::notification::Document {
+                revision: u64::from(val.is_some()),
+                config: val.unwrap_or_default(),
+            })
+        })
     }
     fn put_bucket_notification<'a>(
         &'a self,

@@ -7,7 +7,7 @@ use http::Request;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retained_bucket_auto_index() -> TestResult {
-    Box::pin(exercise(None, true)).await
+    Box::pin(exercise(None, Some(Standalone::Adopted))).await
 }
 
 pub(super) async fn lifecycle(

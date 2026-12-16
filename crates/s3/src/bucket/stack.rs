@@ -24,6 +24,7 @@ pub trait StackPort: Send + Sync {
         request: SigV4Request<'_>,
         check: AuthzRequest<'_>,
         resolve: ResolveBucket,
+        dispatcher: Option<&dyn crate::notification::FunctionEventDispatcher>,
     ) -> Result<ServiceReply>;
 }
 
@@ -49,6 +50,7 @@ pub(crate) async fn dispatch(
                 s3::PUT_BUCKET_AUTO_INDEX
             }
             (&Method::GET, crate::auto_index::AUTO_INDEX_QUERY_KEY) => s3::GET_BUCKET_AUTO_INDEX,
+            (&Method::PUT, "notification") => s3::PUT_BUCKET_NOTIFICATION,
             (&Method::PUT, "") => s3::CREATE_BUCKET,
             (&Method::DELETE, "") => s3::DELETE_BUCKET,
             (&Method::GET, "location" | "location=") => s3::GET_BUCKET_LOCATION,
@@ -59,7 +61,10 @@ pub(crate) async fn dispatch(
         };
         if !body.is_empty()
             && !(parts.method == Method::PUT
-                && matches!(action, s3::PUT_BUCKET_POLICY | s3::PUT_BUCKET_AUTO_INDEX))
+                && matches!(
+                    action,
+                    s3::PUT_BUCKET_NOTIFICATION | s3::PUT_BUCKET_POLICY | s3::PUT_BUCKET_AUTO_INDEX
+                ))
         {
             return Err(Error::Unauthorized);
         }
@@ -102,6 +107,7 @@ pub(crate) async fn dispatch(
             },
             check,
             Box::pin(resolve),
+            security.function_dispatcher.as_deref(),
         )
         .await
     }

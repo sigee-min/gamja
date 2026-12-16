@@ -34,7 +34,7 @@ pub(crate) fn destination<P: std::borrow::Borrow<ServiceCall>>(
                 Action::Recover => PATH_SQS_GET_QUEUE_ATTRIBUTES,
             },
         ),
-        Kind::Bucket | Kind::BucketPolicy | Kind::AutoIndex => {
+        Kind::Bucket | Kind::BucketPolicy | Kind::Trigger | Kind::AutoIndex => {
             (PeerRole::GatewayS3, wire::catalog::PATH)
         }
     }
