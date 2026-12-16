@@ -641,4 +641,479 @@ mod tests {
                 .unwrap_err()
         ));
     }
+
+    async fn assert_corruption_without_payload_leak(err: UserApiError, secret: &str, label: &str) {
+        assert!(
+            matches!(err, UserApiError::Core(Error::Corruption(_))),
+            "{label}: expected UserApiError::Core(Error::Corruption(_)), got {err:?}"
+        );
+        let debug = format!("{err:?}");
+        assert!(
+            !debug.contains(secret),
+            "{label}: error debug leaked raw payload '{secret}': {debug}"
+        );
+        if let UserApiError::Core(ref core) = err {
+            let display = core.to_string();
+            assert!(
+                !display.contains(secret),
+                "{label}: error display leaked raw payload '{secret}': {display}"
+            );
+        }
+        let resp = crate::shared::error_mapper::ConsoleErrorMapper::user_to_response(&err);
+        assert_eq!(
+            resp.status(),
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "{label}: expected 503 response for corruption"
+        );
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(
+            !body_text.contains(secret),
+            "{label}: HTTP body leaked raw payload '{secret}': {body_text}"
+        );
+    }
+
+    fn seed_detached_volume(backend: &MockBlockBranchStore, vol_id: &str) {
+        backend.volumes.lock().insert(
+            vol_id.to_owned(),
+            BlockVolumeInfo {
+                volume_id: vol_id.to_owned(),
+                shard: ShardId(1),
+                owner_epoch: OwnerEpoch(1),
+                capacity_bytes: 131_072,
+                status: BlockVolumeStatus::Detached,
+                attachment_generation: 0,
+            },
+        );
+    }
+
+    fn put_raw_owner_item(
+        tables: &contracts::table::PlatformTableClient,
+        item: contracts::table::Item,
+    ) {
+        let table_id = tables
+            .ensure_table(&contracts::table::platform_specs::console_owners_spec())
+            .unwrap();
+        tables
+            .tables()
+            .put_item(&contracts::table::PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: contracts::table::ReturnValues::None,
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn malformed_owner_record_fails_closed_with_corruption_before_fallback_resource() {
+        use contracts::table::{AttributeValue, Item};
+
+        let vol_corrupt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let vol_valid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let cases = [
+            (
+                "malformed volume JSON",
+                Item::from([
+                    ("resource_kind".into(), AttributeValue::S("volume".into())),
+                    ("resource_id".into(), AttributeValue::S(vol_corrupt.into())),
+                    (
+                        "val".into(),
+                        AttributeValue::B(br#""secret-console-json-payload""#.to_vec()),
+                    ),
+                ]),
+                "secret-console-json-payload",
+            ),
+            (
+                "non-binary val attribute",
+                Item::from([
+                    ("resource_kind".into(), AttributeValue::S("volume".into())),
+                    ("resource_id".into(), AttributeValue::S(vol_corrupt.into())),
+                    (
+                        "val".into(),
+                        AttributeValue::S("secret-console-string-val".into()),
+                    ),
+                ]),
+                "secret-console-string-val",
+            ),
+        ];
+
+        for (label, malformed_item, secret) in cases {
+            let tables = test_tables();
+            let backend = Arc::new(MockBlockBranchStore {
+                volumes: Mutex::new(BTreeMap::new()),
+                branches: Mutex::new(Vec::new()),
+                fail_next: Mutex::new(false),
+            });
+            seed_detached_volume(&backend, vol_corrupt);
+            seed_detached_volume(&backend, vol_valid);
+
+            let mut root_svc = crate::user_ops::tests::test_user_ops(Some(tables.clone()))
+                .await
+                .with_branch_backend(Some(backend.clone()));
+            root_svc.catalogs.branches = BranchCatalogService::with_backend(backend.clone());
+            // Grant only the fallback root namespace so any silent fallback would authorize.
+            let root_auth = setup_test_auth(
+                &root_svc.authority,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::root:volume/*"}]}"#,
+            )
+            .await;
+
+            // Seed one valid tenant volume plus one malformed owner row.
+            root_svc
+                .catalogs
+                .owners
+                .save_volume_meta(
+                    vol_valid,
+                    &VolumeOwnerMeta {
+                        owner: Some("alice".into()),
+                        namespace: Some("alice".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            put_raw_owner_item(&tables, malformed_item);
+
+            // List path fails with Corruption before deriving fallback ARNs or returning partial data.
+            assert_corruption_without_payload_leak(
+                root_svc.list_volumes(&root_auth).await.unwrap_err(),
+                secret,
+                &format!("{label}/list_volumes(root)"),
+            )
+            .await;
+
+            let mut alice_svc = crate::user_ops::tests::test_user_ops(Some(tables.clone()))
+                .await
+                .with_branch_backend(Some(backend.clone()));
+            alice_svc.catalogs.branches = BranchCatalogService::with_backend(backend.clone());
+            let alice_auth = setup_test_auth(
+                &alice_svc.authority,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::alice:volume/*"}]}"#,
+            )
+            .await;
+            assert_corruption_without_payload_leak(
+                alice_svc.list_volumes(&alice_auth).await.unwrap_err(),
+                secret,
+                &format!("{label}/list_volumes(alice)"),
+            )
+            .await;
+
+            // Single-volume paths report Corruption before fallback namespace derivation or authz.
+            let resolve_err = root_svc
+                .resolve_real_volume(vol_corrupt)
+                .expect_err("resolve_real_volume must reject malformed owner row");
+            assert!(
+                matches!(resolve_err, Error::Corruption(_)),
+                "{label}/resolve_real_volume: expected Error::Corruption, got {resolve_err:?}"
+            );
+            assert!(
+                !resolve_err.to_string().contains(secret)
+                    && !format!("{resolve_err:?}").contains(secret),
+                "{label}/resolve_real_volume leaked raw payload"
+            );
+
+            assert_corruption_without_payload_leak(
+                root_svc
+                    .list_volume_snapshots(&root_auth, vol_corrupt)
+                    .await
+                    .unwrap_err(),
+                secret,
+                &format!("{label}/list_volume_snapshots"),
+            )
+            .await;
+            assert_corruption_without_payload_leak(
+                root_svc
+                    .create_volume_snapshot(
+                        &root_auth,
+                        vol_corrupt,
+                        CreateVolumeSnapshotRequest {
+                            name: "corrupt-snap".into(),
+                        },
+                    )
+                    .await
+                    .unwrap_err(),
+                secret,
+                &format!("{label}/create_volume_snapshot"),
+            )
+            .await;
+            assert_corruption_without_payload_leak(
+                root_svc
+                    .restore_volume_snapshot(&root_auth, vol_corrupt, "snap-00000001-base")
+                    .await
+                    .unwrap_err(),
+                secret,
+                &format!("{label}/restore_volume_snapshot"),
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_tenant_metadata_and_genuinely_absent_owner_row_behave_distinctly() -> Result<()>
+    {
+        let vol_alice = "cccccccccccccccccccccccccccccccc";
+        let vol_unowned = "dddddddddddddddddddddddddddddddd";
+
+        // 1. Valid tenant metadata routes to the tenant namespace, not root.
+        let tables_valid = test_tables();
+        let backend_valid = Arc::new(MockBlockBranchStore {
+            volumes: Mutex::new(BTreeMap::new()),
+            branches: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(false),
+        });
+        seed_detached_volume(&backend_valid, vol_alice);
+
+        let mut alice_svc = crate::user_ops::tests::test_user_ops(Some(tables_valid.clone()))
+            .await
+            .with_branch_backend(Some(backend_valid.clone()));
+        alice_svc.catalogs.branches = BranchCatalogService::with_backend(backend_valid.clone());
+        alice_svc.catalogs.owners.save_volume_meta(
+            vol_alice,
+            &VolumeOwnerMeta {
+                owner: Some("alice".into()),
+                namespace: Some("alice".into()),
+                ..Default::default()
+            },
+        )?;
+        let alice_auth = setup_test_auth(
+            &alice_svc.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::alice:volume/*"}]}"#,
+        )
+        .await;
+
+        let mut root_svc_valid = crate::user_ops::tests::test_user_ops(Some(tables_valid))
+            .await
+            .with_branch_backend(Some(backend_valid.clone()));
+        root_svc_valid.catalogs.branches =
+            BranchCatalogService::with_backend(backend_valid.clone());
+        let root_auth_valid = setup_test_auth(
+            &root_svc_valid.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::root:volume/*"}]}"#,
+        )
+        .await;
+
+        let listed_alice = alice_svc.list_volumes(&alice_auth).await.unwrap();
+        assert_eq!(listed_alice.volumes.len(), 1);
+        assert_eq!(listed_alice.volumes[0].id, vol_alice);
+        assert_eq!(listed_alice.volumes[0].namespace.as_deref(), Some("alice"));
+        let snap = alice_svc
+            .create_volume_snapshot(
+                &alice_auth,
+                vol_alice,
+                CreateVolumeSnapshotRequest {
+                    name: "alice-snap".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            alice_svc
+                .list_volume_snapshots(&alice_auth, vol_alice)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            alice_svc
+                .restore_volume_snapshot(&alice_auth, vol_alice, &snap.snap_id)
+                .await
+                .unwrap()["ok"],
+            true
+        );
+
+        assert!(
+            root_svc_valid
+                .list_volumes(&root_auth_valid)
+                .await
+                .unwrap()
+                .volumes
+                .is_empty()
+        );
+        assert!(matches!(
+            root_svc_valid
+                .list_volume_snapshots(&root_auth_valid, vol_alice)
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+
+        // 2. Genuinely absent owner row preserves fallback root ownership semantics.
+        let tables_absent = test_tables();
+        let backend_absent = Arc::new(MockBlockBranchStore {
+            volumes: Mutex::new(BTreeMap::new()),
+            branches: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(false),
+        });
+        seed_detached_volume(&backend_absent, vol_unowned);
+
+        let mut root_svc_absent =
+            crate::user_ops::tests::test_user_ops(Some(tables_absent.clone()))
+                .await
+                .with_branch_backend(Some(backend_absent.clone()));
+        root_svc_absent.catalogs.branches =
+            BranchCatalogService::with_backend(backend_absent.clone());
+        let root_auth_absent = setup_test_auth(
+            &root_svc_absent.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::root:volume/*"}]}"#,
+        )
+        .await;
+
+        let mut alice_svc_absent = crate::user_ops::tests::test_user_ops(Some(tables_absent))
+            .await
+            .with_branch_backend(Some(backend_absent.clone()));
+        alice_svc_absent.catalogs.branches =
+            BranchCatalogService::with_backend(backend_absent.clone());
+        let alice_auth_absent = setup_test_auth(
+            &alice_svc_absent.authority,
+            r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"arn:gamja:volumes::alice:volume/*"}]}"#,
+        )
+        .await;
+
+        let resolved = root_svc_absent
+            .resolve_real_volume(vol_unowned)?
+            .expect("unowned volume resolves");
+        assert!(resolved.owner.is_none());
+        assert!(resolved.volume.namespace.is_none());
+        assert_eq!(
+            volume_arn(&resolved),
+            format!("arn:gamja:volumes::root:volume/{vol_unowned}")
+        );
+
+        let listed_root = root_svc_absent
+            .list_volumes(&root_auth_absent)
+            .await
+            .unwrap();
+        assert_eq!(listed_root.volumes.len(), 1);
+        assert_eq!(listed_root.volumes[0].id, vol_unowned);
+        let root_snap = root_svc_absent
+            .create_volume_snapshot(
+                &root_auth_absent,
+                vol_unowned,
+                CreateVolumeSnapshotRequest {
+                    name: "unowned-snap".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            root_svc_absent
+                .list_volume_snapshots(&root_auth_absent, vol_unowned)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            root_svc_absent
+                .restore_volume_snapshot(&root_auth_absent, vol_unowned, &root_snap.snap_id)
+                .await
+                .unwrap()["ok"],
+            true
+        );
+
+        assert!(
+            alice_svc_absent
+                .list_volumes(&alice_auth_absent)
+                .await
+                .unwrap()
+                .volumes
+                .is_empty()
+        );
+        assert!(matches!(
+            alice_svc_absent
+                .list_volume_snapshots(&alice_auth_absent, vol_unowned)
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn owner_table_storage_errors_remain_observable_on_console_volume_paths() {
+        use contracts::{
+            table::{GetItemReq, GetItemResp, PlatformTableClient, QueryReq, QueryResp},
+            test_support::MemTable,
+        };
+
+        struct FailingReadOwnerTable {
+            inner: MemTable,
+            make_err: fn() -> Error,
+        }
+        contracts::delegate_platform_ensure!(FailingReadOwnerTable, inner);
+        impl contracts::test_support::TestTablePort for FailingReadOwnerTable {
+            fn delegate(&self) -> Option<&dyn contracts::table::TablePort> {
+                Some(&self.inner)
+            }
+            fn query(&self, _req: &QueryReq) -> Result<QueryResp> {
+                Err((self.make_err)())
+            }
+            fn get_item(&self, _req: &GetItemReq) -> Result<GetItemResp> {
+                Err((self.make_err)())
+            }
+        }
+        contracts::test_support::impl_table_port!(FailingReadOwnerTable);
+
+        let vol_id = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        for (label, make_err, expected_status) in [
+            (
+                "io",
+                (|| Error::Io(std::io::Error::other("owner table io failed"))) as fn() -> Error,
+                http::StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                "busy",
+                (|| Error::ResourceExhausted("owner table busy".into())) as fn() -> Error,
+                http::StatusCode::TOO_MANY_REQUESTS,
+            ),
+        ] {
+            let table = Arc::new(FailingReadOwnerTable {
+                inner: MemTable::new(),
+                make_err,
+            });
+            let tables = PlatformTableClient::new(table.clone(), table);
+            let backend = Arc::new(MockBlockBranchStore {
+                volumes: Mutex::new(BTreeMap::new()),
+                branches: Mutex::new(Vec::new()),
+                fail_next: Mutex::new(false),
+            });
+            seed_detached_volume(&backend, vol_id);
+
+            let mut svc = crate::user_ops::tests::test_user_ops(Some(tables))
+                .await
+                .with_branch_backend(Some(backend.clone()));
+            svc.catalogs.branches = BranchCatalogService::with_backend(backend.clone());
+            let auth = setup_test_auth(
+                &svc.authority,
+                r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"volumes:*","Resource":"*"}]}"#,
+            )
+            .await;
+
+            let expected_kind = make_err().kind();
+            let list_err = svc.list_volumes(&auth).await.unwrap_err();
+            assert!(
+                matches!(list_err, UserApiError::Core(ref e) if e.kind() == expected_kind),
+                "{label}/list_volumes: expected {expected_kind:?}, got {list_err:?}"
+            );
+            assert_eq!(
+                crate::shared::error_mapper::ConsoleErrorMapper::user_to_response(&list_err)
+                    .status(),
+                expected_status
+            );
+
+            let snap_err = svc.list_volume_snapshots(&auth, vol_id).await.unwrap_err();
+            assert!(
+                matches!(snap_err, UserApiError::Core(ref e) if e.kind() == expected_kind),
+                "{label}/list_volume_snapshots: expected {expected_kind:?}, got {snap_err:?}"
+            );
+            assert_eq!(
+                crate::shared::error_mapper::ConsoleErrorMapper::user_to_response(&snap_err)
+                    .status(),
+                expected_status
+            );
+        }
+    }
 }
