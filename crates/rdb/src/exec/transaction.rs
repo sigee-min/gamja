@@ -399,9 +399,8 @@ impl RdbEngine {
     }
 }
 
-// Both TOAST preparation and publication wait synchronously for shard approval.
-// Keep statement staging, rollback and autocommit on one blocking worker.
-async fn run_write<T: Send + 'static>(
+// Catalog bootstrap, TOAST preparation and publication wait synchronously for shard approval.
+pub(super) async fn run_write<T: Send + 'static>(
     write: impl FnOnce() -> RdbResult<T> + Send + 'static,
 ) -> RdbResult<T> {
     tokio::task::spawn_blocking(write).await.map_err(|_| {

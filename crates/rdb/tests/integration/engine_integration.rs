@@ -1445,6 +1445,22 @@ fn rdb_catalog_cas_alloc_oid_concurrent_and_cross_node_epoch_invalidation() {
 
 #[tokio::test]
 async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() {
+    use contracts::table::{EnsurePlatformTablesReply, EnsurePlatformTablesRequest};
+
+    struct BlockingEnsure(Arc<TableEngine>);
+
+    impl PlatformTableEnsurePort for BlockingEnsure {
+        fn ensure_platform_tables(
+            &self,
+            req: &EnsurePlatformTablesRequest,
+        ) -> Result<EnsurePlatformTablesReply> {
+            // Mirror shard approval's blocking receive, even for a ready result.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(self.0.ensure_platform_tables(req)).unwrap();
+            rx.blocking_recv().unwrap()
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let img = dir.path().join("bootstrap-role.img");
     let group = Group::create_image(&img, 32 << 20).unwrap();
@@ -1454,7 +1470,7 @@ async fn postgres_bootstrap_role_has_rds_iam_and_optional_scram_from_day_zero() 
         Arc::clone(&store),
         Arc::clone(&slab) as Arc<dyn SlabPort>,
     ));
-    let ensure: Arc<dyn PlatformTableEnsurePort> = tbl_engine.clone();
+    let ensure = Arc::new(BlockingEnsure(tbl_engine.clone()));
     let platform = PlatformTableClient::new(tbl_engine as Arc<dyn TablePort>, ensure);
     let cfg = RdbConfig {
         bootstrap_scram_verifier: Some(
