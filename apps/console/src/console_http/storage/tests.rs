@@ -4,6 +4,8 @@ mod discovery;
 use crate::{console_http::ConsoleHttpHandler, shared::tests::test_tables};
 use auth::{
     Authority, Config,
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    test_support::MockOidcIdp,
     user::storage::{Directory, MoveOutcome, Node, Share, Storage},
 };
 use bytes::Bytes;
@@ -22,10 +24,75 @@ use std::{
     },
 };
 
-#[path = "../../../tests/support/oidc.rs"]
-mod oidc;
-use oidc::ORIGIN;
-pub(crate) use oidc::{MockIdp, oidc_trust, upsert_role};
+pub(crate) const ORIGIN: &str = "http://127.0.0.1:33334";
+
+pub(crate) async fn start_oidc_idp(sub: &str, groups: &[&str], aud: &str) -> MockOidcIdp {
+    MockOidcIdp::builder()
+        .ed25519([29u8; 32], "move-key")
+        .subject(sub)
+        .groups(groups)
+        .audience(aud)
+        .start()
+        .await
+}
+
+pub(crate) fn idp_config(idp: &MockOidcIdp, aud: &str) -> Config {
+    let mut cfg = Config::new(ORIGIN).unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.oidc = Some(idp.oidc_config_for(aud));
+    cfg
+}
+
+pub(crate) fn oidc_trust(issuer: &str, group: &str) -> String {
+    json!({
+        "Version": "2012-10-17",
+        "Statement": [{
+            "Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRoleWithWebIdentity",
+            "Condition": { "StringEquals": { "gamja:issuer": issuer, "gamja:claim/groups": [group] } }
+        }]
+    })
+    .to_string()
+}
+
+pub(crate) fn upsert_role(
+    auth: &Authority,
+    name: &str,
+    trust_json: &str,
+    policy_json: &str,
+) -> String {
+    let actor = ActorAuthority::root();
+    if auth.authz_store().get_namespace("root").unwrap().is_none() {
+        auth.authz_store()
+            .upsert_namespace(
+                &actor,
+                UpsertNamespaceInput {
+                    namespace: "root".into(),
+                    display_name: None,
+                    description: None,
+                    boundary_policy_json: None,
+                },
+            )
+            .unwrap();
+    }
+    auth.authz_store()
+        .upsert_role(
+            &actor,
+            UpsertRoleInput {
+                namespace: "root".into(),
+                name: name.into(),
+                description: None,
+                trust_policy_json: trust_json.into(),
+                attached_policies: Vec::new(),
+                inline_policy_json: Some(policy_json.into()),
+                permission_boundary: None,
+                max_session_secs: 3600,
+                allow_console_admin: false,
+                enabled: true,
+            },
+        )
+        .unwrap();
+    format!("arn:gamja:iam::root:role/{name}")
+}
 
 struct StoredFile {
     bytes: Vec<u8>,
@@ -210,15 +277,15 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
         }
     }
 
-    let idp = MockIdp::start("AnOnYmOuS", &["operators"], "console").await;
-    let auth = Authority::new(test_tables(), idp.config("console")).await?;
+    let idp = start_oidc_idp("AnOnYmOuS", &["operators"], "console").await;
+    let auth = Authority::new(test_tables(), idp_config(&idp, "console")).await?;
     upsert_role(
         &auth,
         "operator",
         &oidc_trust(&idp.issuer, "operators"),
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#,
     );
-    let session = idp.login(&auth).await;
+    let session = idp.login(&auth).await?;
     let req = Request::get("/console/api/user/stack-branches")
         .header("cookie", format!("gamja_session={}", session.cookie))
         .body(())
@@ -259,8 +326,8 @@ async fn authenticated_cookie_with_invalid_owner_cannot_create_branch() -> Resul
 
 #[tokio::test]
 async fn file_command_move_requires_source_read_and_leaves_source_unchanged_on_denial() {
-    let idp = MockIdp::start("move-user", &["operators"], "console").await;
-    let auth = Authority::new(test_tables(), idp.config("console"))
+    let idp = start_oidc_idp("move-user", &["operators"], "console").await;
+    let auth = Authority::new(test_tables(), idp_config(&idp, "console"))
         .await
         .unwrap();
     let trust = oidc_trust(&idp.issuer, "operators");
@@ -281,7 +348,7 @@ async fn file_command_move_requires_source_read_and_leaves_source_unchanged_on_d
 
     for policy in denied_policies {
         upsert_role(&auth, "files-mover", &trust, policy);
-        let sess = idp.login(&auth).await;
+        let sess = idp.login(&auth).await.unwrap();
         let req = post_json(
             "/console/api/user/files/command",
             json!({"operation":"move","share":"dataset-7","path":"private/secret.txt","version":"v1","target":"public/stolen.txt","target_share":"dataset-7"}),
@@ -326,7 +393,7 @@ async fn file_command_move_requires_source_read_and_leaves_source_unchanged_on_d
         &trust,
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"webdav:List","Resource":["arn:gamja:webdav:::share/dataset-7","arn:gamja:webdav:::share/dataset-7/*"]},{"Effect":"Allow","Action":["webdav:Read","webdav:Delete"],"Resource":"arn:gamja:webdav:::share/dataset-7/private/*"},{"Effect":"Allow","Action":"webdav:Write","Resource":"arn:gamja:webdav:::share/dataset-7/public/*"}]}"#,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let resp = handler
         .file_response(
             post_json(
@@ -359,8 +426,8 @@ async fn file_command_move_requires_source_read_and_leaves_source_unchanged_on_d
 
 #[tokio::test]
 async fn object_command_move_requires_source_read_and_delete_consistently() {
-    let idp = MockIdp::start("obj-user", &["operators"], "console").await;
-    let auth = Authority::new(test_tables(), idp.config("console"))
+    let idp = start_oidc_idp("obj-user", &["operators"], "console").await;
+    let auth = Authority::new(test_tables(), idp_config(&idp, "console"))
         .await
         .unwrap();
     let trust = oidc_trust(&idp.issuer, "operators");
@@ -374,7 +441,7 @@ async fn object_command_move_requires_source_read_and_delete_consistently() {
         &trust,
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"arn:aws:s3:::bucket-a/private/*"},{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::bucket-a/public/*"}]}"#,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let denied = handler
         .file_response(
             post_json(
@@ -402,7 +469,7 @@ async fn object_command_move_requires_source_read_and_delete_consistently() {
         &trust,
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:DeleteObject"],"Resource":"arn:aws:s3:::bucket-a/private/*"},{"Effect":"Allow","Action":"s3:PutObject","Resource":"arn:aws:s3:::bucket-a/public/*"}]}"#,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let resp = handler
         .file_response(
             post_json(

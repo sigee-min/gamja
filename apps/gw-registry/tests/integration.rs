@@ -550,162 +550,19 @@ async fn registry_gateway_readyz_v2_single_pass_object_storage_and_range_lazy_pu
     Ok(())
 }
 
-mod test_rs256 {
-    use auth::sigv4::sha256_hex;
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use serde_json::{Value, json};
-    use std::cmp::Ordering;
-
-    pub const N_B64: &str = "0gfAvmldUuMyvPgbEDPy3LWyy25cXUdBvkJubekItQDjXO0uEjPvxlyyNmF_NadprBCFMWYpJBiTW2zzgX6VzRNG6JfJNJC2vzGlIqU1YUSCuulAku7T9LeXFmRsBVQRwl309hE14PzfOwZgbDun0FD8g0UUTRFQWYxhwD7gVniMr0uwpSY3XtFp1IUvWGErlwf7Mgj0sxcWYsotQxVH05k3AGkJMLdRsrujsBjPXd61TX8GSX4IYIOoQA-5G3AiyLo5msJ_iBH1qa3MstpVQ9PM3-9Hf1sP2cXMUf5fsDwitH2QVMlEr_MQOrRLXUMUp5595gW7MrCsEKVYH8nWWQ";
-    pub const E_B64: &str = "AQAB";
-    const N_HEX: &str = "d207c0be695d52e332bcf81b1033f2dcb5b2cb6e5c5d4741be426e6de908b500e35ced2e1233efc65cb236617f35a769ac10853166292418935b6cf3817e95cd1346e897c93490b6bf31a522a535614482bae94092eed3f4b79716646c055411c25df4f61135e0fcdf3b06606c3ba7d050fc8345144d1150598c61c03ee056788caf4bb0a526375ed169d4852f58612b9707fb3208f4b3171662ca2d431547d3993700690930b751b2bba3b018cf5ddeb54d7f06497e086083a8400fb91b7022c8ba399ac27f8811f5a9adccb2da5543d3ccdfef477f5b0fd9c5cc51fe5fb03c22b47d9054c944aff3103ab44b5d4314a79e7de605bb32b0ac10a5581fc9d659";
-    const D_HEX: &str = "3fe165c94448c336212f8292d0a9cc3b3ef463956c785e7ceb7e4f1214e7b60dd0196a7631c9242b83f41c40292dcb7e837bfed6d888b8d6d4b2e0ff6b2a722b8eaa6982090b78dc6c68901e6a7b42db509bc2e80608a7e4ed960194879a53489782764805520add3e94384b498017796fb86dc0abfd08c0148c730ac2d4fed75c099d8dcbb549abe4e2b9f0c1262c0de3b00dcbad70ad0a9a21e615eb4db84932582b52b63e186bd41141635e4e11197433d9c9b9753c29e1ff9f41563c833241de8b099ca1bdf473e2e999db4ba0b427b62b6000234e344abd394d59e83b4106fc8fa5f9d4983fe1029c254fc3290fdbf06ec295b121bb0d3d4a115c92acd5";
-
-    fn from_be(b: &[u8; 256]) -> [u64; 32] {
-        std::array::from_fn(|i| {
-            u64::from_be_bytes(b[256 - (i + 1) * 8..256 - i * 8].try_into().unwrap())
-        })
-    }
-    fn from_hex(h: &str) -> [u64; 32] {
-        from_be(&std::array::from_fn(|i| {
-            u8::from_str_radix(&h[i * 2..i * 2 + 2], 16).unwrap()
-        }))
-    }
-    fn mul_mod(a: &[u64; 32], b: &[u64; 32], m: &[u64; 32]) -> [u64; 32] {
-        let mut p = [0u64; 64];
-        for i in 0..32 {
-            let mut c = 0u128;
-            for j in 0..32 {
-                let v = u128::from(a[i]) * u128::from(b[j]) + u128::from(p[i + j]) + c;
-                (p[i + j], c) = (v as u64, v >> 64);
-            }
-            p[i + 32] = c as u64;
-        }
-        let mut r = [0u64; 33];
-        for bit in (0..4096).rev() {
-            let mut c = (p[bit / 64] >> (bit % 64)) & 1;
-            for x in &mut r {
-                let nxt = (*x >> 63) & 1;
-                (*x, c) = ((*x << 1) | c, nxt);
-            }
-            let ge = r[32] != 0
-                || (0..32)
-                    .rev()
-                    .find_map(|i| match r[i].cmp(&m[i]) {
-                        Ordering::Equal => None,
-                        o => Some(o != Ordering::Less),
-                    })
-                    .unwrap_or(true);
-            if ge {
-                let mut bw = 0u128;
-                for i in 0..32 {
-                    let d = u128::from(r[i]).wrapping_sub(u128::from(m[i]) + bw);
-                    (r[i], bw) = (d as u64, (d >> 127) & 1);
-                }
-                r[32] = r[32].wrapping_sub(bw as u64);
-            }
-        }
-        r[..32].try_into().unwrap()
-    }
-    pub fn sign_jwt(claims: &Value, kid: &str) -> String {
-        let input = format!(
-            "{}.{}",
-            URL_SAFE_NO_PAD.encode(json!({"alg":"RS256","typ":"JWT","kid":kid}).to_string()),
-            URL_SAFE_NO_PAD.encode(claims.to_string())
-        );
-        let hex = sha256_hex(input.as_bytes());
-        let digest: [u8; 32] =
-            std::array::from_fn(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap());
-        const PFX: [u8; 19] = [
-            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
-            0x01, 0x05, 0x00, 0x04, 0x20,
-        ];
-        let mut em = [0xffu8; 256];
-        (em[0], em[1]) = (0, 1);
-        let t = 256 - PFX.len() - digest.len();
-        em[t - 1] = 0;
-        em[t..t + PFX.len()].copy_from_slice(&PFX);
-        em[t + PFX.len()..].copy_from_slice(&digest);
-        let (n, d, mut cur, mut acc) = (from_hex(N_HEX), from_hex(D_HEX), from_be(&em), [0u64; 32]);
-        acc[0] = 1;
-        for limb in d {
-            for bit in 0..64 {
-                if (limb >> bit) & 1 == 1 {
-                    acc = mul_mod(&acc, &cur, &n);
-                }
-                cur = mul_mod(&cur, &cur, &n);
-            }
-        }
-        let mut sig = [0u8; 256];
-        for (i, l) in acc.iter().enumerate() {
-            sig[256 - (i + 1) * 8..256 - i * 8].copy_from_slice(&l.to_be_bytes());
-        }
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
-    }
-}
-
 #[tokio::test]
 async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_403() -> Result<()> {
+    use auth::test_support::MockOidcIdp;
     use base64::{Engine as _, engine::general_purpose::STANDARD};
     use contracts::security_shield::{QuarantineTarget, QuarantinedPrincipal};
     use serde_json::json;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // Start a tiny local mock OIDC IdP serving discovery + JWKS.
-    let oidc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", oidc_listener.local_addr().unwrap());
-    let iss_bg = issuer.clone();
-    let oidc_task = tokio::spawn(async move {
-        #[allow(clippy::disallowed_methods)]
-        while let Ok((mut s, _)) = oidc_listener.accept().await {
-            let iss = iss_bg.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let Ok(n) = s.read(&mut buf).await else {
-                    return;
-                };
-                let path = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_owned();
-                let (st, b) = match path.as_str() {
-                    "/.well-known/openid-configuration" => (
-                        "200 OK",
-                        json!({
-                            "issuer": iss,
-                            "jwks_uri": format!("{iss}/jwks"),
-                            "response_types_supported": ["id_token"],
-                            "subject_types_supported": ["public"],
-                            "id_token_signing_alg_values_supported": ["RS256"]
-                        })
-                        .to_string(),
-                    ),
-                    "/jwks" => (
-                        "200 OK",
-                        json!({
-                            "keys": [{
-                                "kty": "RSA",
-                                "kid": "k1",
-                                "alg": "RS256",
-                                "use": "sig",
-                                "n": test_rs256::N_B64,
-                                "e": test_rs256::E_B64
-                            }]
-                        })
-                        .to_string(),
-                    ),
-                    _ => ("404 Not Found", "{}".into()),
-                };
-                let resp = format!(
-                    "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-                    b.len()
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    let idp = MockOidcIdp::builder()
+        .rs256("k1")
+        .audience("gamja-registry")
+        .start()
+        .await;
+    let issuer = idp.issuer.clone();
 
     let objs = Arc::new(MemObjects::default());
     let mem_tables = Arc::new(MemTable::new());
@@ -750,7 +607,7 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         cfg.build_auth_config()?,
     )
     .await?;
-    let vault = gateway_kit::http::test_support::web_identity::MockIdVault::spawn(
+    let vault = gateway_kit::http::test_support::id_vault::MockIdVault::spawn(
         authority,
         mtls.vault_tls.clone(),
     )
@@ -797,17 +654,14 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         },
     )?;
     auth.sync_authz_epoch()?;
-    let now = model::time::now_secs();
-    let jwt = test_rs256::sign_jwt(
-        &json!({
-            "iss": issuer,
-            "sub": "mallory",
-            "aud": "gamja-registry",
-            "iat": now,
-            "exp": now + 600,
-        }),
-        "k1",
-    );
+    let now = idp.now_secs();
+    let jwt = idp.sign_claims(&json!({
+        "iss": issuer,
+        "sub": "mallory",
+        "aud": "gamja-registry",
+        "iat": now,
+        "exp": now + 600,
+    }));
     let basic = format!("Basic {}", STANDARD.encode(format!("builder:{jwt}")));
     // Model the HTTPS ingress on the verified Edge mTLS hop for every credential request.
     let client = mtls.edge_client();
@@ -829,13 +683,9 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
             .unwrap(),
         )
     };
-    vault
-        .offline
-        .store(true, std::sync::atomic::Ordering::Release);
+    vault.set_offline(true);
     assert_eq!(push().await.unwrap().status, 503);
-    vault
-        .offline
-        .store(false, std::sync::atomic::Ordering::Release);
+    vault.set_offline(false);
     assert_eq!(push().await.unwrap().status, 201);
 
     // 2. Quarantine `mallory` in `_gamja.shield.quarantine` -> sync into gw-registry!
@@ -942,20 +792,17 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
     )?;
     auth.sync_authz_epoch()?;
 
-    let tenant_jwt = test_rs256::sign_jwt(
-        &json!({
-            "iss": issuer,
-            "sub": "tenant-ci",
-            "aud": "gamja-registry",
-            "iat": now,
-            "exp": now + 600,
-            "role": "tenant-pusher",
-            "https://aws.amazon.com/tags": {
-                "principal_tags": { "tenant_id": "acme" }
-            }
-        }),
-        "k1",
-    );
+    let tenant_jwt = idp.sign_claims(&json!({
+        "iss": issuer,
+        "sub": "tenant-ci",
+        "aud": "gamja-registry",
+        "iat": now,
+        "exp": now + 600,
+        "role": "tenant-pusher",
+        "https://aws.amazon.com/tags": {
+            "principal_tags": { "tenant_id": "acme" }
+        }
+    }));
     let tenant_basic = format!(
         "Basic {}",
         STANDARD.encode(format!("tenant-pusher:{tenant_jwt}"))
@@ -1000,8 +847,9 @@ async fn registry_gateway_syncs_quarantine_from_agent_and_rejects_pushes_with_40
         assert_eq!(foreign_push.status, 403);
     }
 
-    oidc_task.abort();
     gw.shutdown().await?;
+    vault.shutdown().await;
+    idp.shutdown().await;
     agent.shutdown()?;
     Ok(())
 }

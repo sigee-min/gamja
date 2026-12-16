@@ -10,10 +10,10 @@ async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
     let password = "console-denials-pw-123";
     let h = TlsClusterHarness::start(password, None, true).await?;
     let admin = Session::login_local(&h.origin, password).await;
-    let (issuer, idp) = crate::start_tenant_idp().await;
+    let idp = crate::start_tenant_idp().await;
     let auth = h.node.user.authority().unwrap();
     auth.reload_external_auth(auth::ExternalAuthState {
-        oidc: Some(auth::OidcConfig::new(&issuer, "console-client")),
+        oidc: Some(auth::OidcConfig::new(&idp.issuer, "console-client")),
         ..Default::default()
     })
     .await?;
@@ -67,6 +67,6 @@ async fn denied_download_replays_as_allow_after_admin_grant() -> Result<()> {
     assert_eq!(reader.post_j(&replay, "").await["decision"], "allow");
     assert_eq!(reader.get_j(&path).await["deny_reason"], "implicit_deny");
     assert_eq!(reader.get(&download).await.text().unwrap(), "s3-obj");
-    idp.abort();
+    idp.shutdown().await;
     h.shutdown().await
 }

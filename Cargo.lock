@@ -301,6 +301,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "argon2",
+ "auth",
  "base64 0.22.1",
  "bytes",
  "contracts",
@@ -2472,7 +2473,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "contracts",
- "ed25519-dalek",
  "gateway-kit",
  "http",
  "http-body-util",

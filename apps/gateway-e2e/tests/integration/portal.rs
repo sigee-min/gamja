@@ -1,17 +1,13 @@
 use auth::{
-    Authority, ConsoleSession,
+    Authority,
     authz::{ActorAuthority, UpsertRoleInput},
+    test_support::MockOidcIdp,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming, service::service_fn};
+use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinHandle,
@@ -29,77 +25,14 @@ impl Drop for Server {
     }
 }
 
-pub struct Idp {
-    pub server: Server,
-    nonce: Arc<Mutex<String>>,
-}
-impl Idp {
-    pub async fn start() -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let url = format!("http://{}", listener.local_addr()?);
-        let issuer = url.clone();
-        let nonce = Arc::new(Mutex::new(String::new()));
-        let pending = nonce.clone();
-        let key = SigningKey::from_bytes(&[19; 32]);
-        let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes());
-        let signing = EncodingKey::from_ed_der(key.to_pkcs8_der()?.as_bytes());
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = streaming::net::accept_resilient(&listener).await;
-                let svc = service_fn(async |req: Request<Incoming>| {
-                    let body = match req.uri().path() {
-                        "/.well-known/openid-configuration" => {
-                            json!({
-                                "issuer":issuer,
-                                "authorization_endpoint":format!("{issuer}/authorize"),
-                                "token_endpoint":format!("{issuer}/token"),
-                                "jwks_uri":format!("{issuer}/jwks"),
-                                "code_challenge_methods_supported":["S256"]
-                            })
-                        }
-                        "/jwks" => {
-                            json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"test-key","alg":"EdDSA","use":"sig","x":public}]})
-                        }
-                        "/token" => {
-                            let now = model::time::now_secs();
-                            let claims = json!({
-                                "iss":issuer,"sub":"reader","aud":"console",
-                                "iat":now-1,"exp":now+600,"groups":["readers"],
-                                "nonce":pending.lock().clone()
-                            });
-                            let mut header = Header::new(Algorithm::EdDSA);
-                            header.kid = Some("test-key".into());
-                            json!({"id_token":jsonwebtoken::encode(&header,&claims,&signing).map_err(std::io::Error::other)?})
-                        }
-                        _ => return Err(std::io::Error::other("unexpected OIDC request")),
-                    };
-                    Response::builder()
-                        .header("content-type", "application/json")
-                        .header("connection", "close")
-                        .body(Full::new(Bytes::from(body.to_string())))
-                        .map_err(std::io::Error::other)
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            }
-        });
-        Ok(Self {
-            server: Server { url, task },
-            nonce,
-        })
-    }
-    pub async fn login(&self, auth: &Authority) -> Result<ConsoleSession> {
-        let login = auth.oidc_start().await?;
-        let fields: BTreeMap<_, _> = url::Url::parse(&login.authorization_url)?
-            .query_pairs()
-            .into_owned()
-            .collect();
-        *self.nonce.lock() = fields["nonce"].clone();
-        Ok(auth
-            .oidc_callback(&fields["state"], "code", &login.pending_cookie)
-            .await?)
-    }
+pub async fn start_idp() -> MockOidcIdp {
+    MockOidcIdp::builder()
+        .ed25519([19; 32], "test-key")
+        .subject("reader")
+        .audience("console")
+        .groups(&["readers"])
+        .start()
+        .await
 }
 
 // Preserve the original Host and signed headers. Record only the operation paths.
@@ -152,12 +85,12 @@ pub async fn edge(
     Ok(Server { url, task })
 }
 
-pub fn set_role(auth: &Authority, idp: &Idp, statements: Vec<Value>) -> Result<()> {
+pub fn set_role(auth: &Authority, idp: &MockOidcIdp, statements: Vec<Value>) -> Result<()> {
     let trust = json!({
         "Version":"2012-10-17",
         "Statement":[{
             "Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity",
-            "Condition":{"StringEquals":{"gamja:issuer":idp.server.url,"gamja:claim/groups":["readers"]}}
+            "Condition":{"StringEquals":{"gamja:issuer":idp.issuer,"gamja:claim/groups":["readers"]}}
         }]
     });
     let policy = json!({"Version":"2012-10-17","Statement":statements});

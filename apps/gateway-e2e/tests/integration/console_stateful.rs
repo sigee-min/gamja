@@ -6,8 +6,10 @@
 //! deterministic cleanup, and zero timing sleeps.
 
 use crate::cluster::{prepare, sign_and_write_leaf};
-use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use auth::{
+    authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
+    test_support::MockOidcIdp,
+};
 use contracts::{
     auto_rag::{
         CreateAutoRagPolicyReq,
@@ -24,7 +26,6 @@ use contracts::{
         platform_specs::console_owners_spec,
     },
 };
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use gamja_agent::{AgentNode, test_support::replicated_pair::k4_agent_cfg};
 use gamja_console::{
     ConsoleAdminNode, ConsoleConfig, ConsoleUserNode,
@@ -32,10 +33,6 @@ use gamja_console::{
 };
 use gamja_controller::{ControllerNode, store::ControllerCommand};
 use gateway_kit::http::test_support::cluster_peer_http_client;
-use http_body_util::Full;
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{Error, Result, time::now_secs};
 use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
 use serde_json::{Value, json};
@@ -48,7 +45,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{net::TcpListener, task::JoinHandle};
+use tokio::net::TcpListener;
 use transport::{
     ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse as Chr,
     DirectPeerPool, MultiplexServices, ServerConfig, ServerHandle,
@@ -575,76 +572,23 @@ impl ConsoleSession {
     }
 }
 
-/// Multi-subject EdDSA JWKS server for web-identity sessions in `gateway-e2e`.
-pub struct JwksIdp {
-    pub issuer: String,
-    signing: EncodingKey,
-    task: JoinHandle<()>,
-}
-
-impl JwksIdp {
-    pub async fn start(seed_byte: u8) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let issuer = format!("http://{}", listener.local_addr()?);
-        let iss = issuer.clone();
-        let key = SigningKey::from_bytes(&[seed_byte; 32]);
-        let public = URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes());
-        let signing = EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes());
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = streaming::net::accept_resilient(&listener).await;
-                let iss = iss.clone();
-                let public = public.clone();
-                let svc = service_fn(async |req: Request<Incoming>| {
-                    let body = match req.uri().path() {
-                        "/.well-known/openid-configuration" => json!({
-                            "issuer": iss,
-                            "jwks_uri": format!("{iss}/jwks"),
-                        }),
-                        "/jwks" => json!({"keys":[{
-                            "kty":"OKP","crv":"Ed25519","kid":"k1","alg":"EdDSA","use":"sig","x":public
-                        }]}),
-                        _ => return Err(std::io::Error::other("unexpected JWKS path")),
-                    };
-                    Response::builder()
-                        .header("content-type", "application/json")
-                        .header("connection", "close")
-                        .body(Full::new(bytes::Bytes::from(body.to_string())))
-                        .map_err(std::io::Error::other)
-                });
-                let _ = hyper::server::conn::http1::Builder::new()
-                    .serve_connection(TokioIo::new(stream), svc)
-                    .await;
-            }
-        });
-        Ok(Self {
-            issuer,
-            signing,
-            task,
-        })
-    }
-
-    pub fn sign(&self, sub: &str, aud: &str, tenant_id: &str, tenant_suffix: &str) -> String {
-        let now = now_secs();
-        let claims = json!({
-            "iss": self.issuer,
-            "sub": sub,
-            "aud": aud,
-            "iat": now - 5,
-            "exp": now + 3600,
-            "tenant_id": tenant_id,
-            "tenant_suffix": tenant_suffix,
-        });
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some("k1".into());
-        jsonwebtoken::encode(&header, &claims, &self.signing).unwrap()
-    }
-}
-
-impl Drop for JwksIdp {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+fn sign_tenant_jwt(
+    idp: &MockOidcIdp,
+    sub: &str,
+    aud: &str,
+    tenant_id: &str,
+    tenant_suffix: &str,
+) -> String {
+    let now = idp.now_secs();
+    idp.sign_claims(&json!({
+        "iss": idp.issuer,
+        "sub": sub,
+        "aud": aud,
+        "iat": now - 5,
+        "exp": now + 3600,
+        "tenant_id": tenant_id,
+        "tenant_suffix": tenant_suffix,
+    }))
 }
 
 async fn login_web_identity(
@@ -959,8 +903,8 @@ async fn console_admin_branch_projection_ops_and_shield_lifecycle() -> Result<()
 async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Result<()> {
     let cluster = ConsoleCluster::start("console-tenant-iso", 12)?;
     let password = "Tenant-Iso-Admin-Pass-1234!";
-    let idp_a = JwksIdp::start(21).await?;
-    let idp_b = JwksIdp::start(22).await?;
+    let idp_a = MockOidcIdp::builder().ed25519([21; 32], "k1").start().await;
+    let idp_b = MockOidcIdp::builder().ed25519([22; 32], "k1").start().await;
     let (admin, origin) = cluster
         .start_admin("console-admin-iso", password, None, |_| {})
         .await?;
@@ -1083,7 +1027,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
         &user,
         &origin,
         "arn:gamja:iam::tenant-a:role/dev-a",
-        &idp_a.sign("alice", "gamja-sts", "tenant-a", "a"),
+        &sign_tenant_jwt(&idp_a, "alice", "gamja-sts", "tenant-a", "a"),
         "alice",
     )
     .await?;
@@ -1092,7 +1036,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
         &user,
         &origin,
         "arn:gamja:iam::tenant-b:role/dev-b",
-        &idp_a.sign("bob", "gamja-sts", "tenant-b", "b"),
+        &sign_tenant_jwt(&idp_a, "bob", "gamja-sts", "tenant-b", "b"),
         "bob",
     )
     .await?;
@@ -1102,7 +1046,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
         &user,
         &origin,
         "arn:gamja:iam::tenant-b:role/dev-b",
-        &idp_a.sign("alice", "gamja-sts", "tenant-b", "b"),
+        &sign_tenant_jwt(&idp_a, "alice", "gamja-sts", "tenant-b", "b"),
         "alice",
     )
     .await?;
@@ -1112,7 +1056,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
         &user,
         &origin,
         "arn:gamja:iam::tenant-b:role/dev-b",
-        &idp_b.sign("bob", "gamja-sts", "tenant-b", "b"),
+        &sign_tenant_jwt(&idp_b, "bob", "gamja-sts", "tenant-b", "b"),
         "bob",
     )
     .await?;
@@ -1121,7 +1065,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
         &user,
         &origin,
         "arn:gamja:iam::tenant-b:role/no-branch-b",
-        &idp_a.sign("bob-limited", "gamja-sts", "tenant-b", "b"),
+        &sign_tenant_jwt(&idp_a, "bob-limited", "gamja-sts", "tenant-b", "b"),
         "bob-limited",
     )
     .await?;
@@ -1460,7 +1404,7 @@ async fn console_user_tenant_isolation_branches_projections_and_autorag() -> Res
 async fn console_autorag_recreation_ownership_and_cas_isolation() -> Result<()> {
     let cluster = ConsoleCluster::start("console-autorag-cas", 13)?;
     let password = "AutoRag-Cas-Pass-1234!";
-    let idp = JwksIdp::start(23).await?;
+    let idp = MockOidcIdp::builder().ed25519([23; 32], "k1").start().await;
     let (admin, origin) = cluster
         .start_admin("console-admin-cas", password, None, |_| {})
         .await?;
@@ -1514,7 +1458,7 @@ async fn console_autorag_recreation_ownership_and_cas_isolation() -> Result<()> 
         &user,
         &origin,
         "arn:gamja:iam::root:role/rag-user",
-        &idp.sign("alice", "gamja-sts", "root", "a"),
+        &sign_tenant_jwt(&idp, "alice", "gamja-sts", "root", "a"),
         "alice",
     )
     .await?;
@@ -1523,7 +1467,7 @@ async fn console_autorag_recreation_ownership_and_cas_isolation() -> Result<()> 
         &user,
         &origin,
         "arn:gamja:iam::root:role/rag-user",
-        &idp.sign("bob", "gamja-sts", "root", "b"),
+        &sign_tenant_jwt(&idp, "bob", "gamja-sts", "root", "b"),
         "bob",
     )
     .await?;

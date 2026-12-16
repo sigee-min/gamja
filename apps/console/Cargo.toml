@@ -60,6 +60,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth = { path = "../../crates/auth", features = ["test-support"] }
 gamja-gw-function = { path = "../gw-function" }
 rawzip.workspace = true
 tokio-util.workspace = true

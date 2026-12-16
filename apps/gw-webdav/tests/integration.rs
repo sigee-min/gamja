@@ -275,67 +275,14 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
 
 #[tokio::test]
 async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag() -> Result<()> {
-    use base64::{
-        Engine as _,
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-    };
-    use ed25519_dalek::{Signer as _, SigningKey};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use auth::test_support::MockOidcIdp;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
 
-    let key = SigningKey::from_bytes(&[7u8; 32]);
-    let jwks = serde_json::json!({
-        "keys": [{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "kid": "k1",
-            "alg": "EdDSA",
-            "use": "sig",
-            "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-        }]
-    })
-    .to_string();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let issuer = format!("http://{}", listener.local_addr()?);
-    let iss_c = issuer.clone();
-    let jwks_c = jwks;
-    let oidc_task = tokio::spawn(async move {
-        loop {
-            let (mut s, _) = streaming::net::accept_resilient(&listener).await;
-            let (iss, jwks) = (iss_c.clone(), jwks_c.clone());
-            tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let Ok(n) = s.read(&mut buf).await else {
-                    return;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|l| l.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                let (st, body) = match path {
-                    "/.well-known/openid-configuration" => (
-                        "200 OK",
-                        serde_json::json!({
-                            "issuer": iss,
-                            "authorization_endpoint": format!("{iss}/auth"),
-                            "token_endpoint": format!("{iss}/token"),
-                            "jwks_uri": format!("{iss}/jwks"),
-                            "code_challenge_methods_supported": ["S256"],
-                        })
-                        .to_string(),
-                    ),
-                    "/jwks" => ("200 OK", jwks),
-                    _ => ("404 Not Found", "{}".into()),
-                };
-                let resp = format!(
-                    "HTTP/1.1 {st}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = s.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
+    let idp = MockOidcIdp::builder()
+        .audience("gamja-webdav")
+        .start()
+        .await;
+    let issuer = idp.issuer.clone();
 
     let acme_share = Container {
         kind: ContainerKind::Share,
@@ -418,7 +365,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         cfg.build_auth_config()?,
     )
     .await?;
-    let vault = gateway_kit::http::test_support::web_identity::MockIdVault::spawn(
+    let vault = gateway_kit::http::test_support::id_vault::MockIdVault::spawn(
         authority,
         mtls.vault_tls.clone(),
     )
@@ -467,32 +414,23 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     )?;
     auth.sync_authz_epoch()?;
 
-    let now = model::time::now_secs();
-    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"EdDSA","typ":"JWT","kid":"k1"}"#);
-    let pay = URL_SAFE_NO_PAD.encode(
-        serde_json::json!({
-            "iss": issuer,
-            "sub": "tenant-dav-user",
-            "aud": "gamja-webdav",
-            "iat": now,
-            "exp": now + 600,
-            "role": "tenant-dav",
-            "https://aws.amazon.com/tags": { "principal_tags": { "tenant_id": "acme" } }
-        })
-        .to_string(),
-    );
-    let msg = format!("{hdr}.{pay}");
-    let sig = URL_SAFE_NO_PAD.encode(key.sign(msg.as_bytes()).to_bytes());
-    let jwt = format!("{msg}.{sig}");
+    let now = idp.now_secs();
+    let jwt = idp.sign_claims(&serde_json::json!({
+        "iss": issuer,
+        "sub": "tenant-dav-user",
+        "aud": "gamja-webdav",
+        "iat": now,
+        "exp": now + 600,
+        "role": "tenant-dav",
+        "https://aws.amazon.com/tags": { "principal_tags": { "tenant_id": "acme" } }
+    }));
     let basic = format!("Basic {}", STANDARD.encode(format!("tenant-dav:{jwt}")));
     let bearer = format!("Bearer {jwt}");
 
     // The verified Edge hop must explicitly describe the HTTPS client transport.
     let client = mtls.edge_client();
     let base = format!("https://{}", gw.webdav_addr());
-    vault
-        .offline
-        .store(true, std::sync::atomic::Ordering::Release);
+    vault.set_offline(true);
     let unavailable = client
         .send(
             transport::http_client::HttpRequest::new(
@@ -507,9 +445,7 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
         .await
         .unwrap();
     assert_eq!(unavailable.status, 503);
-    vault
-        .offline
-        .store(false, std::sync::atomic::Ordering::Release);
+    vault.set_offline(false);
     for (idx, auth_hdr) in [&basic, &bearer].into_iter().enumerate() {
         let dir_path = format!("/dav/acme/folder-{idx}");
         let mk = client
@@ -592,8 +528,9 @@ async fn webdav_gateway_role_first_jwt_isolates_tenant_shares_via_principal_tag(
     assert_eq!(call("MKCOL").await.unwrap().status, 403);
     assert_eq!(plane.snapshot().control.admitted_total, before);
     assert_stream_metrics(gw.metrics_addr().unwrap(), plane).await;
-    oidc_task.abort();
     gw.shutdown().await?;
+    vault.shutdown().await;
+    idp.shutdown().await;
     agent.shutdown()?;
     Ok(())
 }

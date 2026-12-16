@@ -1,6 +1,7 @@
 //! Real User Portal cookie requests through the Edge mTLS boundary to gw-rdb.
 use super::common::{LiveRdbStack, mint_akia_key, send_rds_data_request};
-use crate::portal::{Idp, Result, Server, edge, set_role};
+use crate::portal::{Result, Server, edge, set_role, start_idp};
+use auth::test_support::MockOidcIdp;
 use auth::{Authority, ConsoleSession};
 use contracts::iam_actions::{rds_data as rds, secretsmanager};
 use parking_lot::Mutex;
@@ -85,7 +86,12 @@ impl Portal {
     }
 }
 
-fn configure_role(auth: &Authority, idp: &Idp, actions: &[&str], secret: bool) -> Result<()> {
+fn configure_role(
+    auth: &Authority,
+    idp: &MockOidcIdp,
+    actions: &[&str],
+    secret: bool,
+) -> Result<()> {
     let mut statements = vec![json!({"Effect":"Allow","Action":actions,"Resource":CLUSTER})];
     if actions.is_empty() {
         statements = vec![
@@ -187,8 +193,8 @@ async fn portal_cookie_rdb_role_intersection() -> Result<()> {
         paths.clone(),
     )
     .await?;
-    let idp = Idp::start().await?;
-    let console = stack.start_console(&idp.server.url, data.url.clone()).await;
+    let idp = start_idp().await;
+    let console = stack.start_console(&idp.issuer, data.url.clone()).await;
     let auth = console.authority().ok_or("console authority")?;
     let full = [
         rds::EXECUTE_STATEMENT,

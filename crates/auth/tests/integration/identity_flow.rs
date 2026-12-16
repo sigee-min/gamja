@@ -10,10 +10,11 @@ use auth::{
     Authority, Config,
     authz::{ActorAuthority, UpsertRoleInput},
     oidc::JwtAlgorithm,
+    test_support::{MockOidcIdp, OidcSigningKey, sign_eddsa},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{
-    Http, MockIdp, form_body, loopback_cfg, mem_tables, now_secs, secret, sign_eddsa, start_oidc,
+    Http, form_body, loopback_cfg, mem_tables, now_secs, secret, seed_default_storage_role,
+    start_oidc,
 };
 use ed25519_dalek::SigningKey;
 use model::Error;
@@ -27,6 +28,12 @@ use std::{
 };
 
 const ORG: &str = "http://127.0.0.1:33333";
+
+fn idp_config(idp: &MockOidcIdp) -> Config {
+    let mut cfg = loopback_cfg(ORG, None);
+    cfg.providers.oidc = Some(idp.oidc_config());
+    cfg
+}
 
 async fn serve(a: &Arc<Authority>) -> (auth::http::RunningServer, Http) {
     let s = a
@@ -81,14 +88,16 @@ async fn issue_web_identity(
 
 #[tokio::test]
 async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
-    let idp = MockIdp::start().await;
+    let idp = MockOidcIdp::start().await;
     let state = mem_tables();
-    let auth = Authority::new(state.clone(), idp.config()).await.unwrap();
-    idp.seed_role(&auth);
+    let auth = Authority::new(state.clone(), idp_config(&idp))
+        .await
+        .unwrap();
+    seed_default_storage_role(&auth, &idp.issuer, true);
     let role = "arn:aws:iam::123456789012:role/storage";
 
     let (login, f) = start_oidc(&auth).await;
-    *idp.st.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
+    idp.prepare_flow(f["nonce"].clone(), f["code_challenge"].clone());
     assert!(
         auth.oidc_callback(&f["state"], "code", "wrong")
             .await
@@ -104,7 +113,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
             .is_err()
     );
 
-    let cred = issue_web_identity(&auth, &idp.token(), role, "client", 900)
+    let cred = issue_web_identity(&auth, &idp.sign_token(), role, "client", 900)
         .await
         .unwrap();
     let tok = Some(cred.session_token.as_str());
@@ -122,7 +131,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
             ok
         );
     }
-    let restored = Authority::new(state, idp.config()).await.unwrap();
+    let restored = Authority::new(state, idp_config(&idp)).await.unwrap();
     let sig = restored.lookup(&cred.access_key_id).await.unwrap().unwrap();
     assert!(sig.secret_key == cred.secret_access_key && sig.principal == cred.principal);
     assert!(
@@ -145,7 +154,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
 
     let (srv, h) = serve(&restored).await;
     // Embedded POST /sts is permanently purged from Authority HTTP (`gamja-id` owns external STS).
-    let sts = sts_web(&h, role, &idp.token()).await;
+    let sts = sts_web(&h, role, &idp.sign_token()).await;
     assert_eq!(sts.status, 404);
     assert_eq!(
         h.post_st("/auth/admin/disable", None, json!({"disabled":true}))
@@ -155,8 +164,10 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     srv.shutdown().await.unwrap();
 
     // JWT claim / key / HS256 / unmapped group / unknown kid spam rejections.
-    let auth2 = Authority::new(mem_tables(), idp.config()).await.unwrap();
-    auth2.verify_identity(&idp.token()).await.unwrap();
+    let auth2 = Authority::new(mem_tables(), idp_config(&idp))
+        .await
+        .unwrap();
+    auth2.verify_identity(&idp.sign_token()).await.unwrap();
     for (k, v) in [
         ("iss", json!("https://wrong")),
         ("aud", json!("other")),
@@ -165,29 +176,29 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
         ("nbf", json!(now_secs() + 20)),
         ("azp", json!("other")),
     ] {
-        let mut c = idp.claims();
+        let mut c = idp.default_claims();
         c[k] = v;
-        let t = sign_eddsa(&idp.key, "test-key", &c);
+        let t = idp.sign_claims(&c);
         assert!(auth2.verify_identity(&t).await.is_err());
     }
     let wrong_k = sign_eddsa(
         &SigningKey::from_bytes(&[42; 32]),
-        "test-key",
-        &idp.claims(),
+        idp.signing_key().kid(),
+        &idp.default_claims(),
     );
     assert!(auth2.verify_identity(&wrong_k).await.is_err());
     let mut hdr = jsonwebtoken::Header::new(JwtAlgorithm::HS256);
-    hdr.kid = Some("test-key".into());
+    hdr.kid = Some(idp.signing_key().kid().into());
     let forged = jsonwebtoken::encode(
         &hdr,
-        &idp.claims(),
+        &idp.default_claims(),
         &jsonwebtoken::EncodingKey::from_secret(b"x").unwrap(),
     )
     .unwrap();
     assert!(auth2.verify_identity(&forged).await.is_err());
-    let mut unauth = idp.claims();
+    let mut unauth = idp.default_claims();
     unauth["groups"] = json!(["visitors"]);
-    let ut = sign_eddsa(&idp.key, "test-key", &unauth);
+    let ut = idp.sign_claims(&unauth);
     assert!(
         issue_web_identity(&auth2, &ut, role, "s", 900)
             .await
@@ -196,7 +207,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     assert!(
         issue_web_identity(
             &auth2,
-            &idp.token(),
+            &idp.sign_token(),
             "arn:aws:iam::123456789012:role/other",
             "s",
             900
@@ -204,18 +215,16 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
         .await
         .is_err()
     );
-    let before = idp.st.jh.load(Ordering::SeqCst);
+    let before = idp.jwks_hits();
     for _ in 0..8 {
-        let rt = sign_eddsa(&idp.key, "random-kid", &idp.claims());
+        let rt = idp.sign_claims_with_kid("random-kid", &idp.default_claims());
         assert!(auth2.verify_identity(&rt).await.is_err());
     }
     assert_eq!(
-        (
-            idp.st.jh.load(Ordering::SeqCst),
-            auth2.jwks_cache_stats().await.0
-        ),
+        (idp.jwks_hits(), auth2.jwks_cache_stats().await.0),
         (before, 1)
     );
+    idp.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -339,12 +348,12 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     ));
 
     // OIDC nonce mismatch, concurrent one-use callback, credential expiry prune, mapping disable revokes grants.
-    let idp = MockIdp::start().await;
+    let idp = MockOidcIdp::start().await;
     let st = mem_tables();
-    let auth = Authority::new(st.clone(), idp.config()).await.unwrap();
-    idp.seed_role(&auth);
+    let auth = Authority::new(st.clone(), idp_config(&idp)).await.unwrap();
+    seed_default_storage_role(&auth, &idp.issuer, true);
     let (s0, f0) = start_oidc(&auth).await;
-    *idp.st.flow.lock() = Some(("wrong".into(), f0["code_challenge"].clone()));
+    idp.prepare_flow("wrong", f0["code_challenge"].clone());
     assert!(
         auth.oidc_callback(&f0["state"], "code", &s0.pending_cookie)
             .await
@@ -378,7 +387,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     assert!(sess_resp.items.is_empty());
 
     let (s1, f1) = start_oidc(&auth).await;
-    *idp.st.flow.lock() = Some((f1["nonce"].clone(), f1["code_challenge"].clone()));
+    idp.prepare_flow(f1["nonce"].clone(), f1["code_challenge"].clone());
     let (a, b) = tokio::join!(
         auth.oidc_callback(&f1["state"], "code", &s1.pending_cookie),
         auth.oidc_callback(&f1["state"], "code", &s1.pending_cookie)
@@ -387,7 +396,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     let session = a.or(b).unwrap();
 
     let role = "arn:aws:iam::123456789012:role/storage";
-    let exp = issue_web_identity(&auth, &idp.token(), role, "exp", 900)
+    let exp = issue_web_identity(&auth, &idp.sign_token(), role, "exp", 900)
         .await
         .unwrap();
     let k = format!("auth/v1/credential/{}", exp.access_key_id);
@@ -455,7 +464,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         "expected {k} to be pruned"
     );
 
-    let cred = issue_web_identity(&auth, &idp.token(), role, "client", 900)
+    let cred = issue_web_identity(&auth, &idp.sign_token(), role, "client", 900)
         .await
         .unwrap();
     let cur_role = auth
@@ -485,67 +494,70 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         auth.lookup(&cred.access_key_id).await.unwrap().is_none()
             && auth.console_session(&session.cookie).await.is_err()
     );
+    idp.shutdown().await;
 }
 
 #[tokio::test]
 async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
-    let idp = MockIdp::start().await;
-    let orig = idp.st.jwks.lock().clone();
+    let idp = MockOidcIdp::start().await;
+    let orig = idp.jwks();
     assert!(
         Authority::new(mem_tables(), Config::new("http://example.com").unwrap())
             .await
             .is_err()
     );
-    let mut bad_ttl = idp.config();
+    let mut bad_ttl = idp_config(&idp);
     bad_ttl.providers.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
     assert!(Authority::new(mem_tables(), bad_ttl).await.is_err());
 
-    *idp.st.jwks.lock() = json!({"keys": vec![orig["keys"][0].clone(); 17]});
-    let auth = Authority::new(mem_tables(), idp.config()).await.unwrap();
+    idp.set_jwks(json!({"keys": vec![orig["keys"][0].clone(); 17]}));
+    let auth = Authority::new(mem_tables(), idp_config(&idp))
+        .await
+        .unwrap();
     assert!(
-        auth.verify_identity(&idp.token()).await.is_err()
+        auth.verify_identity(&idp.sign_token()).await.is_err()
             && auth.jwks_cache_stats().await == (0, 0)
     );
 
-    *idp.st.jwks.lock() = json!({"keys": []});
-    let mut cfg = idp.config();
+    idp.set_jwks(json!({"keys": []}));
+    let mut cfg = idp_config(&idp);
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     assert!(matches!(
-        auth.verify_identity(&idp.token()).await,
+        auth.verify_identity(&idp.sign_token()).await,
         Err(Error::Backend(_))
     ));
-    *idp.st.jwks.lock() = orig;
+    idp.set_jwks(orig);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(auth.verify_identity(&idp.token()).await.is_ok());
+    assert!(auth.verify_identity(&idp.sign_token()).await.is_ok());
 
-    idp.st.fail.store(1, Ordering::SeqCst);
-    let mut cfg = idp.config();
+    idp.fail_next(1);
+    let mut cfg = idp_config(&idp);
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
-    idp.seed_role(&auth);
+    seed_default_storage_role(&auth, &idp.issuer, true);
     let (srv, h) = serve(&auth).await;
     let role = "arn:aws:iam::123456789012:role/storage";
     assert!(matches!(
-        issue_web_identity(&auth, &idp.token(), role, "http", 900).await,
+        issue_web_identity(&auth, &idp.sign_token(), role, "http", 900).await,
         Err(Error::Backend(_))
     ));
     assert!(matches!(
-        auth.verify_identity(&idp.token()).await,
+        auth.verify_identity(&idp.sign_token()).await,
         Err(Error::Backend(_))
     ));
     assert!(matches!(
-        issue_web_identity(&auth, &idp.token(), role, "http", 900).await,
+        issue_web_identity(&auth, &idp.sign_token(), role, "http", 900).await,
         Err(Error::Backend(_))
     ));
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let ok_cred = issue_web_identity(&auth, &idp.token(), role, "http", 900)
+    let ok_cred = issue_web_identity(&auth, &idp.sign_token(), role, "http", 900)
         .await
         .unwrap();
     assert!(ok_cred.access_key_id.starts_with("ASIA"));
-    let mut inv = idp.claims();
+    let mut inv = idp.default_claims();
     inv["aud"] = "wrong".into();
-    let bad = sign_eddsa(&idp.key, "test-key", &inv);
+    let bad = idp.sign_claims(&inv);
     assert!(
         matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
             && matches!(
@@ -553,28 +565,28 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
                 Err(Error::Unauthorized)
             )
     );
-    assert_eq!(sts_web(&h, role, &idp.token()).await.status, 404);
+    assert_eq!(sts_web(&h, role, &idp.sign_token()).await.status, 404);
     srv.shutdown().await.unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
 
     // Cached kid verifies promptly while unknown kid JWKS refresh sleeps.
-    *idp.st.jwks.lock() = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"kid-known","alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes())}]});
-    let mut cfg = idp.config();
+    idp.rotate_key(OidcSigningKey::ed25519([7u8; 32], "kid-known"), false);
+    let mut cfg = idp_config(&idp);
     cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
     let auth = Authority::new(mem_tables(), cfg).await.unwrap();
     let (known, unknown) = (
-        sign_eddsa(&idp.key, "kid-known", &idp.claims()),
-        sign_eddsa(&idp.key, "kid-unknown", &idp.claims()),
+        idp.sign_claims_with_kid("kid-known", &idp.default_claims()),
+        idp.sign_claims_with_kid("kid-unknown", &idp.default_claims()),
     );
     assert_eq!(
         auth.verify_identity(&known).await.unwrap().subject,
         "person-stable"
     );
     tokio::time::sleep(Duration::from_millis(25)).await;
-    idp.st.delay_ms.store(300, Ordering::SeqCst);
+    idp.set_jwks_delay_ms(300);
     let a2 = auth.clone();
     let ut = tokio::spawn(async move { a2.verify_identity(&unknown).await });
-    tokio::time::timeout(Duration::from_secs(2), idp.st.started.notified())
+    tokio::time::timeout(Duration::from_secs(2), idp.jwks_delay_started().notified())
         .await
         .unwrap();
     let t0 = Instant::now();
@@ -587,4 +599,5 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
             && matches!(ut.await.unwrap(), Err(Error::Unauthorized))
     );
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
+    idp.shutdown().await;
 }

@@ -148,10 +148,10 @@ async fn browser_five_stores_one_session() -> Result<()> {
     })
     .await?;
     let admin = Session::login_local(&h.origin, password).await;
-    let (issuer, idp) = start_tenant_idp().await;
+    let idp = start_tenant_idp().await;
     let auth = h.node.user.authority().unwrap();
     auth.reload_external_auth(auth::ExternalAuthState {
-        oidc: Some(auth::OidcConfig::new(&issuer, "console-client")),
+        oidc: Some(auth::OidcConfig::new(&idp.issuer, "console-client")),
         ..Default::default()
     })
     .await?;
@@ -271,7 +271,8 @@ async fn browser_five_stores_one_session() -> Result<()> {
             _ => assert_eq!(response["item"][2]["value"][0]["value"], "value"),
         }
     }
-    for task in [idp, rdb, kv] {
+    idp.shutdown().await;
+    for task in [rdb, kv] {
         task.abort()
     }
     h.shutdown().await

@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    console_http::{MockIdp, oidc_trust, upsert_role},
+    console_http::{idp_config, oidc_trust, start_oidc_idp, upsert_role},
     function_fixture::start_function_console,
     shared::tests::test_tables,
     test_mtls,
@@ -322,8 +322,8 @@ impl Gateway<'_> {
 #[tokio::test]
 async fn cookie_routes_sign_once_and_return_gateway_results() {
     for (name, allowed) in [("operator", true), ("restricted", false)] {
-        let idp = MockIdp::start("alice", &["users"], "console").await;
-        let mut config = idp.config("console");
+        let idp = start_oidc_idp("alice", &["users"], "console").await;
+        let mut config = idp_config(&idp, "console");
         config.limits.max_credentials = 2;
         let password = zeroize::Zeroizing::new("Admin-Test-Pass-1234!".to_owned());
         config.providers.bootstrap_admin_password = Some(password.clone());
@@ -334,7 +334,7 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
         let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":action,"Resource":"*"}]});
         let role = upsert_role(&auth, name, &trust, &policy.to_string());
         auth.sync_authz_epoch().unwrap();
-        let session = idp.login(&auth).await;
+        let session = idp.login(&auth).await.unwrap();
         let admin = auth
             .local_login(std::net::Ipv4Addr::LOCALHOST.into(), "admin", password)
             .await
@@ -518,15 +518,15 @@ async fn cookie_routes_sign_once_and_return_gateway_results() {
 
 #[tokio::test]
 async fn dropped_function_lease_reclaims_only_its_own_key() {
-    let idp = MockIdp::start("alice", &["users"], "console").await;
+    let idp = start_oidc_idp("alice", &["users"], "console").await;
     let tables = test_tables();
-    let config = idp.config("console");
+    let config = idp_config(&idp, "console");
     let trust = oidc_trust(&config.providers.oidc.as_ref().unwrap().issuer, "users");
     let auth = Authority::new(tables.clone(), config).await.unwrap();
     let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]});
     upsert_role(&auth, "operator", &trust, &policy.to_string());
     auth.sync_authz_epoch().unwrap();
-    let session = idp.login(&auth).await;
+    let session = idp.login(&auth).await.unwrap();
     let issue = || {
         auth.lease_function_sts(
             &session.cookie,
@@ -546,7 +546,9 @@ async fn dropped_function_lease_reclaims_only_its_own_key() {
     drop(second);
     // Quiesce waits for the permit held by the detached cleanup task.
     auth.quiesce(Duration::from_secs(3)).await.unwrap();
-    let reopened = Authority::new(tables, idp.config("console")).await.unwrap();
+    let reopened = Authority::new(tables, idp_config(&idp, "console"))
+        .await
+        .unwrap();
     assert!(
         reopened
             .signing_session(&second_key)

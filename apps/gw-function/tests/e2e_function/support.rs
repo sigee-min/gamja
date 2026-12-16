@@ -62,7 +62,7 @@ use tokio::{
 };
 use transport::http_client::{HttpClient, HttpRequest, HttpResponse};
 
-use super::id_vault::MockIdVault;
+use gateway_kit::http::test_support::id_vault::MockIdVault;
 
 pub const FUNCTIONS: &str = "/2015-03-31/functions";
 pub const EVENT_INVOKE_FUNCTIONS: &str = "/2019-09-25/functions";

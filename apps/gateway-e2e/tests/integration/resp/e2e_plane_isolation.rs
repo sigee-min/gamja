@@ -458,7 +458,7 @@ async fn live_cp_revocation_rejects_mutations_immediately_without_sync() {
         "bob@rev.test",
         full_policy,
     );
-    let oidc_jwt = stack.oidc.sign_jwt("bob@rev.test", &oidc_role);
+    let oidc_jwt = stack.sign_oidc_jwt("bob@rev.test", &oidc_role);
     stack.sync_all_pods_authz();
 
     // Create an existing cluster and warm pod_a's cached session & authz caches via read calls.

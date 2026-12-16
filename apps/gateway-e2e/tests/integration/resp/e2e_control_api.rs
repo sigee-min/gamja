@@ -98,7 +98,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         "alice@acme.test",
         acme_native_policy,
     );
-    let acme_jwt = stack.oidc.sign_jwt("alice@acme.test", &acme_oidc_role);
+    let acme_jwt = stack.sign_oidc_jwt("alice@acme.test", &acme_oidc_role);
 
     // Tenant B has full permissions inside `beta` only.
     let beta_policy = r#"{
@@ -126,9 +126,7 @@ async fn cross_protocol_native_elasticache_resp_and_tenant_isolation() {
         "request-id@beta.test",
         denied_policy,
     );
-    let denied_jwt = stack
-        .oidc
-        .sign_jwt("request-id@beta.test", &denied_oidc_role);
+    let denied_jwt = stack.sign_oidc_jwt("request-id@beta.test", &denied_oidc_role);
     stack.sync_all_pods_authz();
 
     // A valid signed but IAM-denied operation must echo the same ID through all control wire

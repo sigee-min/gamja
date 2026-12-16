@@ -160,59 +160,31 @@ pub(crate) fn assume_request() -> AssumeRoleAsServiceRequest {
     }
 }
 
-async fn web_identity_token(authority: &auth::Authority) -> (String, JoinHandle<()>) {
-    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-    use jsonwebtoken::{Algorithm, EncodingKey, Header};
-
-    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer = format!("http://{}", socket.local_addr().unwrap());
-    let key = SigningKey::from_bytes(&[42; 32]);
-    let discovery = json!({"issuer":issuer, "jwks_uri":format!("{issuer}/jwks"),
-        "authorization_endpoint":format!("{issuer}/authorize"), "token_endpoint":format!("{issuer}/token"),
-        "code_challenge_methods_supported":["S256"]}).to_string();
-    let jwks = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"test","alg":"EdDSA",
-        "use":"sig","x":URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())}]})
-    .to_string();
-    let task = tokio::spawn(async move {
-        loop {
-            let (stream, _) = streaming::net::accept_resilient(&socket).await;
-            let service = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| {
-                let body = if req.uri().path() == "/jwks" {
-                    &jwks
-                } else {
-                    &discovery
-                };
-                std::future::ready(Ok::<_, std::convert::Infallible>(http::Response::new(
-                    Full::new(Bytes::copy_from_slice(body.as_bytes())),
-                )))
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .keep_alive(false)
-                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                .await;
-        }
-    });
-    let mut config = auth::OidcConfig::new(&issuer, "storage");
-    config.allowed_algorithms = vec![Algorithm::EdDSA];
+async fn web_identity_token(
+    authority: &auth::Authority,
+) -> (String, auth::test_support::MockOidcIdp) {
+    let idp = auth::test_support::MockOidcIdp::builder()
+        .ed25519([42; 32], "test")
+        .audience("storage")
+        .start()
+        .await;
     authority
         .reload_external_auth(auth::ExternalAuthState {
-            oidc: Some(config),
+            oidc: Some(idp.oidc_config()),
             saml: None,
             scim: auth::ScimConfig::new(),
         })
         .await
         .unwrap();
-    let now = model::time::now_secs();
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("test".into());
-    let jwt = jsonwebtoken::encode(
-        &header,
-        &json!({"iss":issuer,"sub":"alice","aud":"storage","iat":now-1,"exp":now+600}),
-        &EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes()),
-    )
-    .unwrap();
-    (jwt, task)
+    let now = idp.now_secs();
+    let jwt = idp.sign_claims(&json!({
+        "iss": idp.issuer,
+        "sub": "alice",
+        "aud": "storage",
+        "iat": now - 1,
+        "exp": now + 600,
+    }));
+    (jwt, idp)
 }
 
 #[tokio::test]
@@ -304,7 +276,7 @@ async fn web_identity_mint_binds_peer_and_persists_session_and_audit() {
         assert_eq!(event.outcome, "intent");
     }
     assert_eq!(audit.verify_chain().unwrap(), before + 2);
-    issuer.abort();
+    issuer.shutdown().await;
     listener.shutdown().await;
 }
 

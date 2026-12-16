@@ -17,10 +17,10 @@ mod sse_h2;
 #[path = "integration/ts_wire_contract.rs"]
 mod ts_wire_contract;
 
+use auth::test_support::{MockOidcIdp, sign_rs256};
 use common::{
-    DirectHarness, MockOidcMode, Session, TlsClusterHarness, assert_subset, http_get_raw, j,
-    principal_hook_tag, route_url, rs256, seeded_docs_vec_table, start_mock_oidc_idp,
-    start_mock_webhook_server,
+    DirectHarness, Session, TlsClusterHarness, assert_subset, http_get_raw, j, principal_hook_tag,
+    route_url, seeded_docs_vec_table, start_mock_webhook_server,
 };
 use contracts::{
     ObjectService,
@@ -134,6 +134,8 @@ fn tenant_template_policy(volume_actions: serde_json::Value) -> String {
     .to_string()
 }
 
+const TEST_SAML_CERT_B64: &str = "MIIC5jCCAc6gAwIBAgIUCntG2JQrVu62BmHaufSz13RgYtIwDQYJKoZIhvcNAQELBQAwEzERMA8GA1UEAwwIbW9jay1pZHAwHhcNMjYxMTI3MTcxOTAzWhcNMjcxMTI3MTcxOTAzWjATMREwDwYDVQQDDAhtb2NrLWlkcDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBANIHwL5pXVLjMrz4GxAz8ty1sstuXF1HQb5Cbm3pCLUA41ztLhIz78ZcsjZhfzWnaawQhTFmKSQYk1ts84F+lc0TRuiXyTSQtr8xpSKlNWFEgrrpQJLu0/S3lxZkbAVUEcJd9PYRNeD83zsGYGw7p9BQ/INFFE0RUFmMYcA+4FZ4jK9LsKUmN17RadSFL1hhK5cH+zII9LMXFmLKLUMVR9OZNwBpCTC3UbK7o7AYz13etU1/Bkl+CGCDqEAPuRtwIsi6OZrCf4gR9amtzLLaVUPTzN/vR39bD9nFzFH+X7A8IrR9kFTJRK/zEDq0S11DFKeefeYFuzKwrBClWB/J1lkCAwEAAaMyMDAwHQYDVR0OBBYEFDEfON5PLk+a9Md8J/Ayey9/lqMSMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggEBAIF7cc5R+x9kqnH8XrDK9exg7ZVE/MHIHPX/jPJYOQPQipMwC1vHakqk2pjMBTJRwBOt4rpBuSB4vETDjNL1p55HYBXQfCcF88hj+EwfLIn7V6HlB2jBYw3OuxsLfOpKC2oErG4z8YaNp5rbm/+PAfEV/b7HNn+3EFN9SfLDOByqUJ67lHHby6VuLzug7JxIEbzSUloKdOlUvaPTl67KfvycvcdJHKrY25KMfJPIxmWC/PlZUM+wMqQ+uxukrEquNQmfFuQtuvp6TqNWPgbw0qbr8PX3G29w3zCZ6o7WnQ+eQQPCoOeg9P1rJfKn/eylfAJ0kuaMrVeLXLdu1nafS5M=";
+
 fn sign_tenant_jwt(iss: &str, sub: &str, tenant_id: &str, tenant_suffix: &str) -> String {
     let now = now_secs();
     let claims = serde_json::json!({
@@ -151,7 +153,7 @@ fn sign_tenant_jwt(iss: &str, sub: &str, tenant_id: &str, tenant_suffix: &str) -
             "transitive_tag_keys": ["tenant_id", "tenant_suffix"]
         }
     });
-    rs256::sign_jwt(&claims.to_string(), "rsa-test-1")
+    sign_rs256("rsa-test-1", &claims)
 }
 
 async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
@@ -205,19 +207,22 @@ struct TenantClusterFixture {
     hurl: String,
     iss: String,
     wh_srv: tokio::task::JoinHandle<()>,
-    idp_h: tokio::task::JoinHandle<()>,
+    idp: MockOidcIdp,
     adm: Session,
     a: Session,
     b: Session,
 }
 
-async fn start_tenant_idp() -> (String, tokio::task::JoinHandle<()>) {
-    let mode = MockOidcMode {
-        sub: "tenant-a".into(),
-        gamja_role: "team-a".into(),
-        nonce: None,
-    };
-    start_mock_oidc_idp(mode).await
+async fn start_tenant_idp() -> MockOidcIdp {
+    MockOidcIdp::builder()
+        .rs256("rsa-test-1")
+        .subject("tenant-a")
+        .audience("console-client")
+        .groups(&[])
+        .extra_claim("gamja_role", serde_json::json!("team-a"))
+        .extra_claim("email", serde_json::json!("tenant-a@example.com"))
+        .start()
+        .await
 }
 
 impl TenantClusterFixture {
@@ -225,7 +230,8 @@ impl TenantClusterFixture {
         let (wh_addr, wh_srv) = start_mock_webhook_server(Arc::new(Mutex::new(Vec::new()))).await;
         let hurl = format!("http://{wh_addr}/hook");
         let h = TlsClusterHarness::start("console-pw-w25-123", Some(hurl.clone()), true).await?;
-        let (iss, idp_h) = start_tenant_idp().await;
+        let idp = start_tenant_idp().await;
+        let iss = idp.issuer.clone();
 
         let adm = Session::login_local(&h.origin, "console-pw-w25-123").await;
         let trust = trust_oidc_tags_policy();
@@ -338,7 +344,7 @@ POST /auth/v1/authz/roles | 200 | {}
             hurl,
             iss,
             wh_srv,
-            idp_h,
+            idp,
             adm,
             a,
             b,
@@ -347,7 +353,7 @@ POST /auth/v1/authz/roles | 200 | {}
 
     async fn shutdown(self) -> Result<()> {
         self.wh_srv.abort();
-        self.idp_h.abort();
+        self.idp.shutdown().await;
         self.h.shutdown().await
     }
 }
@@ -683,18 +689,22 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
 #[tokio::test]
 async fn console_external_auth_oidc_saml_scim_and_role_authz() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let mode = MockOidcMode {
-        sub: "viewer-user".into(),
-        gamja_role: "viewer".into(),
-        nonce: None,
-    };
-    let (iss, idp_h) = start_mock_oidc_idp(mode).await;
+    let idp = MockOidcIdp::builder()
+        .rs256("rsa-test-1")
+        .subject("viewer-user")
+        .audience("console-client")
+        .groups(&[])
+        .extra_claim("gamja_role", serde_json::json!("viewer"))
+        .extra_claim("email", serde_json::json!("viewer-user@example.com"))
+        .start()
+        .await;
+    let iss = idp.issuer.clone();
     let h = TlsClusterHarness::start_with_autopilot("console-pw-auth-123", None, false, Some(cap))
         .await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
     let saml = format!(
         r#"<EntityDescriptor xmlns=\"urn:oasis:names:tc:SAML:2.0:metadata\" entityID=\"https://idp.example.com/saml\"><IDPSSODescriptor protocolSupportEnumeration=\"urn:oasis:names:tc:SAML:2.0:protocol\"><KeyDescriptor use=\"signing\"><KeyInfo xmlns=\"http://www.w3.org/2000/09/xmldsig#\"><X509Data><X509Certificate>{}</X509Certificate></X509Data></KeyInfo></KeyDescriptor><SingleSignOnService Binding=\"urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect\" Location=\"http://127.0.0.1:9443/sso\"/></IDPSSODescriptor></EntityDescriptor>"#,
-        rs256::SAML_CERT_B64
+        TEST_SAML_CERT_B64
     );
 
     assert_eq!(
@@ -843,7 +853,7 @@ GET /console/api/user/tables | 403
     .await;
     oadm.run_cases("GET /console/api/autopilot/status | 200\nPOST /console/api/autopilot/mode | 200 | {\"mode\":\"advisory\"} | {\"tier2_approval_mode\":\"advisory\"}\nGET /console/api/snapshot | 200").await;
 
-    idp_h.abort();
+    idp.shutdown().await;
     h.shutdown().await
 }
 
@@ -1452,16 +1462,19 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
 async fn console_workload_oidc_k8s_irsa_and_static_iam_keys() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
     let now = now_secs();
-    let jwt = rs256::sign_jwt(
-        &format!(
-            r#"{{"iss":"{}","sub":"system:serviceaccount:prod-apps:worker","aud":["gamja-sts"],"iat":{},"nbf":{},"exp":{},"kubernetes.io":{{"namespace":"prod-apps","serviceaccount":{{"name":"worker","uid":"sa-1"}},"pod":{{"name":"worker-0","uid":"pod-1"}}}}}}"#,
-            fx.iss,
-            now - 5,
-            now - 5,
-            now + 3600
-        ),
-        "rsa-test-1",
-    );
+    let jwt = fx.idp.sign_claims(&serde_json::json!({
+        "iss": fx.iss,
+        "sub": "system:serviceaccount:prod-apps:worker",
+        "aud": ["gamja-sts"],
+        "iat": now - 5,
+        "nbf": now - 5,
+        "exp": now + 3600,
+        "kubernetes.io": {
+            "namespace": "prod-apps",
+            "serviceaccount": { "name": "worker", "uid": "sa-1" },
+            "pod": { "name": "worker-0", "uid": "pod-1" }
+        }
+    }));
     // Embedded POST /sts is permanently purged from Console (`gamja-id` owns external STS).
     let form_body = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([

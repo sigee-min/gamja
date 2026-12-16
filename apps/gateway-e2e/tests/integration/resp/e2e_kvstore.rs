@@ -123,7 +123,7 @@ async fn e2e_auth_sigv4_oidc_noauth_and_strict_tenant_isolation() {
     );
 
     // 4c. OIDC JWT Bearer Token auth (`AUTH default "Bearer <jwt>"`) binds to tenant-a!
-    let jwt = stack.oidc.sign_jwt("alice-oidc", &oidc_role_arn);
+    let jwt = stack.sign_oidc_jwt("alice-oidc", &oidc_role_arn);
     let bearer = format!("Bearer {jwt}");
     let mut client_oidc = stack.connect_pod_a_tls().await;
     assert!(matches!(

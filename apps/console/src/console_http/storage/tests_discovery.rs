@@ -2,8 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn console_share_discovery_distinguishes_backend_failure_from_empty_and_missing() {
-    let idp = MockIdp::start("share-user", &["operators"], "console").await;
-    let auth = Authority::new(test_tables(), idp.config("console"))
+    let idp = start_oidc_idp("share-user", &["operators"], "console").await;
+    let auth = Authority::new(test_tables(), idp_config(&idp, "console"))
         .await
         .unwrap();
     let trust = oidc_trust(&idp.issuer, "operators");
@@ -16,7 +16,7 @@ async fn console_share_discovery_distinguishes_backend_failure_from_empty_and_mi
         &trust,
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["webdav:List"],"Resource":["arn:gamja:webdav:::share/dataset-7","arn:gamja:webdav:::share/dataset-7/*"]}]}"#,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
 
     let empty_shares = handler
         .file_response(

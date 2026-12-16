@@ -4,10 +4,8 @@
 #[path = "stack_cli.rs"]
 mod stack_cli;
 
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use auth::test_support::MockOidcIdp;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::{
     ObjectService,
     agent::{AgentAdmin, NodeState, OnlineGcRequest},
@@ -19,7 +17,6 @@ use contracts::{
         ReplicaRole,
     },
 };
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use hmac::{Hmac, KeyInit, Mac};
 use model::{DatasetId, ObjectCondition};
 use nfs_v4::{
@@ -826,87 +823,6 @@ fn sid_b(id: Stateid4) -> [u8; 16] {
     o.try_into().unwrap()
 }
 
-struct MockIdp {
-    issuer: String,
-    key: SigningKey,
-    stop: Arc<AtomicBool>,
-    th: Option<thread::JoinHandle<()>>,
-}
-impl MockIdp {
-    fn start() -> Self {
-        let l = TcpListener::bind("127.0.0.1:0").unwrap();
-        l.set_nonblocking(true).unwrap();
-        let (issuer, key) = (
-            format!("http://{}", l.local_addr().unwrap()),
-            SigningKey::from_bytes(&[0x42; 32]),
-        );
-        let jwks = format!(
-            r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","use":"sig","kid":"msa-e2e-kid","x":"{}"}}]}}"#,
-            URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
-        );
-        let (stop, iss) = (Arc::new(AtomicBool::new(false)), issuer.clone());
-        let s2 = stop.clone();
-        let th = thread::spawn(move || {
-            while !s2.load(Ordering::Acquire) {
-                let Ok((mut st, _)) = l.accept() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let _ = (
-                    st.set_nonblocking(false),
-                    st.set_read_timeout(Some(Duration::from_secs(2))),
-                );
-                let mut buf = [0u8; 2048];
-                let n = st.read(&mut buf).unwrap_or(0);
-                let path = String::from_utf8_lossy(&buf[..n])
-                    .lines()
-                    .next()
-                    .and_then(|ln| ln.split_whitespace().nth(1))
-                    .unwrap_or("/")
-                    .to_owned();
-                let body = if path == "/jwks" {
-                    jwks.clone()
-                } else {
-                    format!(
-                        r#"{{"issuer":"{iss}","authorization_endpoint":"{iss}/a","token_endpoint":"{iss}/t","jwks_uri":"{iss}/jwks","code_challenge_methods_supported":["S256"]}}"#
-                    )
-                };
-                let _ = write!(
-                    st,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            }
-        });
-        Self {
-            issuer,
-            key,
-            stop,
-            th: Some(th),
-        }
-    }
-    fn sign(&self, aud: &str) -> String {
-        let now = model::time::now_secs();
-        let claims = json!({"iss": self.issuer, "sub": "pub", "aud": aud, "iat": now - 1, "exp": now + 600, "groups": ["operators"], "roles": ["registry-admin"]});
-        let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-        h.kid = Some("msa-e2e-kid".into());
-        jsonwebtoken::encode(
-            &h,
-            &claims,
-            &jsonwebtoken::EncodingKey::from_ed_der(self.key.to_pkcs8_der().unwrap().as_bytes()),
-        )
-        .unwrap()
-    }
-}
-impl Drop for MockIdp {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.th.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 async fn login_admin(c: &EdgePeerClient, o: &str) -> (String, String) {
     let r = c
         .send(
@@ -1191,7 +1107,11 @@ fn msa_auto_join_token_mtls_bootstrap() {
         assert!(matches!(ControllerClient::enroll_with_token(std::slice::from_ref(&co), &JoinToken::parse(&t_ag).unwrap(), "rogue", vec![], vec!["127.0.0.1".into()]), Err(model::Error::Unauthorized) | Err(model::Error::Conflict(_))));
 
         let nfsp = spawn_nfs(a[6], a[7], &cauth(&co, &t_nfs, &dir.path().join("pki-nfs")), &logs);
-        let idp = MockIdp::start();
+        let idp = MockOidcIdp::builder()
+            .ed25519([0x42; 32], "msa-e2e-kid")
+            .audience("gamja-registry")
+            .start()
+            .await;
         let (reg_o, reg_c) = (EdgePeerClient::origin(a[8]), dir.path().join("reg.toml"));
         let con_o = EdgePeerClient::origin(a[12]);
         let conp = spawn_console(SiblingBin::ConsoleAdmin, dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
@@ -1263,7 +1183,17 @@ fn msa_auto_join_token_mtls_bootstrap() {
         ns.write(&fh, st, 0, b"hello-nfs-msa");
         assert_eq!(ns.read(&fh, st, 0, 13), b"hello-nfs-msa");
 
-        let rauth = format!("Basic {}", STANDARD.encode(format!("publisher:{}", idp.sign("gamja-registry"))));
+        let now = idp.now_secs();
+        let reg_jwt = idp.sign_claims(&json!({
+            "iss": idp.issuer,
+            "sub": "pub",
+            "aud": "gamja-registry",
+            "iat": now - 1,
+            "exp": now + 600,
+            "groups": ["operators"],
+            "roles": ["registry-admin"],
+        }));
+        let rauth = format!("Basic {}", STANDARD.encode(format!("publisher:{reg_jwt}")));
         let discovery = http.send(HttpRequest::get(format!("{reg_o}/v2/")).header("authorization", &rauth).unwrap()).await.unwrap();
         assert_eq!(discovery.status, 200, "Registry discovery: {}", discovery.text().unwrap_or_default());
         let (cb, lb) = (&br#"{"architecture":"arm64","os":"linux"}"#[..], &b"oci-layer"[..]);

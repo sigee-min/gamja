@@ -28,9 +28,9 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth = { path = "../../crates/auth", features = ["test-support"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-ed25519-dalek.workspace = true
 pki = { path = "../../crates/pki" }
 tempfile.workspace = true
 

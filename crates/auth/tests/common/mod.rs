@@ -8,40 +8,19 @@
     clippy::type_complexity
 )]
 use auth::{
-    Authority, Config, OidcConfig, PlatformTableClient, SamlConfig,
+    Authority, Config, PlatformTableClient, SamlConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
-    oidc::JwtAlgorithm,
 };
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
-use bytes::Bytes;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use contracts::test_support::MemTable;
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use http_body_util::{BodyExt, Full};
-use hyper::{Request, Response, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::Result;
-use parking_lot::Mutex;
 use ring::{
     rand::SystemRandom,
-    signature::{
-        ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_FIXED_SIGNING, EcdsaKeyPair, KeyPair,
-    },
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{
-    collections::BTreeMap,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 pub fn mem_tables() -> PlatformTableClient {
     PlatformTableClient::from_unified(Arc::new(MemTable::new()))
@@ -215,229 +194,6 @@ pub fn seed_default_storage_role(auth: &Authority, issuer: &str, allow_console_a
         allow_console_admin,
     );
 }
-pub fn ed25519_keypair(seed: u8, kid: &str) -> (SigningKey, Value) {
-    let key = SigningKey::from_bytes(&[seed; 32]);
-    let jwk = json!({"kty":"OKP","crv":"Ed25519","kid":kid,"alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())});
-    (key, jwk)
-}
-pub fn sign_eddsa(key: &SigningKey, kid: &str, claims: &Value) -> String {
-    let mut h = Header::new(Algorithm::EdDSA);
-    h.kid = Some(kid.into());
-    jsonwebtoken::encode(
-        &h,
-        claims,
-        &EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes()),
-    )
-    .unwrap()
-}
-pub fn ec_keypair(p384: bool, kid: &str) -> (Vec<u8>, Value) {
-    let rng = SystemRandom::new();
-    let (alg, crv, jalg, n) = if p384 {
-        (&ECDSA_P384_SHA384_FIXED_SIGNING, "P-384", "ES384", 48)
-    } else {
-        (&ECDSA_P256_SHA256_FIXED_SIGNING, "P-256", "ES256", 32)
-    };
-    let p8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-    let p = EcdsaKeyPair::from_pkcs8(alg, p8.as_ref(), &rng)
-        .unwrap()
-        .public_key()
-        .as_ref()
-        .to_vec();
-    (
-        p8.as_ref().to_vec(),
-        json!({"kty":"EC","crv":crv,"kid":kid,"alg":jalg,"use":"sig","x":URL_SAFE_NO_PAD.encode(&p[1..1+n]),"y":URL_SAFE_NO_PAD.encode(&p[1+n..1+2*n])}),
-    )
-}
-pub fn sign_ec(p384: bool, der: &[u8], kid: &str, claims: &Value) -> String {
-    let mut h = Header::new(if p384 {
-        Algorithm::ES384
-    } else {
-        Algorithm::ES256
-    });
-    h.kid = Some(kid.into());
-    jsonwebtoken::encode(&h, claims, &EncodingKey::from_ec_der(der)).unwrap()
-}
-
-pub struct IdpState {
-    issuer: String,
-    key: SigningKey,
-    pub jwks: Mutex<Value>,
-    pub disc: Mutex<Value>,
-    pub dh: AtomicUsize,
-    pub jh: AtomicUsize,
-    pub fail: AtomicUsize,
-    pub delay_ms: AtomicUsize,
-    pub started: tokio::sync::Notify,
-    pub flow: Mutex<Option<(String, String)>>,
-    sub: String,
-    grps: Vec<String>,
-    aud: String,
-}
-
-pub struct MockIdp {
-    pub issuer: String,
-    pub key: SigningKey,
-    pub st: Arc<IdpState>,
-    task: tokio::task::JoinHandle<()>,
-}
-impl Drop for MockIdp {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-impl MockIdp {
-    pub async fn start() -> Self {
-        Self::start_with("person-stable", &["operators"], "console", None, None).await
-    }
-    pub async fn start_custom<F: FnOnce(&str) -> Value + Send + 'static>(
-        f: F,
-        jwks: Value,
-    ) -> Self {
-        Self::start_with(
-            "person-stable",
-            &["operators"],
-            "console",
-            Some(Box::new(f)),
-            Some(jwks),
-        )
-        .await
-    }
-    pub async fn start_with(
-        sub: &str,
-        groups: &[&str],
-        aud: &str,
-        f: Option<Box<dyn FnOnce(&str) -> Value + Send>>,
-        jwks: Option<Value>,
-    ) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let (key, djwk) = ed25519_keypair(19, "test-key");
-        let disc = f.map_or_else(
-            || json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),"token_endpoint":format!("{issuer}/token"),"jwks_uri":format!("{issuer}/jwks"),"code_challenge_methods_supported":["S256"]}),
-            |b| b(&issuer),
-        );
-        let st = Arc::new(IdpState {
-            issuer: issuer.clone(),
-            key: key.clone(),
-            jwks: Mutex::new(jwks.unwrap_or_else(|| json!({"keys":[djwk]}))),
-            disc: Mutex::new(disc),
-            dh: AtomicUsize::new(0),
-            jh: AtomicUsize::new(0),
-            fail: AtomicUsize::new(0),
-            delay_ms: AtomicUsize::new(0),
-            started: tokio::sync::Notify::new(),
-            flow: Mutex::new(None),
-            sub: sub.into(),
-            grps: groups.iter().map(|s| (*s).into()).collect(),
-            aud: aud.into(),
-        });
-        let sc = st.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let s = sc.clone();
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let s = s.clone();
-                        async move {
-                            if s.fail
-                                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                                    n.checked_sub(1)
-                                })
-                                .is_ok()
-                            {
-                                return Ok::<_, std::convert::Infallible>(
-                                    Response::builder()
-                                        .status(503)
-                                        .body(Full::new(Bytes::from_static(b"outage")))
-                                        .unwrap(),
-                                );
-                            }
-                            let (code, body) = match req.uri().path() {
-                                "/.well-known/openid-configuration" => {
-                                    s.dh.fetch_add(1, Ordering::SeqCst);
-                                    (200, s.disc.lock().to_string())
-                                }
-                                "/jwks" | "/openid/v1/jwks" | "/custom-jwks" => {
-                                    s.jh.fetch_add(1, Ordering::SeqCst);
-                                    let d = s.delay_ms.load(Ordering::SeqCst);
-                                    if d > 0 {
-                                        s.started.notify_one();
-                                        tokio::time::sleep(Duration::from_millis(d as u64)).await;
-                                    }
-                                    (200, s.jwks.lock().to_string())
-                                }
-                                "/token" => {
-                                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                                    let f: BTreeMap<_, _> =
-                                        url::form_urlencoded::parse(&bytes).into_owned().collect();
-                                    let (nonce, ch) = s.flow.lock().take().unwrap();
-                                    if !ch.is_empty() {
-                                        assert_eq!(
-                                            URL_SAFE_NO_PAD.encode(Sha256::digest(
-                                                f["code_verifier"].as_bytes()
-                                            )),
-                                            ch
-                                        );
-                                    }
-                                    let now = now_secs();
-                                    let c = json!({"iss":s.issuer,"sub":s.sub,"aud":s.aud,"iat":now-1,"exp":now+600,"groups":s.grps,"nonce":nonce});
-                                    (
-                                        200,
-                                        json!({"id_token": sign_eddsa(&s.key, "test-key", &c)})
-                                            .to_string(),
-                                    )
-                                }
-                                _ => (404, "{}".into()),
-                            };
-                            Ok::<_, std::convert::Infallible>(
-                                Response::builder()
-                                    .status(code)
-                                    .header("content-type", "application/json")
-                                    .body(Full::new(Bytes::from(body)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-        Self {
-            issuer,
-            key,
-            st,
-            task,
-        }
-    }
-    pub fn claims(&self) -> Value {
-        let now = now_secs();
-        json!({"iss":self.issuer,"sub":"person-stable","aud":"console","iat":now-1,"exp":now+600,"groups":["operators"]})
-    }
-    pub fn token(&self) -> String {
-        sign_eddsa(&self.key, "test-key", &self.claims())
-    }
-    pub fn token_for(&self, sub: &str, aud: &str, groups: &[&str]) -> String {
-        let now = now_secs();
-        sign_eddsa(
-            &self.key,
-            "test-key",
-            &json!({"iss":self.issuer,"sub":sub,"aud":aud,"iat":now-1,"exp":now+600,"groups":groups}),
-        )
-    }
-    pub fn config(&self) -> Config {
-        let mut cfg = loopback_cfg("http://127.0.0.1:33333", None);
-        let mut oidc = OidcConfig::new(&self.issuer, "console");
-        oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        cfg.providers.oidc = Some(oidc);
-        cfg
-    }
-    pub fn seed_role(&self, auth: &Authority) {
-        seed_default_storage_role(auth, &self.issuer, true);
-    }
-}
-
 pub async fn start_oidc(auth: &Authority) -> (auth::LoginStart, BTreeMap<String, String>) {
     let l = auth.oidc_start().await.unwrap();
     let f = url::Url::parse(&l.authorization_url)
@@ -446,13 +202,6 @@ pub async fn start_oidc(auth: &Authority) -> (auth::LoginStart, BTreeMap<String,
         .into_owned()
         .collect();
     (l, f)
-}
-pub async fn oidc_session(idp: &MockIdp, auth: &Authority) -> auth::ConsoleSession {
-    let (l, f) = start_oidc(auth).await;
-    *idp.st.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
-    auth.oidc_callback(&f["state"], "code", &l.pending_cookie)
-        .await
-        .unwrap()
 }
 
 fn tlv(tag: u8, p: &[u8]) -> Vec<u8> {

@@ -1,19 +1,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::common;
 use auth::{
-    Authority, Config, ExternalAuthState, OidcConfig, oidc::JwtAlgorithm,
+    Authority, Config, ExternalAuthState, OidcConfig,
+    oidc::JwtAlgorithm,
     sts::VerifiedWebIdentityInput,
+    test_support::{MockOidcIdp, ec_keypair, ed25519_keypair, sign_ec, sign_eddsa},
 };
-use common::{
-    MockIdp, ec_keypair, ed25519_keypair, loopback_cfg, mem_tables, now_secs, seed_role, sign_ec,
-    sign_eddsa,
-};
+use common::{loopback_cfg, mem_tables, now_secs, seed_role};
 use contracts::ops::WorkloadOidcIssuerConfig;
 use ed25519_dalek::SigningKey;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{Error, Result};
 use serde_json::json;
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 
 fn base_cfg() -> Config {
     loopback_cfg("http://127.0.0.1:39111", None)
@@ -40,10 +39,11 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
 
     // 1. K8s discovery without interactive endpoints verifies JWTs and rejects interactive login.
     let (ed_key, ed_jwk) = ed25519_keypair(11, "k8s-1");
-    let k8s_idp = MockIdp::start_custom(
-        |iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/openid/v1/jwks"),"response_types_supported":["id_token"],"id_token_signing_alg_values_supported":["EdDSA"]}),
-        json!({"keys":[ed_jwk]}),
-    ).await;
+    let k8s_idp = MockOidcIdp::builder()
+        .discovery(|iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/openid/v1/jwks"),"response_types_supported":["id_token"],"id_token_signing_alg_values_supported":["EdDSA"]}))
+        .jwks(json!({"keys":[ed_jwk]}))
+        .start()
+        .await;
     let mut cfg = base_cfg();
     let mut p = OidcConfig::new(&k8s_idp.issuer, "sts.gamja.internal");
     p.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
@@ -74,16 +74,17 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     // 2. Dual SSO + K8s ES256 + ES384 shared issuer + claim normalization + STS + malformed K8s claims.
     let (sso_key, sso_jwk) = ed25519_keypair(21, "sso-kid");
     let (es384_der, es384_jwk) = ec_keypair(true, "es384-kid");
-    let sso_idp = MockIdp::start_custom(
-        |iss| json!({"issuer":iss,"authorization_endpoint":format!("{iss}/authorize"),"token_endpoint":format!("{iss}/token"),"jwks_uri":format!("{iss}/jwks"),"code_challenge_methods_supported":["S256"]}),
-        json!({"keys":[sso_jwk, es384_jwk]}),
-    ).await;
+    let sso_idp = MockOidcIdp::builder()
+        .discovery(|iss| json!({"issuer":iss,"authorization_endpoint":format!("{iss}/authorize"),"token_endpoint":format!("{iss}/token"),"jwks_uri":format!("{iss}/jwks"),"code_challenge_methods_supported":["S256"]}))
+        .jwks(json!({"keys":[sso_jwk, es384_jwk]}))
+        .start()
+        .await;
     let (k8s_der, k8s_jwk) = ec_keypair(false, "k8s-es256");
-    let k8s2 = MockIdp::start_custom(
-        |iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/openid/v1/jwks")}),
-        json!({"keys":[k8s_jwk]}),
-    )
-    .await;
+    let k8s2 = MockOidcIdp::builder()
+        .discovery(|iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/openid/v1/jwks")}))
+        .jwks(json!({"keys":[k8s_jwk]}))
+        .start()
+        .await;
 
     let mut cfg = base_cfg();
     let mut p = OidcConfig::new(&sso_idp.issuer, "gamja-console");
@@ -208,11 +209,11 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
 
     // 3. jwks_uri_override skips discovery + rejects unregistered/disabled/bad claims/alg confusion.
     let (ov_k, ov_jwk) = ed25519_keypair(31, "ov-kid");
-    let ov = MockIdp::start_custom(
-        |iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}),
-        json!({"keys":[ov_jwk]}),
-    )
-    .await;
+    let ov = MockOidcIdp::builder()
+        .discovery(|iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}))
+        .jwks(json!({"keys":[ov_jwk]}))
+        .start()
+        .await;
     let liss = "https://kubernetes.default.svc.cluster.local";
     let wl = WorkloadOidcIssuerConfig {
         operator_bindings: vec![],
@@ -249,13 +250,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         .subject,
         "sa:ml"
     );
-    assert_eq!(
-        (
-            ov.st.dh.load(Ordering::SeqCst),
-            ov.st.jh.load(Ordering::SeqCst)
-        ),
-        (0, 1)
-    );
+    assert_eq!((ov.discovery_hits(), ov.jwks_hits()), (0, 1));
     let (uk, _) = ed25519_keypair(32, "other");
     let mut hs_h = Header::new(Algorithm::HS256);
     hs_h.kid = Some("ov-kid".into());
@@ -332,11 +327,11 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         let kid = format!("k{i}");
         let (k, jwk) = ed25519_keypair(50 + i, &kid);
         srvs.push(
-            MockIdp::start_custom(
-                |iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}),
-                json!({"keys":[jwk]}),
-            )
-            .await,
+            MockOidcIdp::builder()
+                .discovery(|iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}))
+                .jwks(json!({"keys":[jwk]}))
+                .start()
+                .await,
         );
         ks.push((kid, k));
     }
@@ -378,11 +373,11 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     assert_eq!(auth.jwks_cache_stats().await.0, 17);
 
     let (hk, hjwk) = ed25519_keypair(99, "hk");
-    let hsrv = MockIdp::start_custom(
-        |iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}),
-        json!({"keys":[hjwk]}),
-    )
-    .await;
+    let hsrv = MockOidcIdp::builder()
+        .discovery(|iss| json!({"issuer":iss,"jwks_uri":format!("{iss}/jwks")}))
+        .jwks(json!({"keys":[hjwk]}))
+        .start()
+        .await;
     auth.reload_external_auth(ExternalAuthState {
         oidc: None,
         saml: None,
