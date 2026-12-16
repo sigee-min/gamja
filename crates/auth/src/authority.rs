@@ -10,7 +10,9 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use contracts::table::PlatformTableClient;
+use contracts::table::{
+    EnsurePlatformTablesRequest, PlatformTableClient, platform_specs::auth_sessions_spec,
+};
 use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
@@ -88,9 +90,27 @@ pub struct Authority {
 
 impl Authority {
     /// Credential-authority boot (id-vault, console): may create the auth master secret on first
-    /// start, run configured bootstrap seeding, and backfill the SCIM lookup index if present.
+    /// start and run configured bootstrap seeding.
     pub async fn new(tables: PlatformTableClient, config: Config) -> Result<Arc<Self>> {
         config.validate()?;
+        // A cached table ID says nothing about this caller's write permission.
+        let ensure = Arc::clone(tables.ensure());
+        tokio::task::spawn_blocking(move || {
+            let request = EnsurePlatformTablesRequest {
+                tables: vec![auth_sessions_spec()],
+            };
+            let reply = ensure.ensure_platform_tables(&request)?;
+            reply.validate()?;
+            let spec = &request.tables[0];
+            match reply.tables.as_slice() {
+                [entry] if entry.name == spec.name && entry.service == spec.service => Ok(()),
+                _ => Err(Error::backend_message(
+                    "unexpected auth sessions ensure reply",
+                )),
+            }
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("authority admission worker failed".into()))??;
         let records = AuthTable::new(tables.clone(), AuthTableKind::Sessions);
         let (master, policy_gen) = records::initialize(records.clone(), config.limits).await?;
         let auth = Self::assemble(
@@ -103,11 +123,6 @@ impl Authority {
         )
         .await?;
         auth.recover_workload_registry().await?;
-        let idp_dir = Arc::clone(&auth.idp_directory);
-        auth.run_state_blocking("SCIM lookup index backfill worker failed", move || {
-            idp_dir.ensure_scim_lookup_index_ready_if_present()
-        })
-        .await?;
         Ok(auth)
     }
 
@@ -736,6 +751,7 @@ mod tests {
         inner: contracts::test_support::MemTable,
         query_gate: Mutex<Option<BlockingGate>>,
         commit_gate: Mutex<Option<BlockingGate>>,
+        deny_ensure: AtomicBool,
         lose_reply: AtomicBool,
         single_page_item: AtomicBool,
     }
@@ -905,8 +921,28 @@ mod tests {
             &self,
             req: &contracts::table::EnsurePlatformTablesRequest,
         ) -> Result<contracts::table::EnsurePlatformTablesReply> {
+            if self.deny_ensure.load(Ordering::Acquire) {
+                assert_eq!(req.tables, vec![auth_sessions_spec()]);
+                return Err(Error::Unauthorized);
+            }
             self.inner.ensure_platform_tables(req)
         }
+    }
+
+    #[tokio::test]
+    async fn writable_admission_checks_permission_even_with_cached_sessions_id() -> Result<()> {
+        let table = Arc::new(GatedMemTable::default());
+        let client = table.into_client();
+        let cfg = crate::test_support::loopback_cfg;
+        Authority::new(client.clone(), cfg()).await?;
+        let tid = client.ensure_table(&auth_sessions_spec())?;
+        table.deny_ensure.store(true, Ordering::Release);
+        assert_eq!(client.ensure_table(&auth_sessions_spec())?, tid);
+        assert!(matches!(
+            Authority::new(client, cfg()).await,
+            Err(Error::Unauthorized)
+        ));
+        Ok(())
     }
 
     fn sample_workload_issuer() -> contracts::ops::WorkloadOidcIssuerConfig {

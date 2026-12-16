@@ -1643,3 +1643,95 @@ fn table_client_for_partition_refreshes_stale_cache_once_and_does_not_double_fet
     assert_eq!(fetch_calls.load(Ordering::Acquire), 2);
     Ok(())
 }
+
+#[test]
+fn platform_inventory_requires_stable_full_coverage() -> Result<()> {
+    use contracts::table::platform_specs::idp_directory_spec;
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    struct Inventory {
+        directories: Mutex<VecDeque<PartitionDirectorySnapshot>>,
+        metrics: Mutex<TableMetricsSnapshot>,
+        reads: AtomicUsize,
+    }
+    impl contracts::test_support::TestTablePort for Inventory {
+        fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(*self.metrics.lock())
+        }
+    }
+    contracts::test_support::impl_table_port!(Inventory);
+    impl PartitionDirectoryPort for Inventory {
+        fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
+            if id == TableId(1) {
+                return Ok(sample_schema(1));
+            }
+            idp_directory_spec().to_table_schema(id, 1)
+        }
+        fn get_table_schema_by_name(&self, _: &TableName) -> Result<TableSchema> {
+            Err(Error::NotFound)
+        }
+        fn get_directory(&self, _: TableId) -> Result<PartitionDirectorySnapshot> {
+            self.directories.lock().pop_front().ok_or(Error::NotFound)
+        }
+        fn route_key(&self, _: TableId, _: &[u8]) -> Result<PartitionRange> {
+            Err(Error::NotFound)
+        }
+    }
+    let port = Arc::new(Inventory::default());
+    let pair = crate::tests::mtls_pair("inventory", pki::PeerRole::Agent, pki::PeerRole::Console)?;
+    let server = crate::start_multiplex_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default()
+            .with_table(TableServices::new(port.clone()).with_directory(port.clone())),
+        &pair.srv_cert,
+        &pair.srv_key,
+        &pair.ca_pem,
+    )?;
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(server.address()),
+        AgentPoolConfig::mtls(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?,
+    )?;
+    let client = pool.pooled_platform_table();
+    let stable = sample_dir(77, 1);
+    let tid = stable.table_id;
+    port.metrics.lock().table_id = tid;
+    for count in [7, 0] {
+        port.metrics.lock().item_count = count;
+        port.directories
+            .lock()
+            .extend([stable.clone(), stable.clone()]);
+        assert_eq!(client.table_metrics(tid)?.item_count, count);
+        assert!(port.directories.lock().is_empty());
+    }
+    let mut split = stable.clone();
+    let mut second = split.partitions[0].clone();
+    second.id = PartitionId(2);
+    second.start_key = b"m".to_vec();
+    second.group_id = ReplicaGroupId([2; 16]);
+    split.partitions[0].end_key = Some(second.start_key.clone());
+    split.partitions.push(second);
+    split.validate()?;
+    port.directories.lock().push_back(split);
+    assert!(client.table_metrics(tid).is_err());
+    assert_eq!(port.reads.load(Ordering::Relaxed), 2);
+
+    let mut moved = stable.clone();
+    moved.partitions[0].group_id = ReplicaGroupId([2; 16]);
+    for after in [Some(sample_dir(77, 2)), Some(moved), None] {
+        port.directories.lock().push_back(stable.clone());
+        port.directories.lock().extend(after);
+        assert!(client.table_metrics(tid).is_err());
+        assert!(port.directories.lock().is_empty());
+    }
+    port.metrics.lock().table_id = TableId(1);
+    port.directories.lock().push_back(stable);
+    assert!(client.table_metrics(tid).is_err());
+    assert_eq!(
+        pool.pooled_table().table_metrics(TableId(1))?.table_id,
+        TableId(1)
+    );
+    Ok(())
+}

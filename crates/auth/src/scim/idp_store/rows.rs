@@ -1,12 +1,12 @@
 //! Wire-compatible `_gamja.idp.directory` row projections and key/condition helpers.
 
-use super::{GSI_KIND, KIND_USER, SCIM_TENANT, SK_META};
+use super::SCIM_TENANT;
 use crate::scim::types::{ScimEnrichment, ScimUserRecord};
 #[cfg(any(feature = "scim-admin", test))]
 use crate::scim::types::{ScimGroupMember, ScimGroupRecord};
 use contracts::table::{
-    AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, KeyScalar, QueryReq, TableId,
-    TableKey, TablePort, TransactWriteAction, TransactWriteReq,
+    AttributeValue, ConditionExpr, GetItemReq, Item, KeyScalar, TableId, TableKey, TablePort,
+    TransactWriteAction, TransactWriteReq,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,6 @@ pub(super) use contracts::stack_rpc::mutation::{
     DIRECTORY_CONTROL as SCIM_LOOKUP_META_PK, DIRECTORY_READY as SCIM_LOOKUP_META_SK,
     DIRECTORY_REVISION,
 };
-const MAX_BACKFILL_CAS_RETRIES: usize = 4;
 
 use contracts::directory::UserRow;
 #[cfg(any(feature = "scim-admin", test))]
@@ -250,9 +249,11 @@ pub(super) fn scim_lookup_pks(row: &IdpUserRow) -> BTreeSet<String> {
     )
 }
 
-/// Separate from INDEX_V1 so a backfill batch cannot advertise readiness.
 /// A random generation avoids reusing a counter after deletion or restore.
-fn directory_revision(table_id: TableId) -> Result<Arc<TransactWriteAction>> {
+fn directory_revision(
+    table_id: TableId,
+    condition: Option<ConditionExpr>,
+) -> Result<Arc<TransactWriteAction>> {
     Ok(Arc::new(TransactWriteAction::Put {
         table_id,
         item: BTreeMap::from([
@@ -260,7 +261,7 @@ fn directory_revision(table_id: TableId) -> Result<Arc<TransactWriteAction>> {
             ("sk".into(), AttributeValue::S(DIRECTORY_REVISION.into())),
             ("payload".into(), AttributeValue::S(crate::random(24)?)),
         ]),
-        condition: None,
+        condition,
     }))
 }
 
@@ -274,7 +275,7 @@ pub fn append_scim_lookup_actions(
     old_pks: &BTreeSet<String>,
     actions: &mut Vec<Arc<TransactWriteAction>>,
 ) -> Result<()> {
-    actions.push(directory_revision(table_id)?);
+    actions.push(directory_revision(table_id, None)?);
     for lookup_pk in new_pks {
         actions.push(Arc::new(TransactWriteAction::Put {
             table_id,
@@ -298,10 +299,14 @@ pub fn append_scim_lookup_actions(
     Ok(())
 }
 
-/// Idempotently backfill `SCIM_LOOKUP#*` rows for all existing `root`-tenant directory users in
-/// `_gamja.idp.directory` and commit the durable `(SCIM_LOOKUP#META, INDEX_V1)` completeness marker.
-pub fn ensure_scim_lookup_index_ready(table: &dyn TablePort, table_id: TableId) -> Result<()> {
-    let present = |sort: &str| -> Result<bool> {
+#[derive(PartialEq, Eq)]
+pub(super) enum DirectoryState {
+    Empty,
+    Indexed,
+}
+
+pub(super) fn directory_state(table: &dyn TablePort, table_id: TableId) -> Result<DirectoryState> {
+    let read = |sort: &str| -> Result<Option<Item>> {
         Ok(table
             .get_item(&GetItemReq {
                 table_id,
@@ -313,135 +318,66 @@ pub fn ensure_scim_lookup_index_ready(table: &dyn TablePort, table_id: TableId) 
                 projection_expr: None,
                 expr_attr_names: BTreeMap::new(),
             })?
-            .item
-            .is_some())
+            .item)
     };
-    if present(SCIM_LOOKUP_META_SK)? && present(DIRECTORY_REVISION)? {
+    let marker = match read(SCIM_LOOKUP_META_SK)? {
+        Some(marker) => marker,
+        None => {
+            // The base-table inventory comes from one snapshot. A live miss
+            // linearizes here and is never cached.
+            let inventory = table.table_metrics(table_id)?;
+            if inventory.table_id != table_id {
+                return Err(Error::corruption("SCIM directory inventory mismatch"));
+            }
+            if inventory.item_count == 0 && inventory.total_bytes == 0 {
+                return Ok(DirectoryState::Empty);
+            }
+            // A concurrent first writer may have committed since the first read.
+            read(SCIM_LOOKUP_META_SK)?
+                .ok_or_else(|| Error::corruption("nonempty SCIM directory without lookup index"))?
+        }
+    };
+    let revision = read(DIRECTORY_REVISION)?;
+    if !matches!(marker.get("v"), Some(AttributeValue::S(v)) if v == "1")
+        || !matches!(revision.as_ref().and_then(|row| row.get("payload")), Some(AttributeValue::S(v)) if !v.is_empty())
+    {
+        return Err(Error::corruption(
+            "invalid SCIM directory readiness records",
+        ));
+    }
+    Ok(DirectoryState::Indexed)
+}
+
+/// All directory writers initialize before writing. Guard both control rows so
+/// a racing initializer can never replace a committed directory generation.
+pub fn ensure_scim_lookup_index_ready(table: &dyn TablePort, table_id: TableId) -> Result<()> {
+    if directory_state(table, table_id)? == DirectoryState::Indexed {
         return Ok(());
     }
-
-    let mut cursor = None;
-    let mut root_user_ids = BTreeSet::new();
-    loop {
-        let resp = table.query(&QueryReq {
-            table_id,
-            index_name: Some(GSI_KIND.to_owned()),
-            key_condition: KeyCondition {
-                expression: "#gpk = :v".to_owned(),
-                expr_attr_names: BTreeMap::from([("#gpk".to_owned(), "entity_kind".to_owned())]),
-                expr_attr_values: BTreeMap::from([(
-                    ":v".to_owned(),
-                    AttributeValue::S(KIND_USER.to_owned()),
-                )]),
-            },
-            filter: None,
-            projection_expr: None,
-            expr_attr_names: BTreeMap::new(),
-            consistent_read: false,
-            scan_index_forward: true,
-            limit: 256,
-            exclusive_start_key: cursor,
-        })?;
-        for item in resp.items {
-            let row: IdpUserRow = decode_payload(&item)?;
-            if row.tenant == SCIM_TENANT && !row.user_id.is_empty() {
-                root_user_ids.insert(row.0.user_id);
-            }
-        }
-        if resp.last_evaluated_key.is_none() {
-            break;
-        }
-        cursor = resp.last_evaluated_key;
-    }
-
-    for user_id in root_user_ids {
-        backfill_single_root_user(table, table_id, &user_id)?;
-    }
-
-    table.transact_write(&TransactWriteReq {
+    let result = table.transact_write(&TransactWriteReq {
         client_request_token: None,
         items: vec![
-            directory_revision(table_id)?,
+            directory_revision(table_id, Some(absent_condition()))?,
             Arc::new(TransactWriteAction::Put {
                 table_id,
                 item: BTreeMap::from([
-                    (
-                        "pk".to_owned(),
-                        AttributeValue::S(SCIM_LOOKUP_META_PK.to_owned()),
-                    ),
-                    (
-                        "sk".to_owned(),
-                        AttributeValue::S(SCIM_LOOKUP_META_SK.to_owned()),
-                    ),
-                    ("v".to_owned(), AttributeValue::S("1".to_owned())),
+                    ("pk".into(), AttributeValue::S(SCIM_LOOKUP_META_PK.into())),
+                    ("sk".into(), AttributeValue::S(SCIM_LOOKUP_META_SK.into())),
+                    ("v".into(), AttributeValue::S("1".into())),
                 ]),
-                condition: None,
+                condition: Some(absent_condition()),
             }),
         ],
-    })?;
+    });
+    if let Err(err) = result
+        && directory_state(table, table_id)? != DirectoryState::Indexed
+    {
+        return Err(err);
+    }
     Ok(())
 }
 
-fn backfill_single_root_user(
-    table: &dyn TablePort,
-    table_id: TableId,
-    user_id: &str,
-) -> Result<()> {
-    let pk = contracts::directory::primary_key("USER", SCIM_TENANT, user_id);
-    for _ in 0..MAX_BACKFILL_CAS_RETRIES {
-        let Some(item) = table
-            .get_item(&GetItemReq {
-                table_id,
-                key: TableKey {
-                    pk: KeyScalar::String(pk.clone()),
-                    sk: Some(KeyScalar::String(SK_META.to_owned())),
-                },
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })?
-            .item
-        else {
-            return Ok(());
-        };
-        let Some(AttributeValue::S(raw_payload)) = item.get("payload") else {
-            return Err(Error::Corruption(
-                "missing string payload in _gamja.idp.directory".into(),
-            ));
-        };
-        let row: IdpUserRow = serde_json::from_str(raw_payload).map_err(|_| {
-            Error::Corruption("corrupt JSON payload in _gamja.idp.directory".into())
-        })?;
-        let pks = scim_lookup_pks(&row);
-        if pks.is_empty() {
-            return Ok(());
-        }
-        let mut actions = Vec::with_capacity(1 + pks.len());
-        actions.push(Arc::new(TransactWriteAction::ConditionCheck {
-            table_id,
-            key: TableKey {
-                pk: KeyScalar::String(pk.clone()),
-                sk: Some(KeyScalar::String(SK_META.to_owned())),
-            },
-            condition: user_row_condition(Some(raw_payload)),
-        }));
-        let empty = BTreeSet::new();
-        append_scim_lookup_actions(table_id, &row.user_id, &pks, &empty, &mut actions)?;
-        match table.transact_write(&TransactWriteReq {
-            client_request_token: None,
-            items: actions,
-        }) {
-            Ok(_) => return Ok(()),
-            Err(Error::Conflict(_)) => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(Error::Conflict(
-        "SCIM lookup index backfill contention".into(),
-    ))
-}
-
-/// Both directory writers and the lookup backfill compare the exact stored user
+/// Directory writers compare the exact stored user
 /// payload, including its monotonic updated_at_ms version, in the same transaction.
 pub fn user_row_condition(previous_payload: Option<&str>) -> ConditionExpr {
     match previous_payload {
@@ -507,7 +443,7 @@ pub(super) fn rev_condition(rev: &[u8]) -> ConditionExpr {
 }
 
 #[test]
-fn directory_generation_covers_backfill_failed_writes_and_recreation() -> Result<()> {
+fn directory_generation_covers_initialization_failed_writes_and_recreation() -> Result<()> {
     use super::IdpDirectoryStore;
     use crate::test_support::CountingMemTable;
     use std::sync::atomic::Ordering;
@@ -537,16 +473,120 @@ fn directory_generation_covers_backfill_failed_writes_and_recreation() -> Result
     store.put_user_row(&row, None)?;
     let created = revision()?.ok_or(Error::NotFound)?;
     assert_ne!(created, ready);
-    backfill_single_root_user(table.as_ref(), tid, "one")?;
-    let repaired = revision()?.ok_or(Error::NotFound)?;
-    assert_ne!(repaired, created);
+    ensure_scim_lookup_index_ready(table.as_ref(), tid)?;
+    let reopened = revision()?.ok_or(Error::NotFound)?;
+    assert_eq!(reopened, created);
     let (_, raw) = store.get_user("one")?.ok_or(Error::NotFound)?;
     store.delete_user("one", &raw)?;
     let deleted = revision()?.ok_or(Error::NotFound)?;
-    assert_ne!(deleted, repaired);
+    assert_ne!(deleted, reopened);
     store.put_user_row(&row, None)?;
     let recreated = revision()?.ok_or(Error::NotFound)?;
     assert_ne!(recreated, deleted);
     assert_ne!(recreated, created);
+    Ok(())
+}
+
+#[test]
+fn concurrent_first_writers_publish_one_index_and_both_users() -> Result<()> {
+    use super::IdpDirectoryStore;
+    use crate::test_support::CountingMemTable;
+    let table = Arc::new(CountingMemTable::default());
+    let client = table.into_client();
+    let tid = client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let write = |id: &str| -> Result<()> {
+            let store = IdpDirectoryStore::new(client.clone());
+            let user: ScimUserRecord = serde_json::from_value(serde_json::json!({
+                "id":id, "user_name":id, "active":true, "updated_at":1
+            }))
+            .map_err(Error::backend)?;
+            start.wait();
+            store.put_user_row(&IdpUserRow::from_scim(&user, None)?, None)
+        };
+        let first = scope.spawn(move || write("first"));
+        write("second")?;
+        first.join().unwrap()
+    })?;
+    let store = IdpDirectoryStore::new(client);
+    assert!(directory_state(table.as_ref(), tid)? == DirectoryState::Indexed);
+    for id in ["first", "second"] {
+        let identity = crate::identity::Identity {
+            subject: id.into(),
+            ..Default::default()
+        };
+        assert_eq!(store.lookup_user_live(&identity)?.unwrap().user_id, id);
+        assert!(
+            store
+                .get_item(tid, &contracts::directory::lookup_name(id), id)?
+                .is_some()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn incomplete_readiness_never_authorizes_lookup_or_initialization() -> Result<()> {
+    use super::IdpDirectoryStore;
+    use crate::test_support::CountingMemTable;
+    use contracts::table::{PutItemReq, ReturnValues};
+    use std::sync::atomic::Ordering;
+    let table = Arc::new(CountingMemTable::default());
+    let client = table.into_client();
+    let tid = client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
+    let store = IdpDirectoryStore::new(client);
+    let identity = crate::identity::Identity {
+        subject: "alice".into(),
+        ..Default::default()
+    };
+    assert!(store.lookup_user_live(&identity)?.is_none());
+    for (sort, field, value) in [
+        (SCIM_LOOKUP_META_SK, "v", "1"),
+        (DIRECTORY_REVISION, "payload", ""),
+        (SCIM_LOOKUP_META_SK, "v", "2"),
+        (DIRECTORY_REVISION, "payload", "generation"),
+    ] {
+        table.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                ("pk".into(), AttributeValue::S(SCIM_LOOKUP_META_PK.into())),
+                ("sk".into(), AttributeValue::S(sort.into())),
+                (field.into(), AttributeValue::S(value.into())),
+            ]),
+            condition: None,
+            return_values: ReturnValues::None,
+        })?;
+        assert!(store.lookup_user_live(&identity).is_err());
+        assert!(ensure_scim_lookup_index_ready(table.as_ref(), tid).is_err());
+    }
+    assert_eq!(table.transact_calls.load(Ordering::Acquire), 0);
+    assert_eq!(table.query_calls.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+fn live_lookup_observes_first_commit_between_marker_and_inventory() -> Result<()> {
+    use super::IdpDirectoryStore;
+    use crate::test_support::CountingMemTable;
+    let table = Arc::new(CountingMemTable::default());
+    let client = table.into_client();
+    client.ensure_table(&contracts::table::platform_specs::idp_directory_spec())?;
+    let reader = IdpDirectoryStore::new(client.clone());
+    let writer = IdpDirectoryStore::new(client);
+    let user: ScimUserRecord =
+        serde_json::from_str(r#"{"id":"one","user_name":"alice","active":false,"updated_at":1}"#)
+            .map_err(Error::backend)?;
+    let row = IdpUserRow::from_scim(&user, None)?;
+    *table.after_get.lock() = Some(Box::new(move || {
+        writer.put_user_row(&row, None).unwrap();
+    }));
+    let identity = crate::identity::Identity {
+        subject: "alice".into(),
+        ..Default::default()
+    };
+    let matched = reader.lookup_user_live(&identity)?.ok_or(Error::NotFound)?;
+    assert_eq!(matched.user_id, "one");
+    assert!(!matched.active);
     Ok(())
 }

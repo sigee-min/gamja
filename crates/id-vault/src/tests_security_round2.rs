@@ -1606,6 +1606,103 @@ mod round2_tests {
     }
 
     #[tokio::test]
+    async fn directory_non_user_first_writes_initialize_before_persistence() -> Result<()> {
+        for first in ["tenant", "group", "client"] {
+            let write = |h: &TestVaultHandle| -> Result<()> {
+                let dir = &h.svc.dir;
+                match first {
+                    "tenant" => {
+                        dir.upsert_tenant("root", Default::default())?;
+                    }
+                    "group" => {
+                        dir.create_group("root", "ops", BTreeMap::new())?;
+                    }
+                    _ => {
+                        dir.upsert_client(
+                            OAuthClientRecord {
+                                tenant: "root".into(),
+                                client_id: "first".into(),
+                                confidential: false,
+                                client_secret_hash: None,
+                                redirect_uris: vec![],
+                                allowed_scopes: vec![],
+                                principal_tags: BTreeMap::new(),
+                                transitive_tag_keys: vec![],
+                                enabled: true,
+                                revocation_webhook_url: None,
+                                created_at_ms: now_ms(),
+                            },
+                            None,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            let invalid = open_vault(None).await?;
+            let tid = invalid.svc.store.ids.idp_directory;
+            let store = &invalid.svc.store;
+            store.put_json_if_absent(
+                tid,
+                "USER#root#legacy",
+                "META",
+                &json!({"tenant":"root","user_id":"legacy"}),
+                |_| {},
+            )?;
+            let original = store.get_item(tid, "USER#root#legacy", "META")?;
+            assert!(matches!(write(&invalid), Err(Error::Corruption(_))));
+            assert_eq!(store.table.table_metrics(tid)?.item_count, 1);
+            assert_eq!(store.get_item(tid, "USER#root#legacy", "META")?, original);
+
+            let h = open_vault(None).await?;
+            let dir = &h.svc.dir;
+            let table = h.svc.store.ids.idp_directory;
+            assert_eq!(
+                h.platform_tables.tables().table_metrics(table)?.item_count,
+                0
+            );
+            write(&h)?;
+            assert!(
+                h.svc
+                    .store
+                    .get_item(table, "SCIM_LOOKUP#META", "INDEX_V1")?
+                    .is_some()
+            );
+            assert!(
+                h.svc
+                    .store
+                    .get_item(table, "SCIM_LOOKUP#META", "DIRECTORY_REVISION")?
+                    .is_some()
+            );
+            dir.create_user(&CreateUserReq {
+                tenant: "root".into(),
+                user_id: "alice".into(),
+                email: "alice@example.test".into(),
+                password: None,
+                email_verified: false,
+                principal_tags: BTreeMap::new(),
+                transitive_tag_keys: vec![],
+            })?;
+            assert!(
+                h.svc
+                    .store
+                    .get_item(
+                        table,
+                        &contracts::directory::lookup_email("alice@example.test"),
+                        "alice"
+                    )?
+                    .is_some()
+            );
+            assert_eq!(
+                dir.find_user_by_email("root", "alice@example.test")?
+                    .unwrap()
+                    .user_id,
+                "alice"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn idp_directory_writer_maintains_scim_lookup_index_for_root_users_and_updates()
     -> Result<()> {
         let h = open_vault(None).await?;
@@ -1970,18 +2067,8 @@ mod round2_tests {
             );
         }
 
-        // The hard-cut migration revokes legacy tenant-less identities and ambiguous
-        // client-shaped user identities, but preserves explicitly verified M2M clients.
-        let revoked_count = svc
-            .authority
-            .revoke_ambiguous_local_idp_sessions(&svc.dir.issuer)?;
-        assert_eq!(revoked_count, 3);
-        assert_eq!(
-            svc.authority
-                .revoke_ambiguous_local_idp_sessions(&svc.dir.issuer)?,
-            0
-        );
-        for access in [ambiguous_ak, scoped_ambiguous_ak] {
+        svc.authority.activate_local_idp_issuer(&svc.dir.issuer)?;
+        for access in [legacy_ak, ambiguous_ak, scoped_ambiguous_ak] {
             let ambiguous_row = h
                 .platform_tables
                 .tables()
@@ -2002,7 +2089,7 @@ mod round2_tests {
             };
             assert_eq!(
                 serde_json::from_slice::<Value>(raw).expect("json")["revoked"],
-                Value::Bool(true)
+                Value::Bool(false)
             );
         }
         let suspension_ambiguous_ak = "ASIA6666666666666666";
@@ -2014,7 +2101,7 @@ mod round2_tests {
                 &ambiguous_subject,
                 1
             )?,
-            1
+            3
         );
         assert!(
             ro_gw

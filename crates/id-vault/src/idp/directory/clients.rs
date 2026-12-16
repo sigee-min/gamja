@@ -54,6 +54,7 @@ impl DirectoryService {
         }
         let mut revision = [0; 16];
         getrandom::fill(&mut revision).map_err(|_| Error::backend_message("CSPRNG failure"))?;
+        self.ensure_lookup_index_ready()?;
         self.store.put_json_if(
             self.store.ids.idp_directory,
             &pk,

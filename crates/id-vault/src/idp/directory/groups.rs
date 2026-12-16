@@ -89,6 +89,7 @@ impl DirectoryService {
         };
         let pk = contracts::directory::primary_key("GROUP", tenant, group_name);
         let entity_sk = contracts::directory::index_key(tenant, group_name);
+        self.ensure_lookup_index_ready()?;
         self.store.put_json_if_absent(
             self.store.ids.idp_directory,
             &pk,

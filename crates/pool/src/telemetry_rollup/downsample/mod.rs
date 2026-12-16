@@ -1,6 +1,5 @@
 //! Incremental dirty-window aggregation and durable pruned-child baseline accounting.
 
-mod backfill;
 mod cost;
 mod store;
 mod window;
@@ -8,7 +7,6 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-pub(super) use backfill::{DIRTY_BACKFILL_KEY, DirtyBackfill, MAX_BACKFILL_ROWS_PER_TICK};
 pub(super) use cost::{merge_cost, recompute_cost, rollup_cost, slots};
 pub(super) use window::{Window, require_parent_base_staged_snap};
 

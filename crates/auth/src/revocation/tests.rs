@@ -510,6 +510,7 @@ struct ToggleFailTable {
     inner: MemTable,
     fail_reads: std::sync::atomic::AtomicBool,
     fail_table_reads: parking_lot::Mutex<Option<TableId>>,
+    fail_inventory: std::sync::atomic::AtomicBool,
     fail_registry_reads: std::sync::atomic::AtomicBool,
     fail_delete_transact: std::sync::atomic::AtomicBool,
     non_consistent_or_gsi_queries: AtomicUsize,
@@ -522,6 +523,7 @@ impl ToggleFailTable {
             after_read: parking_lot::Mutex::new(None),
             fail_reads: std::sync::atomic::AtomicBool::new(false),
             fail_table_reads: parking_lot::Mutex::new(None),
+            fail_inventory: std::sync::atomic::AtomicBool::new(false),
             fail_registry_reads: std::sync::atomic::AtomicBool::new(false),
             fail_delete_transact: std::sync::atomic::AtomicBool::new(false),
             non_consistent_or_gsi_queries: AtomicUsize::new(0),
@@ -620,6 +622,9 @@ impl TablePort for ToggleFailTable {
         self.inner.abort_transact(req)
     }
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
+        if self.fail_inventory.load(Ordering::Acquire) {
+            return Err(Error::corruption("missing table counters"));
+        }
         self.inner.table_metrics(table_id)
     }
 }
@@ -1627,18 +1632,15 @@ async fn public_live_verify_sigv4_and_authorizer_enforce_live_quarantine_and_fai
 }
 
 #[tokio::test]
-async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() -> Result<()> {
-    use contracts::table::{
-        AttributeValue, DeleteItemReq, EnsurePlatformTablesRequest, KeyScalar, PutItemReq,
-        ReturnValues, TableKey, platform_specs::idp_directory_spec,
-    };
+async fn live_scim_directory_lookup_rejects_unindexed_users_without_writes() -> Result<()> {
+    use contracts::table::{AttributeValue, ReturnValues, platform_specs::idp_directory_spec};
     use std::collections::BTreeMap;
 
     let idp = MockOidcIdp::start().await;
     let raw = Arc::new(ToggleFailTable::new());
     let client = PlatformTableClient::from_unified(Arc::clone(&raw));
 
-    // Seed auth state + STS session BEFORE `_gamja.idp.directory` exists.
+    let dir_tid = client.ensure_table(&idp_directory_spec())?;
     let initial_console = build_authority(client.clone(), &idp).await;
     seed_revocation_role(&initial_console);
     let (identity, token_exp) = initial_console
@@ -1661,15 +1663,21 @@ async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() 
         .credentials
         .access_key_id;
 
-    // Simulate a pre-upgrade `_gamja.idp.directory` table with an existing suspended user row
-    // that has NO `SCIM_LOOKUP#*` index entries and NO `SCIM_LOOKUP#META / INDEX_V1` marker.
-    let dir_spec = idp_directory_spec();
-    raw.ensure_platform_tables(&EnsurePlatformTablesRequest {
-        tables: vec![dir_spec.clone()],
-    })?;
-    let dir_tid = client
-        .resolve_readonly(&dir_spec.name)?
-        .expect("idp directory tid");
+    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 0);
+    raw.fail_inventory.store(true, Ordering::Release);
+    assert!(matches!(
+        initial_console
+            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+            .await,
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        crate::scim::ensure_scim_lookup_index_ready(raw.as_ref(), dir_tid),
+        Err(Error::Corruption(_))
+    ));
+    raw.fail_inventory.store(false, Ordering::Release);
+    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 0);
+    // The next lookup must not reuse the previous empty inventory.
     let legacy_payload = serde_json::json!({
         "tenant": "root",
         "user_id": "u-legacy-1",
@@ -1700,7 +1708,7 @@ async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() 
         return_values: ReturnValues::None,
     })?;
 
-    // 1. Before backfill runs, a read-only gateway MUST fail closed when lookup index
+    // Before writable restart, a read-only gateway MUST fail closed when lookup index
     //    completeness is not assured (never treat a missing lookup row as "active").
     let mut ro_cfg = crate::Config::new("https://auth.example.test")?;
     ro_cfg.network.allow_insecure_loopback = true;
@@ -1714,56 +1722,67 @@ async fn live_scim_directory_lookup_enforces_completeness_backfill_and_repair() 
         "LiveControlPlane must fail closed when SCIM lookup index completeness marker is absent"
     );
 
-    // 2. Booting a writable credential authority (`Authority::new`) backfills all pre-existing
-    //    directory records and commits `SCIM_LOOKUP#META / INDEX_V1`.
-    let upgraded_console = build_authority(client.clone(), &idp).await;
     raw.reset_query_audit();
-    assert!(
-        ro_gateway
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await?
-            .is_none(),
-        "after startup backfill, read-only gateway must reject pre-existing suspended user"
-    );
-    assert!(
-        upgraded_console
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await?
-            .is_none(),
-        "after startup backfill, console must reject pre-existing suspended user"
-    );
-    assert_eq!(
-        raw.non_consistent_or_gsi_queries(),
-        0,
-        "backfilled live lookup must use only consistent base-table operations"
-    );
+    let restarted = build_authority(client, &idp).await;
+    for authority in [&initial_console, &ro_gateway, &restarted] {
+        assert!(
+            authority
+                .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
+                .await
+                .is_err()
+        );
+    }
+    assert!(crate::scim::ensure_scim_lookup_index_ready(raw.as_ref(), dir_tid).is_err());
+    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
+    assert_eq!(raw.table_metrics(dir_tid)?.item_count, 1);
+    Ok(())
+}
 
-    // 3. Delete the lookup row for an existing user and update the user with UNCHANGED lookup
-    //    keys (`active: false -> true -> false`): the update MUST repair missing index entries.
+#[tokio::test]
+async fn current_directory_survives_restart_and_transactional_updates() -> Result<()> {
+    use contracts::table::{ReturnValues, TableKey, platform_specs::idp_directory_spec};
+    let idp = MockOidcIdp::start().await;
+    let raw = Arc::new(ToggleFailTable::new());
+    let client = PlatformTableClient::from_unified(raw.clone());
+    let console = build_authority(client.clone(), &idp).await;
+    let (status, created) = scim_call(
+        &console,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(serde_json::json!({"userName":"login","externalId":"alice","active":true})),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let id = created["id"].as_str().unwrap();
+    let dir_tid = client
+        .resolve_readonly(&idp_directory_spec().name)?
+        .unwrap();
+    let identity = Identity {
+        subject: "alice".into(),
+        ..Default::default()
+    };
+    raw.reset_query_audit();
+    let restarted = build_authority(client, &idp).await;
+    let directory = &restarted.idp_directory;
+    assert!(directory.lookup_user_live(&identity)?.unwrap().active);
+    assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
+    // Ordinary updates still write every current key in the user transaction.
     raw.delete_item(&DeleteItemReq {
         table_id: dir_tid,
         key: TableKey {
             pk: KeyScalar::String("SCIM_LOOKUP#EXT#alice".into()),
-            sk: Some(KeyScalar::String("u-legacy-1".into())),
+            sk: Some(KeyScalar::String(id.into())),
         },
         condition: None,
         return_values: ReturnValues::None,
     })?;
-    let (mut rec, rev) = upgraded_console
-        .idp_directory
-        .get_user("u-legacy-1")?
-        .expect("legacy user");
+    let (mut rec, rev) = directory.get_user(id)?.unwrap();
     rec.active = false;
-    upgraded_console.idp_directory.update_user(&rec, &rev)?;
-
-    raw.reset_query_audit();
-    assert!(
-        ro_gateway
-            .signing_session_with_freshness(&sts_ak, VerificationFreshness::LiveControlPlane)
-            .await?
-            .is_none(),
-        "updating a user with unchanged lookup keys must repair missing lookup index rows"
-    );
+    directory.update_user(&rec, &rev)?;
+    assert!(!directory.lookup_user_live(&identity)?.unwrap().active);
+    let (_, rev) = directory.get_user(id)?.unwrap();
+    directory.delete_user(id, &rev)?;
+    assert!(directory.lookup_user_live(&identity)?.is_none());
     assert_eq!(raw.non_consistent_or_gsi_queries(), 0);
     Ok(())
 }
@@ -1930,7 +1949,6 @@ mod bulk {
             ));
             let count = match case {
                 0 => auth.revoke_stale_sts_sessions_for_user(ISSUER, "acme", "alice", 5)?,
-                1 => auth.revoke_ambiguous_local_idp_sessions(ISSUER)?,
                 _ => auth.revoke_sts_sessions_for_user(ISSUER, "acme", "alice")?,
             };
             assert_eq!(count, 0);
@@ -1941,78 +1959,90 @@ mod bulk {
                 assert!(!revoked(&auth, 1)?);
             }
         }
-        // Only the two suspension barriers advanced the epoch.
-        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 2);
+        // All three suspension barriers advanced the epoch.
+        assert_eq!(load_remote_epoch(&auth.records)?, epoch + 3);
         Ok(())
     }
 
     #[tokio::test]
-    async fn activation_publishes_completion_only_after_resuming_partial_revocation() -> Result<()>
-    {
-        let table = Arc::new(ConflictInjectingTable::new(0));
-        let client = PlatformTableClient::from_unified(table.clone());
+    async fn activation_denies_previous_credentials_without_scanning_or_rewriting() -> Result<()> {
+        let table = Arc::new(crate::test_support::CountingMemTable::default());
+        let client = table.into_client();
         let writer = Authority::new(client.clone(), Config::new(ISSUER)?).await?;
-        let reader = Authority::new(client, Config::new(ISSUER)?).await?;
-        let epoch = reader.local_revocation_epoch();
-        for i in 1..=3 {
-            writer.records.save(&key(i), &records::encode(&alice())?)?;
-        }
-        let mut service = alice();
-        service.identity.provider = crate::identity::IdentityProvider::Local;
-        writer.records.save(&key(4), &records::encode(&service)?)?;
-        let weak = Arc::downgrade(&table);
-        let peer = reader.clone();
-        *table.before_credential.lock() = Some((
-            key(2),
-            Box::new(move || {
-                assert!(peer.sync_revocation_epoch().unwrap());
-                assert_eq!(peer.local_revocation_epoch(), epoch + 2);
-                assert!(peer.trusted_local_issuers.read().contains(ISSUER));
-                assert!(revoked(&peer, 1).unwrap());
-                assert!(!revoked(&peer, 2).unwrap());
-                weak.upgrade()
-                    .unwrap()
-                    .conflicts_remaining
-                    .store(DEFAULT_CAS_RETRIES, Ordering::Release);
-            }),
-        ));
-        let marker = || -> Result<serde_json::Value> {
-            records::decode(
-                &reader
-                    .records
-                    .load(super::local_idp::LOCAL_IDP_ISSUERS_KEY)?
-                    .unwrap(),
-            )
+        seed_revocation_role(&writer);
+        let reader = Authority::new(client.clone(), Config::new(ISSUER)?).await?;
+        let issued = alice();
+        let input = || sts::VerifiedWebIdentityInput {
+            identity: issued.identity.clone(),
+            token_exp: 4_000_000_000,
+            email_verified: None,
+            role_arn: ROLE,
+            session_name: "previous",
+            duration_seconds: Some(900),
+            session_policy_json: None,
+            tags: &[],
+            transitive_tag_keys: &[],
+            source_identity: None,
         };
+        let access = writer
+            .issue_verified_web_identity(input())
+            .await?
+            .credentials
+            .access_key_id;
+        assert!(writer.signing_session(&access).await?.is_some());
+        let credential = sts::key(&access)?;
+        let original = writer.records.load(&credential)?.unwrap();
+        let epoch = writer.local_revocation_epoch();
+        let mut service = alice();
+        service.identity.provider = IdentityProvider::Local;
+        writer.records.save(&key(2), &records::encode(&service)?)?;
+        let queries = table.query_calls.load(Ordering::Relaxed);
+        writer.activate_local_idp_issuer(&format!(" {ISSUER}/ "))?;
+        assert_eq!(table.query_calls.load(Ordering::Relaxed), queries);
         assert!(
-            matches!(writer.activate_local_idp_issuer(&format!(" {ISSUER}/ ")),
-            Err(Error::ResourceExhausted(msg)) if msg == "ambiguous local IdP STS revocation CAS contention")
+            reader
+                .is_ambiguous_local_idp_identity_live(&issued.identity)
+                .await?
         );
-        assert_eq!(table.conflicts_remaining.load(Ordering::Acquire), 0);
-        assert_eq!(marker()?["migrated_issuers"], serde_json::json!([]));
-        assert_eq!(writer.local_revocation_epoch(), epoch + 2);
-        assert_eq!(load_remote_epoch(&reader.records)?, epoch + 2);
-        assert!(!revoked(&reader, 2)?);
-        assert!(!revoked(&reader, 3)?);
-        assert_eq!(reader.activate_local_idp_issuer(ISSUER)?, 2);
-        assert_eq!(marker()?["migrated_issuers"], serde_json::json!([ISSUER]));
-        assert!(writer.sync_revocation_epoch()?);
-        assert_eq!(writer.local_revocation_epoch(), epoch + 4);
-        for i in 1..=3 {
-            assert!(revoked(&writer, i)?);
+        let restarted = Authority::new(client, Config::new(ISSUER)?).await?;
+        for auth in [&writer, &reader, &restarted] {
+            assert!(auth.is_ambiguous_local_idp_identity(&issued.identity));
+            assert!(matches!(
+                auth.issue_verified_web_identity(input()).await,
+                Err(Error::Unauthorized)
+            ));
+            assert!(
+                auth.is_ambiguous_local_idp_identity_live(&issued.identity)
+                    .await?
+            );
+            assert!(!auth.is_ambiguous_local_idp_identity(&service.identity));
+            assert!(
+                !auth
+                    .is_ambiguous_local_idp_identity_live(&service.identity)
+                    .await?
+            );
+            for freshness in [
+                VerificationFreshness::LiveControlPlane,
+                VerificationFreshness::CachedDataPlane,
+            ] {
+                assert!(
+                    auth.signing_session_with_freshness(&access, freshness)
+                        .await?
+                        .is_none()
+                );
+            }
         }
-        assert!(!revoked(&writer, 4)?);
-        let normalized: serde_json::Value =
-            records::decode(&writer.records.load(&key(1))?.unwrap())?;
-        assert!(
-            normalized["role_arn"]
-                .as_str()
-                .unwrap()
-                .starts_with("arn:gamja:")
-        );
-        assert_eq!(normalized["wire_role"]["partition"], "aws");
-        assert_eq!(writer.activate_local_idp_issuer(ISSUER)?, 0);
-        assert_eq!(load_remote_epoch(&reader.records)?, epoch + 4);
+        restarted.activate_local_idp_issuer(ISSUER)?;
+        assert_eq!(load_remote_epoch(&reader.records)?, epoch + 1);
+        assert_eq!(reader.records.load(&credential)?, Some(original));
+        assert!(!revoked(&reader, 2)?);
+        let registry: serde_json::Value = records::decode(
+            &reader
+                .records
+                .load(super::local_idp::LOCAL_IDP_ISSUERS_KEY)?
+                .unwrap(),
+        )?;
+        assert_eq!(registry, serde_json::json!({"issuers":[ISSUER]}));
         Ok(())
     }
 }

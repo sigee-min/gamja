@@ -103,6 +103,7 @@ impl DirectoryService {
             created_at_ms: now_ms(),
         };
         let pk = format!("{PK_TENANT_PREFIX}{tenant}");
+        self.ensure_lookup_index_ready()?;
         self.store
             .put_json(self.store.ids.idp_directory, &pk, SK_META, &rec, |_| {})?;
         Ok(rec)
