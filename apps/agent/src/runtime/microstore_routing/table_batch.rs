@@ -1030,6 +1030,50 @@ impl MicroStoreTableRouter {
         BranchCover::from_map(&map, *replica, local)
     }
 
+    /// Confirm that `current` still sits in `epoch` and that no agent,
+    /// replica-group, unavailable-replica, or decision-home change occurred
+    /// between `since_revision` and `current.revision`.
+    ///
+    /// Non-topology controller writes (such as S3 object-event outbox commits
+    /// or platform-table allocations) advance the global `meta.revision` with
+    /// an empty incremental `TopologyDelta`.
+    fn topology_unchanged_since(
+        &self,
+        epoch: u64,
+        since_revision: u64,
+        current: &BranchCover,
+    ) -> Result<bool> {
+        use contracts::controller::WatchTopologyDeltaRequest;
+        if since_revision == 0 || current.epoch != epoch || current.revision < since_revision {
+            return Ok(false);
+        }
+        if current.revision == since_revision {
+            return Ok(true);
+        }
+        let (controller, _) = self
+            .config
+            .platform_authority
+            .as_ref()
+            .ok_or_else(|| Error::conflict("missing branch placement authority"))?;
+        let reply = controller.watch_topology_delta(&WatchTopologyDeltaRequest {
+            since_revision,
+            wait_timeout_ms: 0,
+            max_delta_entries: None,
+            snapshot_cursor: None,
+        })?;
+        Ok(reply.epoch == epoch
+            && reply.revision >= current.revision
+            && reply.next_snapshot_cursor.is_none()
+            && reply.full_snapshot.is_none()
+            && reply.delta.as_ref().is_some_and(|delta| {
+                !delta.requires_full_resync
+                    && delta.from_revision == since_revision
+                    && delta.to_revision == reply.revision
+                    && delta.epoch == epoch
+                    && delta.is_empty()
+            }))
+    }
+
     pub(crate) fn check_fork_target(&self, req: &branch_rpc::TableForkRequest) -> Result<()> {
         if let branch_rpc::TableForkOp::Create(create) | branch_rpc::TableForkOp::Verify(create) =
             &req.op
@@ -1047,7 +1091,7 @@ impl MicroStoreTableRouter {
             }
         }
         let cover = self.branch_cover()?;
-        if (cover.epoch, cover.revision) != (req.epoch, req.revision)
+        if !self.topology_unchanged_since(req.epoch, req.revision, &cover)?
             || cover.local != req.target
             || self
                 .branch_decision(BranchDecision::Read(req.hold.branch.clone()))?
@@ -1070,6 +1114,20 @@ impl MicroStoreTableRouter {
 
     pub(crate) fn projection_placement(&self, shard: u32) -> Result<BranchPlacement> {
         Ok(self.branch_placement(shard)?.0)
+    }
+
+    pub(crate) fn same_projection_placement(&self, expected: &BranchPlacement) -> Result<bool> {
+        let (here, cover) = self.branch_placement(expected.shard)?;
+        if here.participant != expected.participant
+            || here.shard != expected.shard
+            || here.epoch != expected.epoch
+        {
+            return Ok(false);
+        }
+        match cover {
+            Some(cover) => self.topology_unchanged_since(expected.epoch, expected.revision, &cover),
+            None => Ok(here.revision == expected.revision),
+        }
     }
 
     pub(crate) fn verify_origin_slot(&self, row: &BranchReservation) -> Result<()> {
@@ -1160,7 +1218,7 @@ impl MicroStoreTableRouter {
     ) -> Result<DecisionReply> {
         let validate = || -> Result<()> {
             let cover = self.branch_cover()?;
-            if (cover.epoch, cover.revision) != (epoch, revision)
+            if !self.topology_unchanged_since(epoch, revision, &cover)?
                 || cover.local != authority
                 || !self.current_hold(hold)?
             {
@@ -1280,7 +1338,12 @@ impl MicroStoreTableRouter {
                 observations.insert(group, (evidence, location));
             }
         }
-        if self.branch_cover()? != *cover || !self.current_hold(hold)? {
+        let current = self.branch_cover()?;
+        if current.local != cover.local
+            || current.participants != cover.participants
+            || !self.topology_unchanged_since(cover.epoch, cover.revision, &current)?
+            || !self.current_hold(hold)?
+        {
             return Err(Error::conflict("branch discovery lost reservation"));
         }
         Ok(observations

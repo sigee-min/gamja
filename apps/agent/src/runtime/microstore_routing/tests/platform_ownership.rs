@@ -1592,3 +1592,651 @@ fn standalone_projection(fx: &MultiDiskFixture, tables: &Arc<MicroStoreTableRout
     assert!(owner.projection_store().has_catalog_entry(&id)?);
     Ok(())
 }
+
+#[test]
+fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conflicts() -> Result<()>
+{
+    use crate::catalog::{Catalog, MicroStoreBranchRouter, StackBranchDeps, StackBranchService};
+    use contracts::{
+        BlobPort,
+        agent::NodeState,
+        branch::{AsOfPoint, BranchId, BranchOwner, BranchScope, CreateBranchReq},
+        branch_cow::branch_obj_key,
+        branch_stack::{
+            CreateStackReq, MemberService, MemberSpec, StackAuthContext, StackBranchError,
+            StackBranchPort,
+        },
+        containers::{Create, Directory, Kind, UploadActivity},
+        controller::{
+            AgentRecord, ClusterMapEpoch, TopologyDelta, WatchTopologyDeltaReply, binary_codec,
+        },
+        projection_rpc::ProjectionRpcReq,
+        replication::ReplicaRole,
+        table::PlatformTableIdRecord,
+        unified_view::*,
+    };
+    use model::ObjectCondition;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use transport::ProjectionRpcHandler;
+
+    struct NoUploads;
+    impl UploadActivity for NoUploads {
+        fn has_pending(&self, _: DatasetId) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    let now = now_secs();
+    let (_, ca) = CaAuthority::generate("gamja-standalone-branch-test", now)?;
+    let issue = |serial: u64, role: PeerRole, node_id: &str| -> Result<_> {
+        let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
+        let cert = ca.sign_leaf(&LeafCertSpec {
+            serial,
+            role,
+            node_id,
+            dns_names: &["localhost".into()],
+            ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            pubkey_sec1: &kp.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
+            now_unix_secs: now,
+        })?;
+        Ok((cert.cert_pem, kp.key_pem))
+    };
+    let (ctrl_cert, ctrl_key) = issue(1, PeerRole::Controller, "ctrl-1")?;
+    let (agent_cert, agent_key) = issue(2, PeerRole::Agent, "agent-1")?;
+
+    let (fx, leader, quorum) = single_member_sqs_node()?;
+    let replica = leader.replica_id();
+    let group_id = leader.group();
+    let agent_record = AgentRecord {
+        replica_id: replica,
+        pool_id: "pool-1".into(),
+        node_id: "agent-1".into(),
+        rack: "rack-a".into(),
+        rpc_addr: "127.0.0.1:7000".into(),
+        metrics_addr: None,
+        role: ReplicaRole::Standalone,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: Default::default(),
+        primary_affinity: None,
+    };
+
+    #[derive(Clone)]
+    struct MockCtrlState {
+        epoch: u64,
+        revision: u64,
+        next_table_id: u64,
+        agent: AgentRecord,
+        tables: BTreeMap<String, PlatformDirectoryReply>,
+        tables_by_id: BTreeMap<u64, PlatformDirectoryReply>,
+        ring: BTreeMap<u64, TopologyDelta>,
+        /// Optional one-shot mutation fired when a `watch-delta(since_revision: 0)` arrives.
+        inject_on_watch: Option<(usize, InjectKind)>,
+        watch_zero_calls: usize,
+    }
+
+    #[derive(Clone)]
+    enum InjectKind {
+        NonTopologyOutboxEvent,
+        RealAgentTopologyChange,
+        RealAbaAgentRemoval,
+        RealEpochBump,
+        RingOverflow,
+    }
+
+    impl MockCtrlState {
+        fn bump_non_topology(&mut self) {
+            let from = self.revision;
+            self.revision += 1;
+            let delta = TopologyDelta {
+                from_revision: from,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            self.ring.insert(self.revision, delta);
+        }
+
+        fn bump_real_agent_change(&mut self) {
+            let from = self.revision;
+            self.revision += 1;
+            let delta = TopologyDelta {
+                from_revision: from,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                upserted_agents: vec![self.agent.clone()],
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            self.ring.insert(self.revision, delta);
+        }
+
+        fn bump_aba_agent_removal(&mut self) {
+            let from = self.revision;
+            self.revision += 1;
+            let delta = TopologyDelta {
+                from_revision: from,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                removed_agents: vec![ReplicaId([99; 16])],
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            self.ring.insert(self.revision, delta);
+        }
+
+        fn bump_epoch(&mut self) {
+            let from = self.revision;
+            self.epoch += 1;
+            self.revision += 1;
+            let delta = TopologyDelta {
+                from_revision: from,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                upserted_agents: vec![self.agent.clone()],
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            self.ring.insert(self.revision, delta);
+        }
+
+        fn overflow_ring(&mut self) {
+            self.bump_non_topology();
+            self.ring.clear();
+            self.bump_non_topology();
+        }
+
+        fn full_snapshot(&self) -> ClusterMapEpoch {
+            ClusterMapEpoch {
+                revision: self.revision,
+                epoch: self.epoch,
+                min_term: self.epoch,
+                decision_group: None,
+                agents: vec![self.agent.clone()],
+                replica_groups: vec![],
+                unavailable_replicas: vec![],
+            }
+        }
+
+        fn watch_delta(&mut self, since: u64) -> WatchTopologyDeltaReply {
+            if since == 0 {
+                self.watch_zero_calls += 1;
+                if let Some((target, kind)) = self.inject_on_watch.clone()
+                    && self.watch_zero_calls == target
+                {
+                    self.inject_on_watch = None;
+                    match kind {
+                        InjectKind::NonTopologyOutboxEvent => self.bump_non_topology(),
+                        InjectKind::RealAgentTopologyChange => self.bump_real_agent_change(),
+                        InjectKind::RealAbaAgentRemoval => self.bump_aba_agent_removal(),
+                        InjectKind::RealEpochBump => self.bump_epoch(),
+                        InjectKind::RingOverflow => self.overflow_ring(),
+                    }
+                }
+                let snap = self.full_snapshot();
+                return WatchTopologyDeltaReply {
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    leader_id: ReplicaId([1; 16]),
+                    leader_addr: "https://127.0.0.1:7443".into(),
+                    delta: Some(
+                        TopologyDelta {
+                            from_revision: 0,
+                            to_revision: snap.revision,
+                            epoch: snap.epoch,
+                            requires_full_resync: true,
+                            ..Default::default()
+                        }
+                        .with_computed_hash()
+                        .unwrap(),
+                    ),
+                    full_snapshot: Some(snap),
+                    active_features: None,
+                    next_snapshot_cursor: None,
+                };
+            }
+            if since >= self.revision {
+                return WatchTopologyDeltaReply {
+                    revision: self.revision,
+                    epoch: self.epoch,
+                    leader_id: ReplicaId([1; 16]),
+                    leader_addr: "https://127.0.0.1:7443".into(),
+                    delta: None,
+                    full_snapshot: None,
+                    active_features: None,
+                    next_snapshot_cursor: None,
+                };
+            }
+            let oldest_from = self
+                .ring
+                .first_key_value()
+                .map(|(_, entry)| entry.from_revision);
+            if !oldest_from.is_some_and(|from| since >= from) {
+                let snap = self.full_snapshot();
+                return WatchTopologyDeltaReply {
+                    revision: snap.revision,
+                    epoch: snap.epoch,
+                    leader_id: ReplicaId([1; 16]),
+                    leader_addr: "https://127.0.0.1:7443".into(),
+                    delta: Some(
+                        TopologyDelta {
+                            from_revision: since,
+                            to_revision: snap.revision,
+                            epoch: snap.epoch,
+                            requires_full_resync: true,
+                            ..Default::default()
+                        }
+                        .with_computed_hash()
+                        .unwrap(),
+                    ),
+                    full_snapshot: Some(snap),
+                    active_features: None,
+                    next_snapshot_cursor: None,
+                };
+            }
+            let mut upserted_agents = Vec::new();
+            let mut removed_agents = Vec::new();
+            let mut upserted_groups = Vec::new();
+            let mut removed_groups = Vec::new();
+            let mut unavailable_replicas = Vec::new();
+            for (_, entry) in self.ring.range((since + 1)..) {
+                upserted_agents.extend(entry.upserted_agents.clone());
+                removed_agents.extend(entry.removed_agents.clone());
+                upserted_groups.extend(entry.upserted_groups.clone());
+                removed_groups.extend(entry.removed_groups.clone());
+                unavailable_replicas.extend(entry.unavailable_replicas.clone());
+            }
+            let delta = TopologyDelta {
+                from_revision: since,
+                to_revision: self.revision,
+                epoch: self.epoch,
+                upserted_agents,
+                removed_agents,
+                upserted_groups,
+                removed_groups,
+                unavailable_replicas,
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap();
+            WatchTopologyDeltaReply {
+                revision: self.revision,
+                epoch: self.epoch,
+                leader_id: ReplicaId([1; 16]),
+                leader_addr: "https://127.0.0.1:7443".into(),
+                delta: Some(delta),
+                full_snapshot: None,
+                active_features: None,
+                next_snapshot_cursor: None,
+            }
+        }
+    }
+
+    let state = Arc::new(parking_lot::Mutex::new(MockCtrlState {
+        epoch: 1,
+        revision: 2,
+        next_table_id: 100,
+        agent: agent_record,
+        tables: BTreeMap::new(),
+        tables_by_id: BTreeMap::new(),
+        ring: BTreeMap::from([(
+            2,
+            TopologyDelta {
+                from_revision: 1,
+                to_revision: 2,
+                epoch: 1,
+                requires_full_resync: false,
+                ..Default::default()
+            }
+            .with_computed_hash()
+            .unwrap(),
+        )]),
+        inject_on_watch: None,
+        watch_zero_calls: 0,
+    }));
+    let ensure_calls = Arc::new(AtomicUsize::new(0));
+    let st = state.clone();
+    let ec = ensure_calls.clone();
+    let standalone_group = ReplicaGroupRecord {
+        group_id,
+        leader_replica: replica,
+        term: AuthorityTerm(1),
+        members: vec![replica],
+        erasure: None,
+        last_promotion_ms: 0,
+        sub_quorum_fail_closed: false,
+    };
+    let handler: Arc<ControllerHandler> = Arc::new(move |req| {
+        if req.path == "/v1/ctrl/watch-delta" {
+            let parsed = binary_codec::decode_watch_topology_delta_request(&req.body).unwrap();
+            let reply = st.lock().watch_delta(parsed.since_revision);
+            return Box::pin(async move {
+                ControllerHttpResponse::binary(
+                    200,
+                    binary_codec::encode_watch_topology_delta_reply(&reply).unwrap(),
+                )
+            });
+        }
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        let data = match req.path.as_str() {
+            "/v1/ctrl/tables/platform/ensure" => {
+                ec.fetch_add(1, Ordering::SeqCst);
+                let spec_val = body.get("create").or_else(|| body.get("spec")).unwrap();
+                let spec: EnsurePlatformTableSpec =
+                    serde_json::from_value(spec_val.clone()).unwrap();
+                let mut g = st.lock();
+                let (view, created) = if let Some(existing) = g.tables.get(&spec.name).cloned() {
+                    (existing, false)
+                } else {
+                    let id = TableId(g.next_table_id);
+                    g.next_table_id += 1;
+                    let view = PlatformDirectoryReply {
+                        binding: PlatformTableIdRecord::from_spec(&spec, id).unwrap(),
+                        directory: PartitionDirectorySnapshot {
+                            table_id: id,
+                            epoch: 1,
+                            partitions: vec![PartitionRange {
+                                id: PartitionId(id.get()),
+                                table_id: id,
+                                start_key: vec![],
+                                end_key: None,
+                                group_id,
+                                epoch: 1,
+                            }],
+                        },
+                        groups: vec![standalone_group.clone()],
+                    };
+                    g.tables.insert(spec.name.clone(), view.clone());
+                    g.tables_by_id.insert(id.get(), view.clone());
+                    // Real controller advances global meta.revision with an empty TopologyDelta.
+                    g.bump_non_topology();
+                    (view, true)
+                };
+                serde_json::to_vec(&EnsuredPlatformTable {
+                    table_id: view.binding.table_id(),
+                    name: view.binding.name().into(),
+                    service: view.binding.service(),
+                    created,
+                })
+                .unwrap()
+            }
+            "/v1/ctrl/tables/platform/adopt" => {
+                let g = st.lock();
+                let tables = g
+                    .tables
+                    .values()
+                    .map(|v| EnsuredPlatformTable {
+                        table_id: v.binding.table_id(),
+                        name: v.binding.name().into(),
+                        service: v.binding.service(),
+                        created: false,
+                    })
+                    .collect();
+                serde_json::to_vec(&transport::AdoptPlatformTablesReply { tables }).unwrap()
+            }
+            "/v1/ctrl/tables/directory" => {
+                let tid = body["table_id"].as_u64().unwrap();
+                let view = st.lock().tables_by_id.get(&tid).cloned().unwrap();
+                serde_json::to_vec(&view).unwrap()
+            }
+            path => panic!("unexpected controller route {path}"),
+        };
+        Box::pin(async move { ControllerHttpResponse::json(200, data) })
+    });
+
+    let authority = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        MultiplexServices::default().with_controller_api(handler),
+        ctrl_cert.as_bytes(),
+        ctrl_key.as_bytes(),
+        ca.cert_pem().as_bytes(),
+    )?;
+    let controller = ControllerClient::connect_mtls(
+        vec![format!("https://{}", authority.address())],
+        ca.cert_pem().as_bytes(),
+        agent_cert.as_bytes(),
+        agent_key.as_bytes(),
+    )?;
+
+    let tables = Arc::new(
+        MicroStoreTableRouter::new(
+            fx.router.clone(),
+            TableRuntimeConfig {
+                group_id,
+                enrolled: true,
+                platform_authority: Some((controller.clone(), replica)),
+                ..Default::default()
+            },
+            fx.slab.clone(),
+            None,
+        )
+        .with_table_id_authority(Arc::new(controller.clone())),
+    );
+    tables.attach_leader_term(|| Ok(AuthorityTerm(1)))?;
+    fx.router.mount_writer(tables.clone())?;
+
+    let cfg = toml::from_str("devices = []").unwrap();
+    let catalog = Catalog::open(
+        fx.owner.clone(),
+        fx.router.clone(),
+        &cfg,
+        None,
+        Arc::new(NoUploads),
+    )?;
+    let docs_ds = DatasetId(
+        catalog
+            .create(Create {
+                kind: Kind::Bucket,
+                name: "docs".into(),
+                read_only: false,
+                uid: None,
+                gid: None,
+                mode: None,
+                creation_token: None,
+            })?
+            .dataset,
+    );
+    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+        fx.router.clone(),
+        catalog.clone(),
+        tables.clone(),
+    ));
+    let shard = fx.router.shard_for_dataset_healthy(docs_ds)?;
+    shard.user_objects().put_object_bytes(
+        docs_ds,
+        "dr-runbook.pdf",
+        b"runbook",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let clock: Arc<dyn model::time::Clock> = Arc::new(model::time::SystemClock);
+    let stack = StackBranchService::new(StackBranchDeps {
+        branch_router: branch_router.clone(),
+        catalog: catalog.clone(),
+        table_router: tables.clone(),
+        table_port: tables.clone(),
+        ensure_port: tables.clone(),
+    })
+    .with_clock(clock);
+
+    let owner = BranchOwner::parse("v1 local up-smoke sub guide-user")?;
+    let ctx = StackAuthContext::new("user:guide-user", owner.clone(), "us-east-1");
+
+    // 1. Clean stack first creation before `_gamja.tx.decisions` is provisioned:
+    // provisioning `_gamja.tx.decisions` advances global `meta.revision` with an empty
+    // TopologyDelta between `branch_placement()` and `discover_branch()`.
+    let snapshot = stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "runbook-snapshot".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "docs")],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .expect("clean-stack first snapshot must succeed despite decision-table revision bump");
+    let [member] = snapshot.members.as_slice() else {
+        panic!("expected precisely one member: {:?}", snapshot.members);
+    };
+    assert_eq!(member.service, MemberService::S3);
+    assert_eq!(member.resource, "docs");
+    assert!(member.base_timestamp_ms > 0);
+
+    // Overwrite on `main` and verify historical `as_of` read at `base_timestamp_ms`.
+    shard.user_objects().put_object_bytes(
+        docs_ds,
+        "dr-runbook.pdf",
+        b"updated",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let hist_view = shard.branch_store().open_view(
+        &BranchId::main(),
+        Some(AsOfPoint::TimestampMs(member.base_timestamp_ms)),
+    )?;
+    let raw = hist_view
+        .get(&branch_obj_key(docs_ds, "dr-runbook.pdf")?)?
+        .ok_or(Error::NotFound)?;
+    let receipt = objects::decode_branch_receipt(&raw)?.ok_or(Error::NotFound)?;
+    let mut body = Vec::new();
+    shard
+        .pool()
+        .blob()
+        .read_range(&receipt, 0, receipt.logical_bytes, &mut body)?;
+    assert_eq!(body, b"runbook");
+    drop(hist_view);
+
+    // 2. Legitimate conflict: duplicate stack name must fail with StackExists (HTTP 409)
+    // without partial state.
+    let dup = stack.create(
+        &ctx,
+        CreateStackReq {
+            name: "runbook-snapshot".into(),
+            members: vec![MemberSpec::new(MemberService::S3, "docs")],
+            as_of: AsOfPoint::Latest,
+        },
+    );
+    assert!(
+        matches!(dup, Err(StackBranchError::StackExists(ref n)) if n == "runbook-snapshot"),
+        "duplicate stack create must return StackExists, got: {dup:?}"
+    );
+
+    // 3. Reproduce CI run 49729276750: after `_gamja.tx.decisions` already exists, a concurrent
+    // S3 object-event `RecordOutboxEvent` bumps controller `meta.revision` with an empty
+    // TopologyDelta between `branch_placement()` (watch #1) and `probe_mounts()` (watch #2).
+    {
+        let mut g = state.lock();
+        let next = g.watch_zero_calls + 2;
+        g.inject_on_watch = Some((next, InjectKind::NonTopologyOutboxEvent));
+    }
+    let second = stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "runbook-snapshot-after-outbox".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "docs")],
+                as_of: AsOfPoint::Latest,
+            },
+        )
+        .expect(
+            "snapshot must succeed when non-topology outbox event advances controller revision",
+        );
+    assert_eq!(second.members.len(), 1);
+    assert!(second.members[0].base_timestamp_ms > 0);
+
+    // 4. Projection creation must also tolerate a concurrent non-topology revision bump.
+    let proj_rpc = crate::runtime::AgentProjectionRpc::routed(
+        fx.router.clone(),
+        catalog.clone(),
+        tables.clone(),
+    );
+    {
+        let mut g = state.lock();
+        let next = g.watch_zero_calls + 2;
+        g.inject_on_watch = Some((next, InjectKind::NonTopologyOutboxEvent));
+    }
+    let proj_id = ProjectionId::parse("docs-proj")?;
+    let proj_req = CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: proj_id.clone(),
+        export_path: "/proj/docs".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "docs".into(),
+            prefix: "".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "root".into(),
+            allowed_principals: vec![],
+            allow_read_roles: vec![],
+            allow_write_roles: vec![],
+            read_only_for_non_owners: true,
+        },
+        entries: vec![ProjectedSourceObject {
+            logical_path: "dr-runbook.pdf".into(),
+            size_bytes: 0,
+            chunks: vec![],
+        }],
+    });
+    proj_rpc.handle(ProjectionRpcReq::Create(Box::new(proj_req)))?;
+    assert!(
+        proj_rpc
+            .shard_for_projection(&proj_id)?
+            .projection_store()
+            .has_catalog_entry(&proj_id)?
+    );
+
+    // 5. Real topology change (non-empty TopologyDelta, ABA removal, epoch bump, or delta ring
+    // overflow) between placement and probe must STILL fail closed with Conflict and install zero
+    // physical branch state.
+    for (branch_name, inject) in [
+        ("real-agent-change", InjectKind::RealAgentTopologyChange),
+        ("real-aba-removal", InjectKind::RealAbaAgentRemoval),
+        ("real-epoch-bump", InjectKind::RealEpochBump),
+        ("ring-overflow", InjectKind::RingOverflow),
+    ] {
+        let branch_id = BranchId::parse(branch_name)?;
+        let req = CreateBranchReq {
+            branch_id: branch_id.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("docs".into()),
+            as_of: Some(AsOfPoint::Latest),
+            owner: Some(owner.clone()),
+        };
+        {
+            let mut g = state.lock();
+            let next = g.watch_zero_calls + 2;
+            g.inject_on_watch = Some((next, inject));
+        }
+        let err = tables.reserve_install(&req, shard.store_id(), b"");
+        assert!(
+            matches!(err, Err(Error::Conflict(_))),
+            "real topology change for {branch_name} must fail with Conflict, got: {err:?}"
+        );
+        assert!(
+            matches!(
+                shard.branch_store().get_branch(&branch_id),
+                Err(Error::NotFound)
+            ),
+            "failed conflict for {branch_name} must leave zero physical branch metadata"
+        );
+    }
+
+    authority.shutdown()?;
+    quorum.shutdown();
+    Ok(())
+}
