@@ -152,9 +152,24 @@ impl AgentIlmRuntime {
                 report.skipped_internal += 1;
                 continue;
             }
-            let decoded_meta = object_meta::decode(&obj.application_metadata)
-                .ok()
-                .flatten();
+            let decoded_meta = match object_meta::decode(&obj.application_metadata) {
+                Ok(meta) => meta,
+                Err(err) => {
+                    report.skipped_worm += 1;
+                    model::log::warn(
+                        "gamja-agent",
+                        "ilm object skipped due to unreadable metadata",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("dataset", &target.name),
+                            model::log::Field::u64("dataset_id", target.dataset_id.0),
+                            model::log::Field::str("key", &obj.key),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                    continue;
+                }
+            };
             if is_worm_protected(
                 target,
                 &obj.key,

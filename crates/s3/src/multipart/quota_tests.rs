@@ -149,9 +149,10 @@ contracts::test_support::impl_table_port!(CrashInjectTable);
 
 contracts::delegate_table_metadata!(CrashInjectTable, inner);
 
-fn build_gateway(
+fn build_gateway_with_directory(
     table: Arc<CrashInjectTable>,
     parts: Arc<dyn ObjectService>,
+    directory: Arc<dyn contracts::containers::Directory>,
     max_spool_bytes: u64,
     max_uploads: usize,
 ) -> Gateway {
@@ -159,14 +160,26 @@ fn build_gateway(
         tables: PlatformTableClient::from_unified(table),
         parts: parts.clone(),
     };
-    let mut cfg = Config::new(
-        persistent,
-        StaticBucketDirectory::new([("bucket", DatasetId(1))]),
-    );
+    let mut cfg = Config::new(persistent, directory);
     cfg.limits.max_spool_bytes = max_spool_bytes;
     cfg.limits.max_object_bytes = cfg.limits.max_object_bytes.min(max_spool_bytes);
     cfg.multipart.max_multipart_uploads = max_uploads;
     Gateway::build(parts, cfg, true).unwrap()
+}
+
+fn build_gateway(
+    table: Arc<CrashInjectTable>,
+    parts: Arc<dyn ObjectService>,
+    max_spool_bytes: u64,
+    max_uploads: usize,
+) -> Gateway {
+    build_gateway_with_directory(
+        table,
+        parts,
+        StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+        max_spool_bytes,
+        max_uploads,
+    )
 }
 
 fn seed_stripes(state: &crate::server::State, entries: &[(usize, u64, u64)]) {
@@ -1459,4 +1472,133 @@ fn incomplete_quota_batch_get_blocks_reservation_and_refund_without_using_partia
         .unwrap()
     );
     assert_eq!(read_quota(&refund_gw.state.s3_tables).unwrap(), (0, 0));
+}
+
+struct FaultyBucketDirectory {
+    inner: Arc<StaticBucketDirectory>,
+    bucket_error: parking_lot::Mutex<Option<fn() -> Error>>,
+}
+
+impl contracts::containers::Directory for FaultyBucketDirectory {
+    fn containers(
+        &self,
+        kind: contracts::containers::Kind,
+    ) -> Result<Vec<contracts::containers::Container>> {
+        self.inner.containers(kind)
+    }
+
+    fn create(
+        &self,
+        req: contracts::containers::Create,
+    ) -> Result<contracts::containers::Container> {
+        self.inner.create(req)
+    }
+
+    fn delete(&self, kind: contracts::containers::Kind, name: &str, revision: u64) -> Result<()> {
+        self.inner.delete(kind, name, revision)
+    }
+
+    fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+        self.inner.enter(dataset)
+    }
+
+    fn bucket(&self, name: &str) -> Result<DatasetId> {
+        if let Some(make_err) = *self.bucket_error.lock() {
+            return Err(make_err());
+        }
+        self.inner.bucket(name)
+    }
+}
+
+#[test]
+fn load_upload_preserves_bucket_lookup_errors_and_maps_missing_bucket_to_no_such_upload() {
+    use contracts::containers::{Create, Directory, Kind};
+
+    let mem = Arc::new(MemTable::new());
+    let table = CrashInjectTable::new(mem, MAX_TRANSACT_WRITE_ITEMS, usize::MAX);
+    let parts = in_memory_persistent_state().parts;
+    let directory = Arc::new(FaultyBucketDirectory {
+        inner: StaticBucketDirectory::new([("bucket", DatasetId(1))]),
+        bucket_error: parking_lot::Mutex::new(None),
+    });
+    let gw = build_gateway_with_directory(table, parts, directory.clone(), 64 * SESSION_CHARGE, 64);
+
+    let upload_id = hex_id(0x0026_9201);
+    let upload = sample_upload(&upload_id, Phase::Open, None);
+    persist_upload_and_gc(&gw.state, &upload, false);
+
+    // Baseline: healthy matching bucket loads the upload.
+    let loaded = load_upload(
+        &gw.state,
+        &upload_id,
+        "bucket",
+        &upload.session.key,
+        "owner",
+    )
+    .expect("matching upload and bucket must load");
+    assert_eq!(loaded.value.id, upload_id);
+
+    // Transient bucket-directory failures propagate through the existing storage error mapping.
+    *directory.bucket_error.lock() =
+        Some(|| Error::OutcomeUnknown("transient bucket directory outage".into()));
+    let unavailable = load_upload(
+        &gw.state,
+        &upload_id,
+        "bucket",
+        &upload.session.key,
+        "owner",
+    )
+    .err()
+    .expect("transient bucket lookup failure must propagate");
+    assert_eq!(unavailable.code(), &S3ErrorCode::ServiceUnavailable);
+
+    // Identity mismatches still short-circuit to NoSuchUpload before consulting the directory.
+    let wrong_owner = load_upload(
+        &gw.state,
+        &upload_id,
+        "bucket",
+        &upload.session.key,
+        "other",
+    )
+    .err()
+    .expect("mismatched owner must short-circuit to NoSuchUpload");
+    assert_eq!(wrong_owner.code(), &S3ErrorCode::NoSuchUpload);
+
+    // Confirmed bucket absence still returns NoSuchUpload.
+    *directory.bucket_error.lock() = None;
+    directory.delete(Kind::Bucket, "bucket", 1).unwrap();
+    let missing = load_upload(
+        &gw.state,
+        &upload_id,
+        "bucket",
+        &upload.session.key,
+        "owner",
+    )
+    .err()
+    .expect("confirmed missing bucket must return NoSuchUpload");
+    assert_eq!(missing.code(), &S3ErrorCode::NoSuchUpload);
+
+    // Recreating the bucket with a different dataset ID also returns NoSuchUpload.
+    let recreated = directory
+        .create(Create {
+            kind: Kind::Bucket,
+            name: "bucket".into(),
+            read_only: false,
+            uid: None,
+            gid: None,
+            mode: None,
+            creation_token: None,
+        })
+        .unwrap();
+    assert_ne!(recreated.dataset, upload.dataset);
+    let mismatched = load_upload(
+        &gw.state,
+        &upload_id,
+        "bucket",
+        &upload.session.key,
+        "owner",
+    )
+    .err()
+    .expect("mismatched bucket dataset must return NoSuchUpload");
+    assert_eq!(mismatched.code(), &S3ErrorCode::NoSuchUpload);
 }
