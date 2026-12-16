@@ -490,15 +490,9 @@ where
                 else {
                     return;
                 };
-                let Some(cert) = tls_stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|chain| chain.first())
+                let Ok(principal) =
+                    pki::peer_principal_from_chain(tls_stream.get_ref().1.peer_certificates())
                 else {
-                    return;
-                };
-                let Ok(principal) = pki::extract_peer_principal(cert.as_ref()) else {
                     return;
                 };
                 let role_allowed = cfg

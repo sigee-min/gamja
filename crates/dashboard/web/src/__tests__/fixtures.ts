@@ -296,7 +296,14 @@ export const FULL_CLUSTER_SNAPSHOT: ClusterSnapshot = {
   audit_head_hash: 'deadbeef0123456789abcdef',
   captured_at_ms: 1_700_000_000_000,
   controllers: [
-    { node_id: 'ctrl-1', addr: '127.0.0.1:7001', is_leader: true, reachable: true, durable_order: 1000 },
+    {
+      replica_id: '01010101010101010101010101010101',
+      node_id: 'ctrl-1',
+      addr: '127.0.0.1:7001',
+      is_leader: true,
+      reachable: true,
+      durable_order: 1000,
+    },
   ],
   replica_groups: [
     {
@@ -397,6 +404,15 @@ export const SAMPLE_DOSSIER: Tier2EvidenceDossier = {
       subject: 'node-2',
       severity: 'critical',
       kind: 'node_degraded',
+      observed_ratio_pct: 0,
+      pre_infection_generation: 0,
+      burst_ops: 0,
+      burst_bytes: 0,
+      overwrite_ops: 0,
+      delete_ops: 0,
+      extension_mutated_ops: 0,
+      ransom_note_detected: false,
+      definite_ransomware_signal: false,
     },
   },
   recent_events: [
@@ -433,7 +449,6 @@ export const SAMPLE_AI_REVIEW_APPROVED: Tier2AiReview = {
   model: 'openai/gpt-4o-mini',
   actor: 'decision-ai:openrouter:openai/gpt-4o-mini',
   evidence_hash: SAMPLE_DOSSIER.evidence_hash,
-  reviewed_at_ms: 1_700_000_100_500,
   fallback_reason: null,
 };
 
@@ -445,7 +460,6 @@ export const SAMPLE_AI_REVIEW_FALLBACK: Tier2AiReview = {
   model: 'none',
   actor: 'decision-ai:fallback',
   evidence_hash: SAMPLE_DOSSIER.evidence_hash,
-  reviewed_at_ms: 1_700_000_100_500,
   fallback_reason: 'llm_unconfigured',
 };
 

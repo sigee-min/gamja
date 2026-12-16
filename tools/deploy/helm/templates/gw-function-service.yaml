@@ -1,23 +1,3 @@
 {{- if and .Values.daemon.enabled .Values.function.enabled }}
-{{- $fullname := include "gamja.fullname" . }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-gw-function
-  labels:
-    {{- include "gamja.componentLabels" (list . "gw-function") | nindent 4 }}
-    gamja.io/metrics: "true"
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "gamja.componentSelector" (list . "gw-function") | nindent 4 }}
-  ports:
-    - name: function
-      port: {{ int .Values.function.port }}
-      targetPort: function
-      protocol: TCP
-    - name: metrics
-      port: {{ int .Values.function.metricsPort }}
-      targetPort: metrics
-      protocol: TCP
+{{ include "gamja.gatewayService" (dict "root" . "component" "gw-function" "values" .Values.function "ports" (list (dict "name" "function" "port" (int .Values.function.port)))) }}
 {{- end }}

@@ -14,9 +14,9 @@ function snapshotWith(overrides: Partial<ClusterSnapshot>): ClusterSnapshot {
 }
 
 const THREE_CONTROLLERS = [
-  { node_id: 'ctrl-1', addr: '10.0.0.1:7001', is_leader: true, reachable: true, durable_order: 10 },
-  { node_id: 'ctrl-2', addr: '10.0.0.2:7001', is_leader: false, reachable: true, durable_order: 10 },
-  { node_id: 'ctrl-3', addr: '10.0.0.3:7001', is_leader: false, reachable: true, durable_order: 10 },
+  { replica_id: '01010101010101010101010101010101', node_id: 'ctrl-1', addr: '10.0.0.1:7001', is_leader: true, reachable: true, durable_order: 10 },
+  { replica_id: '02020202020202020202020202020202', node_id: 'ctrl-2', addr: '10.0.0.2:7001', is_leader: false, reachable: true, durable_order: 10 },
+  { replica_id: '03030303030303030303030303030303', node_id: 'ctrl-3', addr: '10.0.0.3:7001', is_leader: false, reachable: true, durable_order: 10 },
 ];
 
 describe('computeClusterHealth', () => {

@@ -47,6 +47,43 @@ pub struct ClientTlsConfig {
     pub http_config: Arc<ClientConfig>,
 }
 
+/// Build a server-side `rustls::ServerConfig` (no client auth) with the canonical `ring`
+/// provider, safe default protocol versions, and optional ALPN protocols.
+pub fn server_tls_config(
+    cert_pem: &[u8],
+    key_pem: &[u8],
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ServerConfig>> {
+    let certs = parse_cert_chain(cert_pem).map_err(|err| match err {
+        CertChainError::Empty => {
+            Error::InvalidArgument("TLS certificate PEM contains no certificates".into())
+        }
+        CertChainError::Malformed(e) => {
+            Error::InvalidArgument(format!("invalid TLS certificate PEM: {e}").into())
+        }
+    })?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem)
+        .map_err(|e| Error::InvalidArgument(format!("invalid TLS private key PEM: {e}").into()))?;
+    let mut cfg = ServerConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::InvalidArgument(format!("TLS protocol version error: {e}").into()))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| Error::InvalidArgument(format!("TLS server config error: {e}").into()))?;
+    cfg.alpn_protocols = alpn_protocols;
+    Ok(Arc::new(cfg))
+}
+
+/// Build a server-side `tokio_rustls::TlsAcceptor` (no client auth) with the canonical `ring`
+/// provider and safe default protocol versions.
+pub fn server_tls(cert_pem: &[u8], key_pem: &[u8]) -> Result<tokio_rustls::TlsAcceptor> {
+    Ok(tokio_rustls::TlsAcceptor::from(server_tls_config(
+        cert_pem,
+        key_pem,
+        Vec::new(),
+    )?))
+}
+
 /// Build a strict TLS 1.3 mTLS [`tokio_rustls::TlsAcceptor`] for `:7000` `GJRPC01`.
 pub fn server(
     certificate: &[u8],
@@ -630,5 +667,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rpc_cfg.config().alpn_protocols, vec![ALPN_GJRPC01.to_vec()]);
+    }
+
+    #[test]
+    fn server_tls_config_validates_inputs_and_negotiates_alpn() {
+        use crate::{
+            CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
+            now_secs,
+        };
+
+        let now = now_secs();
+        let (_, ca) = CaAuthority::generate("cluster-server-tls", now).unwrap();
+        let kp1 = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let kp2 = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
+        let dns = ["kv.gamja.local".to_owned()];
+        let leaf = ca
+            .sign_leaf(&LeafCertSpec {
+                serial: 2,
+                role: PeerRole::GatewayKvstore,
+                node_id: "kv-0",
+                dns_names: &dns,
+                ip_addrs: &[],
+                pubkey_sec1: &kp1.pubkey_sec1,
+                ttl_secs: LEAF_CERT_TTL_SECS,
+                now_unix_secs: now,
+            })
+            .unwrap();
+
+        // Rejects empty cert, malformed cert, malformed key, and key mismatch.
+        assert!(server_tls(b"", kp1.key_pem.as_bytes()).is_err());
+        assert!(
+            server_tls(
+                b"-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+                kp1.key_pem.as_bytes(),
+            )
+            .is_err()
+        );
+        assert!(server_tls(leaf.cert_pem.as_bytes(), b"not-a-key").is_err());
+        assert!(server_tls(leaf.cert_pem.as_bytes(), kp2.key_pem.as_bytes()).is_err());
+
+        // Valid pair negotiates requested ALPN and completes handshake without client auth.
+        assert!(server_tls(leaf.cert_pem.as_bytes(), kp1.key_pem.as_bytes()).is_ok());
+        let srv_cfg = server_tls_config(
+            leaf.cert_pem.as_bytes(),
+            kp1.key_pem.as_bytes(),
+            vec![b"postgresql".to_vec()],
+        )
+        .unwrap();
+        let cli_cfg =
+            build_client_config(ca.cert_pem().as_bytes(), None, vec![b"postgresql".to_vec()]);
+        let mut client =
+            rustls::ClientConnection::new(cli_cfg, parse_server_name("kv.gamja.local").unwrap())
+                .unwrap();
+        let mut server = rustls::ServerConnection::new(srv_cfg).unwrap();
+        drive_tls_handshake(&mut client, &mut server).unwrap();
+        assert_eq!(server.alpn_protocol(), Some(b"postgresql".as_slice()));
     }
 }

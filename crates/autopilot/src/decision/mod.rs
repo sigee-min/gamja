@@ -10,6 +10,8 @@ pub mod review;
 pub mod rules;
 pub mod types;
 mod verify;
+#[cfg(test)]
+mod wire_contract_tests;
 
 pub use dossier::{
     AssembleInput, ClusterSummary, MaintenanceStatus, TargetMetrics, Tier2EvidenceDossier,

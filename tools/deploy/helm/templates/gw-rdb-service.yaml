@@ -1,27 +1,3 @@
 {{- if and .Values.daemon.enabled .Values.rdb.enabled }}
-{{- $fullname := include "gamja.fullname" . }}
-apiVersion: v1
-kind: Service
-metadata:
-  name: {{ $fullname }}-gw-rdb
-  labels:
-    {{- include "gamja.componentLabels" (list . "gw-rdb") | nindent 4 }}
-    gamja.io/metrics: "true"
-spec:
-  type: ClusterIP
-  selector:
-    {{- include "gamja.componentSelector" (list . "gw-rdb") | nindent 6 }}
-  ports:
-    - name: pgwire
-      port: {{ int .Values.rdb.port }}
-      targetPort: pgwire
-      protocol: TCP
-    - name: data-api
-      port: {{ int .Values.rdb.dataApiPort }}
-      targetPort: data-api
-      protocol: TCP
-    - name: metrics
-      port: {{ int .Values.rdb.metricsPort }}
-      targetPort: metrics
-      protocol: TCP
+{{ include "gamja.gatewayService" (dict "root" . "component" "gw-rdb" "values" .Values.rdb "ports" (list (dict "name" "pgwire" "port" (int .Values.rdb.port)) (dict "name" "data-api" "port" (int .Values.rdb.dataApiPort)))) }}
 {{- end }}

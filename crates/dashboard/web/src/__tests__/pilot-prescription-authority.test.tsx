@@ -67,7 +67,6 @@ function makeUpdatedStatus(overrides?: {
     model: 'openai/gpt-4o',
     actor: 'decision-ai:openrouter:openai/gpt-4o',
     evidence_hash: updatedDossier.evidence_hash,
-    reviewed_at_ms: 1_700_000_500_000,
     fallback_reason: null,
   };
   const updatedCard: AutopilotApprovalCard = {
@@ -875,7 +874,6 @@ describe('Pilot single prescription snapshot authority (#1315)', () => {
       model: 'openai/gpt-4o',
       actor: 'decision-ai:openrouter:openai/gpt-4o',
       evidence_hash: SAMPLE_DOSSIER.evidence_hash,
-      reviewed_at_ms: 1_700_000_500_000,
       fallback_reason: 'Fallback review carried on prescription',
     };
     const overflowRx: DecisionPrescription = {

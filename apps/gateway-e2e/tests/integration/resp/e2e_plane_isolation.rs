@@ -19,12 +19,11 @@ use gamja_gw_kvstore::{
     KvGatewayConfig,
     auth::{KvAuthVerifier, KvAuthVerifierConfig},
     resp_server::{RespServer, RespServerConfig, RespServerLimits, serve_resp},
-    tls::RespTlsAcceptor,
 };
 use gateway_kit::{
     PlaneBudgetLimitsWire, PlaneClass, PlaneIsolationLimitsWire, SecuritySyncTracker,
     http::{
-        ClusterTlsReloader, ClusterTlsSlot,
+        ClusterTlsReloader, ClusterTlsSlot, ListenerTlsAcceptor,
         test_support::{SignedCall, attach_edge_request_id, h2_send, signed_h2_request},
     },
 };
@@ -1010,7 +1009,7 @@ fn signed_control_completes_while_resp_publish_writes_hold_all_data_permits() {
                 pubsub,
                 verifier,
                 RespServerConfig {
-                    tls: RespTlsAcceptor::PlaintextLoopback,
+                    tls: ListenerTlsAcceptor::PlaintextLoopback,
                     limits: RespServerLimits::new(
                         config.preauth_memory_budget_bytes,
                         config.max_pipeline_commands,

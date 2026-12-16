@@ -1,0 +1,267 @@
+{
+  "cluster_feature_vector_populated": {
+    "degraded_nodes": 1,
+    "offline_nodes": 0,
+    "max_disk_pressure_pct": 74,
+    "max_mem_pressure_pct": 52,
+    "p99_latency_ms": 14,
+    "credit_stalls": 2,
+    "sub_quorum_groups": 1,
+    "scrub_lag_pct": 12,
+    "subject": "user:compromised",
+    "severity": "critical",
+    "kind": "io.gamja.security.ransomware_suspected",
+    "group_id": "rg-01",
+    "standby_replica_id": "rep-02",
+    "principal_id": "user:compromised",
+    "bucket": "finance",
+    "observed_ratio_pct": 99,
+    "pre_infection_generation": 42,
+    "burst_ops": 32,
+    "burst_bytes": 1048576,
+    "overwrite_ops": 12,
+    "delete_ops": 3,
+    "extension_mutated_ops": 12,
+    "ransom_note_detected": true,
+    "definite_ransomware_signal": true
+  },
+  "cluster_feature_vector_default": {
+    "degraded_nodes": 0,
+    "offline_nodes": 0,
+    "max_disk_pressure_pct": 0,
+    "max_mem_pressure_pct": 0,
+    "p99_latency_ms": 0,
+    "credit_stalls": 0,
+    "sub_quorum_groups": 0,
+    "scrub_lag_pct": 0,
+    "subject": "",
+    "severity": "info",
+    "kind": "",
+    "observed_ratio_pct": 0,
+    "pre_infection_generation": 0,
+    "burst_ops": 0,
+    "burst_bytes": 0,
+    "overwrite_ops": 0,
+    "delete_ops": 0,
+    "extension_mutated_ops": 0,
+    "ransom_note_detected": false,
+    "definite_ransomware_signal": false
+  },
+  "tier2_ai_review_approved": {
+    "decision": "approve",
+    "confidence_pct": 94,
+    "reasoning": "Quorum remains intact with clear ransomware indicators.",
+    "risk_checks": [
+      "quorum_size=3"
+    ],
+    "model": "openai/gpt-4o-mini",
+    "actor": "decision-ai:openrouter:openai/gpt-4o-mini",
+    "evidence_hash": "a3821ad8117bc80d26b1dd5a344655655af6baac4c1ccf7d9145e0b2f79d4aad"
+  },
+  "tier2_ai_review_fallback": {
+    "decision": "escalate_to_human",
+    "confidence_pct": 0,
+    "reasoning": "Remote review skipped; awaiting human operator.",
+    "risk_checks": [
+      "air_gapped_fallback"
+    ],
+    "model": "none",
+    "actor": "decision-ai:fallback",
+    "evidence_hash": "a3821ad8117bc80d26b1dd5a344655655af6baac4c1ccf7d9145e0b2f79d4aad",
+    "fallback_reason": "llm_unconfigured"
+  },
+  "tier2_evidence_dossier": {
+    "cluster_summary": {
+      "cluster_id": "prod-seoul-01",
+      "term": 7,
+      "revision": 42,
+      "quorum_size": 3,
+      "total_nodes": 3,
+      "healthy_nodes": 2,
+      "degraded_nodes": 1,
+      "agents_summary": "node-01:active, node-02:degraded, node-03:active",
+      "groups_summary": "rg-01(sub_quorum=true)"
+    },
+    "target_metrics": {
+      "target_id": "node-02",
+      "disk_pressure_pct": 74,
+      "mem_pressure_pct": 52,
+      "repl_lag": 4,
+      "scrub_pct": 88,
+      "p99_ms": 14,
+      "features": {
+        "degraded_nodes": 1,
+        "offline_nodes": 0,
+        "max_disk_pressure_pct": 74,
+        "max_mem_pressure_pct": 52,
+        "p99_latency_ms": 14,
+        "credit_stalls": 2,
+        "sub_quorum_groups": 1,
+        "scrub_lag_pct": 12,
+        "subject": "user:compromised",
+        "severity": "critical",
+        "kind": "io.gamja.security.ransomware_suspected",
+        "group_id": "rg-01",
+        "standby_replica_id": "rep-02",
+        "principal_id": "user:compromised",
+        "bucket": "finance",
+        "observed_ratio_pct": 99,
+        "pre_infection_generation": 42,
+        "burst_ops": 32,
+        "burst_bytes": 1048576,
+        "overwrite_ops": 12,
+        "delete_ops": 3,
+        "extension_mutated_ops": 12,
+        "ransom_note_detected": true,
+        "definite_ransomware_signal": true
+      }
+    },
+    "recent_events": [
+      {
+        "time_ms": 1794582000000,
+        "severity": "critical",
+        "event_type": "io.gamja.security.ransomware_suspected",
+        "subject": "user:compromised",
+        "summary": "burst overwrite activity detected"
+      }
+    ],
+    "maintenance": {
+      "in_flight": [
+        "scrub:node-02"
+      ],
+      "conflict_detected": true,
+      "conflict_detail": "scrub active on target"
+    },
+    "blast_radius": "Single principal quarantine + WORM lock on bucket finance",
+    "preflight_results": [
+      "get_cluster_health: quorum intact"
+    ],
+    "rollback_plan": "Unquarantine principal and restore pre-infection generation",
+    "evidence_hash": "a3821ad8117bc80d26b1dd5a344655655af6baac4c1ccf7d9145e0b2f79d4aad"
+  },
+  "decision_prescription": {
+    "prescription_id": "rx-001",
+    "incident_id": "inc-001",
+    "rule_id": "rule-ransomware-containment",
+    "title": "Quarantine principal and lock finance bucket",
+    "root_cause": "Definite ransomware burst signal",
+    "confidence_pct": 94,
+    "tier": "tier2_human_approval_required",
+    "recommended_action": "quarantine_principal(user:compromised)",
+    "rollback_hint": "Unquarantine principal after forensic verification",
+    "status": "pending_approval",
+    "approval_card_id": "card-001",
+    "verification": {
+      "outcome": "not_required"
+    },
+    "audit_seq": 11,
+    "created_at_ms": 1794582000000,
+    "features": {
+      "degraded_nodes": 1,
+      "offline_nodes": 0,
+      "max_disk_pressure_pct": 74,
+      "max_mem_pressure_pct": 52,
+      "p99_latency_ms": 14,
+      "credit_stalls": 2,
+      "sub_quorum_groups": 1,
+      "scrub_lag_pct": 12,
+      "subject": "user:compromised",
+      "severity": "critical",
+      "kind": "io.gamja.security.ransomware_suspected",
+      "group_id": "rg-01",
+      "standby_replica_id": "rep-02",
+      "principal_id": "user:compromised",
+      "bucket": "finance",
+      "observed_ratio_pct": 99,
+      "pre_infection_generation": 42,
+      "burst_ops": 32,
+      "burst_bytes": 1048576,
+      "overwrite_ops": 12,
+      "delete_ops": 3,
+      "extension_mutated_ops": 12,
+      "ransom_note_detected": true,
+      "definite_ransomware_signal": true
+    },
+    "dossier": {
+      "cluster_summary": {
+        "cluster_id": "prod-seoul-01",
+        "term": 7,
+        "revision": 42,
+        "quorum_size": 3,
+        "total_nodes": 3,
+        "healthy_nodes": 2,
+        "degraded_nodes": 1,
+        "agents_summary": "node-01:active, node-02:degraded, node-03:active",
+        "groups_summary": "rg-01(sub_quorum=true)"
+      },
+      "target_metrics": {
+        "target_id": "node-02",
+        "disk_pressure_pct": 74,
+        "mem_pressure_pct": 52,
+        "repl_lag": 4,
+        "scrub_pct": 88,
+        "p99_ms": 14,
+        "features": {
+          "degraded_nodes": 1,
+          "offline_nodes": 0,
+          "max_disk_pressure_pct": 74,
+          "max_mem_pressure_pct": 52,
+          "p99_latency_ms": 14,
+          "credit_stalls": 2,
+          "sub_quorum_groups": 1,
+          "scrub_lag_pct": 12,
+          "subject": "user:compromised",
+          "severity": "critical",
+          "kind": "io.gamja.security.ransomware_suspected",
+          "group_id": "rg-01",
+          "standby_replica_id": "rep-02",
+          "principal_id": "user:compromised",
+          "bucket": "finance",
+          "observed_ratio_pct": 99,
+          "pre_infection_generation": 42,
+          "burst_ops": 32,
+          "burst_bytes": 1048576,
+          "overwrite_ops": 12,
+          "delete_ops": 3,
+          "extension_mutated_ops": 12,
+          "ransom_note_detected": true,
+          "definite_ransomware_signal": true
+        }
+      },
+      "recent_events": [
+        {
+          "time_ms": 1794582000000,
+          "severity": "critical",
+          "event_type": "io.gamja.security.ransomware_suspected",
+          "subject": "user:compromised",
+          "summary": "burst overwrite activity detected"
+        }
+      ],
+      "maintenance": {
+        "in_flight": [
+          "scrub:node-02"
+        ],
+        "conflict_detected": true,
+        "conflict_detail": "scrub active on target"
+      },
+      "blast_radius": "Single principal quarantine + WORM lock on bucket finance",
+      "preflight_results": [
+        "get_cluster_health: quorum intact"
+      ],
+      "rollback_plan": "Unquarantine principal and restore pre-infection generation",
+      "evidence_hash": "a3821ad8117bc80d26b1dd5a344655655af6baac4c1ccf7d9145e0b2f79d4aad"
+    },
+    "ai_review": {
+      "decision": "escalate_to_human",
+      "confidence_pct": 0,
+      "reasoning": "Remote review skipped; awaiting human operator.",
+      "risk_checks": [
+        "air_gapped_fallback"
+      ],
+      "model": "none",
+      "actor": "decision-ai:fallback",
+      "evidence_hash": "a3821ad8117bc80d26b1dd5a344655655af6baac4c1ccf7d9145e0b2f79d4aad",
+      "fallback_reason": "llm_unconfigured"
+    }
+  }
+}

@@ -21,7 +21,7 @@ use crate::{PgTlsMode, auth::RdsIamVerifier};
 use backend_buf::BackendBuf;
 use codec::{StartupPacket, read_startup_packet};
 use contracts::rdb::{RdbError, RdbErrorCode, RdbPort};
-use gateway_kit::http::ClusterTlsSlot;
+use gateway_kit::http::{ClusterTlsSlot, ListenerTlsAcceptor, verified_edge_peer};
 use model::{Error, Result};
 use preauth::run_before_deadline;
 use session::{PgConnContext, run_session};
@@ -45,7 +45,7 @@ pub struct PgWireServer {
     pub backend: Arc<dyn RdbPort>,
     pub iam_verifier: Arc<RdsIamVerifier>,
     pub cluster: String,
-    tls_slot: Option<ClusterTlsSlot>,
+    tls: ListenerTlsAcceptor,
     pub limits: PgWireLimits,
     next_pid: AtomicI32,
 }
@@ -59,12 +59,15 @@ impl PgWireServer {
         cluster_tls: Option<ClusterTlsSlot>,
         limits: PgWireLimits,
     ) -> Result<Arc<Self>> {
-        let tls_slot = crate::tls::pgwire_tls_slot(tls_mode, cluster_tls)?;
+        let tls = match tls_mode {
+            PgTlsMode::EdgeMtls => ListenerTlsAcceptor::edge_mtls(cluster_tls, "pgwire")?,
+            PgTlsMode::Direct => ListenerTlsAcceptor::PlaintextLoopback,
+        };
         Ok(Arc::new(Self {
             backend,
             iam_verifier,
             cluster: cluster.into(),
-            tls_slot,
+            tls,
             limits,
             next_pid: AtomicI32::new(1000),
         }))
@@ -72,7 +75,7 @@ impl PgWireServer {
 
     /// Returns `true` when the listener must reject plaintext startup and require TLS upgrade.
     pub fn requires_tls(&self) -> bool {
-        self.tls_slot.is_some()
+        self.tls.requires_tls()
     }
 
     fn conn_context(&self, peer_ip: Option<IpAddr>, is_tls: bool) -> PgConnContext {
@@ -173,9 +176,7 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
     match first {
         StartupPacket::CancelRequest { .. } => {}
         StartupPacket::SslRequest => {
-            if let Some(ref slot) = server.tls_slot {
-                // Use the current generation for every SSLRequest, not a startup snapshot.
-                let acceptor = slot.load_full().acceptor.clone();
+            if let Some((acceptor, require_edge_role)) = server.tls.acceptor() {
                 let write_res = run_before_deadline(deadline, async {
                     stream.write_all(b"S").await?;
                     stream.flush().await
@@ -189,7 +190,9 @@ async fn handle_connection(mut stream: TcpStream, server: Arc<PgWireServer>) {
                 else {
                     return;
                 };
-                if !crate::tls::verified_edge_peer(tls_stream.get_ref().1.peer_certificates()) {
+                if require_edge_role
+                    && !verified_edge_peer(tls_stream.get_ref().1.peer_certificates())
+                {
                     return;
                 }
                 let Some(Ok(StartupPacket::Startup { params, lease })) =

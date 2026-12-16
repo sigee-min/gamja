@@ -43,7 +43,7 @@ pub use tls::{
 pub use token::{JoinToken, hash_join_secret, verify_join_secret};
 pub use x509::{
     cert_expiry_secs, cert_not_after_unix_secs, extract_peer_principal, parse_spiffe_uri,
-    peer_principal,
+    peer_principal, peer_principal_from_chain,
 };
 
 use model::{Error, Result};

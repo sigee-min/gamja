@@ -9,7 +9,6 @@ pub mod executor;
 pub mod gateway;
 pub mod plane;
 pub mod resp_server;
-pub mod tls;
 
 pub use config::{KvGatewayConfig, KvTlsMode, KvTlsSettings};
 pub use gateway::KvGatewayNode;

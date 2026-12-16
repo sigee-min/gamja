@@ -40,6 +40,16 @@ pub fn peer_principal(cert_pem: &[u8]) -> Result<PeerPrincipal> {
     extract_peer_principal(cert.as_ref())
 }
 
+/// Extract a required [`PeerPrincipal`] from the leaf certificate of a verified peer chain.
+/// Fails closed with `Error::Unauthorized` when the chain is absent, empty, or lacks a valid
+/// Gamja SPIFFE URI SAN.
+pub fn peer_principal_from_chain(chain: Option<&[CertificateDer<'_>]>) -> Result<PeerPrincipal> {
+    let leaf = chain
+        .and_then(|chain| chain.first())
+        .ok_or(Error::Unauthorized)?;
+    extract_peer_principal(leaf.as_ref())
+}
+
 /// Extract `notAfter` UNIX timestamp (in seconds) from a DER-encoded X.509 certificate.
 pub fn cert_not_after_unix_secs(cert_der: &[u8]) -> Result<u64> {
     let mut tbs = tbs_reader(cert_der)?;
