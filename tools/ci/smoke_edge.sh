@@ -501,7 +501,8 @@ provision_portals() {
     --data '{"display_name":"Up Smoke"}' "${admin_origin}/auth/v1/authz/namespaces/up-smoke"
   route up-authz-policy 200 '' -b "${admin_jar}" -X PUT \
     -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
-    --data "$(jq -cn --argjson actions "${actions}" '{policy_json:{Version:"2012-10-17",Statement:[{Effect:"Allow",Action:$actions,Resource:"*"}]}}')" \
+    --data "$(jq -cn --argjson actions "${actions}" --argjson extra "${5:-[]}" '
+      {policy_json:{Version:"2012-10-17",Statement:([{Effect:"Allow",Action:$actions,Resource:"*"}] + $extra)}}')" \
     "${admin_origin}/auth/v1/authz/policies/up-smoke/s3-rw"
   route up-authz-role 200 '' -b "${admin_jar}" -X PUT \
     -H "Origin: ${admin_origin}" -H "X-CSRF-Token: ${admin_csrf}" -H 'Content-Type: application/json' \
@@ -632,11 +633,48 @@ assert_guide_registry() {
 }
 
 # Use the disposable stack's enrolled admin identity on the internal network.
-guide_operator() {
-  docker run --rm --network "${PROJECT}_gamja-internal" \
-    --mount "type=volume,source=${PROJECT}_console-admin-pki,target=/run/gamja/pki,readonly" \
-    -e GAMJA_CONTROLLER=https://gamja-controller:7443 -e GAMJA_PKI_DIR=/run/gamja/pki \
-    gamja-cli:local --output json "$@"
+# The CLI trusts bundled WebPKI roots only. Relay its signed bytes unchanged
+# over a verified TLS connection to the published data edge on this host.
+create_guide_snapshot() {
+  AWS_ACCESS_KEY_ID="${ak}" AWS_SECRET_ACCESS_KEY="${sk}" AWS_REGION=us-east-1 \
+    env -u AWS_SESSION_TOKEN python3 - "${HTTPS_PORT}" "${PUBLIC_HOST}" "${WORK}/data-ca.crt" \
+    "${gamja_bin}" --output json branch create runbook-snapshot --include "s3:${bucket}" <<'PYTHON'
+import select
+import socket
+import ssl
+import subprocess
+import sys
+
+port, host, ca = sys.argv[1:4]
+context = ssl.create_default_context(cafile=ca)
+with socket.create_connection(("127.0.0.1", int(port)), timeout=20) as raw, \
+     context.wrap_socket(raw, server_hostname=host) as edge, \
+     socket.create_server(("127.0.0.1", 0)) as listener:
+    listener.settimeout(20)
+    addr = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    with subprocess.Popen([*sys.argv[4:], "--addr", addr]) as cli:
+        client, _ = listener.accept()
+        with client:
+            client.settimeout(20)
+            while True:
+                ready = [edge] if edge.pending() else select.select([client, edge], [], [], 20)[0]
+                if not ready:
+                    raise TimeoutError("guide branch request timed out")
+                source = ready[0]
+                data = source.recv(65536)
+                if not data:
+                    break
+                (edge if source is client else client).sendall(data)
+        sys.exit(cli.wait(timeout=20))
+PYTHON
+}
+
+guide_timestamp() {
+  jq -ser --arg bucket "$1" '
+    select(length == 1) | .[0].members | arrays
+    | map(select(.service == "s3" and .resource == $bucket))
+    | select(length == 1) | .[0].base_timestamp_ms
+    | numbers | select(. > 0 and isfinite and floor == .)'
 }
 
 # Compose cannot launch Bubblewrap. Check dispatch over Console SSE here and
@@ -723,7 +761,8 @@ assert_website_guides() {
   local admin_jar="${WORK}/guide-admin.cookies" user_jar="${WORK}/guide-user.cookies"
   local admin_csrf user_csrf ak sk as_of
   provision_portals "${ADMIN_ORIGIN}" "${DATA_ORIGIN}" "$(cat "${WORK}/secrets/admin-password")" \
-    '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]'
+    '["s3:*","dynamodb:CreateTable","dynamodb:PutItem","gamjavector:HybridSearch","ecr:GetAuthorizationToken","registry:Push","registry:Pull"]' \
+    '[{"Effect":"Allow","Action":"branch:CreateBranch","Resource":"arn:gamja:branch:us-east-1:up-smoke:stack/runbook-snapshot"}]'
   assert_function_pipeline
   compose stop gamja-gw-function gamja-gw-sqs gamja-id
   create_smoke_bucket "${DATA_ORIGIN}" datasets guide-create-bucket
@@ -742,8 +781,7 @@ assert_website_guides() {
   route guide-docs '200|204' '' "${s3[@]}" -X PUT "${DATA_ORIGIN}/${bucket}"
   route guide-runbook 200 '' "${s3[@]}" -X PUT --data-binary runbook "${object}"
   # Creating the fork indexes the uploaded generation for timestamp reads on main.
-  as_of="$(guide_operator branch create runbook-snapshot --scope "bucket:${bucket}" --parent main |
-    jq -er '.base_timestamp_ms | select(type == "number" and . > 0)')"
+  as_of="$(create_guide_snapshot | guide_timestamp "${bucket}")" || fail "invalid guide snapshot"
   route guide-main 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' "${object}"
   route guide-history 200 '^runbook$' "${s3[@]}" -H 'x-gamja-branch: main' -H "x-gamja-as-of: ${as_of}" "${object}"
   grep -Eiq "^x-gamja-as-of: ${as_of}[[:space:]]*$" "${WORK}/guide-history.headers" || fail "missing as-of selector"
@@ -753,15 +791,6 @@ assert_website_guides() {
 }
 
 assert_gamja_up_lifecycle() {
-  local gamja_bin="${GAMJA_UP_BIN:-}"
-  if [[ -z "${gamja_bin}" && -x "${TARGET_DIR}/ci-smoke/gamja" && "$(uname -s)" == Linux ]]; then
-    gamja_bin="${TARGET_DIR}/ci-smoke/gamja"
-  fi
-  if [[ -z "${gamja_bin}" ]]; then
-    gamja_bin="$(command -v gamja || true)"
-  fi
-  [[ -n "${gamja_bin}" && -x "${gamja_bin}" ]] || fail "gamja CLI binary not found for gamja up E2E check"
-
   # Free host ports from the edge smoke project before bringing up the default `gamja up` stack.
   compose --profile init down -v --remove-orphans >/dev/null 2>&1 || true
 
@@ -891,6 +920,15 @@ main() {
   assert_control_and_isolation
   assert_edge_metric
   assert_plaintext_rejected
+  local gamja_bin="${GAMJA_UP_BIN:-}"
+  if [[ -z "${gamja_bin}" && -x "${TARGET_DIR}/ci-smoke/gamja" && "$(uname -s)" == Linux ]]; then
+    gamja_bin="${TARGET_DIR}/ci-smoke/gamja"
+  fi
+  if [[ -z "${gamja_bin}" ]]; then
+    gamja_bin="$(command -v gamja || true)"
+  fi
+  [[ -n "${gamja_bin}" && -x "${gamja_bin}" ]] || fail "gamja CLI binary not found"
+
   assert_website_guides
   assert_gamja_up_lifecycle
   log "PASS: verified public TLS hostname, pgwire TLS, kvstore RESP/TLS & control API, API, S3 (incl. control-path keys), registry, WebDAV, both console routes, admin login + mutation, SCIM via gamja-edge-{data,control} rustls TLS -> mTLS; data/control isolation enforced; id-vault management rejected; metric > 0; plaintext rejected; gamja up/down lifecycle"
