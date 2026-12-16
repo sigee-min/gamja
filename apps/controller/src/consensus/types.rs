@@ -60,8 +60,8 @@ pub(super) struct ConsensusState {
     pub(super) leader_id: Option<ReplicaId>,
     pub(super) leader_addr: Option<Arc<str>>,
     pub(super) election_deadline: Instant,
-    pub(super) last_quorum_ack: Instant,
-    pub(super) last_leader_contact: Instant,
+    pub(super) last_quorum_ack_ms: u64,
+    pub(super) last_leader_contact_ms: u64,
     pub(super) ca_initialized: bool,
     pub(super) barrier_committed_term: Option<u64>,
 }

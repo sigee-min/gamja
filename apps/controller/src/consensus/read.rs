@@ -330,9 +330,7 @@ impl ConsensusEngine {
         let st = self.state.lock();
         match st.role {
             ConsensusRole::Leader => {
-                if st.last_quorum_ack.elapsed()
-                    > Duration::from_millis(self.config.election_timeout_min_ms)
-                {
+                if self.leader_lease_expired(st.last_quorum_ack_ms) {
                     drop(st);
                     self.step_down_quorum_lost();
                     return Err(ProposeError::NoQuorum(
@@ -346,9 +344,9 @@ impl ConsensusEngine {
                 ))
             }
             ConsensusRole::Follower => {
-                let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
+                let lease_window_ms = self.config.election_timeout_max_ms;
                 if let (Some(lid), Some(laddr)) = (st.leader_id, st.leader_addr.as_ref())
-                    && st.last_leader_contact.elapsed() <= lease_window
+                    && self.lease_elapsed_ms(st.last_leader_contact_ms) <= lease_window_ms
                 {
                     Ok((AuthorityTerm(st.current_term), lid, Arc::clone(laddr)))
                 } else {

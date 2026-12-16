@@ -95,9 +95,8 @@ impl ConsensusEngine {
             st.role = ConsensusRole::Follower;
             st.leader_id = Some(req.leader);
             st.leader_addr = Some(Arc::from(req.leader_addr.as_str()));
-            let now = Instant::now();
-            st.last_leader_contact = now;
-            st.election_deadline = now + random_election_timeout(&self.config);
+            st.last_leader_contact_ms = self.lease_now_ms();
+            st.election_deadline = Instant::now() + random_election_timeout(&self.config);
             meta.current_term
         };
 
@@ -131,6 +130,7 @@ impl QuorumReplica for ConsensusEngine {
         let reply = self.store.handle_replicate_batch(batch)?;
         if let ReplicateReply::Accepted { term, .. } = reply {
             let now = Instant::now();
+            let lease_now_ms = self.lease_now_ms();
             let leader_addr = self
                 .peers
                 .iter()
@@ -144,7 +144,7 @@ impl QuorumReplica for ConsensusEngine {
                 if leader_addr.is_some() {
                     st.leader_addr = leader_addr;
                 }
-                st.last_leader_contact = now;
+                st.last_leader_contact_ms = lease_now_ms;
                 st.election_deadline = now + random_election_timeout(&self.config);
             }
             let meta = self.store.raft_meta();

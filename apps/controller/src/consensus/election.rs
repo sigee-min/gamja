@@ -53,8 +53,7 @@ impl ConsensusEngine {
                     let lease_expired = {
                         let st = self.state.lock();
                         st.role == ConsensusRole::Leader
-                            && st.last_quorum_ack.elapsed()
-                                > Duration::from_millis(self.config.election_timeout_min_ms)
+                            && self.leader_lease_expired(st.last_quorum_ack_ms)
                     };
                     if lease_expired {
                         self.step_down_quorum_lost();
@@ -186,12 +185,12 @@ impl ConsensusEngine {
             if st.role != ConsensusRole::Candidate || st.current_term != term {
                 return;
             }
-            let now = Instant::now();
+            let now_ms = self.lease_now_ms();
             st.role = ConsensusRole::Leader;
             st.leader_id = Some(self.config.replica_id);
             st.leader_addr = Some(Arc::clone(&self.advertise_addr));
-            st.last_quorum_ack = now;
-            st.last_leader_contact = now;
+            st.last_quorum_ack_ms = now_ms;
+            st.last_leader_contact_ms = now_ms;
             st.barrier_committed_term = None;
         }
         // Start leader_grace_window (2 * heartbeat_interval) before running any failover checks.
@@ -343,7 +342,7 @@ impl ConsensusEngine {
                 && st.current_term == term.0
                 && self.store.raft_meta().current_term == term.0;
             if confirmed {
-                st.last_quorum_ack = Instant::now();
+                st.last_quorum_ack_ms = self.lease_now_ms();
             }
             confirmed
         };
