@@ -17,8 +17,8 @@ use contracts::{
     },
     branch_rpc::{StackBranchRpcReq, StackBranchRpcResp},
     branch_stack::{
-        CreateStackReq, ListStackReq, MemberService, MemberSpec, PageReq, STACK_SAGA_LEASE_MS,
-        StackAuthContext, StackBranchError, StackBranchPort, StackState,
+        CreateStackReq, DeleteStackReq, ListStackReq, MemberService, MemberSpec, PageReq,
+        STACK_SAGA_LEASE_MS, StackAuthContext, StackBranchError, StackBranchPort, StackState,
     },
     containers::{Create as CreateContainer, Directory, Kind as ContainerKind, UploadActivity},
     slab::SlabPort,
@@ -618,6 +618,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
                     MemberSpec::new(MemberService::Vector, "embeddings"),
                 ],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap();
@@ -796,6 +797,7 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
                 name: "snap-2".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "photos")],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap();
@@ -855,8 +857,12 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
     }
 
     // Delete both stacks -> zero leftover rows and zero leftover member branches.
-    fx.stack.delete(&ctx, "snap-1").unwrap();
-    fx.stack.delete(&ctx, "snap-2").unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name("snap-1"))
+        .unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name("snap-2"))
+        .unwrap();
     assert!(matches!(
         fx.stack.get(&ctx, "snap-1"),
         Err(StackBranchError::StackNotFound(_))
@@ -902,6 +908,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
                 name: "fault-step2".into(),
                 members: members.clone(),
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -922,7 +929,9 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
         fx.branch_router.list_branches(None).unwrap().is_empty(),
         "step-2 failure compensation must leave 0 member branches"
     );
-    fx.stack.delete(&ctx, "fault-step2").unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name("fault-step2"))
+        .unwrap();
 
     // Part B1: crash after step 1 -> process restart -> resumed to Ready by next `get` after 15s lease.
     let crashing_svc = StackBranchService::new(StackBranchDeps {
@@ -944,6 +953,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
                 name: "crash-get".into(),
                 members: members.clone(),
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -1027,6 +1037,7 @@ fn ac2_step2_fault_compensates_and_step1_crash_resumes_after_lease() {
                 name: "crash-tick".into(),
                 members,
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -1071,6 +1082,7 @@ fn ac3_concurrent_creates_same_name_exactly_one_succeeds() {
                     MemberSpec::new(MemberService::Table, "orders"),
                 ],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             };
             b.wait();
             svc.create(&ctx, req)
@@ -1156,6 +1168,7 @@ fn ac6_five_member_stack_touches_o_members_metadata_keys_and_copies_no_data() {
                         MemberSpec::new(MemberService::Vector, "vector-1"),
                     ],
                     as_of: AsOfPoint::Latest,
+                    creation_token: None,
                 },
             )
             .unwrap();
@@ -1391,6 +1404,7 @@ fn finding2_all_production_object_publication_paths_isolated_on_stack_branch() {
                 name: "pub-snap".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "pub-paths")],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap();
@@ -1585,6 +1599,7 @@ fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
                 name: name.into(),
                 members: members.into_values().collect(),
                 as_of: point,
+                creation_token: None,
             },
         );
         assert!(
@@ -1633,7 +1648,7 @@ fn timestamp_recovery_rechecks_only_unpinned_shards() -> Result<()> {
                 );
             }
         }
-        fx.stack.delete(&ctx, name)?;
+        fx.stack.delete(&ctx, DeleteStackReq::by_name(name))?;
         for shard in fx.router.shards().iter() {
             assert!(
                 shard
@@ -1706,6 +1721,7 @@ fn finding3_partial_anchor_crash_and_concurrent_main_writes_preserve_immutable_c
                     MemberSpec::new(MemberService::Table, "cut-ledger"),
                 ],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -1921,6 +1937,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
                         MemberSpec::new(MemberService::Table, "fence-orders"),
                     ],
                     as_of: AsOfPoint::Latest,
+                    creation_token: None,
                 },
             )
         })
@@ -1970,7 +1987,9 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
     // Part B: delete + recreate same name -> new `stack_id`, fresh `row_etag = 1`;
     // stale registry CAS with the OLD `stack_id` and `etag = 1` MUST be rejected!
     let old_stack_id = after.stack_id.clone();
-    fx.stack.delete(&ctx, "fenced-stack").unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name("fenced-stack"))
+        .unwrap();
     let recreated = fx
         .stack
         .create(
@@ -1979,6 +1998,7 @@ fn assert_lease_takeover_fences_worker(pause_before_anchor: bool) {
                 name: "fenced-stack".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "fence-photos")],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap();
@@ -2052,6 +2072,7 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
                     MemberSpec::new(MemberService::Vector, "comp-vecs"),
                 ],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -2072,7 +2093,10 @@ fn finding5_failed_compensation_deletion_persists_compensating_and_retries_after
     let west = StackAuthContext::new("alice", ctx.owner.clone(), "us-west-2");
     let missing = StackBranchError::StackNotFound(mid.name.clone());
     assert_eq!(fx.stack.get(&west, &mid.name), Err(missing.clone()));
-    assert_eq!(fx.stack.delete(&west, &mid.name), Err(missing));
+    assert_eq!(
+        fx.stack.delete(&west, DeleteStackReq::by_name(&mid.name)),
+        Err(missing)
+    );
     assert_eq!(
         fx.stack
             .registry
@@ -2216,6 +2240,7 @@ fn finding8_member_identity_persisted_and_verified_across_recovery() {
                     MemberSpec::new(MemberService::Table, "id-orders"),
                 ],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .unwrap_err();
@@ -2296,7 +2321,7 @@ fn historical_stack_cut_requires_retained_history_and_preserves_read_errors() ->
     assert!(!cuts[0].latest);
     let stack = create(ts)?;
     assert_eq!(stack.members[0].base_generation, generation);
-    fx.stack.delete(&ctx, "at-cut")?;
+    fx.stack.delete(&ctx, DeleteStackReq::by_name("at-cut"))?;
     // Force the storage reader through the corrupt generation path.
     store.commit_kv_ops(
         &[volume::KvOp::Put(BRANCH_MAIN_LAST_GEN, b"bad")],
@@ -2313,6 +2338,7 @@ fn scoped_req(name: &str) -> CreateStackReq {
         name: name.into(),
         members: vec![MemberSpec::new(MemberService::S3, "scope-photos")],
         as_of: AsOfPoint::Latest,
+        creation_token: None,
     }
 }
 
@@ -2327,6 +2353,7 @@ fn crashing_stack(fx: &K4Fixture) -> StackBranchService {
 
 thread_local! {
     pub(super) static BEFORE_PLAN_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(super) static BEFORE_DELETE_CLAIM: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
     pub(super) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WRITES: std::cell::RefCell<Vec<(bool, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -2523,7 +2550,8 @@ fn compact_checkpoints_survive_reopen_and_replay_without_plan_writes() {
                 CreateStackReq {
                     name: name.into(),
                     members: members.clone(),
-                    as_of: AsOfPoint::Latest
+                    as_of: AsOfPoint::Latest,
+                    creation_token: None,
                 }
             )
             .is_err()
@@ -2569,7 +2597,9 @@ fn compact_checkpoints_survive_reopen_and_replay_without_plan_writes() {
             reg.cas_update(&stale, ready.row_etag),
             Err(StackBranchError::StackBusy { .. })
         ));
-        fx.stack.delete(&ctx, name).unwrap();
+        fx.stack
+            .delete(&ctx, DeleteStackReq::by_name(name))
+            .unwrap();
         for part in [StackPlanPart::Members, StackPlanPart::Cuts] {
             let resp = fx
                 .table_router
@@ -2710,7 +2740,10 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     for denied in [&west, &other, &foreign] {
         let absent = StackBranchError::StackNotFound(name.into());
         assert_eq!(fx.stack.get(denied, name), Err(absent.clone()));
-        assert_eq!(fx.stack.delete(denied, name), Err(absent));
+        assert_eq!(
+            fx.stack.delete(denied, DeleteStackReq::by_name(name)),
+            Err(absent)
+        );
         assert!(
             fx.stack
                 .list(denied, ListStackReq::default())
@@ -2729,7 +2762,9 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
         Err(StackBranchError::StackExists(name.into()))
     );
     let stale = reg.get(&east, name).unwrap().unwrap();
-    crashing.delete(&east, name).unwrap_err();
+    crashing
+        .delete(&east, DeleteStackReq::by_name(name))
+        .unwrap_err();
     let deleting = reg.get(&east, name).unwrap().unwrap();
     assert_eq!(deleting.stack.state, StackState::Deleting);
     assert_eq!(deleting.lease_epoch, stale.lease_epoch + 1);
@@ -2740,7 +2775,7 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     ));
     fx.clock.advance(STACK_SAGA_LEASE_MS - 1);
     assert_eq!(
-        fx.stack.delete(&east, name),
+        fx.stack.delete(&east, DeleteStackReq::by_name(name)),
         Err(StackBranchError::StackBusy {
             state: StackState::Deleting
         })
@@ -2748,7 +2783,10 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
     fx.clock.advance(1);
     let absent = StackBranchError::StackNotFound(name.into());
     assert_eq!(fx.stack.get(&west, name), Err(absent.clone()));
-    assert_eq!(fx.stack.delete(&west, name), Err(absent.clone()));
+    assert_eq!(
+        fx.stack.delete(&west, DeleteStackReq::by_name(name)),
+        Err(absent.clone())
+    );
     assert_eq!(
         reg.get(&east, name).unwrap().unwrap().row_etag,
         deleting.row_etag
@@ -2777,7 +2815,9 @@ fn expired_foreign_stack_is_absent_before_recovery_or_delete() {
         ));
     }
     assert_eq!(fx.stack.get(&west, name).unwrap(), recreated);
-    fx.stack.delete(&west, name).unwrap();
+    fx.stack
+        .delete(&west, DeleteStackReq::by_name(name))
+        .unwrap();
     check_cleanup(&recreated);
     assert!(reg.get(&west, name).unwrap().is_none());
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
@@ -3208,7 +3248,10 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
             .unwrap();
         let missing = StackBranchError::StackNotFound(name.into());
         assert_eq!(fx.stack.get(&ctx, name), Err(missing.clone()));
-        assert_eq!(fx.stack.delete(&ctx, name), Err(missing));
+        assert_eq!(
+            fx.stack.delete(&ctx, DeleteStackReq::by_name(name)),
+            Err(missing)
+        );
         assert!(
             fx.stack
                 .list(&ctx, ListStackReq::default())
@@ -3226,7 +3269,9 @@ fn explicit_empty_region_never_matches_missing_or_malformed_scope() {
             return_values: ReturnValues::None,
         })
         .unwrap();
-    fx.stack.delete(&ctx, name).unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name(name))
+        .unwrap();
     assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
 }
 
@@ -3296,7 +3341,7 @@ fn recovery_preserves_query_failure_and_services_later_states() -> Result<()> {
     let ctx = alice_ctx();
     fx.stack.create(&ctx, scoped_req("remove"))?;
     crash_service(&fx, |p| matches!(p, SagaFaultPoint::DeleteMember(..)))
-        .delete(&ctx, "remove")
+        .delete(&ctx, DeleteStackReq::by_name("remove"))
         .unwrap_err();
     crashing_stack(&fx)
         .create(&ctx, scoped_req("resume"))
@@ -3439,6 +3484,7 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
         name: name.into(),
         members: vec![MemberSpec::new(MemberService::S3, "lease-source")],
         as_of: AsOfPoint::Latest,
+        creation_token: None,
     };
     assert!(!super::lease_expired(0, STACK_SAGA_LEASE_MS - 1));
     assert!(
@@ -3483,7 +3529,9 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
     assert_eq!(fx.stack.reconcile_once().unwrap().resumed_creating, 0);
     fx.clock.advance(STACK_SAGA_LEASE_MS);
     assert_eq!(fx.stack.reconcile_once().unwrap().resumed_creating, 1);
-    fx.stack.delete(&ctx, name).unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name(name))
+        .unwrap();
     // The branch exists on disk while the checkpoint still says step zero.
     assert!(
         crash_service(&fx, |p| matches!(p, SagaFaultPoint::MemberCreated))
@@ -3497,7 +3545,9 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
     let replayed = fx.stack.get(&ctx, name).unwrap();
     assert_eq!(replayed.state, StackState::Ready);
     assert_eq!(replayed.members[0].branch_id, pending.members[0].branch_id);
-    fx.stack.delete(&ctx, name).unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name(name))
+        .unwrap();
     assert!(
         crash_service(&fx, |p| matches!(p, SagaFaultPoint::Released))
             .create(&ctx, req())
@@ -3508,7 +3558,7 @@ fn lease_boundary_renewal_and_restart_at_claim_release_and_delete() {
     assert_eq!(fx.stack.get(&ctx, name).unwrap().state, StackState::Ready);
     assert!(
         crash_service(&fx, |p| matches!(p, SagaFaultPoint::DeleteMember(..)))
-            .delete(&ctx, name)
+            .delete(&ctx, DeleteStackReq::by_name(name))
             .is_err()
     );
     fx.reopen_clean();
@@ -3528,7 +3578,9 @@ fn registry_writes_guard_revision_epoch_and_reused_name() {
     fx.create_bucket("scope-photos");
     let name = "registry-reuse";
     let old = fx.stack.create(&ctx, scoped_req(name)).unwrap();
-    fx.stack.delete(&ctx, name).unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name(name))
+        .unwrap();
     assert!(
         crash_service(&fx, |p| matches!(p, SagaFaultPoint::Claimed))
             .create(&ctx, scoped_req(name))
@@ -3571,7 +3623,9 @@ fn registry_writes_guard_revision_epoch_and_reused_name() {
     reg.takeover(&mut row, fx.clock.now_ms()).unwrap();
     fx.clock.advance(STACK_SAGA_LEASE_MS);
     assert_eq!(fx.stack.reconcile_once().unwrap().resumed_creating, 1);
-    fx.stack.delete(&ctx, name).unwrap();
+    fx.stack
+        .delete(&ctx, DeleteStackReq::by_name(name))
+        .unwrap();
     assert!(reg.get(&ctx, name).unwrap().is_none());
 }
 
@@ -3584,13 +3638,15 @@ fn delete_between_checkpoint_and_plan_reads_skips_only_stale_incarnations() {
         name: name.into(),
         members: vec![MemberSpec::new(MemberService::S3, "plan-source")],
         as_of: AsOfPoint::Latest,
+        creation_token: None,
     };
     let ctx = alice_ctx();
     let old = fx.stack.create(&ctx, request("alpha")).unwrap();
     let live = fx.stack.create(&ctx, request("beta")).unwrap();
     let svc = fx.stack.clone();
     BEFORE_PLAN_READ.set(Some(Box::new(move || {
-        svc.delete(&alice_ctx(), "alpha").unwrap();
+        svc.delete(&alice_ctx(), DeleteStackReq::by_name("alpha"))
+            .unwrap();
         svc.create(&alice_ctx(), request("alpha")).unwrap();
     })));
     let page = fx
@@ -3603,7 +3659,8 @@ fn delete_between_checkpoint_and_plan_reads_skips_only_stale_incarnations() {
 
     let svc = fx.stack.clone();
     BEFORE_PLAN_READ.set(Some(Box::new(move || {
-        svc.delete(&alice_ctx(), "alpha").unwrap()
+        svc.delete(&alice_ctx(), DeleteStackReq::by_name("alpha"))
+            .unwrap()
     })));
     assert!(matches!(
         fx.stack.get(&ctx, "alpha"),
@@ -4476,4 +4533,343 @@ fn branch_slot_embedded_delete_resumes_from_fence_and_removed_frame() -> Result<
         assert!(matches!(store(&fx).get_branch(&id), Err(Error::NotFound)));
     }
     Ok(())
+}
+
+#[test]
+fn creation_token_replays_exact_request_and_rejects_mismatches() {
+    let mut fx = K4Fixture::open_new(1_700_000_200_000);
+    let ds_a = fx.create_bucket("tok-a");
+    fx.create_bucket("tok-b");
+    let ctx = alice_ctx();
+    let west = StackAuthContext::new("alice", ctx.owner.clone(), "us-west-2");
+    let other_owner = StackAuthContext::new(
+        "bob",
+        contracts::branch::BranchOwner::parse("v1 https://issuer.test root sub bob").unwrap(),
+        "us-east-1",
+    );
+
+    // 1. Latest create with token persists token atomically and replays on exact match.
+    let members = vec![
+        MemberSpec::new(MemberService::S3, "tok-a"),
+        MemberSpec::new(MemberService::S3, "tok-b"),
+    ];
+    let created = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(created.state, StackState::Ready);
+    fx.reopen_clean();
+    let persisted = fx.stack.registry.get(&ctx, "tok-latest").unwrap().unwrap();
+    assert_eq!(persisted.creation_token.as_deref(), Some("tok-1"));
+
+    // Same scope, token, and immutable request (even with unsorted members) returns original stack_id.
+    let replayed = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: vec![
+                    MemberSpec::new(MemberService::S3, "tok-b"),
+                    MemberSpec::new(MemberService::S3, "tok-a"),
+                ],
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(replayed.stack_id, created.stack_id);
+
+    // Any difference in token, members, as_of, or authorized scope is a conflict.
+    for (caller, bad_req) in [
+        (
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-other".into()),
+            },
+        ),
+        (
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+                creation_token: None,
+            },
+        ),
+        (
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        ),
+        (
+            &ctx,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::TimestampMs(created.as_of_ms),
+                creation_token: Some("tok-1".into()),
+            },
+        ),
+        (
+            &west,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        ),
+        (
+            &other_owner,
+            CreateStackReq {
+                name: "tok-latest".into(),
+                members: members.clone(),
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        ),
+    ] {
+        assert_eq!(
+            fx.stack.create(caller, bad_req),
+            Err(StackBranchError::StackExists("tok-latest".into()))
+        );
+    }
+
+    // 2. TimestampMs create replays only for the exact same TimestampMs.
+    let shard_a = fx.router.shard_for_dataset_healthy(ds_a).unwrap();
+    shard_a
+        .user_objects()
+        .put_object_bytes(ds_a, "k", b"v1", ObjectCondition::Any, &[])
+        .unwrap();
+    let ts1 = fx.clock.now_ms();
+    shard_a.branch_store().record_timestamp(ts1).unwrap();
+    fx.clock.advance(1_000);
+    let ts2 = fx.clock.now_ms();
+    shard_a.branch_store().record_timestamp(ts2).unwrap();
+
+    let hist = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-ts".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                as_of: AsOfPoint::TimestampMs(ts1),
+                creation_token: Some("tok-ts-1".into()),
+            },
+        )
+        .unwrap();
+    let hist_replay = fx
+        .stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-ts".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                as_of: AsOfPoint::TimestampMs(ts1),
+                creation_token: Some("tok-ts-1".into()),
+            },
+        )
+        .unwrap();
+    assert_eq!(hist_replay.stack_id, hist.stack_id);
+    for wrong_as_of in [AsOfPoint::TimestampMs(ts2), AsOfPoint::Latest] {
+        assert_eq!(
+            fx.stack.create(
+                &ctx,
+                CreateStackReq {
+                    name: "tok-ts".into(),
+                    members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                    as_of: wrong_as_of,
+                    creation_token: Some("tok-ts-1".into()),
+                },
+            ),
+            Err(StackBranchError::StackExists("tok-ts".into()))
+        );
+    }
+
+    // 3. A live row created with no token never replays for any token.
+    fx.stack
+        .create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-none".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                as_of: AsOfPoint::Latest,
+                creation_token: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        fx.stack.create(
+            &ctx,
+            CreateStackReq {
+                name: "tok-none".into(),
+                members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+                as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
+            },
+        ),
+        Err(StackBranchError::StackExists("tok-none".into()))
+    );
+
+    // 4. Interrupted Creating row resumes to Ready with the original stack_id on token replay.
+    let resume_req = CreateStackReq {
+        name: "tok-resume".into(),
+        members: vec![MemberSpec::new(MemberService::S3, "tok-a")],
+        as_of: AsOfPoint::Latest,
+        creation_token: Some("tok-resume-1".into()),
+    };
+    assert!(
+        crash_service(&fx, |p| matches!(p, SagaFaultPoint::CreateMember(0, _)))
+            .create(&ctx, resume_req.clone())
+            .is_err()
+    );
+    let pending = fx.stack.registry.get(&ctx, "tok-resume").unwrap().unwrap();
+    assert_eq!(pending.stack.state, StackState::Creating);
+    assert_eq!(pending.creation_token.as_deref(), Some("tok-resume-1"));
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+    let recovered = fx.stack.create(&ctx, resume_req).unwrap();
+    assert_eq!(recovered.state, StackState::Ready);
+    assert_eq!(recovered.stack_id, pending.stack.stack_id);
+}
+
+#[test]
+fn conditional_delete_enforces_expected_stack_id_in_cas_and_resumption() {
+    let fx = K4Fixture::open_new(1_700_000_300_000);
+    fx.create_bucket("cond-a");
+    fx.create_bucket("cond-b");
+    let ctx = alice_ctx();
+    let make_req = || CreateStackReq {
+        name: "cond-del".into(),
+        members: vec![
+            MemberSpec::new(MemberService::S3, "cond-a"),
+            MemberSpec::new(MemberService::S3, "cond-b"),
+        ],
+        as_of: AsOfPoint::Latest,
+        creation_token: None,
+    };
+
+    let first = fx.stack.create(&ctx, make_req()).unwrap();
+    assert_eq!(
+        fx.stack
+            .delete(&ctx, DeleteStackReq::expected("cond-del", "wrong-stack-id")),
+        Err(StackBranchError::StackIdMismatch {
+            name: "cond-del".into(),
+            expected: "wrong-stack-id".into(),
+            actual: first.stack_id.clone(),
+        })
+    );
+    assert_eq!(
+        fx.stack.get(&ctx, "cond-del").unwrap().stack_id,
+        first.stack_id
+    );
+
+    // Replace the branch between lookup and the CAS moving the row to Deleting.
+    let svc = fx.stack.clone();
+    let replacement_id = Arc::new(parking_lot::Mutex::new(String::new()));
+    let captured = replacement_id.clone();
+    BEFORE_DELETE_CLAIM.set(Some(Box::new(move || {
+        svc.delete(&alice_ctx(), DeleteStackReq::by_name("cond-del"))
+            .unwrap();
+        let replacement = svc.create(&alice_ctx(), make_req()).unwrap();
+        *captured.lock() = replacement.stack_id;
+    })));
+    let err = fx
+        .stack
+        .delete(&ctx, DeleteStackReq::expected("cond-del", &first.stack_id))
+        .unwrap_err();
+    let second_id = replacement_id.lock().clone();
+    assert_ne!(second_id, first.stack_id);
+    assert_eq!(
+        err,
+        StackBranchError::StackIdMismatch {
+            name: "cond-del".into(),
+            expected: first.stack_id.clone(),
+            actual: second_id.clone(),
+        }
+    );
+    let intact = fx.stack.get(&ctx, "cond-del").unwrap();
+    assert_eq!(intact.stack_id, second_id);
+    assert_eq!(intact.state, StackState::Ready);
+    for member in &intact.members {
+        assert!(
+            fx.branch_router
+                .get_branch(&member.branch_id)
+                .unwrap()
+                .is_some(),
+            "replacement member branch {} must remain intact",
+            member.branch_id
+        );
+    }
+
+    // Interrupt Deleting mid-cleanup; retries must still check expected_stack_id in the CAS.
+    assert!(
+        crash_service(&fx, |p| matches!(p, SagaFaultPoint::DeleteMember(0, _)))
+            .delete(&ctx, DeleteStackReq::expected("cond-del", &second_id))
+            .is_err()
+    );
+    let deleting = fx.stack.registry.get(&ctx, "cond-del").unwrap().unwrap();
+    assert_eq!(deleting.stack.state, StackState::Deleting);
+    assert_eq!(deleting.stack.stack_id, second_id);
+    fx.clock.advance(STACK_SAGA_LEASE_MS + 1);
+
+    // Stale expected_stack_id cannot resume cleanup of second_id.
+    assert_eq!(
+        fx.stack
+            .delete(&ctx, DeleteStackReq::expected("cond-del", &first.stack_id)),
+        Err(StackBranchError::StackIdMismatch {
+            name: "cond-del".into(),
+            expected: first.stack_id.clone(),
+            actual: second_id.clone(),
+        })
+    );
+    assert_eq!(
+        fx.stack
+            .registry
+            .get(&ctx, "cond-del")
+            .unwrap()
+            .unwrap()
+            .row_etag,
+        deleting.row_etag
+    );
+
+    // Matching expected_stack_id resumes and finishes cleanup of second_id.
+    fx.stack
+        .delete(&ctx, DeleteStackReq::expected("cond-del", &second_id))
+        .unwrap();
+    assert_eq!(
+        fx.stack
+            .delete(&ctx, DeleteStackReq::expected("cond-del", &second_id)),
+        Err(StackBranchError::StackNotFound("cond-del".into()))
+    );
+    assert!(fx.branch_router.list_branches(None).unwrap().is_empty());
+
+    // Delete absent between lookup and CAS reports StackNotFound (idempotent no-op for caller).
+    let third = fx.stack.create(&ctx, make_req()).unwrap();
+    let svc = fx.stack.clone();
+    BEFORE_DELETE_CLAIM.set(Some(Box::new(move || {
+        svc.delete(&alice_ctx(), DeleteStackReq::by_name("cond-del"))
+            .unwrap();
+    })));
+    assert_eq!(
+        fx.stack
+            .delete(&ctx, DeleteStackReq::expected("cond-del", &third.stack_id)),
+        Err(StackBranchError::StackNotFound("cond-del".into()))
+    );
 }

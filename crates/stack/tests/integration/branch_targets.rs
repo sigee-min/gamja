@@ -727,9 +727,17 @@ struct Faults {
     fail_journal_stack_branch_owned: Arc<Mutex<bool>>,
     fail_apply_before_start: Arc<Mutex<bool>>,
     fail_delete_stack_branch: Arc<Mutex<bool>>,
+    replace_branch_before_delete: Arc<Mutex<Option<String>>>,
     fail_journal_stack_branch_cleared: Arc<Mutex<bool>>,
     fail_delete_deployment: Arc<Mutex<bool>>,
     fail_delete_id_once: Arc<Mutex<Option<PhysicalId>>>,
+}
+
+#[derive(Clone)]
+struct StoredBranch {
+    stack: StackRef,
+    creation_token: Option<String>,
+    as_of: contracts::branch::AsOfPoint,
 }
 
 #[derive(Clone)]
@@ -737,7 +745,8 @@ struct InMemoryDeployClient {
     state: InMemoryStackState,
     cluster: Arc<FakeCluster>,
     drivers: DriverRegistry,
-    branches: Arc<Mutex<BTreeMap<String, StackRef>>>,
+    branches: Arc<Mutex<BTreeMap<String, StoredBranch>>>,
+    last_create_req: Arc<Mutex<Option<CreateStackReq>>>,
     calls: Arc<AtomicUsize>,
     branch_creates: Arc<AtomicUsize>,
     next_branch_id: Arc<AtomicUsize>,
@@ -754,11 +763,30 @@ impl InMemoryDeployClient {
             cluster,
             drivers,
             branches: Arc::default(),
+            last_create_req: Arc::default(),
             calls: Arc::default(),
             branch_creates: Arc::default(),
             next_branch_id: Arc::new(AtomicUsize::new(1)),
             faults: Faults::default(),
         }
+    }
+
+    fn insert_branch(
+        &self,
+        name: &str,
+        stack_id: &str,
+        members: &[MemberSpec],
+        creation_token: Option<String>,
+        as_of: contracts::branch::AsOfPoint,
+    ) {
+        self.branches.lock().insert(
+            name.to_owned(),
+            StoredBranch {
+                stack: fake_stack_ref_with_id(name, stack_id, members),
+                creation_token,
+                as_of,
+            },
+        );
     }
 
     async fn deploy_main(&self, stack: &ValidatedStack) -> DeploymentRecord {
@@ -860,11 +888,12 @@ impl BranchDeployClient for InMemoryDeployClient {
 
     async fn get_stack_branch(&self, name: &str) -> Result<Option<StackRef>, StackBranchError> {
         self.calls.fetch_add(1, SeqCst);
-        Ok(self.branches.lock().get(name).cloned())
+        Ok(self.branches.lock().get(name).map(|b| b.stack.clone()))
     }
 
     async fn create_stack_branch(&self, req: CreateStackReq) -> Result<StackRef, StackBranchError> {
         self.calls.fetch_add(1, SeqCst);
+        *self.last_create_req.lock() = Some(req.clone());
         {
             let mut fail = self.faults.fail_before_create_stack_branch.lock();
             if *fail {
@@ -876,22 +905,56 @@ impl BranchDeployClient for InMemoryDeployClient {
         }
         if let Some(foreign_id) = self.faults.race_foreign_before_create.lock().take() {
             let foreign = fake_stack_ref_with_id(&req.name, &foreign_id, &req.members);
-            self.branches.lock().insert(req.name.clone(), foreign);
+            self.branches.lock().insert(
+                req.name.clone(),
+                StoredBranch {
+                    stack: foreign,
+                    creation_token: Some("other-intent-token".into()),
+                    as_of: req.as_of,
+                },
+            );
+            return Err(StackBranchError::StackExists(req.name));
+        }
+        let mut sorted_req = req.members.clone();
+        sorted_req.sort();
+        let mut map = self.branches.lock();
+        if let Some(existing) = map.get(&req.name) {
+            let mut existing_specs: Vec<MemberSpec> = existing
+                .stack
+                .members
+                .iter()
+                .map(|m| MemberSpec::new(m.service, &m.resource))
+                .collect();
+            existing_specs.sort();
+            if req.creation_token.is_some()
+                && existing.creation_token == req.creation_token
+                && existing_specs == sorted_req
+                && existing.as_of == req.as_of
+            {
+                return Ok(existing.stack.clone());
+            }
             return Err(StackBranchError::StackExists(req.name));
         }
         self.branch_creates.fetch_add(1, SeqCst);
-        let mut map = self.branches.lock();
-        if map.contains_key(&req.name) {
-            return Err(StackBranchError::StackExists(req.name));
-        }
         let seq = self.next_branch_id.fetch_add(1, SeqCst);
         let stack_id = format!("01JBRANCHTEST{seq:013}");
-        let created = fake_stack_ref_with_id(&req.name, &stack_id, &req.members);
-        map.insert(req.name, created.clone());
+        let created = fake_stack_ref_with_id(&req.name, &stack_id, &sorted_req);
+        map.insert(
+            req.name,
+            StoredBranch {
+                stack: created.clone(),
+                creation_token: req.creation_token,
+                as_of: req.as_of,
+            },
+        );
         Ok(created)
     }
 
-    async fn delete_stack_branch(&self, name: &str) -> Result<(), StackBranchError> {
+    async fn delete_stack_branch(
+        &self,
+        name: &str,
+        expected_stack_id: &str,
+    ) -> Result<(), StackBranchError> {
         self.calls.fetch_add(1, SeqCst);
         let mut fail = self.faults.fail_delete_stack_branch.lock();
         if *fail {
@@ -901,11 +964,39 @@ impl BranchDeployClient for InMemoryDeployClient {
             ));
         }
         drop(fail);
-        self.branches
-            .lock()
-            .remove(name)
-            .map(|_| ())
-            .ok_or_else(|| StackBranchError::StackNotFound(name.to_owned()))
+        let mut map = self.branches.lock();
+        if let Some(replacement_id) = self.faults.replace_branch_before_delete.lock().take() {
+            let members: Vec<MemberSpec> = map
+                .get(name)
+                .map(|b| {
+                    b.stack
+                        .members
+                        .iter()
+                        .map(|m| MemberSpec::new(m.service, &m.resource))
+                        .collect()
+                })
+                .unwrap_or_default();
+            map.insert(
+                name.to_owned(),
+                StoredBranch {
+                    stack: fake_stack_ref_with_id(name, &replacement_id, &members),
+                    creation_token: Some("replacement-token".into()),
+                    as_of: contracts::branch::AsOfPoint::Latest,
+                },
+            );
+        }
+        let Some(existing) = map.get(name) else {
+            return Err(StackBranchError::StackNotFound(name.to_owned()));
+        };
+        if existing.stack.stack_id != expected_stack_id {
+            return Err(StackBranchError::StackIdMismatch {
+                name: name.to_owned(),
+                expected: expected_stack_id.to_owned(),
+                actual: existing.stack.stack_id.clone(),
+            });
+        }
+        map.remove(name);
+        Ok(())
     }
 
     async fn plan_target(
@@ -1248,9 +1339,12 @@ code = { bucket = "code", key = "worker.zip" }
     )
     .unwrap();
     let foreign_id = "01JFOREIGNBRANCH0000000001";
-    client.branches.lock().insert(
-        "shop--pr-1".into(),
-        fake_stack_ref_with_id("shop--pr-1", foreign_id, &members),
+    client.insert_branch(
+        "shop--pr-1",
+        foreign_id,
+        &members,
+        None,
+        contracts::branch::AsOfPoint::Latest,
     );
 
     let err = plan_branch(&client, &shop_spec, &branch, "cli", &opts)
@@ -1280,7 +1374,13 @@ code = { bucket = "code", key = "worker.zip" }
     );
     // Foreign branch untouched and no deployment record created.
     assert_eq!(
-        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
         foreign_id
     );
     let rec_absent = client
@@ -1305,7 +1405,13 @@ code = { bucket = "code", key = "worker.zip" }
         }
     );
     assert_eq!(
-        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
         foreign_id
     );
 
@@ -1342,7 +1448,9 @@ code = { bucket = "code", key = "worker.zip" }
     client.branches.lock().remove("shop--pr-1");
 
     // 4. Crash safety at EVERY deploy step:
-    //    (a) Crash after writing PendingCreate, before create_stack_branch.
+    //    (a) Case b: Interrupt after PendingCreate intent is saved and before create reaches
+    //        the server; another intent creates a branch with the SAME name and members.
+    //        The rerun MUST refuse it (never adopt by name or members).
     let creates_before = client.branch_creates.load(SeqCst);
     *client.faults.fail_before_create_stack_branch.lock() = true;
     let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
@@ -1350,25 +1458,88 @@ code = { bucket = "code", key = "worker.zip" }
         .unwrap_err();
     assert!(matches!(err, DeployError::Branch(_)));
     let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
-    assert!(matches!(
-        client.state.load(&branch_target).await.unwrap().stack_branch(),
-        Some(StackBranchBinding::PendingCreate { name, .. }) if name == "shop--pr-1"
-    ));
+    let first_token = match client
+        .state
+        .load(&branch_target)
+        .await
+        .unwrap()
+        .stack_branch()
+    {
+        Some(StackBranchBinding::PendingCreate {
+            name,
+            creation_token,
+            ..
+        }) if name == "shop--pr-1" => creation_token.clone(),
+        other => panic!("expected PendingCreate, got {other:?}"),
+    };
     assert!(!client.branches.lock().contains_key("shop--pr-1"));
 
-    //    (b) Re-run deploy_branch, now crashing AFTER create_stack_branch succeeds and BEFORE
-    //        recording StackBranchOwned (stack_id).
+    // Another intent creates the same name and members with a different token.
+    let other_intent_id = "01JOTHERINTENT000000000009";
+    client.insert_branch(
+        "shop--pr-1",
+        other_intent_id,
+        &members,
+        Some("different-intent-token".into()),
+        contracts::branch::AsOfPoint::Latest,
+    );
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::MissingRecordedStackId {
+                live_stack_id: other_intent_id.into(),
+            },
+        }
+    );
+    assert_eq!(
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
+        other_intent_id
+    );
+    // Clean up the foreign branch; next deploy must mint a fresh creation token.
+    client.branches.lock().remove("shop--pr-1");
+
+    //    (b) Case a: Interrupt after PendingCreate is saved and after our create succeeds,
+    //        before StackBranchOwned (stack_id) is journaled.
     *client.faults.fail_journal_stack_branch_owned.lock() = true;
     let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
         .await
         .unwrap_err();
     assert!(matches!(err, DeployError::State(_)));
     assert_eq!(client.branch_creates.load(SeqCst), creates_before + 1);
+    let second_token = match client
+        .state
+        .load(&branch_target)
+        .await
+        .unwrap()
+        .stack_branch()
+    {
+        Some(StackBranchBinding::PendingCreate {
+            name,
+            creation_token,
+            ..
+        }) if name == "shop--pr-1" => creation_token.clone(),
+        other => panic!("expected PendingCreate, got {other:?}"),
+    };
+    assert_ne!(
+        second_token, first_token,
+        "fresh intent must mint a new creation token"
+    );
     let created_id = client
         .branches
         .lock()
         .get("shop--pr-1")
         .unwrap()
+        .stack
         .stack_id
         .clone();
     // Still PendingCreate (no recorded stack_id yet): destroy_branch MUST refuse!
@@ -1386,9 +1557,9 @@ code = { bucket = "code", key = "worker.zip" }
     );
     assert!(client.branches.lock().contains_key("shop--pr-1"));
 
-    //    (c) Re-run deploy_branch: recovers PendingCreate by adopting our created_id (without
-    //        calling create_stack_branch again), then crashes AFTER recording Owned and BEFORE
-    //        apply_target starts.
+    //    (c) Re-run deploy_branch: replays create with the persisted creation_token and as_of,
+    //        recovers our exact created_id without creating a second stack branch, then crashes
+    //        AFTER recording Owned and BEFORE apply_target starts.
     *client.faults.fail_apply_before_start.lock() = true;
     let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
         .await
@@ -1397,7 +1568,17 @@ code = { bucket = "code", key = "worker.zip" }
     assert_eq!(
         client.branch_creates.load(SeqCst),
         creates_before + 1,
-        "crash recovery must not create a second stack branch"
+        "token replay recovery must not create a second stack branch"
+    );
+    assert_eq!(
+        client
+            .last_create_req
+            .lock()
+            .as_ref()
+            .unwrap()
+            .creation_token
+            .as_deref(),
+        Some(second_token.as_str())
     );
     assert_eq!(
         client
@@ -1424,9 +1605,12 @@ code = { bucket = "code", key = "worker.zip" }
     // 5. destroy_branch & deploy_branch refuse when live stack_id differs from recorded stack_id,
     //    BEFORE deleting any branch-local resource.
     let different_id = "01JDIFFERENTOWNER000000003";
-    client.branches.lock().insert(
-        "shop--pr-1".into(),
-        fake_stack_ref_with_id("shop--pr-1", different_id, &members),
+    client.insert_branch(
+        "shop--pr-1",
+        different_id,
+        &members,
+        Some("different-owner".into()),
+        contracts::branch::AsOfPoint::Latest,
     );
     let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
         .await
@@ -1460,7 +1644,13 @@ code = { bucket = "code", key = "worker.zip" }
         branch_fn_ids_before
     );
     assert_eq!(
-        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
         different_id
     );
 
@@ -1510,15 +1700,24 @@ code = { bucket = "code", key = "worker.zip" }
         branch_fn_ids_before
     );
     assert_eq!(
-        client.branches.lock().get("shop--pr-1").unwrap().stack_id,
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
         different_id
     );
 
-    // 7. Restore matching stack_id on both record and live branch; verify crash recovery on
-    //    StackBranchCleared and delete_deployment, followed by a complete no-op second destroy.
-    client.branches.lock().insert(
-        "shop--pr-1".into(),
-        fake_stack_ref_with_id("shop--pr-1", &created_id, &members),
+    // 7. Replace the branch BETWEEN lookup and delete: stale conditional delete MUST fail,
+    //    leaving the replacement intact and keeping the deployment record for reconciliation.
+    client.insert_branch(
+        "shop--pr-1",
+        &created_id,
+        &members,
+        Some(second_token.clone()),
+        contracts::branch::AsOfPoint::Latest,
     );
     let lease = client
         .state
@@ -1542,6 +1741,56 @@ code = { bucket = "code", key = "worker.zip" }
         .release_lease(&branch_target, &lease)
         .await
         .unwrap();
+
+    let replacement_id = "01JREPLACEMENT000000000004";
+    *client.faults.replace_branch_before_delete.lock() = Some(replacement_id.into());
+    let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::StackBranchOwnership {
+            name: "shop--pr-1".into(),
+            reason: StackBranchOwnershipError::StackIdMismatch {
+                recorded_stack_id: created_id.clone(),
+                live_stack_id: replacement_id.into(),
+            },
+        }
+    );
+    assert_eq!(
+        client
+            .branches
+            .lock()
+            .get("shop--pr-1")
+            .unwrap()
+            .stack
+            .stack_id,
+        replacement_id,
+        "replacement branch must remain intact after stale delete mismatch"
+    );
+    assert_eq!(
+        client
+            .state
+            .load(&branch_target)
+            .await
+            .unwrap()
+            .stack_branch(),
+        Some(&StackBranchBinding::Owned {
+            name: "shop--pr-1".into(),
+            stack_id: created_id.clone(),
+        }),
+        "deployment record must be preserved after conditional delete mismatch"
+    );
+
+    // 8. Restore matching stack_id on live branch; verify crash recovery on
+    //    StackBranchCleared and delete_deployment, followed by a complete no-op second destroy.
+    client.insert_branch(
+        "shop--pr-1",
+        &created_id,
+        &members,
+        Some(second_token),
+        contracts::branch::AsOfPoint::Latest,
+    );
 
     *client.faults.fail_journal_stack_branch_cleared.lock() = true;
     let err = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
@@ -1587,4 +1836,70 @@ code = { bucket = "code", key = "worker.zip" }
     assert!(noop.apply.is_none());
     assert!(!noop.stack_branch_deleted);
     assert!(!noop.deployment_deleted);
+}
+
+#[tokio::test]
+async fn pending_create_retry_resends_persisted_as_of_and_rejects_unmatched_token() {
+    let client = InMemoryDeployClient::new();
+    let opts = ResolverOptions::default();
+    let shop_spec = validated(fixture_spec());
+    client.deploy_main(&shop_spec).await;
+    let branch = BranchName::parse("pr-2").unwrap();
+    let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
+    let members = collect_branch_members(
+        &shop_spec,
+        &client
+            .state
+            .load(&StackTarget::new(ACCOUNT, "shop", "main"))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let pinned_as_of = contracts::branch::AsOfPoint::TimestampMs(1_700_000_123_456);
+    let token = "pinned-create-token-1".to_owned();
+    let original_id = "01JPINNEDASOF0000000000001";
+
+    // Simulate a crash after saving a TimestampMs PendingCreate intent and creating on the server.
+    let lease = client
+        .state
+        .acquire_lease(&branch_target, "cli", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
+        .await
+        .unwrap();
+    client
+        .state
+        .journal(
+            &branch_target,
+            &lease,
+            JournalEntry::StackBranchPendingCreate {
+                name: "shop--pr-2".into(),
+                creation_token: token.clone(),
+                as_of: pinned_as_of,
+            },
+        )
+        .await
+        .unwrap();
+    client
+        .state
+        .release_lease(&branch_target, &lease)
+        .await
+        .unwrap();
+    client.insert_branch(
+        "shop--pr-2",
+        original_id,
+        &members,
+        Some(token.clone()),
+        pinned_as_of,
+    );
+
+    let deployed = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        deployed.stack_branch.as_ref().unwrap().stack_id,
+        original_id
+    );
+    assert_eq!(client.branch_creates.load(SeqCst), 0);
+    let sent = client.last_create_req.lock().clone().unwrap();
+    assert_eq!(sent.as_of, pinned_as_of);
+    assert_eq!(sent.creation_token.as_deref(), Some(token.as_str()));
 }

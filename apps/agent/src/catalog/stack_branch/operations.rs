@@ -53,10 +53,10 @@ impl StackBranchPort for StackBranchService {
             .list_scoped(ctx, req.prefix.as_deref(), &req.page)
     }
 
-    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+    fn delete(&self, ctx: &StackAuthContext, req: DeleteStackReq) -> StackBranchResult<()> {
         ctx.validate()?;
-        validate_stack_name(name)?;
-        self.execute_delete(ctx, name)
+        req.validate()?;
+        self.execute_delete(ctx, req)
     }
 
     fn preview(&self, req: Admitted<PreviewReq>) -> StackBranchResult<MergePreview> {
@@ -222,6 +222,7 @@ impl StackBranchPort for StackBranchService {
                 name: format!("restore-{}", generate_stack_ulid(now)?),
                 members: scope.members,
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
             Some(expires_at * 1000),
         )?;
@@ -318,6 +319,7 @@ impl StackBranchPort for StackBranchService {
             return Err(StackBranchError::StackNotFound(request.point));
         }
         let mut child = source.clone();
+        child.creation_token = None;
         child.source = binding;
         child.operation = None;
         child.lease_epoch = 1;
@@ -378,6 +380,7 @@ impl StackBranchPort for StackBranchService {
                         name: format!("as-of-{}", generate_stack_ulid(now)?),
                         members: scope.members.clone(),
                         as_of: AsOfPoint::TimestampMs(ms),
+                        creation_token: None,
                     },
                     Some(now.saturating_add(STACK_SAGA_LEASE_MS)),
                 )?;
@@ -407,6 +410,7 @@ impl StackBranchPort for StackBranchService {
                 name: format!("pre-rollback-{now}"),
                 members: scope.members,
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
             None,
         )?;
@@ -429,7 +433,7 @@ impl StackBranchPort for StackBranchService {
 }
 
 impl StackBranchService {
-    fn read_stack(&self, row: StackRow) -> StackBranchResult<StackRef> {
+    pub(super) fn read_stack(&self, row: StackRow) -> StackBranchResult<StackRef> {
         let name = row.stack.name.clone();
         match self.recover(row)? {
             Recovery::Observed(stack) | Recovery::Resumed(stack) => Ok(stack),
@@ -503,6 +507,7 @@ impl StackBranchService {
                 name: format!("pre-merge-{}", generate_stack_ulid(self.now_ms())?),
                 members: scope.members,
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
             None,
         )?;

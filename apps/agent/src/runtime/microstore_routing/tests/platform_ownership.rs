@@ -2087,6 +2087,7 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
                 name: "runbook-snapshot".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "docs")],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .expect("clean-stack first snapshot must succeed despite decision-table revision bump");
@@ -2129,6 +2130,7 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
             name: "runbook-snapshot".into(),
             members: vec![MemberSpec::new(MemberService::S3, "docs")],
             as_of: AsOfPoint::Latest,
+            creation_token: None,
         },
     );
     assert!(
@@ -2151,6 +2153,7 @@ fn enrolled_guide_snapshot_tolerates_non_topology_revision_and_rejects_real_conf
                 name: "runbook-snapshot-after-outbox".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "docs")],
                 as_of: AsOfPoint::Latest,
+                creation_token: None,
             },
         )
         .expect(

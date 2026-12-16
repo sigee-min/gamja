@@ -10,7 +10,8 @@ use crate::{
         DiffBranchReq, DiffPage, MergeBranchReq, MergeReport,
     },
     branch_stack::{
-        CreateStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult, StackRef,
+        CreateStackReq, DeleteStackReq, ListStackReq, Page, StackAuthContext, StackBranchResult,
+        StackRef,
     },
     rpc_wire::{decode_rpc_wire, encode_rpc_wire},
 };
@@ -95,7 +96,7 @@ pub enum StackBranchRpcReq {
     },
     Delete {
         ctx: StackAuthContext,
-        name: String,
+        req: DeleteStackReq,
     },
     ListRestorePoints(crate::branch_stack::Admitted<crate::branch_stack::ListRestorePoints>),
     DeleteRestorePoint(crate::branch_stack::Admitted<crate::branch_stack::DeleteRestorePoint>),
@@ -223,23 +224,34 @@ mod tests {
 
     #[test]
     fn stack_branch_rpc_wire_codec_contract() {
+        let ctx = StackAuthContext::new(
+            "alice",
+            crate::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
+            "us-east-1",
+        );
         let req = StackBranchRpcReq::Create {
-            ctx: StackAuthContext::new(
-                "alice",
-                crate::branch::BranchOwner::parse("v1 https://issuer.test root sub alice").unwrap(),
-                "us-east-1",
-            ),
+            ctx: ctx.clone(),
             req: CreateStackReq {
                 name: "s1".into(),
                 members: vec![MemberSpec::new(MemberService::S3, "bucket-a")],
                 as_of: AsOfPoint::Latest,
+                creation_token: Some("tok-1".into()),
             },
+        };
+        let del = StackBranchRpcReq::Delete {
+            ctx,
+            req: DeleteStackReq::expected("s1", "01JSTACKBRANCH000000000001"),
         };
         let resp = StackBranchRpcResp::Stack(Err(StackBranchError::StackBusy {
             state: StackState::Creating,
         }));
         assert_codec_contract(
             &req,
+            encode_stack_branch_rpc_req,
+            decode_stack_branch_rpc_req,
+        );
+        assert_codec_contract(
+            &del,
             encode_stack_branch_rpc_req,
             decode_stack_branch_rpc_req,
         );

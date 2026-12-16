@@ -12,10 +12,10 @@ use contracts::{
         encode_branch_rpc_req, encode_stack_branch_rpc_req,
     },
     branch_stack::{
-        Admitted, CreateRestorePoint, CreateStackReq, DeleteRestorePoint, ListRestorePoints,
-        ListStackReq, MergePreview, MergeReq, Page, PreviewReq, Promote, RestorePoint,
-        RollbackReport, RollbackReq, StackAuthContext, StackBranchError, StackBranchPort,
-        StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
+        Admitted, CreateRestorePoint, CreateStackReq, DeleteRestorePoint, DeleteStackReq,
+        ListRestorePoints, ListStackReq, MergePreview, MergeReq, Page, PreviewReq, Promote,
+        RestorePoint, RollbackReport, RollbackReq, StackAuthContext, StackBranchError,
+        StackBranchPort, StackBranchResult, StackDiffPage, StackDiffReq, StackRef,
     },
 };
 use model::{Error, Result};
@@ -176,10 +176,10 @@ impl StackBranchPort for BranchClient {
         stack_reply!(self, wire, Page)
     }
 
-    fn delete(&self, ctx: &StackAuthContext, name: &str) -> StackBranchResult<()> {
+    fn delete(&self, ctx: &StackAuthContext, req: DeleteStackReq) -> StackBranchResult<()> {
         let wire = StackBranchRpcReq::Delete {
             ctx: ctx.clone(),
-            name: name.to_owned(),
+            req,
         };
         stack_reply!(self, wire, Unit)
     }

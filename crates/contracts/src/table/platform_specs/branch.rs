@@ -25,6 +25,7 @@ pub mod attrs {
     pub const REGION: &str = "region";
     pub const MEMBERS_JSON: &str = "members_json";
     pub const SHARD_CUTS_JSON: &str = "shard_cuts_json";
+    pub const CREATION_TOKEN: &str = "creation_token";
     pub const ERROR: &str = "error";
 }
 

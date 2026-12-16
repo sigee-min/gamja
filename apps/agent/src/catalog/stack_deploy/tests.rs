@@ -1544,14 +1544,16 @@ fn header_round_trips_and_rejects_omitted_or_null_required_fields() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delete() {
-    use stack::engine::{Digest, StackBranchBinding};
+    use contracts::branch::AsOfPoint;
+    use stack::engine::StackBranchBinding;
 
     let f = K4Fixture::open_new(1000);
     let (server, pool, _) = serve(&f);
     let state = stack_client::StackRegistryClient::new(pool, gzip(32));
     let target_a = StackTarget::new("acme", "shop", "branch/pr-1");
     let target_b = StackTarget::new("acme", "other", "branch/pr-1");
-    let members_digest = Digest("members-digest-1".into());
+    let creation_token = "creation-token-1".to_owned();
+    let as_of = AsOfPoint::Latest;
 
     let lease_a = state
         .acquire_lease(&target_a, "cli", LeaseIntent::Apply, TTL)
@@ -1563,7 +1565,8 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
             &lease_a,
             JournalEntry::StackBranchPendingCreate {
                 name: "shop--pr-1".into(),
-                members_digest: members_digest.clone(),
+                creation_token: creation_token.clone(),
+                as_of,
             },
         )
         .await
@@ -1575,7 +1578,8 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
         loaded.stack_branch(),
         Some(&StackBranchBinding::PendingCreate {
             name: "shop--pr-1".into(),
-            members_digest,
+            creation_token,
+            as_of,
         })
     );
     assert!(matches!(

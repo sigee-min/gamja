@@ -21,6 +21,7 @@ use contracts::{
     branch::AsOfPoint,
     branch_stack::{
         CreateStackReq, MemberService, MemberSpec, StackBranchError, StackRef, StackState,
+        generate_creation_token,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -62,7 +63,11 @@ pub trait BranchDeployClient: Send + Sync {
 
     async fn create_stack_branch(&self, req: CreateStackReq) -> Result<StackRef, StackBranchError>;
 
-    async fn delete_stack_branch(&self, name: &str) -> Result<(), StackBranchError>;
+    async fn delete_stack_branch(
+        &self,
+        name: &str,
+        expected_stack_id: &str,
+    ) -> Result<(), StackBranchError>;
 
     async fn plan_target(
         &self,
@@ -303,10 +308,6 @@ fn sorted_member_specs(existing: &StackRef) -> Vec<MemberSpec> {
     actual
 }
 
-fn members_digest(members: &[MemberSpec]) -> Result<Digest, DeployError> {
-    canonical_json_digest(&members).map_err(DeployError::Engine)
-}
-
 fn verify_stack_branch(existing: &StackRef, expected: &[MemberSpec]) -> Result<(), DeployError> {
     if existing.state != StackState::Ready {
         return Err(DeployError::BranchNotReady {
@@ -472,11 +473,14 @@ async fn create_and_record_stack_branch(
     lease: &Lease,
     sb_name: &str,
     members: Vec<MemberSpec>,
+    as_of: AsOfPoint,
+    creation_token: String,
 ) -> Result<StackRef, DeployError> {
     let req = CreateStackReq {
         name: sb_name.to_owned(),
         members: members.clone(),
-        as_of: AsOfPoint::Latest,
+        as_of,
+        creation_token: Some(creation_token),
     };
     match client.create_stack_branch(req).await {
         Ok(created) => {
@@ -494,8 +498,8 @@ async fn create_and_record_stack_branch(
             Ok(created)
         }
         Err(StackBranchError::StackExists(_)) => {
-            // Our create definitely did not create this branch; clear our intent so a retry
-            // cannot adopt the foreign branch.
+            // Our creation token did not create this branch (or the request conflicted);
+            // clear the unconfirmed intent and never adopt a live branch by name or members.
             let _ = client
                 .journal_deployment(branch_target, lease, JournalEntry::StackBranchCleared)
                 .await;
@@ -632,22 +636,34 @@ async fn ensure_stack_branch_leased(
                     },
                 ));
             }
-            let digest = members_digest(&members)?;
+            let creation_token = generate_creation_token()?;
+            let as_of = AsOfPoint::Latest;
             client
                 .journal_deployment(
                     branch_target,
                     lease,
                     JournalEntry::StackBranchPendingCreate {
                         name: sb_name.to_owned(),
-                        members_digest: digest,
+                        creation_token: creation_token.clone(),
+                        as_of,
                     },
                 )
                 .await?;
-            create_and_record_stack_branch(client, branch_target, lease, sb_name, members).await
+            create_and_record_stack_branch(
+                client,
+                branch_target,
+                lease,
+                sb_name,
+                members,
+                as_of,
+                creation_token,
+            )
+            .await
         }
         Some(StackBranchBinding::PendingCreate {
             name: pending_name,
-            members_digest: pending_digest,
+            creation_token,
+            as_of,
         }) => {
             if pending_name != sb_name {
                 return Err(ownership_error(
@@ -658,40 +674,16 @@ async fn ensure_stack_branch_leased(
                     },
                 ));
             }
-            let current_digest = members_digest(&members)?;
-            if let Some(existing) = client.get_stack_branch(sb_name).await? {
-                verify_stack_branch(&existing, &members)?;
-                let actual_digest = members_digest(&sorted_member_specs(&existing))?;
-                if actual_digest != *pending_digest {
-                    return Err(DeployError::BranchMemberMismatch {
-                        name: existing.name,
-                    });
-                }
-                client
-                    .journal_deployment(
-                        branch_target,
-                        lease,
-                        JournalEntry::StackBranchOwned {
-                            name: sb_name.to_owned(),
-                            stack_id: existing.stack_id.clone(),
-                        },
-                    )
-                    .await?;
-                return Ok(existing);
-            }
-            if *pending_digest != current_digest {
-                client
-                    .journal_deployment(
-                        branch_target,
-                        lease,
-                        JournalEntry::StackBranchPendingCreate {
-                            name: sb_name.to_owned(),
-                            members_digest: current_digest,
-                        },
-                    )
-                    .await?;
-            }
-            create_and_record_stack_branch(client, branch_target, lease, sb_name, members).await
+            create_and_record_stack_branch(
+                client,
+                branch_target,
+                lease,
+                sb_name,
+                members,
+                *as_of,
+                creation_token.clone(),
+            )
+            .await
         }
     }
 }
@@ -970,26 +962,23 @@ pub async fn destroy_branch(
         None
     };
 
-    // 2. Delete the CoW stack branch only if our recorded stack_id still matches the live branch.
+    // 2. Conditionally delete the CoW stack branch; the registry CAS enforces expected_stack_id.
     let stack_branch_deleted = if let Some(expected_id) = owned_stack_id {
-        match client.get_stack_branch(&sb_name).await? {
-            Some(live_now) if live_now.stack_id == expected_id => {
-                match client.delete_stack_branch(&sb_name).await {
-                    Ok(()) => true,
-                    Err(StackBranchError::StackNotFound(_)) => false,
-                    Err(err) => return Err(DeployError::Branch(err)),
-                }
-            }
-            Some(live_now) => {
+        match client.delete_stack_branch(&sb_name, &expected_id).await {
+            Ok(()) => true,
+            Err(StackBranchError::StackNotFound(_)) => false,
+            Err(StackBranchError::StackIdMismatch {
+                expected, actual, ..
+            }) => {
                 return Err(ownership_error(
                     &sb_name,
                     StackBranchOwnershipError::StackIdMismatch {
-                        recorded_stack_id: expected_id,
-                        live_stack_id: live_now.stack_id,
+                        recorded_stack_id: expected,
+                        live_stack_id: actual,
                     },
                 ));
             }
-            None => false,
+            Err(err) => return Err(DeployError::Branch(err)),
         }
     } else {
         false

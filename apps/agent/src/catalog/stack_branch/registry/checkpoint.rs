@@ -67,6 +67,12 @@ pub(in crate::catalog::stack_branch) fn encode_checkpoint(row: &StackRow, row_et
         attrs::CUTS_PUBLISHED.into(),
         AttributeValue::Bool(row.cuts_published),
     );
+    if let Some(token) = &row.creation_token {
+        item.insert(
+            attrs::CREATION_TOKEN.to_owned(),
+            AttributeValue::S(token.clone()),
+        );
+    }
     if let Some(reader) = &row.reader {
         item.insert("point_reader".into(), AttributeValue::S(reader.clone()));
     }
@@ -113,6 +119,7 @@ pub(in crate::catalog::stack_branch) fn decode_row(
             .transpose()
     };
     Ok(StackRow {
+        creation_token: binding(attrs::CREATION_TOKEN)?,
         reader: binding("point_reader")?,
         source: match (binding("point_stack")?, binding("point_id")?) {
             (None, None) => None,

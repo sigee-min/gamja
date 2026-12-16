@@ -2,7 +2,9 @@
 
 use crate::{DriverSet, StackRegistryClient};
 use async_trait::async_trait;
-use contracts::branch_stack::{BranchRequest, CreateStackReq, StackBranchError, StackRef};
+use contracts::branch_stack::{
+    BranchRequest, CreateStackReq, DeleteStackReq, StackBranchError, StackRef,
+};
 use flate2::{Compression, write::GzEncoder};
 use http::StatusCode;
 use stack::{
@@ -206,9 +208,16 @@ impl BranchDeployClient for StackDeployClient {
             .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}")))
     }
 
-    async fn delete_stack_branch(&self, name: &str) -> Result<(), StackBranchError> {
+    async fn delete_stack_branch(
+        &self,
+        name: &str,
+        expected_stack_id: &str,
+    ) -> Result<(), StackBranchError> {
         let body = self
-            .branch_rpc(BranchRequest::DeleteBranch(name.to_owned()), name)
+            .branch_rpc(
+                BranchRequest::DeleteBranch(DeleteStackReq::expected(name, expected_stack_id)),
+                name,
+            )
             .await?;
         serde_json::from_slice::<()>(&body)
             .map_err(|e| StackBranchError::Internal(format!("decode branch response: {e}")))

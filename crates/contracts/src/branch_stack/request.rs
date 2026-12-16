@@ -32,6 +32,27 @@ pub(super) fn string<'de, D: Deserializer<'de>, const MAX: usize>(
     bounded::<_, MAX>(d).map(Cow::into_owned)
 }
 
+pub(super) fn opt_string<'de, D: Deserializer<'de>, const MAX: usize>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    struct Text<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    let raw = <&RawValue>::deserialize(d)?.get();
+    if raw == "null" {
+        return Ok(None);
+    }
+    let invalid = || D::Error::custom("invalid or oversized stack request string");
+    if !raw.starts_with('"') || raw.len() > 6 * MAX + 2 {
+        return Err(invalid());
+    }
+    let Text(value) = serde_json::from_str(raw).map_err(|_| invalid())?;
+    if value.len() > MAX {
+        return Err(invalid());
+    }
+    Ok(Some(value.into_owned()))
+}
+
 pub(super) fn service<'de, D: Deserializer<'de>>(d: D) -> Result<MemberService, D::Error> {
     let name = bounded::<_, { MemberService::Vector.as_str().len() }>(d)?;
     MemberService::parse(&name).map_err(|_| D::Error::custom("invalid stack member service"))

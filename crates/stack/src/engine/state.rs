@@ -151,7 +151,8 @@ pub enum StackBranchBinding {
     /// Write-ahead create intent persisted before calling `StackBranchPort::create`.
     PendingCreate {
         name: String,
-        members_digest: Digest,
+        creation_token: String,
+        as_of: contracts::branch::AsOfPoint,
     },
     /// Confirmed ownership of the stack branch identified by its server-minted `stack_id`.
     Owned { name: String, stack_id: String },
@@ -210,7 +211,8 @@ pub enum JournalEntry {
     /// Persist a write-ahead create intent before calling `StackBranchPort::create`.
     StackBranchPendingCreate {
         name: String,
-        members_digest: Digest,
+        creation_token: String,
+        as_of: contracts::branch::AsOfPoint,
     },
     /// Record the server-minted `stack_id` once created or crash-recovered.
     StackBranchOwned {
@@ -458,11 +460,17 @@ impl DeploymentRecord {
             }
             JournalEntry::StackBranchPendingCreate {
                 name,
-                members_digest,
+                creation_token,
+                as_of,
             } => {
-                if name.is_empty() || members_digest.as_str().is_empty() {
+                if name.is_empty() || creation_token.is_empty() {
                     return Err(StateError::Storage(
-                        "empty stack branch name or members digest".into(),
+                        "empty stack branch name or creation token".into(),
+                    ));
+                }
+                if matches!(as_of, contracts::branch::AsOfPoint::Generation(_)) {
+                    return Err(StateError::Storage(
+                        "stack branch create intent requires Latest or TimestampMs as_of".into(),
                     ));
                 }
                 if matches!(self.stack_branch, Some(StackBranchBinding::Owned { .. })) {
@@ -470,9 +478,23 @@ impl DeploymentRecord {
                         "cannot record create intent while stack branch is already owned".into(),
                     ));
                 }
+                if let Some(StackBranchBinding::PendingCreate {
+                    name: existing_name,
+                    creation_token: existing_token,
+                    as_of: existing_as_of,
+                }) = &self.stack_branch
+                    && (existing_name != &name
+                        || existing_token != &creation_token
+                        || existing_as_of != &as_of)
+                {
+                    return Err(StateError::Storage(
+                        "cannot overwrite existing stack branch create intent".into(),
+                    ));
+                }
                 self.stack_branch = Some(StackBranchBinding::PendingCreate {
                     name,
-                    members_digest,
+                    creation_token,
+                    as_of,
                 });
             }
             JournalEntry::StackBranchOwned { name, stack_id } => {

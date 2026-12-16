@@ -172,12 +172,14 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                     name,
                     members,
                     as_of: AsOfPoint::Latest,
+                    creation_token: None,
                 }),
                 _ => match timestamp(at)? {
                     Some(ms) => B::CreateBranch(CreateStackReq {
                         name,
                         members,
                         as_of: AsOfPoint::TimestampMs(ms),
+                        creation_token: None,
                     }),
                     None => {
                         let stack_id = point_id(client, &members, at).await?;
@@ -235,7 +237,7 @@ async fn execute(client: &PublicClient, args: &[&str], format: OutputFormat) -> 
                 }
             }
         }
-        ["delete", name] => call(client, B::DeleteBranch((*name).into())).await,
+        ["delete", name] => call(client, B::DeleteBranch(DeleteStackReq::by_name(*name))).await,
         ["rollback", specs @ .., "--to", to] => {
             let request = match timestamp(to)? {
                 Some(ms) => RollbackReq::AsOfMs(ms),
