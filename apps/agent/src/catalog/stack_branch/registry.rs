@@ -76,7 +76,7 @@ pub(super) struct ListReads {
 pub(super) struct StackRegistry {
     table: Arc<dyn TablePort>,
     ensure: Arc<dyn PlatformTableEnsurePort>,
-    directory: Arc<MicroStoreTableRouter>,
+    pub(super) directory: Arc<MicroStoreTableRouter>,
     pub(super) discovery: Mutex<PlatformDiscovery>,
     table_id: OnceLock<TableId>,
     // Keep physical GSI keys private. Eviction or Agent restart requires a fresh list.

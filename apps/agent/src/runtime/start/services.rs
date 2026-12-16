@@ -234,6 +234,10 @@ pub(super) fn init_data_services(
         ensure_port: opened_tables.ensure_port,
     }));
 
+    table_router
+        .kv_branches
+        .set(Arc::downgrade(&stack_branch))
+        .map_err(|_| model::Error::conflict("duplicate KV branch service"))?;
     Ok((
         DataServices {
             catalog,

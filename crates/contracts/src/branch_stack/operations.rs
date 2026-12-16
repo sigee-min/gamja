@@ -270,7 +270,7 @@ impl<T> Admitted<T> {
                 MemberService::Table => &[dynamodb::PUT_ITEM, dynamodb::DELETE_ITEM],
                 MemberService::Vector => &[gamjavector::PUT_VECTORS, gamjavector::DELETE_VECTORS],
                 MemberService::Rdb => &[rds_data::EXECUTE_STATEMENT],
-                MemberService::Kv => return Err(StackBranchError::UnsupportedService(m.service)),
+                MemberService::Kv => &[kvstore::CONNECT],
             };
             if matches!(
                 action,

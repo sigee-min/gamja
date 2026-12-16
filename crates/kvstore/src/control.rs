@@ -231,18 +231,7 @@ impl KvstoreControlStore {
     }
 
     fn read_cluster(&self, namespace: &str, cluster_id: &str) -> Result<Option<Item>> {
-        validate_namespace(namespace)?;
-        validate_cluster_id(cluster_id)?;
-        Ok(self
-            .table
-            .get_item(&GetItemReq {
-                table_id: self.table_id,
-                key: cluster_key(namespace, cluster_id),
-                consistent_read: true,
-                projection_expr: None,
-                expr_attr_names: BTreeMap::new(),
-            })?
-            .item)
+        read_cluster(self.table.as_ref(), self.table_id, namespace, cluster_id)
     }
 
     pub fn list_clusters(
@@ -535,6 +524,35 @@ fn valid_public_host(host: &str) -> bool {
         })
         // Do not accept malformed IP literals as DNS names.
         && !host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+pub fn cluster_available(
+    table: &dyn TablePort,
+    table_id: TableId,
+    namespace: &str,
+    cluster_id: &str,
+) -> Result<bool> {
+    Ok(read_cluster(table, table_id, namespace, cluster_id)?.is_some_and(|item|
+        matches!(item.get(ATTR_STATUS), Some(AttributeValue::S(status)) if status == CLUSTER_STATUS_AVAILABLE)))
+}
+
+fn read_cluster(
+    table: &dyn TablePort,
+    table_id: TableId,
+    namespace: &str,
+    cluster_id: &str,
+) -> Result<Option<Item>> {
+    validate_namespace(namespace)?;
+    validate_cluster_id(cluster_id)?;
+    Ok(table
+        .get_item(&GetItemReq {
+            table_id,
+            key: cluster_key(namespace, cluster_id),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item)
 }
 
 fn cluster_key(namespace: &str, cluster_id: &str) -> TableKey {

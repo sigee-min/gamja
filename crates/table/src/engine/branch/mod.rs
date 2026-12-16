@@ -3,6 +3,7 @@
 mod decode;
 mod gsi;
 mod read;
+mod transaction;
 mod write;
 
 pub use crate::engine::branch_view::{is_main_latest_context, selector_from_context};

@@ -45,6 +45,8 @@ pub(super) struct PushBarrier {
 pub(super) struct ConnState {
     pub(super) server: Arc<RespServer>,
     pub(super) session: SessionState,
+    pub(super) engine: Arc<kvstore::KvEngine>,
+    pub(super) access: Option<crate::auth::BranchAccess>,
     pub(super) peer_ip: Option<IpAddr>,
     pub(super) is_tls: bool,
     preauth: Option<PreAuthBuffers>,
@@ -72,6 +74,8 @@ impl ConnState {
         let mut decoder = RespDecoder::new();
         decoder.set_max_frame_nodes(PREAUTH_MAX_FRAME_NODES);
         Ok(Self {
+            engine: server.engine.clone(),
+            access: None,
             server,
             session,
             peer_ip,
@@ -87,6 +91,32 @@ impl ConnState {
             read_buf,
             decoder,
         })
+    }
+
+    pub(super) fn finish_binding(&mut self, access: Option<crate::auth::BranchAccess>) {
+        if let Some(access) = access {
+            if self.access.is_none() {
+                self.engine = Arc::new(
+                    self.server
+                        .engine
+                        .for_branch(access.port.clone(), access.binding.clone()),
+                );
+            }
+            self.access = Some(access);
+        }
+        self.end_preauth();
+    }
+
+    async fn authorized(&self) -> bool {
+        match &self.access {
+            Some(access) => self
+                .server
+                .auth
+                .recheck(access, self.peer_ip, self.is_tls)
+                .await
+                .is_ok(),
+            None => self.session.branch.is_none(),
+        }
     }
 
     /// Auth deadline that bounds every read, dispatch, and write until authentication.
@@ -358,6 +388,9 @@ impl ConnState {
                 SessionAction::Close
             }
             Wake::Push(Some(frame)) => {
+                if !self.authorized().await {
+                    return SessionAction::Close;
+                }
                 self.push_frame(&frame);
                 self.drain_pushes(MAX_PUSH_DRAIN_BATCH - 1);
                 SessionAction::Continue
@@ -387,6 +420,8 @@ impl ConnState {
         let Self {
             server,
             session,
+            engine: _,
+            access: _,
             peer_ip: _,
             is_tls: _,
             preauth,
@@ -451,6 +486,10 @@ pub(super) async fn run_session<S>(
             conn.fill_pending();
         }
         if !conn.pending.is_empty() {
+            if !conn.authorized().await {
+                fatal_wire = Some(b"-NOPERM branch unavailable\r\n");
+                break;
+            }
             let action = run_step(&mut conn).await;
             if let Some(denied) = conn.preauth_denied {
                 fatal_wire = Some(denied.wire_error());

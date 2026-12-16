@@ -30,6 +30,8 @@ const TABLE_NAME_CACHE_CAP: usize = 4096;
 #[derive(Clone)]
 pub struct MicroStoreTableRouter {
     pub(super) router: Arc<MicroStoreRouter>,
+    pub(crate) kv_branches:
+        Arc<std::sync::OnceLock<std::sync::Weak<crate::catalog::StackBranchService>>>,
     pub(super) publication_client: Arc<std::sync::OnceLock<transport::ControllerClient>>,
     pub(super) decision_routes: Arc<super::table_batch::DecisionRoutes>,
     pub(crate) decision_clock: Arc<dyn model::time::Clock>,
@@ -107,6 +109,7 @@ impl MicroStoreTableRouter {
         Self {
             decision_clock: router.config().runtime_profile.decision_clock.clone(),
             router,
+            kv_branches: Arc::default(),
             publication_client: Arc::default(),
             decision_routes: Arc::default(),
             config,
@@ -468,6 +471,9 @@ macro_rules! delegate_table_tid {
 }
 
 impl TablePort for MicroStoreTableRouter {
+    fn kv_branches(&self) -> Option<Arc<dyn kv_branch::KvBranchPort>> {
+        Some(self.kv_branches.get()?.upgrade()?)
+    }
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         self.fence_table(req.table_id, None)?;
         let resp = self.table_port_for_table(req.table_id)?.put_item(req)?;

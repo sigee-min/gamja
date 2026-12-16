@@ -17,7 +17,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
-use contracts::table::{TableId, TablePort};
+use contracts::table::{
+    TableId, TablePort,
+    kv_branch::{Binding, KvBranchPort},
+};
 use model::cache::ShardedCache;
 use model::time::Clock;
 
@@ -147,6 +150,7 @@ pub struct SessionState {
     pub namespace: String,
     /// Cluster identifier for key isolation.
     pub cluster: String,
+    pub branch: Option<Binding>,
     /// Currently selected logical database (`0..=15`).
     pub db: u8,
     /// Active channel and pattern subscriptions bound to this database.
@@ -176,6 +180,7 @@ impl SessionState {
             client_id,
             namespace: namespace.into(),
             cluster: cluster.into(),
+            branch: None,
             db: 0,
             sub_count: 0,
             resp_version: RespVersion::Resp2,
@@ -207,6 +212,15 @@ impl SessionState {
 
     fn set_client_name(&mut self, name: &str) {
         self.client_name = (!name.is_empty()).then(|| name.to_owned());
+    }
+
+    pub fn pubsub_scope(&self) -> Keyspace {
+        let mut scope = self.keyspace();
+        if let Some(binding) = &self.branch {
+            scope.cluster.push('@');
+            scope.cluster.push_str(&binding.incarnation);
+        }
+        scope
     }
 
     /// Return the active `(namespace, cluster, db)` keyspace.
@@ -314,10 +328,15 @@ pub(crate) enum ScanCursorState {
     },
 }
 
+enum Storage {
+    Main(Arc<dyn TablePort>),
+    Branch(Arc<dyn KvBranchPort>, Binding),
+}
+
 /// Single-authority `TablePort` KVStore command engine.
 pub struct KvEngine {
     table_id: TableId,
-    table: Arc<dyn TablePort>,
+    table: Storage,
     clock: Arc<dyn Clock>,
     auth: Option<Arc<dyn AuthVerifier>>,
     scan_cursors: ShardedCache<(Keyspace, u64), ScanCursorState>,
@@ -335,9 +354,20 @@ impl KvEngine {
     ) -> Self {
         Self {
             table_id,
-            table,
+            table: Storage::Main(table),
             clock,
             auth,
+            scan_cursors: ShardedCache::new(MAX_SCAN_CURSORS),
+            next_scan_cursor: AtomicU64::new(1),
+        }
+    }
+
+    pub fn for_branch(&self, port: Arc<dyn KvBranchPort>, binding: Binding) -> Self {
+        Self {
+            table_id: self.table_id,
+            table: Storage::Branch(port, binding),
+            clock: self.clock.clone(),
+            auth: self.auth.clone(),
             scan_cursors: ShardedCache::new(MAX_SCAN_CURSORS),
             next_scan_cursor: AtomicU64::new(1),
         }
@@ -402,6 +432,14 @@ impl KvEngine {
         cmd: &[Bytes],
         budget: ReplyBudget,
     ) -> RespValue {
+        match (&self.table, &session.branch) {
+            (Storage::Main(_), None) => {}
+            (Storage::Branch(_, b), Some(bound))
+                if bound == b
+                    && b.selector.namespace == session.namespace
+                    && b.selector.cluster == session.cluster => {}
+            _ => return RespValue::error("NOPERM invalid branch binding"),
+        }
         let Some(raw_name) = cmd.first() else {
             return RespValue::error("ERR empty command");
         };

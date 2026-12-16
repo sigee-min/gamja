@@ -70,12 +70,6 @@ impl MemberService {
             ))),
         }
     }
-
-    /// Returns `true` for services supported by the stack registry.
-    #[inline]
-    pub const fn is_supported(self) -> bool {
-        matches!(self, Self::S3 | Self::Table | Self::Vector | Self::Rdb)
-    }
 }
 
 impl fmt::Display for MemberService {
@@ -152,9 +146,6 @@ impl MemberSpec {
 
     /// Validates syntax and rejects reserved `_gamja.` platform resources.
     pub fn validate(&self) -> StackBranchResult<()> {
-        if !self.service.is_supported() {
-            return Err(StackBranchError::UnsupportedService(self.service));
-        }
         if self.resource.is_empty()
             || self.resource.len() > MAX_RESOURCE_BYTES
             || self.resource.chars().any(char::is_control)
@@ -513,7 +504,7 @@ pub fn member_read_permission(ctx: &StackAuthContext, member: &MemberSpec) -> Re
                 .to_gamja_arn(),
         },
         MemberService::Kv => RequiredPermission {
-            action: kvstore::DESCRIBE_CLUSTERS,
+            action: kvstore::CONNECT,
             resource_arn: Arn::kvstore_cluster(&ctx.region, &ctx.account, &member.resource)
                 .to_gamja_arn(),
         },

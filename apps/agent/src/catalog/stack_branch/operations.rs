@@ -87,12 +87,7 @@ impl StackBranchPort for StackBranchService {
             .ok_or_else(|| StackBranchError::InvalidArgument("member index out of range".into()))?
             .clone();
         Self::ready(&row)?;
-        if req.detail
-            && !matches!(
-                member.service,
-                MemberService::Table | MemberService::Rdb | MemberService::S3
-            )
-        {
+        if req.detail && member.service == MemberService::Vector {
             return Err(StackBranchError::UnsupportedService(member.service));
         }
         let before = self.sample(&ctx, &row)?;
@@ -134,6 +129,26 @@ impl StackBranchPort for StackBranchService {
                 .branch_router
                 .diff_page(&query, details.as_mut())
                 .map_err(|_| internal("owner diff unavailable"))?;
+            if member.service == MemberService::Kv {
+                let mut entries = Vec::new();
+                for (index, mut entry) in page.entries.into_iter().enumerate() {
+                    if let Some(key) = self
+                        .kv_diff_key(&ctx.account, &member, &entry.key, true)
+                        .map_err(internal)?
+                    {
+                        entry.service = MemberService::Kv;
+                        entry.key = key;
+                        if let Some(images) = &mut details {
+                            images.swap(entries.len(), index);
+                        }
+                        entries.push(entry);
+                    }
+                }
+                if let Some(images) = &mut details {
+                    images.truncate(entries.len());
+                }
+                page.entries = entries;
+            }
             if page
                 .next_cursor
                 .as_ref()
@@ -335,6 +350,10 @@ impl StackBranchPort for StackBranchService {
         ctx.validate()?;
         scope.validate_restore()?;
         let now = self.now_ms();
+        // Restoring the whole shared platform table could roll back unrelated clusters.
+        if scope.members.iter().any(|m| m.service == MemberService::Kv) {
+            return Err(StackBranchError::UnsupportedService(MemberService::Kv));
+        }
         let temporary = matches!(to, RollbackReq::AsOfMs(_));
         let (name, id) = match to {
             RollbackReq::RestorePoint(name) => {
@@ -419,7 +438,7 @@ impl StackBranchService {
             )),
         }
     }
-    fn ready(row: &StackRow) -> StackBranchResult<()> {
+    pub(super) fn ready(row: &StackRow) -> StackBranchResult<()> {
         if row.reader.is_some() || row.stack.state != StackState::Ready {
             return Err(StackBranchError::StackBusy {
                 state: row.stack.state,
@@ -446,7 +465,8 @@ impl StackBranchService {
             ));
         }
         for m in &row.stack.members {
-            self.verify_member_identity(m).map_err(internal)?
+            self.verify_member_identity(&row.stack.account, m)
+                .map_err(internal)?
         }
         Ok(row)
     }
@@ -534,7 +554,8 @@ impl StackBranchService {
             return Err(StackBranchError::StaleCut);
         }
         for m in &row.stack.members {
-            self.verify_member_identity(m).map_err(internal)?;
+            self.verify_member_identity(&row.stack.account, m)
+                .map_err(internal)?;
             if !row.shard_cuts.iter().any(|cut| cut.shard_id == m.shard_id) {
                 return Err(internal("missing member cut"));
             }
@@ -603,6 +624,15 @@ impl StackBranchService {
                 member,
                 req,
                 MergePass::Check(&mut |key| {
+                    let decoded;
+                    let key = if member.service == MemberService::Kv {
+                        decoded = self
+                            .kv_diff_key(&ctx.account, member, key, false)?
+                            .ok_or(model::Error::Unauthorized)?;
+                        &decoded
+                    } else {
+                        key
+                    };
                     group.count += 1;
                     if remaining > 0 && bytes > 0 {
                         let size = serde_json::to_vec(key)
@@ -657,7 +687,8 @@ impl StackBranchService {
         req: &MergeReq,
         pass: MergePass,
     ) -> StackBranchResult<()> {
-        self.verify_member_identity(m).map_err(internal)?;
+        self.verify_member_identity(&row.stack.account, m)
+            .map_err(internal)?;
         let mut hash = blake3::Hasher::new();
         hash.update(m.branch_id.as_bytes());
         hash.update(&[0]);
@@ -700,8 +731,16 @@ impl StackBranchService {
                 keys: report
                     .conflicts
                     .into_iter()
-                    .map(|entry| entry.key)
-                    .collect(),
+                    .map(|entry| {
+                        if m.service == MemberService::Kv {
+                            self.kv_diff_key(&row.stack.account, m, &entry.key, false)
+                                .map_err(internal)?
+                                .ok_or_else(|| internal("invalid KV conflict"))
+                        } else {
+                            Ok(entry.key)
+                        }
+                    })
+                    .collect::<StackBranchResult<_>>()?,
             });
         }
         Ok(())
@@ -717,7 +756,8 @@ impl StackBranchService {
     ) -> StackBranchResult<StackMember> {
         let mut member = row.stack.members[i].clone();
         if member.service != MemberService::Rdb {
-            self.verify_member_identity(&member).map_err(internal)?;
+            self.verify_member_identity(&row.stack.account, &member)
+                .map_err(internal)?;
             member.branch_id = op.restore_pin(i)?;
             let (req, present) = self.restore_pin_request(row, &member)?;
             let dataset = row.index.identities[i].dataset();

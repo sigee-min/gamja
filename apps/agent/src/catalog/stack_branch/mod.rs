@@ -3,6 +3,7 @@
 //! and periodic lease-expiry reconciliation for requests admitted by trusted peers.
 
 mod cut;
+mod kv;
 mod operations;
 mod registry;
 mod saga;
@@ -48,6 +49,7 @@ pub(crate) enum SagaFaultPoint<'a> {
     Released,
     MemberCreated,
     MemberApplied,
+    KvWriteResolved,
     SqlPage,
     Checked,
     RestoreCleanup,

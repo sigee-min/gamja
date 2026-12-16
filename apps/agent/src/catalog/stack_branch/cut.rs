@@ -36,13 +36,12 @@ impl ResourceId {
             MemberService::S3 => Self::Dataset(DatasetId(
                 parse("dataset:")?.parse().map_err(|_| invalid())?,
             )),
-            MemberService::Table | MemberService::Vector => {
+            MemberService::Table | MemberService::Vector | MemberService::Kv => {
                 Self::Table(TableId(parse("table:")?.parse().map_err(|_| invalid())?))
             }
             MemberService::Rdb => {
                 Self::Database(parse("database:")?.parse().map_err(|_| invalid())?)
             }
-            MemberService::Kv => return Err(StackBranchError::UnsupportedService(service)),
         };
         if id.to_string() != text {
             return Err(invalid());
@@ -227,6 +226,7 @@ impl StackBranchService {
 
     pub(super) fn resolve_existing_member(
         &self,
+        account: &str,
         spec: &MemberSpec,
     ) -> StackBranchResult<ResolvedMember> {
         let missing = || StackBranchError::MemberNotFound {
@@ -245,8 +245,35 @@ impl StackBranchService {
                     resource_id: ResourceId::Dataset(dataset),
                 })
             }
-            MemberService::Table | MemberService::Vector => {
-                let name = TableName::parse(&spec.resource).map_err(|e| {
+            MemberService::Table | MemberService::Vector | MemberService::Kv => {
+                let table = if spec.service == MemberService::Kv {
+                    use contracts::table::platform_specs::{
+                        KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE,
+                    };
+                    kvstore::validate_cluster_id(&spec.resource)
+                        .map_err(|e| StackBranchError::InvalidArgument(e.to_string()))?;
+                    let (catalog, _) = self
+                        .branch_router
+                        .table_placement(
+                            &TableName::parse(KVSTORE_CLUSTERS_TABLE).map_err(cut_error)?,
+                        )
+                        .map_err(cut_error)?
+                        .ok_or_else(missing)?;
+                    if !kvstore::control::cluster_available(
+                        self.registry.directory.as_ref(),
+                        catalog,
+                        account,
+                        &spec.resource,
+                    )
+                    .map_err(cut_error)?
+                    {
+                        return Err(missing());
+                    }
+                    KVSTORE_DATA_TABLE
+                } else {
+                    &spec.resource
+                };
+                let name = TableName::parse(table).map_err(|e| {
                     StackBranchError::InvalidArgument(format!(
                         "invalid table name '{}': {e}",
                         spec.resource
@@ -281,7 +308,6 @@ impl StackBranchService {
                     resource_id: ResourceId::Database(oid),
                 })
             }
-            MemberService::Kv => Err(StackBranchError::UnsupportedService(spec.service)),
         }
     }
 }

@@ -6,13 +6,26 @@ use std::collections::BTreeMap;
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetTableKeys, GetItemReq, Item, KeyCondition,
     MAX_BATCH_GET_ITEMS, MAX_TRANSACT_WRITE_ITEMS, QueryReq, QueryResp, TableKey, TableRpcRequest,
-    TransactWriteAction, TransactWriteReq, encode_rpc_request, validate_item,
+    TableRpcResponse, TransactWriteAction, TransactWriteReq, encode_rpc_request, kv_branch::Read,
+    validate_item,
 };
 use model::ErrorKind;
 
 use super::schema::{self, ATTR_SK, KeyMeta};
-use super::{KvEngine, QuerySkFilter};
+use super::{KvEngine, QuerySkFilter, Storage};
 use crate::resp::RespValue;
+
+impl Storage {
+    fn query(&self, req: QueryReq) -> model::Result<QueryResp> {
+        match self {
+            Self::Main(table) => table.query(&req),
+            Self::Branch(port, b) => match port.read(b, Read::Query(req))? {
+                TableRpcResponse::Query(resp) => Ok(resp),
+                _ => Err(model::Error::Unauthorized),
+            },
+        }
+    }
+}
 
 /// Maximum bounded retries for optimistic TablePort write conflicts across concurrent sessions.
 pub(crate) const MAX_TX_CONFLICT_RETRIES: usize = 8;
@@ -49,10 +62,17 @@ impl KvEngine {
             projection_expr,
             expr_attr_names: BTreeMap::new(),
         };
-        self.table
-            .get_item(&req)
-            .map(|r| r.item)
-            .map_err(map_table_err)
+        match &self.table {
+            Storage::Main(table) => table.get_item(&req),
+            Storage::Branch(port, b) => {
+                port.read(b, Read::Get(req)).and_then(|reply| match reply {
+                    TableRpcResponse::GetItem(resp) => Ok(resp),
+                    _ => Err(model::Error::Unauthorized),
+                })
+            }
+        }
+        .map(|r| r.item)
+        .map_err(map_table_err)
     }
 
     pub(super) fn get_fence(&self, pk: &str) -> Result<Option<KeyMeta>, RespValue> {
@@ -95,7 +115,7 @@ impl KvEngine {
     pub(super) fn require_empty_partition(&self, pk: &str) -> Result<(), RespValue> {
         let mut req = self.partition_query(pk, QuerySkFilter::All, 1, None, false);
         req.projection_expr = Some(ATTR_SK.into());
-        let page = self.table.query(&req).map_err(map_table_err)?;
+        let page = self.table.query(req).map_err(map_table_err)?;
         if !page.items.is_empty() || page.last_evaluated_key.is_some() || page.scanned_count != 0 {
             return Err(RespValue::error("ERR missing generation watermark"));
         }
@@ -150,7 +170,17 @@ impl KvEngine {
                         expr_attr_names: BTreeMap::new(),
                     }],
                 };
-                let resp = self.table.batch_get(&req).map_err(map_table_err)?;
+                let resp = match &self.table {
+                    Storage::Main(table) => table.batch_get(&req),
+                    Storage::Branch(port, b) => {
+                        port.read(b, Read::Batch(req))
+                            .and_then(|reply| match reply {
+                                TableRpcResponse::BatchGet(resp) => Ok(resp),
+                                _ => Err(model::Error::Unauthorized),
+                            })
+                    }
+                }
+                .map_err(map_table_err)?;
                 let mut next_pending = Vec::new();
                 for t in resp.tables {
                     all.extend(t.items);
@@ -194,10 +224,11 @@ impl KvEngine {
         let TableRpcRequest::TransactWrite(req) = &rpc else {
             unreachable!()
         };
-        self.table
-            .transact_write(req)
-            .map(|_| ())
-            .map_err(map_write_err)
+        match &self.table {
+            Storage::Main(table) => table.transact_write(req).map(|_| ()),
+            Storage::Branch(port, b) => port.transact(b, req),
+        }
+        .map_err(map_write_err)
     }
 
     /// Execute a bounded `QueryReq` on partition key `pk` in forward order.
@@ -227,7 +258,7 @@ impl KvEngine {
             exclusive_start_key,
             scan_index_forward,
         );
-        self.table.query(&req).map_err(map_table_err)
+        self.table.query(req).map_err(map_table_err)
     }
 
     fn partition_query(

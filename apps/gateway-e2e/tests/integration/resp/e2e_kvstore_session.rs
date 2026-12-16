@@ -659,3 +659,153 @@ async fn pipeline_collection_respects_buffered_and_same_chunk_replies() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kv_branch_sessions() {
+    use contracts::{
+        branch::{AsOfPoint, BranchOwner},
+        branch_stack::*,
+    };
+    let stack = LiveKvStoreStack::start().await;
+    let ns = "tenant-kv";
+    let region = "us-east-1";
+    let role = |name: &str, actions: &str| {
+        let policy = format!(
+            r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{actions},"Resource":"*"}}]}}"#
+        );
+        let arn = common::create_oidc_role_in_ns(&stack.id_authority, ns, name, "alice", &policy);
+        format!("Bearer {}", stack.oidc.sign_jwt("alice", &arn))
+    };
+    let both = r#"["kvstore:Connect","branch:GetBranch"]"#;
+    let token = role("reader", both);
+    let no_branch = role("only-connect", r#"["kvstore:Connect"]"#);
+    let no_cluster = role("only-branch", r#"["branch:GetBranch"]"#);
+    let (ak,sk)=mint_akia_key_in_ns(&stack.id_authority,ns,"signed",r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["kvstore:Connect","branch:GetBranch"],"Resource":"*"}]}"#).await;
+    stack.create_cluster(ns, "cache");
+    stack.sync_all_pods_authz();
+    let catalog = stack.console_pool.branch_client().unwrap();
+    let ctx = StackAuthContext::new(
+        "alice",
+        BranchOwner::parse(format!("v1 {} {ns} sub alice", stack.oidc.issuer)).unwrap(),
+        region,
+    );
+    let fork = |ctx: &StackAuthContext, name: &str| {
+        catalog
+            .create(
+                ctx,
+                CreateStackReq {
+                    name: name.into(),
+                    members: vec![MemberSpec::new(MemberService::Kv, "cache")],
+                    as_of: AsOfPoint::Latest,
+                },
+            )
+            .unwrap()
+    };
+    let mut main = stack.connect_pod_a_tls().await;
+    assert_eq!(main.cmd(&["AUTH", "cache", &token]).await, RespValue::ok());
+    assert_eq!(
+        main.cmd(&["SET", "shared", "before"]).await,
+        RespValue::ok()
+    );
+    fork(&ctx, "left");
+    fork(&ctx, "right");
+    assert_eq!(main.cmd(&["SET", "shared", "main"]).await, RespValue::ok());
+    let mut left = stack.connect_pod_a_tls().await;
+    for bad in [
+        "@left",
+        "cache@",
+        "cache@left@right",
+        "cache@main",
+        "cache@../left",
+    ] {
+        assert!(is_error(&left.cmd(&["AUTH", bad, &token]).await));
+    }
+    for denied in [&no_cluster, &no_branch] {
+        assert!(is_error(&left.cmd(&["AUTH", "cache@left", denied]).await));
+    }
+    assert_eq!(
+        left.cmd(&["AUTH", "cache@left", &token]).await,
+        RespValue::ok()
+    );
+    assert_eq!(
+        left.cmd(&["GET", "shared"]).await,
+        RespValue::bulk("before")
+    );
+    assert!(is_error(&left.cmd(&["AUTH", "cache@right", &token]).await));
+    assert_eq!(
+        left.cmd(&["MSET", "shared", "left", "second", "2"]).await,
+        RespValue::ok()
+    );
+    let mut right = stack.connect_pod_b_edge_mtls().await;
+    assert!(matches!(
+        right
+            .cmd(&["HELLO", "3", "AUTH", "cache@right", &token])
+            .await,
+        RespValue::Map(_)
+    ));
+    assert_eq!(
+        right.cmd(&["GET", "shared"]).await,
+        RespValue::bulk("before")
+    );
+    assert_eq!(main.cmd(&["GET", "shared"]).await, RespValue::bulk("main"));
+    assert_eq!(left.cmd(&["GET", "shared"]).await, RespValue::bulk("left"));
+    assert_eq!(
+        left.cmd(&["PEXPIRE", "shared", "50"]).await,
+        RespValue::integer(1)
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(left.cmd(&["GET", "shared"]).await, RespValue::Null);
+    assert_eq!(main.cmd(&["GET", "shared"]).await, RespValue::bulk("main"));
+    let mut sub = stack.connect_pod_b_edge_mtls().await;
+    assert_eq!(
+        sub.cmd(&["AUTH", "cache@left", &token]).await,
+        RespValue::ok()
+    );
+    assert!(matches!(
+        sub.cmd(&["SUBSCRIBE", "news"]).await,
+        RespValue::Array(_)
+    ));
+    right.cmd(&["PUBLISH", "news", "wrong"]).await;
+    main.cmd(&["PUBLISH", "news", "main"]).await;
+    left.cmd(&["PUBLISH", "news", "left"]).await;
+    assert_eq!(
+        sub.read_frame_timeout(Duration::from_secs(3)).await,
+        Some(RespValue::Array(vec![
+            RespValue::bulk("message"),
+            RespValue::bulk("news"),
+            RespValue::bulk("left")
+        ]))
+    );
+    let signing = stack
+        .id_authority
+        .signing_session(&ak)
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = BranchOwner::try_from(signing.authz_principal().unwrap()).unwrap();
+    fork(&StackAuthContext::new("signed", owner, region), "signed");
+    let sig = generate_kvstore_auth_token(&PresignTokenParams {
+        host_port: "cache@signed",
+        region,
+        service: "kvstore",
+        user: "u",
+        access_key: &ak,
+        secret_key: &sk,
+        session_token: None,
+        epoch_secs: now_secs(),
+        expires_secs: 900,
+    });
+    let mut signed = stack.connect_pod_a_tls().await;
+    assert_eq!(signed.cmd(&["AUTH", "u", &sig]).await, RespValue::ok());
+    assert_eq!(
+        signed.cmd(&["GET", "shared"]).await,
+        RespValue::bulk("main")
+    );
+    catalog.delete(&ctx, "left").unwrap();
+    fork(&ctx, "left");
+    assert!(is_error(&left.cmd(&["SET", "shared", "stale"]).await));
+    role("reader", r#"["kvstore:Connect"]"#);
+    stack.sync_all_pods_authz();
+    assert!(is_error(&right.cmd(&["GET", "shared"]).await));
+    stack.shutdown().await;
+}

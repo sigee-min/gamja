@@ -391,6 +391,12 @@ pub enum DiffKey {
         table: String,
         pk: crate::table::Item,
     },
+    Kv {
+        cluster: String,
+        db: u8,
+        key: Vec<u8>,
+        r#type: String,
+    },
     Rdb {
         database: String,
         schema: String,
@@ -409,6 +415,7 @@ impl DiffKey {
         match self {
             Self::S3 { .. } => MemberService::S3,
             Self::Table { .. } => MemberService::Table,
+            Self::Kv { .. } => MemberService::Kv,
             Self::Rdb { .. } | Self::RdbSchema { .. } => MemberService::Rdb,
         }
     }

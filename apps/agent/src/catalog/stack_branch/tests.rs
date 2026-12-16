@@ -2132,7 +2132,7 @@ fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Re
     let check = |kind, name: &str| -> Result<()> {
         let member = fx
             .stack
-            .resolve_existing_member(&MemberSpec::new(kind, name))?;
+            .resolve_existing_member("root", &MemberSpec::new(kind, name))?;
         let scope = super::saga::member_scope(kind, name);
         assert_eq!(
             member.shard_id,
@@ -2149,7 +2149,7 @@ fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Re
         fx.branch_router.shard_for_scope(&scope)?;
         assert!(matches!(
             fx.stack
-                .resolve_existing_member(&MemberSpec::new(service, name)),
+                .resolve_existing_member("root", &MemberSpec::new(service, name)),
             Err(StackBranchError::MemberNotFound { .. })
         ));
     }
@@ -2157,8 +2157,8 @@ fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Re
     check(Table, "orders")?;
     assert!(matches!(
         fx.stack
-            .resolve_existing_member(&MemberSpec::new(Kv, "unknown")),
-        Err(StackBranchError::UnsupportedService(Kv))
+            .resolve_existing_member("root", &MemberSpec::new(Kv, "unknown")),
+        Err(StackBranchError::MemberNotFound { service: Kv, .. })
     ));
     let (stack, _db) = operations::sql_stack(
         fx.router.clone(),
@@ -2172,14 +2172,14 @@ fn placement_uses_catalog_bindings_and_keeps_fallback_out_of_stack_plans() -> Re
         .branch_router
         .database_port(&session)?
         .stack_identity(&session.database)?;
-    let sql = stack.resolve_existing_member(&MemberSpec::new(Rdb, &session.database))?;
+    let sql = stack.resolve_existing_member("root", &MemberSpec::new(Rdb, &session.database))?;
     assert_eq!(
         fx.router.shard_by_id(sql.shard_id).unwrap().store_id(),
         owner
     );
     assert!(
         stack
-            .resolve_existing_member(&MemberSpec::new(Rdb, "missing"))
+            .resolve_existing_member("root", &MemberSpec::new(Rdb, "missing"))
             .is_err()
     );
     Ok(())
@@ -2410,7 +2410,7 @@ fn typed_pin_targets_round_trip_each_service_and_reject_invalid_plans() {
         (Table, "dataset:42"),
         (Vector, "table:x"),
         (Rdb, "database:4294967296"),
-        (Kv, "table:1"),
+        (Kv, "table:x"),
     ] {
         members[0].service = kind;
         members[0].resource_id = id.into();
