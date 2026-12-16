@@ -153,81 +153,11 @@ impl Writer<'_> {
         })
     }
 
-    pub(crate) fn write_rpc_req(&mut self, req: &TableRpcRequest) -> Result<()> {
-        match req {
-            TableRpcRequest::Decision(r) => {
-                self.u8(32);
-                self.write_decision_request(r)
-            }
-            TableRpcRequest::PutItem(r) => self.write_put_item(r),
-            TableRpcRequest::GetItem(r) => self.write_get_item(r),
-            TableRpcRequest::UpdateItem(r) => self.write_update_item(r),
-            TableRpcRequest::DeleteItem(r) => self.write_delete_item(r),
-            TableRpcRequest::Query(r) => self.write_query(r),
-            TableRpcRequest::Scan(r) => self.write_scan(r),
-            TableRpcRequest::BatchGet(r) => self.write_batch_get(r),
-            TableRpcRequest::BatchWrite(r) => self.write_batch_write(r),
-            TableRpcRequest::TransactWrite(r) => self.write_transact_write(r, None),
-            TableRpcRequest::TransactWriteBefore(r, before) => {
-                self.write_transact_write(r, Some(*before))
-            }
-            TableRpcRequest::PrepareTransact(r) => self.write_prepare_transact(r),
-            TableRpcRequest::CommitTransact(r) => {
-                self.write_transact_decision(10, r.decision_id, r.table_id, r.tx_id, r.partition_id)
-            }
-            TableRpcRequest::AbortTransact(r) => {
-                self.write_transact_decision(11, r.decision_id, r.table_id, r.tx_id, r.partition_id)
-            }
-            TableRpcRequest::VectorQuery(r) => self.write_vector_query(r),
-            TableRpcRequest::CompactVectors(r) => self.write_compact_vectors(r),
-            TableRpcRequest::GetTableSchema(id) => self.write_table_id_req(14, *id),
-            TableRpcRequest::GetTableSchemaByName(name) => {
-                self.u8(15);
-                self.str(name.as_str())
-            }
-            TableRpcRequest::GetDirectory(id) => self.write_table_id_req(16, *id),
-            TableRpcRequest::RouteKey { table_id, pk_bytes } => {
-                self.write_route_key(*table_id, pk_bytes)
-            }
-            TableRpcRequest::PollCdc(r) => self.write_poll_cdc(r),
-
-            TableRpcRequest::GetMetrics(id) => self.write_table_id_req(20, *id),
-            TableRpcRequest::HybridQuery(r) => {
-                self.u8(21);
-                self.write_hybrid_query_req(r)
-            }
-            TableRpcRequest::MultiVectorQuery(r) => {
-                self.u8(22);
-                self.write_multi_vector_query_req(r)
-            }
-            TableRpcRequest::CreateTable(spec) => {
-                // Id-less spec (#889): the receiving table catalog assigns the `TableId`.
-                spec.validate()?;
-                self.u8(30);
-                self.write_table_spec(spec)
-            }
-            TableRpcRequest::UpdateTableSchema {
-                table_id,
-                expected_schema_version,
-                update,
-            } => {
-                table_id.validate()?;
-                self.u8(31);
-                self.u64(table_id.0);
-                self.u64(*expected_schema_version);
-                self.write_table_schema_update(update)
-            }
-            TableRpcRequest::ListTables => {
-                self.u8(24);
-                Ok(())
-            }
-            TableRpcRequest::DeleteTable(id) => self.write_table_id_req(25, *id),
-            TableRpcRequest::ApplyGsiBatch(r) => self.write_apply_gsi_batch(r),
-            TableRpcRequest::Fenced { fences, inner } => self.write_fenced(fences, inner),
-        }
-    }
-
-    fn write_fenced(&mut self, fences: &[(TableId, u64)], inner: &TableRpcRequest) -> Result<()> {
+    pub(super) fn write_fenced(
+        &mut self,
+        fences: &[(TableId, u64)],
+        inner: &TableRpcRequest,
+    ) -> Result<()> {
         if fences.is_empty() || fences.len() > MAX_SCHEMA_FENCES {
             return Err(Error::InvalidArgument(
                 format!(
@@ -242,7 +172,6 @@ impl Writer<'_> {
                 "nested schema incarnation fences are not allowed".into(),
             ));
         }
-        self.u8(27);
         self.len_u32(fences.len(), "schema fences")?;
         for (table_id, incarnation) in fences {
             table_id.validate()?;
@@ -252,9 +181,8 @@ impl Writer<'_> {
         self.write_rpc_req(inner)
     }
 
-    fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {
+    pub(super) fn write_put_item(&mut self, r: &PutItemReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(0);
         self.u64(r.table_id.0);
         self.write_item(&r.item)?;
         self.write_opt_cond(r.condition.as_ref())?;
@@ -262,9 +190,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_get_item(&mut self, r: &GetItemReq) -> Result<()> {
+    pub(super) fn write_get_item(&mut self, r: &GetItemReq) -> Result<()> {
         r.validate()?;
-        self.u8(1);
         self.u64(r.table_id.0);
         self.write_key(&r.key)?;
         self.bool(r.consistent_read);
@@ -272,9 +199,8 @@ impl Writer<'_> {
         self.write_names_map(&r.expr_attr_names)
     }
 
-    fn write_update_item(&mut self, r: &UpdateItemReq) -> Result<()> {
+    pub(super) fn write_update_item(&mut self, r: &UpdateItemReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(2);
         self.u64(r.table_id.0);
         self.write_key(&r.key)?;
         self.write_expr_parts(
@@ -287,9 +213,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_delete_item(&mut self, r: &DeleteItemReq) -> Result<()> {
+    pub(super) fn write_delete_item(&mut self, r: &DeleteItemReq) -> Result<()> {
         r.validate()?;
-        self.u8(3);
         self.u64(r.table_id.0);
         self.write_key(&r.key)?;
         self.write_opt_cond(r.condition.as_ref())?;
@@ -297,9 +222,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_query(&mut self, r: &QueryReq) -> Result<()> {
+    pub(super) fn write_query(&mut self, r: &QueryReq) -> Result<()> {
         r.validate()?;
-        self.u8(4);
         self.u64(r.table_id.0);
         self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
         self.write_expr_parts(
@@ -316,9 +240,8 @@ impl Writer<'_> {
         self.opt(r.exclusive_start_key.as_ref(), Self::write_key)
     }
 
-    fn write_scan(&mut self, r: &ScanReq) -> Result<()> {
+    pub(super) fn write_scan(&mut self, r: &ScanReq) -> Result<()> {
         r.validate()?;
-        self.u8(5);
         self.u64(r.table_id.0);
         self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
         self.write_opt_filter(r.filter.as_ref())?;
@@ -331,9 +254,8 @@ impl Writer<'_> {
         self.opt(r.exclusive_start_key.as_ref(), Self::write_key)
     }
 
-    fn write_batch_get(&mut self, r: &BatchGetReq) -> Result<()> {
+    pub(super) fn write_batch_get(&mut self, r: &BatchGetReq) -> Result<()> {
         r.validate()?;
-        self.u8(super::batch::BATCH_GET_TAG);
         self.opt(r.page_bytes.as_ref(), |w, bytes| {
             w.u32(*bytes);
             Ok(())
@@ -341,36 +263,27 @@ impl Writer<'_> {
         self.vec(&r.tables, |w, t| w.write_batch_entry(t, &t.keys))
     }
 
-    fn write_batch_write(&mut self, r: &BatchWriteReq) -> Result<()> {
+    pub(super) fn write_batch_write(&mut self, r: &BatchWriteReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(7);
         self.write_batch_write_tables(&r.tables)
     }
 
-    fn write_transact_write(&mut self, r: &TransactWriteReq, before: Option<u64>) -> Result<()> {
+    pub(super) fn write_transact_write(&mut self, r: &TransactWriteReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        if let Some(ms) = before {
-            self.u8(super::TRANSACT_BEFORE_TAG);
-            self.u64(ms);
-        } else {
-            self.u8(8);
-        }
         self.opt(r.client_request_token.as_deref(), |w, s| w.str(s))?;
         self.vec(&r.items, |w, action| w.write_tx_action(action))
     }
 
-    fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {
+    pub(super) fn write_prepare_transact(&mut self, r: &PrepareTransactReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(9);
         self.write_id(&r.decision_id)?;
         self.buf.extend_from_slice(&r.tx_id.0);
         self.u64(r.partition_id.0);
         self.write_tx_action(&r.action)
     }
 
-    fn write_transact_decision(
+    pub(super) fn write_transact_decision(
         &mut self,
-        tag: u8,
         decision_id: crate::table::decision::DecisionId,
         table_id: TableId,
         tx_id: TransactId,
@@ -379,7 +292,6 @@ impl Writer<'_> {
         table_id.validate()?;
         tx_id.validate()?;
         partition_id.validate()?;
-        self.u8(tag);
         decision_id.transaction.validate()?;
         self.write_id(&decision_id)?;
         self.u64(table_id.0);
@@ -388,9 +300,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_vector_query(&mut self, r: &VectorQueryReq) -> Result<()> {
+    pub(super) fn write_vector_query(&mut self, r: &VectorQueryReq) -> Result<()> {
         r.validate()?;
-        self.u8(12);
         self.u64(r.table_id.0);
         self.str(&r.index_name)?;
         self.opt(r.partition_key.as_ref(), |w, pk| w.write_attr(pk, 0))?;
@@ -411,9 +322,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_compact_vectors(&mut self, r: &CompactVectorsReq) -> Result<()> {
+    pub(super) fn write_compact_vectors(&mut self, r: &CompactVectorsReq) -> Result<()> {
         r.validate()?;
-        self.u8(13);
         self.u64(r.table_id.0);
         self.str(&r.index_name)?;
         self.opt(r.partition_id.as_ref(), |w, pid| {
@@ -422,28 +332,25 @@ impl Writer<'_> {
         })
     }
 
-    fn write_table_id_req(&mut self, tag: u8, id: TableId) -> Result<()> {
+    pub(super) fn write_table_id_req(&mut self, id: TableId) -> Result<()> {
         id.validate()?;
-        self.u8(tag);
         self.u64(id.0);
         Ok(())
     }
 
-    fn write_route_key(&mut self, table_id: TableId, pk_bytes: &[u8]) -> Result<()> {
+    pub(super) fn write_route_key(&mut self, table_id: TableId, pk_bytes: &[u8]) -> Result<()> {
         table_id.validate()?;
         if pk_bytes.len() > MAX_BOUNDARY_BYTES {
             return Err(Error::InvalidArgument(
                 "route key exceeds 2048 bytes".into(),
             ));
         }
-        self.u8(17);
         self.u64(table_id.0);
         self.bytes(pk_bytes)
     }
 
-    fn write_poll_cdc(&mut self, r: &PollCdcReq) -> Result<()> {
+    pub(super) fn write_poll_cdc(&mut self, r: &PollCdcReq) -> Result<()> {
         r.validate()?;
-        self.u8(18);
         self.u64(r.table_id.0);
         self.u64(r.partition_id.0);
         self.u64(r.after_sequence);
@@ -451,9 +358,8 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn write_apply_gsi_batch(&mut self, r: &ApplyGsiBatchReq) -> Result<()> {
+    pub(super) fn write_apply_gsi_batch(&mut self, r: &ApplyGsiBatchReq) -> Result<()> {
         r.validate_with_limit(self.max_item_bytes)?;
-        self.u8(super::EPOCH_GSI_TAG);
         self.u64(r.directory_epoch);
         self.u64(r.table_id.0);
         self.u64(r.partition_id.0);
