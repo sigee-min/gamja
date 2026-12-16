@@ -47,9 +47,6 @@ def check_dockerfiles():
             raise SystemExit(f"{df}: must strip release binary")
         if "GLIBC_TUNABLES=" not in text:
             raise SystemExit(f"{df}: must configure GLIBC_TUNABLES")
-    for legacy in ("server", "control-plane", "block-csi"):
-        if (DOCKER_DIR / legacy).exists():
-            raise SystemExit(f"Legacy Dockerfile directory still exists: tools/deploy/docker/{legacy}")
     print(f"Dockerfiles: all {len(MSA_COMPONENTS)} per-component minimal non-root Dockerfiles verified")
 
 
@@ -187,9 +184,6 @@ def check_docker(bin_dir: Path, binaries: tuple[str, ...]):
     if "gamja-controller" in binaries:
         check_controller_configs(bin_dir)
 
-    if (DOCKER_DIR / "proxy").exists():
-        raise SystemExit("tools/deploy/docker/proxy must remain physically deleted (#648 hard-cut)")
-
     compose = compose_command()
     profiles = [
         ("default", ["-f", "compose.yaml"], set(), {"gamja-controller", "gamja-agent", "gamja-console-user", "gamja-console-admin", "gamja-gw-s3", "gamja-edge-data", "gamja-edge-control"}),
@@ -226,8 +220,6 @@ def check_docker(bin_dir: Path, binaries: tuple[str, ...]):
         missing_svcs = expected_services - set(services)
         if missing_svcs:
             raise SystemExit(f"Compose {label}: missing expected services: {sorted(missing_svcs)}")
-        if "gamja-proxy" in services:
-            raise SystemExit(f"Compose {label}: legacy gamja-proxy service must not exist (#648 hard-cut)")
         if label == "direct" and "gamja-controller" in services:
             raise SystemExit("Compose direct: gamja-controller must NOT be active in direct bypass mode")
 

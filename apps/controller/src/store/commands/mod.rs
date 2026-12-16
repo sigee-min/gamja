@@ -183,7 +183,7 @@ mod tests {
             ),
             format!(r#"{{"cmd":"delete_hook","hook_id":"h1","audit":{audit}}}"#),
             format!(
-                r#"{{"cmd":"upsert_hook_dlq","entry":{{"entry_id":"d1","hook_id":"h1","event":{cloud_evt},"attempts":1,"last_error":"err","last_http_status":500,"failed_at_ms":1}}}}"#
+                r#"{{"cmd":"upsert_hook_dlq","entry":{{"incarnation":1,"entry_id":"d1","hook_id":"h1","event":{cloud_evt},"attempts":1,"last_error":"err","last_http_status":500,"failed_at_ms":1}}}}"#
             ),
             r#"{"cmd":"complete_hook_target","target":{"seq":1,"hook_id":"h1","incarnation":1,"source":"ctrl"},"entry":null}"#.into(),
             r#"{"cmd":"remove_hook_dlq","entry_id":"d1"}"#.into(),

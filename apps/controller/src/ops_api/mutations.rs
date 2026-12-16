@@ -14,92 +14,8 @@ use contracts::{
     security_shield::{QuarantineTarget, RANSOMWARE_EVENT, RansomwareAlertPayload},
 };
 use pki::{PeerPrincipal, PeerRole};
-use serde::Deserialize;
-use std::{sync::Arc, time::Duration};
 use transport::{ControllerHttpResponse, control::HookIdRequest};
 use zeroize::Zeroizing;
-
-#[derive(Debug, Default, Deserialize)]
-struct SseStreamRequest {
-    #[serde(default)]
-    since_seq: u64,
-    #[serde(default)]
-    wait_ms: u64,
-}
-
-fn parse_sse_request(body: &[u8]) -> std::result::Result<SseStreamRequest, ControllerHttpResponse> {
-    transport::http_json::parse_optional_json_body(body).map_err(error_response)
-}
-
-pub(super) async fn handle_events_sse(
-    consensus: &Arc<ConsensusEngine>,
-    query: Option<&str>,
-    body: &[u8],
-) -> ControllerHttpResponse {
-    let mut params = match parse_sse_request(body) {
-        Ok(parsed) => parsed,
-        Err(resp) => return resp,
-    };
-    if let Some(q) = query {
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if k == "since_seq" {
-                    if let Ok(seq) = v.parse::<u64>() {
-                        params.since_seq = seq;
-                    }
-                } else if k == "wait_ms"
-                    && let Ok(ms) = v.parse::<u64>()
-                {
-                    params.wait_ms = ms;
-                }
-            }
-        }
-    }
-    let mut rx = consensus.store().subscribe_outbox();
-    let window = || consensus.store().list_outbox_events(params.since_seq, 256);
-    let mut records = match window() {
-        Ok(rows) => rows,
-        Err(e) => return crate::api::error_response(e),
-    };
-
-    if records.is_empty() && params.wait_ms > 0 {
-        let wait = Duration::from_millis(params.wait_ms.min(15_000));
-        if let Ok(Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) =
-            tokio::time::timeout(wait, rx.recv()).await
-        {
-            records = match window() {
-                Ok(rows) => rows,
-                Err(e) => return crate::api::error_response(e),
-            };
-        }
-    }
-
-    ControllerHttpResponse {
-        status: 200,
-        content_type: "text/event-stream",
-        body: format_sse_stream_iter(records.iter().map(Arc::as_ref), true),
-        leader_hint: None,
-    }
-}
-
-fn format_sse_stream_iter<'a>(
-    records: impl IntoIterator<Item = &'a OutboxEventRecord>,
-    include_keepalive: bool,
-) -> Vec<u8> {
-    let mut out = String::new();
-    for rec in records {
-        if let Ok(json) = rec.event.to_json() {
-            out.push_str(&format!(
-                "id: {}\nevent: {}\ndata: {}\n\n",
-                rec.seq, rec.event.event_type, json
-            ));
-        }
-    }
-    if include_keepalive {
-        out.push_str(": keepalive\n\n");
-    }
-    out.into_bytes()
-}
 
 pub(super) fn handle_ingest_outbox_event(
     consensus: &ConsensusEngine,
@@ -403,23 +319,4 @@ pub(super) fn handle_upsert_schedule(
         },
         |_, _| {},
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_sse_request;
-
-    #[test]
-    fn sse_request_defaults_on_empty_body_and_rejects_malformed_json() {
-        let empty = parse_sse_request(b"").unwrap();
-        assert_eq!((empty.since_seq, empty.wait_ms), (0, 0));
-
-        let valid = parse_sse_request(br#"{"since_seq":42,"wait_ms":500}"#).unwrap();
-        assert_eq!((valid.since_seq, valid.wait_ms), (42, 500));
-
-        let err_resp = parse_sse_request(b"{not-valid-json").unwrap_err();
-        assert_eq!(err_resp.status, 400);
-        let err = transport::http_json::decode_domain_error(err_resp.status, &err_resp.body);
-        assert!(matches!(err, model::Error::InvalidArgument(_)));
-    }
 }

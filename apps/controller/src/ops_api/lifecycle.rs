@@ -1,10 +1,8 @@
-//! Event outbox, SSE stream, webhook configuration, and DLQ lifecycle routes.
+//! Event outbox, webhook configuration, and DLQ lifecycle routes.
 
 use super::{
     OPS_ADMIN_ROLES, OPS_EVENT_INGEST_ROLES,
-    mutations::{
-        handle_delete_hook, handle_events_sse, handle_ingest_outbox_event, handle_upsert_hook,
-    },
+    mutations::{handle_delete_hook, handle_ingest_outbox_event, handle_upsert_hook},
     require_read, require_readable,
 };
 use crate::{
@@ -24,7 +22,6 @@ use transport::{
 pub(super) async fn handle_events_routes(
     consensus: &Arc<ConsensusEngine>,
     path: &str,
-    query: Option<&str>,
     req: ControllerHttpRequest,
 ) -> ControllerHttpResponse {
     match path {
@@ -110,12 +107,6 @@ pub(super) async fn handle_events_routes(
                 return error_response(err);
             }
             ok_json_arcs(&records)
-        }
-        "/v1/events/stream" | "/v1/ctrl/events/stream" => {
-            if let Err(resp) = require_readable(consensus, &req, OPS_ADMIN_ROLES).await {
-                return resp;
-            }
-            handle_events_sse(consensus, query, &req.body).await
         }
         _ => error_json(404, "unknown controller ops API path"),
     }

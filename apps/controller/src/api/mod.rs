@@ -145,9 +145,7 @@ async fn handle_request(
 }
 
 fn is_ops_route(path: &str) -> bool {
-    path == "/v1/events/stream"
-        || path.starts_with("/v1/events/stream?")
-        || path.starts_with("/v1/ctrl/events/")
+    path.starts_with("/v1/ctrl/events/")
         || path.starts_with("/v1/ctrl/hooks/")
         || path.starts_with("/v1/ctrl/ops/")
 }

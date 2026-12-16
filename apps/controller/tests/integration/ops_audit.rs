@@ -81,7 +81,7 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
         ApiCaller::new(&node),
     );
 
-    // 1. Hooks CRUD + secret masking + 500 -> DLQ -> 200 -> replay + Quotas/ILM/Schedules + Outbox + SSE.
+    // 1. Hooks CRUD + secret masking + 500 -> DLQ -> 200 -> replay + Quotas/ILM/Schedules + Outbox.
     let hreq = de(&format!(
         r#"{{"id":"ops-slack","name":"Ops","preset":"slack","url":"{hook_url}","secret":"super-secret-whsec-9876","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["io.gamja.*"],"min_severity":"info","subjects":[]}}}}"#
     ));
@@ -123,11 +123,22 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
     admin.upsert_tenant_quota(&de(r#"{"tenant_id":"acme","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000000,"warn_at_pct":80}"#))?;
     admin.upsert_ilm_policy(&de(r#"{"policy_id":"logs-cold","dataset":"logs","rules":[{"id":"r1","prefix":"2025/","action":{"action":"transition_cold","after_days":30},"enabled":true}],"updated_at_ms":0}"#))?;
     admin.upsert_snapshot_schedule(&de(r#"{"schedule_id":"nightly","dataset":"logs","interval_secs":3600,"keep_last":7,"max_age_secs":604800,"enabled":true,"last_run_ms":null}"#))?;
-    let (outbox, sse) = (
-        admin.list_outbox_events(0, 64)?,
-        api.call(&ap, "/v1/events/stream?since_seq=0", vec![]),
-    );
-    let stxt = String::from_utf8(sse.body).unwrap();
+    for path in [
+        "/v1/events/stream",
+        "/v1/ctrl/events/stream",
+        "/v1/owners",
+        "/v1/placements",
+        "/v1/authorize",
+    ] {
+        for candidate in [path.to_owned(), format!("{path}?since_seq=0")] {
+            assert_eq!(api.call(&ap, &candidate, vec![]).status, 404, "{candidate}");
+        }
+    }
+    let agent = peer(PeerRole::Agent, "agent");
+    for path in ["/v1/ctrl/events/outbox", "/v1/ctrl/events/replay"] {
+        assert_eq!(api.call(&agent, path, vec![]).status, 403, "{path}");
+    }
+    let outbox = admin.list_outbox_events(0, 64)?;
     assert!(
         outbox
             .iter()
@@ -141,11 +152,6 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
                 })?
                 .len()
                 == outbox.len()
-            && sse.status == 200
-            && sse.content_type == "text/event-stream"
-            && stxt.contains("id: 1\n")
-            && stxt.contains("event: io.gamja.quota.updated\n")
-            && stxt.contains(": keepalive\n\n")
     );
     admin.delete_hook("ops-slack")?;
     assert!(admin.list_hooks()?.is_empty());

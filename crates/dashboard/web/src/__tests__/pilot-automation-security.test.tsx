@@ -398,6 +398,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     vi.mocked(api.getHookDlq).mockResolvedValue({
       entries: [
         {
+          incarnation: 1,
           entry_id: 'dlq-1',
           hook_id: 'hook-ops',
           attempts: 3,

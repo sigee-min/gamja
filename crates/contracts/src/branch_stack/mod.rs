@@ -191,7 +191,6 @@ pub struct StackCutProof {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StackShardCut {
     /// Timestamp cuts resolve through the timestamp index. Latest cuts require a proof.
-    #[serde(default)]
     pub latest: bool,
     pub proof: Option<StackCutProof>,
     pub shard_id: u32,

@@ -149,6 +149,7 @@ describe('UserWebhooksView interactive flows, DLQ pagination, and error handling
   it('paginates DLQ entries and aggregates mixed success/failure counts on Replay All', async () => {
     const user = userEvent.setup();
     const entries: HookDlqEntry[] = Array.from({ length: 6 }, (_, i) => ({
+      incarnation: 1,
       entry_id: `dlq-${i + 1}`,
       hook_id: 'hook-1',
       attempts: i + 1,

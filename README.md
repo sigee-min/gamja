@@ -27,7 +27,9 @@ Gamja stores objects, tables, vectors, container layers, POSIX files, and raw bl
 
 ## Deployment compatibility
 
-Upgrade all internal Table RPC clients and servers together to V4. Mixed releases and rolling upgrades across this boundary are unsupported. Resume traffic only after every peer has upgraded. Table storage still reads V1, V2, and V3 schemas in place and writes V3 schemas.
+Upgrade all internal Table RPC clients and servers together to V4. Mixed releases and rolling upgrades across this boundary are unsupported. Resume traffic only after every peer has upgraded.
+
+Table storage reads and writes a single schema frame format (`TableSchema = 11`).
 
 Function storage requires a fresh install when moving from pre-#599 Lambda naming. Startup neither detects nor migrates those tables, queues, or code objects. Existing data remains untouched and is unavailable to Function. Current Function installations can restart with their existing data. This change leaves stored formats unchanged.
 

@@ -48,10 +48,7 @@ pub struct StoredMessageRecord {
     pub receive_count: u32,
     pub first_receive_ts_ms: Option<u64>,
     pub last_receive_ts_ms: Option<u64>,
-    // Existing v1 frames predate persisted receipt fencing and move claims.
-    #[serde(default = "initial_receipt_gen")]
     pub receipt_gen: u64,
-    #[serde(default)]
     pub move_claim: MoveClaim,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution: Option<contracts::sqs::ExecutionAdmission>,
@@ -338,6 +335,16 @@ mod tests {
             decode_cell_record,
         );
         assert_rejects_legacy_json(decode_cell_record);
+        for field in ["receipt_gen", "move_claim"] {
+            let mut incomplete = serde_json::to_value(&msg).unwrap();
+            incomplete["Message"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            let frame = seal_cell_record_json(&incomplete).unwrap();
+            assert!(decode_cell_record(&frame).is_err(), "{field}");
+        }
 
         let dedup = CellKvRecord::Dedup(StoredDedupRecord {
             expires_at_ms: 1_700_000_300_000,

@@ -326,7 +326,7 @@ POST /auth/v1/authz/roles | 200 | {}
         ] {
             h.dlq.lock().unwrap().push(
                 serde_json::from_str::<HookDlqEntry>(&format!(
-                    r#"{{"entry_id":"{eid}","hook_id":"u.{}.{hid}","event":{{"specversion":"1.0","id":"{eid}","source":"gamja/s3","type":"object.created","time_ms":1700000001000,"subject":"bucket-a/hello.txt","severity":"info","data":{{}}}},"attempts":2,"last_error":"502","last_http_status":502,"failed_at_ms":1700000001500}}"#,
+                    r#"{{"incarnation":1,"entry_id":"{eid}","hook_id":"u.{}.{hid}","event":{{"specversion":"1.0","id":"{eid}","source":"gamja/s3","type":"object.created","time_ms":1700000001000,"subject":"bucket-a/hello.txt","severity":"info","data":{{}}}},"attempts":2,"last_error":"502","last_http_status":502,"failed_at_ms":1700000001500}}"#,
                     principal_hook_tag(p)
                 ))
                 .unwrap(),

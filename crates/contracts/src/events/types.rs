@@ -391,10 +391,8 @@ pub struct HookDeliveryRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookDlqEntry<E = CloudEvent> {
-    /// Creation revision, preserved across edits. Entries predating identity
-    /// tracking remain readable but cannot be replayed, even to generation zero.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub incarnation: Option<u64>,
+    /// Creation revision, preserved across edits.
+    pub incarnation: u64,
     pub entry_id: String,
     pub hook_id: String,
     pub event: E,

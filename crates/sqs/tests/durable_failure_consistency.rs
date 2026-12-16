@@ -392,12 +392,12 @@ fn standard_sends_ignore_the_public_deduplication_id() {
 }
 
 #[test]
-fn opens_prior_v1_message_and_accepts_its_active_receipt() {
-    let h = Harness::new("legacy-v1-receipt", false);
-    // The prior v1 JSON layout omitted receipt_gen and move_claim, including for inflight rows.
+fn reopens_inflight_message_with_explicit_receipt_and_no_move_claim() {
+    let h = Harness::new("inflight-receipt", false);
     let payload = br#"{"Message":{
-        "seq":42,"cell":3,"message_id":"legacy-message","sent_ts_ms":1000000,
+        "seq":42,"cell":3,"message_id":"inflight-message","sent_ts_ms":1000000,
         "visible_at_ms":1030000,"receive_count":1,
+        "receipt_gen":1,"move_claim":"None",
         "first_receive_ts_ms":1000000,"last_receive_ts_ms":1000000,
         "group_id":null,"dedup_id":null,"sequence_number":null,
         "md5_of_body":"5d41402abc4b2a76b9719d911017c592","md5_of_attributes":null,
@@ -422,16 +422,14 @@ fn opens_prior_v1_message_and_accepts_its_active_receipt() {
     assert_eq!(reopened.approximate_counts(), (0, 1, 0));
     assert_eq!(wheel.lock().active_count(), 1);
 
-    let legacy_receipt = format!("{}:3:42:1", model::hex::encode(h.queue.pk.as_bytes()));
-    reopened
-        .change_visibility(&h.queue, &legacy_receipt, 60)
-        .unwrap();
+    let receipt = format!("{}:3:42:1", model::hex::encode(h.queue.pk.as_bytes()));
+    reopened.change_visibility(&h.queue, &receipt, 60).unwrap();
     let durable = CellDurableStore::new(h.store.clone(), h.slab.clone());
     let updated = durable.get_message(&qhash, 3, 42).unwrap().unwrap();
     assert_eq!(updated.receipt_gen, 1);
     assert_eq!(updated.move_claim, MoveClaim::None);
     assert_eq!(updated.visible_at_ms, 1_060_000);
-    reopened.delete_message(&h.queue, &legacy_receipt).unwrap();
+    reopened.delete_message(&h.queue, &receipt).unwrap();
     assert_eq!(reopened.approximate_counts(), (0, 0, 0));
     assert!(durable.get_message(&qhash, 3, 42).unwrap().is_none());
 }

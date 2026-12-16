@@ -46,6 +46,7 @@ const SAMPLE_LABELS: HookDlqTableLabels = {
 
 function makeEntries(count: number): HookDlqEntry[] {
   return Array.from({ length: count }, (_, idx) => ({
+    incarnation: 1,
     entry_id: `dlq-${idx + 1}`,
     hook_id: `hook-${idx + 1}`,
     attempts: idx + 1,
@@ -80,6 +81,7 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
   it('applies event type fallback priority and missing error fallback', () => {
     const entries: HookDlqEntry[] = [
       {
+        incarnation: 1,
         entry_id: 'e-type',
         hook_id: 'h-1',
         attempts: 1200,
@@ -87,6 +89,7 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
         event: { type: 'object.created', event_type: 'ignored.legacy' },
       },
       {
+        incarnation: 1,
         entry_id: 'e-event-type',
         hook_id: 'h-2',
         attempts: 2,
@@ -94,6 +97,7 @@ describe('HookDlqTable (shared presentational DLQ component)', () => {
         event: { event_type: 'bucket.deleted' },
       },
       {
+        incarnation: 1,
         entry_id: 'e-none',
         hook_id: 'h-3',
         attempts: 1,

@@ -210,7 +210,6 @@ pub(super) fn validate_rpc_envelope(
 
 pub(crate) fn is_controller_json_path(path: &str) -> bool {
     path.starts_with("/v1/ctrl/")
-        || matches!(path, "/v1/owners" | "/v1/placements" | "/v1/authorize")
 }
 
 /// Internal control-plane hot paths hard-cut exclusively to compact binary wire

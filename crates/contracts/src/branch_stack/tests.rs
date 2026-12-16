@@ -223,3 +223,31 @@ fn diff_image_roundtrips_binary_and_numeric_types_without_logging_rows() {
         row
     );
 }
+
+#[test]
+fn shard_cut_requires_explicit_latest_flag() {
+    let proof = StackCutProof {
+        sampling_epoch: 1,
+        leadership_term: 2,
+        approval_order: 3,
+        approval_sequences: [4, 5],
+        store_generation: 6,
+    };
+    for latest in [false, true] {
+        let cut = StackShardCut {
+            latest,
+            proof: latest.then_some(proof),
+            shard_id: 0,
+            anchored: true,
+            base_generation: 6,
+            base_timestamp_ms: 7,
+        };
+        let mut value = serde_json::to_value(&cut).unwrap();
+        assert_eq!(
+            serde_json::from_value::<StackShardCut>(value.clone()).unwrap(),
+            cut
+        );
+        value.as_object_mut().unwrap().remove("latest").unwrap();
+        assert!(serde_json::from_value::<StackShardCut>(value).is_err());
+    }
+}

@@ -844,7 +844,7 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
     const user = userEvent.setup();
     vi.mocked(api.getUserWebhooks).mockResolvedValue({ hooks: [] });
     vi.mocked(api.getUserWebhookDlq).mockResolvedValue({
-      entries: [{ entry_id: 'udlq-1', hook_id: 'my-hook', attempts: 2, last_error: 'timeout', event: { type: 'object.created' } }],
+      entries: [{ incarnation: 1, entry_id: 'udlq-1', hook_id: 'my-hook', attempts: 2, last_error: 'timeout', event: { type: 'object.created' } }],
     });
     vi.mocked(api.upsertUserWebhook).mockResolvedValue({
       id: 'my-hook',

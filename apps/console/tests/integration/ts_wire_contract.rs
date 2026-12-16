@@ -907,7 +907,7 @@ fn sample_auth_and_hooks() -> Result<(
     event.validate()?;
 
     let dlq = HookDlqEntry {
-        incarnation: Some(7),
+        incarnation: 7,
         entry_id: "hdlq-0001".to_owned(),
         hook_id: "ops-slack".to_owned(),
         event: event.clone(),
