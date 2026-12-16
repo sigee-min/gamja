@@ -153,6 +153,8 @@ pub enum StackBranchBinding {
         name: String,
         creation_token: String,
         as_of: contracts::branch::AsOfPoint,
+        #[serde(deserialize_with = "member_specs_serde::deserialize")]
+        members: Vec<contracts::branch_stack::MemberSpec>,
     },
     /// Confirmed ownership of the stack branch identified by its server-minted `stack_id`.
     Owned { name: String, stack_id: String },
@@ -213,6 +215,8 @@ pub enum JournalEntry {
         name: String,
         creation_token: String,
         as_of: contracts::branch::AsOfPoint,
+        #[serde(deserialize_with = "member_specs_serde::deserialize")]
+        members: Vec<contracts::branch_stack::MemberSpec>,
     },
     /// Record the server-minted `stack_id` once created or crash-recovered.
     StackBranchOwned {
@@ -462,6 +466,7 @@ impl DeploymentRecord {
                 name,
                 creation_token,
                 as_of,
+                mut members,
             } => {
                 if name.is_empty() || creation_token.is_empty() {
                     return Err(StateError::Storage(
@@ -473,6 +478,20 @@ impl DeploymentRecord {
                         "stack branch create intent requires Latest or TimestampMs as_of".into(),
                     ));
                 }
+                if members.is_empty() || members.len() > contracts::branch_stack::MAX_STACK_MEMBERS
+                {
+                    return Err(StateError::Storage(
+                        "stack branch create intent requires between 1 and MAX_STACK_MEMBERS members"
+                            .into(),
+                    ));
+                }
+                for member in &members {
+                    member
+                        .validate()
+                        .map_err(|err| StateError::Storage(err.to_string()))?;
+                }
+                members.sort();
+                members.dedup();
                 if matches!(self.stack_branch, Some(StackBranchBinding::Owned { .. })) {
                     return Err(StateError::Storage(
                         "cannot record create intent while stack branch is already owned".into(),
@@ -482,10 +501,12 @@ impl DeploymentRecord {
                     name: existing_name,
                     creation_token: existing_token,
                     as_of: existing_as_of,
+                    members: existing_members,
                 }) = &self.stack_branch
                     && (existing_name != &name
                         || existing_token != &creation_token
-                        || existing_as_of != &as_of)
+                        || existing_as_of != &as_of
+                        || existing_members != &members)
                 {
                     return Err(StateError::Storage(
                         "cannot overwrite existing stack branch create intent".into(),
@@ -495,6 +516,7 @@ impl DeploymentRecord {
                     name,
                     creation_token,
                     as_of,
+                    members,
                 });
             }
             JournalEntry::StackBranchOwned { name, stack_id } => {
@@ -535,6 +557,29 @@ impl DeploymentRecord {
             });
         }
         Ok(())
+    }
+}
+
+mod member_specs_serde {
+    use contracts::branch_stack::{MemberService, MemberSpec};
+    use serde::{Deserialize, Deserializer};
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WireMemberSpec {
+        service: MemberService,
+        resource: String,
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<MemberSpec>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = Vec::<WireMemberSpec>::deserialize(deserializer)?;
+        Ok(raw
+            .into_iter()
+            .map(|m| MemberSpec::new(m.service, m.resource))
+            .collect())
     }
 }
 

@@ -1874,6 +1874,7 @@ async fn pending_create_retry_resends_persisted_as_of_and_rejects_unmatched_toke
                 name: "shop--pr-2".into(),
                 creation_token: token.clone(),
                 as_of: pinned_as_of,
+                members: members.clone(),
             },
         )
         .await
@@ -1902,4 +1903,107 @@ async fn pending_create_retry_resends_persisted_as_of_and_rejects_unmatched_toke
     let sent = client.last_create_req.lock().clone().unwrap();
     assert_eq!(sent.as_of, pinned_as_of);
     assert_eq!(sent.creation_token.as_deref(), Some(token.as_str()));
+    assert_eq!(sent.members, members);
+}
+
+#[tokio::test]
+async fn pending_create_replay_recovers_ownership_when_main_members_change_and_allows_destroy() {
+    let client = InMemoryDeployClient::new();
+    let opts = ResolverOptions::default();
+    let shop_spec = validated(fixture_spec());
+    let main_before = client.deploy_main(&shop_spec).await;
+    let original_members = collect_branch_members(&shop_spec, &main_before).unwrap();
+
+    let branch = BranchName::parse("pr-3").unwrap();
+    let branch_target = StackTarget::new(ACCOUNT, "shop", branch.registry_target());
+
+    // Interrupt after the server creates the stack branch and before ownership is journaled.
+    *client.faults.fail_journal_stack_branch_owned.lock() = true;
+    let err = deploy_branch(&client, &shop_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::State(_)));
+    assert_eq!(client.branch_creates.load(SeqCst), 1);
+    let original_id = client
+        .branches
+        .lock()
+        .get("shop--pr-3")
+        .unwrap()
+        .stack
+        .stack_id
+        .clone();
+    let original_token = match client
+        .state
+        .load(&branch_target)
+        .await
+        .unwrap()
+        .stack_branch()
+    {
+        Some(StackBranchBinding::PendingCreate {
+            name,
+            creation_token,
+            members,
+            ..
+        }) if name == "shop--pr-3" => {
+            assert_eq!(members, &original_members);
+            creation_token.clone()
+        }
+        other => panic!("expected PendingCreate, got {other:?}"),
+    };
+
+    // Change main's data members before the crashed branch deploy is rerun.
+    let updated_toml = format!(
+        r#"
+{}
+[tables.invoices]
+partitionKey = {{ name = "id", type = "S" }}
+"#,
+        fixture_spec()
+    );
+    let updated_spec = validated(&updated_toml);
+    let main_after = client.deploy_main(&updated_spec).await;
+    let updated_members = collect_branch_members(&updated_spec, &main_after).unwrap();
+    assert_ne!(updated_members, original_members);
+
+    // Rerun replays the exact persisted create request, records ownership with the original
+    // stack_id, and reports the member mismatch against current main.
+    let err = deploy_branch(&client, &updated_spec, &branch, "cli", &opts)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DeployError::BranchMemberMismatch {
+            name: "shop--pr-3".into(),
+        }
+    );
+    assert_eq!(client.branch_creates.load(SeqCst), 1);
+    let sent = client.last_create_req.lock().clone().unwrap();
+    assert_eq!(
+        sent.creation_token.as_deref(),
+        Some(original_token.as_str())
+    );
+    assert_eq!(sent.members, original_members);
+    assert_eq!(
+        client
+            .state
+            .load(&branch_target)
+            .await
+            .unwrap()
+            .stack_branch(),
+        Some(&StackBranchBinding::Owned {
+            name: "shop--pr-3".into(),
+            stack_id: original_id,
+        })
+    );
+
+    // Because ownership was recovered, --destroy can cleanly remove the mismatched branch.
+    let destroyed = destroy_branch(&client, ACCOUNT, "shop", &branch, "cli")
+        .await
+        .unwrap();
+    assert!(destroyed.stack_branch_deleted);
+    assert!(destroyed.deployment_deleted);
+    assert!(!client.branches.lock().contains_key("shop--pr-3"));
+    let cleared = client.state.load(&branch_target).await.unwrap();
+    assert_eq!(cleared.generation, 0);
+    assert!(cleared.stack_branch().is_none());
 }

@@ -1544,7 +1544,10 @@ fn header_round_trips_and_rejects_omitted_or_null_required_fields() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delete() {
-    use contracts::branch::AsOfPoint;
+    use contracts::{
+        branch::AsOfPoint,
+        branch_stack::{MemberService, MemberSpec},
+    };
     use stack::engine::StackBranchBinding;
 
     let f = K4Fixture::open_new(1000);
@@ -1554,6 +1557,10 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
     let target_b = StackTarget::new("acme", "other", "branch/pr-1");
     let creation_token = "creation-token-1".to_owned();
     let as_of = AsOfPoint::Latest;
+    let members = vec![
+        MemberSpec::new(MemberService::S3, "assets"),
+        MemberSpec::new(MemberService::Table, "orders"),
+    ];
 
     let lease_a = state
         .acquire_lease(&target_a, "cli", LeaseIntent::Apply, TTL)
@@ -1567,6 +1574,7 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
                 name: "shop--pr-1".into(),
                 creation_token: creation_token.clone(),
                 as_of,
+                members: members.clone(),
             },
         )
         .await
@@ -1580,6 +1588,7 @@ async fn stack_branch_binding_blocks_commit_enforces_exclusivity_and_gates_delet
             name: "shop--pr-1".into(),
             creation_token,
             as_of,
+            members,
         })
     );
     assert!(matches!(
