@@ -4,23 +4,23 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[allow(dead_code)]
+#[path = "integration/cluster.rs"]
+mod cluster;
+#[path = "integration/stack_support.rs"]
+mod stack_support;
+
 use async_trait::async_trait;
-use auth::authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput};
+use auth::authz::{ActorAuthority, UpsertNamespaceInput};
 use bytes::Bytes;
+use cluster::LeafIssuer;
 use contracts::{
     headers,
-    replication::{ReplicaGroupId, ReplicaId},
     stack_rpc::{
         self,
         mutation::{Action, Kind, MutationContext, ServiceReply},
     },
-    table::{
-        PlatformTableClient,
-        platform_specs::{
-            auth_policies_spec, auth_resource_policies_spec, auth_sessions_spec,
-            shield_quarantine_spec,
-        },
-    },
+    table::PlatformTableClient,
 };
 use function::{
     dlq::DeadLetterQueue,
@@ -34,17 +34,7 @@ use function::{
 };
 use gamja_agent::{AgentNode, test_support::replicated_pair};
 use gamja_console::{ConsoleAdminNode, ConsoleConfig};
-use gamja_controller::{
-    ControllerNode,
-    config::{
-        ControllerConfig, DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
-        DEFAULT_STATE_CAPACITY_BYTES, init_cluster,
-    },
-    election_timing::{
-        DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-        DEFAULT_HEARTBEAT_INTERVAL_MS,
-    },
-};
+use gamja_controller::ControllerNode;
 use gamja_edge::{config::UpstreamTarget, router::EdgeRole, test_support::EdgeUnderTest};
 use gamja_gw_function::{
     FunctionGatewayConfig,
@@ -58,31 +48,30 @@ use gamja_gw_sqs::{SqsGatewayConfig, SqsGatewayNode};
 use gamja_gw_table::{TableGatewayConfig, TableGatewayNode};
 use gateway_kit::{
     http::{
-        ClusterTlsReloader, ClusterTlsSlot, PeerRole, function_events::HttpFunctionEventInvoker,
+        ClusterTlsReloader, PeerRole, function_events::HttpFunctionEventInvoker,
         test_support::id_vault::MockIdVault,
     },
     sigv4::GatewaySigV4Authorizer,
 };
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
-use model::time::{Clock, now_ms, now_secs};
+use model::time::{Clock, now_ms};
 use parking_lot::Mutex;
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop};
 use rawzip::ZipArchiveWriter;
 use serde_json::{Value, json};
-use stack::{
-    engine::*,
-    lower::{MainTarget, lower},
-    spec::{parse_toml, validate},
-};
+use stack::engine::*;
 use stack_client::{DriverSet, StackRegistryClient};
+use stack_support::{
+    FixtureClock, StackRegistryServer, StaticCreds, ensure_auth_tables, lower_root_graph,
+    mint_operator_sts,
+};
 use std::{
     collections::BTreeMap,
     io::Write,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -92,8 +81,7 @@ use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     http_client::{HttpClient, HttpClientConfig, HttpRequest},
     public_client::{
-        PublicApiError, PublicClient, RequestSigner, ServiceId,
-        credentials::{CredentialError, CredentialProvider, Credentials},
+        PublicApiError, PublicClient, RequestSigner, ServiceId, credentials::Credentials,
     },
 };
 
@@ -122,62 +110,6 @@ fn sandbox_worker_entry() {
             function::runtime::run_sandbox_worker_stdio(),
             std::process::ExitCode::SUCCESS
         );
-    }
-}
-
-struct ManualClock(AtomicU64);
-impl ManualClock {
-    fn new(now: u64) -> Self {
-        Self(AtomicU64::new(now))
-    }
-    fn advance(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-}
-impl Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-struct StaticCreds(Credentials);
-#[async_trait]
-impl CredentialProvider for StaticCreds {
-    async fn credentials(&self) -> Result<Credentials, CredentialError> {
-        Ok(self.0.clone())
-    }
-}
-
-/// Deterministic clock matching `data_gateways.rs`: rebases on `AcquireLease` so cold debug
-/// `CreateTable` calls (which can take >1s for Raft shard provisioning) stay inside the 1s
-/// authorization evidence window.
-struct FixtureClock(AtomicU64);
-impl Clock for FixtureClock {
-    fn now_ms(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
-    }
-}
-
-struct RegistrySigner {
-    clock: Arc<FixtureClock>,
-}
-
-impl RequestSigner for RegistrySigner {
-    fn sign(
-        &self,
-        req: &mut Request<Bytes>,
-        creds: &Credentials,
-        region: &str,
-        service: &str,
-        seconds: u64,
-    ) -> Result<(), PublicApiError> {
-        use contracts::stack_rpc::{Call, Operation::AcquireLease};
-        let call: Call<stack::registry::Registry> =
-            contracts::stack_rpc::decode(req.body()).unwrap();
-        if matches!(call.op, AcquireLease { .. }) {
-            self.clock.0.fetch_max(seconds * 1000, Ordering::SeqCst);
-        }
-        auth::sigv4::SigV4Signer.sign(req, creds, region, service, seconds)
     }
 }
 
@@ -233,30 +165,45 @@ fn target() -> StackTarget {
 }
 
 fn graph(toml: &str) -> ResourceGraph {
-    lower(
-        &validate(&parse_toml(toml).unwrap()).unwrap(),
-        &MainTarget {
-            region: REGION,
-            account: "root",
-        },
-    )
-    .unwrap()
+    lower_root_graph(toml, REGION)
 }
 
+struct StopTask {
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<model::Result<()>>>,
+}
+
+impl StopTask {
+    async fn shutdown(mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for StopTask {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Ordered teardown: `workers` cancel before `agent` stops so `AsyncWorkerPool` never polls a
+/// closed RPC port; `agent` stops its S3 event dispatcher before `fn_server` stops so outbox
+/// threads never log `Connect` errors on normal exit or unwind.
 struct StackHarness {
-    front_stop: watch::Sender<bool>,
-    front_task: JoinHandle<model::Result<()>>,
-    _edge_data: EdgeUnderTest,
-    _edge_control: EdgeUnderTest,
-    _console: ConsoleAdminNode,
     workers: Option<AsyncWorkerPool>,
-    fn_stop: watch::Sender<bool>,
-    fn_task: JoinHandle<model::Result<()>>,
-    vault_stop: watch::Sender<bool>,
-    vault_task: JoinHandle<model::Result<()>>,
-    _s3: S3GatewayNode,
-    _table: TableGatewayNode,
-    _sqs: SqsGatewayNode,
+    front: Option<StopTask>,
+    registry: Option<StackRegistryServer>,
+    edge_data: Option<EdgeUnderTest>,
+    edge_control: Option<EdgeUnderTest>,
+    console: Option<ConsoleAdminNode>,
+    s3: Option<S3GatewayNode>,
+    table: Option<TableGatewayNode>,
+    sqs: Option<SqsGatewayNode>,
     _id_vault: MockIdVault,
     fn_service: Arc<GatewayService>,
     dlq_queue: Arc<SqsAsyncInvocationQueue>,
@@ -266,107 +213,37 @@ struct StackHarness {
     drivers: DriverRegistry,
     _authority: Arc<auth::Authority>,
     _fn_pool: AgentPool,
-    agent: AgentNode,
-    _ctrl: ControllerNode,
+    agent: Option<AgentNode>,
+    fn_server: Option<StopTask>,
+    ctrl: Option<ControllerNode>,
     _dir: tempfile::TempDir,
     code_bucket: String,
 }
 
 impl Drop for StackHarness {
     fn drop(&mut self) {
-        let _ = self.front_stop.send(true);
-        self.front_task.abort();
-        let _ = self.fn_stop.send(true);
-        self.fn_task.abort();
-        let _ = self.vault_stop.send(true);
-        self.vault_task.abort();
+        drop(self.workers.take());
+        if let Some(agent) = &self.agent
+            && let Some(dispatcher) = agent.s3_event_dispatcher()
+        {
+            dispatcher.set_function_invoker(None);
+        }
     }
-}
-
-fn start_controller(dir: &tempfile::TempDir) -> TestResult<(ControllerNode, CaAuthority, String)> {
-    let ctrl_port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port();
-    let ctrl_seed = format!("https://127.0.0.1:{ctrl_port}");
-    let ctrl_cfg = ControllerConfig {
-        cluster_id: "stack-triggers-e2e".to_owned(),
-        group_id: ReplicaGroupId([9; 16]),
-        replica_id: ReplicaId([9; 16]),
-        node_id: "ctrl-1".to_owned(),
-        bind: format!("127.0.0.1:{ctrl_port}").parse()?,
-        advertise_addr: ctrl_seed.clone(),
-        metrics_bind: None,
-        state_dir: dir.path().join("ctrl-state"),
-        peers: Vec::new(),
-        cert_dns_names: vec!["localhost".to_owned()],
-        cert_ip_addrs: vec!["127.0.0.1".to_owned()],
-        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
-        election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
-        election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
-        failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
-        failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
-        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
-        allow_loopback_hooks: false,
-    };
-    let _init = init_cluster(std::slice::from_ref(&ctrl_cfg))?;
-    let root: Value =
-        serde_json::from_str(&model::fs::read_text(&ctrl_cfg.ca_seed_path(), 1 << 20)?)?;
-    let root_key: Vec<u8> = serde_json::from_value(root["root_key_pkcs8_der"].clone())?;
-    let ca = CaAuthority::from_parts(
-        root["cluster_id"].as_str().unwrap().to_owned(),
-        root["root_cert_pem"].as_str().unwrap(),
-        &root_key,
-    )?;
-    Ok((ControllerNode::start(ctrl_cfg)?, ca, ctrl_seed))
 }
 
 impl StackHarness {
     async fn start() -> TestResult<Self> {
         let dir = tempfile::tempdir()?;
-        let (ctrl, ca_root, ctrl_seed) = start_controller(&dir)?;
-        let ca = ca_root.cert_pem().as_bytes();
-        let serial = std::cell::Cell::new(100u64);
-        let sign_leaf = |role: PeerRole, name: &str| -> TestResult<(String, String)> {
-            serial.set(serial.get() + 1);
-            let kp = generate_keypair_and_pop(|pk| pk.to_vec())?;
-            let dns = vec!["localhost".to_owned()];
-            let ips = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
-            let leaf = ca_root.sign_leaf(&LeafCertSpec {
-                serial: serial.get(),
-                role,
-                node_id: name,
-                dns_names: &dns,
-                ip_addrs: &ips,
-                pubkey_sec1: &kp.pubkey_sec1,
-                ttl_secs: LEAF_CERT_TTL_SECS,
-                now_unix_secs: now_secs(),
-            })?;
-            Ok((leaf.cert_pem, kp.key_pem.to_string()))
-        };
-        let write_tls = |role: PeerRole, name: &str| -> TestResult<std::path::PathBuf> {
-            let path = dir.path().join(name);
-            let (cert, key) = sign_leaf(role, name)?;
-            transport::bootstrap::write_pki_files_atomic(
-                &path,
-                ca,
-                cert.as_bytes(),
-                key.as_bytes(),
-            )?;
-            Ok(path)
-        };
-        let slot = |role: PeerRole, name: &str| -> TestResult<ClusterTlsSlot> {
-            let (cert, key) = sign_leaf(role, name)?;
-            Ok(ClusterTlsReloader::new().install_material(cert.as_bytes(), key.as_bytes(), ca)?)
-        };
-
-        let start_ms = now_ms() / 1000 * 1000;
-        let clock = Arc::new(FixtureClock(AtomicU64::new(start_ms)));
+        let (ctrl, ca_root, ctrl_seed) = cluster::controller(&dir)?;
+        let pki = LeafIssuer::new(dir.path(), &ca_root, 100);
+        let clock = Arc::new(FixtureClock::new(now_ms() / 1000 * 1000));
 
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
         let front_listener = TcpListener::bind(bind).await?;
         let front_addr = front_listener.local_addr()?;
         let origin = format!("http://{front_addr}");
-        let agent_tls = write_tls(PeerRole::Agent, "agent-1")?;
+
+        let agent_tls = pki.write_leaf(PeerRole::Agent, "agent-1")?;
         let mut agent_cfg = replicated_pair::k4_agent_cfg(
             "agent-1",
             "rack-a",
@@ -376,34 +253,31 @@ impl StackHarness {
             256,
         );
         agent_cfg.security.tls_dir = None;
+        // Single agent serves 6 gateways, AsyncWorkerPool long-poll, security-sync loops, and
+        // 16-way parallel stack::engine describe; size RPC workers to the full 32-worker cap
+        // instead of k4_agent_cfg's 4 (which shrinks to 8 workers on 4-vCPU CI runners).
+        agent_cfg.network.max_blocking_workers = 16;
         agent_cfg.cluster = Some(toml::from_str(&format!(
             "controller_seeds = [{ctrl_seed:?}]\npki_dir = {agent_tls:?}"
         ))?);
         let agent = AgentNode::start_with_clock(agent_cfg, clock.clone())?;
         let agent_addr = agent.rpc_addr();
 
-        let (ctrl_cert, ctrl_key) = sign_leaf(PeerRole::Controller, "ctrl-client")?;
-        let ctrl_pool =
-            transport::DirectPeerPool::new_mtls(ca, ctrl_cert.as_bytes(), ctrl_key.as_bytes())?;
+        let (ctrl_cert, ctrl_key) = pki.material(PeerRole::Controller, "ctrl-client")?;
+        let ctrl_pool = transport::DirectPeerPool::new_mtls(pki.ca_bytes(), &ctrl_cert, &ctrl_key)?;
         let platform = PlatformTableClient::from_unified(Arc::new(
             ctrl_pool
                 .table_client(agent_addr, Duration::from_secs(30))?
                 .with_platform(),
         ));
-        platform.ensure_tables(&[
-            auth_policies_spec(),
-            auth_resource_policies_spec(),
-            auth_sessions_spec(),
-            shield_quarantine_spec(),
-        ])?;
+        ensure_auth_tables(&platform)?;
 
         let mut auth_cfg = auth::Config::new(&origin)?;
         auth_cfg.network.allow_insecure_loopback = true;
         auth_cfg.providers.bootstrap_admin_password = Some(ADMIN_PASSWORD.to_owned().into());
         let authority = auth::Authority::new(platform.clone(), auth_cfg).await?;
-        let actor = ActorAuthority::root();
         authority.authz_store().upsert_namespace(
-            &actor,
+            &ActorAuthority::root(),
             UpsertNamespaceInput {
                 namespace: "root".into(),
                 display_name: None,
@@ -411,9 +285,6 @@ impl StackHarness {
                 boundary_policy_json: None,
             },
         )?;
-
-        // Create operator STS credentials BEFORE starting gateways/console so every node's initial
-        // authz sync loads the operator role immediately.
         let admin = authority
             .local_login(
                 Ipv4Addr::LOCALHOST.into(),
@@ -421,82 +292,10 @@ impl StackHarness {
                 ADMIN_PASSWORD.to_owned().into(),
             )
             .await?;
-        let key = authority
-            .create_static_key(
-                &admin.cookie,
-                &admin.csrf_token,
-                auth::static_key::CreateStaticKeyRequest {
-                    name: "stack-operator".into(),
-                    description: "trigger e2e".into(),
-                    namespace: None,
-                    role_arn: None,
-                    policy_json: Some(
-                        json!({
-                            "Version": "2012-10-17",
-                            "Statement": [{
-                                "Effect": "Allow",
-                                "Action": contracts::iam_actions::sts::ASSUME_ROLE,
-                                "Resource": "*"
-                            }]
-                        })
-                        .to_string(),
-                    ),
-                    expires_at: None,
-                },
-            )
-            .await?;
-        let op_role = contracts::authz::Arn::iam_role("root", "stack-operator").to_gamja_arn();
-        authority.authz_store().upsert_role(
-            &actor,
-            UpsertRoleInput {
-                namespace: "root".into(),
-                name: "stack-operator".into(),
-                description: None,
-                trust_policy_json: json!({
-                    "Version": "2012-10-17",
-                    "Statement": [{
-                        "Effect": "Allow",
-                        "Principal": "*",
-                        "Action": contracts::iam_actions::sts::ASSUME_ROLE
-                    }]
-                })
-                .to_string(),
-                inline_policy_json: Some(
-                    json!({
-                        "Version": "2012-10-17",
-                        "Statement": [{"Effect": "Allow", "Action": "*", "Resource": "*"}]
-                    })
-                    .to_string(),
-                ),
-                attached_policies: vec![],
-                permission_boundary: None,
-                max_session_secs: 3600,
-                allow_console_admin: false,
-                enabled: true,
-            },
-        )?;
-        let session = authority.signing_session(&key.access_key).await?.unwrap();
-        let sts = authority
-            .assume_role_with_session(
-                &key.access_key,
-                &session,
-                auth::sts::assume::AssumeRoleRequest {
-                    role_arn: &op_role,
-                    role_session_name: "stack-operator",
-                    duration_seconds: Some(900),
-                    ..Default::default()
-                },
-            )
-            .await?
-            .credentials;
-        let creds = Arc::new(StaticCreds(Credentials {
-            access_key_id: sts.access_key_id,
-            secret_access_key: sts.secret_access_key,
-            session_token: Some(sts.session_token.into()),
-            expires_at: Some(sts.expiration),
-        }));
+        let creds = Arc::new(StaticCreds(
+            mint_operator_sts(&authority, &admin, "stack-operator", "*").await?,
+        ));
 
-        // Start ConsoleAdminNode so signed IAM role/policy publication & iam::binding work natively.
         let console_listener = TcpListener::bind(bind).await?;
         let console_addr = console_listener.local_addr()?;
         let console_cfg = ConsoleConfig {
@@ -504,7 +303,7 @@ impl StackHarness {
                 metrics_bind: None,
                 bootstrap: Some(transport::BootstrapSettings {
                     controller_seeds: vec![ctrl_seed.clone()],
-                    pki_dir: Some(write_tls(PeerRole::Console, "console-admin-1")?),
+                    pki_dir: Some(pki.write_leaf(PeerRole::Console, "console-admin-1")?),
                     node_id: Some("console-admin-1".into()),
                     ..Default::default()
                 }),
@@ -516,9 +315,15 @@ impl StackHarness {
         };
         let console = ConsoleAdminNode::start_with_listener(console_cfg, console_listener).await?;
 
-        // Start gw-table and gw-sqs first so gw-function can reach them over cluster mTLS.
+        let fn_listener = TcpListener::bind(bind).await?;
+        let fn_addr = fn_listener.local_addr()?;
+
         let mut table_cfg = TableGatewayConfig::default();
         let mut sqs_cfg = SqsGatewayConfig::default();
+        let mut s3_cfg = S3GatewayConfig {
+            function_endpoint: Some(format!("https://{fn_addr}")),
+            ..Default::default()
+        };
         for (base, auth_s, role, name) in [
             (
                 &mut table_cfg.base,
@@ -532,12 +337,18 @@ impl StackHarness {
                 PeerRole::GatewaySqs,
                 "gw-sqs-1",
             ),
+            (
+                &mut s3_cfg.base,
+                &mut s3_cfg.access.auth,
+                PeerRole::GatewayS3,
+                "gw-s3-1",
+            ),
         ] {
             base.bind = bind;
             base.metrics_bind = None;
             base.bootstrap = Some(transport::BootstrapSettings {
                 agent_addr: Some(agent_addr.to_string()),
-                tls_dir: Some(write_tls(role, name)?),
+                tls_dir: Some(pki.write_leaf(role, name)?),
                 ..Default::default()
             });
             auth_s.public_origin = origin.clone();
@@ -545,40 +356,20 @@ impl StackHarness {
         }
         let table_node = TableGatewayNode::start_with_clock(table_cfg, clock.clone()).await?;
         let sqs_node = SqsGatewayNode::start_with_clock(sqs_cfg, clock.clone()).await?;
-
-        // Start MockIdVault so V8FunctionRuntime can assume the function execution role.
-        let id_vault =
-            MockIdVault::spawn(authority.clone(), slot(PeerRole::IdVault, "id-vault-1")?).await;
-
-        // Bind gw-function listener ahead of gw-s3 so s3.function_endpoint points to real gw-function.
-        let fn_listener = TcpListener::bind(bind).await?;
-        let fn_addr = fn_listener.local_addr()?;
-
-        // Start gw-s3 wired to real gw-function for signed DryRun validation.
-        let mut s3_cfg = S3GatewayConfig::default();
-        s3_cfg.base.bind = bind;
-        s3_cfg.base.metrics_bind = None;
-        s3_cfg.base.bootstrap = Some(transport::BootstrapSettings {
-            agent_addr: Some(agent_addr.to_string()),
-            tls_dir: Some(write_tls(PeerRole::GatewayS3, "gw-s3-1")?),
-            ..Default::default()
-        });
-        s3_cfg.access.auth.public_origin = origin.clone();
-        s3_cfg.access.auth.allow_insecure_loopback = true;
-        s3_cfg.function_endpoint = Some(format!("https://{fn_addr}"));
+        let id_vault = MockIdVault::spawn(
+            authority.clone(),
+            pki.tls_slot(PeerRole::IdVault, "id-vault-1")?,
+        )
+        .await;
         let s3_node = S3GatewayNode::start_with_clock(s3_cfg, clock.clone()).await?;
 
-        // Build real gw-function wired to AgentNode, gw-s3, gw-sqs, gw-table, and MockIdVault.
-        let (fn_cert, fn_key) = sign_leaf(PeerRole::GatewayFunction, "gw-function-1")?;
+        let (fn_cert, fn_key) = pki.material(PeerRole::GatewayFunction, "gw-function-1")?;
         let fn_pool = AgentPool::direct(
             AgentEndpoint::direct(agent_addr),
-            AgentPoolConfig::mtls(ca, fn_cert.as_bytes(), fn_key.as_bytes())?,
+            AgentPoolConfig::mtls(pki.ca_bytes(), &fn_cert, &fn_key)?,
         )?;
-        let fn_tls = ClusterTlsReloader::new().install_material(
-            fn_cert.as_bytes(),
-            fn_key.as_bytes(),
-            ca,
-        )?;
+        let fn_tls =
+            ClusterTlsReloader::new().install_material(&fn_cert, &fn_key, pki.ca_bytes())?;
         let fn_tables = fn_pool.platform_tables();
         let metadata =
             tokio::task::spawn_blocking(move || PlatformFunctionMetadataStore::new(fn_tables))
@@ -588,26 +379,26 @@ impl StackHarness {
         let dlq_queue = Arc::new(SqsAsyncInvocationQueue::ensure(sqs_port, REGION).await?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = dlq_queue.clone();
 
-        // Start both Data and Control edges so DriverSet::standard can reach S3/DynamoDB/SQS/Lambda AND IAM.
-        let edge_data =
-            EdgeUnderTest::start(EdgeRole::Data, slot(PeerRole::Edge, "edge-data-1")?, |up| {
+        let edge_data = EdgeUnderTest::start(
+            EdgeRole::Data,
+            pki.tls_slot(PeerRole::Edge, "edge-data-1")?,
+            |up| {
                 up.gw_s3 = UpstreamTarget::new(s3_node.s3_addr().to_string(), "localhost");
                 up.gw_table = UpstreamTarget::new(table_node.http_addr().to_string(), "localhost");
                 up.gw_sqs = UpstreamTarget::new(sqs_node.http_addr().to_string(), "localhost");
                 up.gw_function = UpstreamTarget::new(fn_addr.to_string(), "localhost");
-            })
-            .await;
+            },
+        )
+        .await;
         let edge_control = EdgeUnderTest::start(
             EdgeRole::Control,
-            slot(PeerRole::Edge, "edge-ctrl-1")?,
+            pki.tls_slot(PeerRole::Edge, "edge-ctrl-1")?,
             |up| {
                 up.admin_console = UpstreamTarget::new(console_addr.to_string(), "localhost");
             },
         )
         .await;
 
-        // Loopback front-router dispatching `/auth/v1/authz/...` to Control edge and data APIs to Data edge,
-        // preserving the signed `Host` header verbatim.
         let (front_stop, front_rx) = watch::channel(false);
         let proxy_client = HttpClient::new(HttpClientConfig::default())?;
         let data_origin = format!("http://{}", edge_data.addr);
@@ -697,11 +488,9 @@ impl StackHarness {
             fn_stopping,
         ));
 
-        // Wire Agent's S3 event outbox dispatcher to real gw-function over mTLS!
-        let ag_tls = slot(PeerRole::Agent, "agent-outbox")?;
         let invoker = Arc::new(HttpFunctionEventInvoker::new(
             &format!("https://{fn_addr}"),
-            Some(ag_tls),
+            Some(pki.tls_slot(PeerRole::Agent, "agent-outbox")?),
         )?);
         invoker.attach_tokio_handle(tokio::runtime::Handle::current());
         agent
@@ -709,7 +498,6 @@ impl StackHarness {
             .unwrap()
             .set_function_invoker(Some(invoker));
 
-        // Start fast AsyncWorkerPool for schedule & S3 async invocations.
         let workers = Some(AsyncWorkerPool::spawn(
             fn_service.clone(),
             AsyncWorkerConfig {
@@ -731,62 +519,18 @@ impl StackHarness {
         )?);
         let drivers = DriverSet::standard(api.clone());
 
-        // Start real IdVaultService for signed public stack registry & lease derivation.
-        let (vault_cert, vault_key) = sign_leaf(PeerRole::IdVault, "stack-vault-1")?;
-        let vault_pool = AgentPool::direct(
-            AgentEndpoint::direct(agent_addr),
-            AgentPoolConfig::mtls(ca, vault_cert.as_bytes(), vault_key.as_bytes())?,
-        )?;
-        let vault_tables = Arc::new(vault_pool.pooled_platform_table());
-        let vault_ids =
-            id_vault::tables::ensure_vault_tables(vault_tables.as_ref(), vault_tables.as_ref())?;
-        let vault = id_vault::IdVaultService::new(
-            id_vault::tables::VaultStore::new(vault_tables, vault_ids),
+        let registry = StackRegistryServer::start(
+            agent_addr,
+            &pki,
             authority.clone(),
-            Arc::new(id_vault::crypto::StaticAutoUnseal::from_bytes([42; 32])),
-            Default::default(),
-            None,
-        )
-        .with_stack_pool(vault_pool);
-        vault.bootstrap_auto_unseal()?;
-        let vault_listener = TcpListener::bind(bind).await?;
-        let vault_addr = vault_listener.local_addr()?;
-        let (vault_stop, vault_rx) = watch::channel(false);
-        let vault_task = tokio::spawn(gateway_kit::http::serve_api_http(
-            vault_listener,
-            None,
-            gateway_kit::http::HttpServerConfig::api(
-                8,
-                Duration::from_secs(5),
-                Duration::from_millis(200),
-            ),
-            vault_rx,
-            move |request, peer| {
-                id_vault::http::handle_hyper_request(
-                    vault.clone(),
-                    request,
-                    peer.map(|addr| addr.ip()),
-                    None,
-                )
-            },
-        ));
-        let registry_client = Arc::new(PublicClient::new(
-            &format!("http://{vault_addr}"),
             REGION,
             creds,
-            Arc::new(RegistrySigner {
-                clock: clock.clone(),
-            }),
-            HttpClient::new(HttpClientConfig::default())?,
-        )?);
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        std::io::Write::write_all(
-            &mut gz,
+            vec![clock],
             b"apiVersion = \"stack.gamja.io/v1alpha1\"\nname = \"shop\"\n",
-        )?;
-        let state = StackRegistryClient::public(registry_client, gz.finish()?);
+        )
+        .await?;
+        let state = registry.client.clone();
 
-        // Create a code bucket for Lambda function ZIP uploads.
         let code_bucket = "stack-code-bucket".to_owned();
         api.call(
             ServiceId::S3,
@@ -795,23 +539,19 @@ impl StackHarness {
         .await?;
 
         Ok(Self {
-            front_stop,
-            front_task,
-            _edge_data: edge_data,
-            _edge_control: edge_control,
-            _console: console,
-            _dir: dir,
-            _ctrl: ctrl,
-            agent,
-            _s3: s3_node,
-            _table: table_node,
-            _sqs: sqs_node,
-            _id_vault: id_vault,
-            fn_stop,
-            fn_task,
-            vault_stop,
-            vault_task,
             workers,
+            front: Some(StopTask {
+                stop: front_stop,
+                task: Some(front_task),
+            }),
+            registry: Some(registry),
+            edge_data: Some(edge_data),
+            edge_control: Some(edge_control),
+            console: Some(console),
+            s3: Some(s3_node),
+            table: Some(table_node),
+            sqs: Some(sqs_node),
+            _id_vault: id_vault,
             fn_service,
             dlq_queue,
             api,
@@ -820,17 +560,82 @@ impl StackHarness {
             drivers,
             _authority: authority,
             _fn_pool: fn_pool,
+            agent: Some(agent),
+            fn_server: Some(StopTask {
+                stop: fn_stop,
+                task: Some(fn_task),
+            }),
+            ctrl: Some(ctrl),
+            _dir: dir,
             code_bucket,
         })
+    }
+
+    async fn start_with_seeded_role() -> TestResult<Self> {
+        let h = Box::pin(Self::start()).await?;
+        // Apply IAM policy & execution role first so authz_epoch settles before concurrent
+        // data-plane CreateTable publications check EpochGuards.
+        let iam_only = format!(
+            r#"apiVersion = "stack.gamja.io/v1alpha1"
+name = "shop"
+
+[iam.policies]
+exec-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
+
+[iam.roles.exec]
+name = "{EXEC_ROLE_NAME}"
+deletionPolicy = "retain"
+policies = ["exec-pol"]
+trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
+"#
+        );
+        let r = h.apply_spec(&iam_only).await?;
+        assert!(r.is_success(), "IAM bootstrap apply failed: {r:?}");
+        Ok(h)
     }
 
     async fn shutdown(mut self) {
         if let Some(workers) = self.workers.take() {
             workers.shutdown(Duration::from_secs(5)).await;
         }
+        if let Some(front) = self.front.take() {
+            front.shutdown().await;
+        }
+        if let Some(reg) = self.registry.take() {
+            let _ = reg.shutdown().await;
+        }
+        if let Some(edge) = self.edge_data.take() {
+            edge.stop().await;
+        }
+        if let Some(edge) = self.edge_control.take() {
+            edge.stop().await;
+        }
+        if let Some(console) = self.console.take() {
+            let _ = console.shutdown().await;
+        }
+        if let Some(s3) = self.s3.take() {
+            let _ = s3.shutdown().await;
+        }
+        if let Some(table) = self.table.take() {
+            let _ = table.shutdown().await;
+        }
+        if let Some(sqs) = self.sqs.take() {
+            let _ = sqs.shutdown().await;
+        }
+        if let Some(agent) = self.agent.take() {
+            if let Some(d) = agent.s3_event_dispatcher() {
+                d.set_function_invoker(None);
+            }
+            let _ = tokio::task::spawn_blocking(move || agent.shutdown()).await;
+        }
+        if let Some(fn_srv) = self.fn_server.take() {
+            fn_srv.shutdown().await;
+        }
+        if let Some(ctrl) = self.ctrl.take() {
+            let _ = tokio::task::spawn_blocking(move || ctrl.shutdown()).await;
+        }
     }
 
-    /// Upload a JS handler ZIP to S3 and return its `(bucket, key)`.
     async fn upload_code(&self, key: &str, js: &str) -> TestResult<(String, String)> {
         let zip = zip_bytes(&[("index.js", js)]);
         self.api
@@ -842,7 +647,6 @@ impl StackHarness {
         Ok((self.code_bucket.clone(), key.to_owned()))
     }
 
-    /// Call the public Lambda AddPermission API as the function owner (outside the stack driver).
     async fn add_s3_permission(
         &self,
         function_name: &str,
@@ -868,8 +672,7 @@ impl StackHarness {
     async fn get_policy(&self, function_name: &str) -> TestResult<Value> {
         let req = Request::get(format!("/2015-03-31/functions/{function_name}/policy"))
             .body(Bytes::new())?;
-        let resp = self.api.call(ServiceId::Lambda, req).await?;
-        Ok(resp.json()?)
+        Ok(self.api.call(ServiceId::Lambda, req).await?.json()?)
     }
 
     async fn list_esms(&self, fn_name: &str) -> TestResult<Vec<Value>> {
@@ -877,8 +680,7 @@ impl StackHarness {
             "/2015-03-31/event-source-mappings?FunctionName={fn_name}"
         ))
         .body(Bytes::new())?;
-        let resp = self.api.call(ServiceId::Lambda, req).await?;
-        let body: Value = resp.json()?;
+        let body: Value = self.api.call(ServiceId::Lambda, req).await?.json()?;
         Ok(body["EventSourceMappings"].as_array().unwrap().clone())
     }
 
@@ -886,8 +688,7 @@ impl StackHarness {
         let req = Request::get(format!("/2015-03-31/event-source-mappings/{uuid}"))
             .body(Bytes::new())
             .unwrap();
-        let resp = self.api.call(ServiceId::Lambda, req).await?;
-        Ok(resp.json().unwrap())
+        Ok(self.api.call(ServiceId::Lambda, req).await?.json().unwrap())
     }
 
     async fn get_notifications(&self, bucket: &str) -> TestResult<(u64, String)> {
@@ -900,16 +701,19 @@ impl StackHarness {
     }
 
     async fn receive_sqs(&self, queue_name: &str) -> TestResult<Vec<Value>> {
+        self.receive_sqs_wait(queue_name, 0).await
+    }
+
+    async fn receive_sqs_wait(&self, queue_name: &str, wait_secs: u32) -> TestResult<Vec<Value>> {
         let req = Request::post("/")
             .header(headers::amz::TARGET, "AmazonSQS.ReceiveMessage")
             .header(http::header::CONTENT_TYPE, "application/x-amz-json-1.0")
             .body(Bytes::from(serde_json::to_vec(&json!({
                 "QueueUrl": format!("/root/{queue_name}"),
                 "MaxNumberOfMessages": 10,
-                "WaitTimeSeconds": 0,
+                "WaitTimeSeconds": wait_secs,
             }))?))?;
-        let resp = self.api.call(ServiceId::Sqs, req).await?;
-        let body: Value = resp.json()?;
+        let body: Value = self.api.call(ServiceId::Sqs, req).await?.json()?;
         Ok(body
             .get("Messages")
             .and_then(Value::as_array)
@@ -922,8 +726,10 @@ impl StackHarness {
             .dlq_queue
             .list_dead_letters("root", Some(fn_name), None, 50)
             .await?;
-        let val = serde_json::to_value(resp.dead_letters)?;
-        Ok(val.as_array().cloned().unwrap_or_default())
+        Ok(serde_json::to_value(resp.dead_letters)?
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn put_table_item(&self, table: &str, pk: &str) -> TestResult<()> {
@@ -938,34 +744,50 @@ impl StackHarness {
         Ok(())
     }
 
+    async fn acquire_esm(
+        &self,
+        uuid: &str,
+        owner: &str,
+        now: u64,
+    ) -> TestResult<function::esm::EventSourceMappingRecord> {
+        Ok(self
+            .fn_service
+            .metadata()
+            .acquire_or_renew_esm_lease(function::ports::EsmLeaseRequest {
+                namespace: "root",
+                uuid,
+                owner,
+                now_ms: now,
+                ttl_ms: 30_000,
+            })
+            .await?
+            .expect("acquired ESM lease"))
+    }
+
     async fn apply_spec(&self, toml: &str) -> TestResult<ApplyReport> {
-        let g = graph(toml);
-        let report = apply(
+        Ok(apply(
             &target(),
-            &g,
+            &graph(toml),
             &self.state,
             &self.drivers,
             &ApplyOptions::default(),
         )
-        .await?;
-        Ok(report)
+        .await?)
     }
 
     async fn plan_spec(&self, toml: &str) -> TestResult<Plan> {
-        let g = graph(toml);
-        let p = plan(
+        Ok(plan(
             &target(),
-            &g,
+            &graph(toml),
             &self.state,
             &self.drivers,
             &PlanOptions::default(),
         )
-        .await?;
-        Ok(p)
+        .await?)
     }
 }
 
-/// Wrapper over StackRegistryClient that injects a crash on `JournalEntry::Committed` for a
+/// Wrapper over `StackRegistryClient` that injects a crash on `JournalEntry::Committed` for a
 /// specific trigger address right after `CreateEventSourceMapping` commits on the server.
 struct CrashOnCommit {
     inner: StackRegistryClient,
@@ -1040,31 +862,6 @@ impl StackStatePort for CrashOnCommit {
     }
 }
 
-impl StackHarness {
-    async fn start_with_seeded_role() -> TestResult<Self> {
-        let h = Box::pin(Self::start()).await?;
-        // Apply IAM policy & execution role first so authz_epoch settles before concurrent
-        // data-plane CreateTable publications check EpochGuards.
-        let iam_only = format!(
-            r#"apiVersion = "stack.gamja.io/v1alpha1"
-name = "shop"
-
-[iam.policies]
-exec-pol = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"*","Resource":"*"}}]}}'
-
-[iam.roles.exec]
-name = "{EXEC_ROLE_NAME}"
-deletionPolicy = "retain"
-policies = ["exec-pol"]
-trust = {{ document = '{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"Service":"lambda.amazonaws.com"}},"Action":"sts:AssumeRole"}}]}}' }}
-"#
-        );
-        let r = h.apply_spec(&iam_only).await?;
-        assert!(r.is_success(), "IAM bootstrap apply failed: {r:?}");
-        Ok(h)
-    }
-}
-
 fn base_iam_and_fn(code_bucket: &str, code_key: &str) -> String {
     format!(
         r#"
@@ -1101,7 +898,6 @@ async fn ac1_ac2_all_four_trigger_kinds_idempotency_disable_and_crash_resume() -
         .await?;
     let fn_block = base_iam_and_fn(&bucket, &key);
 
-    // First apply creates bucket, table (with stream), queues, and function so owner can provision S3 permission.
     let infra_spec = format!(
         r#"apiVersion = "stack.gamja.io/v1alpha1"
 name = "shop"
@@ -1129,7 +925,6 @@ name = "shop-crash"
     let r = h.apply_spec(&infra_spec).await?;
     assert!(r.is_success(), "{r:?}");
 
-    // Function owner independently provisions S3 invoke permission via public AddPermission API.
     h.add_s3_permission(
         "worker",
         "allow-shop-events",
@@ -1168,7 +963,6 @@ function = "worker"
 expression = "rate(5 minutes)"
 "#
     );
-    // Verify lowered nodes without `onFailure` explicitly show `onFailure: "default-dlq"`.
     let g = graph(&full_spec);
     assert_eq!(
         g.nodes()[&ResourceAddr::new(ResourceKind::Trigger, "on-stream")].desired["onFailure"],
@@ -1187,9 +981,8 @@ expression = "rate(5 minutes)"
     assert!(r1.is_success(), "{r1:?}");
     assert_eq!(r1.applied.len(), 4, "expected 4 triggers created: {r1:?}");
 
-    let esms = h.list_esms("worker").await?;
     assert_eq!(
-        esms.len(),
+        h.list_esms("worker").await?.len(),
         3,
         "expected 3 ESMs (SQS, TableStream, Schedule)"
     );
@@ -1197,7 +990,7 @@ expression = "rate(5 minutes)"
     assert_eq!(rev, 1);
     assert!(xml.contains("stack:shop:on-s3"), "{xml}");
 
-    // Second apply makes ZERO mutations.
+    // Second apply makes zero mutations.
     let plan2 = h.plan_spec(&full_spec).await?;
     assert!(!plan2.has_changes(), "expected NoOp plan: {plan2:?}");
     let r2 = h.apply_spec(&full_spec).await?;
@@ -1208,11 +1001,11 @@ expression = "rate(5 minutes)"
     );
 
     // Disabling SQS trigger & updating schedule expression + onFailure are in-place updates.
-    let sqs_uuid_before = h.state.load(&target()).await?.inventory()
-        [&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
+    let inv = h.state.load(&target()).await?;
+    let sqs_uuid_before = inv.inventory()[&ResourceAddr::new(ResourceKind::Trigger, "on-sqs")]
         .id
         .clone();
-    let sched_uuid_before = h.state.load(&target()).await?.inventory()
+    let sched_uuid_before = inv.inventory()
         [&ResourceAddr::new(ResourceKind::Trigger, "on-schedule")]
         .id
         .clone();
@@ -1261,7 +1054,6 @@ expression = "rate(10 minutes)"
         .find(|c| c.addr == ResourceAddr::new(ResourceKind::Trigger, "on-schedule"))
         .unwrap();
     assert_eq!(sched_change.action, ChangeAction::Update);
-    // Plan explicitly shows `onFailure: "default-dlq"` -> queue ARN!
     assert!(
         sched_change.fields.iter().any(|f| {
             f.path == "/triggers/on-schedule/onFailure"
@@ -1274,8 +1066,7 @@ expression = "rate(10 minutes)"
 
     let r3 = h.apply_spec(&updated_spec).await?;
     assert!(r3.is_success(), "{r3:?}");
-    let sqs_live = h.get_esm(&sqs_uuid_before.0).await?;
-    assert_eq!(sqs_live["State"], "Disabled");
+    assert_eq!(h.get_esm(&sqs_uuid_before.0).await?["State"], "Disabled");
     let sched_live = h.get_esm(&sched_uuid_before.0).await?;
     assert_eq!(sched_live["ScheduleExpression"], "rate(10 minutes)");
     assert_eq!(
@@ -1302,8 +1093,12 @@ expression = "rate(10 minutes)"
     );
     let r_clear = h.apply_spec(&full_spec).await?;
     assert!(r_clear.is_success(), "{r_clear:?}");
-    let sched_cleared = h.get_esm(&sched_uuid_before.0).await?;
-    assert!(sched_cleared.get("DestinationConfig").is_none());
+    assert!(
+        h.get_esm(&sched_uuid_before.0)
+            .await?
+            .get("DestinationConfig")
+            .is_none()
+    );
 
     // AC 2: Inject crash after CreateEventSourceMapping and before journal commit.
     let crash_spec = format!(
@@ -1330,7 +1125,6 @@ queue = "crash"
     .await;
     assert!(crash_err.is_err(), "expected injected crash error");
 
-    // Verify Pending(Create) is left in state and ESM already exists on the server.
     let pending_rec = h.state.load(&target()).await?;
     assert!(pending_rec.pending().contains_key(&crash_addr));
     assert!(!pending_rec.inventory().contains_key(&crash_addr));
@@ -1344,7 +1138,7 @@ queue = "crash"
         .unwrap()
         .to_owned();
 
-    // Re-apply finds and adopts the mapping via receipt recovery; exactly one mapping exists.
+    // Re-apply adopts the mapping via receipt recovery without creating a duplicate.
     let resumed = h.apply_spec(&crash_spec).await?;
     assert!(resumed.is_success(), "{resumed:?}");
     assert_eq!(resumed.resumed_pending, 1);
@@ -1368,7 +1162,6 @@ queue = "crash"
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac3_s3_permission_prerequisite_dry_run_delivery_drift_and_prune() -> TestResult {
     let h = StackHarness::start_with_seeded_role().await?;
-    // Function writes received S3 event key into `shop-delivered` SQS queue so we verify real delivery.
     let (bucket, key) = h
         .upload_code(
             "s3_worker.zip",
@@ -1410,7 +1203,6 @@ name = "shop-delivered"
     );
     assert!(h.apply_spec(&infra_spec).await?.is_success());
 
-    // Add out-of-band notification rule owned by another owner on `shop-events`.
     let foreign_xml = br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-rule</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-foreign</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#;
     h.api
         .call(
@@ -1434,7 +1226,7 @@ prefix = "in/"
     );
     let trigger_addr = ResourceAddr::new(ResourceKind::Trigger, "on-upload");
 
-    // 1) Missing permission: fails DryRun with actionable error, does not mark active or change notifications.
+    // 1) Missing permission: fails DryRun with actionable AddPermission error, notifications unchanged.
     let missing_report = h.apply_spec(&s3_trigger_spec).await?;
     let failed = missing_report
         .failed
@@ -1455,36 +1247,20 @@ prefix = "in/"
     );
     assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
 
-    // 2) Mismatched bucket ARN: still fails DryRun, notifications unchanged.
-    h.add_s3_permission(
-        "worker",
-        "wrong-bucket",
-        "arn:aws:s3:::other-bucket",
-        "root",
-    )
-    .await?;
-    let wrong_bucket = h.apply_spec(&s3_trigger_spec).await?;
-    assert!(wrong_bucket.failed.is_some());
-    assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
+    // 2) Mismatched bucket ARN & 3) mismatched source account: both fail DryRun, notifications unchanged.
+    for (sid, arn, acct) in [
+        ("wrong-bucket", "arn:aws:s3:::other-bucket", "root"),
+        ("wrong-account", "arn:aws:s3:::shop-events", "other-account"),
+    ] {
+        h.add_s3_permission("worker", sid, arn, acct).await?;
+        assert!(h.apply_spec(&s3_trigger_spec).await?.failed.is_some());
+        assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
+    }
 
-    // 3) Mismatched source account: still fails DryRun, notifications unchanged.
-    h.add_s3_permission(
-        "worker",
-        "wrong-account",
-        "arn:aws:s3:::shop-events",
-        "other-account",
-    )
-    .await?;
-    let wrong_acct = h.apply_spec(&s3_trigger_spec).await?;
-    assert!(wrong_acct.failed.is_some());
-    assert_eq!(h.get_notifications("shop-events").await?.0, rev_initial);
-
-    // 4) Function owner provisions exact permission via public AddPermission API.
+    // 4-5) Exact owner permission allows retry without mutating policy, preserving foreign rule.
     h.add_s3_permission("worker", "exact-bucket", "arn:aws:s3:::shop-events", "root")
         .await?;
     let policy_before = h.get_policy("worker").await?;
-
-    // 5) Normal retry after provisioning succeeds with exactly one owned rule + preserved foreign rule.
     let ok_report = h.apply_spec(&s3_trigger_spec).await?;
     assert!(ok_report.is_success(), "{ok_report:?}");
     let (rev_after, xml_after) = h.get_notifications("shop-events").await?;
@@ -1496,23 +1272,18 @@ prefix = "in/"
         "{xml_after}"
     );
 
-    // 6) Exercise actual signed S3 object event delivery through Agent outbox -> gw-function -> V8!
+    // 6) Signed S3 object event delivery driven by the agent's production outbox dispatcher threads
+    // -> gw-function -> AsyncWorkerPool -> V8 -> shop-delivered SQS queue.
     h.api
         .call(
             ServiceId::S3,
             Request::put("/shop-events/in/photo.png").body(Bytes::from_static(b"png-bytes"))?,
         )
         .await?;
-    let dispatcher = h.agent.s3_event_dispatcher().unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     let mut delivered = Vec::new();
-    while tokio::time::Instant::now() < deadline {
-        dispatcher.drain_all_shards_once()?;
-        delivered = h.receive_sqs("shop-delivered").await?;
-        if !delivered.is_empty() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    while delivered.is_empty() && tokio::time::Instant::now() < deadline {
+        delivered = h.receive_sqs_wait("shop-delivered", 2).await?;
     }
     assert_eq!(
         delivered.len(),
@@ -1528,7 +1299,7 @@ prefix = "in/"
         delivered[0]
     );
 
-    // 7) Drift repair: out-of-band deletion removes stack rule while keeping foreign rule.
+    // 7) Drift repair: out-of-band overwrite drops stack rule; re-apply restores only stack rule.
     h.api
         .call(
             ServiceId::S3,
@@ -1547,7 +1318,7 @@ prefix = "in/"
     assert!(xml_repaired.contains("foreign-rule"));
     assert_eq!(h.get_policy("worker").await?, policy_before);
 
-    // 8) Prune: removing trigger from spec removes only stack rule; foreign rule & external policy survive!
+    // 8) Prune: removing trigger removes only stack rule; foreign rule & external policy survive.
     let pruned = h.apply_spec(&infra_spec).await?;
     assert!(pruned.is_success(), "{pruned:?}");
     let (rev_pruned, xml_pruned) = h.get_notifications("shop-events").await?;
@@ -1602,26 +1373,14 @@ expression = "rate(2 minutes)"
         .0
         .clone();
 
-    // Drive deterministic schedule firing with a manual clock advanced by 3 minutes.
-    let clock = Arc::new(ManualClock::new(now_ms()));
+    let clock = Arc::new(FixtureClock::new(now_ms()));
     clock.advance(180_000);
     let owner = "test-schedule-poller".to_owned();
     let poller =
         ScheduleEventSourcePoller::with_clock(h.fn_service.clone(), owner.clone(), clock.clone());
     let cancel = CancellationToken::new();
-    for uuid in [&dlq_uuid, &default_uuid] {
-        let mapping = h
-            .fn_service
-            .metadata()
-            .acquire_or_renew_esm_lease(function::ports::EsmLeaseRequest {
-                namespace: "root",
-                uuid,
-                owner: &owner,
-                now_ms: clock.now_ms(),
-                ttl_ms: 30_000,
-            })
-            .await?
-            .expect("acquired schedule lease");
+    for uuid in [&default_uuid, &dlq_uuid] {
+        let mapping = h.acquire_esm(uuid, &owner, clock.now_ms()).await?;
         let outcome = poller.poll_once(&mapping, &cancel).await;
         assert!(
             matches!(outcome, PollOutcome::Processed { .. }),
@@ -1629,21 +1388,20 @@ expression = "rate(2 minutes)"
         );
     }
 
-    // Wait for AsyncWorkerPool to exhaust retries and route both terminal failures.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut dlq_msgs = Vec::new();
     let mut default_dlq = Vec::new();
-    while tokio::time::Instant::now() < deadline {
+    while (dlq_msgs.is_empty() || default_dlq.is_empty()) && tokio::time::Instant::now() < deadline
+    {
         if dlq_msgs.is_empty() {
-            dlq_msgs = h.receive_sqs("shop-dlq").await?;
+            dlq_msgs = h.receive_sqs_wait("shop-dlq", 1).await?;
         }
         if default_dlq.is_empty() {
             default_dlq = h.list_dead_letters("worker").await?;
         }
-        if !dlq_msgs.is_empty() && !default_dlq.is_empty() {
-            break;
+        if !dlq_msgs.is_empty() && default_dlq.is_empty() {
+            tokio::task::yield_now().await;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     assert_eq!(
@@ -1746,7 +1504,6 @@ startingPosition = "trimHorizon"
         .0
         .clone();
 
-    // Write event to orders_a and poll stream once.
     h.put_table_item("shop-orders-a", "a-1").await?;
     let owner = "stream-poller-1".to_owned();
     let poller = TableStreamPoller::new(
@@ -1754,22 +1511,10 @@ startingPosition = "trimHorizon"
         function::esm::EsmSupervisorConfig::from_gateway(owner.clone(), 4),
     );
     let cancel = CancellationToken::new();
-    let old_mapping = h
-        .fn_service
-        .metadata()
-        .acquire_or_renew_esm_lease(function::ports::EsmLeaseRequest {
-            namespace: "root",
-            uuid: &old_uuid,
-            owner: &owner,
-            now_ms: now_ms(),
-            ttl_ms: 30_000,
-        })
-        .await?
-        .unwrap();
+    let old_mapping = h.acquire_esm(&old_uuid, &owner, now_ms()).await?;
     let out_a = poller.poll_once(&old_mapping, &cancel).await;
     assert!(matches!(out_a, PollOutcome::Processed { .. }), "{out_a:?}");
 
-    // Change trigger's source table from orders_a to orders_b -> must plan as Replace.
     let spec_b = spec_for("orders_b");
     let replace_plan = h.plan_spec(&spec_b).await?;
     let change = replace_plan
@@ -1779,10 +1524,8 @@ startingPosition = "trimHorizon"
         .unwrap();
     assert_eq!(change.action, ChangeAction::Replace);
 
-    // Write an event to orders_b before applying the replacement.
     h.put_table_item("shop-orders-b", "b-1").await?;
 
-    // Apply replacement and verify Create-Before-Delete ordering from actual signed requests!
     h.log.take();
     let replaced = h.apply_spec(&spec_b).await?;
     assert!(replaced.is_success(), "{replaced:?}");
@@ -1817,22 +1560,9 @@ startingPosition = "trimHorizon"
         h.get_esm(&old_uuid).await.is_err(),
         "old ESM must be deleted"
     );
-    let new_live = h.get_esm(&new_uuid).await?;
-    assert_eq!(new_live["State"], "Enabled");
+    assert_eq!(h.get_esm(&new_uuid).await?["State"], "Enabled");
 
-    // Poll new mapping and verify both a-1 and b-1 arrived in sink (zero events lost).
-    let new_mapping = h
-        .fn_service
-        .metadata()
-        .acquire_or_renew_esm_lease(function::ports::EsmLeaseRequest {
-            namespace: "root",
-            uuid: &new_uuid,
-            owner: &owner,
-            now_ms: now_ms(),
-            ttl_ms: 30_000,
-        })
-        .await?
-        .unwrap();
+    let new_mapping = h.acquire_esm(&new_uuid, &owner, now_ms()).await?;
     let out_b = poller.poll_once(&new_mapping, &cancel).await;
     assert!(matches!(out_b, PollOutcome::Processed { .. }), "{out_b:?}");
 
@@ -1882,285 +1612,238 @@ name = "shop-other"
         .clone();
     let source_arn = "arn:gamja:sqs:us-east-1:root:shop-jobs";
 
-    // Acquire a lease, then release it to get a guaranteed stale lease token.
     let stale_lease = h
         .state
         .acquire_lease(&target(), "stale", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
     h.state.release_lease(&target(), &stale_lease).await?;
-
     let lease = h
         .state
         .acquire_lease(&target(), "active", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
 
+    let send_esm = |method: http::Method, path: String, ctx: MutationContext, body: Bytes| {
+        let api = h.api.clone();
+        async move {
+            let mut req = Request::builder().method(method).uri(path);
+            if !body.is_empty() {
+                req = req.header(http::header::CONTENT_TYPE, "application/json");
+            }
+            api.stack_resource(&ctx, req.body(body).unwrap()).await
+        }
+    };
+    let esm_ctx =
+        |lease: &Lease, action: Action, op_byte: &str, deps: &[(&str, &str)], body: &Bytes| {
+            MutationContext {
+                target: target(),
+                lease: lease.clone(),
+                kind: Kind::EventSourceMapping,
+                logical: "sec-esm".into(),
+                name: "worker".into(),
+                action,
+                expected_revision: None,
+                operation_id: op_byte.repeat(32),
+                dependencies: deps
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+                payload: model::ChunkId::from_bytes(body).0,
+            }
+        };
+    let assert_published = |body: &[u8], expected: &str| {
+        let reply: ServiceReply = stack_rpc::decode(body).unwrap();
+        assert!(matches!(reply, ServiceReply::Published(ref id) if id == expected));
+    };
+
+    let esm_path = "/2015-03-31/event-source-mappings".to_owned();
     let create_body = Bytes::from(serde_json::to_vec(&json!({
         "EventSourceArn": source_arn,
         "FunctionName": "worker",
         "Enabled": true,
         "BatchSize": 5,
     }))?);
-    let create_ctx = MutationContext {
-        target: target(),
-        lease: lease.clone(),
-        kind: Kind::EventSourceMapping,
-        logical: "sec-esm".into(),
-        name: "worker".into(),
-        action: Action::Create,
-        expected_revision: None,
-        operation_id: "aa".repeat(32),
-        dependencies: BTreeMap::from([
-            ("sourceArn".into(), source_arn.into()),
-            ("functionId".into(), fn_id.clone()),
-        ]),
-        payload: model::ChunkId::from_bytes(&create_body).0,
-    };
+    let base_deps = [("sourceArn", source_arn), ("functionId", fn_id.as_str())];
+    let create_ctx = esm_ctx(&lease, Action::Create, "aa", &base_deps, &create_body);
 
-    // 1) Stale lease rejected on ESM Create.
+    // 1-2) Stale lease & mismatched functionId rejected on ESM Create.
     let mut bad_lease = create_ctx.clone();
     bad_lease.lease = stale_lease.clone();
     assert!(
-        h.api
-            .stack_resource(
-                &bad_lease,
-                Request::post("/2015-03-31/event-source-mappings")
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(create_body.clone())?,
-            )
-            .await
-            .is_err()
-    );
-
-    // 2) Mismatched functionId rejected on ESM Create.
-    let mut bad_fn_id = create_ctx.clone();
-    bad_fn_id.operation_id = "ab".repeat(32);
-    bad_fn_id
-        .dependencies
-        .insert("functionId".into(), "wrong-instance-id".into());
-    assert!(
-        h.api
-            .stack_resource(
-                &bad_fn_id,
-                Request::post("/2015-03-31/event-source-mappings")
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(create_body.clone())?,
-            )
-            .await
-            .is_err()
-    );
-
-    // 3) Valid signed ESM Create succeeds.
-    let created = h
-        .api
-        .stack_resource(
-            &create_ctx,
-            Request::post("/2015-03-31/event-source-mappings")
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(create_body.clone())?,
+        send_esm(
+            http::Method::POST,
+            esm_path.clone(),
+            bad_lease,
+            create_body.clone()
         )
-        .await?;
+        .await
+        .is_err()
+    );
+
+    let bad_fn_id = esm_ctx(
+        &lease,
+        Action::Create,
+        "ab",
+        &[
+            ("sourceArn", source_arn),
+            ("functionId", "wrong-instance-id"),
+        ],
+        &create_body,
+    );
+    assert!(
+        send_esm(
+            http::Method::POST,
+            esm_path.clone(),
+            bad_fn_id,
+            create_body.clone()
+        )
+        .await
+        .is_err()
+    );
+
+    // 3-4) Valid signed ESM Create + exact retry return same UUID without duplicate.
+    let created = send_esm(
+        http::Method::POST,
+        esm_path.clone(),
+        create_ctx.clone(),
+        create_body.clone(),
+    )
+    .await?;
     let ServiceReply::Published(uuid) = stack_rpc::decode(&created.body)? else {
         panic!("expected Published(uuid)");
     };
-
-    // 4) Exact retry of ESM Create returns same UUID without duplicate.
-    let retried = h
-        .api
-        .stack_resource(
-            &create_ctx,
-            Request::post("/2015-03-31/event-source-mappings")
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(create_body.clone())?,
-        )
-        .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&retried.body)?,
-        ServiceReply::Published(ref id) if id == &uuid
-    ));
+    let retried = send_esm(
+        http::Method::POST,
+        esm_path.clone(),
+        create_ctx.clone(),
+        create_body,
+    )
+    .await?;
+    assert_published(&retried.body, &uuid);
     assert_eq!(h.list_esms("worker").await?.len(), 1);
 
-    // 5) Conflicting retry (same operation_id, different body) is rejected!
+    // 5) Conflicting retry (same operation_id, different body) rejected.
     let alt_body = Bytes::from(serde_json::to_vec(&json!({
         "EventSourceArn": source_arn,
         "FunctionName": "worker",
         "Enabled": false,
         "BatchSize": 5,
     }))?);
-    let mut conflicting = create_ctx.clone();
+    let mut conflicting = create_ctx;
     conflicting.payload = model::ChunkId::from_bytes(&alt_body).0;
     assert!(
-        h.api
-            .stack_resource(
-                &conflicting,
-                Request::post("/2015-03-31/event-source-mappings")
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(alt_body)?,
-            )
+        send_esm(http::Method::POST, esm_path, conflicting, alt_body)
             .await
             .is_err()
     );
 
-    // 6) Update rejecting FunctionName change, wrong sourceArn, wrong UUID, and stale lease.
-    let bad_update_fn = Bytes::from(serde_json::to_vec(&json!({
+    // 6) Update rejects FunctionName change and wrong sourceArn; valid Update + exact retry succeed.
+    let item_path = format!("/2015-03-31/event-source-mappings/{uuid}");
+    let bad_upd_fn = Bytes::from(serde_json::to_vec(&json!({
         "FunctionName": "worker",
         "Enabled": false,
     }))?);
-    let bad_upd_fn_ctx = MutationContext {
-        target: target(),
-        lease: lease.clone(),
-        kind: Kind::EventSourceMapping,
-        logical: "sec-esm".into(),
-        name: "worker".into(),
-        action: Action::Update(uuid.clone()),
-        expected_revision: None,
-        operation_id: "b1".repeat(32),
-        dependencies: BTreeMap::from([
-            ("sourceArn".into(), source_arn.into()),
-            ("functionId".into(), fn_id.clone()),
-        ]),
-        payload: model::ChunkId::from_bytes(&bad_update_fn).0,
-    };
+    let bad_upd_ctx = esm_ctx(
+        &lease,
+        Action::Update(uuid.clone()),
+        "b1",
+        &base_deps,
+        &bad_upd_fn,
+    );
     assert!(
-        h.api
-            .stack_resource(
-                &bad_upd_fn_ctx,
-                Request::put(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(bad_update_fn)?,
-            )
-            .await
-            .is_err()
+        send_esm(
+            http::Method::PUT,
+            item_path.clone(),
+            bad_upd_ctx,
+            bad_upd_fn
+        )
+        .await
+        .is_err()
     );
 
     let upd_body = Bytes::from(serde_json::to_vec(
         &json!({"Enabled": false, "BatchSize": 3}),
     )?);
-    let upd_ctx = MutationContext {
-        target: target(),
-        lease: lease.clone(),
-        kind: Kind::EventSourceMapping,
-        logical: "sec-esm".into(),
-        name: "worker".into(),
-        action: Action::Update(uuid.clone()),
-        expected_revision: None,
-        operation_id: "b2".repeat(32),
-        dependencies: BTreeMap::from([
-            ("sourceArn".into(), source_arn.into()),
-            ("functionId".into(), fn_id.clone()),
-        ]),
-        payload: model::ChunkId::from_bytes(&upd_body).0,
-    };
-    // Wrong sourceArn rejected.
-    let mut wrong_src = upd_ctx.clone();
-    wrong_src.operation_id = "b3".repeat(32);
-    wrong_src.dependencies.insert(
-        "sourceArn".into(),
-        "arn:gamja:sqs:us-east-1:root:shop-other".into(),
+    let upd_ctx = esm_ctx(
+        &lease,
+        Action::Update(uuid.clone()),
+        "b2",
+        &base_deps,
+        &upd_body,
+    );
+    let wrong_src = esm_ctx(
+        &lease,
+        Action::Update(uuid.clone()),
+        "b3",
+        &[
+            ("sourceArn", "arn:gamja:sqs:us-east-1:root:shop-other"),
+            ("functionId", fn_id.as_str()),
+        ],
+        &upd_body,
     );
     assert!(
-        h.api
-            .stack_resource(
-                &wrong_src,
-                Request::put(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(upd_body.clone())?,
-            )
-            .await
-            .is_err()
+        send_esm(
+            http::Method::PUT,
+            item_path.clone(),
+            wrong_src,
+            upd_body.clone()
+        )
+        .await
+        .is_err()
     );
 
-    // Valid Update + exact retry.
-    let updated = h
-        .api
-        .stack_resource(
-            &upd_ctx,
-            Request::put(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(upd_body.clone())?,
+    for _ in 0..2 {
+        let resp = send_esm(
+            http::Method::PUT,
+            item_path.clone(),
+            upd_ctx.clone(),
+            upd_body.clone(),
         )
         .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&updated.body)?,
-        ServiceReply::Published(ref id) if id == &uuid
-    ));
-    let updated_retry = h
-        .api
-        .stack_resource(
-            &upd_ctx,
-            Request::put(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .body(upd_body.clone())?,
-        )
-        .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&updated_retry.body)?,
-        ServiceReply::Published(ref id) if id == &uuid
-    ));
+        assert_published(&resp.body, &uuid);
+    }
 
-    // Destroy lease rejects ESM Create and Update, but allows ESM Delete!
+    // Destroy lease rejects ESM Update, allows ESM Delete + exact retry after row removal.
     h.state.release_lease(&target(), &lease).await?;
     let destroy_state = h.state.clone().managed("cli".into(), false, true);
     let destroy_lease = destroy_state
         .acquire_lease(&target(), "destroy", LeaseIntent::Apply, DEFAULT_LEASE_TTL)
         .await?;
-    let mut destroy_upd = upd_ctx.clone();
-    destroy_upd.lease = destroy_lease.clone();
-    destroy_upd.operation_id = "b4".repeat(32);
+    let destroy_upd = esm_ctx(
+        &destroy_lease,
+        Action::Update(uuid.clone()),
+        "b4",
+        &base_deps,
+        &upd_body,
+    );
     assert!(
-        h.api
-            .stack_resource(
-                &destroy_upd,
-                Request::put(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .body(upd_body)?,
-            )
+        send_esm(http::Method::PUT, item_path.clone(), destroy_upd, upd_body)
             .await
             .is_err()
     );
 
-    let del_ctx = MutationContext {
-        target: target(),
-        lease: destroy_lease.clone(),
-        kind: Kind::EventSourceMapping,
-        logical: "sec-esm".into(),
-        name: "worker".into(),
-        action: Action::Delete(uuid.clone()),
-        expected_revision: None,
-        operation_id: "c1".repeat(32),
-        dependencies: BTreeMap::from([("sourceArn".into(), source_arn.into())]),
-        payload: model::ChunkId::from_bytes(b"").0,
-    };
-    let deleted = h
-        .api
-        .stack_resource(
-            &del_ctx,
-            Request::delete(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                .body(Bytes::new())?,
+    let del_ctx = esm_ctx(
+        &destroy_lease,
+        Action::Delete(uuid.clone()),
+        "c1",
+        &[("sourceArn", source_arn)],
+        &Bytes::new(),
+    );
+    for _ in 0..2 {
+        let resp = send_esm(
+            http::Method::DELETE,
+            item_path.clone(),
+            del_ctx.clone(),
+            Bytes::new(),
         )
         .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&deleted.body)?,
-        ServiceReply::Published(ref id) if id == &uuid
-    ));
-    // Exact retry of ESM Delete succeeds even after row removal!
-    let deleted_retry = h
-        .api
-        .stack_resource(
-            &del_ctx,
-            Request::delete(format!("/2015-03-31/event-source-mappings/{uuid}"))
-                .body(Bytes::new())?,
-        )
-        .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&deleted_retry.body)?,
-        ServiceReply::Published(ref id) if id == &uuid
-    ));
+        assert_published(&resp.body, &uuid);
+    }
     destroy_state
         .release_lease(&target(), &destroy_lease)
         .await?;
 
-    // S3 notification signed security checks: stale lease, changed bucketGeneration,
-    // unrelated rule edit, conflicting retry, and exact retry.
+    // S3 notification signed security checks: changed bucketGeneration, unrelated rule edit,
+    // stale lease, valid PUT + exact retry, and conflicting retry.
     let foreign_xml = br#"<NotificationConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><QueueConfiguration><Id>foreign-q</Id><Queue>arn:aws:sqs:us-east-1:000000000000:shop-other</Queue><Event>s3:ObjectRemoved:Delete</Event></QueueConfiguration></NotificationConfiguration>"#;
     h.api
         .call(
@@ -2215,96 +1898,58 @@ name = "shop-other"
         operation_id: "d1".repeat(32),
         dependencies: BTreeMap::from([
             ("bucket".into(), bucket_id.clone()),
-            ("bucketGeneration".into(), bucket_gen.clone()),
+            ("bucketGeneration".into(), bucket_gen),
         ]),
         payload: model::ChunkId::from_bytes(&merged_body).0,
     };
+    let put_s3 = |ctx: MutationContext, body: Bytes| {
+        let api = h.api.clone();
+        async move {
+            api.stack_resource(
+                &ctx,
+                Request::put("/shop-events?notification")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+        }
+    };
 
-    // Changed bucketGeneration rejected.
     let mut wrong_gen = s3_ctx.clone();
     wrong_gen
         .dependencies
         .insert("bucketGeneration".into(), "999999".into());
-    assert!(
-        h.api
-            .stack_resource(
-                &wrong_gen,
-                Request::put("/shop-events?notification").body(merged_body.clone())?,
-            )
-            .await
-            .is_err()
-    );
+    assert!(put_s3(wrong_gen, merged_body.clone()).await.is_err());
 
-    // Unrelated rule edit (dropping foreign-q) rejected with 409 Conflict!
     let mut dropped_foreign = merged_cfg.clone();
     dropped_foreign.queue_configurations.clear();
     let dropped_body = Bytes::from(serde_json::to_vec(&dropped_foreign)?);
-    let mut edit_foreign_ctx = s3_ctx.clone();
-    edit_foreign_ctx.operation_id = "d2".repeat(32);
-    edit_foreign_ctx.payload = model::ChunkId::from_bytes(&dropped_body).0;
+    let mut edit_foreign = s3_ctx.clone();
+    edit_foreign.operation_id = "d2".repeat(32);
+    edit_foreign.payload = model::ChunkId::from_bytes(&dropped_body).0;
     assert!(matches!(
-        h.api
-            .stack_resource(
-                &edit_foreign_ctx,
-                Request::put("/shop-events?notification").body(dropped_body)?,
-            )
-            .await,
+        put_s3(edit_foreign, dropped_body).await,
         Err(PublicApiError::Response {
             status: StatusCode::CONFLICT,
             ..
         })
     ));
 
-    // Stale lease rejected.
     let mut s3_stale = s3_ctx.clone();
     s3_stale.lease = stale_lease;
-    assert!(
-        h.api
-            .stack_resource(
-                &s3_stale,
-                Request::put("/shop-events?notification").body(merged_body.clone())?,
-            )
-            .await
-            .is_err()
-    );
+    assert!(put_s3(s3_stale, merged_body.clone()).await.is_err());
 
-    // Valid S3 PUT + exact retry + conflicting retry rejected.
-    let s3_ok = h
-        .api
-        .stack_resource(
-            &s3_ctx,
-            Request::put("/shop-events?notification").body(merged_body.clone())?,
-        )
-        .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&s3_ok.body)?,
-        ServiceReply::Published(ref id) if id == &bucket_id
-    ));
-    let s3_retry = h
-        .api
-        .stack_resource(
-            &s3_ctx,
-            Request::put("/shop-events?notification").body(merged_body.clone())?,
-        )
-        .await?;
-    assert!(matches!(
-        stack_rpc::decode::<ServiceReply>(&s3_retry.body)?,
-        ServiceReply::Published(ref id) if id == &bucket_id
-    ));
-    let mut s3_alt = merged_cfg.clone();
+    for _ in 0..2 {
+        let resp = put_s3(s3_ctx.clone(), merged_body.clone()).await?;
+        assert_published(&resp.body, &bucket_id);
+    }
+
+    let mut s3_alt = merged_cfg;
     s3_alt.function_configurations[0].events = vec!["s3:ObjectCreated:*".into()];
     let s3_alt_body = Bytes::from(serde_json::to_vec(&s3_alt)?);
-    let mut s3_conflict = s3_ctx.clone();
+    let mut s3_conflict = s3_ctx;
     s3_conflict.payload = model::ChunkId::from_bytes(&s3_alt_body).0;
-    assert!(
-        h.api
-            .stack_resource(
-                &s3_conflict,
-                Request::put("/shop-events?notification").body(s3_alt_body)?,
-            )
-            .await
-            .is_err()
-    );
+    assert!(put_s3(s3_conflict, s3_alt_body).await.is_err());
 
     let (rev_final, xml_final) = h.get_notifications("shop-events").await?;
     assert_eq!(rev_final, 2);
