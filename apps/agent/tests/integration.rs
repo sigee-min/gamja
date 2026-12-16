@@ -107,6 +107,31 @@ pub(crate) fn env_cfg(pairs: &[(&str, &str)]) -> Result<AgentConfig> {
     })
 }
 
+#[test]
+fn storage_iops_config_contract() {
+    let err =
+        toml::from_str::<AgentConfig>("devices=[]\n[storage]\nrebuild_iops_cap=123").unwrap_err();
+    assert!(err.message().contains("unknown field `rebuild_iops_cap`"));
+
+    let load = |key, value| {
+        env_cfg(&[
+            ("GAMJA_DEVICES", "/tmp/dev0.img"),
+            ("GAMJA_TLS_DIR", "/tmp/pki"),
+            (key, value),
+        ])
+    };
+    let storage = toml::to_string(&gamja_agent::config::StorageSettings::default()).unwrap();
+    assert!(!storage.contains("rebuild_iops_cap"));
+    for value in ["123", "invalid"] {
+        let cfg = load("GAMJA_REBUILD_IOPS_CAP", value).unwrap();
+        assert_eq!(toml::to_string(&cfg.storage).unwrap(), storage);
+    }
+    let scrub = load("GAMJA_SCRUB_IOPS_CAP", "444").unwrap();
+    assert_eq!(scrub.storage.scrub_iops_cap, Some(444));
+    assert!(load("GAMJA_SCRUB_IOPS_CAP", "0").is_err());
+    assert!(load("GAMJA_SCRUB_IOPS_CAP", "invalid").is_err());
+}
+
 pub(crate) fn make_target(i: u8, rmod: u8) -> ReplicaTarget {
     let rk = format!("rack-{}", if rmod == 0 { i } else { (i - 1) % rmod });
     ReplicaTarget {

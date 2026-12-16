@@ -193,7 +193,6 @@ pub struct StorageZeroKnobOverrides {
     pub max_connections: Option<usize>,
     pub memtable_budget_bytes: Option<u64>,
     pub wal_group_commit_max: Option<usize>,
-    pub rebuild_iops_cap: Option<u64>,
     pub scrub_iops_cap: Option<u64>,
     pub background_worker_threads: Option<usize>,
 }
@@ -203,7 +202,6 @@ impl StorageZeroKnobOverrides {
         if self.max_connections.is_some_and(|v| v == 0 || v > 1024)
             || self.memtable_budget_bytes.is_some_and(|v| v == 0)
             || self.wal_group_commit_max.is_some_and(|v| v == 0)
-            || self.rebuild_iops_cap.is_some_and(|v| v == 0)
             || self.scrub_iops_cap.is_some_and(|v| v == 0)
             || self
                 .background_worker_threads

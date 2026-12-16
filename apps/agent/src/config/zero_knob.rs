@@ -8,7 +8,6 @@ pub struct ZeroKnobRuntimeTuning {
     pub max_connections: usize,
     pub memtable_budget_bytes: u64,
     pub wal_group_commit_max: usize,
-    pub rebuild_iops_cap: u64,
     pub scrub_iops_cap: u64,
     pub background_worker_threads: usize,
 }
@@ -82,10 +81,6 @@ pub fn resolve_zero_knob_limits_from(
                 .clamp(64, limits.max_write_operations.max(64))
         });
 
-    let rebuild_iops_cap = overrides
-        .rebuild_iops_cap
-        .unwrap_or_else(|| hw.scrub_iops_limit.saturating_mul(2).clamp(200, 40_000));
-
     let scrub_iops_cap = overrides.scrub_iops_cap.unwrap_or(hw.scrub_iops_limit);
 
     let background_worker_threads = overrides
@@ -97,7 +92,6 @@ pub fn resolve_zero_knob_limits_from(
         max_connections,
         memtable_budget_bytes,
         wal_group_commit_max,
-        rebuild_iops_cap,
         scrub_iops_cap,
         background_worker_threads,
     }

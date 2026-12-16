@@ -57,8 +57,6 @@ pub struct StorageSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_group_commit_max: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebuild_iops_cap: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scrub_iops_cap: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_worker_threads: Option<usize>,
@@ -79,7 +77,6 @@ impl Default for StorageSettings {
             max_connections: None,
             memtable_budget_bytes: None,
             wal_group_commit_max: None,
-            rebuild_iops_cap: None,
             scrub_iops_cap: None,
             background_worker_threads: None,
         }
@@ -114,7 +111,6 @@ impl StorageSettings {
             max_connections: self.max_connections,
             memtable_budget_bytes: self.memtable_budget_bytes,
             wal_group_commit_max: self.wal_group_commit_max,
-            rebuild_iops_cap: self.rebuild_iops_cap,
             scrub_iops_cap: self.scrub_iops_cap,
             background_worker_threads: self.background_worker_threads,
         }
@@ -125,7 +121,6 @@ impl StorageSettings {
         self.max_connections = overrides.max_connections;
         self.memtable_budget_bytes = overrides.memtable_budget_bytes;
         self.wal_group_commit_max = overrides.wal_group_commit_max;
-        self.rebuild_iops_cap = overrides.rebuild_iops_cap;
         self.scrub_iops_cap = overrides.scrub_iops_cap;
         self.background_worker_threads = overrides.background_worker_threads;
         self

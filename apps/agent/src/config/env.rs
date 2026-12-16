@@ -221,11 +221,6 @@ impl AgentConfig {
             "invalid GAMJA_WAL_GROUP_COMMIT_MAX",
         )?;
         env.set_opt_parsed(
-            "GAMJA_REBUILD_IOPS_CAP",
-            &mut self.storage.rebuild_iops_cap,
-            "invalid GAMJA_REBUILD_IOPS_CAP",
-        )?;
-        env.set_opt_parsed(
             "GAMJA_SCRUB_IOPS_CAP",
             &mut self.storage.scrub_iops_cap,
             "invalid GAMJA_SCRUB_IOPS_CAP",
