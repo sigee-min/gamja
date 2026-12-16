@@ -312,23 +312,16 @@ pub fn directory_release_items(
     let (intent, token) = suffix
         .split_at_checked(RELEASE_INTENT_KEY_LEN)
         .ok_or_else(|| Error::corruption("truncated directory retirement"))?;
+    let token: &[u8; 32] = token
+        .try_into()
+        .map_err(|_| Error::corruption("bad directory pin token"))?;
     let mut items = decode_release_intent_items(intent, value)?;
-    if token.is_empty() {
-        // Pre-acquisition rows were pinned only by the allocating replica.
-        if let Some(local) = slab.pin_owner() {
-            items.retain(|(_, ptr)| (ptr.slab_id.0 >> 32) as u32 == local);
-        }
-    } else {
-        let token: &[u8; 32] = token
-            .try_into()
-            .map_err(|_| Error::corruption("bad directory pin token"))?;
-        let [(release, ptr)] = items.as_mut_slice() else {
-            return Err(Error::corruption("expected one directory pin"));
-        };
-        *release = *token;
-        if slab.lookup_acquisition(token)? != Some(*ptr) {
-            return Err(Error::corruption("unowned directory retirement"));
-        }
+    let [(release, ptr)] = items.as_mut_slice() else {
+        return Err(Error::corruption("expected one directory pin"));
+    };
+    *release = *token;
+    if slab.lookup_acquisition(token)? != Some(*ptr) {
+        return Err(Error::corruption("unowned directory retirement"));
     }
     Ok(items)
 }
@@ -441,5 +434,168 @@ mod tests {
             decode_release_intent_items(&ka, &va).unwrap()[0].0,
             decode_release_intent_items(&kc, &vc).unwrap()[0].0
         );
+    }
+
+    #[test]
+    fn directory_release_items_requires_32_byte_owned_token_and_preserves_unrelated_formats() {
+        use crate::slab::{CompactReport, SlabId, SlabPort};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StubSlab {
+            owner: u32,
+            acquisitions: BTreeMap<[u8; 32], ExtentPtr>,
+            release_calls: AtomicUsize,
+        }
+
+        impl SlabPort for StubSlab {
+            fn put(&self, _: &[u8]) -> Result<ExtentPtr> {
+                unreachable!()
+            }
+            fn put_batch(&self, _: &[(&[u8], model::cdc::Sketch)]) -> Result<Vec<ExtentPtr>> {
+                unreachable!()
+            }
+            fn put_stream(&self, _: &mut dyn std::io::Read) -> Result<Vec<ExtentPtr>> {
+                unreachable!()
+            }
+            fn put_aligned(&self, _: &[u8], _: usize) -> Result<Vec<ExtentPtr>> {
+                unreachable!()
+            }
+            fn pin(&self, _: &ExtentPtr) -> Result<ExtentPtr> {
+                unreachable!()
+            }
+            fn get(&self, _: &ExtentPtr) -> Result<bytes::Bytes> {
+                unreachable!()
+            }
+            fn get_batch(&self, _: &[ExtentPtr]) -> Result<Vec<bytes::Bytes>> {
+                unreachable!()
+            }
+            fn release(&self, _: &ExtentPtr) -> Result<()> {
+                unreachable!()
+            }
+            fn release_idempotent_batch(&self, _: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+                self.release_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn compact(&self) -> Result<CompactReport> {
+                unreachable!()
+            }
+            fn pin_owner(&self) -> Option<u32> {
+                Some(self.owner)
+            }
+            fn lookup_acquisition(&self, token: &[u8; 32]) -> Result<Option<ExtentPtr>> {
+                Ok(self.acquisitions.get(token).copied())
+            }
+        }
+
+        let ptr_a = ExtentPtr {
+            content_id: ContentId::from_bytes(b"dir-a"),
+            slab_id: SlabId((7u64 << 32) | 1),
+            byte_offset: 0,
+            stored_len: 128,
+            raw_len: 128,
+            codec: Codec::Raw,
+            delta_base: None,
+        };
+        let ptr_b = ExtentPtr {
+            content_id: ContentId::from_bytes(b"dir-b"),
+            slab_id: SlabId((7u64 << 32) | 2),
+            byte_offset: 128,
+            stored_len: 128,
+            raw_len: 128,
+            codec: Codec::Raw,
+            delta_base: None,
+        };
+        let token_1 = [0x11u8; 32];
+        let token_2 = [0x22u8; 32];
+        let slab = StubSlab {
+            owner: 7,
+            acquisitions: BTreeMap::from([(token_1, ptr_a), (token_2, ptr_a)]),
+            release_calls: AtomicUsize::new(0),
+        };
+
+        let dir_prefix = [RDB_VECTOR_PREFIX, &[0, 0, 0, 1, 0, 0, 0, 9, b'r']].concat();
+        let (intent_a, val_a) =
+            build_release_intent_entry(b"rdb-vector-directory", b"idx-a", &[ptr_a])
+                .unwrap()
+                .unwrap();
+        let (intent_b, val_b) =
+            build_release_intent_entry(b"rdb-vector-directory", b"idx-b", &[ptr_b])
+                .unwrap()
+                .unwrap();
+        let (intent_two, val_two) =
+            build_release_intent_entry(b"rdb-vector-directory", b"idx-2", &[ptr_a, ptr_b])
+                .unwrap()
+                .unwrap();
+
+        // Both independent pins for the same shared extent resolve cleanly.
+        for token in [token_1, token_2] {
+            let full = [dir_prefix.as_slice(), &intent_a, &token].concat();
+            let suffix = directory_release_suffix(&full).expect("recognized directory intent");
+            assert_eq!(
+                directory_release_items(&slab, suffix, &val_a).unwrap(),
+                vec![(token, ptr_a)]
+            );
+        }
+
+        // Every recognized malformed directory intent must surface Corruption through
+        // `directory_release_suffix` -> `directory_release_items` (never silently skipped).
+        let malformed_keys_and_vals: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            // Truncated intent key (after RELEASE_INTENT_PREFIX).
+            (
+                [dir_prefix.as_slice(), RELEASE_INTENT_PREFIX, &[0xAA; 10]].concat(),
+                val_a.clone(),
+            ),
+            // Empty token even though slab.pin_owner() matches ptr_a's high 32 bits.
+            ([dir_prefix.as_slice(), &intent_a].concat(), val_a.clone()),
+            // Wrong-size tokens (16 bytes and 33 bytes).
+            (
+                [dir_prefix.as_slice(), &intent_a, &[0x33; 16]].concat(),
+                val_a.clone(),
+            ),
+            (
+                [dir_prefix.as_slice(), &intent_a, &[0x44; 33]].concat(),
+                val_a.clone(),
+            ),
+            // Unowned 32-byte token.
+            (
+                [dir_prefix.as_slice(), &intent_a, &[0x99; 32]].concat(),
+                val_a.clone(),
+            ),
+            // Mismatched pointer for an owned token.
+            ([dir_prefix.as_slice(), &intent_b, &token_1].concat(), val_b),
+            // Multiple extents in a single directory retirement.
+            (
+                [dir_prefix.as_slice(), &intent_two, &token_1].concat(),
+                val_two,
+            ),
+            // Truncated value payload.
+            (
+                [dir_prefix.as_slice(), &intent_a, &token_1].concat(),
+                val_a[..val_a.len() - 1].to_vec(),
+            ),
+        ];
+        for (full_key, raw_val) in malformed_keys_and_vals {
+            let suffix = directory_release_suffix(&full_key)
+                .expect("malformed directory intent must still be recognized");
+            assert!(matches!(
+                directory_release_items(&slab, suffix, &raw_val),
+                Err(Error::Corruption(_))
+            ));
+        }
+        assert_eq!(slab.release_calls.load(Ordering::SeqCst), 0);
+
+        // Unrelated table drop single-owner release format remains separate from token-bearing pins.
+        let drop_key_plain = [
+            crate::storage::TABLE_KEY_PREFIX,
+            &1u64.to_be_bytes(),
+            b"/meta/",
+            DROP_RELEASE_TAG,
+            &intent_a,
+        ]
+        .concat();
+        assert!(manifest_release_suffix(&drop_key_plain).is_none());
+        let drop_key_pinned = [drop_key_plain.as_slice(), &token_1].concat();
+        assert!(manifest_release_suffix(&drop_key_pinned).is_some());
     }
 }

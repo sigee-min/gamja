@@ -13,6 +13,7 @@ fn j<T: DeserializeOwned>(raw: &str) -> T {
 fn sample_schema() -> TableSchema {
     j(r#"{
         "id":42,"name":"docs-embeddings.v1",
+        "ownership":"User",
         "key_schema":{"partition_key":{"name":"tenant_id","kind":"String"},"sort_key":{"name":"doc_id","kind":"Number"}},
         "lsis":[{"name":"by-created-at","sort_key":{"name":"created_at","kind":"Number"},"projection":"KeysOnly"}],
         "gsis":[{"name":"by-category","key_schema":{"partition_key":{"name":"category","kind":"String"},"sort_key":null},"projection":{"Include":["title","score"]}}],
@@ -21,7 +22,8 @@ fn sample_schema() -> TableSchema {
         "payload_indexes":[{"name":"cat-kw","attribute":"category","field_type":"Keyword"},{"name":"tag-set","attribute":"labels","field_type":"TagSet"}],
         "multi_vector_indexes":[{"name":"colbert-mv","attribute":"token_vecs","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}],
         "ttl":{"attr_name":"expires_at","enabled":true},
-        "throughput":{"read_capacity_units":100,"write_capacity_units":50},"created_at_ms":1700000000000
+        "throughput":{"read_capacity_units":100,"write_capacity_units":50},"created_at_ms":1700000000000,
+        "incarnation":0,"stream_specification":null,"schema_version":0
     }"#)
 }
 
@@ -2005,4 +2007,79 @@ fn current_schema_and_create_frames_reject_retired_tags() {
         assert!(decode_rpc_request(&bytes).is_err());
         assert!(decode_platform_rpc_request(&bytes).is_err());
     }
+}
+
+#[test]
+fn table_schema_requires_all_persisted_keys_denies_unknown_fields_and_distinguishes_null_from_omission()
+ {
+    let mut base = sample_schema();
+    base.sparse_indexes.clear();
+    base.payload_indexes.clear();
+    base.multi_vector_indexes.clear();
+    base.incarnation = 0;
+    base.schema_version = 0;
+    base.stream_specification = None;
+
+    // Round-trip full schema with legitimate zeros, empty lists, and explicit null stream_specification.
+    let wire = serde_json::to_string(&base).unwrap();
+    let roundtripped: TableSchema = serde_json::from_str(&wire).unwrap();
+    assert_eq!(roundtripped, base);
+    assert_eq!(serde_json::to_string(&roundtripped).unwrap(), wire);
+
+    // Round-trip with non-null stream_specification and PlatformManaged ownership.
+    let mut with_stream = base.clone();
+    with_stream.ownership = TableOwnership::PlatformManaged {
+        service: PlatformService::Auth,
+    };
+    with_stream.incarnation = 7;
+    with_stream.schema_version = 3;
+    with_stream.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewAndOldImages),
+        label_ms: 1_700_000_000_001,
+    });
+    let stream_wire = serde_json::to_string(&with_stream).unwrap();
+    let decoded_stream: TableSchema = serde_json::from_str(&stream_wire).unwrap();
+    assert_eq!(decoded_stream, with_stream);
+
+    // Every one of the 7 listed persisted fields must be required independently.
+    let full_val = serde_json::to_value(&base).unwrap();
+    assert_eq!(full_val["stream_specification"], serde_json::Value::Null);
+    for required_key in [
+        "ownership",
+        "sparse_indexes",
+        "payload_indexes",
+        "multi_vector_indexes",
+        "incarnation",
+        "stream_specification",
+        "schema_version",
+    ] {
+        let mut partial = full_val.clone();
+        partial
+            .as_object_mut()
+            .unwrap()
+            .remove(required_key)
+            .expect("key present in serialized TableSchema");
+        let err = serde_json::from_value::<TableSchema>(partial).unwrap_err();
+        assert!(
+            err.to_string().contains(required_key),
+            "omitting {required_key} produced unexpected error: {err}"
+        );
+    }
+
+    // Unknown fields must be rejected.
+    let mut extra = full_val.clone();
+    extra
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown_extra_field".into(), serde_json::json!(true));
+    assert!(serde_json::from_value::<TableSchema>(extra).is_err());
+
+    // Public TableSpec request semantics remain separate (optional fields may be omitted).
+    let minimal_spec: TableSpec = serde_json::from_str(
+        r#"{"name":"req-table","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null}}"#,
+    )
+    .unwrap();
+    assert_eq!(minimal_spec.ownership, TableOwnership::User);
+    assert!(minimal_spec.stream_specification.is_none());
 }

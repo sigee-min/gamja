@@ -32,7 +32,7 @@ fn check(worker: &AutoRagWorker, policy_id: &str, pending: u64, failures: u64) -
 fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Result<()> {
     let mut cluster = K4TableCluster::new("dlq-identity")?;
     assert!(cluster.shard_count() >= 4);
-    let policy = CreateAutoRagPolicyReq {
+    let mut policy = CreateAutoRagPolicyReq {
         policy_id: "lichen-census".into(),
         source_bucket: "herbarium".into(),
         prefix_filter: String::new(),
@@ -47,6 +47,9 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
         enabled: true,
     }
     .into_policy(17)?;
+    policy.binding = Some(contracts::auto_rag::PolicyBinding::new(
+        contracts::auto_rag::PolicyOwner::Operator,
+    )?);
     let pid = &policy.policy_id;
     let event = AutoRagObjectEvent {
         event_id: "rural-survey-78".into(),
@@ -101,7 +104,8 @@ fn pending_identity_survives_concurrent_delivery_restart_and_promotion() -> Resu
         assert_ne!(other_id, id);
         let mut revised = policy.clone();
         revised.chunk_tokens += 1;
-        worker.upsert_policy(&revised)?;
+        revised.binding = Some(policy.binding.as_ref().unwrap().next_revision()?);
+        worker.replace_policy(&revised, Some(&policy))?;
         assert_ne!(admit(&worker, &revised, &event)?, id);
         check(&worker, pid, 3, 3)?;
 

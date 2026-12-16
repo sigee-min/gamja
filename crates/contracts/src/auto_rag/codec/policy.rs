@@ -22,6 +22,8 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
     if let Some(owner) = &policy.source_owner {
         policy.check_source(owner)?;
     }
+    let binding = policy.binding.as_ref().ok_or(Error::Unauthorized)?;
+    binding.validate()?;
     seal_versioned_frame(AUTO_RAG_POLICY_MAGIC, PROVIDER_POLICY, ENDIAN, 256, |w| {
         w.write_str_u16(
             &policy.policy_id,
@@ -107,27 +109,24 @@ pub fn encode_policy(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
             w.write_u64(owner.revision, ENDIAN);
             w.write_u64(owner.owner_generation, ENDIAN);
         }
-        w.write_bool(policy.binding.is_some());
-        if let Some(binding) = &policy.binding {
-            binding.validate()?;
-            w.write_bool(false); // Reserved v5 owner flag.
-            w.write_opt_str_u16(
-                match &binding.owner {
-                    PolicyOwner::User(name) => Some(name.as_str()),
-                    PolicyOwner::Operator => None,
-                },
-                PolicyBinding::MAX_OWNER_BYTES,
-                "owner",
-                ENDIAN,
-            )?;
-            w.write_str_u16(
-                &binding.incarnation.to_string(),
-                crate::ULID_STR_LEN,
-                "incarnation",
-                ENDIAN,
-            )?;
-            w.write_u64(binding.revision, ENDIAN);
-        }
+        w.write_bool(true);
+        w.write_bool(false); // Reserved v5 owner flag.
+        w.write_opt_str_u16(
+            match &binding.owner {
+                PolicyOwner::User(name) => Some(name.as_str()),
+                PolicyOwner::Operator => None,
+            },
+            PolicyBinding::MAX_OWNER_BYTES,
+            "owner",
+            ENDIAN,
+        )?;
+        w.write_str_u16(
+            &binding.incarnation.to_string(),
+            crate::ULID_STR_LEN,
+            "incarnation",
+            ENDIAN,
+        )?;
+        w.write_u64(binding.revision, ENDIAN);
         Ok(())
     })
 }
@@ -197,34 +196,31 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
     } else {
         None
     };
-    let binding = if r.read_bool()? {
-        if r.read_bool()? {
-            return Err(Error::corruption("unsupported staged Auto-RAG owner"));
-        }
-        let owner = match r.read_opt_str_u16(PolicyBinding::MAX_OWNER_BYTES, "owner", ENDIAN)? {
-            Some(name) => PolicyOwner::User(name.into()),
-            None => PolicyOwner::Operator,
-        };
-        let incarnation = crate::Ulid::parse_strict(r.read_str_u16(
-            crate::ULID_STR_LEN,
-            "incarnation",
-            ENDIAN,
-        )?)
-        .map_err(|_| Error::corruption("invalid Auto-RAG incarnation"))?;
-        let b = PolicyBinding {
-            owner,
-            incarnation,
-            revision: r.read_u64(ENDIAN)?,
-        };
-        b.validate()?;
-        Some(b)
-    } else {
-        None
+    if !r.read_bool()? {
+        return Err(Error::corruption("missing Auto-RAG policy binding"));
+    }
+    if r.read_bool()? {
+        return Err(Error::corruption("unsupported staged Auto-RAG owner"));
+    }
+    let owner = match r.read_opt_str_u16(PolicyBinding::MAX_OWNER_BYTES, "owner", ENDIAN)? {
+        Some(name) => PolicyOwner::User(name.into()),
+        None => PolicyOwner::Operator,
     };
+    let incarnation =
+        crate::Ulid::parse_strict(r.read_str_u16(crate::ULID_STR_LEN, "incarnation", ENDIAN)?)
+            .map_err(|_| Error::corruption("invalid Auto-RAG incarnation"))?;
+    let binding = PolicyBinding {
+        owner,
+        incarnation,
+        revision: r.read_u64(ENDIAN)?,
+    };
+    binding
+        .validate()
+        .map_err(|_| Error::corruption("invalid Auto-RAG policy binding"))?;
     r.finish()?;
     let policy = AutoRagPolicy {
         source_owner,
-        binding,
+        binding: Some(binding),
         policy_id,
         source_bucket,
         prefix_filter,

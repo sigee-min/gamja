@@ -1129,7 +1129,7 @@ mod durability {
         use table::auto_rag::AutoRagWorker;
         const CHILD: &str = "RAG_PUBLICATION_CRASH_ROOT";
         const LOST_REPLY: i32 = 73;
-        let policy = CreateAutoRagPolicyReq {
+        let mut policy = CreateAutoRagPolicyReq {
             policy_id: "orchard-ledger".into(),
             source_bucket: "harvest".into(),
             prefix_filter: "fruit/pears/".into(),
@@ -1144,6 +1144,11 @@ mod durability {
             enabled: true,
         }
         .into_policy(1_700_000_000_000)?;
+        policy.binding = Some(contracts::auto_rag::PolicyBinding {
+            owner: contracts::auto_rag::PolicyOwner::Operator,
+            incarnation: contracts::Ulid::from_u128(1),
+            revision: 1,
+        });
         let worker = |router: &MicroStoreTableRouter, id| -> Result<_> {
             Ok(
                 AutoRagWorker::zero_egress(router.metadata_authority_engine()?.engine().clone())

@@ -91,11 +91,11 @@ pub(super) fn build_toggle_policy(
         source_owner: prev.and_then(|p| p.source_owner.clone()),
         binding: Some(match prev {
             None => PolicyBinding::new(PolicyOwner::Operator)?,
-            Some(old) => match &old.binding {
-                Some(binding) => binding.next_revision()?,
-                // An unbound legacy policy is exposed as revision one.
-                None => PolicyBinding::new(PolicyOwner::Operator)?.next_revision()?,
-            },
+            Some(old) => old
+                .binding
+                .as_ref()
+                .ok_or(model::Error::Unauthorized)?
+                .next_revision()?,
         }),
         policy_id: policy_id.to_owned(),
         source_bucket: req.bucket.clone(),

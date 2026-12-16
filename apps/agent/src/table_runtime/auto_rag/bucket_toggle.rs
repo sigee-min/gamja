@@ -44,9 +44,11 @@ impl AutoRagRuntime {
             let mut disabled = policy.clone();
             disabled.enabled = false;
             disabled.updated_at_ms = now_ms();
-            if let Some(binding) = &policy.binding {
-                disabled.binding = Some(binding.next_revision()?);
-            }
+            let binding = policy
+                .binding
+                .as_ref()
+                .ok_or_else(|| Error::corruption("missing Auto-RAG policy binding"))?;
+            disabled.binding = Some(binding.next_revision()?);
             worker.replace_policy(&disabled, Some(policy))?;
             observed = Some(disabled);
             *epoch = epoch.saturating_add(1);
@@ -565,9 +567,13 @@ impl AutoRagRuntime {
                 }
             };
 
+        let binding = policy
+            .binding
+            .as_ref()
+            .ok_or_else(|| Error::corruption("missing Auto-RAG policy binding"))?;
         Ok(BucketAutoIndexStatus {
-            revision: policy.binding.as_ref().map_or(1, |b| b.revision),
-            incarnation: policy.binding.as_ref().map(|b| b.incarnation),
+            revision: binding.revision,
+            incarnation: Some(binding.incarnation),
             bucket: bucket.to_owned(),
             policy_id: policy.policy_id,
             enabled: policy.enabled,

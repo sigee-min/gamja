@@ -64,7 +64,7 @@ fn agent_json(id: u8, role: &str, gid: Option<ReplicaGroupId>) -> String {
 }
 fn schema_json(id: u64, name: &str) -> String {
     format!(
-        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000}}"#
+        r#"{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":null}},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
     )
 }
 fn tok_json(id: u8, exp: u64) -> String {
@@ -1753,7 +1753,7 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
     let orphan_gid = ReplicaGroupId([0xee; 16]);
     let missing_gid = ReplicaGroupId([0xef; 16]);
     let schema: TableSchema = de(
-        r#"{"id":99,"name":"b11_partial_tbl","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000}"#,
+        r#"{"id":99,"name":"b11_partial_tbl","ownership":"User","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000,"incarnation":0,"stream_specification":null,"schema_version":0}"#,
     );
     let dir99: PartitionDirectorySnapshot = de(&format!(
         r#"{{"table_id":99,"epoch":1,"partitions":[{{"id":1,"table_id":99,"start_key":[],"end_key":null,"group_id":"{}","epoch":1}}]}}"#,

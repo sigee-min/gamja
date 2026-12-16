@@ -550,7 +550,7 @@ mod tests {
     }
 
     fn keyless_policy() -> Result<AutoRagPolicy> {
-        CreateAutoRagPolicyReq {
+        let mut policy = CreateAutoRagPolicyReq {
             policy_id: "policy".into(),
             source_bucket: "bucket".into(),
             prefix_filter: String::new(),
@@ -564,7 +564,11 @@ mod tests {
             max_object_bytes: 4 * 1024 * 1024,
             enabled: true,
         }
-        .into_policy(1)
+        .into_policy(1)?;
+        policy.binding = Some(contracts::auto_rag::PolicyBinding::new(
+            contracts::auto_rag::PolicyOwner::Operator,
+        )?);
+        Ok(policy)
     }
 
     fn install_dlq_policy(worker: &AutoRagWorker) -> Result<()> {
@@ -644,6 +648,33 @@ mod tests {
                 Some(raw.as_slice())
             );
         }
+        // Unbound v5 frame (`has_binding = false`) must fail closed on every read and write path.
+        let owner_pos = body.windows(5).position(|w| w == b"alice").unwrap();
+        let mut unbound = body[..owner_pos - 5].to_vec();
+        unbound.push(0);
+        let raw_unbound = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &unbound);
+        store.transaction(|tx| tx.put(&key, &raw_unbound))?;
+        let generation = store.generation()?;
+        for error in [
+            worker.get_policy("policy").unwrap_err(),
+            worker.list_policies().unwrap_err(),
+            worker.subscribed_policies().unwrap_err(),
+            worker.replace_policy(&policy, None).unwrap_err(),
+            worker.delete_policy("policy").unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, Error::Corruption(_))
+                    && error
+                        .to_string()
+                        .contains("missing Auto-RAG policy binding"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(store.generation()?, generation);
+        assert_eq!(
+            store.snapshot()?.get(&key)?.as_deref(),
+            Some(raw_unbound.as_slice())
+        );
         Ok(())
     }
 

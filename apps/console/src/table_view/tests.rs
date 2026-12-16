@@ -132,7 +132,7 @@ fn aggregates_structured_agent_telemetry_builds_view_and_parses_hybrid_inputs() 
         aggregate_agent_table_telemetry(&[mock_agent_telemetry("node-only", None)]);
     assert!(none_agg.is_none() && empty_ids.is_empty());
 
-    let schema: TableSchema = serde_json::from_str(r#"{"id":11,"name":"rag-docs","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[{"name":"bm25_idx","attribute":"text","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"tag_idx","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"tokens","dimensions":128,"metric":"Dot","compression":"RaBitQ4"}],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":42}"#).unwrap();
+    let schema: TableSchema = serde_json::from_str(r#"{"id":11,"name":"rag-docs","ownership":"User","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[{"name":"bm25_idx","attribute":"text","metric":{"Bm25":{"k1_millis":1200,"b_millis":750}},"tokenizer":"UnicodeWordCjk2Gram"}],"payload_indexes":[{"name":"tag_idx","attribute":"tags","field_type":"TagSet"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"tokens","dimensions":128,"metric":"Dot","compression":"RaBitQ4"}],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":42,"incarnation":1,"stream_specification":null,"schema_version":0}"#).unwrap();
     let v = models::build_table_view(
         schema,
         None,
@@ -192,6 +192,7 @@ fn table_overview_view_preserves_dashboard_web_json_wire_shape() {
         r#"{
             "id": 7,
             "name": "docs_rag",
+            "ownership": "User",
             "key_schema": {
                 "partition_key": {"name": "pk", "kind": "String"},
                 "sort_key": {"name": "sk", "kind": "Number"}
@@ -226,7 +227,10 @@ fn table_overview_view_preserves_dashboard_web_json_wire_shape() {
             }],
             "ttl": null,
             "throughput": {"read_capacity_units": 100, "write_capacity_units": 50},
-            "created_at_ms": 1700000000000
+            "created_at_ms": 1700000000000,
+            "incarnation": 1,
+            "stream_specification": null,
+            "schema_version": 0
         }"#,
     )
     .unwrap();

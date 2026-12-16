@@ -92,7 +92,7 @@ fn oversized_partition_keys_share_metadata_digest_at_byte_boundary() {
 }
 
 fn test_policy() -> Result<AutoRagPolicy> {
-    CreateAutoRagPolicyReq {
+    let mut policy = CreateAutoRagPolicyReq {
         policy_id: "idx-req-policy".into(),
         source_bucket: "docs".into(),
         prefix_filter: "guides/".into(),
@@ -106,7 +106,11 @@ fn test_policy() -> Result<AutoRagPolicy> {
         max_object_bytes: 1024 * 1024,
         enabled: true,
     }
-    .into_policy(1_700_000_000_000)
+    .into_policy(1_700_000_000_000)?;
+    policy.binding = Some(contracts::auto_rag::PolicyBinding::new(
+        contracts::auto_rag::PolicyOwner::Operator,
+    )?);
+    Ok(policy)
 }
 
 #[test]
@@ -610,6 +614,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         let a = recovery_policy(Some(3))?;
         let mut b = a.clone();
         b.provider_id = Some("replacement".into());
+        b.binding = Some(a.binding.as_ref().unwrap().next_revision()?);
         let mut event = AutoRagObjectEvent {
             event_id: "rollback".into(),
             kind: AutoRagEventKind::Put,
@@ -668,7 +673,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         target.batch_sizes.lock().clear();
         *target.partial_on_batch.lock() = Some(2);
         let replacement = worker(2.0);
-        replacement.upsert_policy(&b)?;
+        replacement.replace_policy(&b, Some(&a))?;
         if generation == 0 {
             assert!(
                 !replacement
@@ -741,9 +746,11 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
             }
         }
         let recovered = worker(1.0);
-        recovered.upsert_policy(&a)?;
+        let mut a_recovered = a.clone();
+        a_recovered.binding = Some(b.binding.as_ref().unwrap().next_revision()?);
+        recovered.replace_policy(&a_recovered, Some(&b))?;
         let stage = recovered.stage_backfill_chunk_for_generation(
-            &a,
+            &a_recovered,
             vec![(event, Some(interrupted))],
             tid,
             generation,
@@ -751,7 +758,7 @@ fn partial_ack_model_rollback_repairs_unchanged_and_edited_rows() -> Result<()> 
         )?;
         assert_eq!(read()?.unwrap(), prior);
         assert_eq!(
-            recovered.commit_backfill_meta_for_generation(&a, vec![stage], generation)?,
+            recovered.commit_backfill_meta_for_generation(&a_recovered, vec![stage], generation)?,
             1
         );
         let repaired = read()?.unwrap();
@@ -1033,7 +1040,7 @@ fn delete_object_chunks_rejects_partial_ack_above_transaction_limit() -> Result<
 }
 
 fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
-    CreateAutoRagPolicyReq {
+    let mut p = CreateAutoRagPolicyReq {
         policy_id: "recovery-policy".into(),
         source_bucket: "docs".into(),
         prefix_filter: "guides/".into(),
@@ -1047,11 +1054,12 @@ fn recovery_policy(dense_dim: Option<usize>) -> Result<AutoRagPolicy> {
         max_object_bytes: 1024 * 1024,
         enabled: true,
     }
-    .into_policy(1_700_000_000_000)
-    .map(|mut p| {
-        p.provider_dims = dense_dim;
-        p
-    })
+    .into_policy(1_700_000_000_000)?;
+    p.provider_dims = dense_dim;
+    p.binding = Some(contracts::auto_rag::PolicyBinding::new(
+        contracts::auto_rag::PolicyOwner::Operator,
+    )?);
+    Ok(p)
 }
 
 #[test]

@@ -159,32 +159,27 @@ impl TableGeneration {
 
 /// Complete validated table definition including key schema, indexes, TTL, and throughput.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TableSchema {
     pub id: TableId,
     pub name: String,
-    #[serde(default)]
     pub ownership: TableOwnership,
     pub key_schema: KeySchema,
     pub lsis: Vec<LocalSecondaryIndex>,
     pub gsis: Vec<GlobalSecondaryIndex>,
     pub vector_indexes: Vec<VectorIndexSpec>,
-    #[serde(default)]
     pub sparse_indexes: Vec<SparseIndexSpec>,
-    #[serde(default)]
     pub payload_indexes: Vec<PayloadIndexSpec>,
-    #[serde(default)]
     pub multi_vector_indexes: Vec<MultiVectorIndexSpec>,
     pub ttl: Option<TtlSpec>,
     pub throughput: ProvisionedThroughput,
     pub created_at_ms: u64,
-    #[serde(default)]
     pub incarnation: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "Option::deserialize")]
     pub stream_specification: Option<super::StreamSpecification>,
     /// Zero is the initial catalog revision. Installing a missing descriptor
     /// requires a live catalog incarnation; split targets are installed from
     /// their fenced source snapshot instead.
-    #[serde(default)]
     pub schema_version: u64,
 }
 

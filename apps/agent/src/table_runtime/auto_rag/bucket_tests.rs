@@ -3264,3 +3264,122 @@ fn interrupted_page(checkpoint: usize, staged: usize) -> Result<()> {
     assert_eq!(query_doc_chunks(&engine, table, "docs", &key(139))?, 1);
     Ok(())
 }
+
+#[test]
+fn bucket_auto_index_lifecycle_preserves_incarnation_advances_revision_and_rejects_unbound_corruption()
+-> Result<()> {
+    use contracts::auto_rag::{
+        AUTO_RAG_POLICY_PREFIX, PolicyOwner,
+        codec::{AUTO_RAG_POLICY_MAGIC, encode_policy},
+    };
+    use model::binary::{seal_blake3_frame, verify_blake3_frame};
+
+    let dir = tempfile::tempdir()?;
+    let fx = SingleNodeFixture::create(&dir.path().join("bucket-binding-lifecycle.img"), 32 << 20)?;
+    let store = fx.owner.raw_store();
+    let rt = fx.tr.auto_rag();
+
+    // Absent bucket returns revision 0 and no incarnation.
+    let absent = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(
+        (absent.revision, absent.incarnation, absent.enabled),
+        (0, None, false)
+    );
+
+    // Create initializes Operator binding at revision 1.
+    let created = rt.put_bucket_auto_index(&put_req("docs", true))?;
+    let inc = created.incarnation.expect("created incarnation");
+    assert_eq!((created.revision, created.enabled), (1, true));
+    let persisted = rt.get_policy("bucket.docs")?.expect("persisted policy");
+    let binding = persisted.binding.as_ref().expect("persisted binding");
+    assert_eq!(binding.owner, PolicyOwner::Operator);
+    assert_eq!((binding.incarnation, binding.revision), (inc, 1));
+
+    // Update preserves incarnation and advances revision to 2.
+    let mut update_req = put_req("docs", true);
+    update_req.include_prefixes = Some(vec!["guides/".into()]);
+    let updated = rt.put_bucket_auto_index(&update_req)?;
+    assert_eq!(
+        (updated.revision, updated.incarnation, updated.enabled),
+        (2, Some(inc), true)
+    );
+
+    // Disable preserves incarnation and advances revision to 3.
+    let disabled = rt.put_bucket_auto_index(&put_req("docs", false))?;
+    assert_eq!(
+        (disabled.revision, disabled.incarnation, disabled.enabled),
+        (3, Some(inc), false)
+    );
+    let status = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(
+        (status.revision, status.incarnation, status.enabled),
+        (3, Some(inc), false)
+    );
+
+    // Re-enable advances revision to 4 with the same incarnation.
+    let reenabled = rt.put_bucket_auto_index(&put_req("docs", true))?;
+    assert_eq!(
+        (reenabled.revision, reenabled.incarnation, reenabled.enabled),
+        (4, Some(inc), true)
+    );
+
+    // Delete disables (advancing revision) then deletes cleanly.
+    rt.delete_bucket_auto_index("docs")?;
+    let after_delete = rt.get_bucket_auto_index("docs")?;
+    assert_eq!(
+        (
+            after_delete.revision,
+            after_delete.incarnation,
+            after_delete.enabled
+        ),
+        (0, None, false)
+    );
+
+    // Direct helper rejects updating an unbound previous policy without fabricating a binding.
+    let mut unbound_prev = persisted.clone();
+    unbound_prev.binding = None;
+    assert!(matches!(
+        super::bucket_policy::build_toggle_policy(
+            "bucket.docs",
+            &persisted.target_table,
+            &put_req("docs", true),
+            Some(&unbound_prev),
+            2,
+        ),
+        Err(Error::Unauthorized)
+    ));
+
+    // Existing unbound persisted policy bytes must fail status, update, disable, and delete
+    // before any mutation and must never fabricate a status or revision 1.
+    let encoded = encode_policy(&persisted)?;
+    let body = verify_blake3_frame(&encoded, AUTO_RAG_POLICY_MAGIC, 2)?;
+    let inc_str = inc.to_string();
+    // Bound Operator trailer: has_binding(1) + reserved(1) + owner_opt(1) + u16 len(2) + inc(26) + rev(8).
+    let trailer_len = 1 + 1 + 1 + 2 + inc_str.len() + 8;
+    let mut unbound_body = body[..body.len() - trailer_len].to_vec();
+    unbound_body.push(0);
+    let raw_unbound = seal_blake3_frame(AUTO_RAG_POLICY_MAGIC, &unbound_body);
+    let pkey = [AUTO_RAG_POLICY_PREFIX, b"bucket.docs"].concat();
+    store.commit_kv_ops(
+        &[volume::KvOp::Put(&pkey, &raw_unbound)],
+        volume::DEFAULT_KV_COMMIT_TIMEOUT,
+    )?;
+    let gen_before = store.generation()?;
+
+    for err in [
+        rt.get_bucket_auto_index("docs").unwrap_err(),
+        rt.put_bucket_auto_index(&put_req("docs", true))
+            .unwrap_err(),
+        rt.put_bucket_auto_index(&put_req("docs", false))
+            .unwrap_err(),
+        rt.delete_bucket_auto_index("docs").unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::Corruption(_)), "{err:?}");
+    }
+    assert_eq!(store.generation()?, gen_before);
+    assert_eq!(
+        store.snapshot()?.get(&pkey)?.as_deref(),
+        Some(raw_unbound.as_slice())
+    );
+    Ok(())
+}

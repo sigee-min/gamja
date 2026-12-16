@@ -63,11 +63,8 @@ pub fn visit_rdb_snapshot_extents(snap: &Snapshot, sink: &mut dyn ExtentRootSink
 
     // 2. Persisted pgvector HNSW/SPFresh manifests (`\x83rdb/v<db_id:4><index_oid:4>m`).
     scan_prefix(snap, RDB_VEC_PREFIX, |key, val| {
-        if key.len() == RDB_VEC_PREFIX.len() + 9
-            && key.last() == Some(&b'm')
-            && let Some(ptr) = crate::vector_idx::directory_pointer(val)?
-        {
-            emit_rdb_ptr(sink, ptr)?;
+        if key.len() == RDB_VEC_PREFIX.len() + 9 && key.last() == Some(&b'm') {
+            emit_rdb_ptr(sink, crate::vector_idx::directory_pointer(val)?)?;
         }
         Ok(())
     })?;

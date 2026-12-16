@@ -1327,12 +1327,16 @@ fn auto_index_disable_retains_data_and_delete_requires_exclusive_ownership() -> 
     call.context.expected_revision = Some(disabled.revision);
     let mut other = policy.clone();
     other.policy_id = "other".into();
-    other.binding = None;
+    other.binding = Some(contracts::auto_rag::PolicyBinding::new(
+        contracts::auto_rag::PolicyOwner::Operator,
+    )?);
     worker.upsert_policy(&other)?;
     assert!(submit(&call, Effect::Delete).is_err());
     assert_eq!(worker.get_policy("other")?, Some(other.clone()));
+    let prev_other = other.clone();
     other.target_table = "independent".into();
-    worker.upsert_policy(&other)?;
+    other.binding = Some(prev_other.binding.as_ref().unwrap().next_revision()?);
+    worker.replace_policy(&other, Some(&prev_other))?;
     let mut borrowed = job.clone();
     borrowed.owned = false;
     worker.compare_and_put_bucket_job(&job, &borrowed)?;

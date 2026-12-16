@@ -152,13 +152,13 @@ fn base_schema(id: u64, name: &str, with_gsi: bool) -> TableSchema {
         "[]"
     };
     j(&format!(
-        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[{{"name":"lsi_score","sort_key":{{"name":"score","kind":"Number"}},"projection":"All"}}],"gsis":{gsi},"vector_indexes":[{{"name":"vec_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":2}}],"ttl":{{"attr_name":"ttl","enabled":true}},"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000}}"#
+        r#"{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[{{"name":"lsi_score","sort_key":{{"name":"score","kind":"Number"}},"projection":"All"}}],"gsis":{gsi},"vector_indexes":[{{"name":"vec_idx","vector_attr":"emb","dimension":4,"metric":"Cosine","quantization":"Float32","nlist":2}}],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":{{"attr_name":"ttl","enabled":true}},"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
     ))
 }
 
 fn hybrid_schema(id: u64, name: &str, dim: u16) -> TableSchema {
     j(&format!(
-        r#"{{"id":{id},"name":"{name}","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"dense_idx","vector_attr":"emb","dimension":{dim},"metric":"Cosine","quantization":"RaBitQ4","nlist":4}}],"sparse_indexes":[{{"name":"bm25_idx","attribute":"body","metric":{{"Bm25":{{"k1_millis":1200,"b_millis":750}}}},"tokenizer":"UnicodeWordCjk2Gram"}}],"payload_indexes":[{{"name":"p_cat","attribute":"category","field_type":"Keyword"}},{{"name":"p_tags","attribute":"tags","field_type":"TagSet"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}}],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000}}"#
+        r#"{{"id":{id},"name":"{name}","ownership":"User","key_schema":{{"partition_key":{{"name":"pk","kind":"String"}},"sort_key":{{"name":"sk","kind":"Number"}}}},"lsis":[],"gsis":[],"vector_indexes":[{{"name":"dense_idx","vector_attr":"emb","dimension":{dim},"metric":"Cosine","quantization":"RaBitQ4","nlist":4}}],"sparse_indexes":[{{"name":"bm25_idx","attribute":"body","metric":{{"Bm25":{{"k1_millis":1200,"b_millis":750}}}},"tokenizer":"UnicodeWordCjk2Gram"}}],"payload_indexes":[{{"name":"p_cat","attribute":"category","field_type":"Keyword"}},{{"name":"p_tags","attribute":"tags","field_type":"TagSet"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"Dot","compression":"RaBitQ4"}}],"ttl":null,"throughput":{{"read_capacity_units":0,"write_capacity_units":0}},"created_at_ms":1700000000000,"incarnation":0,"stream_specification":null,"schema_version":0}}"#
     ))
 }
 
@@ -1077,6 +1077,7 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
     let schema: TableSchema = j(r#"{
         "id": 970,
         "name": "local-gsi-table",
+        "ownership": "User",
         "key_schema": {"partition_key": {"name": "pk", "kind": "String"}, "sort_key": {"name": "sk", "kind": "Number"}},
         "lsis": [],
         "gsis": [
@@ -1085,9 +1086,15 @@ fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
             {"name": "gsi_inc", "key_schema": {"partition_key": {"name": "tag", "kind": "String"}, "sort_key": null}, "projection": {"Include": ["title"]}}
         ],
         "vector_indexes": [],
+        "sparse_indexes": [],
+        "payload_indexes": [],
+        "multi_vector_indexes": [],
         "ttl": null,
         "throughput": {"read_capacity_units": 0, "write_capacity_units": 0},
-        "created_at_ms": 1700000000000
+        "created_at_ms": 1700000000000,
+        "incarnation": 0,
+        "stream_specification": null,
+        "schema_version": 0
     }"#);
     tr.create_table(&schema)?;
 
