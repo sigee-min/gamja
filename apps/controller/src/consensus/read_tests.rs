@@ -345,9 +345,14 @@ fn partitioned_old_leader_with_fresh_lease_cannot_read_after_new_leader_write() 
     let old = &fixture.nodes[0];
     fixture.net.isolate(rid(1));
     // No background driver on A: it still believes it is leader, including
-    // its former quorum lease. B and C form a majority in the next term.
-    fixture.elect(1);
-    let new = &fixture.nodes[1];
+    // its former quorum lease. A committed its barrier with either B or C,
+    // so only the follower that replicated it is guaranteed to win a vote.
+    let committed = old.store().raft_meta().committed_order;
+    let candidate = (1..fixture.nodes.len())
+        .find(|&i| fixture.nodes[i].store().last_log_cursor().0 >= committed)
+        .expect("a follower must hold the committed barrier");
+    fixture.elect(candidate);
+    let new = &fixture.nodes[candidate];
     new.propose(agent_cmd(12)).unwrap().into_result().unwrap();
     assert!(has_agent(new, 12));
     assert!(!has_agent(old, 12));
