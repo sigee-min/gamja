@@ -778,6 +778,104 @@ fn gateway_recovers_direct_reservation_after_restart_and_route_refresh() -> Resu
     Ok(())
 }
 
+#[test]
+fn election_waits_for_secondary_lock_release_projection() -> Result<()> {
+    use crate::{config::ReplicationRole, replicated_pair::K4ReplicatedAgentPair};
+    use contracts::{controller::ClusterMapEpoch, replication::AuthorityTerm};
+    use std::time::{Duration, Instant};
+    let pair = K4ReplicatedAgentPair::start("projection", 91)?;
+    let before = pair.primary().table_router().unwrap();
+    let candidate = pair.follower().replication_cluster().unwrap();
+    let r = prepare_four(&before, before.as_ref(), before.as_ref(), "promotion", None)?;
+    let i = r
+        .participants
+        .iter()
+        .position(|p| before.shard_for_table(p.table).unwrap().shard_id == 3)
+        .unwrap();
+    let write = PutItemReq {
+        table_id: r.participants[i].table,
+        item: item("home", "successor"),
+        condition: None,
+        return_values: ReturnValues::None,
+    };
+    assert_eq!(
+        TableConflict::of(&before.put_item(&write).unwrap_err()),
+        Some(TableConflict::ItemLocked)
+    );
+    before.decision(&decide(&r, Outcome::Commit))?;
+    for j in 0..4 {
+        if j != i {
+            before.commit_transact(&commit_req(&r, j))?;
+        }
+    }
+    let source = before.shard_for_table(write.table_id)?;
+    source.runtime().read_fence()?;
+    let router = pair.follower().microstore_router();
+    let shard = router.shard_by_id(3).unwrap();
+    let delayed = shard.runtime();
+    let epoch = ClusterMapEpoch {
+        epoch: 2,
+        revision: 2,
+        min_term: 2,
+        unavailable_replicas: vec![pair.primary().replica_id()],
+        ..Default::default()
+    };
+    // Observer initialization excludes KV projection before the edits reach the store.
+    // Record the role again as the lock deletion applies, before its watermark advances.
+    let at_apply = Arc::new(std::sync::OnceLock::new());
+    let observed = at_apply.clone();
+    let weak = Arc::downgrade(candidate);
+    let observer: pool::approval::TableKvProjectObserver = Arc::new(move |_| {
+        observed.get_or_init(|| weak.upgrade().unwrap().role());
+    });
+    let required = source.runtime().projected_order() + 1;
+    std::thread::scope(|scope| -> Result<()> {
+        let mut election = None;
+        delayed.install_table_kv_project_observer(observer, || {
+            let prior = delayed.projected_order();
+            before.commit_transact(&commit_req(&r, i)).unwrap();
+            assert_eq!(
+                source.runtime().quorum().unwrap().committed_order(),
+                required
+            );
+            assert_eq!(required, prior + 1);
+            election = Some(scope.spawn(|| candidate.promote_from_cluster_epoch(&epoch)));
+            // Wait for the preceding lane to vote while the final lane holds the commit.
+            let previous = router.shard_by_id(2).unwrap().repl_state();
+            let start = Instant::now();
+            while previous.load_meta().unwrap().unwrap().voted_for
+                != Some(pair.follower().replica_id())
+                || delayed.last_order() < required
+            {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            assert_eq!(delayed.projected_order(), prior);
+            assert_eq!(candidate.role(), ReplicationRole::Follower);
+            assert!(candidate.primary_term().is_err());
+            assert!(delayed.require_writable().is_err());
+        });
+        assert!(election.unwrap().join().unwrap()?.unwrap().promoted_locally);
+        Ok(())
+    })?;
+    assert_eq!(candidate.primary_term()?, AuthorityTerm(2));
+    delayed.require_writable()?;
+    assert_eq!(at_apply.get(), Some(&ReplicationRole::Follower));
+    assert!(delayed.projected_order() >= required);
+    let after = pair.follower().table_router().unwrap();
+    let read = GetItemReq {
+        table_id: write.table_id,
+        key: key("home"),
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: Default::default(),
+    };
+    assert_eq!(after.get_item(&read)?.item, Some(item("home", "new")));
+    after.put_item(&write)?;
+    assert_eq!(after.get_item(&read)?.item, Some(write.item));
+    pair.shutdown()
+}
+
 fn prepare_four(
     tables: &MicroStoreTableRouter,
     port: &dyn TablePort,
@@ -786,6 +884,7 @@ fn prepare_four(
     commit_before_ms: Option<u64>,
 ) -> Result<Reservation> {
     let mut r = reservation(label);
+    r.id.authority = tables.decision_authority()?;
     r.commit_before_ms = commit_before_ms;
     r.participants.clear();
     for i in 0..4 {
