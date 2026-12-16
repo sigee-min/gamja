@@ -1591,8 +1591,8 @@ mod tests {
 
     #[tokio::test]
     async fn verify_web_identity_principal_enforces_trust_and_performs_zero_session_writes() {
-        use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-        use jsonwebtoken::{Algorithm, EncodingKey, Header};
+        use crate::test_support::sign_eddsa;
+        use ed25519_dalek::SigningKey;
         use serde_json::json;
         use std::sync::atomic::Ordering;
 
@@ -1678,19 +1678,14 @@ mod tests {
             "verify_web_identity_principal must not call transact_write"
         );
 
-        let now = model::time::now_secs();
-        let sign_custom = |key: &SigningKey, claims: serde_json::Value| -> String {
-            let mut h = Header::new(Algorithm::EdDSA);
-            h.kid = Some("k1".into());
-            let der = key.to_pkcs8_der().unwrap();
-            jsonwebtoken::encode(&h, &claims, &EncodingKey::from_ed_der(der.as_bytes())).unwrap()
-        };
+        let now = idp.now_secs();
 
         // 2. Bad signature (signed with a different Ed25519 key) -> Unauthorized.
         let wrong_key = SigningKey::from_bytes(&[99u8; 32]);
-        let bad_sig_jwt = sign_custom(
+        let bad_sig_jwt = sign_eddsa(
             &wrong_key,
-            json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 1, "exp": now + 600}),
+            "k1",
+            &json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 1, "exp": now + 600}),
         );
         assert!(matches!(
             auth.verify_web_identity_principal(trusted_role, &bad_sig_jwt, "gw-kvstore")
@@ -1698,11 +1693,9 @@ mod tests {
             Err(Error::Unauthorized)
         ));
 
-        // 3. Wrong audience (signed with real IdP key [7u8; 32]) -> Unauthorized.
-        let real_key = SigningKey::from_bytes(&[7u8; 32]);
-        let wrong_aud_jwt = sign_custom(
-            &real_key,
-            json!({"iss": idp.issuer, "sub": "alice", "aud": "other-app", "iat": now - 1, "exp": now + 600}),
+        // 3. Wrong audience (signed with real IdP key) -> Unauthorized.
+        let wrong_aud_jwt = idp.sign_claims(
+            &json!({"iss": idp.issuer, "sub": "alice", "aud": "other-app", "iat": now - 1, "exp": now + 600}),
         );
         assert!(matches!(
             auth.verify_web_identity_principal(trusted_role, &wrong_aud_jwt, "gw-kvstore")
@@ -1711,9 +1704,8 @@ mod tests {
         ));
 
         // 4. Expired token -> Unauthorized.
-        let expired_jwt = sign_custom(
-            &real_key,
-            json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 600, "exp": now - 10}),
+        let expired_jwt = idp.sign_claims(
+            &json!({"iss": idp.issuer, "sub": "alice", "aud": "console", "iat": now - 600, "exp": now - 10}),
         );
         assert!(matches!(
             auth.verify_web_identity_principal(trusted_role, &expired_jwt, "gw-kvstore")

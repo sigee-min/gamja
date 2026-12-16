@@ -11,8 +11,6 @@ mod defenses;
 mod esm_authz;
 #[path = "e2e_function/execution_credentials.rs"]
 mod execution_credentials;
-#[path = "e2e_function/id_vault.rs"]
-mod id_vault;
 #[path = "e2e_function/plane_isolation.rs"]
 mod plane_isolation;
 #[path = "e2e_function/s3_code.rs"]

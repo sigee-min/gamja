@@ -10,6 +10,8 @@ default = []
 # SCIM 2.0 provisioning (`/scim/v2/*`) and SCIM token/user-status administration routes
 # (`/auth/scim/*`). Off by default so binaries that must not serve SCIM link none of it.
 scim-admin = []
+# Loopback OIDC test fixture for workspace tests (never enable in production builds).
+test-support = []
 
 [dependencies]
 arc-swap.workspace = true
@@ -40,6 +42,7 @@ ring.workspace = true
 parking_lot.workspace = true
 
 [dev-dependencies]
+auth = { path = ".", features = ["test-support"] }
 contracts = { path = "../contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
 tempfile.workspace = true

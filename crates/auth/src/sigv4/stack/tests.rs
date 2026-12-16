@@ -501,7 +501,6 @@ async fn operator_publication_race(race: &str) -> Result<()> {
     use crate::{authz::UpsertRoleInput, sts::VerifiedWebIdentityInput, test_support::MockOidcIdp};
     use contracts::ops::{WorkloadOidcIssuerConfig, auth::OperatorBinding};
     use contracts::table::{KeyScalar, TableKey};
-    use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
     let idp = MockOidcIdp::start().await;
     let tables = mem_tables();
     tables.ensure_tables(&[
@@ -571,12 +570,9 @@ attached_policies:vec![],inline_policy_json:Some(r#"{"Version":"2012-10-17","Sta
     config.operator_bindings.pop();
     auth.replace_admin_issuers(vec![config.clone()], controller)
         .await?;
-    let now = model::time::now_secs();
-    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-    header.kid = Some("k1".into());
-    let der = SigningKey::from_bytes(&[7; 32]).to_pkcs8_der().unwrap();
+    let now = idp.now_secs();
     let jwt = |ns: &str| {
-        jsonwebtoken::encode(&header,&serde_json::json!({"iss":idp.issuer,"sub":format!("system:serviceaccount:{ns}:gamja-stack"),"aud":"sts","iat":now-1,"exp":now+600,"kubernetes.io":{"namespace":ns,"serviceaccount":{"name":"gamja-stack"}}}),&jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes())).unwrap()
+        idp.sign_claims(&serde_json::json!({"iss":idp.issuer,"sub":format!("system:serviceaccount:{ns}:gamja-stack"),"aud":"sts","iat":now-1,"exp":now+600,"kubernetes.io":{"namespace":ns,"serviceaccount":{"name":"gamja-stack"}}}))
     };
     assert!(
         auth.verify_workload_for_issuance(&jwt("other"))

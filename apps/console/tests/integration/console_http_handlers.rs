@@ -9,14 +9,12 @@
 //! `/console/api/operations`, `/console/api/user/{catalog,usage,containers,files/*,objects/*,registry/*}`.
 
 use auth::{
-    Authority, Config, OidcConfig, PlatformTableClient,
+    Authority, Config, PlatformTableClient,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertRoleInput},
     http::front_door::FrontDoorTransport,
-    oidc::JwtAlgorithm,
+    test_support::MockOidcIdp,
     user::storage::{Directory, MoveOutcome, Node, Share, Storage},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::Bytes;
 use contracts::{
     QUARANTINED_MSG,
     containers::{Container, Create, Directory as ContainerDirectory, Kind},
@@ -28,7 +26,6 @@ use contracts::{
         StorageUsageSummary, UsageScope,
     },
 };
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use gamja_console::{
     console_http::ConsoleHttpHandler,
     user_storage::{
@@ -37,13 +34,8 @@ use gamja_console::{
     },
 };
 use gateway_kit::http::test_support::spawn_http;
-use http_body_util::{BodyExt, Full};
-use hyper::Response;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{DatasetId, Error, Result};
-use parking_lot::Mutex;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -131,112 +123,22 @@ fn oidc_trust(issuer: &str, group: &str) -> String {
     .to_string()
 }
 
-struct MockIdp {
-    issuer: String,
-    flow: Arc<Mutex<Option<(String, String)>>>,
-    task: tokio::task::JoinHandle<()>,
+async fn start_idp(sub: &str, groups: &[&str], aud: &str) -> MockOidcIdp {
+    MockOidcIdp::builder()
+        .ed25519([19u8; 32], "test-key")
+        .subject(sub)
+        .groups(groups)
+        .audience(aud)
+        .start()
+        .await
 }
-impl Drop for MockIdp {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-impl MockIdp {
-    async fn start_with(sub: &str, groups: &[&str], aud: &str) -> Self {
-        let key = SigningKey::from_bytes(&[19u8; 32]);
-        let jwk = json!({
-            "kty": "OKP", "crv": "Ed25519", "kid": "test-key", "alg": "EdDSA", "use": "sig",
-            "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-        });
-        let jwks = json!({ "keys": [jwk] }).to_string();
-        let flow: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
-        let sub = sub.to_owned();
-        let aud = aud.to_owned();
-        let grps: Vec<String> = groups.iter().map(|s| (*s).into()).collect();
-        let flow_c = flow.clone();
-        let (addr, task) = spawn_http(true, move |addr, _, req| {
-            let (jwks, sub, aud, grps, flow, key) = (
-                jwks.clone(),
-                sub.clone(),
-                aud.clone(),
-                grps.clone(),
-                flow_c.clone(),
-                key.clone(),
-            );
-            async move {
-                let iss = format!("http://{addr}");
-                let disc = json!({
-                    "issuer": iss,
-                    "authorization_endpoint": format!("{iss}/authorize"),
-                    "token_endpoint": format!("{iss}/token"),
-                    "jwks_uri": format!("{iss}/jwks"),
-                    "code_challenge_methods_supported": ["S256"],
-                })
-                .to_string();
-                let (code, body) = match req.uri().path() {
-                    "/.well-known/openid-configuration" => (200, disc),
-                    "/jwks" => (200, jwks),
-                    "/token" => {
-                        let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                        let f: BTreeMap<_, _> =
-                            url::form_urlencoded::parse(&bytes).into_owned().collect();
-                        let (nonce, ch) = flow.lock().take().unwrap();
-                        assert_eq!(
-                            URL_SAFE_NO_PAD.encode(Sha256::digest(f["code_verifier"].as_bytes())),
-                            ch
-                        );
-                        let now = model::time::now_secs();
-                        let claims = json!({
-                            "iss": iss, "sub": sub, "aud": aud,
-                            "iat": now - 1, "exp": now + 600,
-                            "groups": grps, "nonce": nonce,
-                        });
-                        let mut h = Header::new(Algorithm::EdDSA);
-                        h.kid = Some("test-key".into());
-                        let tok = jsonwebtoken::encode(
-                            &h,
-                            &claims,
-                            &EncodingKey::from_ed_der(key.to_pkcs8_der().unwrap().as_bytes()),
-                        )
-                        .unwrap();
-                        (200, json!({ "id_token": tok }).to_string())
-                    }
-                    _ => (404, "{}".into()),
-                };
-                Response::builder()
-                    .status(code)
-                    .header("content-type", "application/json")
-                    .body(Full::new(Bytes::from(body)))
-                    .unwrap()
-            }
-        })
-        .await;
-        let issuer = format!("http://{addr}");
-        Self { issuer, flow, task }
-    }
 
-    fn config(&self, aud: &str, admin_pw: Option<&str>) -> Config {
-        let mut cfg = Config::new(ORIGIN).unwrap();
-        cfg.network.allow_insecure_loopback = true;
-        cfg.providers.bootstrap_admin_password = admin_pw.map(secret);
-        let mut oidc = OidcConfig::new(&self.issuer, aud);
-        oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        cfg.providers.oidc = Some(oidc);
-        cfg
-    }
-
-    async fn login(&self, auth: &Authority) -> auth::ConsoleSession {
-        let l = auth.oidc_start().await.unwrap();
-        let f: BTreeMap<String, String> = url::Url::parse(&l.authorization_url)
-            .unwrap()
-            .query_pairs()
-            .into_owned()
-            .collect();
-        *self.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
-        auth.oidc_callback(&f["state"], "code", &l.pending_cookie)
-            .await
-            .unwrap()
-    }
+fn idp_config(idp: &MockOidcIdp, aud: &str, admin_pw: Option<&str>) -> Config {
+    let mut cfg = Config::new(ORIGIN).unwrap();
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password = admin_pw.map(secret);
+    cfg.providers.oidc = Some(idp.oidc_config_for(aud));
+    cfg
 }
 
 struct TestServer {
@@ -411,8 +313,8 @@ async fn browser_million_bucket_pages() {
         }
     }
     let catalog = Million((0..1_000_000).map(|i| format!("obj-{i:06}")).collect());
-    let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
-    let auth = Authority::new(mem_tables(), idp.config("console", None))
+    let idp = start_idp("person-stable", &["operators"], "console").await;
+    let auth = Authority::new(mem_tables(), idp_config(&idp, "console", None))
         .await
         .unwrap();
     seed_role(
@@ -423,7 +325,7 @@ async fn browser_million_bucket_pages() {
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["cluster:Snapshot","s3:ListBucket","s3:GetObject"],"Resource":"*"}]}"#,
         true,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let mut handler = base_handler(auth);
     handler.user_catalog = Some(Arc::new(catalog));
     let (_srv, h) = serve_console(Arc::new(handler)).await;
@@ -457,9 +359,9 @@ async fn browser_million_bucket_pages() {
 
 #[tokio::test]
 async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
-    let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
+    let idp = start_idp("person-stable", &["operators"], "console").await;
     let (state, calls) = (mem_tables(), Arc::new(AtomicUsize::new(0)));
-    let auth = Authority::new(state.clone(), idp.config("console", None))
+    let auth = Authority::new(state.clone(), idp_config(&idp, "console", None))
         .await
         .unwrap();
     let trust = oidc_trust(&idp.issuer, "operators");
@@ -471,7 +373,10 @@ async fn catalog_rbac_cursor_sealing_and_folder_pagination() {
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"cluster:Snapshot","Resource":"*"},{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":["arn:aws:s3:::data/team/private/*","arn:aws:s3:::data/hidden/*","arn:aws:s3:::data/other/*"]}]}"#,
         true,
     );
-    let (sess, other) = (idp.login(&auth).await, idp.login(&auth).await);
+    let (sess, other) = (
+        idp.login(&auth).await.unwrap(),
+        idp.login(&auth).await.unwrap(),
+    );
     let mut handler = base_handler(auth.clone());
     handler.user_catalog = Some(Arc::new(TestCatalog(calls.clone(), true)));
     let (_srv, h) = serve_console(Arc::new(handler)).await;
@@ -789,9 +694,9 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
         .build()
         .unwrap()
         .block_on(async {
-            let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
+            let idp = start_idp("person-stable", &["operators"], "console").await;
             let tree = Arc::new(Tree::new(&["dataset-7", "data", "private"]));
-            let auth = Authority::new(mem_tables(), idp.config("console", None))
+            let auth = Authority::new(mem_tables(), idp_config(&idp, "console", None))
                 .await
                 .unwrap();
             seed_role(
@@ -802,7 +707,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"webdav:List","Resource":["arn:gamja:webdav:::share/dataset-7","arn:gamja:webdav:::share/dataset-7/","arn:gamja:webdav:::share/dataset-7/*"]},{"Effect":"Allow","Action":"webdav:*","Resource":"arn:gamja:webdav:::share/dataset-7/docs/*"},{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::data/docs/*"}]}"#,
                 false,
             );
-            let sess = idp.login(&auth).await;
+            let sess = idp.login(&auth).await.unwrap();
             let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
             let mut handler = base_handler(auth.clone());
             handler.user_files = Some(tree.clone());
@@ -950,7 +855,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
                     self.0.fetch_sub(self.1, Ordering::SeqCst);
                 }
             }
-            let mut cfg = idp.config("console", None);
+            let mut cfg = idp_config(&idp, "console", None);
             let obs = charged.clone();
             cfg.ports.memory_reserve = Some(Arc::new(move |n| {
                 obs.fetch_add(n, Ordering::SeqCst);
@@ -965,7 +870,7 @@ fn file_and_object_http_streaming_isolation_and_cancel_lease() {
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"webdav:List","Resource":["arn:gamja:webdav:::share/dataset-7","arn:gamja:webdav:::share/dataset-7/","arn:gamja:webdav:::share/dataset-7/*"]},{"Effect":"Allow","Action":"webdav:*","Resource":"arn:gamja:webdav:::share/dataset-7/docs/*"}]}"#,
                 false,
             );
-            let sess = idp.login(&auth).await;
+            let sess = idp.login(&auth).await.unwrap();
             let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
             let mut handler = base_handler(auth.clone());
             handler.user_files = Some(gated.clone());
@@ -1052,8 +957,8 @@ impl ContainerDirectory for MockContainers {
 
 #[tokio::test]
 async fn quarantine_blocks_console_http_mutations_and_reads_when_configured() {
-    let idp = MockIdp::start_with("mallory", &["devs"], "gamja-console").await;
-    let auth = Authority::new(mem_tables(), idp.config("gamja-console", None))
+    let idp = start_idp("mallory", &["devs"], "gamja-console").await;
+    let auth = Authority::new(mem_tables(), idp_config(&idp, "gamja-console", None))
         .await
         .unwrap();
     seed_role(
@@ -1064,7 +969,7 @@ async fn quarantine_blocks_console_http_mutations_and_reads_when_configured() {
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:*","webdav:*"],"Resource":"*"}]}"#,
         false,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
     let mut handler = base_handler(auth.clone());
     handler.user_files = Some(Arc::new(Tree::new(&["share-a"])));
@@ -1221,12 +1126,12 @@ impl Registry for MockReg {
 
 #[tokio::test]
 async fn registry_http_enforces_native_grants_and_iam_intersection() {
-    let idp = MockIdp::start_with("person-stable", &["operators"], "console").await;
+    let idp = start_idp("person-stable", &["operators"], "console").await;
     let reg = Arc::new(MockReg {
         calls: AtomicUsize::new(0),
         native_delete: AtomicBool::new(false),
     });
-    let auth = Authority::new(mem_tables(), idp.config("console", None))
+    let auth = Authority::new(mem_tables(), idp_config(&idp, "console", None))
         .await
         .unwrap();
     seed_role(
@@ -1237,7 +1142,7 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:us-east-1:root:catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:us-east-1:root:repository/team/*"},{"Effect":"Deny","Action":"registry:Delete","Resource":"*"}]}"#,
         false,
     );
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
     let mut handler = base_handler(auth);
     handler.user_registry = Some(reg.clone());
@@ -1279,8 +1184,8 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
     );
 
     // Unscoped legacy registry policies must be rejected by the console registry HTTP handler.
-    let legacy_idp = MockIdp::start_with("person-legacy", &["legacy-ops"], "console").await;
-    let legacy_auth = Authority::new(mem_tables(), legacy_idp.config("console", None))
+    let legacy_idp = start_idp("person-legacy", &["legacy-ops"], "console").await;
+    let legacy_auth = Authority::new(mem_tables(), idp_config(&legacy_idp, "console", None))
         .await
         .unwrap();
     seed_role(
@@ -1291,7 +1196,7 @@ async fn registry_http_enforces_native_grants_and_iam_intersection() {
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"registry:Catalog","Resource":"arn:gamja:registry:::catalog"},{"Effect":"Allow","Action":"registry:Pull","Resource":"arn:gamja:registry:::repository/team/*"}]}"#,
         false,
     );
-    let legacy_sess = legacy_idp.login(&legacy_auth).await;
+    let legacy_sess = legacy_idp.login(&legacy_auth).await.unwrap();
     let legacy_sc = Some((legacy_sess.cookie.as_str(), legacy_sess.csrf_token.as_str()));
     let mut legacy_handler = base_handler(legacy_auth);
     legacy_handler.user_registry = Some(reg.clone());
@@ -1381,8 +1286,8 @@ fn sp(
 #[tokio::test]
 async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider() {
     let pw = "StrongPass!123456";
-    let idp = MockIdp::start_with("charlie", &["one-char"], "console").await;
-    let auth = Authority::new(mem_tables(), idp.config("console", Some(pw)))
+    let idp = start_idp("charlie", &["one-char"], "console").await;
+    let auth = Authority::new(mem_tables(), idp_config(&idp, "console", Some(pw)))
         .await
         .unwrap();
     seed_role(
@@ -1421,7 +1326,7 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
     let (_srv, h) = serve_console(Arc::new(handler)).await;
     assert_eq!(h.get_st("/console/api/user/usage", None).await, 401);
 
-    let sess = idp.login(&auth).await;
+    let sess = idp.login(&auth).await.unwrap();
     let body = h
         .get_json("/console/api/user/usage", Some(&sess.cookie))
         .await;
@@ -1457,8 +1362,8 @@ async fn user_usage_enforces_rbac_wildcards_and_degraded_without_rollup_provider
 #[tokio::test]
 async fn user_console_entry_redirects_to_user_portal_and_serves_only_user_assets() {
     let pw = "StrongPass!123456";
-    let idp = MockIdp::start_with("alice-portal", &["portal-member"], "console").await;
-    let auth = Authority::new(mem_tables(), idp.config("console", Some(pw)))
+    let idp = start_idp("alice-portal", &["portal-member"], "console").await;
+    let auth = Authority::new(mem_tables(), idp_config(&idp, "console", Some(pw)))
         .await
         .unwrap();
     seed_role(
@@ -1475,7 +1380,7 @@ async fn user_console_entry_redirects_to_user_portal_and_serves_only_user_assets
 
     // 1. `gamja-console-user` redirects the bare console entry `/console/` to `/console/user/`
     //    (303 preserves client-side hash deep links such as `/console/#/account`).
-    let user_sess = idp.login(&auth).await;
+    let user_sess = idp.login(&auth).await.unwrap();
     assert!(!user_sess.is_admin);
     let entry = h.send(h.get("/console/", Some(&user_sess.cookie))).await;
     assert_eq!(entry.status.as_u16(), 303);

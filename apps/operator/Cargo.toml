@@ -41,6 +41,7 @@ toml = { workspace = true }
 transport = { path = "../../crates/transport" }
 
 [dev-dependencies]
+auth = { path = "../../crates/auth", features = ["test-support"] }
 gamja-agent = { path = "../agent" }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 pool = { path = "../../crates/pool" }

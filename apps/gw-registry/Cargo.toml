@@ -24,6 +24,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth = { path = "../../crates/auth", features = ["test-support"] }
 gamja-edge = { path = "../edge", features = ["test-support"] }
 http-body-util.workspace = true
 hyper.workspace = true

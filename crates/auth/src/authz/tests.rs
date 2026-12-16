@@ -3,12 +3,11 @@
 
 use super::*;
 use crate::{
-    Authority, OidcConfig,
+    Authority,
     sigv4::SigV4Request,
     sts::assume::AssumeRoleRequest,
-    test_support::{CountingMemTable, loopback_cfg, mem_tables, signed_sts_headers},
+    test_support::{CountingMemTable, MockOidcIdp, loopback_cfg, mem_tables, signed_sts_headers},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::PlatformTableClient;
 use contracts::{
     authz::{
@@ -18,11 +17,8 @@ use contracts::{
     events::CloudEvent,
     security_shield::{QuarantineTarget, QuarantinedPrincipal},
 };
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use http_body_util::{BodyExt, Full};
-use hyper::{Request, body::Bytes, body::Incoming, service::service_fn};
-use hyper_util::rt::TokioIo;
-use jsonwebtoken::Algorithm as JwtAlgorithm;
+use hyper::{Request, body::Bytes};
 use model::{Error, Result, time::Clock};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -68,80 +64,6 @@ impl MockClock {
 impl Clock for MockClock {
     fn now_ms(&self) -> u64 {
         self.0.load(Ordering::Acquire)
-    }
-}
-
-struct CustomOidcServer {
-    issuer: String,
-    key: SigningKey,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for CustomOidcServer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl CustomOidcServer {
-    async fn start() -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let issuer = format!("http://{}", listener.local_addr().unwrap());
-        let key = SigningKey::from_bytes(&[9u8; 32]);
-        let jwks = json!({
-            "keys": [{
-                "kty": "OKP",
-                "crv": "Ed25519",
-                "kid": "k1",
-                "alg": "EdDSA",
-                "use": "sig",
-                "x": URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes()),
-            }]
-        });
-        let iss = issuer.clone();
-        let task = tokio::spawn(async move {
-            loop {
-                let (stream, _) = streaming::net::accept_resilient(&listener).await;
-                let (iss, jwks) = (iss.clone(), jwks.clone());
-                tokio::spawn(async move {
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let (iss, jwks) = (iss.clone(), jwks.clone());
-                        async move {
-                            let body = match req.uri().path() {
-                                "/.well-known/openid-configuration" => json!({
-                                    "issuer": iss,
-                                    "authorization_endpoint": format!("{iss}/authorize"),
-                                    "token_endpoint": format!("{iss}/token"),
-                                    "jwks_uri": format!("{iss}/jwks"),
-                                    "code_challenge_methods_supported": ["S256"],
-                                }),
-                                "/jwks" => jwks,
-                                _ => json!({}),
-                            };
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
-                                Bytes::from(body.to_string()),
-                            )))
-                        }
-                    });
-                    let _ = hyper::server::conn::http1::Builder::new()
-                        .serve_connection(TokioIo::new(stream), svc)
-                        .await;
-                });
-            }
-        });
-        Self { issuer, key, task }
-    }
-
-    fn sign(&self, claims: &Value) -> String {
-        let mut h = jsonwebtoken::Header::new(JwtAlgorithm::EdDSA);
-        h.kid = Some("k1".into());
-        let der = self.key.to_pkcs8_der().unwrap();
-        jsonwebtoken::encode(
-            &h,
-            claims,
-            &jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes()),
-        )
-        .unwrap()
     }
 }
 
@@ -835,12 +757,10 @@ fn authorizer_four_stages_rate_limited_denials_lazy_tags_explain_and_capabilitie
 
 #[tokio::test]
 async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining() -> Result<()> {
-    let idp = CustomOidcServer::start().await;
+    let idp = MockOidcIdp::start().await;
     let state = mem_tables();
     let mut cfg = loopback_cfg();
-    let mut oidc = OidcConfig::new(&idp.issuer, "sts-client");
-    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.providers.oidc = Some(oidc);
+    cfg.providers.oidc = Some(idp.oidc_config_for("sts-client"));
     cfg.providers
         .claim_to_tag
         .insert("department".into(), "dept".into());
@@ -937,8 +857,8 @@ async fn web_identity_oidc_tags_300s_ttl_dual_arn_tag_session_and_sigv4_chaining
         },
     )?;
 
-    let now = model::time::now_secs();
-    let jwt = idp.sign(&json!({
+    let now = idp.now_secs();
+    let jwt = idp.sign_claims(&json!({
         "iss": idp.issuer,
         "sub": "deploy-bot",
         "aud": "sts-client",
@@ -1535,11 +1455,9 @@ async fn http_authz_simulation_respects_canonical_action_and_resource_scope() ->
     };
     use contracts::iam_actions::{iam, s3};
 
-    let idp = CustomOidcServer::start().await;
+    let idp = MockOidcIdp::start().await;
     let mut cfg = loopback_cfg();
-    let mut oidc = OidcConfig::new(&idp.issuer, "simulation-client");
-    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.providers.oidc = Some(oidc);
+    cfg.providers.oidc = Some(idp.oidc_config_for("simulation-client"));
     let origin = cfg.network.public_origin.origin().ascii_serialization();
     let auth = Authority::new(mem_tables(), cfg).await?;
     let root = ActorAuthority::root();

@@ -6,9 +6,9 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::missing_panics_doc)]
 
+pub mod id_vault;
 pub mod readiness;
 pub mod stack;
-pub mod web_identity;
 
 use super::ClusterTlsSlot;
 use bytes::Bytes;

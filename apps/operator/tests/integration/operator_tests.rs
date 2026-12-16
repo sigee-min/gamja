@@ -14,17 +14,16 @@
 #![allow(clippy::expect_used)]
 
 use auth::{
-    Authority, Config as AuthConfig, OidcConfig,
+    Authority, Config as AuthConfig,
     authz::{ActorAuthority, UpsertNamespaceInput, UpsertPolicyInput, UpsertRoleInput},
-    oidc::JwtAlgorithm,
+    test_support::MockOidcIdp,
 };
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::Engine as _;
 use bytes::Bytes;
 use contracts::{
     table::{PlatformTableClient, TablePort},
     test_support::MemTable,
 };
-use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use gamja_operator::{
     ControllerContext, ControllerSpec, IDLE_EVICTION_SECS, IdentityError, NamespaceCredentials,
     OPERATOR_SERVICE_ACCOUNT, OperatorConfig, OperatorMetrics, OperatorRuntime,
@@ -945,56 +944,14 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         table::platform_specs::*,
     };
     // 1. Start a local Ed25519 OIDC discovery + JWKS endpoint representing Kubernetes' OIDC issuer.
-    let signing_key = SigningKey::from_bytes(&[0x37u8; 32]);
-    let verifying_key = signing_key.verifying_key();
-    let x_b64 = URL_SAFE_NO_PAD.encode(verifying_key.as_bytes());
-    let jwks_json = json!({
-        "keys": [{
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "kid": "k8s-key-1",
-            "alg": "EdDSA",
-            "use": "sig",
-            "x": x_b64,
-        }]
-    });
-    let der = signing_key.to_pkcs8_der().expect("pkcs8 der");
-    let encoding_key = jsonwebtoken::EncodingKey::from_ed_der(der.as_bytes());
-
-    let jwks_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let jwks_addr = jwks_listener.local_addr()?;
-    let issuer = format!("http://{jwks_addr}");
-    let (jwks_stop, jwks_stopping) = watch::channel(false);
-    let iss_for_oidc = issuer.clone();
-    let jwks_for_oidc = jwks_json.clone();
-    let jwks_task = tokio::spawn(serve_api_http(
-        jwks_listener,
-        None,
-        HttpServerConfig::api(4, Duration::from_secs(5), Duration::from_millis(200)),
-        jwks_stopping,
-        move |req, _| {
-            let iss = iss_for_oidc.clone();
-            let jwks = jwks_for_oidc.clone();
-            async move {
-                let body = match req.uri().path() {
-                    "/.well-known/openid-configuration" => json!({
-                        "issuer": iss,
-                        "authorization_endpoint": format!("{iss}/authorize"),
-                        "token_endpoint": format!("{iss}/token"),
-                        "jwks_uri": format!("{iss}/openid/v1/jwks"),
-                        "code_challenge_methods_supported": ["S256"],
-                    }),
-                    "/openid/v1/jwks" => jwks,
-                    _ => json!({}),
-                };
-                Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Full::new(Bytes::from(body.to_string())))
-                    .expect("oidc resp")
-            }
-        },
-    ));
+    let idp = MockOidcIdp::builder()
+        .ed25519([0x37u8; 32], "k8s-key-1")
+        .audience("gamja-sts")
+        .jwks_path("/openid/v1/jwks")
+        .start()
+        .await;
+    let issuer = idp.issuer.clone();
+    let signing_key = idp.signing_key();
 
     // 2. Open an in-process IdVaultService trusting the mock K8s OIDC issuer.
     let agent = matches!(case, Enrollment::Publication | Enrollment::Lifecycle)
@@ -1018,10 +975,8 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     let mut auth_cfg = AuthConfig::new("http://127.0.0.1:8084")?;
     auth_cfg.network.allow_insecure_loopback = true;
     auth_cfg.authz.security_max_staleness_secs = 3600;
-    let mut oidc = OidcConfig::new(&issuer, "gamja-sts");
-    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
     if case == Enrollment::Primary {
-        auth_cfg.providers.oidc = Some(oidc);
+        auth_cfg.providers.oidc = Some(idp.oidc_config());
     }
     let setup = agent
         .as_ref()
@@ -1203,8 +1158,6 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
                 .first()
                 .cloned()
                 .unwrap_or_default();
-            let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
-            header.kid = Some("k8s-key-1".to_owned());
             let now = now_secs();
             let claims = json!({
                 "iss": issuer_for_k8s,
@@ -1214,7 +1167,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
                 "iat": now,
                 "exp": now + 900,
             });
-            let jwt = jsonwebtoken::encode(&header, &claims, &encoding_key).expect("sign jwt");
+            let jwt = signing_key.sign(&claims);
             token_req.status = Some(TokenRequestStatus {
                 token: jwt,
                 expiration_timestamp: k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
@@ -1263,7 +1216,7 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
         ))
         .await?;
         let _ = sts_stop.send(true);
-        let _ = jwks_stop.send(true);
+        idp.shutdown().await;
         k8s_task.abort();
         return Ok(());
     }
@@ -1406,9 +1359,8 @@ async fn namespace_exchange(case: Enrollment) -> Result<()> {
     );
 
     let _ = sts_stop.send(true);
-    let _ = jwks_stop.send(true);
     let _ = sts_task.await;
-    let _ = jwks_task.await;
+    idp.shutdown().await;
     k8s_task.abort();
     Ok(())
 }

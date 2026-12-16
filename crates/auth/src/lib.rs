@@ -22,8 +22,8 @@ pub mod sigv4;
 pub mod static_key;
 pub mod sts;
 mod table_store;
-#[cfg(test)]
-pub(crate) mod test_support;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod user;
 pub mod webdav;
 

@@ -1,14 +1,12 @@
 //! Role-backed browser requests through Console, the signed gateway and sandbox worker.
 #![allow(clippy::unwrap_used)]
 
-#[path = "../../gw-function/tests/e2e_function/id_vault.rs"]
-mod id_vault;
 #[path = "../../gw-function/tests/e2e_function/schedule.rs"]
 mod schedule;
 #[path = "../../gw-function/tests/e2e_function/support.rs"]
 pub mod support;
 
-use crate::console_http::{MockIdp, oidc_trust, upsert_role};
+use crate::console_http::{idp_config, oidc_trust, start_oidc_idp, upsert_role};
 use contracts::events::{
     LiveEventRing, LiveEventsRpcReq, LiveEventsRpcResp, TraceCloudEvent, TraceEventType,
 };
@@ -193,8 +191,8 @@ async fn next_trace(
 async fn role_console_schedule_history_and_dead_letter_redrive() {
     let fixture = Fixture::start_clustered().await;
     let auth = fixture.authority();
-    let idp = MockIdp::start("alice", &["operators"], "console").await;
-    let cfg = idp.config("console");
+    let idp = start_oidc_idp("alice", &["operators"], "console").await;
+    let cfg = idp_config(&idp, "console");
     auth.reload_external_auth(cfg.providers.to_external_auth_state())
         .await
         .unwrap();
@@ -202,7 +200,7 @@ async fn role_console_schedule_history_and_dead_letter_redrive() {
     let policy = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"lambda:*","Resource":"*"}]});
     upsert_role(auth, "operator", &trust, &policy.to_string());
     auth.sync_authz_epoch().unwrap();
-    let session = idp.login(auth).await;
+    let session = idp.login(auth).await.unwrap();
     let (agent, pool) = agent(&fixture);
     // The test client represents the Edge mTLS hop. Console signs with the user's STS lease.
     let pki = fixture.cluster.as_ref().unwrap();

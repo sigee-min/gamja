@@ -674,7 +674,7 @@ async fn kv_branch_sessions() {
             r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":{actions},"Resource":"*"}}]}}"#
         );
         let arn = common::create_oidc_role_in_ns(&stack.id_authority, ns, name, "alice", &policy);
-        format!("Bearer {}", stack.oidc.sign_jwt("alice", &arn))
+        format!("Bearer {}", stack.sign_oidc_jwt("alice", &arn))
     };
     let both = r#"["kvstore:Connect","branch:GetBranch"]"#;
     let token = role("reader", both);

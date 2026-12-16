@@ -43,8 +43,8 @@ async fn preserves_gateway_denial_id_and_rejects_spoofed_header() {
 
 #[tokio::test]
 async fn verified_sessions_record_only_enforced_denials_and_replay_requires_cookie() -> Result<()> {
-    let idp = crate::console_http::MockIdp::start("alice", &[], "client").await;
-    let mut config = idp.config("client");
+    let idp = crate::console_http::start_oidc_idp("alice", &[], "client").await;
+    let mut config = crate::console_http::idp_config(&idp, "client");
     let public_origin = config.network.public_origin.origin().ascii_serialization();
     let origin = public_origin.as_str();
     let issuer = config.providers.oidc.as_ref().unwrap().issuer.clone();
@@ -91,7 +91,7 @@ async fn verified_sessions_record_only_enforced_denials_and_replay_requires_cook
         )
         .await?;
     let admin_cookie = format!("gamja_session={}", session.cookie);
-    let session = idp.login(&auth).await;
+    let session = idp.login(&auth).await?;
     let cookie = format!("gamja_session={}", session.cookie);
     let viewer = auth
         .console_action_principal(&session.cookie, &session.csrf_token, None)

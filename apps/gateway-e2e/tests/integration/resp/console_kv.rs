@@ -2,7 +2,8 @@
 use super::common::{
     LiveKvStoreStack, PresignTokenParams, generate_kvstore_auth_token, mint_akia_key_in_ns,
 };
-use crate::portal::{Idp, Result, Server, edge, set_role};
+use crate::portal::{Result, Server, edge, set_role, start_idp};
+use auth::test_support::MockOidcIdp;
 use gamja_console::{ConsoleConfig, ConsoleUserNode, config::KvConfig};
 use kvstore::RespValue;
 use serde_json::{Value, json};
@@ -44,7 +45,7 @@ impl Portal {
         Ok(value)
     }
 }
-async fn start(stack: &LiveKvStoreStack, idp: &Idp) -> Result<ConsoleUserNode> {
+async fn start(stack: &LiveKvStoreStack, idp: &MockOidcIdp) -> Result<ConsoleUserNode> {
     let dir = stack._dir.path();
     let ca = dir.join("kv-ca.pem");
     model::fs::atomic_write(&ca, &stack.ca_pem, None)?;
@@ -70,7 +71,7 @@ async fn start(stack: &LiveKvStoreStack, idp: &Idp) -> Result<ConsoleUserNode> {
         ..Default::default()
     };
     cfg.auth.oidc = Some(serde_json::from_value(
-        json!({"issuer":idp.server.url,"client_id":"console","allowed_algorithms":["EdDSA"]}),
+        json!({"issuer":idp.issuer,"client_id":"console","allowed_algorithms":["EdDSA"]}),
     )?);
     Ok(ConsoleUserNode::start(cfg).await?)
 }
@@ -147,18 +148,11 @@ async fn portal_cookie_kv_browser_10k() -> Result<()> {
 
 async fn browse(keys: usize, limit: usize, max_pages: usize) -> Result<()> {
     let stack = LiveKvStoreStack::start().await;
-    let idp = Idp::start().await?;
+    let idp = start_idp().await;
     // The live fixture already has a workload issuer registry. Include the
     // portal issuer in that registry before creating any sessions.
     let mut issuers = stack.id_authority.list_workload_oidc_issuers().await?;
-    issuers.push(contracts::ops::WorkloadOidcIssuerConfig {
-        issuer_url: idp.server.url.clone(),
-        name: "portal".into(),
-        audiences: vec!["console".into()],
-        allowed_algorithms: vec!["EdDSA".into()],
-        enabled: true,
-        ..Default::default()
-    });
+    issuers.push(idp.workload_issuer_config("portal", &["console"]));
     stack
         .id_authority
         .replace_workload_oidc_issuers(issuers)

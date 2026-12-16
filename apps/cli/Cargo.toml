@@ -29,6 +29,7 @@ zstd = { workspace = true, features = ["rust-backend"] }
 rustix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
+auth = { path = "../../crates/auth", features = ["test-support"] }
 xmltree.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }

@@ -7,12 +7,11 @@ use auth::{
     sigv4::{SIGV4_ALGORITHM, derive_signing_key},
     static_key::CreateStaticKeyRequest,
     sts::assume::AssumeRoleRequest,
+    test_support::MockOidcIdp,
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use contracts::{
     controller::PeerRole,
-    ops::WorkloadOidcIssuerConfig,
     table::{
         AttributeValue, KeyCondition, PlatformTableClient, QueryReq, TableId,
         platform_specs::kvstore_data_spec,
@@ -22,8 +21,6 @@ use gamja_agent::{AgentConfig, AgentNode};
 use gamja_gw_kvstore::{KvGatewayConfig, KvGatewayNode, KvTlsMode, KvTlsSettings};
 use gateway_kit::http::test_support::ClusterTestPki;
 use hmac::{Hmac, KeyInit, Mac};
-use http_body_util::Full;
-use hyper::Response;
 use kvstore::{
     Keyspace, RespDecoder, RespValue, RespVersion, encode_frame,
     engine::{
@@ -32,8 +29,6 @@ use kvstore::{
     },
 };
 use model::{encoding::uri_encode, fs::atomic_write, time::format_amz_date};
-use pki::now_secs;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
@@ -55,94 +50,6 @@ use volume::Limits;
 
 type HmacSha256 = Hmac<Sha256>;
 const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-/// Lightweight Ed25519 mock OIDC IdP serving `/.well-known/openid-configuration` and `/jwks`.
-pub struct MockOidcIdp {
-    pub issuer: String,
-    keypair: Ed25519KeyPair,
-    task: JoinHandle<()>,
-}
-
-impl Drop for MockOidcIdp {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-impl MockOidcIdp {
-    pub async fn start() -> Self {
-        let seed = [11u8; 32];
-        let keypair = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let x = URL_SAFE_NO_PAD.encode(keypair.public_key().as_ref());
-        let jwks = json!({
-            "keys": [{
-                "kty": "OKP",
-                "crv": "Ed25519",
-                "kid": "kv-k1",
-                "alg": "EdDSA",
-                "use": "sig",
-                "x": x,
-            }]
-        });
-        let (addr, task) =
-            gateway_kit::http::test_support::spawn_http(true, move |addr, _, req| {
-                let jwks = jwks.clone();
-                async move {
-                    let iss = format!("http://{addr}");
-                    let body = match req.uri().path() {
-                        "/.well-known/openid-configuration" => json!({
-                            "issuer": iss,
-                            "authorization_endpoint": format!("{iss}/authorize"),
-                            "token_endpoint": format!("{iss}/token"),
-                            "jwks_uri": format!("{iss}/jwks"),
-                            "code_challenge_methods_supported": ["S256"],
-                        }),
-                        "/jwks" => jwks,
-                        _ => json!({}),
-                    };
-                    Response::new(Full::new(Bytes::from(body.to_string())))
-                }
-            })
-            .await;
-        let issuer = format!("http://{addr}");
-        Self {
-            issuer,
-            keypair,
-            task,
-        }
-    }
-
-    pub fn workload_issuer_config(&self) -> WorkloadOidcIssuerConfig {
-        WorkloadOidcIssuerConfig {
-            operator_bindings: vec![],
-            name: "kvstore-e2e-idp".to_owned(),
-            issuer_url: self.issuer.clone(),
-            audiences: vec!["gamja-kvstore".to_owned()],
-            allowed_algorithms: vec!["EdDSA".to_owned()],
-            enabled: true,
-            ..WorkloadOidcIssuerConfig::default()
-        }
-    }
-
-    pub fn sign_jwt(&self, sub: &str, role_arn: &str) -> String {
-        let now = now_secs();
-        let header = json!({"alg": "EdDSA", "typ": "JWT", "kid": "kv-k1"});
-        let claims = json!({
-            "iss": self.issuer,
-            "sub": sub,
-            "aud": "gamja-kvstore",
-            "iat": now.saturating_sub(5),
-            "exp": now + 600,
-            "role": role_arn,
-        });
-        let h_b64 = URL_SAFE_NO_PAD.encode(header.to_string().as_bytes());
-        let p_b64 = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
-        let signing_input = format!("{h_b64}.{p_b64}");
-        let sig = self.keypair.sign(signing_input.as_bytes());
-        let s_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
-        format!("{signing_input}.{s_b64}")
-    }
-}
 
 /// Local stand-in for the shared Edge TCP endpoint. It binds independently of
 /// either gateway pod, forwarding client TLS unchanged to the test TLS listener.
@@ -270,7 +177,12 @@ impl LiveKvStoreStack {
         );
         let rpc_addr = agent.rpc_addr();
 
-        let oidc = MockOidcIdp::start().await;
+        let oidc = MockOidcIdp::builder()
+            .ed25519([11u8; 32], "kv-k1")
+            .audience("gamja-kvstore")
+            .clock(clock.clone())
+            .start()
+            .await;
 
         let (ic, ik) = ca.leaf_bytes(PeerRole::IdVault, "id-vault-kv");
         let id_pool = AgentPool::direct(
@@ -284,7 +196,8 @@ impl LiveKvStoreStack {
         }
         .to_auth_config()
         .unwrap();
-        id_auth_cfg.providers.seed_workload_oidc_issuers = vec![oidc.workload_issuer_config()];
+        id_auth_cfg.providers.seed_workload_oidc_issuers =
+            vec![oidc.workload_issuer_config("kvstore-e2e-idp", &["gamja-kvstore"])];
         if enable_admin {
             id_auth_cfg.providers.bootstrap_admin_password =
                 Some("kvstore-test-admin-pw".to_owned().into());
@@ -537,6 +450,18 @@ impl LiveKvStoreStack {
         .await
     }
 
+    pub fn sign_oidc_jwt(&self, sub: &str, role_arn: &str) -> String {
+        let now = self.oidc.now_secs();
+        self.oidc.sign_claims(&json!({
+            "iss": self.oidc.issuer,
+            "sub": sub,
+            "aud": "gamja-kvstore",
+            "iat": now.saturating_sub(5),
+            "exp": now + 600,
+            "role": role_arn,
+        }))
+    }
+
     pub async fn shutdown(self) {
         self.id_authority
             .quiesce(Duration::from_secs(2))
@@ -546,6 +471,7 @@ impl LiveKvStoreStack {
         self.pod_a.shutdown().await.unwrap();
         self.pod_b.shutdown().await.unwrap();
         drop(self.id_pool);
+        self.oidc.shutdown().await;
         self.agent.shutdown().unwrap();
     }
 }

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::common;
-use auth::{Authority, OidcConfig, oidc::JwtAlgorithm};
-use common::{MockIdp, free_addr, loopback_cfg, mem_tables, seed_role};
+use auth::{Authority, test_support::MockOidcIdp};
+use common::{free_addr, loopback_cfg, mem_tables, seed_role};
 use contracts::{QUARANTINED_MSG, security_shield::QuarantinedPrincipal};
 use model::Result;
 use serde_json::json;
@@ -9,13 +9,16 @@ use serde_json::json;
 #[tokio::test]
 async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarantine() -> Result<()>
 {
-    let idp = MockIdp::start_with("mallory", &["devs"], "gamja-console", None, None).await;
+    let idp = MockOidcIdp::builder()
+        .subject("mallory")
+        .groups(&["devs"])
+        .audience("gamja-console")
+        .start()
+        .await;
     let (_, origin) = free_addr();
     let role_arn = "arn:aws:iam::gamja:role/dev-rw";
     let mut cfg = loopback_cfg(&origin, None);
-    let mut oidc = OidcConfig::new(&idp.issuer, "gamja-console");
-    oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.providers.oidc = Some(oidc);
+    cfg.providers.oidc = Some(idp.oidc_config());
 
     let auth = Authority::new(mem_tables(), cfg).await?;
     seed_role(
@@ -42,7 +45,7 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_and_allows_unquarant
     );
 
     // Before quarantine: STS + SigV4 succeed.
-    let jwt = idp.token_for("mallory", "gamja-console", &["devs"]);
+    let jwt = idp.sign_token_for("mallory", "gamja-console", &["devs"]);
     let (identity, token_exp) = auth.verify_external_workload_token(&jwt).await?;
     let creds = auth
         .issue_verified_web_identity(auth::sts::VerifiedWebIdentityInput {
