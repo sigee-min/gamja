@@ -40,12 +40,7 @@ impl Intent {
         object_id(&self.bucket, &self.key)
     }
     pub(super) fn intent_key(&self) -> Vec<u8> {
-        [
-            pending_prefix().as_slice(),
-            &self.table.0.to_be_bytes(),
-            &self.object(),
-        ]
-        .concat()
+        [pending_table_prefix(self.table).as_slice(), &self.object()].concat()
     }
     pub(super) fn candidate(&self) -> Vec<u8> {
         [AUTO_RAG_PUBLICATION_PREFIX, b"candidate/", &self.next.0].concat()

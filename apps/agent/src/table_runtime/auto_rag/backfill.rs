@@ -102,6 +102,19 @@ impl AutoRagRuntime {
         };
         let reader = Arc::clone(reader_arc.as_ref());
 
+        // An interrupted page may have published targets without committing their
+        // manifests and statistics. Leave the cursor untouched until the owner
+        // resolves those intents, even on the last (possibly empty) page.
+        if let Some(table) = job
+            .pending_generation
+            .as_ref()
+            .map(|p| p.table_id)
+            .or_else(|| (!job.backfill_done).then_some(job.active_table_id))
+            && self.zero_egress_worker().has_pending_publications(table)?
+        {
+            return Ok(work);
+        }
+
         // 2. Prioritize pending generation `n+1` reindex (writing to hidden table while `n` serves queries).
         if let Some(mut pending) = job.pending_generation.clone() {
             let page_sz = page_limit.max(1);

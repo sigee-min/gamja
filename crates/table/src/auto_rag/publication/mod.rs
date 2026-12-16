@@ -69,6 +69,10 @@ fn cleanup_prefix() -> Vec<u8> {
 fn pending_prefix() -> Vec<u8> {
     [AUTO_RAG_PUBLICATION_PREFIX, b"pending/"].concat()
 }
+fn pending_table_prefix(table: TableId) -> Vec<u8> {
+    [pending_prefix().as_slice(), &table.0.to_be_bytes()].concat()
+}
+
 fn digest(raw: &[u8]) -> [u8; 32] {
     *blake3::hash(raw).as_bytes()
 }
@@ -542,6 +546,19 @@ impl Intent {
 }
 
 impl AutoRagWorker {
+    /// A bounded recovery pass can leave reservations behind, including ones held
+    /// by another policy publishing to the same physical table.
+    pub fn has_pending_publications(&self, table: TableId) -> Result<bool> {
+        self.engine.bridge.read_fence(TableId(0), None)?;
+        Ok(!self
+            .engine
+            .store()
+            .snapshot()?
+            .scan_prefix(&pending_table_prefix(table), None, 1)?
+            .entries
+            .is_empty())
+    }
+
     pub fn recover_publications(&self, limit: usize) -> Result<usize> {
         self.engine.bridge.read_fence(TableId(0), None)?;
         let cleanup = self.engine.store().snapshot()?.scan_prefix(
