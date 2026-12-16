@@ -321,7 +321,11 @@ fn apply_incremental_wal_op(
             cas.insert_live(ptr, None, refs)?;
         }
         WalOp::Pin(cid, count) => {
-            let _ = cas.pin_n(cid, count);
+            if cas.pin_n(cid, count).is_none() {
+                return Err(Error::corruption(
+                    "MetaWal pin references missing or closed CAS extent",
+                ));
+            }
         }
         WalOp::Release(ptr) => {
             cas.release(&ptr)?;

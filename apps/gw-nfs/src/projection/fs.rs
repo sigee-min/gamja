@@ -71,7 +71,11 @@ impl UnifiedExports {
             return Err(NfsError(ROFS));
         }
         let export = state.export_for_shard(addr.shard)?;
-        run(addr.shard, addr.local, &export).map(Some)
+        match run(addr.shard, addr.local, &export) {
+            Ok(value) => Ok(Some(value)),
+            Err(NfsError(NOENT)) => Err(state.classify_missing_handle_error(addr.shard)),
+            Err(err) => Err(err),
+        }
     }
 
     fn readdir_projection_root(
@@ -264,8 +268,14 @@ impl FileSystem for UnifiedExports {
                 contracts::unified_view::ProjectionId::parse(name).map_err(|_| NfsError(NOENT))?;
             let (shard, export) = state.export_for_id(&id)?;
             // Enforce RBAC read permission at mountpoint lookup time.
-            let _ = export.getattr(export.root())?;
-            return InodeAddress::encode(shard, export.root());
+            match export.getattr(export.root()) {
+                Ok(_) => return InodeAddress::encode(shard, export.root()),
+                Err(NfsError(NOENT)) => {
+                    let _ = state.evict_if_missing(&id)?;
+                    return Err(NfsError(NOENT));
+                }
+                Err(err) => return Err(err),
+            }
         }
         let addr = InodeAddress::decode(directory)?;
         if addr.shard.0 >= PROJ_FIRST_SHARD {
@@ -274,7 +284,13 @@ impl FileSystem for UnifiedExports {
             if name == ".." && addr.local == export.root() {
                 return Ok(self.proj_dir_inode);
             }
-            let child = export.lookup(addr.local, name)?;
+            let child = match export.lookup(addr.local, name) {
+                Ok(child) => child,
+                Err(NfsError(NOENT)) => {
+                    return Err(state.classify_missing_handle_error(addr.shard));
+                }
+                Err(err) => return Err(err),
+            };
             return InodeAddress::encode(addr.shard, child);
         }
         self.base.lookup(directory, name)
@@ -444,6 +460,10 @@ impl FileSystem for UnifiedExports {
                     inner,
                     shard: addr.shard,
                 }) as Box<dyn PreparedWriteBatch + 'a>
+            })
+            .map_err(|err| match err {
+                NfsError(NOENT) => state.classify_missing_handle_error(addr.shard),
+                other => other,
             })
         })
     }

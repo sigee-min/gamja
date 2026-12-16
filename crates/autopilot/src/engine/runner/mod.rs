@@ -230,6 +230,36 @@ impl super::AutopilotEngine {
     ) -> ChatMessage {
         dispatch_tool_call_on(self, tc, actor, ctx).await
     }
+
+    pub(crate) async fn dispatch_tool_call_for_test(
+        &mut self,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> String {
+        let mut ctx = LoopRunContext {
+            incident_id: Some(Arc::from("inc-test")),
+            user_prompt: "test-prompt",
+            evidence_summary: None,
+            now_ms: 1_000,
+            maintenance_active: false,
+            readonly_only: false,
+            rejected_forbidden_tools: Vec::new(),
+            blocked_cards: Vec::new(),
+            total_scrub: ScrubReport::default(),
+        };
+        let tc = ToolCall {
+            id: "tc-test".to_owned(),
+            call_type: "function".to_owned(),
+            function: crate::provider::ToolCallFunction {
+                name: name.to_owned(),
+                arguments: args.to_string(),
+            },
+        };
+        dispatch_tool_call_on(self, tc, "autopilot:test", &mut ctx)
+            .await
+            .content
+            .unwrap_or_default()
+    }
 }
 
 fn requests_deep_escalation(content: &str) -> bool {

@@ -552,7 +552,7 @@ pub(crate) fn tool_parameters_schema(id: ActionId) -> serde_json::Value {
                 "principal_id": { "type": "string" },
                 "reason": { "type": "string" }
             },
-            "required": ["scope", "snapshot_id", "principal_id"]
+            "required": ["scope", "snapshot_id", "base_generation", "principal_id"]
         }),
         ActionId::QuarantinePrincipal => json!({
             "type": "object",

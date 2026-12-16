@@ -1,8 +1,9 @@
 //! Hard Rust-enforced 3-Tier Policy Gate evaluation and tool-call parsing.
 
 use super::{
-    ActionDescriptor, ActionId, ActionTier, DEFAULT_WORM_RETAIN_SECS, Tier0Tool, Tier1Action,
-    Tier2Action, lookup_descriptor_by_normalized, registry::ToolRegistry,
+    ActionDescriptor, ActionId, ActionTier, DEFAULT_WORM_RETAIN_SECS, MAX_REBALANCE_MBPS,
+    MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS, Tier0Tool, Tier1Action, Tier2Action,
+    lookup_descriptor_by_normalized, registry::ToolRegistry,
 };
 
 /// Result of evaluating a proposed LLM tool call through [`PolicyGate`].
@@ -75,102 +76,114 @@ impl PolicyGate {
 
         match desc.tier {
             ActionTier::Tier0ReadOnly => match try_parse_tier0(desc.id, args) {
-                Some(t0) => PolicyDecision::ExecuteTier0(t0),
-                None => gate_tier2(
-                    Tier2Action::UnrecognizedAction {
-                        raw_name: name.to_owned(),
-                        raw_args: args.clone(),
-                    },
-                    maintenance_active,
-                ),
+                Ok(t0) => PolicyDecision::ExecuteTier0(t0),
+                Err(reason) => PolicyDecision::DeniedBounds {
+                    action_name: desc.wire_name.to_owned(),
+                    reason,
+                },
             },
             ActionTier::Tier1SafeAutonomous => match try_parse_tier1(desc.id, args) {
-                Some(t1) => gate_tier1(t1, maintenance_active),
-                None => gate_tier2(
-                    Tier2Action::UnrecognizedAction {
-                        raw_name: name.to_owned(),
-                        raw_args: args.clone(),
-                    },
-                    maintenance_active,
-                ),
+                Ok(t1) => gate_tier1(t1, maintenance_active),
+                Err(reason) => PolicyDecision::DeniedBounds {
+                    action_name: desc.wire_name.to_owned(),
+                    reason,
+                },
             },
-            ActionTier::Tier2HumanApprovalRequired => {
-                let tier2 = parse_tier2(desc.id, name, args);
-                gate_tier2(tier2, maintenance_active)
-            }
+            ActionTier::Tier2HumanApprovalRequired => match try_parse_tier2(desc.id, args) {
+                Ok(tier2) => gate_tier2(tier2, maintenance_active),
+                Err(reason) => PolicyDecision::DeniedBounds {
+                    action_name: desc.wire_name.to_owned(),
+                    reason,
+                },
+            },
         }
     }
 }
 
-fn try_parse_tier0(id: ActionId, args: &serde_json::Value) -> Option<Tier0Tool> {
+fn args_object(
+    args: &serde_json::Value,
+) -> Result<&serde_json::Map<String, serde_json::Value>, String> {
+    args.as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_owned())
+}
+
+fn try_parse_tier0(id: ActionId, args: &serde_json::Value) -> Result<Tier0Tool, String> {
+    let obj = args_object(args)?;
     match id {
-        ActionId::GetClusterHealth => Some(Tier0Tool::GetClusterHealth),
-        ActionId::GetNodeMetrics => Some(Tier0Tool::GetNodeMetrics {
-            node_id: opt_str(args, "node_id"),
+        ActionId::GetClusterHealth => Ok(Tier0Tool::GetClusterHealth),
+        ActionId::GetNodeMetrics => Ok(Tier0Tool::GetNodeMetrics {
+            node_id: opt_str_checked(obj, "node_id")?,
         }),
-        ActionId::GetScrubStatus => Some(Tier0Tool::GetScrubStatus {
-            target: opt_str(args, "target").or_else(|| opt_str(args, "pool_or_node")),
+        ActionId::GetScrubStatus => Ok(Tier0Tool::GetScrubStatus {
+            target: opt_str_any_checked(obj, &["target", "pool_or_node"])?,
         }),
-        ActionId::ExplainPlacement => opt_str(args, "key_or_group")
-            .map(|key_or_group| Tier0Tool::ExplainPlacement { key_or_group }),
-        ActionId::ListLogMetadata => Some(Tier0Tool::ListLogMetadata {
-            node_id: opt_str(args, "node_id"),
-            limit: args
-                .get("limit")
-                .and_then(|v| v.as_u64())
-                .map(|n| (n as usize).clamp(1, 100)),
+        ActionId::ExplainPlacement => Ok(Tier0Tool::ExplainPlacement {
+            key_or_group: req_str(obj, "key_or_group")?,
         }),
-        _ => None,
+        ActionId::ListLogMetadata => {
+            let node_id = opt_str_checked(obj, "node_id")?;
+            let limit = match opt_u64(obj, "limit")? {
+                None => None,
+                Some(n) if (1..=100).contains(&n) => Some(n as usize),
+                Some(n) => {
+                    return Err(format!("ListLogMetadata limit {n} out of bounds 1..=100"));
+                }
+            };
+            Ok(Tier0Tool::ListLogMetadata { node_id, limit })
+        }
+        _ => Err("unsupported Tier-0 action".to_owned()),
     }
 }
 
-fn try_parse_tier1(id: ActionId, args: &serde_json::Value) -> Option<Tier1Action> {
+fn try_parse_tier1(id: ActionId, args: &serde_json::Value) -> Result<Tier1Action, String> {
+    let obj = args_object(args)?;
     match id {
         ActionId::AdjustScrubIops => {
-            let node_id = opt_str(args, "node_id")?;
-            let iops_limit = args.get("iops_limit").and_then(|v| v.as_u64())?;
-            Some(Tier1Action::AdjustScrubIops {
+            let node_id = req_str(obj, "node_id")?;
+            let raw_limit = req_u64(obj, "iops_limit")?;
+            let iops_limit = u32::try_from(raw_limit).map_err(|_| {
+                format!(
+                    "AdjustScrubIops iops_limit {raw_limit} out of bounds {MIN_SCRUB_IOPS}..={MAX_SCRUB_IOPS}"
+                )
+            })?;
+            Ok(Tier1Action::AdjustScrubIops {
                 node_id,
-                iops_limit: u32::try_from(iops_limit).unwrap_or(u32::MAX),
+                iops_limit,
             })
         }
         ActionId::SetRebalanceThrottle => {
-            let target = opt_str(args, "target").or_else(|| opt_str(args, "cluster_or_zone"))?;
-            let mbps = args.get("mbps").and_then(|v| v.as_u64())?;
-            Some(Tier1Action::SetRebalanceThrottle {
-                target,
-                mbps: u32::try_from(mbps).unwrap_or(u32::MAX),
-            })
+            let target = req_str_any(obj, &["target", "cluster_or_zone"])?;
+            let raw_mbps = req_u64(obj, "mbps")?;
+            let mbps = u32::try_from(raw_mbps).map_err(|_| {
+                format!(
+                    "SetRebalanceThrottle mbps {raw_mbps} out of bounds {MIN_REBALANCE_MBPS}..={MAX_REBALANCE_MBPS}"
+                )
+            })?;
+            Ok(Tier1Action::SetRebalanceThrottle { target, mbps })
         }
-        ActionId::PromoteHealthyStandby => Some(Tier1Action::PromoteHealthyStandby {
-            group_id: opt_str(args, "group_id")?,
-            standby_replica_id: opt_str(args, "standby_replica_id")?,
+        ActionId::PromoteHealthyStandby => Ok(Tier1Action::PromoteHealthyStandby {
+            group_id: req_str(obj, "group_id")?,
+            standby_replica_id: req_str(obj, "standby_replica_id")?,
         }),
-        ActionId::AcknowledgeResolvedAlert => Some(Tier1Action::AcknowledgeResolvedAlert {
-            incident_id: opt_str(args, "incident_id")?,
-            reason: opt_str(args, "reason").unwrap_or_default(),
+        ActionId::AcknowledgeResolvedAlert => Ok(Tier1Action::AcknowledgeResolvedAlert {
+            incident_id: req_str(obj, "incident_id")?,
+            reason: opt_description(obj, "reason", String::new)?,
         }),
-        ActionId::SealWormSnapshot => Some(Tier1Action::SealWormSnapshot {
-            scope: opt_str(args, "scope")?,
-            snapshot_id: opt_str(args, "snapshot_id")?,
-            base_generation: args
-                .get("base_generation")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
-            retain_secs: args
-                .get("retain_secs")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_WORM_RETAIN_SECS),
-            principal_id: opt_str(args, "principal_id")?,
-            reason: opt_str(args, "reason").unwrap_or_else(|| "ransomware suspected".to_owned()),
+        ActionId::SealWormSnapshot => Ok(Tier1Action::SealWormSnapshot {
+            scope: req_str(obj, "scope")?,
+            snapshot_id: req_str(obj, "snapshot_id")?,
+            base_generation: req_u64(obj, "base_generation")?,
+            retain_secs: opt_u64(obj, "retain_secs")?.unwrap_or(DEFAULT_WORM_RETAIN_SECS),
+            principal_id: req_str(obj, "principal_id")?,
+            reason: opt_description(obj, "reason", || "ransomware suspected".to_owned())?,
         }),
-        ActionId::QuarantinePrincipal => Some(Tier1Action::QuarantinePrincipal {
-            principal_id: opt_str(args, "principal_id")?,
-            incident_id: opt_str(args, "incident_id")?,
-            worm_lock_id: opt_str(args, "worm_lock_id"),
-            reason: opt_str(args, "reason").unwrap_or_else(|| "ransomware suspected".to_owned()),
+        ActionId::QuarantinePrincipal => Ok(Tier1Action::QuarantinePrincipal {
+            principal_id: req_str(obj, "principal_id")?,
+            incident_id: req_str(obj, "incident_id")?,
+            worm_lock_id: opt_str_checked(obj, "worm_lock_id")?,
+            reason: opt_description(obj, "reason", || "ransomware suspected".to_owned())?,
         }),
-        _ => None,
+        _ => Err("unsupported Tier-1 action".to_owned()),
     }
 }
 
@@ -208,53 +221,43 @@ fn gate_tier2(action: Tier2Action, maintenance_active: bool) -> PolicyDecision {
     }
 }
 
-fn parse_tier2(id: ActionId, raw_name: &str, args: &serde_json::Value) -> Tier2Action {
-    let reason = opt_str(args, "reason").unwrap_or_else(|| "proposed by autopilot".to_owned());
+fn try_parse_tier2(id: ActionId, args: &serde_json::Value) -> Result<Tier2Action, String> {
+    let obj = args_object(args)?;
+    let reason = opt_description(obj, "reason", || "proposed by autopilot".to_owned())?;
     match id {
-        ActionId::DecommissionNode => Tier2Action::DecommissionNode {
-            node_id: opt_str(args, "node_id").unwrap_or_else(|| "unspecified".to_owned()),
+        ActionId::DecommissionNode => Ok(Tier2Action::DecommissionNode {
+            node_id: req_str(obj, "node_id")?,
             reason,
-        },
-        ActionId::ForceFailover => Tier2Action::ForceFailover {
-            group_id: opt_str(args, "group_id").unwrap_or_else(|| "unspecified".to_owned()),
-            target_replica_id: opt_str(args, "target_replica_id")
-                .unwrap_or_else(|| "unspecified".to_owned()),
+        }),
+        ActionId::ForceFailover => Ok(Tier2Action::ForceFailover {
+            group_id: req_str(obj, "group_id")?,
+            target_replica_id: req_str(obj, "target_replica_id")?,
             reason,
-        },
-        ActionId::DeleteBucketOrVolume => Tier2Action::DeleteBucketOrVolume {
-            target: opt_str(args, "target")
-                .or_else(|| opt_str(args, "bucket"))
-                .or_else(|| opt_str(args, "volume"))
-                .unwrap_or_else(|| "unspecified".to_owned()),
+        }),
+        ActionId::DeleteBucketOrVolume => Ok(Tier2Action::DeleteBucketOrVolume {
+            target: req_str_any(obj, &["target", "bucket", "volume"])?,
             reason,
-        },
-        ActionId::ChangeErasurePolicy => Tier2Action::ChangeErasurePolicy {
-            target: opt_str(args, "target").unwrap_or_else(|| "cluster".to_owned()),
-            policy: opt_str(args, "policy").unwrap_or_else(|| "unspecified".to_owned()),
+        }),
+        ActionId::ChangeErasurePolicy => Ok(Tier2Action::ChangeErasurePolicy {
+            target: req_str(obj, "target")?,
+            policy: req_str(obj, "policy")?,
             reason,
-        },
-        ActionId::DrainRack => Tier2Action::DrainRack {
-            rack_id: opt_str(args, "rack_id").unwrap_or_else(|| "unspecified".to_owned()),
+        }),
+        ActionId::DrainRack => Ok(Tier2Action::DrainRack {
+            rack_id: req_str(obj, "rack_id")?,
             reason,
-        },
-        ActionId::UpgradeCommit => Tier2Action::UpgradeCommit {
-            target_version: opt_str(args, "target_version")
-                .unwrap_or_else(|| "unspecified".to_owned()),
+        }),
+        ActionId::UpgradeCommit => Ok(Tier2Action::UpgradeCommit {
+            target_version: req_str(obj, "target_version")?,
             reason,
-        },
-        ActionId::RestoreWormSnapshot => Tier2Action::RestoreWormSnapshot {
-            lock_id: opt_str(args, "lock_id").unwrap_or_else(|| "unspecified".to_owned()),
-            target_scope: opt_str(args, "target_scope").unwrap_or_else(|| "unspecified".to_owned()),
-            target_generation: args
-                .get("target_generation")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0),
+        }),
+        ActionId::RestoreWormSnapshot => Ok(Tier2Action::RestoreWormSnapshot {
+            lock_id: req_str(obj, "lock_id")?,
+            target_scope: req_str(obj, "target_scope")?,
+            target_generation: req_u64(obj, "target_generation")?,
             reason,
-        },
-        _ => Tier2Action::UnrecognizedAction {
-            raw_name: raw_name.to_owned(),
-            raw_args: args.clone(),
-        },
+        }),
+        _ => Err("unsupported Tier-2 action".to_owned()),
     }
 }
 
@@ -275,10 +278,106 @@ pub(crate) fn normalize_name(name: &str) -> String {
     out
 }
 
-fn opt_str(args: &serde_json::Value, key: &str) -> Option<String> {
-    args.get(key)
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+fn parse_non_blank_str(key: &str, val: &serde_json::Value) -> Result<String, String> {
+    let Some(raw) = val.as_str() else {
+        return Err(format!("argument '{key}' must be a string"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("argument '{key}' must not be blank"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn req_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<String, String> {
+    let Some(val) = obj.get(key) else {
+        return Err(format!("missing required argument '{key}'"));
+    };
+    parse_non_blank_str(key, val)
+}
+
+fn req_str_any(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Result<String, String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+        {
+            return parse_non_blank_str(key, val);
+        }
+    }
+    Err(format!("missing required argument '{}'", keys[0]))
+}
+
+fn opt_str_checked(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    parse_non_blank_str(key, val).map(Some)
+}
+
+fn opt_str_any_checked(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    keys: &[&str],
+) -> Result<Option<String>, String> {
+    for &key in keys {
+        if let Some(val) = obj.get(key)
+            && !val.is_null()
+        {
+            return parse_non_blank_str(key, val).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn opt_description(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: impl FnOnce() -> String,
+) -> Result<String, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(default());
+    };
+    if val.is_null() {
+        return Ok(default());
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(format!("argument '{key}' must be a string"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Ok(default())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn req_u64(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<u64, String> {
+    let Some(val) = obj.get(key) else {
+        return Err(format!("missing required argument '{key}'"));
+    };
+    val.as_u64()
+        .ok_or_else(|| format!("argument '{key}' must be a non-negative integer"))
+}
+
+fn opt_u64(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u64>, String> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_u64()
+        .map(Some)
+        .ok_or_else(|| format!("argument '{key}' must be a non-negative integer"))
 }

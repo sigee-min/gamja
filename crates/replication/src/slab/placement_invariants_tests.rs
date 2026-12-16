@@ -5,16 +5,17 @@
 //! restart/failover (`K >= 4`) with zero residual staged shard data.
 
 use super::{
-    BlockTransport, ErasureProfile, LocalSlabShard, SLAB_STRIPE_ALIGN_BYTES, SegmentHeader,
-    ShardTransport, SlabConfig, SlabDescribePayload, SlabFabric, batch::with_before_commit_hook,
-    compaction::with_after_compaction_unpin_hook, format::SlabShardStripeFrame,
-    plan_placement_with_policy, stripe_commit::with_before_wal_commit_hook, wal::MetaWal,
+    BlockTransport, CasIndex, ErasureProfile, LocalSlabShard, SLAB_STRIPE_ALIGN_BYTES,
+    SegmentHeader, ShardTransport, SlabConfig, SlabDescribePayload, SlabFabric,
+    batch::with_before_commit_hook, compaction::with_after_compaction_unpin_hook,
+    format::SlabShardStripeFrame, plan_placement_with_policy,
+    stripe_commit::with_before_wal_commit_hook, wal::MetaWal,
 };
 use crate::placement_policy::placement_policy_from_record;
 use contracts::{
     controller::PlacementPolicyRecord,
     replication::{ErasurePolicy, ErasureScheme, ReplicaId},
-    slab::{ContentId, SlabId, SlabPort},
+    slab::{ContentId, ExtentPtr, SlabId, SlabPort},
 };
 use model::{Error, ErrorKind, Result};
 use parking_lot::{Condvar, Mutex};
@@ -1489,24 +1490,13 @@ fn multi_stripe_partial_append_unknown_outcome_and_delete_retry_recovery() -> Re
     Ok(())
 }
 
-/// Fill `wal` with valid no-op `OP_PIN` frames until even a single-entry append fails with
-/// `ResourceExhausted`, guaranteeing `OP_PENDING_DELETE_SLAB` cannot fit without a checkpoint.
-fn fill_wal_to_exhaustion(wal: &MetaWal) -> Result<()> {
-    let batches: [Vec<(ContentId, u64)>; 3] = [
-        (0..512u32)
-            .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-            .collect(),
-        (0..32u32)
-            .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-            .collect(),
-        vec![(ContentId::from_bytes(&0u32.to_be_bytes()), 1)],
-    ];
-    for pins in &batches {
+/// Fill `wal` with replay-valid `(OP_PIN, OP_RELEASE)` frames targeting a live extent until even
+/// a single-pair append fails with `ResourceExhausted`, guaranteeing `OP_PENDING_DELETE_SLAB`
+/// cannot fit without a checkpoint.
+fn fill_wal_to_exhaustion(wal: &MetaWal, cas: &CasIndex, live_ptr: ExtentPtr) -> Result<()> {
+    for pairs in [256usize, 16, 1] {
         loop {
-            match wal.apply_committed_stripes(
-                || Ok(((), Vec::new(), Vec::new(), pins.clone())),
-                |()| Ok(()),
-            ) {
+            match wal.append_pin_release_padding(cas, live_ptr, pairs) {
                 Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::ResourceExhausted => break,
                 Err(err) => return Err(err),
@@ -1801,8 +1791,12 @@ fn remote_only_abandoned_slabs_recover_from_durable_reservations_with_local_only
     let err = with_before_wal_commit_hook(
         move || {
             if !std::mem::replace(&mut filled, true) {
-                fill_wal_to_exhaustion(hook_fabric.wal.as_ref().expect("MetaWal attached"))
-                    .expect("fill MetaWal ring");
+                fill_wal_to_exhaustion(
+                    hook_fabric.wal.as_ref().expect("MetaWal attached"),
+                    hook_fabric.cas_index(),
+                    ptr_live,
+                )
+                .expect("fill MetaWal ring");
             }
         },
         || fabric.put(&structured_data(962, SLAB_STRIPE_ALIGN_BYTES)),

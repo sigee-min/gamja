@@ -325,22 +325,15 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
         assert!(!publish_ran.load(Ordering::SeqCst));
         assert_eq!(cas.refcount_of(uncommitted_ptr.content_id), None);
 
-        // 3. Fill the ring WAL until remaining free space is smaller than the next frame
-        // (while leaving enough slack for a subsequent embedded checkpoint), then attempt to
-        // commit `uncommitted_ptr`. The definite append failure must leave CAS untouched.
-        let filler_pins: Vec<(ContentId, u64)> = (0..512u32)
-            .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-            .collect();
-        let big_pins: Vec<(ContentId, u64)> = (0..2048u32)
-            .map(|i| (ContentId::from_bytes(&i.to_be_bytes()), 1))
-            .collect();
+        // 3. Fill the ring WAL with replay-valid `(OP_PIN, OP_RELEASE)` frames until remaining
+        // free space is smaller than the next frame (while leaving enough slack for a subsequent
+        // embedded checkpoint), then attempt to commit `uncommitted_ptr`. The definite append
+        // failure must leave CAS untouched.
+        let big_pins: Vec<(ContentId, u64)> = vec![(committed_ptr.content_id, 1); 2048];
         let slack = 64 * 1024u64;
         while wal.used_bytes().saturating_add(slack) < wal.capacity_bytes() {
-            wal.apply_committed_stripes(
-                || Ok(((), Vec::new(), Vec::new(), filler_pins.clone())),
-                |()| Ok(()),
-            )
-            .unwrap();
+            wal.append_pin_release_padding(&cas, committed_ptr, 256)
+                .unwrap();
         }
 
         let append_err = wal
@@ -367,7 +360,7 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
             .unwrap();
 
         // 5. Post-WAL publish_cas failure fences this WAL handle against further checkpoints
-        // or publications.
+        // or publications. Use a replay-valid pin targeting `committed_ptr`.
         let fence_err = wal
             .apply_committed_stripes(
                 || {
@@ -375,7 +368,7 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
                         (),
                         Vec::new(),
                         Vec::new(),
-                        vec![(ContentId::from_bytes(b"fence-dummy"), 1)],
+                        vec![(committed_ptr.content_id, 1)],
                     ))
                 },
                 |()| Err(Error::Conflict("simulated post-wal failure".into())),
@@ -395,7 +388,8 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
         assert_eq!(pub_err.kind(), ErrorKind::OutcomeUnknown);
     }
 
-    // Reopen from disk: committed extent survives, uncommitted extent is absent.
+    // Reopen from disk: committed extent (plus durably logged post-checkpoint pin) survives,
+    // uncommitted extent is absent.
     let transport2 = BlockTransport::new();
     let ring2 = transport2
         .open_or_format_disk(replica, &img, 32 << 20, "disk-0")
@@ -406,7 +400,7 @@ fn append_failure_does_not_publish_uncommitted_cas_across_checkpoint_and_reopen(
     let _wal_reopen =
         MetaWal::open_and_replay_ring(ring2, None, &dir_reopen, &cas_reopen, &pending_reopen)
             .unwrap();
-    assert_eq!(cas_reopen.refcount_of(committed_ptr.content_id), Some(1));
+    assert_eq!(cas_reopen.refcount_of(committed_ptr.content_id), Some(2));
     assert_eq!(cas_reopen.refcount_of(uncommitted_ptr.content_id), None);
 }
 
@@ -646,6 +640,138 @@ fn follower_imports_one_delta_base_edge_in_the_acquisition_frame() -> Result<()>
             assert_eq!(cas.refcount_of(base.content_id), None);
             assert_eq!(cas.refcount_of(ptr.content_id), None);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn replay_restores_exact_single_and_counted_pins_and_rejects_invalid_pin_targets() -> Result<()> {
+    use crate::slab::block_transport::BlockTransport;
+    use contracts::replication::ReplicaId;
+
+    let replica = ReplicaId([8; 16]);
+    let ptr = ExtentPtr {
+        content_id: ContentId::from_bytes(b"live-pin-target"),
+        slab_id: SlabId(77),
+        byte_offset: 0,
+        stored_len: 512,
+        raw_len: 4096,
+        codec: Codec::Zstd,
+        delta_base: None,
+    };
+
+    // 1. Valid single (`OP_PIN`) and counted (`OP_PIN_N`) pins replay with exact reference counts
+    // both directly from the incremental tail and across a checkpoint boundary.
+    {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("valid-pins.img");
+        {
+            let transport = BlockTransport::new();
+            let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let pending = Mutex::new(HashMap::new());
+            let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+
+            wal.apply_committed_stripes(
+                || Ok(((), Vec::new(), vec![(ptr, 1)], Vec::new())),
+                |()| {
+                    cas.register_slab_bytes(ptr.slab_id, 4096);
+                    cas.insert_live(ptr, None, 1)?;
+                    Ok(())
+                },
+            )?;
+            let (pinned1, vanished1) = wal.apply_pin_hits(&cas, &[(0, ptr.content_id, 1)])?;
+            assert_eq!(pinned1.len(), 1);
+            assert!(vanished1.is_empty());
+            let (pinned5, vanished5) = wal.apply_pin_hits(&cas, &[(0, ptr.content_id, 5)])?;
+            assert_eq!(pinned5.len(), 1);
+            assert!(vanished5.is_empty());
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(7));
+            assert_eq!(cas.slab_live_extents(ptr.slab_id), Some(7));
+        }
+
+        // Direct incremental replay without checkpointing.
+        {
+            let transport = BlockTransport::new();
+            let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let pending = Mutex::new(HashMap::new());
+            let wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(7));
+            assert_eq!(cas.slab_live_extents(ptr.slab_id), Some(7));
+
+            // Checkpoint, then apply another single + counted pin on top of the checkpoint.
+            wal.force_checkpoint(&dir_idx, &cas, &pending, None)?;
+            let _ = wal.apply_pins(&cas, &[ptr], false)?;
+            let _ = wal.apply_pin_hits(&cas, &[(0, ptr.content_id, 4)])?;
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(12));
+        }
+
+        // Replay checkpoint + post-checkpoint single and counted pins.
+        {
+            let transport = BlockTransport::new();
+            let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
+            let dir_idx = StripeDir::new();
+            let cas = CasIndex::new();
+            let pending = Mutex::new(HashMap::new());
+            let _wal = MetaWal::open_and_replay_ring(ring, None, &dir_idx, &cas, &pending)?;
+            assert_eq!(cas.refcount_of(ptr.content_id), Some(12));
+            assert_eq!(cas.slab_live_extents(ptr.slab_id), Some(12));
+        }
+    }
+
+    // 2. Invalid pin targets (missing extent, released extent, retired slab) must stop recovery
+    // with `ErrorKind::Corruption` for both single and counted pins.
+    let ghost_cid = ContentId::from_bytes(b"never-committed-extent");
+    let corrupt_cases: [(&str, Vec<WalOp>); 4] = [
+        ("missing-single-pin", vec![WalOp::Pin(ghost_cid, 1)]),
+        ("missing-counted-pin", vec![WalOp::Pin(ghost_cid, 4)]),
+        (
+            "released-extent-pin",
+            vec![
+                WalOp::CommitLive(ptr, 1),
+                WalOp::Release(ptr),
+                WalOp::Pin(ptr.content_id, 2),
+            ],
+        ),
+        (
+            "retired-slab-pin",
+            vec![
+                WalOp::CommitLive(ptr, 1),
+                WalOp::RetireSlab(ptr.slab_id),
+                WalOp::Pin(ptr.content_id, 1),
+            ],
+        ),
+    ];
+
+    for (label, ops) in corrupt_cases {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join(format!("{label}.img"));
+        {
+            let transport = BlockTransport::new();
+            let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
+            let frame = WalFrame { ops }.encode()?;
+            let payload = &frame[WAL_HEADER_BYTES..frame.len() - BLAKE3_TRAILER_LEN];
+            ring.append_frame(payload)?;
+        }
+        let transport = BlockTransport::new();
+        let ring = transport.open_or_format_disk(replica, &img, 32 << 20, "disk-0")?;
+        let err = MetaWal::open_and_replay_ring(
+            ring,
+            None,
+            &StripeDir::new(),
+            &CasIndex::new(),
+            &Mutex::new(HashMap::new()),
+        )
+        .err()
+        .expect("invalid pin target must stop WAL replay");
+        assert_eq!(
+            err.kind(),
+            ErrorKind::Corruption,
+            "case '{label}' expected Corruption, got {err:?}"
+        );
     }
     Ok(())
 }

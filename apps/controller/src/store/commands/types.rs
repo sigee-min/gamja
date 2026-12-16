@@ -140,6 +140,7 @@ impl fmt::Debug for StoredScimAuthConfig {
 /// `client_secret` in `Debug` and zeroizes it on `Drop`, plus `SamlExternalAuthConfig`) alongside controller-private `StoredScimAuthConfig` holding
 /// the BLAKE3 hash of the SCIM bearer token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StoredExternalAuthConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_decision: Option<contracts::ops::auth::PrimaryDecision>,
@@ -457,4 +458,113 @@ fn stored_auth_requires_persisted_keys() {
         &["oidc", "saml", "scim", "revision", "updated_at_ms"],
         &[],
     );
+}
+
+#[test]
+fn stored_external_auth_config_round_trips_and_rejects_unknown_fields() {
+    use contracts::ops::{
+        ExternalAuthBootstrapSecrets, ExternalAuthSection, OidcExternalAuthUpsertReq,
+        SamlExternalAuthUpsertReq, ScimExternalAuthUpsertReq,
+        auth::{PrimaryDecision, PrimaryTransition},
+    };
+
+    // 1. Default record preserves writer omissions (`primary_decision` and empty SCIM optionals).
+    let default_cfg = StoredExternalAuthConfig::default();
+    let default_val = serde_json::to_value(&default_cfg).unwrap();
+    let default_obj = default_val.as_object().unwrap();
+    assert!(!default_obj.contains_key("primary_decision"));
+    let scim_obj = default_obj["scim"].as_object().unwrap();
+    assert!(!scim_obj.contains_key("token_hash"));
+    assert!(!scim_obj.contains_key("token_masked"));
+    assert!(!scim_obj.contains_key("static_bearer_token"));
+    assert_eq!(
+        serde_json::from_value::<StoredExternalAuthConfig>(default_val.clone()).unwrap(),
+        default_cfg
+    );
+
+    // 2. Populated record produced through the public upsert contract round-trips faithfully.
+    let oidc_req = ControllerExternalAuthUpsertReq {
+        primary_decision: None,
+        expected_revision: 0,
+        change: ExternalAuthSection::Oidc(OidcExternalAuthUpsertReq {
+            enabled: true,
+            issuer_url: "https://idp.example.com".to_owned(),
+            client_id: "gamja-console".to_owned(),
+            client_secret: Some(SecretString::new("oidc-secret-value".to_owned())),
+            admin_claim: "groups".to_owned(),
+            admin_value: "admins".to_owned(),
+            ..OidcExternalAuthUpsertReq::default()
+        }),
+        bootstrap_secrets: None,
+    };
+    let current_rt = default_cfg.to_runtime_config();
+    let preview = oidc_req
+        .clone()
+        .merge(current_rt.clone(), 1_700_000_000_000)
+        .unwrap();
+    let intended = current_rt.primary_change(&preview).unwrap().unwrap();
+    let populated = default_cfg
+        .merge(
+            ControllerExternalAuthUpsertReq {
+                primary_decision: Some(PrimaryDecision::Commit(PrimaryTransition {
+                    id: "transition-id-000000000000000001".to_owned(),
+                    expected_revision: 0,
+                    intended,
+                })),
+                ..oidc_req
+            },
+            1_700_000_000_000,
+            true,
+        )
+        .unwrap()
+        .merge(
+            ControllerExternalAuthUpsertReq {
+                primary_decision: None,
+                expected_revision: 1,
+                change: ExternalAuthSection::Saml(SamlExternalAuthUpsertReq {
+                    enabled: true,
+                    idp_metadata_url: Some("https://idp.example.com/metadata.xml".to_owned()),
+                    idp_metadata_xml: None,
+                    sp_entity_id: Some("https://console.example.com/sp".to_owned()),
+                }),
+                bootstrap_secrets: None,
+            },
+            1_700_000_000_100,
+            true,
+        )
+        .unwrap()
+        .merge(
+            ControllerExternalAuthUpsertReq {
+                primary_decision: None,
+                expected_revision: 2,
+                change: ExternalAuthSection::Scim(ScimExternalAuthUpsertReq { enabled: true }),
+                bootstrap_secrets: Some(ExternalAuthBootstrapSecrets {
+                    oidc_client_secret: None,
+                    scim_static_bearer_token: Some(SecretString::new(
+                        "scim-bearer-token-1234".to_owned(),
+                    )),
+                }),
+            },
+            1_700_000_000_200,
+            true,
+        )
+        .unwrap();
+    let populated_val = serde_json::to_value(&populated).unwrap();
+    assert_eq!(
+        serde_json::from_value::<StoredExternalAuthConfig>(populated_val.clone()).unwrap(),
+        populated
+    );
+
+    // 3. Unknown top-level field is rejected on both default and populated persisted records.
+    for mut record in [default_val, populated_val] {
+        record
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected_field".to_owned(), serde_json::json!(true));
+        let err = serde_json::from_value::<StoredExternalAuthConfig>(record).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field rejection, got: {err}"
+        );
+    }
 }
