@@ -577,9 +577,6 @@ fn parse_u64_attr(item: &Item, attr: &str) -> std::result::Result<u64, String> {
 }
 
 #[cfg(test)]
-#[path = "../tests/support/deadline.rs"]
-mod deadline;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -590,12 +587,7 @@ mod tests {
     };
     use contracts::{
         events::EventSeverity,
-        table::{
-            AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-            CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemResp, PrepareTransactReq,
-            PrepareTransactResp, PutItemResp, QueryReq, QueryResp, TableMetricsSnapshot, TablePort,
-            TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
-        },
+        table::{DeleteItemReq, PutItemResp, ScanReq, TablePort, TableScanPort, TransactWriteReq},
     };
     use std::sync::{
         Arc,
@@ -607,10 +599,18 @@ mod tests {
         LoseReply,
     }
 
-    #[derive(Default)]
-    struct MockCasPlatformTable {
-        tables: Arc<contracts::test_support::MemTable>,
-        decision_ms: AtomicU64,
+    struct ManualClock(AtomicU64);
+    impl model::time::Clock for ManualClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
+
+    /// Thin fault-injection adapter over the canonical `TableEngine` + `volume::Store`.
+    struct AutopilotTableFixture {
+        _dir: tempfile::TempDir,
+        engine: Arc<table::engine::TableEngine>,
+        clock: Arc<ManualClock>,
         deny_ask: std::sync::atomic::AtomicBool,
         lose_ack: std::sync::atomic::AtomicBool,
         fail_audit_once: AtomicU64,
@@ -618,60 +618,149 @@ mod tests {
         delayed_policy: Mutex<Option<(TransactWriteReq, u64)>>,
         before_decision: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         before_policy_put: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-        items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
 
-    impl MockCasPlatformTable {
+    impl AutopilotTableFixture {
         fn new() -> Arc<Self> {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let clock = Arc::new(ManualClock(AtomicU64::new(1)));
+            let limits = volume::Limits::default();
+            let mut profile = volume::StoreRuntimeProfile::from_limits(&limits);
+            profile.decision_clock = Arc::clone(&clock) as Arc<dyn model::time::Clock>;
+            let group = volume::device::Group::create_image(
+                dir.path().join("autopilot-table.img"),
+                32 << 20,
+            )
+            .expect("create image");
+            let store = Arc::new(
+                volume::Store::new_with_profile(group, limits, &profile).expect("open store"),
+            );
+            let slab = Arc::new(contracts::test_support::ContentSlab::default());
+            let clk = Arc::clone(&clock);
+            let engine = Arc::new(
+                table::engine::TableEngine::new(store, slab)
+                    .with_clock(Arc::new(move || clk.0.load(Ordering::Acquire))),
+            );
             Arc::new(Self {
-                decision_ms: AtomicU64::new(1),
-                ..Self::default()
+                _dir: dir,
+                engine,
+                clock,
+                deny_ask: std::sync::atomic::AtomicBool::new(false),
+                lose_ack: std::sync::atomic::AtomicBool::new(false),
+                fail_audit_once: AtomicU64::new(0),
+                policy_fault: Mutex::new(None),
+                delayed_policy: Mutex::new(None),
+                before_decision: Mutex::new(None),
+                before_policy_put: Mutex::new(None),
             })
         }
 
-        fn client(self: &Arc<Self>) -> PlatformTableClient {
-            PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.tables.clone())
+        fn set_decision_ms(&self, ms: u64) {
+            self.clock.0.store(ms, Ordering::Release);
         }
 
-        fn item_key_str(item: &Item) -> String {
-            for k in [LEASE_PK_ATTR, STATE_PK_ATTR, AUDIT_PK_ATTR] {
-                if let Some(AttributeValue::S(v)) = item.get(k) {
-                    if let Some(AttributeValue::N(seq)) = item.get(AUDIT_SK_ATTR) {
-                        return format!("{v}#{seq}");
+        fn client(self: &Arc<Self>) -> PlatformTableClient {
+            PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.engine.clone())
+        }
+
+        fn get_state_row(&self, table_id: TableId, pk: &str) -> Option<Item> {
+            self.engine
+                .get_item(&GetItemReq {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String(pk.to_owned()),
+                        sk: None,
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                })
+                .expect("get_item")
+                .item
+        }
+
+        fn put_row(&self, table_id: TableId, item: Item) {
+            self.engine
+                .put_item(&PutItemReq {
+                    table_id,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .expect("put_item");
+        }
+
+        fn delete_state_row(&self, table_id: TableId, pk: &str) -> bool {
+            let existed = self.get_state_row(table_id, pk).is_some();
+            self.engine
+                .delete_item(&DeleteItemReq {
+                    table_id,
+                    key: TableKey {
+                        pk: KeyScalar::String(pk.to_owned()),
+                        sk: None,
+                    },
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .expect("delete_item");
+            existed
+        }
+
+        fn has_audit_row(&self, audit_table: TableId, stream: &str, seq: u64) -> bool {
+            self.engine
+                .get_item(&GetItemReq {
+                    table_id: audit_table,
+                    key: TableKey {
+                        pk: KeyScalar::String(stream.to_owned()),
+                        sk: Some(KeyScalar::Number(seq.to_string())),
+                    },
+                    consistent_read: true,
+                    projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
+                })
+                .expect("get_item")
+                .item
+                .is_some()
+        }
+
+        fn state_keys(&self, state_table: TableId) -> std::collections::BTreeSet<String> {
+            let mut out = std::collections::BTreeSet::new();
+            let mut start = None;
+            loop {
+                let page = self
+                    .engine
+                    .scan(&ScanReq {
+                        table_id: state_table,
+                        index_name: None,
+                        filter: None,
+                        projection_expr: None,
+                        expr_attr_names: BTreeMap::new(),
+                        consistent_read: true,
+                        limit: contracts::table::MAX_QUERY_LIMIT,
+                        exclusive_start_key: start,
+                        segment: 0,
+                        total_segments: 1,
+                    })
+                    .expect("scan");
+                for item in page.items {
+                    if let Some(AttributeValue::S(k)) = item.get(STATE_PK_ATTR) {
+                        out.insert(k.clone());
                     }
-                    return v.clone();
+                }
+                match page.last_evaluated_key {
+                    Some(k) => start = Some(k),
+                    None => break,
                 }
             }
-            String::new()
-        }
-
-        fn eval_condition(cond: &ConditionExpr, existing: Option<&Item>) -> bool {
-            let expr = cond.expression.as_str();
-            if matches!(
-                expr,
-                "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
-            ) {
-                return existing.is_none();
-            }
-            if expr
-                == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
-            {
-                let Some(ex) = existing else { return false };
-                return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
-                    && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                    && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
-                    && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
-            }
-            if expr == "holder_id = :me AND fence_epoch = :epoch" {
-                let Some(ex) = existing else { return false };
-                return ex.get("holder_id") == cond.expr_attr_values.get(":me")
-                    && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
-            }
-            deadline::condition(cond, existing)
+            out
         }
     }
 
-    impl TablePort for MockCasPlatformTable {
+    impl contracts::test_support::TestTablePort for AutopilotTableFixture {
+        fn delegate(&self) -> Option<&dyn TablePort> {
+            Some(self.engine.as_ref())
+        }
+
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
             if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
                 && self
@@ -681,39 +770,12 @@ mod tests {
             {
                 return Err(Error::backend_message("transient audit failure"));
             }
-            let mut guard = self.items.lock();
-            let k = (req.table_id, Self::item_key_str(&req.item));
-            if let Some(cond) = &req.condition
-                && !Self::eval_condition(cond, guard.get(&k))
-            {
-                return Err(Error::Conflict("ConditionalCheckFailedException".into()));
-            }
-            guard.insert(k, req.item.clone());
-            Ok(PutItemResp { attributes: None })
+            self.engine.put_item(req)
         }
-        fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
-            let pk = match &req.key.pk {
-                KeyScalar::String(s) => s.clone(),
-                _ => String::new(),
-            };
-            let item = self.items.lock().get(&(req.table_id, pk)).cloned();
-            Ok(GetItemResp { item })
-        }
-        fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
-            Err(Error::NotFound)
-        }
-        fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
-            Err(Error::NotFound)
-        }
-        fn query(&self, _: &QueryReq) -> Result<QueryResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_get(&self, _: &BatchGetReq) -> Result<BatchGetResp> {
-            Err(Error::NotFound)
-        }
-        fn batch_write(&self, _: &BatchWriteReq) -> Result<BatchWriteResp> {
-            Err(Error::NotFound)
-        }
+    }
+
+    impl TablePort for AutopilotTableFixture {
+        contracts::impl_table_port!();
         fn transact_write_before(
             &self,
             req: &contracts::table::TransactWriteReq,
@@ -744,14 +806,7 @@ mod tests {
             if self.deny_ask.swap(false, Ordering::AcqRel) {
                 return Err(Error::backend_message("rejected decision"));
             }
-            deadline::decide(
-                &mut self.items.lock(),
-                req,
-                before,
-                self.decision_ms.load(Ordering::Acquire),
-                Self::item_key_str,
-                Self::eval_condition,
-            )?;
+            self.engine.transact_write_before(req, before)?;
             if lose_reply {
                 return Err(Error::backend_message("policy reply lost"));
             }
@@ -759,21 +814,6 @@ mod tests {
                 return Err(Error::backend_message("lost decision acknowledgment"));
             }
             Ok(())
-        }
-        fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
-            Err(Error::NotFound)
-        }
-        fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
-            Err(Error::NotFound)
-        }
-        fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
-            Ok(())
-        }
-        fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
-            Ok(())
-        }
-        fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
-            Err(Error::NotFound)
         }
     }
 
@@ -790,7 +830,7 @@ mod tests {
     }
 
     fn replica(
-        table: &Arc<MockCasPlatformTable>,
+        table: &Arc<AutopilotTableFixture>,
         id: &str,
         mode: Tier2ApprovalMode,
     ) -> PlatformTableAutopilotStore {
@@ -802,7 +842,7 @@ mod tests {
     #[test]
     fn bootstrap_persists_config_once_and_preserves_operator_selection() {
         use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", Advisory);
         let t = now_ms();
         a.try_become_leader(t).unwrap();
@@ -818,7 +858,7 @@ mod tests {
 
     #[test]
     fn verification_never_extends_expiry_and_reacquisition_advances_epoch() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let leader = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
         leader.try_become_leader(100).unwrap();
         assert_eq!(leader.verify_lease_at(1099).unwrap(), 1);
@@ -842,7 +882,7 @@ mod tests {
     #[test]
     fn standby_waits_for_policy_and_takes_over_while_first_writer_is_paused() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", AutoApprove);
         let b = Arc::new(replica(&table, "b", ManualOnly));
         let standby = Arc::clone(&b);
@@ -867,7 +907,7 @@ mod tests {
     #[test]
     fn interrupted_bootstrap_can_be_completed_by_successor() {
         use Tier2ApprovalMode::{Advisory, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", Advisory);
         *table.policy_fault.lock() = Some(PolicyFault::Delay);
         assert!(a.try_become_leader(100).is_err());
@@ -885,13 +925,12 @@ mod tests {
     #[test]
     fn missing_initialized_policy_blocks_auto_approve_on_takeover_and_retry() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", AutoApprove);
         let t = u64::MAX - 10000;
         a.try_become_leader(t).unwrap();
         a.save_mode(ManualOnly).unwrap();
-        let key = (a.state_table, MODE_STATE_KEY.to_owned());
-        assert!(table.items.lock().remove(&key).is_some());
+        assert!(table.delete_state_row(a.state_table, MODE_STATE_KEY));
         let b = replica(&table, "b", AutoApprove);
         assert!(matches!(
             b.try_become_leader(t + 50).unwrap(),
@@ -903,36 +942,35 @@ mod tests {
             assert!(matches!(b.try_become_leader(at), Err(Error::Corruption(_))));
             assert_eq!(b.held_epoch(), None);
             assert!(b.load_mode().is_err());
-            assert!(!table.items.lock().contains_key(&key));
+            assert!(table.get_state_row(a.state_table, MODE_STATE_KEY).is_none());
         }
     }
 
     #[test]
     fn malformed_policy_cannot_be_reinitialized() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", ManualOnly);
         a.try_become_leader(100).unwrap();
-        let key = (a.state_table, MODE_STATE_KEY.to_owned());
-        table
-            .items
-            .lock()
-            .get_mut(&key)
-            .unwrap()
-            .insert("mode".into(), AttributeValue::Null);
+        let mut malformed = table.get_state_row(a.state_table, MODE_STATE_KEY).unwrap();
+        malformed.insert("mode".into(), AttributeValue::Null);
+        table.put_row(a.state_table, malformed);
         let b = replica(&table, "b", AutoApprove);
         assert!(matches!(
             b.try_become_leader(1101),
             Err(Error::Corruption(_))
         ));
         assert_eq!(b.held_epoch(), None);
-        assert_eq!(table.items.lock()[&key]["mode"], AttributeValue::Null);
+        assert_eq!(
+            table.get_state_row(a.state_table, MODE_STATE_KEY).unwrap()["mode"],
+            AttributeValue::Null
+        );
     }
 
     #[test]
     fn takeover_fences_verified_policy_write_before_put() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
         let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
         a.try_become_leader(now_ms()).unwrap();
@@ -954,7 +992,7 @@ mod tests {
     #[test]
     fn takeover_cannot_restore_selection_over_a_concurrent_acknowledged_write() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = PlatformTableAutopilotStore::open(table.client(), "a", 1000).unwrap();
         let b = Arc::new(PlatformTableAutopilotStore::open(table.client(), "b", 1000).unwrap());
         a.try_become_leader(now_ms()).unwrap();
@@ -964,12 +1002,10 @@ mod tests {
         let verified = a.verify_lease_at(now_ms()).unwrap();
         let mock = table.clone();
         *table.before_policy_put.lock() = Some(Box::new(move || {
-            let mut rows = mock.items.lock();
-            let row = rows
-                .get_mut(&(a.state_table, MODE_STATE_KEY.into()))
-                .unwrap();
-            assert_eq!(parse_u64_attr(row, "fence_epoch").unwrap(), verified);
+            let mut row = mock.get_state_row(a.state_table, MODE_STATE_KEY).unwrap();
+            assert_eq!(parse_u64_attr(&row, "fence_epoch").unwrap(), verified);
             row.insert("mode".into(), AttributeValue::S(ManualOnly.to_string()));
+            mock.put_row(a.state_table, row);
         }));
         assert!(b.try_become_leader(now_ms() + 2000).is_err());
         assert_eq!(b.held_epoch(), None);
@@ -979,15 +1015,11 @@ mod tests {
 
     #[test]
     fn audit_mirror_retries_from_first_failed_put_without_failing_snapshot() {
-        let mock = MockCasPlatformTable::new();
+        let mock = AutopilotTableFixture::new();
         let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
         store.try_become_leader(now_ms()).unwrap();
         let state = audit_state(1, 3);
-        let mirrored = |seq| {
-            mock.items
-                .lock()
-                .contains_key(&(store.audit_table, format!("{DEFAULT_AUDIT_STREAM}#{seq}")))
-        };
+        let mirrored = |seq| mock.has_audit_row(store.audit_table, DEFAULT_AUDIT_STREAM, seq);
         mock.fail_audit_once.store(2, Ordering::Relaxed);
         commit_snapshot(&store, &state);
         assert_eq!(store.load_engine_state().unwrap(), Some((1, state.clone())));
@@ -1019,7 +1051,7 @@ mod tests {
 
     #[test]
     fn audit_mirror_reports_eviction_even_if_first_retained_put_fails() {
-        let mock = MockCasPlatformTable::new();
+        let mock = AutopilotTableFixture::new();
         let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
         store.try_become_leader(now_ms()).unwrap();
         mock.fail_audit_once.store(1, Ordering::Relaxed);
@@ -1052,7 +1084,7 @@ mod tests {
 
     #[test]
     fn a6_platform_store_cas_lease_fences_standby_and_stale_leader_and_persists_cursor() {
-        let mock = MockCasPlatformTable::new();
+        let mock = AutopilotTableFixture::new();
         let r1 = PlatformTableAutopilotStore::open(mock.client(), "replica-1", 1_000).unwrap();
         let r2 = PlatformTableAutopilotStore::open(mock.client(), "replica-2", 1_000).unwrap();
 
@@ -1121,7 +1153,7 @@ mod tests {
 
     #[tokio::test]
     async fn a24_in_flight_ticket_persisted_before_tier2_rpc_prevents_reexecution_after_crash() {
-        let mock = MockCasPlatformTable::new();
+        let mock = AutopilotTableFixture::new();
         let store1 =
             Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
         assert_eq!(
@@ -1241,7 +1273,7 @@ mod tests {
         };
         let op = key("a", None);
         for assisted in [false, true] {
-            let table = MockCasPlatformTable::new();
+            let table = AutopilotTableFixture::new();
             let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
             let t = u64::MAX - 10000;
             a.try_become_leader(t).unwrap();
@@ -1275,7 +1307,7 @@ mod tests {
             assert_eq!(run(&mut restarted, op.clone()).unwrap(), answer);
             assert!(run(&mut restarted, key("a", Some(""))).is_err());
             let fence = restarted.test_ask_completion(key("b", None));
-            table.decision_ms.store(t + 1000, Ordering::Release);
+            table.set_decision_ms(t + 1000);
             let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
             b.try_become_leader(t + 1000).unwrap();
             assert!(restarted.commit_ask(fence).is_err());
@@ -1320,7 +1352,7 @@ mod tests {
 
     struct InspectEffect {
         store: Arc<PlatformTableAutopilotStore>,
-        table: Arc<MockCasPlatformTable>,
+        table: Arc<AutopilotTableFixture>,
         calls: AtomicUsize,
         fault: Fault,
     }
@@ -1349,10 +1381,7 @@ mod tests {
                 assert_eq!(&records[0].action, action);
                 match self.fault {
                     Fault::Reply => return Err("reply lost".into()),
-                    Fault::Terminal => self
-                        .table
-                        .decision_ms
-                        .store(u64::MAX - 9000, Ordering::Release),
+                    Fault::Terminal => self.table.set_decision_ms(u64::MAX - 9000),
                     _ => {}
                 }
                 Ok(serde_json::json!({}))
@@ -1394,7 +1423,7 @@ mod tests {
             Fault::Terminal,
             Fault::Cursor,
         ] {
-            let table = MockCasPlatformTable::new();
+            let table = AutopilotTableFixture::new();
             let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
             let t = u64::MAX - 10000;
             a.try_become_leader(t).unwrap();
@@ -1421,7 +1450,7 @@ mod tests {
             let result = engine.prepare_event(alert.clone(), Some((42, 43))).await;
             assert_eq!(result.is_ok(), fault == Fault::Cursor, "{fault:?}");
             if fault == Fault::Cursor {
-                table.decision_ms.store(t + 1000, Ordering::Release);
+                table.set_decision_ms(t + 1000);
                 assert!(
                     a.commit(&a.capture_cursor(Some(42)).unwrap(), StateWrite::Cursor(43))
                         .is_err()
@@ -1469,7 +1498,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_event_and_rejection_writes_do_not_suppress_redelivery() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let t = u64::MAX - 10000;
         let mut last = String::new();
         for (i, holder) in ["a", "b", "c"].iter().enumerate() {
@@ -1479,7 +1508,7 @@ mod tests {
             let mut engine = durable_engine(&store);
             match i {
                 0 => {
-                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    table.set_decision_ms(at + 1000);
                     assert!(
                         engine
                             .prepare_event(incident(), Some((1, 2)))
@@ -1494,7 +1523,7 @@ mod tests {
                         .await
                         .unwrap();
                     last = engine.pending_cards()[0].card_id.clone();
-                    table.decision_ms.store(at + 1000, Ordering::Release);
+                    table.set_decision_ms(at + 1000);
                     assert!(engine.reject_card(&last, "op", "no", 1).is_err());
                 }
                 _ => {
@@ -1508,7 +1537,7 @@ mod tests {
     #[tokio::test]
     async fn resolved_cards_restore_byte_capacity_oldest_first_across_restart() {
         use ApprovalCardStatus::*;
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         store.try_become_leader(u64::MAX - 10000).unwrap();
         let mut template = durable_engine(&store)
@@ -1566,7 +1595,7 @@ mod tests {
 
     #[tokio::test]
     async fn transitioned_card_using_reserve_allows_small_admission() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         store.try_become_leader(u64::MAX - 10000).unwrap();
         let mut card = durable_engine(&store)
@@ -1607,7 +1636,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_pending_backlog_rejects_admission_but_allows_resolution() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         store.try_become_leader(u64::MAX - 10000).unwrap();
         let mut state = PersistedEngineState::default();
@@ -1650,15 +1679,16 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_requires_digest_on_restore_reservation_and_publish() {
         use crate::engine::outbox::{Event, Outcome};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         store.try_become_leader(u64::MAX - 10000).unwrap();
         assert!(store.load_engine_state().unwrap().is_none());
         let first = durable_engine(&store).decide_now(incident()).await.unwrap();
         assert_eq!(first.blocked_cards[0].card_id, "card-000001");
         let (revision, state) = store.load_engine_state().unwrap().unwrap();
-        let key = (store.state_table, ENGINE_STATE_KEY.to_owned());
-        let original = table.items.lock()[&key].clone();
+        let original = table
+            .get_state_row(store.state_table, ENGINE_STATE_KEY)
+            .unwrap();
         let fence = store.capture(revision).unwrap();
         let event = Event {
             stream: "stream".into(),
@@ -1676,7 +1706,7 @@ mod tests {
                     AttributeValue::B(serde_json::to_vec(&state).unwrap()),
                 );
             }
-            table.items.lock().insert(key.clone(), invalid.clone());
+            table.put_row(store.state_table, invalid.clone());
             assert!(store.load_engine_state().unwrap_err().contains("digest"));
             assert!(
                 store
@@ -1690,9 +1720,14 @@ mod tests {
                     .unwrap_err()
                     .contains("digest")
             );
-            assert_eq!(table.items.lock()[&key], invalid);
+            assert_eq!(
+                table
+                    .get_state_row(store.state_table, ENGINE_STATE_KEY)
+                    .unwrap(),
+                invalid
+            );
         }
-        table.items.lock().insert(key, original);
+        table.put_row(store.state_table, original);
         let second = durable_engine(&store).decide_now(incident()).await.unwrap();
         assert_eq!(second.blocked_cards[0].card_id, "card-000002");
         assert_eq!(
@@ -1703,7 +1738,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_backlog_survives_crash_takeover_and_resolution() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         let t = u64::MAX - 10000;
         a.try_become_leader(t).unwrap();
@@ -1719,7 +1754,6 @@ mod tests {
             ..Default::default()
         };
         state.cards[0].evidence_summary = "x".repeat(4 * 1024 * 1024);
-        let key = (a.state_table, ENGINE_STATE_KEY.to_owned());
         commit_snapshot(&a, &state);
         let stale = a.capture(2).unwrap();
         let committed = state.clone();
@@ -1730,10 +1764,9 @@ mod tests {
         assert_eq!(a.load_engine_state().unwrap().unwrap().1, committed);
         assert!(
             table
-                .items
-                .lock()
-                .keys()
-                .any(|(_, k)| k.starts_with("record/"))
+                .state_keys(a.state_table)
+                .iter()
+                .any(|k| k.starts_with("record/"))
         );
         let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
         b.try_become_leader(t + 1000).unwrap();
@@ -1787,40 +1820,39 @@ mod tests {
             restored.approval_cards()[1].status,
             ApprovalCardStatus::Rejected
         );
-        let mut rows = table.items.lock();
         assert_eq!(
-            rows[&(c.state_table, "engine-staging".into())]["payload"],
+            table
+                .get_state_row(c.state_table, "engine-staging")
+                .unwrap()["payload"],
             AttributeValue::B(b"[]".to_vec())
         );
-        let live = PlatformTableAutopilotStore::committed_keys(&rows[&key]).unwrap();
-        let actual = rows
-            .keys()
-            .filter(|(id, k)| *id == c.state_table && k.starts_with("record/"))
-            .map(|(_, k)| k.clone())
+        let live = PlatformTableAutopilotStore::committed_keys(
+            &table
+                .get_state_row(c.state_table, ENGINE_STATE_KEY)
+                .unwrap(),
+        )
+        .unwrap();
+        let actual = table
+            .state_keys(c.state_table)
+            .into_iter()
+            .filter(|k| k.starts_with("record/"))
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(actual, live, "missing or orphaned chunks after takeover");
-        let row = rows
-            .keys()
-            .find(|(_, k)| k.starts_with("record/"))
-            .unwrap()
-            .clone();
-        rows.remove(&row);
-        drop(rows);
+        let row = actual.iter().next().unwrap().clone();
+        assert!(table.delete_state_row(c.state_table, &row));
         assert!(c.load_engine_state().is_err());
     }
 
     #[test]
     fn paused_commit_expires_without_takeover_and_renewal_requires_fresh_capture() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
         let t = u64::MAX - 10000;
         store.try_become_leader(t).unwrap();
         let old = store.capture(0).unwrap();
         let state = audit_state(1, 2);
         let clock = table.clone();
-        *table.before_decision.lock() = Some(Box::new(move || {
-            clock.decision_ms.store(t + 1000, Ordering::Release)
-        }));
+        *table.before_decision.lock() = Some(Box::new(move || clock.set_decision_ms(t + 1000)));
         assert!(store.commit(&old, StateWrite::Snapshot(&state)).is_err());
         assert_eq!(store.load_engine_state().unwrap(), None);
         assert_eq!(store.audit_mirror_diagnostics().head, 0);
@@ -1841,7 +1873,7 @@ mod tests {
 
     #[test]
     fn competing_revisions_and_takeover_before_successor_save_preserve_audit() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = replica(&table, "a", Tier2ApprovalMode::ManualOnly);
         let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
         let t = u64::MAX - 10000;
@@ -1865,17 +1897,12 @@ mod tests {
         );
         assert_eq!(b.load_engine_state().unwrap(), Some((1, state)));
         assert_eq!(a.audit_mirror_diagnostics().head, 2);
-        assert!(
-            !table
-                .items
-                .lock()
-                .contains_key(&(a.audit_table, "default#3".into()))
-        );
+        assert!(!table.has_audit_row(a.audit_table, DEFAULT_AUDIT_STREAM, 3));
     }
 
     #[tokio::test]
     async fn lost_ack_after_timely_rejection_recovers_decision_and_chain() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::ManualOnly));
         let t = u64::MAX - 10000;
         a.try_become_leader(t).unwrap();
@@ -1884,12 +1911,12 @@ mod tests {
             .card_id
             .clone();
         let before = engine.audit_log().head_hash().to_owned();
-        table.decision_ms.store(t + 999, Ordering::Release);
+        table.set_decision_ms(t + 999);
         table.lose_ack.store(true, Ordering::Release);
         assert!(engine.reject_card(&id, "operator", "dismiss", 1).is_err());
         assert_eq!(engine.audit_log().head_hash(), before);
         assert_eq!(engine.policy_epoch(), None);
-        table.decision_ms.store(t + 1000, Ordering::Release);
+        table.set_decision_ms(t + 1000);
         let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::ManualOnly));
         b.try_become_leader(t + 1000).unwrap();
         let restored = durable_engine(&b);
@@ -1908,7 +1935,7 @@ mod tests {
             Tier2ApprovalMode::ManualOnly,
             Tier2ApprovalMode::AutoApprove,
         ] {
-            let table = MockCasPlatformTable::new();
+            let table = AutopilotTableFixture::new();
             let a = Arc::new(replica(&table, "a", mode));
             let b = Arc::new(replica(&table, "b", mode));
             a.try_become_leader(u64::MAX - 10000).unwrap();
@@ -1971,7 +1998,7 @@ mod tests {
 
     #[tokio::test]
     async fn last_slot_survives_replay_restart_and_takeover() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
         let t = u64::MAX - 10000;
         a.try_become_leader(t).unwrap();
@@ -2038,7 +2065,7 @@ mod tests {
 
     #[tokio::test]
     async fn legacy_consumption_is_unknown_until_a_full_window_passes() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
         a.try_become_leader(u64::MAX - 10000).unwrap();
         commit_snapshot(&a, &PersistedEngineState::default());
@@ -2060,7 +2087,7 @@ mod tests {
     #[tokio::test]
     async fn reservation_follows_the_fenced_decision_even_on_lost_ack() {
         for lost_ack in [false, true] {
-            let table = MockCasPlatformTable::new();
+            let table = AutopilotTableFixture::new();
             let a = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
             let t = u64::MAX - 10000;
             a.try_become_leader(t).unwrap();
@@ -2069,7 +2096,7 @@ mod tests {
             if lost_ack {
                 table.lose_ack.store(true, Ordering::Release);
             } else {
-                table.decision_ms.store(t + 1000, Ordering::Release);
+                table.set_decision_ms(t + 1000);
             }
             assert!(engine.commit_decide(plan.approving_review()).await.is_err());
             let b = Arc::new(replica(&table, "b", Tier2ApprovalMode::AutoApprove));
@@ -2092,7 +2119,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_review_cannot_follow_same_holder_into_reacquired_epoch() {
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", Tier2ApprovalMode::AutoApprove));
         let t = u64::MAX - 10000;
         store.try_become_leader(t).unwrap();
@@ -2123,7 +2150,7 @@ mod tests {
     #[tokio::test]
     async fn lost_policy_reply_blocks_auto_review_until_same_holder_reacquires_and_reloads() {
         use Tier2ApprovalMode::{AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", AutoApprove));
         store.try_become_leader(now_ms()).unwrap();
         let mut engine = durable_engine(&store);
@@ -2172,7 +2199,7 @@ mod tests {
     #[test]
     fn delayed_policy_write_cannot_overwrite_later_acknowledged_selection() {
         use Tier2ApprovalMode::{Advisory, AutoApprove, ManualOnly};
-        let table = MockCasPlatformTable::new();
+        let table = AutopilotTableFixture::new();
         let store = Arc::new(replica(&table, "a", ManualOnly));
         store.try_become_leader(now_ms()).unwrap();
         let mut engine = durable_engine(&store);
@@ -2194,7 +2221,7 @@ mod tests {
 
     #[tokio::test]
     async fn audit_checkpoint_persists_across_eviction_and_rejects_tamper_on_restart() {
-        let mock = MockCasPlatformTable::new();
+        let mock = AutopilotTableFixture::new();
         let store1 =
             Arc::new(PlatformTableAutopilotStore::open(mock.client(), "ap-1", 10_000).unwrap());
         store1.try_become_leader(now_ms()).unwrap();

@@ -76,6 +76,14 @@ pub struct ConsoleCluster {
 
 impl ConsoleCluster {
     pub fn start(cluster_id: &str, id_byte: u8) -> Result<Self> {
+        Self::start_with_agent_config(cluster_id, id_byte, |_| {})
+    }
+
+    pub fn start_with_agent_config(
+        cluster_id: &str,
+        id_byte: u8,
+        configure_agent: impl FnOnce(&mut gamja_agent::AgentConfig),
+    ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let (ctrl_cfg, ca, ctrl_seed) = prepare(&dir, cluster_id, "ctrl-1", id_byte)?;
         let controller = ControllerNode::start(ctrl_cfg)?;
@@ -97,6 +105,7 @@ impl ConsoleCluster {
             ))
             .unwrap(),
         );
+        configure_agent(&mut cfg);
         let agent = AgentNode::start(cfg)?;
         for shard in agent.microstore_router().shards().iter() {
             shard.runtime().read_fence()?;
@@ -434,6 +443,7 @@ pub async fn forward_controller_req(
 pub struct ConsoleSession {
     client: HttpClient,
     target_base: String,
+    user_base: Option<String>,
     origin: String,
     cookie: Option<String>,
     csrf: Option<String>,
@@ -442,6 +452,19 @@ pub struct ConsoleSession {
 }
 
 impl ConsoleSession {
+    pub fn with_user_addr(mut self, user_addr: SocketAddr) -> Self {
+        self.user_base = Some(format!("https://{user_addr}"));
+        self
+    }
+
+    pub fn cookie(&self) -> Option<&str> {
+        self.cookie.as_deref()
+    }
+
+    pub fn csrf(&self) -> Option<&str> {
+        self.csrf.as_deref()
+    }
+
     pub fn from_sts(
         client: HttpClient,
         target_addr: SocketAddr,
@@ -452,6 +475,7 @@ impl ConsoleSession {
         Self {
             client,
             target_base: format!("https://{target_addr}"),
+            user_base: None,
             origin: origin.to_owned(),
             cookie: None,
             csrf: None,
@@ -496,6 +520,7 @@ impl ConsoleSession {
         Ok(Self {
             client,
             target_base: format!("https://{admin_addr}"),
+            user_base: None,
             origin: origin.to_owned(),
             cookie: Some(cookie),
             csrf: Some(body["csrf_token"].as_str().unwrap().to_owned()),
@@ -511,7 +536,16 @@ impl ConsoleSession {
         extra_headers: &[(&str, &str)],
         body: Option<&Value>,
     ) -> Result<HttpResponse> {
-        let mut req = HttpRequest::new(method, format!("{}{path}", self.target_base))
+        let base = if (path.starts_with("/console/api/user/")
+            || path.starts_with("/console/user/")
+            || path.starts_with("/auth/v1/denials/"))
+            && let Some(ref user_base) = self.user_base
+        {
+            user_base
+        } else {
+            &self.target_base
+        };
+        let mut req = HttpRequest::new(method, format!("{base}{path}"))
             .header("x-forwarded-proto", "https")
             .map_err(Error::backend)?;
         if let Some(ref ak) = self.access_key_id {

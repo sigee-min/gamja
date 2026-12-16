@@ -19,11 +19,10 @@ use contracts::{
     },
     routing::{OwnerEpoch, OwnerMap, ShardId},
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
-        CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeyScalar,
-        PlatformTableClient, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
-        QueryReq, QueryResp, TableId, TableKey, TableMetricsSnapshot, TablePort,
-        TransactWriteAction, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        AttributeValue, ConditionExpr, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
+        KeyScalar, PlatformTableClient, PutItemReq, PutItemResp, QueryReq, QueryResp, ReturnValues,
+        TableId, TableKey, TableName, TablePort, TransactWriteAction, TransactWriteReq,
+        TransactWriteResp,
     },
 };
 use csi::controller_server::Controller as _;
@@ -49,10 +48,10 @@ struct TableRpcCounts {
     transact_write: usize,
 }
 
-#[derive(Default)]
-struct MockCsiPlatformTable {
-    tables: Arc<contracts::test_support::MemTable>,
-    items: Mutex<BTreeMap<(TableId, String, String), Item>>,
+/// Thin counting and fault-injection adapter over the canonical `TableEngine`.
+struct CsiTableFixture {
+    _dir: tempfile::TempDir,
+    engine: Arc<table::engine::TableEngine>,
     get_item_calls: AtomicUsize,
     witness_get_calls: AtomicUsize,
     query_calls: AtomicUsize,
@@ -65,9 +64,28 @@ struct MockCsiPlatformTable {
     fail_get_item: AtomicBool,
 }
 
-impl MockCsiPlatformTable {
+impl CsiTableFixture {
     fn new() -> Arc<Self> {
-        Arc::default()
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group = volume::device::Group::create_image(dir.path().join("csi-table.img"), 64 << 20)
+            .expect("create image");
+        let store = Arc::new(volume::Store::new(group, Limits::default()).expect("open store"));
+        let slab = Arc::new(contracts::test_support::MemSlab::default());
+        let engine = Arc::new(table::engine::TableEngine::new(store, slab));
+        Arc::new(Self {
+            _dir: dir,
+            engine,
+            get_item_calls: AtomicUsize::new(0),
+            witness_get_calls: AtomicUsize::new(0),
+            query_calls: AtomicUsize::new(0),
+            put_item_calls: AtomicUsize::new(0),
+            delete_item_calls: AtomicUsize::new(0),
+            transact_write_calls: AtomicUsize::new(0),
+            fail_put_after_commit_countdown: AtomicUsize::new(0),
+            fail_transact_after_commit: AtomicBool::new(false),
+            fail_get_after_write_fault: AtomicBool::new(false),
+            fail_get_item: AtomicBool::new(false),
+        })
     }
 
     fn fail_put_after_commit_on(&self, nth: usize, also_fail_reads: bool) {
@@ -105,27 +123,47 @@ impl MockCsiPlatformTable {
     }
 
     fn volume_table_id(&self) -> TableId {
-        use contracts::table::{PartitionDirectoryPort, TableName};
-        self.tables
+        self.engine
             .get_table_schema_by_name(&TableName::parse("_gamja.csi.volumes").unwrap())
             .expect("csi volumes table exists")
             .id
     }
 
     fn has_volume(&self, cluster: &[u8; 16], volume_id: &str) -> bool {
-        let table_id = self.volume_table_id();
-        let pk = config::hex(*cluster);
-        let sk = format!("volume/{volume_id}");
-        self.items.lock().unwrap().contains_key(&(table_id, pk, sk))
+        let key = TableKey {
+            pk: KeyScalar::String(config::hex(*cluster)),
+            sk: Some(KeyScalar::String(format!("volume/{volume_id}"))),
+        };
+        self.engine
+            .get_item(&GetItemReq {
+                table_id: self.volume_table_id(),
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .expect("get_item")
+            .item
+            .is_some()
     }
 
     fn mutate_volume(&self, cluster: &[u8; 16], volume_id: &str, f: impl FnOnce(&mut Volume)) {
         let table_id = self.volume_table_id();
-        let pk = config::hex(*cluster);
-        let sk = format!("volume/{volume_id}");
-        let mut guard = self.items.lock().unwrap();
-        let item = guard
-            .get_mut(&(table_id, pk, sk))
+        let key = TableKey {
+            pk: KeyScalar::String(config::hex(*cluster)),
+            sk: Some(KeyScalar::String(format!("volume/{volume_id}"))),
+        };
+        let mut item = self
+            .engine
+            .get_item(&GetItemReq {
+                table_id,
+                key,
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })
+            .expect("get_item")
+            .item
             .expect("volume record exists");
         let Some(AttributeValue::B(bytes)) = item.get("payload") else {
             panic!("missing volume payload");
@@ -136,6 +174,14 @@ impl MockCsiPlatformTable {
             "payload".to_owned(),
             AttributeValue::B(serde_json::to_vec(&volume).expect("serialize volume")),
         );
+        self.engine
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .expect("put_item");
     }
 
     fn reset_counts(&self) {
@@ -169,56 +215,33 @@ impl MockCsiPlatformTable {
         let pk = config::hex(*cluster);
         let sk = format!("published-owner/{volume_id}/{lane}");
         let item = BTreeMap::from([
-            ("cluster_id".to_owned(), AttributeValue::S(pk.clone())),
-            ("record_key".to_owned(), AttributeValue::S(sk.clone())),
+            ("cluster_id".to_owned(), AttributeValue::S(pk)),
+            ("record_key".to_owned(), AttributeValue::S(sk)),
             ("payload".to_owned(), AttributeValue::B(payload)),
         ]);
-        self.items.lock().unwrap().insert((table_id, pk, sk), item);
+        self.engine
+            .put_item(&PutItemReq {
+                table_id,
+                item,
+                condition: None,
+                return_values: ReturnValues::None,
+            })
+            .expect("put witness");
     }
 
     fn client(self: &Arc<Self>) -> PlatformTableClient {
-        PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.tables.clone())
-    }
-
-    fn item_pk_sk(item: &Item) -> (String, String) {
-        let pk = match item.get("cluster_id") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let sk = match item.get("record_key").or_else(|| item.get("snapshot_id")) {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => String::new(),
-        };
-        (pk, sk)
-    }
-
-    fn key_pk_sk(key: &TableKey) -> (String, String) {
-        let pk = match &key.pk {
-            KeyScalar::String(s) => s.clone(),
-            _ => String::new(),
-        };
-        let sk = match &key.sk {
-            Some(KeyScalar::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        (pk, sk)
+        PlatformTableClient::new(Arc::clone(self) as Arc<dyn TablePort>, self.engine.clone())
     }
 }
 
-impl TablePort for MockCsiPlatformTable {
+impl contracts::test_support::TestTablePort for CsiTableFixture {
+    fn delegate(&self) -> Option<&dyn TablePort> {
+        Some(self.engine.as_ref())
+    }
+
     fn put_item(&self, req: &PutItemReq) -> model::Result<PutItemResp> {
         self.put_item_calls.fetch_add(1, Ordering::AcqRel);
-        let mut guard = self.items.lock().unwrap();
-        let (pk, sk) = Self::item_pk_sk(&req.item);
-        let key = (req.table_id, pk, sk);
-        if let Some(cond) = &req.condition
-            && cond.expression == "attribute_not_exists(cluster_id)"
-            && guard.contains_key(&key)
-        {
-            return Err(Error::Conflict("ConditionalCheckFailedException".into()));
-        }
-        guard.insert(key, req.item.clone());
-        drop(guard);
+        let resp = self.engine.put_item(req)?;
         if self.should_fail_put_after_commit() {
             if self
                 .fail_get_after_write_fault
@@ -228,7 +251,7 @@ impl TablePort for MockCsiPlatformTable {
             }
             return Err(Error::OutcomeUnknown("RPC reply was interrupted".into()));
         }
-        Ok(PutItemResp { attributes: None })
+        Ok(resp)
     }
 
     fn get_item(&self, req: &GetItemReq) -> model::Result<GetItemResp> {
@@ -236,112 +259,26 @@ impl TablePort for MockCsiPlatformTable {
         if self.fail_get_item.load(Ordering::Acquire) {
             return Err(Error::backend_message("table read unavailable"));
         }
-        let (pk, sk) = Self::key_pk_sk(&req.key);
-        if sk.starts_with("published-owner/") {
+        if matches!(&req.key.sk, Some(KeyScalar::String(sk)) if sk.starts_with("published-owner/"))
+        {
             self.witness_get_calls.fetch_add(1, Ordering::AcqRel);
         }
-        let item = self
-            .items
-            .lock()
-            .unwrap()
-            .get(&(req.table_id, pk, sk))
-            .cloned();
-        Ok(GetItemResp { item })
-    }
-
-    fn update_item(&self, _: &UpdateItemReq) -> model::Result<UpdateItemResp> {
-        Err(Error::NotFound)
+        self.engine.get_item(req)
     }
 
     fn delete_item(&self, req: &DeleteItemReq) -> model::Result<DeleteItemResp> {
         self.delete_item_calls.fetch_add(1, Ordering::AcqRel);
-        let (pk, sk) = Self::key_pk_sk(&req.key);
-        self.items.lock().unwrap().remove(&(req.table_id, pk, sk));
-        Ok(DeleteItemResp { attributes: None })
+        self.engine.delete_item(req)
     }
 
     fn query(&self, req: &QueryReq) -> model::Result<QueryResp> {
         self.query_calls.fetch_add(1, Ordering::AcqRel);
-        let cid = match req.key_condition.expr_attr_values.get(":cid") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let pfx = match req.key_condition.expr_attr_values.get(":pfx") {
-            Some(AttributeValue::S(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let after_sk = req.exclusive_start_key.as_ref().and_then(|k| match &k.sk {
-            Some(KeyScalar::String(s)) => Some(s.as_str()),
-            _ => None,
-        });
-        let guard = self.items.lock().unwrap();
-        let matched: Vec<(String, Item)> = guard
-            .iter()
-            .filter(|((tid, pk, sk), _)| {
-                *tid == req.table_id
-                    && pk == &cid
-                    && sk.starts_with(&pfx)
-                    && after_sk.is_none_or(|start| sk.as_str() > start)
-            })
-            .map(|((_, _, sk), item)| (sk.clone(), item.clone()))
-            .collect();
-        let limit = if req.limit == 0 {
-            usize::MAX
-        } else {
-            req.limit
-        };
-        let has_more = matched.len() > limit;
-        let page: Vec<(String, Item)> = matched.into_iter().take(limit).collect();
-        let last_evaluated_key = if has_more {
-            page.last().map(|(sk, _)| TableKey {
-                pk: KeyScalar::String(cid.clone()),
-                sk: Some(KeyScalar::String(sk.clone())),
-            })
-        } else {
-            None
-        };
-        let items: Vec<Item> = page.into_iter().map(|(_, item)| item).collect();
-        let scanned_count = items.len();
-        Ok(QueryResp {
-            items,
-            scanned_count,
-            last_evaluated_key,
-        })
-    }
-
-    fn batch_get(&self, _: &BatchGetReq) -> model::Result<BatchGetResp> {
-        Err(Error::NotFound)
-    }
-
-    fn batch_write(&self, _: &BatchWriteReq) -> model::Result<BatchWriteResp> {
-        Err(Error::NotFound)
+        self.engine.query(req)
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> model::Result<TransactWriteResp> {
         self.transact_write_calls.fetch_add(1, Ordering::AcqRel);
-        let mut guard = self.items.lock().unwrap();
-        for action in &req.items {
-            match action.as_ref() {
-                TransactWriteAction::Put {
-                    table_id,
-                    item,
-                    condition: _,
-                } => {
-                    let (pk, sk) = Self::item_pk_sk(item);
-                    guard.insert((*table_id, pk, sk), item.clone());
-                }
-                TransactWriteAction::Delete {
-                    table_id,
-                    key,
-                    condition: _,
-                } => {
-                    let (pk, sk) = Self::key_pk_sk(key);
-                    guard.remove(&(*table_id, pk, sk));
-                }
-                _ => return Err(Error::InvalidArgument("unsupported transact action".into())),
-            }
-        }
-        drop(guard);
+        let resp = self.engine.transact_write(req)?;
         if self
             .fail_transact_after_commit
             .swap(false, Ordering::AcqRel)
@@ -354,25 +291,10 @@ impl TablePort for MockCsiPlatformTable {
             }
             return Err(Error::OutcomeUnknown("RPC reply was interrupted".into()));
         }
-        Ok(TransactWriteResp { committed_at_ms: 0 })
-    }
-
-    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> model::Result<PrepareTransactResp> {
-        Err(Error::NotFound)
-    }
-
-    fn commit_transact(&self, _: &CommitTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn abort_transact(&self, _: &AbortTransactReq) -> model::Result<()> {
-        Ok(())
-    }
-
-    fn table_metrics(&self, _: TableId) -> model::Result<TableMetricsSnapshot> {
-        Err(Error::NotFound)
+        Ok(resp)
     }
 }
+contracts::impl_table_port!(CsiTableFixture);
 
 struct BlockRoute {
     owner_epoch: OwnerEpoch,
@@ -621,7 +543,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
     };
     let (cluster, mock_tables, power_off) = (
         [4; 16],
-        MockCsiPlatformTable::new(),
+        CsiTableFixture::new(),
         Arc::new(AtomicBool::new(false)),
     );
     let now = pki::now_secs();
@@ -995,7 +917,7 @@ fn relocated_stripe_keeps_its_data_and_previous_grant_stays_fenced() -> model::R
             node: node.clone(),
             generation: old_g.generation,
         };
-        let (mock_tables, cluster) = (MockCsiPlatformTable::new(), [9; 16]);
+        let (mock_tables, cluster) = (CsiTableFixture::new(), [9; 16]);
         let att = if live {
             Attachment::Active(node.clone())
         } else {
@@ -1215,7 +1137,7 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
         lose_finish: AtomicBool::new(true),
     });
     let dst_port: Arc<dyn BlockAdmin> = Interrupt::new(next.clone(), false, true);
-    let (mock_tables, cluster) = (MockCsiPlatformTable::new(), [9; 16]);
+    let (mock_tables, cluster) = (CsiTableFixture::new(), [9; 16]);
     PlatformTableCsiStore::open(mock_tables.client(), &cluster)?.save(&mk_vol(
         &vid,
         "managed-lane",
@@ -1352,7 +1274,7 @@ async fn concurrent_create_volume_overlaps_distinct_volumes_and_rejects_same_vol
     let a = open_owner(&dir, "pool-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "pool-b", 2, 16 << 20)?;
     let cluster = [11; 16];
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
 
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
@@ -1437,7 +1359,7 @@ async fn concurrent_create_volume_enforces_capacity_budget_atomically()
     let a = open_owner(&dir, "cap-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "cap-b", 2, 16 << 20)?;
     let cluster = [12; 16];
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
 
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
@@ -1494,7 +1416,7 @@ async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_complet
     let a = open_owner(&dir, "cancel-a", 1, 16 << 20)?;
     let b = open_owner(&dir, "cancel-b", 2, 16 << 20)?;
     let cluster = [13; 16];
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
 
     let target_vol_id = {
         let mut body = cluster.to_vec();
@@ -1602,7 +1524,7 @@ fn a3_deleted_platform_store_entries_and_witnesses_purge_on_ttl_and_bound()
     r1_reloc.epoch = 2;
 
     // 1. Direct PlatformTableCsiStore::purge_deleted test: expired TTL + bounded tombstone cap + witness cleanup.
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let store = PlatformTableCsiStore::open(mock_tables.client(), &cluster)?;
     for i in 1..=5u64 {
         let id = format!("{i:032x}");
@@ -1639,7 +1561,7 @@ fn a3_deleted_platform_store_entries_and_witnesses_purge_on_ttl_and_bound()
     drop(store);
 
     // 2. End-to-end Control churn > MAX_DELETED_TOMBSTONES keeps store bounded and active count 0.
-    let churn_tables = MockCsiPlatformTable::new();
+    let churn_tables = CsiTableFixture::new();
     let store2 = PlatformTableCsiStore::open(churn_tables.client(), &cluster)?;
     let control = Control::new(
         store2,
@@ -1680,7 +1602,7 @@ fn a3_deleted_platform_store_entries_and_witnesses_purge_on_ttl_and_bound()
 
 #[test]
 fn platform_csi_store_enforces_cluster_ownership_and_persists_snapshots() -> model::Result<()> {
-    let tables = MockCsiPlatformTable::new();
+    let tables = CsiTableFixture::new();
     let cluster_a = [0xAA; 16];
     let cluster_b = [0xBB; 16];
 
@@ -1821,7 +1743,7 @@ fn create_volume_rpc_count_stays_constant_as_volume_count_grows()
     let cluster = [21u8; 16];
     let a = open_owner(&dir, "rpc-a", 1, 256 << 20)?;
     let b = open_owner(&dir, "rpc-b", 2, 256 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let control = Control::new(
         PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
         cluster,
@@ -1899,10 +1821,10 @@ async fn capacity_accounting_stays_exact_across_concurrent_creates_deletes_and_r
     let cluster = [22u8; 16];
     let a = open_owner(&dir, "acct-a", 1, 64 << 20)?;
     let b = open_owner(&dir, "acct-b", 2, 64 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let pool_cap = (MIN_VOLUME / 2) * 4; // Exactly 4 MIN_VOLUME volumes fit.
 
-    let open_controller = |tables: &Arc<MockCsiPlatformTable>| -> model::Result<Arc<Controller>> {
+    let open_controller = |tables: &Arc<CsiTableFixture>| -> model::Result<Arc<Controller>> {
         let ctrl = Control::new(
             PlatformTableCsiStore::open(tables.client(), &cluster)?,
             cluster,
@@ -2024,7 +1946,7 @@ fn route_witness_validation_triggers_on_targeted_mutation_and_recovery()
     let a = open_owner(&dir, "wit-a", 1, 64 << 20)?;
     let b = open_owner(&dir, "wit-b", 2, 64 << 20)?;
     let c = open_owner(&dir, "wit-c", 1, 64 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
 
     let r_a = mk_route(&a, 1, 9721);
     let r_b = mk_route(&b, 1, 9722);
@@ -2121,7 +2043,7 @@ fn ambiguous_creating_write_reconciles_immediately_and_when_deferred()
     let cluster = [24u8; 16];
     let a = open_owner(&dir, "amb-cr-a", 1, 64 << 20)?;
     let b = open_owner(&dir, "amb-cr-b", 2, 64 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let pool_cap = MIN_VOLUME / 2; // Exactly 1 MIN_VOLUME volume fits.
     let control = Control::new(
         PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
@@ -2155,7 +2077,7 @@ fn ambiguous_creating_write_reconciles_immediately_and_when_deferred()
 
     // 2. Deferred reconciliation: immediate read also fails, suspending admission until recovery.
     let cluster2 = [25u8; 16];
-    let mock_tables2 = MockCsiPlatformTable::new();
+    let mock_tables2 = CsiTableFixture::new();
     let control2 = Control::new(
         PlatformTableCsiStore::open(mock_tables2.client(), &cluster2)?,
         cluster2,
@@ -2211,7 +2133,7 @@ fn ambiguous_preparing_and_publish_relocation_reconcile_capacity()
         (s1_y, s1_x)
     };
     let b = open_owner(&dir, "amb-mv-b", 2, 64 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let r_a = mk_route(&a, 1, 9741);
     let r_b = mk_route(&b, 1, 9742);
     let r_c = mk_route(&c, 2, 9743);
@@ -2272,7 +2194,7 @@ fn ambiguous_preparing_and_publish_relocation_reconcile_capacity()
 
     // Also verify publish_relocation (transact_write) with OutcomeUnknown reconciles source/dest.
     let cluster2 = [27u8; 16];
-    let mock_tables2 = MockCsiPlatformTable::new();
+    let mock_tables2 = CsiTableFixture::new();
     let s1_x2 = open_owner(&dir, "amb-rb-a", 1, 64 << 20)?;
     let s1_y2 = open_owner(&dir, "amb-rb-c", 1, 64 << 20)?;
     let (a2, c2) = if s1_x2.pool_id() < s1_y2.pool_id() {
@@ -2339,7 +2261,7 @@ fn ambiguous_deleted_write_reclaims_capacity_and_tracks_tombstone()
     let cluster = [28u8; 16];
     let a = open_owner(&dir, "amb-del-a", 1, 64 << 20)?;
     let b = open_owner(&dir, "amb-del-b", 2, 64 << 20)?;
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let pool_cap = MIN_VOLUME / 2; // Exactly 1 MIN_VOLUME volume fits.
     let control = Control::new(
         PlatformTableCsiStore::open(mock_tables.client(), &cluster)?,
@@ -2420,7 +2342,7 @@ fn sealed_owner_witness_rejects_truncation_bit_flip_and_trailing_bytes_in_csi_st
         config::identity(&r1_reloc.pool)?,
     )?;
 
-    let mock_tables = MockCsiPlatformTable::new();
+    let mock_tables = CsiTableFixture::new();
     let store = PlatformTableCsiStore::open(mock_tables.client(), &cluster)?;
     store.publish_relocation(&vol, 0, owner)?;
     let verified = store
@@ -2470,5 +2392,161 @@ fn sealed_owner_witness_rejects_truncation_bit_flip_and_trailing_bytes_in_csi_st
         .expect("restored witness must verify");
     assert_eq!(restored.id, vol.id);
     assert_eq!(restored.routes[0].epoch, 2);
+    Ok(())
+}
+
+#[test]
+fn csi_platform_table_rejects_stale_cas_without_mutation_and_commits_matching_cas_atomically()
+-> model::Result<()> {
+    let tables = CsiTableFixture::new();
+    let cluster = [0x55; 16];
+    let _store = PlatformTableCsiStore::open(tables.client(), &cluster)?;
+    let table_id = tables.volume_table_id();
+    let pk = config::hex(cluster);
+    let key_for = |sk: &str| TableKey {
+        pk: KeyScalar::String(pk.clone()),
+        sk: Some(KeyScalar::String(sk.to_owned())),
+    };
+    let item_for = |sk: &str, ver: &str| {
+        BTreeMap::from([
+            ("cluster_id".to_owned(), AttributeValue::S(pk.clone())),
+            ("record_key".to_owned(), AttributeValue::S(sk.to_owned())),
+            ("version".to_owned(), AttributeValue::S(ver.to_owned())),
+        ])
+    };
+    let eq_ver = |expected: &str| ConditionExpr {
+        expression: "version = :expected".to_owned(),
+        expr_attr_names: BTreeMap::new(),
+        expr_attr_values: BTreeMap::from([(
+            ":expected".to_owned(),
+            AttributeValue::S(expected.to_owned()),
+        )]),
+    };
+
+    tables.put_item(&PutItemReq {
+        table_id,
+        item: item_for("volume/cas-1", "v1"),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    tables.put_item(&PutItemReq {
+        table_id,
+        item: item_for("published-owner/cas-1/0", "v1"),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+
+    // 1. Stale Put CAS in transact_write must fail closed and leave BOTH rows untouched.
+    let stale_put = tables.transact_write(&TransactWriteReq {
+        client_request_token: None,
+        items: vec![
+            TransactWriteAction::Put {
+                table_id,
+                item: item_for("volume/cas-1", "v2"),
+                condition: Some(eq_ver("v1")),
+            }
+            .into(),
+            TransactWriteAction::Put {
+                table_id,
+                item: item_for("published-owner/cas-1/0", "v2"),
+                condition: Some(eq_ver("stale-v0")),
+            }
+            .into(),
+        ],
+    });
+    assert!(matches!(stale_put, Err(Error::Conflict(_))));
+    let vol_after_stale = tables
+        .get_item(&GetItemReq {
+            table_id,
+            key: key_for("volume/cas-1"),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item
+        .unwrap();
+    assert_eq!(
+        vol_after_stale.get("version"),
+        Some(&AttributeValue::S("v1".into())),
+        "stale transact_write Put CAS must not mutate sibling item"
+    );
+
+    // 2. Stale Delete CAS in transact_write must fail closed and leave BOTH rows intact.
+    let stale_del = tables.transact_write(&TransactWriteReq {
+        client_request_token: None,
+        items: vec![
+            TransactWriteAction::Put {
+                table_id,
+                item: item_for("volume/cas-1", "v2"),
+                condition: Some(eq_ver("v1")),
+            }
+            .into(),
+            TransactWriteAction::Delete {
+                table_id,
+                key: key_for("published-owner/cas-1/0"),
+                condition: Some(eq_ver("stale-v0")),
+            }
+            .into(),
+        ],
+    });
+    assert!(matches!(stale_del, Err(Error::Conflict(_))));
+    assert!(
+        tables
+            .get_item(&GetItemReq {
+                table_id,
+                key: key_for("published-owner/cas-1/0"),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item
+            .is_some(),
+        "stale transact_write Delete CAS must not delete row"
+    );
+
+    // 3. Matching Put + Delete CAS commits both actions atomically.
+    tables.transact_write(&TransactWriteReq {
+        client_request_token: None,
+        items: vec![
+            TransactWriteAction::Put {
+                table_id,
+                item: item_for("volume/cas-1", "v2"),
+                condition: Some(eq_ver("v1")),
+            }
+            .into(),
+            TransactWriteAction::Delete {
+                table_id,
+                key: key_for("published-owner/cas-1/0"),
+                condition: Some(eq_ver("v1")),
+            }
+            .into(),
+        ],
+    })?;
+    let committed = tables
+        .get_item(&GetItemReq {
+            table_id,
+            key: key_for("volume/cas-1"),
+            consistent_read: true,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        })?
+        .item
+        .unwrap();
+    assert_eq!(
+        committed.get("version"),
+        Some(&AttributeValue::S("v2".into()))
+    );
+    assert!(
+        tables
+            .get_item(&GetItemReq {
+                table_id,
+                key: key_for("published-owner/cas-1/0"),
+                consistent_read: true,
+                projection_expr: None,
+                expr_attr_names: BTreeMap::new(),
+            })?
+            .item
+            .is_none()
+    );
     Ok(())
 }

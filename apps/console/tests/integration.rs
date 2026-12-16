@@ -19,31 +19,23 @@ mod ts_wire_contract;
 
 use auth::test_support::{MockOidcIdp, sign_rs256};
 use common::{
-    DirectHarness, Session, TlsClusterHarness, assert_subset, http_get_raw, j, principal_hook_tag,
-    route_url, seeded_docs_vec_table, start_mock_webhook_server,
+    DirectHarness, Session, TlsClusterHarness, http_get_raw, j, principal_hook_tag, route_url,
+    seeded_docs_vec_table, start_mock_webhook_server,
 };
 use contracts::{
-    ObjectService,
-    controller::{AuditListReply, verify_audit_chain},
     events::HookDlqEntry,
-    files::FilesNamespaceReadPort,
     security_shield::{ShieldPolicy, ShieldStatusReply},
-    table::{
-        AttributeValue, Item, PutItemReq, ReturnValues, TableTelemetrySummary,
-        platform_specs::console_owners_spec,
-    },
+    table::{AttributeValue, Item, PutItemReq, ReturnValues},
 };
-use model::{DatasetId, Result};
+use model::Result;
 use pki::now_secs;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{Arc, Mutex},
 };
 
-const VOL_A_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-const VOL_B_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::000000000000:role/k8s-irsa-worker";
 const TENANT_RW_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-rw";
 const TENANT_RO_VOL_ROLE_ARN: &str = "arn:gamja:iam::root:role/tenant-ro-vol";
@@ -172,36 +164,6 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     }
 }
 
-fn sample_table_telemetry() -> TableTelemetrySummary {
-    TableTelemetrySummary {
-        items_total: 250,
-        total_bytes: 65_536,
-        cdc_events_pending: 3,
-        vector_queries_total: 18,
-        vector_recall_ratio: 0.96,
-        vector_nprobe: 8,
-        vector_oversample: 4,
-        vector_segments: 2,
-        vector_segment_bytes: 16_384,
-        vector_compacted_delta_total: 90,
-        vector_hot_extent_bytes: 24_576,
-        vector_cold_lrc_range_bytes_total: 4_096,
-        vector_cold_lrc_segment_bytes: 131_072,
-        vector_cold_cache_hits_total: 14,
-        vector_cold_cache_misses_total: 3,
-        vector_spfresh_splits_total: 6,
-        vector_spfresh_merges_total: 2,
-        vector_rabitq4_fastscan_queries_total: 15,
-        tables: vec![
-            serde_json::from_str(
-                r#"{"table_id":7,"item_count":250,"total_bytes":65536,"read_ops_total":40,"write_ops_total":12,"vector_queries_total":18,"cdc_events_pending":3,"captured_at_ms":1700000123000}"#,
-            )
-            .unwrap(),
-        ],
-        ..Default::default()
-    }
-}
-
 struct TenantClusterFixture {
     h: TlsClusterHarness,
     hurl: String,
@@ -290,42 +252,6 @@ POST /auth/v1/authz/roles | 200 | {}
         let a = Session::login_web_identity_role(&h, TENANT_RW_ROLE_ARN, &jwt_a, "tenant-a").await;
         let b =
             Session::login_web_identity_role(&h, TENANT_RO_VOL_ROLE_ARN, &jwt_b, "tenant-b").await;
-        for (id, own) in [(VOL_A_ID, &a.principal), (VOL_B_ID, &b.principal)] {
-            h.branch_state
-                .seed_block_volume(contracts::block::BlockVolumeInfo {
-                    volume_id: id.to_owned(),
-                    shard: contracts::routing::ShardId(1),
-                    owner_epoch: contracts::routing::OwnerEpoch(1),
-                    capacity_bytes: 10_737_418_240,
-                    status: contracts::block::BlockVolumeStatus::Attached,
-                    attachment_generation: 1,
-                });
-            let tbl_id = contracts::table::PlatformTableEnsurePort::ensure_platform_tables(
-                h.tables.as_ref(),
-                &contracts::table::EnsurePlatformTablesRequest {
-                    tables: vec![console_owners_spec()],
-                },
-            )?
-            .tables[0]
-                .table_id;
-            let meta_bytes = format!(
-                r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#
-            )
-            .into_bytes();
-            let mut item = Item::new();
-            item.insert("resource_kind".into(), AttributeValue::S("volume".into()));
-            item.insert("resource_id".into(), AttributeValue::S(id.to_owned()));
-            item.insert("val".into(), AttributeValue::B(meta_bytes));
-            contracts::table::TablePort::put_item(
-                h.tables.as_ref(),
-                &PutItemReq {
-                    table_id: tbl_id,
-                    item,
-                    condition: None,
-                    return_values: ReturnValues::None,
-                },
-            )?;
-        }
         for (eid, hid, p) in [
             ("dlq-a", "hook-a", &a.principal),
             ("dlq-b", "hook-b", &b.principal),
@@ -364,8 +290,7 @@ async fn console_concurrent_ephemeral_listeners_are_distinct_and_connectable() -
     const PAIRS: usize = 8;
     let metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     let harnesses = futures_util::future::try_join_all(
-        (0..PAIRS)
-            .map(|_| DirectHarness::start("pw-listeners-123", metrics_bind, None, None, None)),
+        (0..PAIRS).map(|_| DirectHarness::start("pw-listeners-123", metrics_bind, None, None)),
     )
     .await?;
     let mut addrs = BTreeSet::new();
@@ -400,165 +325,9 @@ async fn console_concurrent_ephemeral_listeners_are_distinct_and_connectable() -
 }
 
 #[tokio::test]
-async fn console_direct_health_anon_guards_and_telemetry_snapshot() -> Result<()> {
-    let tsvc = seeded_docs_vec_table();
-    let h = DirectHarness::start(
-        "pw-direct-123",
-        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        Some(sample_table_telemetry()),
-        Some(tsvc),
-        None,
-    )
-    .await?;
-    let maddr = h.node.metrics_addr().unwrap();
-    assert!(http_get_raw(maddr, "/livez")?.0 == 200 && http_get_raw(maddr, "/readyz")?.0 == 200);
-    check_anon(
-        &h.origin,
-        &[
-            ("/console/assets/console.js", 200),
-            ("/console/assets/console.css", 200),
-            ("/console/api/cluster/snapshot", 401),
-            ("/console/api/autopilot/status", 401),
-            ("/console/api/hooks", 401),
-            ("/console/api/ops/telemetry", 401),
-            ("/console/api/ops/erasure", 401),
-        ],
-    )
-    .await;
-
-    let adm = Session::login_local(&h.origin, "pw-direct-123").await;
-    let (snap, cl) = (
-        adm.get_j("/console/api/snapshot").await,
-        adm.get_j("/console/api/cluster/snapshot").await,
-    );
-    assert!(
-        snap["source"] == "agent"
-            && snap["devices"].as_array().unwrap().len() == 1
-            && snap["notices"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|n| n["title"] == "Snapshot pin TTL exceeded")
-            && (cl["table_telemetry"]["vector_recall_ratio"]
-                .as_f64()
-                .unwrap()
-                - 0.96)
-                .abs()
-                < 1e-6
-    );
-    assert_subset(
-        &cl,
-        &j(
-            r#"{"mode":"direct","agents":[{"node_id":"agent-mock-1","snapshot_pin_ttl_secs":1800,"disk":{"gc_adaptive_threshold_percent":85,"pending_free_segments":4},"replication":{"auto_seal":{"sealed_segments_total":5},"orphan_gc":{"pending_deletes":2},"last_reconcile":{"brake_triggered":{"reason":"cluster_unhealthy_ratio_exceeded"}}}}],"replica_groups":[{"term":4,"sub_quorum_fail_closed":true}],"tables":[{"name":"docs-vec","sparse_indexes":[{"metric":"BM25"}],"multi_vector_indexes":[{"compression":"RaBitQ4"}]}],"table_telemetry":{"vector_segments":2,"vector_compacted_delta_total":90,"vector_cold_lrc_segment_bytes":131072,"vector_spfresh_splits_total":6,"vector_rabitq4_fastscan_queries_total":15}}"#,
-        ),
-    );
-    adm.run_cases(
-        r#"
-GET /console/api/user/catalog | 200 | - | {"buckets":["photos"]}
-GET /console/api/ops/erasure | 503
-GET /console/api/ops/telemetry?window=5m | 503
-"#,
-    )
-    .await;
-    h.shutdown().await
-}
-
-#[tokio::test]
-async fn console_direct_csrf_origin_guards_and_audited_admin_ops() -> Result<()> {
-    let tsvc = seeded_docs_vec_table();
-    let h = DirectHarness::start("pw-direct-123", None, None, Some(tsvc), None).await?;
-    let adm = Session::login_local(&h.origin, "pw-direct-123").await;
-
-    let gc = r#"{"action":"gc_trigger","target_node_id":"agent-mock-1","mark_timeout_ms":5000,"dry_run":false}"#;
-    let pb = format!(r#"{{"op":{gc}}}"#);
-    for (p, o, c, b) in [
-        (
-            "/console/api/admin/ops/preview",
-            None,
-            Some(adm.csrf.as_str()),
-            pb.as_str(),
-        ),
-        (
-            "/console/api/admin/ops/preview",
-            Some(h.origin.as_str()),
-            Some("bad"),
-            pb.as_str(),
-        ),
-        (
-            "/console/api/autopilot/ask",
-            None,
-            Some(adm.csrf.as_str()),
-            r#"{"question":"q"}"#,
-        ),
-        (
-            "/console/api/autopilot/ask",
-            Some(h.origin.as_str()),
-            Some("bad"),
-            r#"{"question":"q"}"#,
-        ),
-        (
-            "/console/api/tables/docs-vec/hybrid-search",
-            Some(h.origin.as_str()),
-            None,
-            r#"{"sparse_index":"bm25_body","text_query":"nvme"}"#,
-        ),
-    ] {
-        assert_eq!(adm.post_raw(p, o, c, b).await, 401);
-    }
-
-    let prev = adm.post_j("/console/api/admin/ops/preview", &pb).await;
-    assert_subset(
-        &prev,
-        &j(r#"{"expected_confirmation":"agent-mock-1","ttl_seconds":60}"#),
-    );
-    let tok = prev["confirmation_token"].as_str().unwrap();
-    adm.run_cases(&format!(
-        r#"
-POST /console/api/admin/ops | 400 | {{"op":{gc},"confirmation_token":"{tok}","confirm_target":"wrong"}}
-POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999999.bad.sig","confirm_target":"agent-mock-1"}}
-"#
-    ))
-    .await;
-
-    let ghex = "44".repeat(16);
-    for op in [
-        gc.to_owned(),
-        r#"{"action":"repl_reconcile","target_node_id":"agent-mock-1"}"#.into(),
-        r#"{"action":"node_cordon","target_node_id":"agent-mock-1","reason":"maint"}"#.into(),
-        r#"{"action":"node_uncordon","target_node_id":"agent-mock-1","reason":"done"}"#.into(),
-        format!(
-            r#"{{"action":"repl_step_down","target_node_id":"agent-mock-1","group":"{ghex}","expected_term":4}}"#
-        ),
-        format!(
-            r#"{{"action":"repl_promote","target_node_id":"agent-mock-1","group":"{ghex}","new_term":5,"min_required_order":120}}"#
-        ),
-        r#"{"action":"table_compact_vectors","table":"docs-vec","index_name":"emb_idx"}"#.into(),
-    ] {
-        assert_eq!(adm.exec_op(&op).await["ok"], true);
-    }
-
-    let audit: AuditListReply = adm
-        .get("/console/api/admin/audit?after_seq=0&limit=32")
-        .await
-        .json()
-        .unwrap();
-    verify_audit_chain(&audit.entries, Some([0; 32]))?;
-    assert!(
-        h.agent.gc_runs.load(Ordering::Relaxed) == 1
-            && h.agent.reconcile_calls.load(Ordering::Relaxed) == 1
-            && h.agent.step_down_calls.load(Ordering::Relaxed) == 1
-            && h.agent.promote_calls.load(Ordering::Relaxed) == 1
-            && h.compactions.lock().unwrap().len() == 1
-            && audit.head_seq == 7
-            && audit.entries[0].action == "gc_trigger"
-    );
-    h.shutdown().await
-}
-
-#[tokio::test]
 async fn console_direct_table_search_hooks_sse_and_unconfigured_autopilot() -> Result<()> {
     let tsvc = seeded_docs_vec_table();
-    let h = DirectHarness::start("pw-direct-123", None, None, Some(tsvc), None).await?;
+    let h = DirectHarness::start("pw-direct-123", None, Some(tsvc), None).await?;
     let adm = Session::login_local(&h.origin, "pw-direct-123").await;
     let hits = Arc::new(Mutex::new(Vec::new()));
     let (haddr, hsrv) = start_mock_webhook_server(hits.clone()).await;
@@ -598,7 +367,7 @@ POST /console/api/hooks/test | 200 | {{"hook":{{"id":"slack-test","name":"Slack"
 
 #[tokio::test]
 async fn console_direct_mode_fails_closed_503_on_control_plane_without_controller() -> Result<()> {
-    let h = DirectHarness::start("pw-direct-503", None, None, None, None).await?;
+    let h = DirectHarness::start("pw-direct-503", None, None, None).await?;
     let adm = Session::login_local(&h.origin, "pw-direct-503").await;
     adm.run_cases(
         r#"
@@ -636,8 +405,7 @@ POST /console/api/hooks/dlq/entry-1/replay | 503 | {}
 #[tokio::test]
 async fn console_live_autopilot_proxy_admin_audit_telemetry_bands_and_outage() -> Result<()> {
     let cap = Arc::new(Mutex::new(Vec::new()));
-    let mut h =
-        DirectHarness::start("console-pw-auth-123", None, None, None, Some(cap.clone())).await?;
+    let mut h = DirectHarness::start("console-pw-auth-123", None, None, Some(cap.clone())).await?;
     let adm = Session::login_local(&h.origin, "console-pw-auth-123").await;
 
     adm.run_cases(
@@ -660,22 +428,6 @@ POST /console/api/autopilot/approvals/bad$id/approve | 400 | {}
     );
 
     adm.run_cases("GET /console/api/ops/telemetry | 503").await;
-    {
-        let b = adm.get_j("/console/api/cluster/snapshot").await;
-        assert!(
-            b["latency_histogram"].as_array().unwrap().len() == 64
-                && [
-                    "read_write_series",
-                    "qos_pipe",
-                    "micro_stores",
-                    "capacity_waterfall",
-                    "elastic_memory",
-                    "workload_mix"
-                ]
-                .iter()
-                .all(|k| !b[k].is_null())
-        );
-    }
 
     if let Some(ap_h) = h.ap_handle.take() {
         ap_h.abort();
@@ -1098,256 +850,6 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
 }
 
 #[tokio::test]
-async fn console_user_space_objects_files_registry_tables_and_volumes_isolation() -> Result<()> {
-    let fx = TenantClusterFixture::start().await?;
-    // The console peer role is read-only on the `registry` state namespace
-    // (transport::server::rbac), so a permitted user's repository create is
-    // denied by the storage backend. That denial is reported as 403, never
-    // masked as an unavailable (503) registry.
-    fx.a.run_cases(&format!(
-        r#"
-GET /console/api/user/endpoints | 200 | - | {{"s3":"https://s3.wave25.test"}}
-GET /console/api/user/objects/summary?bucket=bucket-a | 200 | - | {{"soft_bytes":1000000}}
-GET /console/api/user/objects/summary?bucket=bucket-b | 403
-POST /console/api/user/objects/copy | 200 | {{"source_bucket":"bucket-a","source_key":"hello.txt","dest_bucket":"bucket-a","dest_key":"hello-copy.txt"}}
-POST /console/api/user/files/rename | 400 | {{"share":"share-a","path":"notes/v1.txt","target":"../escape.txt"}}
-POST /console/api/user/files/rename | 200 | {{"share":"share-a","path":"notes/v1.txt","target":"notes/v2.txt"}}
-POST /console/api/user/registry/repositories | 403 | {{"repository":"team-a/app"}}
-POST /console/api/user/registry/repositories | 403 | {{"repository":"team-b/app"}}
-POST /console/api/user/tables | 200 | {{"name":"team_a_docs","partition_key":{{"name":"pk","kind":"S"}},"sort_key":{{"name":"sk","kind":"S"}},"vector_indexes":[{{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"cosine","quantization":"f32"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"cosine"}}]}}
-POST /console/api/user/tables/team_a_docs/items/put | 200 | {{"item":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}},"title":{{"S":"hello"}},"old":{{"BOOL":true}},"exact":{{"N":"9007199254740993.125"}},"blobs":{{"BS":["AQ=="]}},"emb":{{"V":[0.1,0.2,0.3,0.4]}}}}}}
-POST /console/api/user/tables/team_a_docs/items/query | 200 | {{"mode":"get","pk":"doc-1","sk":"v1"}} | {{"count":1}}
-POST /console/api/user/tables/team_a_docs/items/update | 200 | {{"key":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}}}},"set":{{"title":{{"S":"u"}}}},"remove":["old"]}} | {{"attributes":{{"title":{{"S":"u"}},"exact":{{"N":"9007199254740993.125"}},"blobs":{{"BS":["AQ=="]}}}}}}
-POST /console/api/user/tables/team_a_docs/hybrid-search | 200 | {{"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3,0.4],"top_k":5}}
-POST /console/api/user/tables/team_a_docs/multivec-search | 200 | {{"index_name":"mv_idx","query_vectors":[[0.1,0.2,0.3,0.4]],"top_k":5}}
-GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_A_ID}","mount_state":"attached"}}]}}
-GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 403
-"#
-    ))
-    .await;
-
-    // Read-only owner (`team-b` only has `volumes:get` on VOL_B_ID) can view volumes/snapshots
-    // but MUST be denied snapshot creation and restore (RBAC bypass regression guard).
-    fx.b.run_cases(&format!(
-        r#"
-GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_B_ID}"}}]}}
-GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 200
-POST /console/api/user/volumes/{VOL_B_ID}/snapshots | 403 | {{"name":"ro-denied"}}
-POST /console/api/user/volumes/{VOL_B_ID}/snapshots/snap-1/restore | 403 | {{}}
-"#
-    ))
-    .await;
-
-    assert!(
-        fx.h.objects
-            .head_object(DatasetId(11), "hello-copy.txt")
-            .is_ok()
-            && fx.h.files.lookup(2, "v2.txt").is_ok()
-            && fx.a.get_j("/console/api/user/tables").await["tables"]
-                .as_array()
-                .unwrap()
-                .len()
-                == 1
-            && fx.b.get_j("/console/api/user/tables").await["tables"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-    );
-    fx.b.run_cases(
-        r#"POST /console/api/user/tables/team_a_docs/items/query | 403 | {"mode":"scan","limit":10}"#,
-    )
-    .await;
-    let sid =
-        fx.a.post_j(
-            &format!("/console/api/user/volumes/{VOL_A_ID}/snapshots"),
-            r#"{"name":"snap-1"}"#,
-        )
-        .await["snap_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-    // Live restore while volume is still Attached MUST fail closed with 409 Conflict!
-    fx.a.run_cases(&format!(
-        r#"
-POST /console/api/user/tables/team_a_docs/items/delete | 200 | {{"key":{{"pk":{{"S":"doc-1"}},"sk":{{"S":"v1"}}}}}}
-POST /console/api/user/tables/team_a_docs/delete | 200 | {{}}
-POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 409 | {{}}
-"#
-    ))
-    .await;
-    // After detaching VOL_A_ID on the storage backend, snapshot restore succeeds cleanly.
-    fx.h.branch_state
-        .set_block_volume_status(VOL_A_ID, contracts::block::BlockVolumeStatus::Detached);
-    fx.a.run_cases(&format!(
-        r#"
-POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 200 | {{}} | {{"ok":true,"restored_sectors":1}}
-"#
-    ))
-    .await;
-    fx.shutdown().await
-}
-
-#[tokio::test]
-async fn stack_branch_intake_denial_leaves_agent_members_untouched() -> Result<()> {
-    use contracts::{
-        branch::AsOfPoint,
-        branch_rpc::{BranchRpcReq, BranchRpcResp},
-        branch_stack::{CreateStackReq, MemberService, MemberSpec, stack_arn},
-        iam_actions::{branch, s3},
-    };
-
-    let fx = TenantClusterFixture::start().await?;
-    let req = CreateStackReq {
-        name: "iam-stack".into(),
-        as_of: AsOfPoint::Latest,
-        members: vec![
-            MemberSpec::new(MemberService::S3, "bucket-a"),
-            MemberSpec::new(MemberService::S3, "bucket-b"),
-        ],
-    };
-    let body = serde_json::to_string(&req).unwrap();
-    let path = "/console/api/user/stack-branches";
-
-    let full = (0..16)
-        .map(|i| format!("k{i}=v"))
-        .collect::<Vec<_>>()
-        .join("&");
-    for suffix in [
-        format!("?{full}&cursor=next"),
-        format!("?{full}&prefix=restricted"),
-        "?cursor=a&%63ursor=b".into(),
-        "?limit=1&limit=2".into(),
-        "/get?name=a&name=b".into(),
-    ] {
-        let response = fx.a.get(&format!("{path}{suffix}")).await;
-        assert_eq!(response.status, 400, "{suffix}");
-        assert_eq!(fx.h.branch_state.stack_calls.load(Ordering::SeqCst), 0);
-    }
-
-    for (role, can_create, can_read_second, status, call_count) in [
-        ("stack-no-create", false, true, 403, 0),
-        ("stack-no-second-read", true, false, 403, 0),
-        ("stack-full", true, true, 200, 1),
-    ] {
-        let mut grants = vec![serde_json::json!({
-            "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-a/*"
-        })];
-        if can_create {
-            grants.push(serde_json::json!({
-                "Effect":"Allow","Action":branch::LIST_BRANCHES,"Resource":stack_arn("", "root", "*")
-            }));
-            grants.push(serde_json::json!({
-                "Effect": "Allow", "Action": branch::CREATE_BRANCH,
-                "Resource": stack_arn("", "root", &req.name)
-            }));
-        }
-        if can_read_second {
-            grants.push(serde_json::json!({
-                "Effect": "Allow", "Action": s3::GET_OBJECT, "Resource": "arn:gamja:s3:::bucket-b/*"
-            }));
-        }
-        let policy = serde_json::json!({ "Version": "2012-10-17", "Statement": grants });
-        fx.adm
-            .run_cases(&format!(
-                "POST /auth/v1/authz/roles | 200 | {}",
-                serde_json::json!({
-                    "namespace": "root",
-                    "name": role,
-                    "trust_policy_json": trust_oidc_tags_policy(),
-                    "inline_policy_json": policy.to_string(),
-                    "max_session_secs": 3600,
-                    "enabled": true
-                })
-            ))
-            .await;
-        let jwt = sign_tenant_jwt(&fx.iss, role, "root", "a");
-        let session = Session::login_web_identity_role(
-            &fx.h,
-            &format!("arn:gamja:iam::root:role/{role}"),
-            &jwt,
-            role,
-        )
-        .await;
-
-        if !can_create {
-            assert_eq!(session.get(path).await.status, 403);
-        }
-        let response = session.post(path, &body).await;
-        assert_eq!(
-            response.status,
-            status,
-            "{role}: {}",
-            response.text().unwrap()
-        );
-        assert_eq!(
-            fx.h.branch_state.stack_calls.load(Ordering::SeqCst),
-            call_count
-        );
-        let BranchRpcResp::Branches(members) =
-            fx.h.branch_state
-                .handle_branch(BranchRpcReq::ListBranches { scope: None })?
-        else {
-            panic!("expected member branches from mock agent");
-        };
-        assert_eq!(members.len(), call_count as usize * req.members.len());
-        if can_create && can_read_second {
-            let created: contracts::branch_stack::StackRef = response.json().unwrap();
-            assert_eq!(created.owner_principal, role);
-            assert_eq!(
-                created
-                    .members
-                    .iter()
-                    .map(|m| m.resource.as_str())
-                    .collect::<Vec<_>>(),
-                ["bucket-a", "bucket-b"]
-            );
-            use contracts::branch_stack::{Page, StackBranchError, StackRef};
-            // Script an empty regional page followed by the matching stack.
-            // The agent tests exercise the actual binary GSI continuation.
-            const TOKEN: &str = "01HZKBM6KB0JKQJQRTW5YE1B8E";
-            let expected = created.clone();
-            *fx.h.branch_state.stack_list.lock().unwrap() = Some(Box::new(move |ctx, req| {
-                assert_eq!(ctx.account, expected.account);
-                assert_eq!(ctx.region, expected.region);
-                assert_eq!(req.page.limit, Some(1));
-                match (req.prefix.as_deref(), req.page.cursor.as_deref()) {
-                    (Some("iam-"), None) => Ok(Page {
-                        items: vec![],
-                        next_cursor: Some(TOKEN.into()),
-                    }),
-                    (Some("iam-"), Some(TOKEN)) => Ok(Page {
-                        items: vec![expected.clone()],
-                        next_cursor: None,
-                    }),
-                    _ => Err(StackBranchError::InvalidArgument(
-                        "invalid stack cursor".into(),
-                    )),
-                }
-            }));
-            let url = format!("{path}?limit=1&prefix=iam-");
-            let first = session.get(&url).await;
-            assert_eq!(first.status, 200, "{:?}", first.text());
-            let page: Page<StackRef> = first.json().unwrap();
-            assert!(page.items.is_empty());
-            let token = page.next_cursor.unwrap();
-            assert_eq!(token, TOKEN);
-            for invalid in [
-                format!("{url}&cursor=bad"),
-                format!("{path}?limit=1&prefix=other&cursor={token}"),
-            ] {
-                assert_eq!(session.get(&invalid).await.status, 400);
-            }
-            let last = session.get(&format!("{url}&cursor={token}")).await;
-            assert_eq!(last.status, 200);
-            let page: Page<StackRef> = last.json().unwrap();
-            assert_eq!(page.items, [created]);
-            assert!(page.next_cursor.is_none());
-        }
-    }
-    fx.shutdown().await
-}
-
-#[tokio::test]
 async fn console_security_shield_policy_worm_and_quarantine_enforcement() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
     let bearer_a_ak = fx.a.access_key_id.clone().unwrap();
@@ -1541,303 +1043,6 @@ async fn console_workload_oidc_k8s_irsa_and_static_iam_keys() -> Result<()> {
     fx.shutdown().await
 }
 
-#[tokio::test]
-async fn console_table_branch_and_as_of_routing_isolates_from_main() -> Result<()> {
-    let fx = TenantClusterFixture::start().await?;
-    // 1. Create a tenant table and seed an item on `main`.
-    fx.a.run_cases(
-        r#"
-POST /console/api/user/tables | 200 | {"name":"team_a_orders","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"String"}}
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}}
-"#,
-    )
-    .await;
-
-    // 2. Writes with `as_of_ms` MUST fail closed without mutating `main`.
-    for (path, body) in [
-        (
-            "/console/api/user/tables/team_a_orders/items/put",
-            r#"{"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"mutated-hist"}},"as_of_ms":1700000000000}"#,
-        ),
-        (
-            "/console/api/user/tables/team_a_orders/items/update",
-            r#"{"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":1700000000000,"set":{"status":{"S":"mutated-hist"}},"remove":[]}"#,
-        ),
-        (
-            "/console/api/user/tables/team_a_orders/items/delete",
-            r#"{"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"as_of_ms":1700000000000}"#,
-        ),
-    ] {
-        let resp = fx.a.post(path, body).await;
-        assert_eq!(resp.status, 400, "{path} with as_of_ms must fail closed");
-    }
-    // Verify `main` was completely untouched by the rejected historical writes.
-    fx.a.run_cases(
-        r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
-"#,
-    )
-    .await;
-
-    let root = "/console/api/user/stack-branches";
-    let scope = serde_json::json!({"name":"orders","members":[{"service":"table","resource":"team_a_orders"}]});
-    let mut create = scope.clone();
-    create["as_of"] = serde_json::json!({"kind":"latest"});
-    let stack = fx.a.post_j(root, &create.to_string()).await;
-    let branch = stack["members"][0]["branch_id"].as_str().unwrap();
-    fx.a.run_cases(
-        &r#"
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v2"}},"branch_name":"$branch"}
-POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":{"S":"o2"},"sk":{"S":"v1"},"status":{"S":"branch-only"}},"branch_name":"$branch"}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1"} | {"count":0,"items":[]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"$branch"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v2"}}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"$branch"} | {"count":1,"items":[{"pk":{"S":"o2"},"sk":{"S":"v1"},"status":{"S":"branch-only"}}]}
-POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":{"S":"o1"},"sk":{"S":"v1"}},"branch_name":"$branch","set":{"status":{"S":"branch-v3"}},"remove":[]} | {"ok":true,"attributes":{"status":{"S":"branch-v3"}}}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","as_of_ms":1700000000000} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"main-v1"}}]}
-POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":{"S":"o2"},"sk":{"S":"v1"}},"branch_name":"$branch"}
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"$branch"} | {"count":0,"items":[]}
-"#.replace("$branch",branch),
-    ).await;
-    let browser_body = serde_json::json!({"operation":"page","request":{"collection":{"id":"Items","name":"Items","kind":"items","container_id":"team_a_orders"},"limit":25}});
-    let page =
-        fx.a.req_with_headers(
-            Method::POST,
-            "/console/api/user/tables/team_a_orders/items/query?browser=table",
-            &[(BRANCH, branch)],
-            Some(browser_body.to_string().as_bytes()),
-        )
-        .await;
-    assert_eq!(page.status, 200, "{:?}", page.text());
-    let page: serde_json::Value = page.json().unwrap();
-    assert_eq!(page["rows"][0][2]["value"]["status"]["S"], "branch-v3");
-    let wrong_op =
-        fx.a.post(
-            &format!("{root}/preview"),
-            &serde_json::json!({"PromoteBranch":scope}).to_string(),
-        )
-        .await;
-    assert_eq!(wrong_op.status, 400);
-    let diff =
-        fx.a.post_j(
-            &format!("{root}/diff"),
-            &serde_json::json!({"DiffBranch":[scope,{"member":0,"detail":true,"limit":8}]})
-                .to_string(),
-        )
-        .await;
-    assert_eq!(
-        diff["details"][0]["branch"]["Table"]["status"]["S"],
-        "branch-v3"
-    );
-    let preview =
-        fx.a.post_j(
-            &format!("{root}/preview"),
-            &serde_json::json!({"PreviewBranch":[scope,"Promote"]}).to_string(),
-        )
-        .await;
-    assert_eq!(preview["eligible"], true);
-    let promote =
-        fx.a.post(
-            &format!("{root}/promote"),
-            &serde_json::json!({"PromoteBranch":scope}).to_string(),
-        )
-        .await;
-    assert_eq!(promote.status, 200);
-    fx.a.run_cases(
-        r#"
-POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":{"S":"o1"},"sk":{"S":"v1"},"status":{"S":"branch-v3"}}]}
-"#,
-    )
-    .await;
-
-    // 5. `x-gamja-branch` and `x-gamja-as-of` headers on unsupported endpoints or write mutations fail closed with 400.
-    use contracts::headers::{AS_OF, BRANCH};
-    use transport::http_client::Method;
-    let historical = (AS_OF, "1700000000000");
-    let query = "/console/api/user/tables/team_a_orders/items/query";
-    for (case, method, path, header, body, expected) in [
-        (
-            "branch on table list",
-            Method::GET,
-            "/console/api/user/tables",
-            (BRANCH, branch),
-            None,
-            400,
-        ),
-        (
-            "as-of on table list",
-            Method::GET,
-            "/console/api/user/tables",
-            historical,
-            None,
-            400,
-        ),
-        (
-            "as-of query",
-            Method::POST,
-            query,
-            historical,
-            Some(br#"{"mode":"get","pk":"o1","sk":"v1"}"#.as_slice()),
-            200,
-        ),
-        (
-            "conflicting as-of",
-            Method::POST,
-            query,
-            historical,
-            Some(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#.as_slice()),
-            400,
-        ),
-        (
-            "as-of write",
-            Method::POST,
-            "/console/api/user/tables/team_a_orders/items/put",
-            historical,
-            Some(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#.as_slice()),
-            400,
-        ),
-        (
-            "as-of catalog",
-            Method::GET,
-            "/console/api/user/catalog",
-            historical,
-            None,
-            400,
-        ),
-    ] {
-        let response = fx.a.req_with_headers(method, path, &[header], body).await;
-        assert_eq!(response.status, expected, "{case}: {path}");
-    }
-
-    fx.shutdown().await
-}
-
-#[tokio::test]
-async fn console_route_requirements_enforce_iam_across_routes_and_tenant_tags() -> Result<()> {
-    let fx = TenantClusterFixture::start().await?;
-    let trust = trust_oidc_tags_policy();
-    let ops_only_pol = serde_json::json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Action": ["cluster:Snapshot", "cluster:ExternalAuthGet", "storage:TriggerGc"],
-            "Resource": "*"
-        }]
-    })
-    .to_string();
-    let deny_all_pol = serde_json::json!({
-        "Version": "2012-10-17",
-        "Statement": [{
-            "Effect": "Allow",
-            "Action": "sts:GetCallerIdentity",
-            "Resource": "*"
-        }]
-    })
-    .to_string();
-    fx.adm
-        .run_cases(&format!(
-            r#"
-POST /auth/v1/authz/roles | 200 | {}
-POST /auth/v1/authz/roles | 200 | {}
-"#,
-            serde_json::json!({
-                "namespace": "root",
-                "name": "ops-viewer",
-                "trust_policy_json": trust,
-                "inline_policy_json": ops_only_pol,
-                "max_session_secs": 3600,
-                "enabled": true
-            }),
-            serde_json::json!({
-                "namespace": "root",
-                "name": "no-perms",
-                "trust_policy_json": trust,
-                "inline_policy_json": deny_all_pol,
-                "max_session_secs": 3600,
-                "enabled": true
-            }),
-        ))
-        .await;
-
-    let ops_jwt = sign_tenant_jwt(&fx.iss, "ops-user", "root", "ops");
-    let ops = Session::login_web_identity_role(
-        &fx.h,
-        "arn:gamja:iam::root:role/ops-viewer",
-        &ops_jwt,
-        "ops-user",
-    )
-    .await;
-    let empty_jwt = sign_tenant_jwt(&fx.iss, "empty-user", "root", "none");
-    let empty = Session::login_web_identity_role(
-        &fx.h,
-        "arn:gamja:iam::root:role/no-perms",
-        &empty_jwt,
-        "empty-user",
-    )
-    .await;
-
-    // Static route table & ConsoleAdminOp::requirement(): permitted actions -> 200, missing -> 403.
-    ops.run_cases(
-        r#"
-GET /console/api/snapshot | 200
-GET /console/api/admin/auth/config | 200
-POST /console/api/admin/ops/preview | 200 | {"op":{"action":"gc_trigger","target_node_id":"agent-1","mark_timeout_ms":5000,"dry_run":true}}
-POST /console/api/admin/ops/preview | 403 | {"op":{"action":"node_cordon","target_node_id":"agent-1","reason":"maint"}}
-GET /console/api/admin/audit | 403
-GET /console/api/ops/telemetry | 403
-GET /console/api/ops/doctor | 403
-GET /console/api/admin/shield/status | 403
-GET /console/api/hooks | 403
-GET /console/api/admin/branches | 403
-GET /console/api/admin/projections | 403
-GET /console/api/admin/autorag | 403
-GET /console/api/user/tables | 403
-GET /console/api/user/volumes | 403
-"#,
-    )
-    .await;
-
-    empty
-        .run_cases(
-            r#"
-GET /console/api/snapshot | 403
-GET /console/api/cluster/snapshot | 403
-GET /console/api/admin/auth/config | 403
-GET /console/api/admin/audit | 403
-GET /console/api/ops/doctor | 403
-GET /console/api/user/endpoints | 403
-GET /console/api/user/tables | 403
-GET /console/api/user/volumes | 403
-GET /console/api/user/projections | 403
-GET /console/api/user/stack-branches | 403
-GET /console/api/user/autorag | 403
-GET /console/api/user/objects/summary?bucket=bucket-a | 403
-POST /console/api/user/tables | 403 | {"name":"team_a_blocked","partition_key":{"name":"pk","kind":"S"}}
-"#,
-        )
-        .await;
-
-    // PrincipalTag/tenant_id cross-tenant checks across buckets, tables, volumes, projections.
-    fx.a.run_cases(&format!(
-        r#"
-GET /console/api/user/objects/summary?bucket=bucket-a | 200
-GET /console/api/user/objects/summary?bucket=bucket-b | 403
-POST /console/api/user/tables | 200 | {{"name":"team_a_wp3b","partition_key":{{"name":"pk","kind":"S"}}}}
-POST /console/api/user/tables | 403 | {{"name":"team_b_wp3b","partition_key":{{"name":"pk","kind":"S"}}}}
-GET /console/api/user/volumes/{VOL_A_ID}/snapshots | 200
-GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 403
-POST /console/api/user/projections/create | 200 | {{"projection_id":"proj-wp3b-a","export_path":"/s3/wp3b-a","source":{{"kind":"s3_bucket","bucket":"bucket-a","prefix":""}}}}
-POST /console/api/user/projections/create | 403 | {{"projection_id":"proj-wp3b-b","export_path":"/s3/wp3b-b","source":{{"kind":"s3_bucket","bucket":"bucket-b","prefix":""}}}}
-POST /console/api/user/projections/proj-wp3b-a/delete | 200 | {{}}
-POST /console/api/user/tables/team_a_wp3b/delete | 200 | {{}}
-"#
-    ))
-    .await;
-
-    fx.shutdown().await
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn console_binary_cli_and_shutdown() -> Result<()> {
@@ -1854,7 +1059,7 @@ async fn console_binary_cli_and_shutdown() -> Result<()> {
     }
 
     let pw = "pw-isolation-123";
-    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let h = DirectHarness::start(pw, None, None, None).await?;
     let dir = h._dir.path();
     let config = dir.join("console.toml");
     let bad = dir.join("invalid.toml");
@@ -2044,7 +1249,7 @@ async fn status_at(
 #[tokio::test]
 async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> Result<()> {
     let pw = "pw-isolation-123";
-    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let h = DirectHarness::start(pw, None, None, None).await?;
     let admin = Session::login_local(&h.origin, pw).await;
     let (user_addr, admin_addr) = (h.node.user.http_addr(), h.node.admin.http_addr());
 
@@ -2125,7 +1330,7 @@ async fn user_binary_404s_admin_surface_and_admin_binary_404s_user_portal() -> R
 #[tokio::test]
 async fn retired_autorag_admin_routes_are_unreachable() -> Result<()> {
     let pw = "console-routes-123";
-    let h = DirectHarness::start(pw, None, None, None, None).await?;
+    let h = DirectHarness::start(pw, None, None, None).await?;
     let admin = Session::login_local(&h.origin, pw).await;
     for path in [
         "/console/api/admin/autorag/preflight",

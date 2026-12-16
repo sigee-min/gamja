@@ -73,7 +73,7 @@ fn rep(n: u8) -> ReplicaId {
 }
 // The incident group can lose quorum while Autopilot still needs its tables.
 fn platform_group() -> ReplicaGroupId {
-    grp(10)
+    contracts::test_support::MemTable::GROUP_ID
 }
 fn grp(n: u8) -> ReplicaGroupId {
     ReplicaGroupId(id16(n))
@@ -241,159 +241,61 @@ async fn start_mock_llm(
     (format!("http://{addr}/v1"), cap, h)
 }
 
-#[derive(Default)]
-struct MockPlatformTableAgent {
+/// Thin port adapter over `contracts::test_support::MemTable` adding only the
+/// `transact_write_before` deadline gate and one-shot expiration hook needed by
+/// `delayed_snapshot_rpc_expires_without_publishing_rejection`.
+struct ExpiringTablePort {
+    table: Arc<contracts::test_support::MemTable>,
     expire_snapshot: AtomicBool,
-    schemas:
-        Mutex<std::collections::BTreeMap<contracts::table::TableId, contracts::table::TableSchema>>,
-    next_id: AtomicU64,
-    items: Mutex<
-        std::collections::BTreeMap<(contracts::table::TableId, String), contracts::table::Item>,
-    >,
 }
 
-impl MockPlatformTableAgent {
+impl ExpiringTablePort {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            table: Arc::new(contracts::test_support::MemTable::new()),
             expire_snapshot: AtomicBool::new(false),
-            schemas: Mutex::new(std::collections::BTreeMap::new()),
-            next_id: AtomicU64::new(1),
-            items: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
-    fn key_str(item: &contracts::table::Item) -> String {
-        for k in ["lease_key", "state_key", "stream_key"] {
-            if let Some(contracts::table::AttributeValue::S(v)) = item.get(k) {
-                if let Some(contracts::table::AttributeValue::N(seq)) = item.get("seq") {
-                    return format!("{v}#{seq}");
+    fn snapshot_rows(
+        &self,
+    ) -> std::collections::BTreeMap<contracts::table::TableId, Vec<contracts::table::Item>> {
+        use contracts::table::TableScanPort as _;
+        self.table
+            .list_tables()
+            .into_iter()
+            .map(|schema| {
+                let mut items = Vec::new();
+                let mut cursor = None;
+                loop {
+                    let resp = self
+                        .table
+                        .scan(&contracts::table::ScanReq {
+                            table_id: schema.id,
+                            index_name: None,
+                            filter: None,
+                            projection_expr: None,
+                            expr_attr_names: Default::default(),
+                            consistent_read: true,
+                            limit: 1024,
+                            exclusive_start_key: cursor,
+                            segment: 0,
+                            total_segments: 1,
+                        })
+                        .unwrap();
+                    items.extend(resp.items);
+                    cursor = resp.last_evaluated_key;
+                    if cursor.is_none() {
+                        break;
+                    }
                 }
-                return v.clone();
-            }
-        }
-        String::new()
-    }
-
-    fn eval_cond(
-        cond: &contracts::table::ConditionExpr,
-        existing: Option<&contracts::table::Item>,
-    ) -> bool {
-        let expr = cond.expression.as_str();
-        if matches!(
-            expr,
-            "attribute_not_exists(lease_key)" | "attribute_not_exists(state_key)"
-        ) {
-            return existing.is_none();
-        }
-        if expr
-            == "holder_id = :prev_holder AND fence_epoch = :prev_epoch AND expires_at_ms = :prev_exp AND policy_init_epoch = :init"
-        {
-            let Some(ex) = existing else { return false };
-            return ex.get("holder_id") == cond.expr_attr_values.get(":prev_holder")
-                && ex.get("fence_epoch") == cond.expr_attr_values.get(":prev_epoch")
-                && ex.get("expires_at_ms") == cond.expr_attr_values.get(":prev_exp")
-                && ex.get("policy_init_epoch") == cond.expr_attr_values.get(":init");
-        }
-        if expr == "holder_id = :me AND fence_epoch = :epoch" {
-            let Some(ex) = existing else { return false };
-            return ex.get("holder_id") == cond.expr_attr_values.get(":me")
-                && ex.get("fence_epoch") == cond.expr_attr_values.get(":epoch");
-        }
-        deadline::condition(cond, existing)
+                (schema.id, items)
+            })
+            .collect()
     }
 }
 
-impl contracts::table::PlatformTableEnsurePort for MockPlatformTableAgent {
-    fn ensure_platform_tables(
-        &self,
-        req: &contracts::table::EnsurePlatformTablesRequest,
-    ) -> Result<contracts::table::EnsurePlatformTablesReply> {
-        let mut schemas = self.schemas.lock().unwrap();
-        let mut tables = Vec::with_capacity(req.tables.len());
-        for spec in &req.tables {
-            if let Some(existing) = schemas.values().find(|s| s.name == spec.name) {
-                tables.push(contracts::table::EnsuredPlatformTable {
-                    table_id: existing.id,
-                    name: existing.name.clone(),
-                    service: spec.service,
-                    created: false,
-                });
-            } else {
-                let id = contracts::table::TableId(self.next_id.fetch_add(1, Ordering::AcqRel));
-                let schema = spec.to_table_schema(id, 1)?;
-                schemas.insert(id, schema.clone());
-                tables.push(contracts::table::EnsuredPlatformTable {
-                    table_id: id,
-                    name: schema.name,
-                    service: spec.service,
-                    created: true,
-                });
-            }
-        }
-        Ok(contracts::table::EnsurePlatformTablesReply { tables })
-    }
-}
-
-impl contracts::table::PartitionDirectoryPort for MockPlatformTableAgent {
-    fn get_table_schema(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<contracts::table::TableSchema> {
-        self.schemas
-            .lock()
-            .unwrap()
-            .get(&table_id)
-            .cloned()
-            .ok_or(model::Error::NotFound)
-    }
-
-    fn get_table_schema_by_name(
-        &self,
-        name: &contracts::table::TableName,
-    ) -> Result<contracts::table::TableSchema> {
-        self.schemas
-            .lock()
-            .unwrap()
-            .values()
-            .find(|s| s.name == name.as_str())
-            .cloned()
-            .ok_or(model::Error::NotFound)
-    }
-
-    fn get_directory(
-        &self,
-        table_id: contracts::table::TableId,
-    ) -> Result<contracts::table::PartitionDirectorySnapshot> {
-        if !self.schemas.lock().unwrap().contains_key(&table_id) {
-            return Err(model::Error::NotFound);
-        }
-        Ok(contracts::table::PartitionDirectorySnapshot {
-            table_id,
-            epoch: 1,
-            partitions: vec![contracts::table::PartitionRange {
-                id: contracts::table::PartitionId(1),
-                table_id,
-                start_key: Vec::new(),
-                end_key: None,
-                group_id: platform_group(),
-                epoch: 1,
-            }],
-        })
-    }
-
-    fn route_key(
-        &self,
-        table_id: contracts::table::TableId,
-        pk_bytes: &[u8],
-    ) -> Result<contracts::table::PartitionRange> {
-        self.get_directory(table_id)?.locate(pk_bytes).cloned()
-    }
-}
-
-#[path = "../../../crates/autopilot/tests/support/deadline.rs"]
-mod deadline;
-
-impl contracts::test_support::TestTablePort for MockPlatformTableAgent {
+impl contracts::test_support::TestTablePort for ExpiringTablePort {
     fn unexpected_call(&self) -> model::Error {
         model::Error::NotFound
     }
@@ -401,70 +303,64 @@ impl contracts::test_support::TestTablePort for MockPlatformTableAgent {
         &self,
         req: &contracts::table::PutItemReq,
     ) -> Result<contracts::table::PutItemResp> {
-        let mut items = self.items.lock().unwrap();
-        let k = (req.table_id, Self::key_str(&req.item));
-        if let Some(cond) = &req.condition
-            && !Self::eval_cond(cond, items.get(&k))
-        {
-            return Err(model::Error::Conflict(
-                "ConditionalCheckFailedException".into(),
-            ));
-        }
-        items.insert(k, req.item.clone());
-        Ok(contracts::table::PutItemResp { attributes: None })
+        contracts::table::TablePort::put_item(self.table.as_ref(), req)
     }
-
     fn get_item(
         &self,
         req: &contracts::table::GetItemReq,
     ) -> Result<contracts::table::GetItemResp> {
-        let pk = match &req.key.pk {
-            contracts::table::KeyScalar::String(s) => s.clone(),
-            _ => String::new(),
-        };
-        let item = self.items.lock().unwrap().get(&(req.table_id, pk)).cloned();
-        Ok(contracts::table::GetItemResp { item })
+        contracts::table::TablePort::get_item(self.table.as_ref(), req)
     }
-
-    fn commit_transact(&self, _: &contracts::table::CommitTransactReq) -> Result<()> {
-        Ok(())
+    fn delete_item(
+        &self,
+        req: &contracts::table::DeleteItemReq,
+    ) -> Result<contracts::table::DeleteItemResp> {
+        contracts::table::TablePort::delete_item(self.table.as_ref(), req)
     }
-
-    fn abort_transact(&self, _: &contracts::table::AbortTransactReq) -> Result<()> {
-        Ok(())
+    fn transact_write(
+        &self,
+        req: &contracts::table::TransactWriteReq,
+    ) -> Result<contracts::table::TransactWriteResp> {
+        contracts::table::TablePort::transact_write(self.table.as_ref(), req)
     }
-
+    fn commit_transact(&self, req: &contracts::table::CommitTransactReq) -> Result<()> {
+        contracts::table::TablePort::commit_transact(self.table.as_ref(), req)
+    }
+    fn abort_transact(&self, req: &contracts::table::AbortTransactReq) -> Result<()> {
+        contracts::table::TablePort::abort_transact(self.table.as_ref(), req)
+    }
     fn table_metrics(
         &self,
-        _: contracts::table::TableId,
+        table_id: contracts::table::TableId,
     ) -> Result<contracts::table::TableMetricsSnapshot> {
-        Err(model::Error::NotFound)
+        contracts::table::TablePort::table_metrics(self.table.as_ref(), table_id)
     }
 }
-impl contracts::table::TablePort for MockPlatformTableAgent {
+
+impl contracts::table::TablePort for ExpiringTablePort {
     contracts::test_support::impl_table_port!();
     fn transact_write_before(
         &self,
         req: &contracts::table::TransactWriteReq,
         before: u64,
-    ) -> model::Result<()> {
-        // Advance the decision clock only after the RPC has crossed the wire
-        // with the original deadline and both predicates already frozen.
+    ) -> Result<()> {
         let mut decision_ms = model::time::now_ms();
-        if matches!(req.items.last().map(Arc::as_ref),Some(contracts::table::TransactWriteAction::Put{item,..}) if Self::key_str(item)=="engine-state")
-            && self.expire_snapshot.swap(false, Ordering::AcqRel)
-        {
+        let is_engine_state = matches!(
+            req.items.last().map(Arc::as_ref),
+            Some(contracts::table::TransactWriteAction::Put { item, .. })
+                if matches!(
+                    item.get("state_key"),
+                    Some(contracts::table::AttributeValue::S(k)) if k == "engine-state"
+                )
+        );
+        if is_engine_state && self.expire_snapshot.swap(false, Ordering::AcqRel) {
             assert!(decision_ms < before);
             decision_ms = before;
         }
-        deadline::decide(
-            &mut self.items.lock().unwrap(),
-            req,
-            before,
-            decision_ms,
-            Self::key_str,
-            Self::eval_cond,
-        )?;
+        if decision_ms >= before {
+            return Err(model::Error::Conflict("decision expired".into()));
+        }
+        contracts::table::TablePort::transact_write(self.table.as_ref(), req)?;
         Ok(())
     }
 }
@@ -497,7 +393,7 @@ struct CtrlState {
     restored_worms: Vec<String>,
 }
 struct MockCtrl {
-    table_agent: Arc<MockPlatformTableAgent>,
+    table_agent: Arc<ExpiringTablePort>,
     ca_pem: String,
     pki_dir: Option<tempfile::TempDir>,
     console_http: HttpClient,
@@ -567,13 +463,13 @@ fn start_mock_controller(
         sign(5, PeerRole::Agent, "node-01"),
         sign(6, PeerRole::CliAdmin, "cli-ops"),
     );
-    let table_agent = MockPlatformTableAgent::new();
+    let table_agent = ExpiringTablePort::new();
     let agent_srv = start_multiplex_tls(
         ServerConfig::mtls(lo0()),
         MultiplexServices::default().with_table(
             TableServices::new(table_agent.clone())
-                .with_directory(table_agent.clone())
-                .with_platform_ensure(table_agent.clone()),
+                .with_directory(table_agent.table.clone())
+                .with_platform_ensure(table_agent.table.clone()),
         ),
         ag_c.as_bytes(),
         ag_k.as_bytes(),
@@ -2047,7 +1943,7 @@ async fn delayed_snapshot_rpc_expires_without_publishing_rejection() -> Result<(
         })
         .await?;
     let before = service.status().await?;
-    let rows = st.table_agent.items.lock().unwrap().clone();
+    let rows = st.table_agent.snapshot_rows();
     st.table_agent
         .expire_snapshot
         .store(true, Ordering::Release);
@@ -2061,7 +1957,7 @@ async fn delayed_snapshot_rpc_expires_without_publishing_rejection() -> Result<(
     let after = service.status().await?;
     assert_eq!(after.cards, before.cards);
     assert_eq!(after.audit_head_hash, before.audit_head_hash);
-    assert_eq!(*st.table_agent.items.lock().unwrap(), rows);
+    assert_eq!(st.table_agent.snapshot_rows(), rows);
     node.shutdown().await?;
     server.shutdown()
 }
